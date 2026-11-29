@@ -470,13 +470,6 @@ func seedCacheGrowthSecrets(t *testing.T, ctx context.Context, admin client.Clie
 	}
 }
 
-// newCache builds a controller-runtime cache over the cluster's API server
-// with the given options and starts it.
-func (c *cacheGrowthCluster) newCache(t *testing.T, ctx context.Context, options cache.Options) cache.Cache {
-	t.Helper()
-	return c.newCacheWith(t, ctx, c.config(c.recorder), options)
-}
-
 // newCacheWith builds a cache over a given REST config, so a test can hold
 // two caches with different configurations over the same API server.
 func (c *cacheGrowthCluster) newCacheWith(t *testing.T, ctx context.Context, cfg *rest.Config, options cache.Options) cache.Cache {

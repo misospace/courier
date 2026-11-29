@@ -65,10 +65,6 @@ type contributeResult struct {
 	Message    string
 }
 
-type contributeClient interface {
-	Submit(ctx context.Context, sub contributeSubmission) contributeResult
-}
-
 type httpContributeClient struct {
 	url     string
 	token   []byte

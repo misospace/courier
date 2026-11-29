@@ -290,20 +290,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
-// backendError probes the operator read API and returns the error text for
-// the overview page's backend status. A console without a backend URL is the
-// expected unconfigured state, not a probe failure.
-func (s *Server) backendError(r *http.Request) string {
-	err := s.backend.Health(r.Context())
-	if err == nil {
-		return ""
-	}
-	if errors.Is(err, ErrBackendUnavailable) {
-		return ""
-	}
-	return err.Error()
-}
-
 // pageData is the flat view every page template renders. Pages read only the
 // fields they care about.
 type pageData struct {
