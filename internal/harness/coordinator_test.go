@@ -24,8 +24,7 @@ var pullRequestDeclaration = &declaredPullRequest{
 // adopts rather than duplicates (#844).
 type relaunchPublisher struct {
 	mockPublisher
-	mu      sync.Mutex
-	started bool
+	mu sync.Mutex
 }
 
 func (p *relaunchPublisher) OpenPullRequest(_ context.Context, title, body string, draft bool) (PullRequest, error) {

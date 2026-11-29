@@ -14,19 +14,6 @@ import (
 	"github.com/misospace/courier/internal/source"
 )
 
-// rebaseTask is the Dispatch-shaped next-task response for one REBASE
-// followup on acme/widgets#42, generation 3, with the handout the offer
-// stamped.
-func rebaseTask() Task {
-	return Task{
-		Type:        "followup-pr",
-		ShouldRun:   true,
-		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42, URL: "https://github.com/acme/widgets/pull/42", State: "open"},
-		PRFixItem:   &PRFixItem{ID: "fix-1", Generation: 3, HandoutToken: "hand-9", FixType: "REBASE"},
-		Reasons:     []string{"mechanical rebase only: lockfiles, version strings, import order; never force-push outside the leased publication"},
-	}
-}
-
 // openPRChecker satisfies the discovery-time PR-state read with an open PR.
 func openPRChecker() PullRequestStateChecker {
 	return PullRequestStateCheckerFunc(func(context.Context, string, int) (PullRequestState, error) {

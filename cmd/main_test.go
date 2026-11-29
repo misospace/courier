@@ -795,15 +795,6 @@ func TestBuildSecureControlRequiresObserverCredential(t *testing.T) {
 	}
 }
 
-func mustTestRSAKey(t *testing.T) *rsa.PrivateKey {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return key
-}
-
 func TestValidateGitHubAppSecretIsolation(t *testing.T) {
 	registry, err := forge.Load([]byte(`{"providers":[{"name":"github","type":"github","endpoint":"https://api.github.com/","credentials":{"forge-api":{"secretName":"broker-secret","key":"token"}},"serves":["*"]}]}`), "github")
 	if err != nil {

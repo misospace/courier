@@ -89,18 +89,6 @@ func notUnpackTask(task protocol.Task) bool {
 	return !isWorkerUnpackTask(task)
 }
 
-func checkTaskDispatches(m *mockWorker) []dispatchRecord {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []dispatchRecord
-	for _, record := range m.dispatches {
-		if notUnpackTask(record.task) && !isWorkerBootstrapTask(record.task) && !isWorkerEnvCaptureTask(record.task) {
-			out = append(out, record)
-		}
-	}
-	return out
-}
-
 // receiptOp extracts the op ID from a rendered check receipt header.
 func receiptOp(content string) string {
 	for _, line := range strings.Split(content, "\n") {
