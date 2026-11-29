@@ -1040,8 +1040,9 @@ func TestProjectCoordinatorProviderResetAt(t *testing.T) {
 		}
 	}
 
-	// The mirror is faithful, not a second gate: durable state the operator
-	// wrote is shown as recorded rather than reclassified or dropped here.
+	// The mirror is faithful, not a second gate: no CRD rule forbids a stored
+	// hint under another category, so the projector shows durable state as
+	// recorded rather than re-deciding who may carry one.
 	other := ProjectRunDetail(carrier(courierv1alpha1.TerminalDiagnosticCategoryUnknown, true), testOptions())
 	if other.Coordinator.ProviderResetAt == nil {
 		t.Error("providerResetAt dropped for a non-exhaustion category; the projector never re-decides who may carry one")
