@@ -143,6 +143,11 @@ type SourceHealth struct {
 // client-supplied contribution idempotency key (#510), so it can carry
 // secret-shaped material and must never cross this surface. The run's name
 // is the server-side correlation identity.
+//
+// Every block below is an allowlisted triage datum, not a partial CR: the
+// row states presence and freshness so an absent block is never read as a
+// healthy zero. The row reads no pods and no forge — coordinator presence and
+// work identity are derived from this object's own durable status and spec.
 type RunSummary struct {
 	Name           string       `json:"name"`
 	Namespace      string       `json:"namespace"`
@@ -160,18 +165,146 @@ type RunSummary struct {
 	Branch   string `json:"branch,omitempty"`
 	HeadSHA  string `json:"headSHA,omitempty"`
 	Restarts int    `json:"restarts"`
+
+	// Work is the run's repository and work-item identity, projected only in
+	// shapes the read model can call safe.
+	Work WorkIdentity `json:"work"`
+	// ObservedAt is the most recent activity instant this object records —
+	// heartbeat, terminal diagnostic, finish, phase entry, or creation,
+	// whichever is latest. Nil when the run records none.
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
+	// ActivityFreshness qualifies ObservedAt, so a nil timestamp is never read
+	// as "now".
+	ActivityFreshness Freshness `json:"activityFreshness"`
+	// PhaseAgeSeconds measures time in the current phase; PhaseAgeBasis names
+	// the stamp it measured from. Nil with no basis means no clock exists.
+	PhaseAgeSeconds *int64 `json:"phaseAgeSeconds,omitempty"`
+	PhaseAgeBasis   string `json:"phaseAgeBasis,omitempty"`
+	// Attempt classifies this row as the live attempt or a retained record,
+	// with the durable controller state that decided it.
+	Attempt AttemptState `json:"attempt"`
+	// Heartbeat is the coordinator's liveness evidence for this run.
+	Heartbeat HeartbeatHealth `json:"heartbeat"`
+	// CoordinatorState states whether a coordinator pod is expected and heard
+	// from, derived from durable run status. The run list reads no pods, so
+	// this is never a live pod view.
+	CoordinatorState CoordinatorPresence `json:"coordinatorState"`
+	// Publication is the run's compact publication and verification state.
+	Publication PublicationHealth `json:"publication"`
+	// CIParked states the run holds a park-and-resume record while it waits on
+	// CI (#475). Verification state otherwise reads from Phase and Publication.
+	CIParked bool `json:"ciParked"`
+	// Retry is the explicit-retry state machine's durable record, nil when no
+	// retry has ever been requested for this run.
+	Retry *RetryState `json:"retry,omitempty"`
+	// Diagnostic is the compact terminal cause summary, nil when no terminal
+	// diagnostic was recorded.
+	Diagnostic *TerminalDiagnosticSummary `json:"diagnostic,omitempty"`
+}
+
+// WorkIdentity is the run's repository and work-item reference, bounded to what
+// a consumer needs to render a trusted issue or pull-request link once it knows
+// its own forge host. The read model projects no forge URL: it has nothing to
+// trust about which host serves a repository.
+//
+// Repository identities cross only when they match a strict "owner/name" shape.
+// The CRD's own pattern permits dot segments, which would let a composed forge
+// path resolve somewhere other than the named repository, so a value that fails
+// the stricter shape is withheld: its field is absent and its name appears in
+// Withheld. That is a redaction decision about one field, not a claim that the
+// run has no repository.
+type WorkIdentity struct {
+	// Repo is the validated target repository.
+	Repo string `json:"repo,omitempty"`
+	// WorkRepo is the validated repository the run publishes its branch to,
+	// present only for a run that publishes somewhere other than Repo.
+	WorkRepo string `json:"workRepo,omitempty"`
+	// HeadRepo is the validated repository that owns the pull-request head
+	// branch, projected only when the run recorded one.
+	HeadRepo string `json:"headRepo,omitempty"`
+	// Mode is the run's work mode. An out-of-enum value is withheld rather
+	// than echoed.
+	Mode string `json:"mode,omitempty"`
+	// Ref is the source work-item number: the issue for a resolve-issue run,
+	// the pull request for a fix-pr or rebase run. Nil for a contribute run,
+	// which carries no source work item.
+	Ref *int `json:"ref,omitempty"`
+	// Withheld names the identity fields this projection refused, from the
+	// closed vocabulary repo, workRepo, headRepo, mode. Absence of a field in
+	// Withheld with no value set means the field does not apply to this run.
+	Withheld []string `json:"withheld,omitempty"`
+}
+
+// AttemptState is the current-versus-retained classification of one row, with
+// the durable controller state that produced it. The class never consults the
+// object's age and never infers a TTL: it reads the phase's terminality,
+// whether the reaper manages that phase, and the same holds the detail
+// projection's reap block reads.
+type AttemptState struct {
+	// Class is one of the Attempt* values.
+	Class string `json:"class"`
+	// Basis states why, naming the controller-owned state behind the class. It
+	// is bounded fixed vocabulary, never source or model text.
+	Basis []string `json:"basis,omitempty"`
+	// ExpiresAt is the instant the phase's retention window stops holding the
+	// run, measured from the marker the reaper reads. Nil when the phase
+	// carries no window or no valid marker; a past instant means the window is
+	// not what retains the row.
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+}
+
+// CoordinatorPresence is the compact coordinator-liveness state for a list row.
+// It is derived from durable run status only: the run list reads no pods, so an
+// operator must read this as "what this object proves about its coordinator",
+// never as a live pod lookup. Availability is never Unavailable or Blocked,
+// because no pod-level negative evidence is read here.
+type CoordinatorPresence struct {
+	// Started states the coordinator container reached Running at least once.
+	Started bool `json:"started"`
+	// Availability is Healthy for a non-terminal run whose heartbeat is inside
+	// the staleness window, Stale for a non-terminal run whose heartbeat is
+	// past it, Unknown for a non-terminal run with no heartbeat recorded, and
+	// Empty for a terminal run, whose execution ended.
+	Availability Availability `json:"availability"`
+}
+
+// RetryState is the compact projection of the controller's explicit-retry
+// record. The request's free-text reason and its source-owned attempt id never
+// cross this surface.
+type RetryState struct {
+	// State is Requested, Requeued, Moot, or Refused; an out-of-enum value is
+	// projected as Unknown rather than interpreted.
+	State string `json:"state"`
+	// RequestedAt and SettledAt are the record's own stamps.
+	RequestedAt *metav1.Time `json:"requestedAt,omitempty"`
+	SettledAt   *metav1.Time `json:"settledAt,omitempty"`
+}
+
+// TerminalDiagnosticSummary is the row-level cause summary of how a run's
+// coordinator ended. The free-form reason, pod identity, image, node, container
+// id, and pod environment are never projected; the detail projection carries
+// the bounded container identity.
+type TerminalDiagnosticSummary struct {
+	// Category is the closed cause vocabulary. An unrecognized category is
+	// projected as the API's own unknown category rather than echoed.
+	Category string `json:"category"`
+	// Outcome is the coordinator's bounded terminal declaration, when recorded.
+	Outcome    string       `json:"outcome,omitempty"`
+	ExitCode   *int32       `json:"exitCode,omitempty"`
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
+	Freshness  Freshness    `json:"freshness"`
 }
 
 // RunDetail is the single-run response for GET runs/{name}: a RunSummary plus
 // the allowlisted per-run state and bounded status-timestamp timeline. Every
 // sub-block states its own presence and freshness so missing data is never read as a zero.
+// Heartbeat and publication state are the row's own: the detail states them
+// because the row does, so the two surfaces can never disagree.
 type RunDetail struct {
 	RunSummary `json:",inline"`
 
 	Coordinator       *CoordinatorDiagnostic `json:"coordinator,omitempty"`
-	Heartbeat         HeartbeatHealth        `json:"heartbeat"`
 	Checkpoint        CheckpointHealth       `json:"checkpoint"`
-	Publication       PublicationHealth      `json:"publication"`
 	CIPark            *CIParkHealth          `json:"ciPark,omitempty"`
 	LifecycleReport   LifecycleReportHealth  `json:"lifecycleReport"`
 	SourceAttempt     SourceAttemptHealth    `json:"sourceAttempt"`

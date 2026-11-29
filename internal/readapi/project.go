@@ -194,20 +194,31 @@ func lastActivity(run *courierv1alpha1.CoderRun) *metav1.Time {
 	return newest
 }
 
-// phaseAge returns how long the run has been in its current phase, falling
-// back to the creation timestamp when PhaseEnteredAt is unset.
-func phaseAge(run *courierv1alpha1.CoderRun, opts Options) time.Duration {
-	at := run.Status.PhaseEnteredAt
+// phaseAgeEvidence returns the basis naming the durable stamp a phase age
+// measures from, and the age it yields. The projected value, the basis that
+// names its clock, and the list filter that compares against it all read this
+// one rule. ok is false when the run carries neither a phase-entry stamp nor a
+// creation timestamp; a stamp in the future clamps to zero rather than
+// reporting a negative age.
+func phaseAgeEvidence(run *courierv1alpha1.CoderRun, opts Options) (string, time.Duration, bool) {
+	at, basis := run.Status.PhaseEnteredAt, PhaseAgeBasisPhaseEnteredAt
 	if at == nil || at.Time.IsZero() {
-		at = &run.CreationTimestamp
+		at, basis = &run.CreationTimestamp, PhaseAgeBasisCreationTimestamp
 	}
 	if at == nil || at.Time.IsZero() {
-		return 0
+		return "", 0, false
 	}
 	age := opts.now().Sub(at.Time)
 	if age < 0 {
-		return 0
+		age = 0
 	}
+	return basis, age, true
+}
+
+// phaseAge returns how long the run has been in its current phase, falling
+// back to the creation timestamp when PhaseEnteredAt is unset.
+func phaseAge(run *courierv1alpha1.CoderRun, opts Options) time.Duration {
+	_, age, _ := phaseAgeEvidence(run, opts)
 	return age
 }
 
@@ -546,10 +557,209 @@ func capacityWorkspaceProvenSafe(run *courierv1alpha1.CoderRun) bool {
 	return false
 }
 
+// retentionExpiry returns the instant the phase's retention window stops
+// holding the run, measured from the marker the reaper reads. Nil when no valid
+// marker has been stamped, because the window only starts at the first eligible
+// observation. The row's attempt block and the detail's reap block share this
+// helper so they can never state two different expiries.
+func retentionExpiryFor(window time.Duration, markerAt *metav1.Time) *metav1.Time {
+	if markerAt == nil || markerAt.Time.IsZero() {
+		return nil
+	}
+	expires := metav1.NewTime(markerAt.Time.Add(window))
+	return &expires
+}
+
+// projectAttempt classifies a row as the live attempt or a retained record from
+// durable controller state alone: the phase's terminality, whether the reaper
+// manages that phase, and the same holds the detail projection's reap block
+// reads. The object's age plays no part, and no TTL is inferred.
+func projectAttempt(run *courierv1alpha1.CoderRun, opts Options) AttemptState {
+	marker, markerAt, markerValid := CurrentReapMarker(run)
+	state := AttemptState{}
+	if window, ok := opts.retentionWindowFor(run.Status.Phase); ok {
+		state.ExpiresAt = retentionExpiryFor(window, markerAt)
+	}
+	switch {
+	case run.Status.Phase != "" && !ValidPhase(run.Status.Phase):
+		state.Class = AttemptUnknown
+		state.Basis = []string{"phase is outside the projected phase enum: whether the attempt is terminal cannot be stated"}
+	case !phaseIsTerminal(run.Status.Phase):
+		state.Class = AttemptCurrent
+		state.Basis = []string{currentAttemptBasis(run.Status.Phase)}
+	case !phaseIsReapEligible(run.Status.Phase):
+		// The same sentences the detail reap block states: the phase exemption,
+		// plus the capacity-ownership hold when the operator still owns this
+		// attempt's partial work.
+		state.Class = AttemptParked
+		state.Basis = reapHolds(run, marker, markerAt, markerValid, opts)
+	default:
+		holds := reapHolds(run, marker, markerAt, markerValid, opts)
+		if len(holds) == 0 {
+			state.Class = AttemptReapable
+			state.Basis = []string{"the reaper manages this phase and no retention hold is recorded"}
+			break
+		}
+		state.Class = AttemptRetained
+		state.Basis = holds
+	}
+	return boundBasis(state)
+}
+
+// currentAttemptBasis names the controller-owned gate a non-terminal run sits in.
+func currentAttemptBasis(phase courierv1alpha1.Phase) string {
+	switch {
+	case phase == "":
+		return "the run has no phase yet and holds a discovery reservation"
+	case phaseConsumesCapacity(phase):
+		return "phase " + string(phase) + " holds an execution-capacity slot"
+	case phaseReservesDiscovery(phase):
+		return "phase " + string(phase) + " holds a discovery reservation"
+	default:
+		return "phase " + string(phase) + " is not terminal: execution ended and the operator still owns verification"
+	}
+}
+
+// boundBasis bounds every basis sentence and caps the block, so a class
+// explanation cannot grow a list row without bound.
+func boundBasis(state AttemptState) AttemptState {
+	const maxBasisEntries = 6
+	bounded := make([]string, 0, len(state.Basis))
+	for _, basis := range state.Basis {
+		if len(bounded) == maxBasisEntries {
+			break
+		}
+		bounded = append(bounded, bound(basis))
+	}
+	state.Basis = bounded
+	return state
+}
+
+// projectWorkIdentity projects the repository and work-item reference. Only
+// identities matching the strict owner/name shape cross; a field the boundary
+// refuses is absent and named in Withheld, while a field that does not apply to
+// the run (a contribute run's ref, a same-repository run's workRepo) is simply
+// absent.
+func projectWorkIdentity(run *courierv1alpha1.CoderRun) WorkIdentity {
+	work := WorkIdentity{}
+	if safe := SafeRepoIdentity(run.Spec.Repo); safe != "" {
+		work.Repo = safe
+	} else {
+		work.Withheld = append(work.Withheld, "repo")
+	}
+	for _, candidate := range []struct {
+		field string
+		value string
+		set   func(string)
+	}{
+		{"workRepo", run.Spec.WorkRepo, func(v string) { work.WorkRepo = v }},
+		{"headRepo", run.Status.HeadRepo, func(v string) { work.HeadRepo = v }},
+	} {
+		if candidate.value == "" || candidate.value == work.Repo {
+			continue
+		}
+		if safe := SafeRepoIdentity(candidate.value); safe != "" {
+			candidate.set(safe)
+		} else {
+			work.Withheld = append(work.Withheld, candidate.field)
+		}
+	}
+	if ValidMode(run.Spec.Mode) {
+		work.Mode = string(run.Spec.Mode)
+	} else {
+		work.Withheld = append(work.Withheld, "mode")
+	}
+	if run.Spec.Ref > 0 {
+		ref := run.Spec.Ref
+		work.Ref = &ref
+	}
+	return work
+}
+
+// projectHeartbeat states the coordinator heartbeat's presence and recency.
+func projectHeartbeat(run *courierv1alpha1.CoderRun, opts Options) HeartbeatHealth {
+	if hb := run.Status.Heartbeat; hb != nil {
+		at := hb.At.DeepCopy()
+		return HeartbeatHealth{HasHeartbeat: true, LastHeartbeatAt: at, Freshness: freshnessFor(at, opts)}
+	}
+	return HeartbeatHealth{HasHeartbeat: false, Freshness: FreshnessUnknown}
+}
+
+// projectCoordinatorPresence derives coordinator liveness from this object's
+// phase and heartbeat. It is never a pod read: the run list projects no pods,
+// so a non-terminal run with no heartbeat is Unknown rather than absent, and a
+// terminal run is Empty because its execution ended.
+func projectCoordinatorPresence(run *courierv1alpha1.CoderRun, heartbeat HeartbeatHealth) CoordinatorPresence {
+	presence := CoordinatorPresence{
+		Started:      run.Status.StartedAt != nil && !run.Status.StartedAt.Time.IsZero(),
+		Availability: AvailabilityUnknown,
+	}
+	switch {
+	case phaseIsTerminal(run.Status.Phase):
+		presence.Availability = AvailabilityEmpty
+	case !heartbeat.HasHeartbeat:
+	case heartbeat.Freshness == FreshnessFresh:
+		presence.Availability = AvailabilityHealthy
+	default:
+		presence.Availability = AvailabilityStale
+	}
+	return presence
+}
+
+// projectPublication projects publication and verification evidence.
+func projectPublication(run *courierv1alpha1.CoderRun) PublicationHealth {
+	return PublicationHealth{
+		LastCommit:                bound(run.Status.LastCommit),
+		HasCheckFingerprint:       run.Status.CheckFingerprint != "",
+		HasFailedCheckFingerprint: run.Status.FailedCheckFingerprint != "",
+		DeclaredNoChange:          run.Status.DeclaredNoChange,
+	}
+}
+
+// projectRetry projects the explicit-retry record's state and stamps. The
+// request's free-text reason and source-owned attempt id never cross.
+func projectRetry(run *courierv1alpha1.CoderRun) *RetryState {
+	req := run.Status.RetryRequest
+	if req == nil {
+		return nil
+	}
+	state := string(req.State)
+	if !validRetryState(req.State) {
+		state = "Unknown"
+	}
+	view := RetryState{State: state}
+	if !req.RequestedAt.Time.IsZero() {
+		view.RequestedAt = req.RequestedAt.DeepCopy()
+	}
+	view.SettledAt = req.SettledAt.DeepCopy()
+	return &view
+}
+
+// projectDiagnosticSummary projects the compact terminal cause. The free-form
+// reason and every pod, image, node, and container identity stay behind.
+func projectDiagnosticSummary(run *courierv1alpha1.CoderRun, opts Options) *TerminalDiagnosticSummary {
+	diag := run.Status.TerminalDiagnostic
+	if diag == nil {
+		return nil
+	}
+	return &TerminalDiagnosticSummary{
+		Category:   projectedDiagnosticCategory(diag.Category),
+		Outcome:    bound(diag.Outcome),
+		ExitCode:   diag.ExitCode,
+		ObservedAt: diag.ObservedAt.DeepCopy(),
+		Freshness:  freshnessFor(diag.ObservedAt, opts),
+	}
+}
+
 // ProjectRunSummary projects one run's list-row view.
 func ProjectRunSummary(run *courierv1alpha1.CoderRun, opts Options) RunSummary {
 	if run == nil {
-		return RunSummary{}
+		return RunSummary{
+			ActivityFreshness: FreshnessUnknown,
+			Heartbeat:         HeartbeatHealth{Freshness: FreshnessUnknown},
+			CoordinatorState:  CoordinatorPresence{Availability: AvailabilityUnknown},
+			Attempt:           AttemptState{Class: AttemptUnknown, Basis: []string{"no run object was projected"}},
+		}
 	}
 	summary := RunSummary{
 		Name:           run.Name,
@@ -571,6 +781,22 @@ func ProjectRunSummary(run *courierv1alpha1.CoderRun, opts Options) RunSummary {
 			summary.AgeSeconds = secondsOf(0)
 		}
 	}
+	if activity := lastActivity(run); activity != nil {
+		summary.ObservedAt = activity.DeepCopy()
+	}
+	summary.ActivityFreshness = freshnessFor(summary.ObservedAt, opts)
+	if basis, age, ok := phaseAgeEvidence(run, opts); ok {
+		summary.PhaseAgeSeconds = secondsOf(age)
+		summary.PhaseAgeBasis = basis
+	}
+	summary.Work = projectWorkIdentity(run)
+	summary.Attempt = projectAttempt(run, opts)
+	summary.Heartbeat = projectHeartbeat(run, opts)
+	summary.CoordinatorState = projectCoordinatorPresence(run, summary.Heartbeat)
+	summary.Publication = projectPublication(run)
+	summary.CIParked = run.Status.CIPark != nil
+	summary.Retry = projectRetry(run)
+	summary.Diagnostic = projectDiagnosticSummary(run, opts)
 	return summary
 }
 
@@ -654,26 +880,8 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 		detail.TerminalReason = bound(diag.Reason)
 	}
 
-	if hb := run.Status.Heartbeat; hb != nil {
-		at := hb.At.DeepCopy()
-		detail.Heartbeat = HeartbeatHealth{
-			HasHeartbeat:    true,
-			LastHeartbeatAt: at,
-			Freshness:       freshnessFor(at, opts),
-		}
-	} else {
-		detail.Heartbeat = HeartbeatHealth{HasHeartbeat: false, Freshness: FreshnessUnknown}
-	}
-
 	if cp := run.Status.Checkpoint; cp != nil {
 		detail.Checkpoint = CheckpointHealth{Present: true, BriefCount: len(cp.CompletedBriefs)}
-	}
-
-	detail.Publication = PublicationHealth{
-		LastCommit:                bound(run.Status.LastCommit),
-		HasCheckFingerprint:       run.Status.CheckFingerprint != "",
-		HasFailedCheckFingerprint: run.Status.FailedCheckFingerprint != "",
-		DeclaredNoChange:          run.Status.DeclaredNoChange,
 	}
 
 	if park := run.Status.CIPark; park != nil {
@@ -725,10 +933,7 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	// held for, not only that it is held.
 	if window, ok := opts.retentionWindowFor(run.Status.Phase); ok {
 		detail.Reap.RetentionWindowSeconds = secondsOf(window)
-		if at != nil && !at.Time.IsZero() {
-			expires := metav1.NewTime(at.Time.Add(window))
-			detail.Reap.RetentionExpiresAt = &expires
-		}
+		detail.Reap.RetentionExpiresAt = retentionExpiryFor(window, at)
 	}
 
 	if safety := run.Status.WorkspaceSafety; safety != nil {
