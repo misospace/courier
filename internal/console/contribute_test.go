@@ -791,9 +791,17 @@ func TestContributeIntentDeliveredBeforeAdmissionResult(t *testing.T) {
 		done <- err
 	}()
 	// Wait for the handler's pre-admission flush to reach the jar: that is
-	// the durable-delivery point this test pins down.
+	// the durable-delivery point this test pins down. Also wait for the API
+	// to start serving the forwarded request — Submit derives from the
+	// client's context, so cancelling at cookie delivery alone can race the
+	// in-flight forward away before the API records it.
+	apiSawSubmission := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(keys) > 0
+	}
 	deadline := time.Now().Add(5 * time.Second)
-	for intentCookie(client) == nil && time.Now().Before(deadline) {
+	for (intentCookie(client) == nil || !apiSawSubmission()) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	cancel()
