@@ -970,6 +970,84 @@ func TestRedaction(t *testing.T) {
 
 func int32p(n int32) *int32 { return &n }
 
+// TestProjectCoordinatorProviderResetAt pins the #881 mirror of
+// status.terminalDiagnostic.providerResetAt: the operator's validated provider
+// hint crosses verbatim, absence stays absence, and the projected value is a
+// copy the caller cannot write back through.
+func TestProjectCoordinatorProviderResetAt(t *testing.T) {
+	reset := metav1.NewTime(testNow.Add(45 * time.Minute))
+	carrier := func(category courierv1alpha1.TerminalDiagnosticCategory, withReset bool) *courierv1alpha1.CoderRun {
+		run := runFixture("exhausted", "src", "local", courierv1alpha1.PhaseBlockedExternal, testNow.Add(-time.Hour))
+		diag := &courierv1alpha1.TerminalDiagnostic{
+			Category:   category,
+			ObservedAt: ptrTime(metav1.NewTime(testNow.Add(-time.Hour))),
+		}
+		if withReset {
+			diag.ProviderResetAt = &reset
+		}
+		run.Status.TerminalDiagnostic = diag
+		return &run
+	}
+
+	carrying := ProjectRunDetail(carrier(courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion, true), testOptions())
+	if carrying.Coordinator == nil {
+		t.Fatal("coordinator diagnostic absent")
+	}
+	if carrying.Coordinator.ProviderResetAt == nil {
+		t.Fatal("providerResetAt absent, want the recorded provider hint")
+	}
+	if !carrying.Coordinator.ProviderResetAt.Time.Equal(reset.Time) {
+		t.Errorf("providerResetAt = %v, want %v", carrying.Coordinator.ProviderResetAt, reset)
+	}
+	raw, err := json.Marshal(carrying)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"providerResetAt":"2026-11-13T12:45:00Z"`) {
+		t.Errorf("marshaled projection lacks the hint:\n%s", raw)
+	}
+
+	// A copy: writing through the projection must not reach the run object.
+	source := carrier(courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion, true)
+	projected := ProjectRunDetail(source, testOptions())
+	projected.Coordinator.ProviderResetAt.Time = time.Time{}
+	if !source.Status.TerminalDiagnostic.ProviderResetAt.Time.Equal(reset.Time) {
+		t.Error("projection aliases the run's diagnostic timestamp")
+	}
+
+	// Absent when the operator recorded no hint, and never implied by the
+	// category alone.
+	for _, tc := range []struct {
+		name     string
+		category courierv1alpha1.TerminalDiagnosticCategory
+	}{
+		{"capacity exhaustion without a hint", courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion},
+		{"other category", courierv1alpha1.TerminalDiagnosticCategoryKubernetesFailure},
+	} {
+		detail := ProjectRunDetail(carrier(tc.category, false), testOptions())
+		if detail.Coordinator == nil {
+			t.Fatalf("%s: coordinator diagnostic absent", tc.name)
+		}
+		if detail.Coordinator.ProviderResetAt != nil {
+			t.Errorf("%s: providerResetAt = %v, want none", tc.name, detail.Coordinator.ProviderResetAt)
+		}
+		raw, err := json.Marshal(detail)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", tc.name, err)
+		}
+		if strings.Contains(string(raw), "providerResetAt") {
+			t.Errorf("%s: marshaled projection carries the key:\n%s", tc.name, raw)
+		}
+	}
+
+	// The mirror is faithful, not a second gate: durable state the operator
+	// wrote is shown as recorded rather than reclassified or dropped here.
+	other := ProjectRunDetail(carrier(courierv1alpha1.TerminalDiagnosticCategoryUnknown, true), testOptions())
+	if other.Coordinator.ProviderResetAt == nil {
+		t.Error("providerResetAt dropped for a non-exhaustion category; the projector never re-decides who may carry one")
+	}
+}
+
 // TestHostileTextBounding pins bounding and control-character stripping of
 // reason/model-adjacent text, plus clean JSON round-trip.
 func TestHostileTextBounding(t *testing.T) {
