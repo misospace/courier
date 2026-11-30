@@ -128,6 +128,15 @@ a controller restart. On recompute, a stored `providerResetAt` more than 24
 hours after its exhaustion marker is ignored, so no retained value can hold a
 capacity identity past the horizon.
 
+The read API returns the same value for one run. It appears as
+`coordinator.providerResetAt` in the run detail response
+(`GET /v1/runs/{name}`), and the read model copies it unchanged. Absence means
+the operator recorded no authoritative hint. It does not mean no reset will
+come, and the value is not the lane cooldown deadline. And like any stored
+hint, one more than 24 hours after its exhaustion marker no longer holds the
+lane: the cooldown recompute ignores it, so an aged `providerResetAt` in a run
+detail is historical evidence, not a pending cooldown.
+
 ## Bounds and redaction
 
 The reason is **operator-derived**: a short, allowlisted category label,

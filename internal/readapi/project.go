@@ -610,12 +610,13 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 
 	if diag := run.Status.TerminalDiagnostic; diag != nil {
 		redacted := &CoordinatorDiagnostic{
-			Category:   string(diag.Category),
-			ExitCode:   diag.ExitCode,
-			Outcome:    bound(diag.Outcome),
-			Reason:     bound(diag.Reason),
-			ObservedAt: diag.ObservedAt.DeepCopy(),
-			Freshness:  freshnessFor(diag.ObservedAt, opts),
+			Category:        string(diag.Category),
+			ExitCode:        diag.ExitCode,
+			Outcome:         bound(diag.Outcome),
+			Reason:          bound(diag.Reason),
+			ObservedAt:      diag.ObservedAt.DeepCopy(),
+			Freshness:       freshnessFor(diag.ObservedAt, opts),
+			ProviderResetAt: diag.ProviderResetAt.DeepCopy(),
 		}
 		if diag.Container != nil {
 			redacted.Container = &ContainerIdentity{
