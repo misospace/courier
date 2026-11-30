@@ -1953,7 +1953,7 @@ func loadGitHubAppAuth(ctx context.Context, reader client.Reader, namespace stri
 			return nil, fmt.Errorf("GitHub App private-key Secret %s/%s must contain an RSA key", namespace, secretName)
 		}
 	}
-	return &couriergithub.InstallationAuth{AppID: appID, InstallationID: installationID, Owner: owner, PrivateKey: key, PrivateKeySecret: secretName, Endpoint: endpoint}, nil
+	return &couriergithub.InstallationAuth{AppID: appID, InstallationID: installationID, Owner: owner, PrivateKey: key, PrivateKeySecret: secretName, Endpoint: endpoint, Logger: setupLogger{Logger: ctrl.Log.WithName("github-app")}}, nil
 }
 
 func loadGitHubToken(ctx context.Context, reader client.Reader, namespace, secretName, secretKey string) (string, error) {
