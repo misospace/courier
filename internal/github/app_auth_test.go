@@ -354,7 +354,7 @@ func TestInstallationClientToleratesUnrequestedReadOnlyPermission(t *testing.T) 
 	}
 }
 
-func TestInstallationClientNilLoggerFallsBackToStderr(t *testing.T) {
+func TestInstallationClientNilLoggerIsSilent(t *testing.T) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -390,8 +390,47 @@ func TestInstallationClientNilLoggerFallsBackToStderr(t *testing.T) {
 		t.Fatalf("nil logger rejected refresh: %v", refreshErr)
 	}
 	warning, _ := io.ReadAll(reader)
-	if !strings.Contains(string(warning), "unrequested read permission") || !strings.Contains(string(warning), "deployments") {
-		t.Fatalf("nil logger dropped the warning: %q", warning)
+	if len(warning) != 0 {
+		t.Fatalf("nil logger wrote %q; internal/github must not write process streams", warning)
+	}
+}
+
+func TestInstallationClientWarningStripsNewlines(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/installations/42":
+			_, _ = io.WriteString(w, `{"account":{"login":"acme"}}`)
+		case "/app/installations/42/access_tokens":
+			_, _ = io.WriteString(w, `{"token":"installation-token","expires_at":"2026-11-20T13:00:00Z","permissions":{"administration":"read","checks":"read","contents":"read","issues":"read","metadata":"read","pull_requests":"read","statuses":"read","evil\nname\r":"read"}}`)
+		case "/repos/acme/demo/issues/9":
+			_, _ = io.WriteString(w, `{"number":9,"title":"issue"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	logger := &recordingWarningLogger{}
+	client, err := NewInstallationClient(InstallationAuth{AppID: 1, InstallationID: 42, Owner: "acme", PrivateKey: privateKey, Endpoint: server.URL, HTTPClient: server.Client(), Now: func() time.Time { return now }, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetIssue(context.Background(), "acme", "demo", 9); err != nil {
+		t.Fatalf("remote permission name rejected refresh: %v", err)
+	}
+	if len(logger.messages) != 1 {
+		t.Fatalf("unrequested-permission warnings = %v", logger.messages)
+	}
+	recorded := fmt.Sprint(logger.args[0])
+	if strings.ContainsAny(recorded, "\n\r") {
+		t.Fatalf("warning kept remote line breaks, enabling forged log entries: %q", recorded)
+	}
+	if !strings.Contains(recorded, "evil name ") {
+		t.Fatalf("warning attributes = %s", recorded)
 	}
 }
 

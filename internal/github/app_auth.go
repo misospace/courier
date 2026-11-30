@@ -12,10 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -192,13 +190,17 @@ type installationToken struct {
 
 const negativeCacheDuration = 5 * time.Second
 
-// warn sends a non-fatal warning through the launcher-injected logger, falling back to a slog text line on stderr when unset so the warning is never lost.
+// warn sends a non-fatal warning through the launcher-injected logger and drops it when no sink is configured: this package never writes process streams, so the operator owns the destination. String args carry remote-controlled permission names, so newlines are stripped before logging to prevent forged entries.
 func (c *installationCredential) warn(msg string, args ...any) {
-	if c.logger != nil {
-		c.logger.Warn(msg, args...)
+	if c.logger == nil {
 		return
 	}
-	slog.New(slog.NewTextHandler(os.Stderr, nil)).Warn(msg, args...)
+	for i, arg := range args {
+		if s, ok := arg.(string); ok {
+			args[i] = strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "\r", " ")
+		}
+	}
+	c.logger.Warn(msg, args...)
 }
 
 func NewInstallationClient(auth InstallationAuth) (*Client, error) {
