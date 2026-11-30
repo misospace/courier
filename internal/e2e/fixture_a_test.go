@@ -824,6 +824,9 @@ func (f *fixtureA) runControl(t *testing.T, ctx context.Context) {
 // capability report.
 func (f *fixtureA) startBrokerServer(t *testing.T, authenticator broker.RequestAuthenticator, importer broker.BundleImporter) *httptest.Server {
 	t.Helper()
+	if f.adapter == nil {
+		t.Fatal("startBrokerServer needs buildPublication first: the broker serves /v1/forge/call from the forge adapter")
+	}
 	scratch := filepath.Join(f.git.Root, "broker-scratch")
 	if err := os.MkdirAll(scratch, 0o700); err != nil {
 		t.Fatal(err)

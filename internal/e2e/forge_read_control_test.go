@@ -8,6 +8,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/forge"
 	"github.com/misospace/courier/internal/forge/forgetest"
 	"github.com/misospace/courier/internal/harness"
 	"github.com/misospace/courier/internal/topology"
@@ -103,7 +105,7 @@ func TestFixtureForgeReadControlPath(t *testing.T) {
 	if got := pinnedWorkItemReads(f.provider, canonical) - readsBefore; got != 1 {
 		t.Fatalf("broker-routed work-item reads of %q = %d, want exactly one", canonical, got)
 	}
-	assertToolResult(t, log, "call-forge-read", "Add the widget", "")
+	assertToolResultEquals(t, log, "call-forge-read", verbatimWorkItem(t, ctx, f.provider, canonical, fixtureIssue))
 
 	// The cross-repository read was refused by the adapter's pinned policy
 	// before the provider saw it, and the model received the route's own
@@ -164,23 +166,60 @@ func unpinningOps(provider *forgetest.LocalGit, repo string) []forgetest.LocalGi
 	return ops
 }
 
+// toolResultContent returns the tool-result content the model was sent next
+// for one call id, and whether any such result reached it.
+func toolResultContent(log []modelRequest, callID string) (string, bool) {
+	for _, request := range log {
+		for _, message := range request.Messages {
+			if message.Role == "tool" && message.ToolCallID == callID {
+				return message.Content, true
+			}
+		}
+	}
+	return "", false
+}
+
 // assertToolResult asserts the transcript the model was sent next carries a
 // tool result for one call id containing wanted and excluding unwanted.
 func assertToolResult(t *testing.T, log []modelRequest, callID, wanted, unwanted string) {
 	t.Helper()
-	for _, request := range log {
-		for _, message := range request.Messages {
-			if message.Role != "tool" || message.ToolCallID != callID {
-				continue
-			}
-			if !strings.Contains(message.Content, wanted) {
-				t.Fatalf("tool result for %s = %q, want it to contain %q", callID, message.Content, wanted)
-			}
-			if unwanted != "" && strings.Contains(message.Content, unwanted) {
-				t.Fatalf("tool result for %s = %q, want no %q in a refusal", callID, message.Content, unwanted)
-			}
-			return
-		}
+	content, ok := toolResultContent(log, callID)
+	if !ok {
+		t.Fatalf("no tool result for %s reached the model: %v", callID, log)
 	}
-	t.Fatalf("no tool result for %s reached the model: %v", callID, log)
+	if !strings.Contains(content, wanted) {
+		t.Fatalf("tool result for %s = %q, want it to contain %q", callID, content, wanted)
+	}
+	if unwanted != "" && strings.Contains(content, unwanted) {
+		t.Fatalf("tool result for %s = %q, want no %q in a refusal", callID, content, unwanted)
+	}
+}
+
+// assertToolResultEquals asserts the tool result for one call id is exactly
+// want: the answer the route handed the seam, undecorated.
+func assertToolResultEquals(t *testing.T, log []modelRequest, callID, want string) {
+	t.Helper()
+	content, ok := toolResultContent(log, callID)
+	if !ok {
+		t.Fatalf("no tool result for %s reached the model: %v", callID, log)
+	}
+	if content != want {
+		t.Fatalf("tool result for %s = %q, want the provider's answer verbatim %q", callID, content, want)
+	}
+}
+
+// verbatimWorkItem is the exact answer the broker's forge-read route hands the
+// seam for one pinned work item: the provider's value JSON-encoded, the way
+// the route encodes it and the seam trims it.
+func verbatimWorkItem(t *testing.T, ctx context.Context, provider *forgetest.LocalGit, repo string, id int) string {
+	t.Helper()
+	item, err := provider.ReadWorkItem(ctx, forge.WorkItemRef{Repo: repo, ID: fmt.Sprint(id)})
+	if err != nil {
+		t.Fatalf("provider read of %s#%d: %v", repo, id, err)
+	}
+	encoded, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
 }
