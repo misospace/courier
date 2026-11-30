@@ -227,6 +227,17 @@ func secondsOf(d time.Duration) *int64 {
 	return &s
 }
 
+// secondsOfAge projects a pending run's phase age for a health surface,
+// omitting it when the run carries neither clock, so absence reads as absence
+// on every surface rather than as a literal zero age.
+func secondsOfAge(run *courierv1alpha1.CoderRun, opts Options) *int64 {
+	_, age, ok := phaseAgeEvidence(run, opts)
+	if !ok {
+		return nil
+	}
+	return secondsOf(age)
+}
+
 // parsePRNumber extracts a pull-request number from Status.PR, which carries
 // "number or URL". Nil when nothing parseable is present, so absence is
 // explicit rather than a silent zero.
@@ -1072,7 +1083,7 @@ func projectLane(name string, lane *courierv1alpha1.LaneProfile, allLanes []cour
 		}
 	}
 	if oldestPending != nil {
-		health.PendingOldestSeconds = secondsOf(phaseAge(oldestPending, opts))
+		health.PendingOldestSeconds = secondsOfAge(oldestPending, opts)
 	}
 	health.Saturated = health.Admitted >= concurrency
 
@@ -1191,7 +1202,7 @@ func ProjectSourceHealth(name string, runs []courierv1alpha1.CoderRun, opts Opti
 		}
 	}
 	if oldestPending != nil {
-		health.OldestPendingSeconds = secondsOf(phaseAge(oldestPending, opts))
+		health.OldestPendingSeconds = secondsOfAge(oldestPending, opts)
 	}
 	if lastSuccess != nil {
 		health.LastSuccessAt = lastSuccess.DeepCopy()
