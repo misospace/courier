@@ -566,10 +566,14 @@ func matchesRunsQuery(run *courierv1alpha1.CoderRun, query runsQuery, opts Optio
 		if !ok {
 			return false
 		}
-		if query.minPhaseAge >= 0 && age < time.Duration(query.minPhaseAge)*time.Second {
+		// Compare the same whole-second value the row displays (secondsOf), so a
+		// row showing phaseAgeSeconds=N is admitted by exactly the bounds that
+		// show it: a 10.5s row reads 10 and must satisfy Lte=10, not be excluded.
+		seconds := *secondsOf(age)
+		if query.minPhaseAge >= 0 && seconds < query.minPhaseAge {
 			return false
 		}
-		if query.maxPhaseAge >= 0 && age > time.Duration(query.maxPhaseAge)*time.Second {
+		if query.maxPhaseAge >= 0 && seconds > query.maxPhaseAge {
 			return false
 		}
 	}

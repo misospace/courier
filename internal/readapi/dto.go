@@ -261,10 +261,13 @@ type AttemptState struct {
 type CoordinatorPresence struct {
 	// Started states the coordinator container reached Running at least once.
 	Started bool `json:"started"`
-	// Availability is Healthy for a non-terminal run whose heartbeat is inside
-	// the staleness window, Stale for a non-terminal run whose heartbeat is
-	// past it, Unknown for a non-terminal run with no heartbeat recorded, and
-	// Empty for a terminal run, whose execution ended.
+	// Availability is Healthy for a run holding a coordinator pod (Claimed or
+	// Running) whose heartbeat is inside the staleness window, and Stale for one
+	// whose heartbeat is past it. It is Empty once execution ended — a terminal
+	// run, or Verifying (including CI park), where the executor has exited and a
+	// retained heartbeat is history, not current liveness. Everything else is
+	// Unknown: a pod-bearing phase with no heartbeat, a missing or zero stamp, or
+	// a phase with no execution evidence to tie a heartbeat to a live coordinator.
 	Availability Availability `json:"availability"`
 }
 

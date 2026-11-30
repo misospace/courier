@@ -354,7 +354,8 @@ func TestRowListDetailAgreement(t *testing.T) {
 }
 
 // TestRowCoordinatorPresence pins the durable-status coordinator view: it is
-// never a pod read, so it never claims Unavailable or Blocked.
+// never a pod read, so it never claims Unavailable or Blocked, and affirmative
+// liveness is reserved for phases that carry execution evidence.
 func TestRowCoordinatorPresence(t *testing.T) {
 	live := []struct {
 		name      string
@@ -378,6 +379,54 @@ func TestRowCoordinatorPresence(t *testing.T) {
 			}
 			if presence.Availability == AvailabilityUnavailable || presence.Availability == AvailabilityBlocked {
 				t.Errorf("Availability = %q: the row reads no pods, so it can never hold pod-level negative evidence", presence.Availability)
+			}
+		})
+	}
+
+	// A zero heartbeat stamp carries no time evidence, so it must read Unknown,
+	// not Stale: absence and staleness are different facts.
+	t.Run("zero-timestamp-heartbeat-is-unknown", func(t *testing.T) {
+		run := rowRun("presence", courierv1alpha1.PhaseRunning)
+		run.Status.Heartbeat = &courierv1alpha1.Heartbeat{At: metav1.Time{}}
+		if got := ProjectRunSummary(run, testOptions()).CoordinatorState.Availability; got != AvailabilityUnknown {
+			t.Errorf("Availability = %q, want Unknown: a zero stamp is no timestamp evidence, not a stale one", got)
+		}
+	})
+
+	// Verifying is the controller's normal post-exit phase (and CI park holds no
+	// coordinator pod), so a freshly retained heartbeat must never read Healthy.
+	for _, tc := range []struct {
+		name   string
+		phase  courierv1alpha1.Phase
+		ciPark bool
+	}{
+		{"verifying-post-exit", courierv1alpha1.PhaseVerifying, false},
+		{"verifying-ci-parked", courierv1alpha1.PhaseVerifying, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := rowRun("post-exit", tc.phase)
+			run.Status.StartedAt = ptrTime(metav1.NewTime(testNow.Add(-30 * time.Minute)))
+			run.Status.Heartbeat = &courierv1alpha1.Heartbeat{At: metav1.NewTime(testNow.Add(-time.Minute))}
+			if tc.ciPark {
+				run.Status.CIPark = &courierv1alpha1.CIParkState{ParkedAt: metav1.NewTime(testNow.Add(-5 * time.Minute))}
+			}
+			presence := ProjectRunSummary(run, testOptions()).CoordinatorState
+			if presence.Availability != AvailabilityEmpty {
+				t.Errorf("phase %s Availability = %q, want Empty: the executor exited and observeVerifying watches the forge, not coordinator liveness",
+					tc.phase, presence.Availability)
+			}
+		})
+	}
+
+	// Phases with no supported execution evidence stay Unknown even beside a
+	// fresh heartbeat: the phase cannot tie it to a live coordinator pod.
+	for _, phase := range []courierv1alpha1.Phase{courierv1alpha1.PhasePending, "", courierv1alpha1.Phase("Unreleased")} {
+		t.Run("no-execution-evidence-"+string(phase), func(t *testing.T) {
+			run := rowRun("no-evidence", phase)
+			run.Status.Heartbeat = &courierv1alpha1.Heartbeat{At: metav1.NewTime(testNow.Add(-time.Minute))}
+			if got := ProjectRunSummary(run, testOptions()).CoordinatorState.Availability; got != AvailabilityUnknown {
+				t.Errorf("phase %q Availability = %q, want Unknown: no supported execution evidence ties a heartbeat to a live coordinator",
+					phase, got)
 			}
 		})
 	}

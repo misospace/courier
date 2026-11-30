@@ -686,22 +686,29 @@ func projectHeartbeat(run *courierv1alpha1.CoderRun, opts Options) HeartbeatHeal
 }
 
 // projectCoordinatorPresence derives coordinator liveness from this object's
-// phase and heartbeat. It is never a pod read: the run list projects no pods,
-// so a non-terminal run with no heartbeat is Unknown rather than absent, and a
-// terminal run is Empty because its execution ended.
+// phase and heartbeat. It is never a pod read: the run list projects no pods.
+// A fresh heartbeat is affirmative liveness only in a phase that carries
+// execution evidence — a run holds a coordinator pod exactly while it consumes
+// an execution slot (Claimed, Running). Verifying is reached after the executor
+// exits and retains its heartbeat while observeVerifying watches the forge, and
+// a CI park holds no pod, so a historical heartbeat there is not current
+// liveness: the row says execution ended (Empty), not Healthy. Missing or zero
+// timestamp evidence stays Unknown, never Stale.
 func projectCoordinatorPresence(run *courierv1alpha1.CoderRun, heartbeat HeartbeatHealth) CoordinatorPresence {
 	presence := CoordinatorPresence{
 		Started:      run.Status.StartedAt != nil && !run.Status.StartedAt.Time.IsZero(),
 		Availability: AvailabilityUnknown,
 	}
 	switch {
-	case phaseIsTerminal(run.Status.Phase):
+	case phaseConsumesCapacity(run.Status.Phase):
+		switch heartbeat.Freshness {
+		case FreshnessFresh:
+			presence.Availability = AvailabilityHealthy
+		case FreshnessStale:
+			presence.Availability = AvailabilityStale
+		}
+	case phaseIsTerminal(run.Status.Phase), run.Status.Phase == courierv1alpha1.PhaseVerifying:
 		presence.Availability = AvailabilityEmpty
-	case !heartbeat.HasHeartbeat:
-	case heartbeat.Freshness == FreshnessFresh:
-		presence.Availability = AvailabilityHealthy
-	default:
-		presence.Availability = AvailabilityStale
 	}
 	return presence
 }

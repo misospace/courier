@@ -263,6 +263,38 @@ func TestFilterPhaseAgeInclusiveBoundary(t *testing.T) {
 	fltCheckWindow(t, handler, "?phaseAgeSecondsLte=44", []string{"edge-zero"})
 }
 
+// TestFilterPhaseAgeMatchesProjectedSeconds pins the filter to the whole-second
+// value the row displays, on a fractional age the HTTP surface cannot freeze.
+// A row reading phaseAgeSeconds=10 must sit inside Lte=10 and outside Lte=9:
+// the bound and the row beside it may never disagree (10.5s once read 10 yet was
+// excluded by Lte=10 when the filter compared the raw duration).
+func TestFilterPhaseAgeMatchesProjectedSeconds(t *testing.T) {
+	run := runFixture("fractional", "github-label", "fast", courierv1alpha1.PhaseRunning, testNow.Add(-10500*time.Millisecond))
+	summary := ProjectRunSummary(&run, testOptions())
+	if summary.PhaseAgeSeconds == nil || *summary.PhaseAgeSeconds != 10 {
+		t.Fatalf("projected phaseAgeSeconds = %v, want 10", summary.PhaseAgeSeconds)
+	}
+	base := runsQuery{minPhaseAge: -1, maxPhaseAge: -1}
+	for _, tc := range []struct {
+		gte, lte int64
+		want     bool
+	}{
+		{gte: -1, lte: 10, want: true},
+		{gte: -1, lte: 9, want: false},
+		{gte: 10, lte: -1, want: true},
+		{gte: 11, lte: -1, want: false},
+		{gte: 5, lte: 10, want: true},
+		{gte: 11, lte: 20, want: false},
+	} {
+		q := base
+		q.minPhaseAge, q.maxPhaseAge = tc.gte, tc.lte
+		if got := matchesRunsQuery(&run, q, testOptions()); got != tc.want {
+			t.Errorf("phaseAgeSecondsGte=%d lte=%d matched = %v, want %v (the row displays %d)",
+				tc.gte, tc.lte, got, tc.want, *summary.PhaseAgeSeconds)
+		}
+	}
+}
+
 func TestFilterComposesWithLaneSourcePhase(t *testing.T) {
 	handler := fltMixedFixture(t)
 
