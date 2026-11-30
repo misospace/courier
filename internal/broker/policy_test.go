@@ -498,6 +498,34 @@ func TestPublishAttemptedTipRefusesConfirmationWhenLiveBaseAdvanced(t *testing.T
 	}
 }
 
+// TestSnapshotForControlPreservesTheObservationClassification pins that the
+// snapshot render forwards a failed pinned-ref observation with its
+// classification intact: the wrapper may fix the message, but a transient
+// failure must stay retryable through it and a definite one must not become
+// retryable.
+func TestSnapshotForControlPreservesTheObservationClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		transient bool
+	}{
+		{"transient", transientForgeError{}, true},
+		{"definite", errors.New("provider refused the read"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := NewPolicyEngineWithSnapshotter(goodPolicy(ModeResolveIssue), failingServerObserver{err: tc.err}, &fakePusher{}, raceSnapshotter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.SnapshotForControl(context.Background()); err == nil {
+				t.Fatal("snapshot succeeded despite the injected observation failure")
+			} else if got := forge.IsTransientAvailability(err); got != tc.transient {
+				t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, tc.transient, err)
+			}
+		})
+	}
+}
+
 // TestAttemptedTipDoesNotAuthorizeForgeWrites pins that attempted evidence is
 // re-entry trust only: a pull-request create or metadata update — forge writes
 // that must rest on a publication whose postflight completed — is refused on an

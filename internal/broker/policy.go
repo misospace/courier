@@ -390,6 +390,10 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 		// evidence its own tip can have. Keeping it is what lets the retry the
 		// retryable answer enables confirm idempotently; a definite
 		// observation failure answers a definite denial and keeps nothing.
+		// Fail-closed by design: the confirmation cleared before the push is
+		// not restored, so an uncertain push costs a prior confirmed tip its
+		// re-entry evidence. Recovering it would need durable state this
+		// engine deliberately does not keep.
 		if forge.IsTransientAvailability(observeErr) {
 			e.attempted = req.ProposedOID
 		}
@@ -793,7 +797,7 @@ func (e *PolicyEngine) SnapshotForControl(ctx context.Context) (EngineSnapshot, 
 	for attempt := 0; attempt < snapshotRenderRounds; attempt++ {
 		base, work, _, err := e.observe(ctx)
 		if err != nil {
-			return EngineSnapshot{}, errors.New("publication denied: observe pinned refs for snapshot failed")
+			return EngineSnapshot{}, fmt.Errorf("publication denied: observe pinned refs for snapshot failed: %w", err)
 		}
 		if err = e.checkBase(base); err != nil {
 			return EngineSnapshot{}, err

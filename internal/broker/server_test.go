@@ -401,16 +401,149 @@ func TestValidImportTipAcceptsTheAttemptedTip(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := &Server{policy: engine}
-			if s.validImportTip(context.Background(), "new") {
-				t.Fatal("import admitted a tip no publication attempt of this run produced")
+			if ok, err := s.validImportTip(context.Background(), "new"); ok || err != nil {
+				t.Fatalf("import admitted a tip no publication attempt of this run produced (ok=%v err=%v)", ok, err)
 			}
 			engine.attempted = "new"
-			if !s.validImportTip(context.Background(), "new") {
-				t.Fatal("import refused the run's own attempted tip after an unobserved post-push failure")
+			if ok, err := s.validImportTip(context.Background(), "new"); !ok || err != nil {
+				t.Fatalf("import refused the run's own attempted tip after an unobserved post-push failure (ok=%v err=%v)", ok, err)
 			}
 			engine.attempted = "other"
-			if s.validImportTip(context.Background(), "new") {
-				t.Fatal("import admitted a tip another attempt belongs to")
+			if ok, err := s.validImportTip(context.Background(), "new"); ok || err != nil {
+				t.Fatalf("import admitted a tip another attempt belongs to (ok=%v err=%v)", ok, err)
+			}
+		})
+	}
+}
+
+// lateFailingImportObserver answers the first round of pinned reads like
+// importTestObserver and fails every read from failOn onward, so a route
+// test can fail only the serialized re-observation behind the import lock.
+type lateFailingImportObserver struct {
+	calls  int
+	failOn int
+	err    error
+}
+
+func (o *lateFailingImportObserver) Repository(_ context.Context, repo, ref string) (RepositoryState, error) {
+	o.calls++
+	if o.calls >= o.failOn {
+		return RepositoryState{}, o.err
+	}
+	return importTestObserver{}.Repository(context.Background(), repo, ref)
+}
+func (o *lateFailingImportObserver) PullRequest(context.Context, int) (PullRequestState, error) {
+	return PullRequestState{}, nil
+}
+func (o *lateFailingImportObserver) FindPullRequest(context.Context, string, string) ([]PullRequestState, error) {
+	return nil, nil
+}
+func (o *lateFailingImportObserver) CreatePullRequest(context.Context, CreatePullRequest) (int, error) {
+	return 0, nil
+}
+func (o *lateFailingImportObserver) UpdatePullRequest(context.Context, int, UpdatePullRequest) error {
+	return nil
+}
+
+func importServerForTest(t *testing.T, observer Observer) (*Server, *serverImporter) {
+	t.Helper()
+	cert, key := testTLSFiles(t)
+	engine, err := NewPolicyEngine(Policy{RunUID: "run-uid", Mode: ModeResolveIssue, Provider: "test", BaseRepo: "org/repo", BaseRef: "main", BaseOID: strings.Repeat("a", 40), WorkRepo: "org/repo", WorkRef: "courier/org/repo/issue-1", WorkInitiallyAbsent: true, SourceIssue: SourceIssue{Owner: "org", Name: "repo", Number: 1}}, observer, serverPusher{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	importer := &serverImporter{}
+	s, err := NewServer(ServerConfig{Policy: engine, Authenticator: &testAuthenticator{}, Importer: importer, ScratchDir: t.TempDir(), TLSCertFile: cert, TLSKeyFile: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, importer
+}
+
+func postImportBundle(t *testing.T, s *Server) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, PathImportBundle, strings.NewReader("pack bytes"))
+	req.Header.Set("Authorization", "Bearer valid-token")
+	req.Header.Set("X-Courier-Expected-Tip", "")
+	req.Header.Set("X-Courier-Proposed-OID", strings.Repeat("b", 40))
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	return w
+}
+
+// TestImportRouteAnswersTransientTipObservation503 pins the classification at
+// both import tip checks — the pre-import check and the serialized
+// re-observation behind the import lock: a transient failure means the world
+// was never observed and answers the retryable 503 every publication route
+// gives, while a definite observation failure stays the definite
+// "import denied". The worker bundle reaches the importer in neither case.
+func TestImportRouteAnswersTransientTipObservation503(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"transient", transientForgeError{}, http.StatusServiceUnavailable},
+		{"definite", errMissing, http.StatusUnprocessableEntity},
+	} {
+		t.Run("first check "+tc.name, func(t *testing.T) {
+			s, importer := importServerForTest(t, failingServerObserver{err: tc.err})
+			w := postImportBundle(t, s)
+			if w.Code != tc.want || importer.calls != 0 {
+				t.Fatalf("status = %d body %q importer calls = %d, want %d and no import", w.Code, w.Body.String(), importer.calls, tc.want)
+			}
+			wantBody := "import denied"
+			if tc.want == http.StatusServiceUnavailable {
+				wantBody = "operation is temporarily unavailable"
+			}
+			if got := strings.TrimSpace(w.Body.String()); got != wantBody {
+				t.Fatalf("body = %q, want %q", got, wantBody)
+			}
+		})
+		t.Run("serialized re-check "+tc.name, func(t *testing.T) {
+			s, importer := importServerForTest(t, &lateFailingImportObserver{failOn: 3, err: tc.err})
+			w := postImportBundle(t, s)
+			if w.Code != tc.want || importer.calls != 0 {
+				t.Fatalf("status = %d body %q importer calls = %d, want %d and no import", w.Code, w.Body.String(), importer.calls, tc.want)
+			}
+		})
+	}
+}
+
+// TestSnapshotRouteAnswersTransientObservation503 pins the seed-snapshot read
+// on the publication retry path: a transient pinned-ref observation stays the
+// retryable availability answer the harness retries, never the 422 that
+// stops reconciliation as a broker-stated denial, while a definite
+// observation failure keeps the denial. The race sentinel's own retry answer
+// is pinned by TestServerSnapshotRaceReturns503.
+func TestSnapshotRouteAnswersTransientObservation503(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"transient", transientForgeError{}, http.StatusServiceUnavailable},
+		{"definite", errMissing, http.StatusUnprocessableEntity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cert, key := testTLSFiles(t)
+			engine, err := NewPolicyEngineWithSnapshotter(Policy{RunUID: "run-uid", Mode: ModeResolveIssue, Provider: "test", BaseRepo: "org/repo", BaseRef: "main", BaseOID: strings.Repeat("a", 40), WorkRepo: "org/repo", WorkRef: "courier/org/repo/issue-1", WorkInitiallyAbsent: true, SourceIssue: SourceIssue{Owner: "org", Name: "repo", Number: 1}}, failingServerObserver{err: tc.err}, serverPusher{}, raceSnapshotter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewServer(ServerConfig{Policy: engine, Authenticator: &testAuthenticator{}, Snapshot: engine, TLSCertFile: cert, TLSKeyFile: key})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, PathSnapshot, nil)
+			req.Header.Set("Authorization", "Bearer valid-token")
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("status = %d body %q, want %d", w.Code, w.Body.String(), tc.want)
+			}
+			if tc.want == http.StatusServiceUnavailable && strings.TrimSpace(w.Body.String()) != "operation is temporarily unavailable" {
+				t.Fatalf("503 body = %q, want the retryable answer", w.Body.String())
 			}
 		})
 	}
