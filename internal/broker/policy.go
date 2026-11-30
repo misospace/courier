@@ -350,7 +350,7 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 	base, work, pr, observeErr := e.observe(ctx)
 	if observeErr != nil {
 		e.confirmed = ""
-		return PublicationResult{}, errors.New("post-push observation failed; publication outcome is unconfirmed")
+		return PublicationResult{}, &providerFailure{message: "post-push observation failed; publication outcome is unconfirmed", cause: observeErr}
 	}
 	if err = e.checkBase(base); err != nil {
 		e.confirmed = ""
@@ -393,17 +393,17 @@ func (e *PolicyEngine) observe(ctx context.Context) (RepositoryState, Repository
 	p := e.policy
 	base, err := e.observer.Repository(ctx, p.BaseRepo, p.BaseRef)
 	if err != nil {
-		return RepositoryState{}, RepositoryState{}, nil, errors.New("observe pinned base failed")
+		return RepositoryState{}, RepositoryState{}, nil, &providerFailure{message: "observe pinned base failed", cause: err}
 	}
 	work, err := e.observer.Repository(ctx, p.WorkRepo, p.WorkRef)
 	if err != nil {
-		return RepositoryState{}, RepositoryState{}, nil, errors.New("observe pinned work ref failed")
+		return RepositoryState{}, RepositoryState{}, nil, &providerFailure{message: "observe pinned work ref failed", cause: err}
 	}
 	var pr *PullRequestState
 	if p.Mode == ModeFixPR {
 		observed, err := e.observer.PullRequest(ctx, p.PRNumber)
 		if err != nil {
-			return RepositoryState{}, RepositoryState{}, nil, errors.New("observe pinned pull request failed")
+			return RepositoryState{}, RepositoryState{}, nil, &providerFailure{message: "observe pinned pull request failed", cause: err}
 		}
 		pr = &observed
 	}
@@ -540,7 +540,7 @@ func (e *PolicyEngine) CreatePullRequest(ctx context.Context, oid, title, body s
 	}
 	pulls, err := e.observer.FindPullRequest(ctx, p.WorkRepo, p.WorkRef)
 	if err != nil {
-		return PullRequestState{}, nil, errors.New("check existing pull request failed")
+		return PullRequestState{}, nil, &providerFailure{message: "check existing pull request failed", cause: err}
 	}
 	existing := pullsForPinnedHead(p, pulls)
 	if len(existing) > 1 {
@@ -574,21 +574,27 @@ func (e *PolicyEngine) CreatePullRequest(ctx context.Context, oid, title, body s
 	}
 	number, err := e.observer.CreatePullRequest(ctx, CreatePullRequest{BaseRepo: p.BaseRepo, BaseRef: p.BaseRef, HeadRepo: p.WorkRepo, HeadRef: p.WorkRef, Title: title, Body: body, Draft: draft})
 	if err != nil {
-		return PullRequestState{}, nil, errors.New("create pull request failed")
+		return PullRequestState{}, nil, &providerFailure{message: "create pull request failed", cause: err}
 	}
 	if number <= 0 {
 		return PullRequestState{}, nil, errors.New("publication denied: provider returned invalid pull request number")
 	}
 	created, err := e.observer.PullRequest(ctx, number)
 	if err != nil {
-		return PullRequestState{}, nil, errors.New("verify created pull request failed")
+		return PullRequestState{}, nil, &providerFailure{message: "verify created pull request failed", cause: err}
 	}
 	liveBase, err := e.observer.Repository(ctx, p.BaseRepo, p.BaseRef)
-	if err != nil || e.checkBase(liveBase) != nil {
+	if err != nil {
+		return PullRequestState{}, nil, &providerFailure{message: "publication denied: pinned base changed while creating pull request", cause: err}
+	}
+	if e.checkBase(liveBase) != nil {
 		return PullRequestState{}, nil, errors.New("publication denied: pinned base changed while creating pull request")
 	}
 	liveWork, err := e.observer.Repository(ctx, p.WorkRepo, p.WorkRef)
-	if err != nil || e.checkDestination(liveWork) != nil || !liveWork.Exists || liveWork.OID != oid {
+	if err != nil {
+		return PullRequestState{}, nil, &providerFailure{message: "publication denied: pinned work tip changed while creating pull request", cause: err}
+	}
+	if e.checkDestination(liveWork) != nil || !liveWork.Exists || liveWork.OID != oid {
 		return PullRequestState{}, nil, errors.New("publication denied: pinned work tip changed while creating pull request")
 	}
 	if !matchesPR(p, created, oid) {
@@ -598,7 +604,7 @@ func (e *PolicyEngine) CreatePullRequest(ctx context.Context, oid, title, body s
 	// PR is created concurrently. Confirm the complete pinned head list again.
 	pulls, err = e.observer.FindPullRequest(ctx, p.WorkRepo, p.WorkRef)
 	if err != nil {
-		return PullRequestState{}, nil, errors.New("recheck pull requests after create failed")
+		return PullRequestState{}, nil, &providerFailure{message: "recheck pull requests after create failed", cause: err}
 	}
 	found := false
 	for _, candidate := range pullsForPinnedHead(p, pulls) {
@@ -676,7 +682,7 @@ func (e *PolicyEngine) UpdateFixPR(ctx context.Context, update UpdatePullRequest
 		return err
 	}
 	if err = e.observer.UpdatePullRequest(ctx, p.PRNumber, update); err != nil {
-		return errors.New("update pinned pull request failed")
+		return &providerFailure{message: "update pinned pull request failed", cause: err}
 	}
 	liveBase, live, livePR, err := e.observe(ctx)
 	if err != nil {

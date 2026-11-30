@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/misospace/courier/internal/forge"
 	couriergit "github.com/misospace/courier/internal/git"
 )
 
@@ -470,11 +471,19 @@ func decodeJSONBody(r *http.Request, target any) error {
 	return nil
 }
 
+// respond answers one publication-route result or failure. A transient
+// provider failure means the world was never observed: the answer is the same
+// retryable 503 the forge-read route gives, so the harness retries instead of
+// reading a broker-stated denial. Every other failure is the definite 422.
 func respond(w http.ResponseWriter, value any, err error) {
 	if err != nil {
 		var cerr *CriteriaError
 		if errors.As(err, &cerr) {
 			respondCriteriaViolation(w, cerr)
+			return
+		}
+		if forge.IsTransientAvailability(err) {
+			http.Error(w, "operation is temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		http.Error(w, "operation denied", http.StatusUnprocessableEntity)

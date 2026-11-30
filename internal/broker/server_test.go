@@ -318,6 +318,73 @@ func TestBearerAcceptedForSemanticRoute(t *testing.T) {
 	}
 }
 
+// failingServerObserver fails every pinned world observation with the
+// injected error, so a route test sees exactly what an observer returns to
+// the engine.
+type failingServerObserver struct {
+	err error
+}
+
+func (f failingServerObserver) Repository(context.Context, string, string) (RepositoryState, error) {
+	return RepositoryState{}, f.err
+}
+func (failingServerObserver) PullRequest(context.Context, int) (PullRequestState, error) {
+	return PullRequestState{}, nil
+}
+func (failingServerObserver) FindPullRequest(context.Context, string, string) ([]PullRequestState, error) {
+	return nil, nil
+}
+func (failingServerObserver) CreatePullRequest(context.Context, CreatePullRequest) (int, error) {
+	return 0, nil
+}
+func (failingServerObserver) UpdatePullRequest(context.Context, int, UpdatePullRequest) error {
+	return nil
+}
+
+// TestServerPublicationAnswersRetryableForTransientFailure pins the route
+// boundary of the publication classification: a transient provider failure
+// behind the policy engine is answered 503 so the harness retries, while a
+// definite observer failure keeps the bare 422 denial.
+func TestServerPublicationAnswersRetryableForTransientFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"transient provider failure", transientForgeError{}, http.StatusServiceUnavailable},
+		{"definite provider failure", errMissing, http.StatusUnprocessableEntity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cert, key := testTLSFiles(t)
+			engine, err := NewPolicyEngine(Policy{RunUID: "run-uid", Mode: ModeResolveIssue, Provider: "test", BaseRepo: "org/repo", BaseRef: "main", BaseOID: strings.Repeat("a", 40), WorkRepo: "org/repo", WorkRef: "courier/org/repo/issue-1", WorkInitiallyAbsent: true, SourceIssue: SourceIssue{Owner: "org", Name: "repo", Number: 1}}, failingServerObserver{err: tc.err}, serverPusher{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewServer(ServerConfig{Policy: engine, Authenticator: &testAuthenticator{}, TLSCertFile: cert, TLSKeyFile: key})
+			if err != nil {
+				t.Fatal(err)
+			}
+			post := func(path, body string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest("POST", path, strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer valid-token")
+				w := httptest.NewRecorder()
+				s.Handler().ServeHTTP(w, req)
+				return w
+			}
+			if w := post(PathPublish, `{"expectedWorkOID":"","proposedOID":"`+strings.Repeat("b", 40)+`"}`); w.Code != tc.want {
+				t.Fatalf("publish status = %d body %q, want %d", w.Code, w.Body.String(), tc.want)
+			}
+			w := post(PathCreatePR, `{"oid":"`+strings.Repeat("b", 40)+`","title":"t","body":"Closes org/repo#1","draft":false}`)
+			if w.Code != tc.want {
+				t.Fatalf("create status = %d body %q, want %d", w.Code, w.Body.String(), tc.want)
+			}
+			if tc.want == http.StatusServiceUnavailable && strings.TrimSpace(w.Body.String()) != "operation is temporarily unavailable" {
+				t.Fatalf("503 body = %q, want the retryable answer", w.Body.String())
+			}
+		})
+	}
+}
+
 func testTLSFiles(t *testing.T) (string, string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
