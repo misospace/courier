@@ -159,6 +159,10 @@ type fixtureA struct {
 	gitBroker *couriergit.Broker
 	// publisher is the trusted publication seam the coordinator drives.
 	publisher *fixturePublisher
+	// forge is the model-facing forge seam the coordinator wires when a
+	// fixture drives broker-routed forge reads; nil leaves the tool
+	// unwired, as it is for every fixture that does not.
+	forge harness.ForgeOps
 	// workerURL is the worker double's listener.
 	workerURL string
 
@@ -820,6 +824,9 @@ func (f *fixtureA) runControl(t *testing.T, ctx context.Context) {
 // capability report.
 func (f *fixtureA) startBrokerServer(t *testing.T, authenticator broker.RequestAuthenticator, importer broker.BundleImporter) *httptest.Server {
 	t.Helper()
+	if f.adapter == nil {
+		t.Fatal("startBrokerServer needs buildPublication first: the broker serves /v1/forge/call from the forge adapter")
+	}
 	scratch := filepath.Join(f.git.Root, "broker-scratch")
 	if err := os.MkdirAll(scratch, 0o700); err != nil {
 		t.Fatal(err)
@@ -840,6 +847,7 @@ func (f *fixtureA) startBrokerServer(t *testing.T, authenticator broker.RequestA
 		TLSCertFile:   certFile,
 		TLSKeyFile:    keyFile,
 		Capabilities:  fixtureCapabilities{provider: f.provider, endpoint: f.git.Bare},
+		ForgeReader:   f.adapter,
 	})
 	if err != nil {
 		t.Fatalf("broker server: %v", err)

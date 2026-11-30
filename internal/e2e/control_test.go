@@ -261,6 +261,7 @@ func (f *fixtureA) newCoordinator(t *testing.T, gateway *harness.Gateway, delega
 		Publisher: publisher,
 		Activity:  reporter,
 		Status:    reporter,
+		Forge:     f.forge,
 	})
 	if err != nil {
 		t.Fatalf("coordinator: %v", err)

@@ -198,6 +198,20 @@ type modelRequest struct {
 	Model string
 	// Tools names the tools the request offered.
 	Tools []string
+	// Messages is the transcript the request carried, in order, so a
+	// fixture can read back what the harness actually sent the model —
+	// including the tool results the earned turns produced.
+	Messages []modelMessage
+}
+
+// modelMessage is one transcript message as the gateway received it.
+type modelMessage struct {
+	// Role is the wire role: system, user, assistant, or tool.
+	Role string
+	// Content is the message body.
+	Content string
+	// ToolCallID links a tool result to the call it answers.
+	ToolCallID string
 }
 
 // modelFault is one scripted failure answer: the non-2xx response a provider
@@ -302,6 +316,11 @@ func (m *scriptedModel) serveChat(w http.ResponseWriter, r *http.Request) {
 				Name string `json:"name"`
 			} `json:"function"`
 		} `json:"tools"`
+		Messages []struct {
+			Role       string `json:"role"`
+			Content    string `json:"content"`
+			ToolCallID string `json:"tool_call_id"`
+		} `json:"messages"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		http.Error(w, "unreadable request", http.StatusBadRequest)
@@ -311,8 +330,12 @@ func (m *scriptedModel) serveChat(w http.ResponseWriter, r *http.Request) {
 	for _, tool := range request.Tools {
 		names = append(names, tool.Function.Name)
 	}
+	messages := make([]modelMessage, 0, len(request.Messages))
+	for _, message := range request.Messages {
+		messages = append(messages, modelMessage{Role: message.Role, Content: message.Content, ToolCallID: message.ToolCallID})
+	}
 	m.mu.Lock()
-	m.seen = append(m.seen, modelRequest{Model: request.Model, Tools: names})
+	m.seen = append(m.seen, modelRequest{Model: request.Model, Tools: names, Messages: messages})
 	if len(m.script) == 0 {
 		m.exceeded++
 		m.mu.Unlock()
