@@ -608,6 +608,115 @@ func TestEnsureInstallationTokenCreateRace(t *testing.T) {
 	}
 }
 
+func staticCredentialsSecret(run *courier.CoderRun, raw []byte, ownerRefs ...metav1.OwnerReference) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: run.Namespace, Name: topology.CredentialsSecretName(run.Name),
+			OwnerReferences: ownerRefs,
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{topology.CredKeyForgeAPIToken: raw},
+	}
+}
+
+func TestEnsureCredentialsCopyRejectsForeignStaticSecret(t *testing.T) {
+	run := secureRun("static-foreign")
+	registration, err := secureRegistry().Select(run.Spec.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Status.PublicationPolicy = installationPolicy(run, registration, "Acme/Widgets", "Acme/Widgets")
+	// A same-named Secret with no controller reference proves nothing about the
+	// run that wrote it: the static branch must fail closed, never read it as
+	// this run's credential and never overwrite it.
+	foreign := staticCredentialsSecret(run, []byte("someone-elses-token"))
+	control, c := secureControl(t, run, foreign)
+
+	err = control.ensureCredentialsCopy(context.Background(), run)
+	permanent := (*SecureNeedsHumanError)(nil)
+	if !errors.As(err, &permanent) || permanent.Reason != "StaticCredentialOwnership" {
+		t.Fatalf("foreign static Secret err = %v, want needs-human StaticCredentialOwnership", err)
+	}
+	if secret := readInstallationSecret(t, c, run); string(secret.Data[topology.CredKeyForgeAPIToken]) != "someone-elses-token" {
+		t.Fatalf("foreign static Secret data was modified: %s", secret.Data[topology.CredKeyForgeAPIToken])
+	}
+}
+
+func TestEnsureCredentialsCopyRejectsStaleRunStaticOwnerRef(t *testing.T) {
+	run := secureRun("static-stale-owner")
+	registration, err := secureRegistry().Select(run.Spec.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Status.PublicationPolicy = installationPolicy(run, registration, "Acme/Widgets", "Acme/Widgets")
+	// A Secret controlled by a previous run incarnation is foreign to this UID.
+	stale := staticCredentialsSecret(run, []byte("prior-run-token"), controllerOwnerRef(run.Name, types.UID("uid-a-previous-run")))
+	control, c := secureControl(t, run, stale)
+
+	err = control.ensureCredentialsCopy(context.Background(), run)
+	permanent := (*SecureNeedsHumanError)(nil)
+	if !errors.As(err, &permanent) || permanent.Reason != "StaticCredentialOwnership" {
+		t.Fatalf("stale ownerRef static Secret err = %v, want needs-human StaticCredentialOwnership", err)
+	}
+	if secret := readInstallationSecret(t, c, run); string(secret.Data[topology.CredKeyForgeAPIToken]) != "prior-run-token" {
+		t.Fatalf("stale-owner static Secret data was modified: %s", secret.Data[topology.CredKeyForgeAPIToken])
+	}
+}
+
+func TestEnsureCredentialsCopyStaticCreateRaceRejectsForeignWinner(t *testing.T) {
+	run := secureRun("static-create-race")
+	registration, err := secureRegistry().Select(run.Spec.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Status.PublicationPolicy = installationPolicy(run, registration, "Acme/Widgets", "Acme/Widgets")
+	// The source Secret lets the copy resolve so the flow reaches Create. The
+	// winner under the run's deterministic name is foreign: no controller
+	// reference, so settling the race by trusting the name is the bug.
+	winner := staticCredentialsSecret(run, []byte("winner-foreign"))
+	source := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "courier-system", Name: "forge-creds"},
+		Data:       map[string][]byte{"token": []byte("source-token")},
+	}
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{courier.AddToScheme, corev1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secretName := topology.CredentialsSecretName(run.Name)
+	firstGet := true
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(winner, source).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if key.Name == secretName && key.Namespace == run.Namespace && firstGet {
+					firstGet = false
+					return apierrors.NewNotFound(corev1.Resource("secrets"), key.Name)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	control := &SecureControl{
+		Client:    c,
+		APIReader: c,
+		Config: SecureConfig{
+			RunNamespace:      secureTestNamespace,
+			Registry:          secureRegistry(),
+			OperatorNamespace: "courier-system",
+		},
+	}
+
+	err = control.ensureCredentialsCopy(context.Background(), run)
+	permanent := (*SecureNeedsHumanError)(nil)
+	if !errors.As(err, &permanent) || permanent.Reason != "StaticCredentialOwnership" {
+		t.Fatalf("static create-race foreign winner err = %v, want needs-human StaticCredentialOwnership", err)
+	}
+	secret := readInstallationSecret(t, c, run)
+	if string(secret.Data[topology.CredKeyForgeAPIToken]) != "winner-foreign" {
+		t.Fatalf("foreign create-race winner data was modified: %s", secret.Data[topology.CredKeyForgeAPIToken])
+	}
+}
+
 func TestInstallationTokenOwnerMismatchAndStaticRegression(t *testing.T) {
 	run := secureRun("installation-owner-mismatch")
 	registration, err := secureRegistry().Select(run.Spec.Repo)
