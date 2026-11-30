@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/misospace/courier/internal/forge"
 )
 
 type fakeObserver struct {
@@ -50,6 +52,7 @@ type fakePusher struct {
 	ancestorSeq                      []bool
 	ancestorCalls                    int
 	pushErr                          error
+	pushes                           int
 	pushedRepo, pushedRef, pushedOID string
 	afterPush                        func()
 }
@@ -66,6 +69,7 @@ func (f *fakePusher) IsAncestor(_ context.Context, _, ancestor, descendant strin
 	return f.ancestor, nil
 }
 func (f *fakePusher) Push(_ context.Context, repo, ref, oid string) error {
+	f.pushes++
 	f.pushedRepo, f.pushedRef, f.pushedOID = repo, ref, oid
 	if f.afterPush != nil {
 		f.afterPush()
@@ -364,6 +368,97 @@ func TestPublishRejectsUncertainPushWithoutExactLiveOID(t *testing.T) {
 		t.Fatal("accepted unconfirmed head")
 	}
 }
+
+// postPushFailureObserver fails every world observation once the run's push has
+// landed, so a test injects exactly the mandatory post-push failure.
+type postPushFailureObserver struct {
+	*fakeObserver
+	pushed bool
+	fail   error
+}
+
+func (o *postPushFailureObserver) Repository(ctx context.Context, repo, ref string) (RepositoryState, error) {
+	if o.pushed && o.fail != nil {
+		return RepositoryState{}, o.fail
+	}
+	return o.fakeObserver.Repository(ctx, repo, ref)
+}
+
+func (o *postPushFailureObserver) PullRequest(ctx context.Context, number int) (PullRequestState, error) {
+	if o.pushed && o.fail != nil {
+		return PullRequestState{}, o.fail
+	}
+	return o.fakeObserver.PullRequest(ctx, number)
+}
+
+// TestPublishPostPushObservationFailureGatesTheRetryEvidence pins what the
+// retryable answer of a failed post-push observation must leave behind. When the
+// world was never observed, the push attempt is the only evidence its own tip
+// can have, so the retry the retryable answer enables confirms idempotently and
+// pushes nothing again. A definite observation failure is a definite denial and
+// keeps no evidence, so the same retry stays refused.
+func TestPublishPostPushObservationFailureGatesTheRetryEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		transient bool
+	}{
+		{"transient", transientForgeError{}, true},
+		{"definite", errors.New("provider refused the read"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			world := goodObserver(ModeFixPR)
+			o := &postPushFailureObserver{fakeObserver: world, fail: tc.err}
+			w := &fakePusher{ancestor: true}
+			e, err := NewPolicyEngine(goodPolicy(ModeFixPR), o, w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.afterPush = func() {
+				world.work.OID, world.pr.HeadOID, o.pushed = "new", "new", true
+			}
+			_, err = e.Publish(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+			if err == nil {
+				t.Fatal("the injected post-push observation failure did not fail publication")
+			}
+			if got := forge.IsTransientAvailability(err); got != tc.transient {
+				t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, tc.transient, err)
+			}
+			if e.confirmed != "" {
+				t.Fatalf("failed postflight left in-process confirmation: %q", e.confirmed)
+			}
+			wantAttempted := ""
+			if tc.transient {
+				wantAttempted = "new"
+			}
+			if e.attempted != wantAttempted {
+				t.Fatalf("attempted tip = %q, want %q", e.attempted, wantAttempted)
+			}
+
+			o.fail = nil
+			got, err := e.Publish(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "new", ProposedOID: "new"})
+			if !tc.transient {
+				if err == nil || !strings.Contains(err.Error(), "not an admitted or previously confirmed") {
+					t.Fatalf("definite observation failure left retry evidence: err = %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("retry after transient post-push observation failure denied: %v", err)
+			}
+			if got.OID != "new" || !got.AlreadyPublished {
+				t.Fatalf("retry did not confirm idempotently: %#v", got)
+			}
+			if w.pushes != 1 {
+				t.Fatalf("pushes = %d, want the retry to push nothing again", w.pushes)
+			}
+			if e.confirmed != "new" || e.attempted != "" {
+				t.Fatalf("confirmation = %q attempted = %q, want the observed confirmation to replace the attempt", e.confirmed, e.attempted)
+			}
+		})
+	}
+}
+
 func TestUpdateFixPRGuardsPinnedIdentity(t *testing.T) {
 	o := goodObserver(ModeFixPR)
 	e := engine(t, goodPolicy(ModeFixPR), o, &fakePusher{})

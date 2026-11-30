@@ -385,6 +385,37 @@ func TestServerPublicationAnswersRetryableForTransientFailure(t *testing.T) {
 	}
 }
 
+// TestValidImportTipAcceptsTheAttemptedTip pins the other half of the retry a
+// retryable post-push observation answer enables: the harness re-observes the
+// landed tip and re-imports against it, so the engine must still vouch for the
+// tip whose push it issued while the world was unobservable. The resolve-issue
+// case is the one where the tip comparison itself decides; the fix-pr case is
+// gated by the pinned-pull-request check on the way to it.
+func TestValidImportTipAcceptsTheAttemptedTip(t *testing.T) {
+	for _, mode := range []Mode{ModeResolveIssue, ModeFixPR} {
+		t.Run(string(mode), func(t *testing.T) {
+			world := goodObserver(mode)
+			world.work.OID, world.pr.HeadOID = "new", "new"
+			engine, err := NewPolicyEngine(goodPolicy(mode), world, &fakePusher{ancestor: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &Server{policy: engine}
+			if s.validImportTip(context.Background(), "new") {
+				t.Fatal("import admitted a tip no publication attempt of this run produced")
+			}
+			engine.attempted = "new"
+			if !s.validImportTip(context.Background(), "new") {
+				t.Fatal("import refused the run's own attempted tip after an unobserved post-push failure")
+			}
+			engine.attempted = "other"
+			if s.validImportTip(context.Background(), "new") {
+				t.Fatal("import admitted a tip another attempt belongs to")
+			}
+		})
+	}
+}
+
 func testTLSFiles(t *testing.T) (string, string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

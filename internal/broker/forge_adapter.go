@@ -215,14 +215,14 @@ func (a *ForgeAdapter) readPullRequest(ctx context.Context, number int) (PullReq
 	// Resolve both identities afresh; same-name substitutions are not accepted.
 	actualBase, err := a.policy.ResolveRepository(ctx, pr.BaseRepo)
 	if err != nil {
-		return PullRequestState{}, &providerFailure{message: "forge adapter: pull request base identity mismatch", cause: err}
+		return PullRequestState{}, &providerFailure{message: "forge adapter: pull request base repository resolution failed", cause: err}
 	}
 	if actualBase.ID == "" || actualBase.ID != base.ID || actualBase.Canonical != base.Canonical {
 		return PullRequestState{}, errors.New("forge adapter: pull request base identity mismatch")
 	}
 	actualHead, err := a.policy.ResolveRepository(ctx, pr.HeadRepo)
 	if err != nil {
-		return PullRequestState{}, &providerFailure{message: "forge adapter: pull request head identity mismatch", cause: err}
+		return PullRequestState{}, &providerFailure{message: "forge adapter: pull request head repository resolution failed", cause: err}
 	}
 	if actualHead.ID == "" || actualHead.ID != work.ID || actualHead.Canonical != work.Canonical {
 		return PullRequestState{}, errors.New("forge adapter: pull request head identity mismatch")

@@ -353,7 +353,7 @@ func (s *Server) validImportTip(ctx context.Context, expected string) bool {
 	if !work.Exists || work.OID != expected {
 		return false
 	}
-	return expected == p.WorkAnchorOID || expected == p.HeadAnchorOID || expected == s.policy.confirmed
+	return expected == p.WorkAnchorOID || expected == p.HeadAnchorOID || expected == s.policy.runTip()
 }
 
 // snapshotForControl serves the seed snapshot: the live observed tips in

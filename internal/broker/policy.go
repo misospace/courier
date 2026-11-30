@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/misospace/courier/internal/forge"
 )
 
 // Mode identifies the trusted admission path that resolved a publication policy.
@@ -138,6 +140,24 @@ type PolicyEngine struct {
 	// confirmed is the single exact tip confirmed by this process. It is not
 	// durable evidence: after restart, only the admission anchor is trusted.
 	confirmed string
+	// attempted is the exact tip whose push this process issued when the
+	// mandatory post-push observation failed transiently. The attempt was fully
+	// preflighted, so it proves run ownership of that one tip without claiming
+	// the world was observed: every consumer still requires the tip to be live
+	// on the pinned ref. It is what lets the retry the retryable answer enables
+	// confirm idempotently instead of landing on a definite denial. At most one
+	// of confirmed and attempted is set.
+	attempted string
+}
+
+// runTip is the exact tip this process may vouch for as its own publication:
+// the last observed confirmation, or the tip pushed under an unobserved
+// post-push failure. Callers must hold e.mu.
+func (e *PolicyEngine) runTip() string {
+	if e.attempted != "" {
+		return e.attempted
+	}
+	return e.confirmed
 }
 
 // NewPolicyEngine fails closed when any required provider capability is absent.
@@ -290,19 +310,20 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 	}
 
 	if work.Exists {
-		confirmed := e.confirmed == work.OID
+		trusted := e.runTip() == work.OID
 		anchor := p.WorkAnchorOID
 		if p.Mode == ModeFixPR {
 			anchor = p.HeadAnchorOID
 		}
-		if !confirmed && work.OID != anchor {
+		if !trusted && work.OID != anchor {
 			return PublicationResult{}, errors.New("publication denied: live work tip is not an admitted or previously confirmed run tip")
 		}
 	}
 	if work.Exists && work.OID == req.ProposedOID {
 		// A live OID alone cannot establish run ownership after a restart. Only
-		// this process's post-push confirmation may make it idempotent.
-		if e.confirmed != work.OID {
+		// this process's own publication attempt — an observed confirmation, or
+		// a push the post-push observation could not see — may make it idempotent.
+		if e.runTip() != work.OID {
 			return PublicationResult{}, errors.New("publication denied: exact live proposal lacks trusted run evidence")
 		}
 		if pr != nil && pr.HeadOID != work.OID {
@@ -311,7 +332,7 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 		if !p.WorkInitiallyAbsent && work.OID == p.WorkAnchorOID {
 			return PublicationResult{}, errors.New("publication denied: proposed OID is the admitted anchor, not a new publication")
 		}
-		e.confirmed = work.OID
+		e.confirmed, e.attempted = work.OID, ""
 		return PublicationResult{OID: req.ProposedOID, AlreadyPublished: true}, nil
 	}
 	if req.ExpectedWorkOID == "" {
@@ -344,12 +365,18 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 
 	// A failed postflight must not leave an older in-process confirmation usable
 	// as evidence for the newly observed world.
-	e.confirmed = ""
+	e.confirmed, e.attempted = "", ""
 	pushErr := e.pusher.Push(ctx, p.WorkRepo, p.WorkRef, req.ProposedOID)
 	// Re-read everything whether push returned success, failure, or uncertainty.
 	base, work, pr, observeErr := e.observe(ctx)
 	if observeErr != nil {
-		e.confirmed = ""
+		// Nothing of the world was observed, so this attempt is the only
+		// evidence its own tip can have. Keeping it is what lets the retry the
+		// retryable answer enables confirm idempotently; a definite
+		// observation failure answers a definite denial and keeps nothing.
+		if forge.IsTransientAvailability(observeErr) {
+			e.attempted = req.ProposedOID
+		}
 		return PublicationResult{}, &providerFailure{message: "post-push observation failed; publication outcome is unconfirmed", cause: observeErr}
 	}
 	if err = e.checkBase(base); err != nil {
@@ -457,7 +484,7 @@ func (e *PolicyEngine) checkPR(pr *PullRequestState, workOID, trustedTip string)
 	if workOID == "" || pr.HeadOID != workOID {
 		return errors.New("publication denied: pull request head differs from exact live work tip")
 	}
-	if e.confirmed != pr.HeadOID && trustedTip != pr.HeadOID && pr.HeadOID != p.HeadAnchorOID {
+	if e.runTip() != pr.HeadOID && trustedTip != pr.HeadOID && pr.HeadOID != p.HeadAnchorOID {
 		return errors.New("publication denied: pull request head is not an admitted or previously confirmed run tip")
 	}
 	return nil
@@ -569,7 +596,7 @@ func (e *PolicyEngine) CreatePullRequest(ctx context.Context, oid, title, body s
 		}
 		return existing[0], nil, nil
 	}
-	if e.confirmed != oid && oid != p.WorkAnchorOID {
+	if e.runTip() != oid && oid != p.WorkAnchorOID {
 		return PullRequestState{}, nil, errors.New("publication denied: pull request head is not an admitted or previously confirmed run tip")
 	}
 	number, err := e.observer.CreatePullRequest(ctx, CreatePullRequest{BaseRepo: p.BaseRepo, BaseRef: p.BaseRef, HeadRepo: p.WorkRepo, HeadRef: p.WorkRef, Title: title, Body: body, Draft: draft})
