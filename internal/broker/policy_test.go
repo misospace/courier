@@ -459,6 +459,92 @@ func TestPublishPostPushObservationFailureGatesTheRetryEvidence(t *testing.T) {
 	}
 }
 
+// TestPublishAttemptedTipRefusesConfirmationWhenLiveBaseAdvanced is the
+// publication-authorization regression for the attempted path. A push whose
+// mandatory post-push observation failed transiently leaves only attempted
+// evidence, which is weaker than a completed postflight. If the live base then
+// advances off the pushed tip before the retry, the exact-live-proposal shortcut
+// must re-run the mandatory live-base ancestry check and refuse, never promote
+// attempted to confirmed the way an uninterrupted postflight would reject.
+func TestPublishAttemptedTipRefusesConfirmationWhenLiveBaseAdvanced(t *testing.T) {
+	world := goodObserver(ModeFixPR)
+	o := &postPushFailureObserver{fakeObserver: world, fail: transientForgeError{}}
+	// Pre-push base inclusion and fast-forward pass; the retry's mandatory
+	// post-push base-ancestry revalidation is the third answer and is false.
+	w := &fakePusher{ancestorSeq: []bool{true, true, false}}
+	e, err := NewPolicyEngine(goodPolicy(ModeFixPR), o, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.afterPush = func() { world.work.OID, world.pr.HeadOID, o.pushed = "new", "new", true }
+	if _, err := e.Publish(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err == nil {
+		t.Fatal("the injected post-push observation failure did not fail publication")
+	}
+	if e.attempted != "new" || e.confirmed != "" {
+		t.Fatalf("attempted = %q confirmed = %q, want only the attempt recorded", e.attempted, e.confirmed)
+	}
+	// The retry observes the base advanced off the pushed tip while the proposal
+	// and PR head remain live at it.
+	o.fail = nil
+	world.base.OID = "base3"
+	if _, err := e.Publish(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "new", ProposedOID: "new"}); err == nil {
+		t.Fatal("confirmed an attempted tip whose live base no longer includes the proposal")
+	}
+	if e.confirmed != "" {
+		t.Fatalf("failed postflight promoted attempted to confirmed: %q", e.confirmed)
+	}
+	if w.pushes != 1 {
+		t.Fatalf("pushes = %d, want the refused retry to push nothing again", w.pushes)
+	}
+}
+
+// TestAttemptedTipDoesNotAuthorizeForgeWrites pins that attempted evidence is
+// re-entry trust only: a pull-request create or metadata update — forge writes
+// that must rest on a publication whose postflight completed — is refused on an
+// attempted tip the engine has not confirmed, and the forge is never reached.
+// The same tip once confirmed is accepted, so the refusal is the missing
+// postflight, not merely a non-anchor head.
+func TestAttemptedTipDoesNotAuthorizeForgeWrites(t *testing.T) {
+	t.Run("create", func(t *testing.T) {
+		o := goodObserver(ModeResolveIssue)
+		o.work.OID = "new"
+		e := engine(t, goodPolicy(ModeResolveIssue), o, &fakePusher{})
+		e.attempted = "new"
+		if _, _, err := e.CreatePullRequest(context.Background(), "new", "title", "Closes org/repo#502", false); err == nil {
+			t.Fatal("create opened a pull request at an unconfirmed attempted tip")
+		}
+		if o.created.Body != "" {
+			t.Fatal("attempted tip reached the pull request forge write")
+		}
+		e.confirmed, e.attempted = "new", ""
+		if _, _, err := e.CreatePullRequest(context.Background(), "new", "title", "Closes org/repo#502", false); err == nil {
+			return
+		}
+		if o.created.Body == "" {
+			t.Fatal("confirmed tip did not reach the pull request forge write")
+		}
+	})
+	t.Run("update", func(t *testing.T) {
+		o := goodObserver(ModeFixPR)
+		o.work.OID, o.pr.HeadOID = "new", "new"
+		e := engine(t, goodPolicy(ModeFixPR), o, &fakePusher{})
+		e.attempted = "new"
+		if err := e.UpdateFixPR(context.Background(), UpdatePullRequest{Title: "t"}); err == nil {
+			t.Fatal("metadata update ran at an unconfirmed attempted tip")
+		}
+		if o.updated.Title != "" {
+			t.Fatal("attempted tip reached the pull request update forge write")
+		}
+		e.confirmed, e.attempted = "new", ""
+		if err := e.UpdateFixPR(context.Background(), UpdatePullRequest{Title: "t2"}); err != nil {
+			t.Fatalf("metadata update at a confirmed tip rejected: %v", err)
+		}
+		if o.updated.Title != "t2" {
+			t.Fatalf("pinned PR was not updated: %#v", o.updated)
+		}
+	})
+}
+
 func TestUpdateFixPRGuardsPinnedIdentity(t *testing.T) {
 	o := goodObserver(ModeFixPR)
 	e := engine(t, goodPolicy(ModeFixPR), o, &fakePusher{})

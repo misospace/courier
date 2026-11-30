@@ -344,7 +344,11 @@ func (s *Server) validImportTip(ctx context.Context, expected string) bool {
 	if err != nil || s.policy.checkBase(base) != nil || s.policy.checkDestination(work) != nil {
 		return false
 	}
-	if err := s.policy.checkPR(pr, work.OID, s.policy.confirmed); err != nil {
+	// Import re-stages the worker bundle so the retry can re-run Publish; it is
+	// not a publication and enforces no live-base ancestry of its own. It trusts
+	// runTip so a tip pushed under an interrupted postflight may be re-imported,
+	// while Publish remains the place the mandatory postflight is enforced.
+	if err := s.policy.checkPR(pr, work.OID, s.policy.runTip()); err != nil {
 		return false
 	}
 	if expected == "" {

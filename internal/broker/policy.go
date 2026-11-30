@@ -141,18 +141,23 @@ type PolicyEngine struct {
 	// durable evidence: after restart, only the admission anchor is trusted.
 	confirmed string
 	// attempted is the exact tip whose push this process issued when the
-	// mandatory post-push observation failed transiently. The attempt was fully
-	// preflighted, so it proves run ownership of that one tip without claiming
-	// the world was observed: every consumer still requires the tip to be live
-	// on the pinned ref. It is what lets the retry the retryable answer enables
-	// confirm idempotently instead of landing on a definite denial. At most one
-	// of confirmed and attempted is set.
+	// mandatory post-push observation failed transiently. It is strictly weaker
+	// than confirmed: the push was fully preflighted, but its postflight never
+	// completed, so it is re-entry trust only — it lets the retry the retryable
+	// answer enables re-observe the tip and re-run the mandatory postflight
+	// instead of landing on a definite denial. It is NOT completed authorization:
+	// only a completed postflight (Publish's fast path re-validating live-base
+	// ancestry, or the push postflight) promotes it to confirmed. Consumers that
+	// gate a forge write on completed authorization require confirmed, not this.
+	// At most one of confirmed and attempted is set.
 	attempted string
 }
 
-// runTip is the exact tip this process may vouch for as its own publication:
-// the last observed confirmation, or the tip pushed under an unobserved
-// post-push failure. Callers must hold e.mu.
+// runTip is the tip this process may re-enter publication for: the last
+// observed confirmation, or a push whose mandatory postflight never completed.
+// Callers must hold e.mu. Only confirmed is completed authorization; consumers
+// that enforce a mandatory postflight-equivalent check must pass confirmed, not
+// runTip, as the evidence they trust.
 func (e *PolicyEngine) runTip() string {
 	if e.attempted != "" {
 		return e.attempted
@@ -305,7 +310,7 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 	if err = e.checkDestination(work); err != nil {
 		return PublicationResult{}, err
 	}
-	if err = e.checkPR(pr, work.OID, ""); err != nil {
+	if err = e.checkPR(pr, work.OID, e.runTip()); err != nil {
 		return PublicationResult{}, err
 	}
 
@@ -322,7 +327,11 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 	if work.Exists && work.OID == req.ProposedOID {
 		// A live OID alone cannot establish run ownership after a restart. Only
 		// this process's own publication attempt — an observed confirmation, or
-		// a push the post-push observation could not see — may make it idempotent.
+		// a push whose postflight never completed — may make it idempotent, and
+		// only after the mandatory postflight is re-run against the world just
+		// observed. An attempted tip's postflight was interrupted, so a base that
+		// advanced off the pushed tip must not be blessed by the already-live
+		// shortcut: revalidate live-base ancestry before it becomes confirmed.
 		if e.runTip() != work.OID {
 			return PublicationResult{}, errors.New("publication denied: exact live proposal lacks trusted run evidence")
 		}
@@ -331,6 +340,13 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 		}
 		if !p.WorkInitiallyAbsent && work.OID == p.WorkAnchorOID {
 			return PublicationResult{}, errors.New("publication denied: proposed OID is the admitted anchor, not a new publication")
+		}
+		included, err := e.pusher.IsAncestor(ctx, p.BaseRepo, base.OID, req.ProposedOID)
+		if err != nil {
+			return PublicationResult{}, errors.New("publication denied: live base ancestry capability failed")
+		}
+		if !included {
+			return PublicationResult{}, errors.New("publication denied: live base tip is no longer an ancestor of the live proposal")
 		}
 		e.confirmed, e.attempted = work.OID, ""
 		return PublicationResult{OID: req.ProposedOID, AlreadyPublished: true}, nil
@@ -470,6 +486,13 @@ func (e *PolicyEngine) checkDestination(s RepositoryState) error {
 	return nil
 }
 
+// checkPR verifies the pinned pull request identity and that its head is a tip
+// the caller is entitled to trust. The caller passes the exact evidence that
+// call site is authorized to grant: Publish re-entry passes runTip (confirmed or
+// attempted) so an interrupted postflight can be re-observed, while a consumer
+// gating a forge write on completed authorization passes confirmed only. Reading
+// the trust from the caller rather than the engine keeps an attempted tip from
+// silently authorizing a check whose mandatory postflight it never completed.
 func (e *PolicyEngine) checkPR(pr *PullRequestState, workOID, trustedTip string) error {
 	p := e.policy
 	if p.Mode != ModeFixPR {
@@ -484,7 +507,7 @@ func (e *PolicyEngine) checkPR(pr *PullRequestState, workOID, trustedTip string)
 	if workOID == "" || pr.HeadOID != workOID {
 		return errors.New("publication denied: pull request head differs from exact live work tip")
 	}
-	if e.runTip() != pr.HeadOID && trustedTip != pr.HeadOID && pr.HeadOID != p.HeadAnchorOID {
+	if trustedTip != pr.HeadOID && pr.HeadOID != p.HeadAnchorOID {
 		return errors.New("publication denied: pull request head is not an admitted or previously confirmed run tip")
 	}
 	return nil
@@ -596,7 +619,11 @@ func (e *PolicyEngine) CreatePullRequest(ctx context.Context, oid, title, body s
 		}
 		return existing[0], nil, nil
 	}
-	if e.runTip() != oid && oid != p.WorkAnchorOID {
+	// Opening a pull request is a forge write, so its head must be a tip whose
+	// publication completed its postflight (confirmed) or the admitted anchor. An
+	// attempted tip whose postflight never completed is not authorization: its
+	// retry must confirm (revalidating live-base ancestry) before a PR is opened.
+	if e.confirmed != oid && oid != p.WorkAnchorOID {
 		return PullRequestState{}, nil, errors.New("publication denied: pull request head is not an admitted or previously confirmed run tip")
 	}
 	number, err := e.observer.CreatePullRequest(ctx, CreatePullRequest{BaseRepo: p.BaseRepo, BaseRef: p.BaseRef, HeadRepo: p.WorkRepo, HeadRef: p.WorkRef, Title: title, Body: body, Draft: draft})
