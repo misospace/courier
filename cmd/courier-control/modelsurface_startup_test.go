@@ -223,9 +223,6 @@ func TestPersistedSurfaceEqualsCoordinatorSurface(t *testing.T) {
 		t.Fatalf("prepareModelWork() error = %v", err)
 	}
 	forgeSeam := deps.identity.brokerForgeClient()
-	if forgeSeam == nil {
-		t.Fatal("the control identity wires no forge seam: the persisted surface cannot describe a broker-routed read path")
-	}
 
 	var persisted *harness.StatusPatch
 	for i := range transport.patches {

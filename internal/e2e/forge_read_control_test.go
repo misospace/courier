@@ -1,18 +1,10 @@
 package e2e
 
-// TestFixtureForgeReadControlPath drives a broker-routed model-facing forge
-// read through the production control wiring (#893): the coordinator's forge
-// tool, the production BrokerForgeClient, the broker's /v1/forge/call route,
-// and the production ForgeAdapter over the local-git double. The read that
-// names the run's pinned repository reaches the provider; the read that
-// names another repository is refused by the adapter's pinned policy before
-// the provider sees it; and a credential no longer bound to a live control
-// pod is refused at the route's authentication, also before the provider.
-//
-// Every refusal is evidence the model itself receives: the scripted gateway
-// records the transcript it was sent, so the tool results the harness fed
-// back — the provider's answer and the denials — are asserted as the model
-// saw them, and the run still finishes and publishes through them.
+// TestFixtureForgeReadControlPath pins (#893) where each refusal lands: a
+// cross-repository read is stopped by the adapter's pinned policy and a
+// credential unbound from a live control pod by the route's authentication,
+// both before the provider is reached. Every denial is asserted as the tool
+// result the model actually received, from the transcript the gateway got.
 
 import (
 	"context"
