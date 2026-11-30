@@ -343,7 +343,7 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 		}
 		included, err := e.pusher.IsAncestor(ctx, p.BaseRepo, base.OID, req.ProposedOID)
 		if err != nil {
-			return PublicationResult{}, errors.New("publication denied: live base ancestry capability failed")
+			return PublicationResult{}, &providerFailure{message: "live base ancestry check failed", cause: err}
 		}
 		if !included {
 			return PublicationResult{}, errors.New("publication denied: live base tip is no longer an ancestor of the live proposal")
@@ -362,7 +362,7 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 	// its current tip; policy identity remains pinned to the admitted ref.
 	baseIncluded, err := e.pusher.IsAncestor(ctx, p.BaseRepo, base.OID, req.ProposedOID)
 	if err != nil {
-		return PublicationResult{}, errors.New("publication denied: live base ancestry capability failed")
+		return PublicationResult{}, &providerFailure{message: "live base ancestry check failed", cause: err}
 	}
 	if !baseIncluded {
 		return PublicationResult{}, errors.New("publication denied: proposed commit does not include the live base tip")
@@ -373,7 +373,7 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 	}
 	ok, err := e.pusher.IsAncestor(ctx, p.WorkRepo, ancestor, req.ProposedOID)
 	if err != nil {
-		return PublicationResult{}, errors.New("publication denied: fast-forward ancestry capability failed")
+		return PublicationResult{}, &providerFailure{message: "fast-forward ancestry check failed", cause: err}
 	}
 	if !ok {
 		return PublicationResult{}, errors.New("publication denied: proposed commit is not a fast-forward")
@@ -428,7 +428,19 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 		return PublicationResult{}, errors.New("post-push PR identity check failed")
 	}
 	baseIncluded, err = e.pusher.IsAncestor(ctx, p.BaseRepo, base.OID, req.ProposedOID)
-	if err != nil || !baseIncluded {
+	if err != nil {
+		// The push itself landed and was observed live; only the mandatory
+		// ancestry recheck failed. Keep the classification, and with it the
+		// attempt evidence on a transient read, so the retry the 503 enables
+		// re-runs the full shortcut postflight instead of landing on the
+		// definite denial for an untrusted tip.
+		e.confirmed = ""
+		if forge.IsTransientAvailability(err) {
+			e.attempted = req.ProposedOID
+		}
+		return PublicationResult{}, &providerFailure{message: "post-push live base ancestry check failed; publication postflight is incomplete", cause: err}
+	}
+	if !baseIncluded {
 		e.confirmed = ""
 		return PublicationResult{}, errors.New("post-push proposed commit does not include the live base tip")
 	}
@@ -643,14 +655,14 @@ func (e *PolicyEngine) CreatePullRequest(ctx context.Context, oid, title, body s
 	}
 	liveBase, err := e.observer.Repository(ctx, p.BaseRepo, p.BaseRef)
 	if err != nil {
-		return PullRequestState{}, nil, &providerFailure{message: "publication denied: pinned base changed while creating pull request", cause: err}
+		return PullRequestState{}, nil, &providerFailure{message: "observe pinned base after create failed", cause: err}
 	}
 	if e.checkBase(liveBase) != nil {
 		return PullRequestState{}, nil, errors.New("publication denied: pinned base changed while creating pull request")
 	}
 	liveWork, err := e.observer.Repository(ctx, p.WorkRepo, p.WorkRef)
 	if err != nil {
-		return PullRequestState{}, nil, &providerFailure{message: "publication denied: pinned work tip changed while creating pull request", cause: err}
+		return PullRequestState{}, nil, &providerFailure{message: "observe pinned work ref after create failed", cause: err}
 	}
 	if e.checkDestination(liveWork) != nil || !liveWork.Exists || liveWork.OID != oid {
 		return PullRequestState{}, nil, errors.New("publication denied: pinned work tip changed while creating pull request")

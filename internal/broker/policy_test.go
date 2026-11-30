@@ -50,6 +50,7 @@ type fakePusher struct {
 	observer                         *fakeObserver
 	ancestor                         bool
 	ancestorSeq                      []bool
+	ancestorErrSeq                   []error
 	ancestorCalls                    int
 	pushErr                          error
 	pushes                           int
@@ -58,6 +59,17 @@ type fakePusher struct {
 }
 
 func (f *fakePusher) IsAncestor(_ context.Context, _, ancestor, descendant string) (bool, error) {
+	if f.ancestorErrSeq != nil {
+		err := error(nil)
+		if f.ancestorCalls < len(f.ancestorErrSeq) {
+			err = f.ancestorErrSeq[f.ancestorCalls]
+		}
+		f.ancestorCalls++
+		if err != nil {
+			return false, err
+		}
+		return f.ancestor, nil
+	}
 	if f.ancestorSeq != nil {
 		answer := f.ancestor
 		if f.ancestorCalls < len(f.ancestorSeq) {
@@ -498,6 +510,125 @@ func TestPublishAttemptedTipRefusesConfirmationWhenLiveBaseAdvanced(t *testing.T
 	}
 }
 
+// TestPublishAncestryReadFailureKeepsTheObservationClassification pins that a
+// failed IsAncestor read at any mandatory pre-authorization Publish check
+// travels with its own classification and leaves retryable evidence: a
+// transient read answers retryable and lands on an idempotent re-run, while a
+// definite read never becomes retryable.
+func TestPublishAncestryReadFailureKeepsTheObservationClassification(t *testing.T) {
+	for _, s := range []struct {
+		name   string
+		seq    func(error) []error
+		pushed bool
+	}{
+		{"pre-push base inclusion", func(err error) []error { return []error{err} }, false},
+		{"pre-push fast-forward", func(err error) []error { return []error{nil, err} }, false},
+		{"post-push base recheck", func(err error) []error { return []error{nil, nil, err} }, true},
+	} {
+		for _, tc := range []struct {
+			name      string
+			err       error
+			transient bool
+		}{
+			{"transient", transientForgeError{}, true},
+			{"definite", errors.New("provider refused the read"), false},
+		} {
+			t.Run(s.name+"/"+tc.name, func(t *testing.T) {
+				o := goodObserver(ModeResolveIssue)
+				w := &fakePusher{ancestor: true, ancestorErrSeq: s.seq(tc.err)}
+				e := engine(t, goodPolicy(ModeResolveIssue), o, w)
+				w.afterPush = func() { o.work.OID = "new" }
+				_, err := e.Publish(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+				if err == nil {
+					t.Fatal("the injected ancestry read failure did not fail publication")
+				}
+				if got := forge.IsTransientAvailability(err); got != tc.transient {
+					t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, tc.transient, err)
+				}
+				if strings.Contains(err.Error(), "publication denied") {
+					t.Fatalf("a failed ancestry read is worded as a definite denial: %v", err)
+				}
+				if e.confirmed != "" {
+					t.Fatalf("failed ancestry check left in-process confirmation: %q", e.confirmed)
+				}
+				wantPushes, wantAttempted := 0, ""
+				if s.pushed {
+					wantPushes = 1
+					if tc.transient {
+						wantAttempted = "new"
+					}
+				}
+				if w.pushes != wantPushes {
+					t.Fatalf("pushes = %d, want %d", w.pushes, wantPushes)
+				}
+				if e.attempted != wantAttempted {
+					t.Fatalf("attempted = %q, want %q", e.attempted, wantAttempted)
+				}
+				if !tc.transient {
+					return
+				}
+				w.ancestorErrSeq = nil
+				got, err := e.Publish(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+				if err != nil {
+					t.Fatalf("retry after transient ancestry read failure denied: %v", err)
+				}
+				if e.confirmed != "new" {
+					t.Fatalf("confirmation = %q, want the retry to complete the postflight", e.confirmed)
+				}
+				if s.pushed {
+					if !got.AlreadyPublished || w.pushes != 1 {
+						t.Fatalf("retry re-pushed or did not confirm idempotently: %#v pushes %d", got, w.pushes)
+					}
+				} else if got.AlreadyPublished || w.pushes != 1 {
+					t.Fatalf("pre-push retry did not publish once: %#v pushes %d", got, w.pushes)
+				}
+			})
+		}
+	}
+}
+
+// TestPublishShortcutAncestryReadFailureKeepsAttemptEvidence pins that the
+// exact-live-proposal shortcut forwards a failed ancestry revalidation with its
+// classification and keeps the attempted evidence a later retry still needs.
+func TestPublishShortcutAncestryReadFailureKeepsAttemptEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		transient bool
+	}{
+		{"transient", transientForgeError{}, true},
+		{"definite", errors.New("provider refused the read"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			world := goodObserver(ModeFixPR)
+			o := &postPushFailureObserver{fakeObserver: world, fail: transientForgeError{}}
+			w := &fakePusher{ancestor: true, ancestorErrSeq: []error{nil, nil, tc.err}}
+			e, err := NewPolicyEngine(goodPolicy(ModeFixPR), o, w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.afterPush = func() { world.work.OID, world.pr.HeadOID, o.pushed = "new", "new", true }
+			if _, err := e.Publish(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err == nil {
+				t.Fatal("the injected post-push observation failure did not fail publication")
+			}
+			o.fail = nil
+			_, err = e.Publish(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "new", ProposedOID: "new"})
+			if err == nil {
+				t.Fatal("the shortcut succeeded despite the injected ancestry read failure")
+			}
+			if got := forge.IsTransientAvailability(err); got != tc.transient {
+				t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, tc.transient, err)
+			}
+			if strings.Contains(err.Error(), "publication denied") {
+				t.Fatalf("a failed ancestry read is worded as a definite denial: %v", err)
+			}
+			if e.attempted != "new" || e.confirmed != "" {
+				t.Fatalf("ancestry read failure changed the evidence: confirmed %q attempted %q", e.confirmed, e.attempted)
+			}
+		})
+	}
+}
+
 // TestSnapshotForControlPreservesTheObservationClassification pins that the
 // snapshot render forwards a failed pinned-ref observation with its
 // classification intact: the wrapper may fix the message, but a transient
@@ -571,6 +702,74 @@ func TestAttemptedTipDoesNotAuthorizeForgeWrites(t *testing.T) {
 			t.Fatalf("pinned PR was not updated: %#v", o.updated)
 		}
 	})
+}
+
+// postCreateReadFailureObserver fails the n-th Repository re-observation that
+// follows the pull-request create, so a test injects a read failure into the
+// post-create base and work checks specifically.
+type postCreateReadFailureObserver struct {
+	*fakeObserver
+	fail       error
+	created    bool
+	readsAfter int
+	failAfter  int
+}
+
+func (o *postCreateReadFailureObserver) CreatePullRequest(ctx context.Context, in CreatePullRequest) (int, error) {
+	number, err := o.fakeObserver.CreatePullRequest(ctx, in)
+	o.created = true
+	return number, err
+}
+
+func (o *postCreateReadFailureObserver) Repository(ctx context.Context, repo, ref string) (RepositoryState, error) {
+	if o.created && o.fail != nil {
+		o.readsAfter++
+		if o.readsAfter >= o.failAfter {
+			return RepositoryState{}, o.fail
+		}
+	}
+	return o.fakeObserver.Repository(ctx, repo, ref)
+}
+
+func TestCreatePRPostCreateReadFailureNamesTheReadNotADenial(t *testing.T) {
+	for _, s := range []struct {
+		name      string
+		failAfter int
+		wantMsg   string
+	}{
+		{"base", 1, "observe pinned base after create failed"},
+		{"work", 2, "observe pinned work ref after create failed"},
+	} {
+		for _, tc := range []struct {
+			name      string
+			err       error
+			transient bool
+		}{
+			{"transient", transientForgeError{}, true},
+			{"definite", errors.New("provider refused the read"), false},
+		} {
+			t.Run(s.name+"/"+tc.name, func(t *testing.T) {
+				world := goodObserver(ModeResolveIssue)
+				world.work.OID = "new"
+				o := &postCreateReadFailureObserver{fakeObserver: world, fail: tc.err, failAfter: s.failAfter}
+				e, err := NewPolicyEngine(goodPolicy(ModeResolveIssue), o, &fakePusher{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.confirmed = "new"
+				_, _, err = e.CreatePullRequest(context.Background(), "new", "title", "Closes org/repo#502", false)
+				if err == nil {
+					t.Fatal("create succeeded despite the injected post-create read failure")
+				}
+				if got := forge.IsTransientAvailability(err); got != tc.transient {
+					t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, tc.transient, err)
+				}
+				if !strings.Contains(err.Error(), s.wantMsg) || strings.Contains(err.Error(), "publication denied") {
+					t.Fatalf("post-create read failure mis-worded: %v", err)
+				}
+			})
+		}
+	}
 }
 
 func TestUpdateFixPRGuardsPinnedIdentity(t *testing.T) {
