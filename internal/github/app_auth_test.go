@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -285,6 +286,20 @@ func TestInstallationClientRefusesInsufficientPermission(t *testing.T) {
 	}
 }
 
+type recordingWarningLogger struct {
+	messages []string
+	args     [][]any
+}
+
+func (l *recordingWarningLogger) Warn(msg string, args ...any) {
+	l.messages = append(l.messages, msg)
+	l.args = append(l.args, args)
+}
+
+func warningText(logger *recordingWarningLogger) string {
+	return fmt.Sprint(logger.messages) + fmt.Sprint(logger.args)
+}
+
 func TestInstallationClientToleratesUnrequestedReadOnlyPermission(t *testing.T) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -319,22 +334,116 @@ func TestInstallationClientToleratesUnrequestedReadOnlyPermission(t *testing.T) 
 		}
 	}))
 	defer server.Close()
+	logger := &recordingWarningLogger{}
+	client, err := NewInstallationClient(InstallationAuth{AppID: 1, InstallationID: 42, Owner: "acme", PrivateKey: privateKey, Endpoint: server.URL, HTTPClient: server.Client(), Now: func() time.Time { return now }, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetIssue(context.Background(), "acme", "demo", 9); err != nil {
+		t.Fatalf("unrequested read-only permission rejected refresh: %v", err)
+	}
+	if len(logger.messages) != 1 || !strings.Contains(logger.messages[0], "unrequested read permission") {
+		t.Fatalf("unrequested-permission warnings = %v", logger.messages)
+	}
+	attrs := fmt.Sprint(logger.args[0])
+	if !strings.Contains(attrs, "permission") || !strings.Contains(attrs, "deployments") || !strings.Contains(attrs, "acme/demo") {
+		t.Fatalf("warning attributes = %s", attrs)
+	}
+	if warning := warningText(logger); strings.Contains(warning, "installation-token") || strings.Contains(warning, "PRIVATE KEY") {
+		t.Fatalf("warning leaked credential material: %s", warning)
+	}
+}
+
+func TestInstallationClientNilLoggerIsSilent(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/installations/42":
+			_, _ = io.WriteString(w, `{"account":{"login":"acme"}}`)
+		case "/app/installations/42/access_tokens":
+			_, _ = io.WriteString(w, `{"token":"installation-token","expires_at":"2026-11-20T13:00:00Z","permissions":{"administration":"read","checks":"read","contents":"read","issues":"read","metadata":"read","pull_requests":"read","statuses":"read","deployments":"read"}}`)
+		case "/repos/acme/demo/issues/9":
+			_, _ = io.WriteString(w, `{"number":9,"title":"issue"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
 	client, err := NewInstallationClient(InstallationAuth{AppID: 1, InstallationID: 42, Owner: "acme", PrivateKey: privateKey, Endpoint: server.URL, HTTPClient: server.Client(), Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rescue := os.Stderr
-	reader, writer, _ := os.Pipe()
+	reader, writer, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		t.Fatal(pipeErr)
+	}
 	os.Stderr = writer
-	_, err = client.GetIssue(context.Background(), "acme", "demo", 9)
+	_, refreshErr := client.GetIssue(context.Background(), "acme", "demo", 9)
 	writer.Close()
 	os.Stderr = rescue
-	if err != nil {
-		t.Fatalf("unrequested read-only permission rejected refresh: %v", err)
+	if refreshErr != nil {
+		t.Fatalf("nil logger rejected refresh: %v", refreshErr)
 	}
 	warning, _ := io.ReadAll(reader)
-	if !strings.Contains(string(warning), `"deployments"`) {
-		t.Fatalf("missing unrequested-permission warning: %q", warning)
+	if len(warning) != 0 {
+		t.Fatalf("nil logger wrote %q; internal/github must not write process streams", warning)
+	}
+}
+
+func TestInstallationClientWarningStripsNewlines(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/installations/42":
+			_, _ = io.WriteString(w, `{"account":{"login":"acme"}}`)
+		case "/app/installations/42/access_tokens":
+			_, _ = io.WriteString(w, `{"token":"installation-token","expires_at":"2026-11-20T13:00:00Z","permissions":{"administration":"read","checks":"read","contents":"read","issues":"read","metadata":"read","pull_requests":"read","statuses":"read","evil\nname\r":"read"}}`)
+		case "/repos/acme/demo/issues/9":
+			_, _ = io.WriteString(w, `{"number":9,"title":"issue"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	logger := &recordingWarningLogger{}
+	client, err := NewInstallationClient(InstallationAuth{AppID: 1, InstallationID: 42, Owner: "acme", PrivateKey: privateKey, Endpoint: server.URL, HTTPClient: server.Client(), Now: func() time.Time { return now }, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetIssue(context.Background(), "acme", "demo", 9); err != nil {
+		t.Fatalf("remote permission name rejected refresh: %v", err)
+	}
+	if len(logger.messages) != 1 {
+		t.Fatalf("unrequested-permission warnings = %v", logger.messages)
+	}
+	recorded := fmt.Sprint(logger.args[0])
+	if strings.ContainsAny(recorded, "\n\r") {
+		t.Fatalf("warning kept remote line breaks, enabling forged log entries: %q", recorded)
+	}
+	if !strings.Contains(recorded, "evil name ") {
+		t.Fatalf("warning attributes = %s", recorded)
+	}
+}
+
+func TestLogSafeStripsLineTerminators(t *testing.T) {
+	cases := []struct{ value, want string }{
+		{"contents", "contents"},
+		{"evil\nname\r", "evil name "},
+		{"\r\nforged", "  forged"},
+	}
+	for _, tc := range cases {
+		if got := logSafe(tc.value); got != tc.want {
+			t.Errorf("logSafe(%q) = %q, want %q", tc.value, got, tc.want)
+		}
 	}
 }
 
@@ -407,6 +516,43 @@ func TestInstallationTokenMinterMint(t *testing.T) {
 	token, expiry, err := minter.Mint(context.Background(), []string{"acme/demo", "acme/widgets"}, map[string]string{"contents": "write", "issues": "read"})
 	if err != nil || token != "minted-token" || !expiry.Equal(now.Add(time.Hour)) || !verified || !minted {
 		t.Fatalf("Mint = %q, %v, %v; verified=%v minted=%v", token, expiry, err, verified, minted)
+	}
+}
+
+func TestInstallationTokenMinterWarnsUnrequestedReadPermission(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/installations/42":
+			_, _ = io.WriteString(w, `{"account":{"login":"acme"}}`)
+		case "/app/installations/42/access_tokens":
+			_, _ = io.WriteString(w, `{"token":"minted-token","expires_at":"2026-11-20T13:00:00Z","permissions":{"contents":"write","deployments":"read"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	logger := &recordingWarningLogger{}
+	minter, err := NewInstallationTokenMinter(InstallationAuth{AppID: 1, InstallationID: 42, Owner: "acme", PrivateKey: privateKey, Endpoint: server.URL, HTTPClient: server.Client(), Now: func() time.Time { return now }, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := minter.Mint(context.Background(), []string{"acme/demo"}, map[string]string{"contents": "write"})
+	if err != nil || token != "minted-token" {
+		t.Fatalf("Mint = %q, %v", token, err)
+	}
+	if len(logger.messages) != 1 || !strings.Contains(logger.messages[0], "unrequested read permission") {
+		t.Fatalf("unrequested-permission warnings = %v", logger.messages)
+	}
+	if attrs := fmt.Sprint(logger.args[0]); !strings.Contains(attrs, "permission") || !strings.Contains(attrs, "deployments") {
+		t.Fatalf("warning attributes = %s", attrs)
+	}
+	if warning := warningText(logger); strings.Contains(warning, "minted-token") || strings.Contains(warning, "PRIVATE KEY") {
+		t.Fatalf("warning leaked credential material: %s", warning)
 	}
 }
 

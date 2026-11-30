@@ -14,12 +14,18 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// WarningLogger receives non-fatal GitHub App warnings so the operator's own
+// log stream, not this package, decides their destination. Both
+// *slog.Logger and a logr-based wrapper with a Warn method satisfy it.
+type WarningLogger interface {
+	Warn(msg string, args ...any)
+}
 
 type InstallationAuth struct {
 	AppID            int64
@@ -30,6 +36,7 @@ type InstallationAuth struct {
 	Endpoint         string
 	HTTPClient       *http.Client
 	Now              func() time.Time
+	Logger           WarningLogger
 }
 
 // InstallationTokenMinter exchanges the operator-held GitHub App private key for short-lived repository-scoped installation tokens. It stays inside the trusted operator process; brokers receive only minted tokens, never the key or any signing capability.
@@ -53,7 +60,7 @@ func NewInstallationTokenMinter(auth InstallationAuth) (*InstallationTokenMinter
 	}
 	return &InstallationTokenMinter{credential: &installationCredential{
 		appID: auth.AppID, installationID: auth.InstallationID, owner: strings.TrimSpace(auth.Owner), privateKey: auth.PrivateKey,
-		endpoint: base, client: httpClient, now: auth.Now,
+		endpoint: base, client: httpClient, now: auth.Now, logger: auth.Logger,
 	}}, nil
 }
 
@@ -131,7 +138,7 @@ func (m *InstallationTokenMinter) Mint(ctx context.Context, repositories []strin
 			if level != "read" {
 				return "", time.Time{}, errors.New("GitHub App installation token mint returned excessive permissions")
 			}
-			fmt.Fprintf(os.Stderr, "GitHub App installation token mint returned unrequested read permission %q\n", permission)
+			c.warn("GitHub App installation token mint returned unrequested read permission", "permission", logSafe(permission))
 			continue
 		}
 		if requested != level {
@@ -155,6 +162,7 @@ type installationCredential struct {
 	endpoint       *url.URL
 	client         *http.Client
 	now            func() time.Time
+	logger         WarningLogger
 	cache          map[string]installationToken
 	inflight       map[string]*tokenRequest
 	installation   installationResult
@@ -182,6 +190,25 @@ type installationToken struct {
 
 const negativeCacheDuration = 5 * time.Second
 
+// warn sends a non-fatal warning through the launcher-injected logger and
+// drops it when no sink is configured: this package never writes process
+// streams, so the operator owns the destination. Remote values must pass
+// through logSafe at the call site.
+func (c *installationCredential) warn(msg string, args ...any) {
+	if c.logger == nil {
+		return
+	}
+	c.logger.Warn(msg, args...)
+}
+
+// logSafe strips line terminators so a remote value cannot forge log entries.
+// It must run at the call site: CodeQL treats a constant-argument ReplaceAll
+// as the sanitizer for go/log-injection, and scrubbing inside warn would
+// leave the shared variadic slice unsanitized.
+func logSafe(value string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(value, "\n", " "), "\r", " ")
+}
+
 func NewInstallationClient(auth InstallationAuth) (*Client, error) {
 	if auth.AppID <= 0 || auth.InstallationID <= 0 || auth.PrivateKey == nil || strings.TrimSpace(auth.Owner) == "" {
 		return nil, errors.New("GitHub App authentication requires positive IDs, an owner, and a private key")
@@ -199,7 +226,7 @@ func NewInstallationClient(auth InstallationAuth) (*Client, error) {
 	}
 	credential := &installationCredential{
 		appID: auth.AppID, installationID: auth.InstallationID, owner: strings.TrimSpace(auth.Owner), privateKey: auth.PrivateKey,
-		endpoint: base, client: httpClient, now: auth.Now, cache: make(map[string]installationToken), inflight: make(map[string]*tokenRequest),
+		endpoint: base, client: httpClient, now: auth.Now, logger: auth.Logger, cache: make(map[string]installationToken), inflight: make(map[string]*tokenRequest),
 	}
 	client, err := NewClient(base.String(), "", credential)
 	if err != nil {
@@ -329,7 +356,7 @@ func (c *installationCredential) refreshToken(ctx context.Context, repository st
 			// carries write access; for read access it is tolerated rather
 			// than rejected so GitHub introducing a new read-only key does
 			// not break token refresh.
-			fmt.Fprintf(os.Stderr, "GitHub App installation token refresh for %q returned unrequested read permission %q\n", repository, permission)
+			c.warn("GitHub App installation token refresh returned unrequested read permission", "repository", logSafe(repository), "permission", logSafe(permission))
 		}
 	}
 	for permission := range requested {
