@@ -138,7 +138,7 @@ func (m *InstallationTokenMinter) Mint(ctx context.Context, repositories []strin
 			if level != "read" {
 				return "", time.Time{}, errors.New("GitHub App installation token mint returned excessive permissions")
 			}
-			c.warn("GitHub App installation token mint returned unrequested read permission", "permission", permission)
+			c.warn("GitHub App installation token mint returned unrequested read permission", "permission", logSafe(permission))
 			continue
 		}
 		if requested != level {
@@ -190,17 +190,18 @@ type installationToken struct {
 
 const negativeCacheDuration = 5 * time.Second
 
-// warn sends a non-fatal warning through the launcher-injected logger and drops it when no sink is configured: this package never writes process streams, so the operator owns the destination. String args carry remote-controlled permission names, so newlines are stripped before logging to prevent forged entries.
+// warn sends a non-fatal warning through the launcher-injected logger and drops it when no sink is configured: this package never writes process streams, so the operator owns the destination. Values decoded from a GitHub response must pass through logSafe at the call site.
 func (c *installationCredential) warn(msg string, args ...any) {
 	if c.logger == nil {
 		return
 	}
-	for i, arg := range args {
-		if s, ok := arg.(string); ok {
-			args[i] = strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "\r", " ")
-		}
-	}
 	c.logger.Warn(msg, args...)
+}
+
+// logSafe strips line terminators so a remote value cannot forge log entries.
+// It must run at the call site: the constant-argument ReplaceAll is CodeQL's modeled sanitizer for go/log-injection, and scrubbing inside warn would leave an unsanitized flow through the shared variadic slice.
+func logSafe(value string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(value, "\n", " "), "\r", " ")
 }
 
 func NewInstallationClient(auth InstallationAuth) (*Client, error) {
@@ -350,7 +351,7 @@ func (c *installationCredential) refreshToken(ctx context.Context, repository st
 			// carries write access; for read access it is tolerated rather
 			// than rejected so GitHub introducing a new read-only key does
 			// not break token refresh.
-			c.warn("GitHub App installation token refresh returned unrequested read permission", "repository", repository, "permission", permission)
+			c.warn("GitHub App installation token refresh returned unrequested read permission", "repository", logSafe(repository), "permission", logSafe(permission))
 		}
 	}
 	for permission := range requested {

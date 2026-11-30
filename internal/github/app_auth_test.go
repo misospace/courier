@@ -434,6 +434,19 @@ func TestInstallationClientWarningStripsNewlines(t *testing.T) {
 	}
 }
 
+func TestLogSafeStripsLineTerminators(t *testing.T) {
+	cases := []struct{ value, want string }{
+		{"contents", "contents"},
+		{"evil\nname\r", "evil name "},
+		{"\r\nforged", "  forged"},
+	}
+	for _, tc := range cases {
+		if got := logSafe(tc.value); got != tc.want {
+			t.Errorf("logSafe(%q) = %q, want %q", tc.value, got, tc.want)
+		}
+	}
+}
+
 func TestNewInstallationTokenMinterValidation(t *testing.T) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
