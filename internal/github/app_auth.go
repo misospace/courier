@@ -190,7 +190,10 @@ type installationToken struct {
 
 const negativeCacheDuration = 5 * time.Second
 
-// warn sends a non-fatal warning through the launcher-injected logger and drops it when no sink is configured: this package never writes process streams, so the operator owns the destination. Values decoded from a GitHub response must pass through logSafe at the call site.
+// warn sends a non-fatal warning through the launcher-injected logger and
+// drops it when no sink is configured: this package never writes process
+// streams, so the operator owns the destination. Remote values must pass
+// through logSafe at the call site.
 func (c *installationCredential) warn(msg string, args ...any) {
 	if c.logger == nil {
 		return
@@ -199,7 +202,9 @@ func (c *installationCredential) warn(msg string, args ...any) {
 }
 
 // logSafe strips line terminators so a remote value cannot forge log entries.
-// It must run at the call site: the constant-argument ReplaceAll is CodeQL's modeled sanitizer for go/log-injection, and scrubbing inside warn would leave an unsanitized flow through the shared variadic slice.
+// It must run at the call site: CodeQL treats a constant-argument ReplaceAll
+// as the sanitizer for go/log-injection, and scrubbing inside warn would
+// leave the shared variadic slice unsanitized.
 func logSafe(value string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(value, "\n", " "), "\r", " ")
 }
