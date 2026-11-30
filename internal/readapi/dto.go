@@ -202,6 +202,15 @@ type CoordinatorDiagnostic struct {
 	ObservedAt *metav1.Time       `json:"observedAt,omitempty"`
 	Freshness  Freshness          `json:"freshness"`
 	Container  *ContainerIdentity `json:"container,omitempty"`
+	// ProviderResetAt mirrors status.terminalDiagnostic.providerResetAt: when
+	// the provider said an exhausted allowance may return. The operator stamps
+	// it only on a confirmed capacity-exhaustion diagnostic whose validated
+	// handoff carried an authoritative hint, so absence means no hint was
+	// recorded, never that no reset is expected. This projection copies it
+	// unchanged and never validates it; the lane cooldown deadline
+	// (LaneHealth.Cooldown.NextEligibleAt) is the operator's separate admission
+	// decision over every contributing exhaustion.
+	ProviderResetAt *metav1.Time `json:"providerResetAt,omitempty"`
 }
 
 // ContainerIdentity carries only the coordinator container's name, restart

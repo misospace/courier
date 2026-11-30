@@ -206,6 +206,82 @@ func TestSurfaceIncludesBrokerForgeTool(t *testing.T) {
 	}
 }
 
+// TestPersistedSurfaceEqualsCoordinatorSurface pins (#893) that the durable
+// startup record and the coordinator's own assembled surface are the same
+// digest, assembled from the same non-nil forge seam — not merely two
+// surfaces that each mention the forge tool. A coordinator wired without
+// the seam must assemble a different surface, so equality here is evidence
+// of the shared seam, not of a digest blind to it.
+func TestPersistedSurfaceEqualsCoordinatorSurface(t *testing.T) {
+	seq := &startupSequencer{}
+	transport := &sequencedStatusTransport{seq: seq}
+	gateway := &sequencedGateway{seq: seq}
+	deps := startupTestDeps(t, seq, transport, gateway)
+
+	work, _, err := prepareModelWork(deps)
+	if err != nil {
+		t.Fatalf("prepareModelWork() error = %v", err)
+	}
+	forgeSeam := deps.identity.brokerForgeClient()
+
+	var persisted *harness.StatusPatch
+	for i := range transport.patches {
+		if transport.patches[i].ModelSurface != nil {
+			persisted = &transport.patches[i]
+		}
+	}
+	if persisted == nil {
+		t.Fatal("no model-surface patch was persisted")
+	}
+	if persisted.ModelSurface.Digest != work.surface.Digest ||
+		persisted.ModelSurface.SchemaVersion != work.surface.SchemaVersion {
+		t.Fatalf("persisted surface = %+v, want the assembled surface %s (schema v%d)",
+			persisted.ModelSurface, work.surface.Digest, work.surface.SchemaVersion)
+	}
+
+	inputs := harness.ModelSurfaceInputs{
+		GatewayTransport: deps.invocation.GatewayTransport,
+		LaneFraming:      deps.invocation.Framing,
+		ContextPolicy:    deps.invocation.Context,
+		SkillsJSON:       deps.invocation.Skills,
+		CriteriaJSON:     deps.invocation.Criteria,
+		Mode:             deps.invocation.Mode,
+	}
+	coordinator, err := harness.NewCoordinator(harness.CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  deps.bindings,
+		Forge:     forgeSeam,
+		Skills:    work.skills,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator() error = %v", err)
+	}
+	coordinatorSurface, err := coordinator.ModelSurface(inputs)
+	if err != nil {
+		t.Fatalf("coordinator.ModelSurface() error = %v", err)
+	}
+	if coordinatorSurface.Digest != work.surface.Digest {
+		t.Fatalf("coordinator surface = %s, want the persisted surface %s: the two paths assembled different surfaces",
+			coordinatorSurface.Digest, work.surface.Digest)
+	}
+
+	seamless, err := harness.NewCoordinator(harness.CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  deps.bindings,
+		Skills:    work.skills,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator() without the seam error = %v", err)
+	}
+	seamlessSurface, err := seamless.ModelSurface(inputs)
+	if err != nil {
+		t.Fatalf("seamless ModelSurface() error = %v", err)
+	}
+	if seamlessSurface.Digest == work.surface.Digest {
+		t.Fatalf("a coordinator without the forge seam assembled the persisted digest %s: the digest does not record the seam", work.surface.Digest)
+	}
+}
+
 func TestSurfacePersistPrecedesModelRequests(t *testing.T) {
 	shrinkProbeRetryDelay(t)
 	seq := &startupSequencer{}

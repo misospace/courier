@@ -1112,13 +1112,24 @@ func (s *SecureControl) ensureCredentialsCopy(ctx context.Context, run *courier.
 	if s.Config.InstallationTokenMinter != nil {
 		return s.ensureInstallationTokenCredential(ctx, run)
 	}
+	key := types.NamespacedName{Namespace: run.Namespace, Name: topology.CredentialsSecretName(run.Name)}
 	existing := &corev1.Secret{}
-	err := s.reader().Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: topology.CredentialsSecretName(run.Name)}, existing)
-	if err == nil {
-		return nil
-	}
-	if !apierrors.IsNotFound(err) {
+	err := s.reader().Get(ctx, key, existing)
+	missing := apierrors.IsNotFound(err)
+	if err != nil && !missing {
 		return fmt.Errorf("secure topology: read credential copy: %w", err)
+	}
+	if !missing {
+		// The deterministic name proves nothing: a Secret is only trusted once
+		// proven controlled by this exact run incarnation. A foreign or
+		// stale-owner object is never served as this run's credential, and it
+		// is never created over or overwritten, so a name collision cannot turn
+		// into a credential write to an object the run does not own.
+		if !metav1.IsControlledBy(existing, run) {
+			return secureNeedsHuman("StaticCredentialOwnership",
+				"the credentials Secret %q is not controlled by this run; refusing to trust its static credential copy", key.Name)
+		}
+		return nil
 	}
 	registration, err := s.selectedRegistration(run)
 	if err != nil {
@@ -1132,8 +1143,21 @@ func (s *SecureControl) ensureCredentialsCopy(ctx context.Context, run *courier.
 	if err != nil {
 		return err
 	}
-	if err := s.Client.Create(ctx, secret); err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("secure topology: create credential copy: %w", err)
+	if err := s.Client.Create(ctx, secret); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("secure topology: create credential copy: %w", err)
+		}
+		// The create race is settled only once the winner is proven controlled
+		// by this run: a foreign winner fails closed rather than being trusted
+		// on the strength of the deterministic name.
+		winner := &corev1.Secret{}
+		if err := s.reader().Get(ctx, key, winner); err != nil {
+			return fmt.Errorf("secure topology: read credential copy winner: %w", err)
+		}
+		if !metav1.IsControlledBy(winner, run) {
+			return secureNeedsHuman("StaticCredentialOwnership",
+				"the credentials Secret %q created under this run's name is not controlled by this run; refusing to trust it", key.Name)
+		}
 	}
 	return nil
 }
