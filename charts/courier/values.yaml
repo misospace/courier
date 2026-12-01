@@ -359,7 +359,12 @@ readAPI:
 #    placeholder, and the only mutating surface is the token-mode contribution
 #    form, which submits to the admission API. The console never talks
 #    to the Kubernetes API. No Ingress is rendered; exposing it is a
-#    deployment concern (docs/operator-console.md).
+#    deployment concern (docs/operator-console.md). Failed token logins are
+#    throttled per client (#889), keyed on the address connecting to the
+#    console: behind a proxy that address is the proxy, so every login shares
+#    one failure bucket until --trusted-proxy names it in
+#    controllers.console.containers.console.args. The console warns about this
+#    at startup.
 operatorConsole:
   enabled: false
   # -- Port the console listener binds to inside the console container; the

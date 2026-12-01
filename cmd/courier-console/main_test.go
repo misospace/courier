@@ -1,12 +1,15 @@
 package main
 
 import (
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/misospace/courier/internal/console"
 )
 
 // TestRunArgsFailsClosed covers the binary's flag validation: an incomplete
@@ -162,6 +165,102 @@ func TestParseFlagsCookiePosture(t *testing.T) {
 	}
 }
 
+// TestParseFlagsLoginRateLimit pins the throttle plumbing (#889): the
+// default throttles failed logins, and --login-rate-limit=false is the only
+// opt-out for a console whose trusted proxy already throttles them.
+func TestParseFlagsLoginRateLimit(t *testing.T) {
+	dir := t.TempDir()
+	sessionKeyFile := filepath.Join(dir, "session-key")
+	tokensFile := filepath.Join(dir, "tokens")
+	if err := os.WriteFile(sessionKeyFile, []byte("key-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokensFile, []byte("token-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"--session-key-file=" + sessionKeyFile, "--operator-tokens-file=" + tokensFile}
+
+	_, cfg, err := parseFlags(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DisableLoginRateLimit {
+		t.Fatal("default posture does not throttle failed logins")
+	}
+	if cfg.LoginFailureLimit != console.DefaultLoginFailureLimit || cfg.LoginFailureWindow != console.DefaultLoginFailureWindow {
+		t.Fatalf("default throttle posture = (%d, %v), want (%d, %v)", cfg.LoginFailureLimit, cfg.LoginFailureWindow, console.DefaultLoginFailureLimit, console.DefaultLoginFailureWindow)
+	}
+
+	_, cfg, err = parseFlags(append(base, "--login-rate-limit=false"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.DisableLoginRateLimit {
+		t.Fatal("--login-rate-limit=false did not opt out of the throttle")
+	}
+
+	_, cfg, err = parseFlags(append(base, "--login-rate-limit-attempts=2", "--login-rate-limit-window=1m"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LoginFailureLimit != 2 || cfg.LoginFailureWindow != time.Minute {
+		t.Fatalf("custom throttle flags = (%d, %v), want (2, 1m)", cfg.LoginFailureLimit, cfg.LoginFailureWindow)
+	}
+
+	// Out-of-range settings fail at construction, not at first login.
+	if err := runArgs(append(base, "--login-rate-limit-attempts=0")); err == nil {
+		t.Fatal("--login-rate-limit-attempts=0 was accepted")
+	}
+	if err := runArgs(append(base, "--login-rate-limit-window=500ms")); err == nil {
+		t.Fatal("--login-rate-limit-window=500ms was accepted")
+	}
+}
+
+// TestParseFlagsTrustedProxy pins the selective X-Forwarded-For trust
+// plumbing: the default trusts no forwarding header, CIDR and bare-IP
+// entries become proxy networks, and a malformed entry fails the parse.
+func TestParseFlagsTrustedProxy(t *testing.T) {
+	dir := t.TempDir()
+	sessionKeyFile := filepath.Join(dir, "session-key")
+	tokensFile := filepath.Join(dir, "tokens")
+	if err := os.WriteFile(sessionKeyFile, []byte("key-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokensFile, []byte("token-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"--session-key-file=" + sessionKeyFile, "--operator-tokens-file=" + tokensFile}
+
+	_, cfg, err := parseFlags(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.TrustedProxies) != 0 {
+		t.Fatalf("default configured %d trusted proxies, want 0", len(cfg.TrustedProxies))
+	}
+
+	_, cfg, err = parseFlags(append(base, "--trusted-proxy=10.0.0.0/8,192.168.1.5"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.TrustedProxies) != 2 {
+		t.Fatalf("trusted proxies = %d, want 2", len(cfg.TrustedProxies))
+	}
+	if !cfg.TrustedProxies[0].Contains(net.ParseIP("10.9.9.9")) {
+		t.Fatal("CIDR entry does not contain its network")
+	}
+	if !cfg.TrustedProxies[1].Contains(net.ParseIP("192.168.1.5")) {
+		t.Fatal("bare-IP entry does not contain its own address")
+	}
+	if cfg.TrustedProxies[1].Contains(net.ParseIP("192.168.1.6")) {
+		t.Fatal("bare-IP entry is wider than a single address")
+	}
+
+	if _, _, err := parseFlags(append(base, "--trusted-proxy=not-an-ip")); err == nil {
+		t.Fatal("--trusted-proxy=not-an-ip did not fail the parse")
+	}
+}
+
 // TestParseFlagsReadAPITokenFile pins the explorer-enablement plumbing:
 // without --readapi-token-file the explorer stays off, with one the token is
 // read trimmed, and a configured-but-unreadable file fails the parse
@@ -261,5 +360,54 @@ func TestParseFlagsContributeStatus(t *testing.T) {
 		"--contribute-status-token-file="+filepath.Join(dir, "absent")))
 	if err == nil {
 		t.Fatal("parseFlags with a missing contribution status token file = nil, want an error")
+	}
+}
+
+// TestLoginThrottleNotice pins when the binary warns at startup: only a
+// token-mode console whose enabled throttle still keys on the TCP peer.
+func TestLoginThrottleNotice(t *testing.T) {
+	_, proxy, err := net.ParseCIDR("10.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		cfg  console.Config
+		warn bool
+	}{
+		{
+			name: "token mode without trusted proxies",
+			cfg:  console.Config{Mode: console.AuthModeToken},
+			warn: true,
+		},
+		{
+			name: "token mode with a trusted proxy",
+			cfg:  console.Config{Mode: console.AuthModeToken, TrustedProxies: []*net.IPNet{proxy}},
+		},
+		{
+			name: "token mode with the throttle opted out",
+			cfg:  console.Config{Mode: console.AuthModeToken, DisableLoginRateLimit: true},
+		},
+		{
+			name: "header mode",
+			cfg:  console.Config{Mode: console.AuthModeHeader, TrustedHeader: "X-Auth-User"},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			notice := loginThrottleNotice(testCase.cfg)
+			if !testCase.warn {
+				if notice != "" {
+					t.Fatalf("loginThrottleNotice(%#v) = %q, want empty", testCase.cfg, notice)
+				}
+				return
+			}
+			if notice == "" {
+				t.Fatalf("loginThrottleNotice(%#v) = empty, want a warning", testCase.cfg)
+			}
+			if !strings.Contains(notice, "--trusted-proxy") {
+				t.Fatalf("notice %q does not name the --trusted-proxy remedy", notice)
+			}
+		})
 	}
 }

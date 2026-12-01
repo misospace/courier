@@ -25,6 +25,45 @@ cookie (a random id, HMAC-signed with the session key, `HttpOnly`,
 process's memory: a restart signs everyone out. Unauthenticated requests to
 any page are redirected to `/login`.
 
+Wrong token attempts are throttled per client (#889): after five failed
+attempts within a 15-minute window, `POST /login` answers `429` with a
+`Retry-After` header and shows the sign-in form again with the wait, until
+that window ends, without comparing the token at all. The throttle answers
+before the sign-in form's CSRF token is checked, so a throttled client that is
+already signed in also gets `429`, not `403`. Neither answer grants a session,
+and a refused CSRF token does not add to the count. A successful login
+clears the client's count, and concurrent attempts from one client cannot
+reach the token together past the limit. The count keys on the direct TCP peer
+address. If your proxy already throttles logins itself, pass
+`--login-rate-limit=false` (add the arg to
+`controllers.console.containers.console.args`).
+
+The limit and the window are configuration, not fixed constants:
+`--login-rate-limit-attempts` accepts 1..1000 (default 5) and
+`--login-rate-limit-window` accepts 1s..24h (default 15m). Add both to
+`controllers.console.containers.console.args`. A value outside its range
+stops the console at startup rather than weakening the first window.
+
+When the console sits behind a proxy, name it with `--trusted-proxy`
+(comma-separated CIDRs or bare IPs, also via raw args). The console reads
+`X-Forwarded-For` only from a peer in one of those networks. It keys on the
+rightmost hop that is not itself a named proxy. That hop is the one your
+proxy appends, so a client cannot move its own count by adding entries to
+the header. Clients behind the proxy keep separate counts rather than one
+shared bucket. Name only proxies you control, and only ones that strip a
+client-supplied `X-Forwarded-For` or append the connecting peer's real
+address: the throttle trusts the appended hop because the proxy, not the
+client, wrote it. Every `X-Forwarded-For` header field on the request joins
+one ordered list, so a repeated field cannot hide the real hop behind a
+spoofed first one. The key is the canonical address, so two spellings of one
+address share one count. An unnamed hop in front of the client becomes the
+key for everyone behind it. When the header holds no usable address, the
+count falls back to the TCP peer. The throttle raises the cost of guessing.
+It is not an access control. While `--trusted-proxy` is unset and the throttle
+is on, the console warns at startup that the throttle keys on the connecting
+address, because in the chart's deployment that address is the proxy and every
+login shares one bucket.
+
 **Header mode**. The console trusts an upstream authenticating proxy and
 takes the operator identity from one configured header
 (`--trusted-header`, e.g. `X-Forwarded-User`). The mode is safe only when

@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -60,6 +61,9 @@ func runArgs(args []string) error {
 	if err != nil {
 		return fmt.Errorf("courier-console: %w", err)
 	}
+	if notice := loginThrottleNotice(cfg); notice != "" {
+		log.Printf("courier-console: %s", notice)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	httpServer := newHTTPServer(bind, server.Handler())
@@ -97,6 +101,16 @@ func newHTTPServer(bind string, handler http.Handler) *http.Server {
 	}
 }
 
+// loginThrottleNotice returns the startup warning for a token-mode console
+// whose throttle keys on the TCP peer: behind a proxy every login shares
+// one failure bucket until --trusted-proxy names it.
+func loginThrottleNotice(cfg console.Config) string {
+	if cfg.Mode != console.AuthModeToken || cfg.DisableLoginRateLimit || len(cfg.TrustedProxies) != 0 {
+		return ""
+	}
+	return "login throttle keys on the TCP peer, so behind a proxy every login shares one failure bucket; name the proxy with --trusted-proxy"
+}
+
 // parseFlags builds the server configuration from the command line. Secrets
 // come from files only: each flag names a file the deployment mounts from a
 // Secret. A missing or unreadable file is fatal.
@@ -105,7 +119,10 @@ func parseFlags(args []string) (string, console.Config, error) {
 	var bind, authMode, sessionKeyFile, operatorTokensFile, trustedHeader, backendURL string
 	var contributeURL, contributeStatusURL, contributeTokenFile, contributeStatusTokenFile, readAPITokenFile string
 	var backendTimeout, contributeTimeout time.Duration
-	var cookieSecure bool
+	var cookieSecure, loginRateLimit bool
+	var loginFailureLimit int
+	var loginFailureWindow time.Duration
+	var trustedProxy string
 	flags.StringVar(&bind, "bind", defaultBind, "listen address")
 	flags.StringVar(&authMode, "auth-mode", string(console.AuthModeToken), "authentication mode: token or header")
 	flags.StringVar(&sessionKeyFile, "session-key-file", "", "file holding the HMAC session-signing key (required in token mode)")
@@ -120,8 +137,19 @@ func parseFlags(args []string) (string, console.Config, error) {
 	flags.StringVar(&contributeTokenFile, "contribute-token-file", "", "file holding the contribution admission bearer token")
 	flags.DurationVar(&contributeTimeout, "contribute-timeout", defaultContributeTimeout, "contribution admission timeout")
 	flags.BoolVar(&cookieSecure, "cookie-secure", true, "set the Secure attribute on session cookies; false is an explicit opt-out for a console reachable only over plaintext the operator controls")
+	flags.BoolVar(&loginRateLimit, "login-rate-limit", true, "throttle failed operator-token login attempts per client; false is an explicit opt-out for a console whose trusted proxy already throttles them")
+	flags.IntVar(&loginFailureLimit, "login-rate-limit-attempts", console.DefaultLoginFailureLimit, "wrong token attempts one client may make per window before POST /login is refused; 1..1000")
+	flags.DurationVar(&loginFailureWindow, "login-rate-limit-window", console.DefaultLoginFailureWindow, "fixed window the failed-login count lives in; 1s..24h")
+	flags.StringVar(&trustedProxy, "trusted-proxy", "", "comma-separated CIDRs or bare IPs whose connections may carry X-Forwarded-For for the login throttle; list only proxies that strip a client-supplied header or append your real peer; ignored in header mode")
 	if err := flags.Parse(args); err != nil {
 		return "", console.Config{}, err
+	}
+	proxies, err := parseTrustedProxies(trustedProxy)
+	if err != nil {
+		return "", console.Config{}, err
+	}
+	if loginFailureLimit == 0 || loginFailureWindow == 0 {
+		return "", console.Config{}, errors.New("courier-console --login-rate-limit-attempts and --login-rate-limit-window must not be zero; omit them for the defaults")
 	}
 	if (contributeURL == "") != (contributeTokenFile == "") {
 		return "", console.Config{}, errors.New("courier-console contribution admission requires both --contribute-url and --contribute-token-file")
@@ -130,14 +158,18 @@ func parseFlags(args []string) (string, console.Config, error) {
 		return "", console.Config{}, fmt.Errorf("courier-console --contribute-timeout must be greater than zero and less than %s so the console write deadline can return the admission result", writeTimeout)
 	}
 	cfg := console.Config{
-		Mode:                console.AuthMode(authMode),
-		TrustedHeader:       trustedHeader,
-		BackendURL:          backendURL,
-		BackendTimeout:      backendTimeout,
-		ContributeURL:       contributeURL,
-		ContributeTimeout:   contributeTimeout,
-		ContributeStatusURL: contributeStatusURL,
-		InsecureCookies:     !cookieSecure,
+		Mode:                  console.AuthMode(authMode),
+		TrustedHeader:         trustedHeader,
+		BackendURL:            backendURL,
+		BackendTimeout:        backendTimeout,
+		ContributeURL:         contributeURL,
+		ContributeTimeout:     contributeTimeout,
+		ContributeStatusURL:   contributeStatusURL,
+		InsecureCookies:       !cookieSecure,
+		DisableLoginRateLimit: !loginRateLimit,
+		LoginFailureLimit:     loginFailureLimit,
+		LoginFailureWindow:    loginFailureWindow,
+		TrustedProxies:        proxies,
 	}
 	if contributeTokenFile != "" {
 		token, err := readTrimmedFile(contributeTokenFile)
@@ -186,6 +218,36 @@ func parseFlags(args []string) (string, console.Config, error) {
 		cfg.ContributeStatusToken = token
 	}
 	return bind, cfg, nil
+}
+
+// parseTrustedProxies parses the comma-separated CIDR-or-IP list for the
+// login throttle's selective X-Forwarded-For trust.
+func parseTrustedProxies(list string) ([]*net.IPNet, error) {
+	var nets []*net.IPNet
+	for _, entry := range strings.Split(list, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if _, parsed, err := net.ParseCIDR(entry); err == nil {
+			nets = append(nets, parsed)
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			nets = append(nets, singleAddressNet(ip))
+			continue
+		}
+		return nil, fmt.Errorf("courier-console: --trusted-proxy entry %q is not an IP or CIDR", entry)
+	}
+	return nets, nil
+}
+
+func singleAddressNet(ip net.IP) *net.IPNet {
+	mask := net.CIDRMask(128, 128)
+	if ip.To4() != nil {
+		mask = net.CIDRMask(32, 32)
+	}
+	return &net.IPNet{IP: ip.Mask(mask), Mask: mask}
 }
 
 // readTrimmedFile reads the whole file and trims surrounding whitespace, so
