@@ -176,9 +176,15 @@ func TestProjectRunTimelineProvenance(t *testing.T) {
 		}
 	}
 	// A nil run still states when it was read rather than pretending to know
-	// nothing about its own clock.
+	// nothing about its own clock, and carries the source-attempt vocabulary's
+	// defaults rather than empty strings.
 	if empty := ProjectRunDetail(nil, testOptions()); empty.TimelineObservedAt == nil {
 		t.Error("nil run lost the projection observation instant")
+	} else if empty.SourceAttempt.Posture != SourceAttemptPostureNone ||
+		empty.SourceAttempt.ReportSettlement != SourceAttemptReportNotDue {
+		t.Errorf("nil run source attempt = %q/%q, want %q/%q",
+			empty.SourceAttempt.Posture, empty.SourceAttempt.ReportSettlement,
+			SourceAttemptPostureNone, SourceAttemptReportNotDue)
 	}
 }
 

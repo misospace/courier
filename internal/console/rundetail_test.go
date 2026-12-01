@@ -174,7 +174,7 @@ func TestRunDetailSourceAttemptRendering(t *testing.T) {
 			`{}`,
 			[]string{`<dt>Posture</dt><dd><span class="muted">—</span></dd>`,
 				`<dt>Lifecycle report</dt><dd><span class="muted">—</span></dd>`,
-				"<dt>Retry request recorded</dt><dd>no</dd>"},
+				`<dt>Retry request recorded</dt><dd><span class="muted">—</span></dd>`},
 			[]string{"retry-requeued", "report-settled"}},
 	}
 	for _, tc := range cases {

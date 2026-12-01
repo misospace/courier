@@ -584,6 +584,9 @@ func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 		Posture:          SourceAttemptPostureNone,
 		ReportSettlement: SourceAttemptReportNotDue,
 	}
+	if run == nil {
+		return health
+	}
 	if req := run.Status.RetryRequest; req != nil {
 		health.HasRetryRequest = true
 		health.Posture = SourceAttemptPostureFor(req.State)
@@ -624,6 +627,8 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	if observed := metav1.NewTime(opts.now()); !observed.Time.IsZero() {
 		detail.TimelineObservedAt = &observed
 	}
+	// Assigned before the nil guard so even a nil run carries the vocabulary's defaults.
+	detail.SourceAttempt = projectSourceAttempt(run)
 	if run == nil {
 		return detail
 	}
@@ -694,8 +699,6 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 		detail.LifecycleReport.ObservedAt = cond.LastTransitionTime.DeepCopy()
 		break
 	}
-
-	detail.SourceAttempt = projectSourceAttempt(run)
 
 	detail.Admission = AdmissionHealth{
 		AdmittedAt: run.Status.AdmittedAt.DeepCopy(),
