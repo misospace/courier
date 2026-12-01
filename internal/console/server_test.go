@@ -771,6 +771,38 @@ func TestBackendHealthAllowlist(t *testing.T) {
 	}
 }
 
+// TestBackendNeverFollowsRedirects pins the read-API client's redirect
+// posture: a 3xx fails as an error and is never followed, so the bearer can
+// never ride a rewrite to another host or subdomain, and Health reports the
+// redirect as a failed probe.
+func TestBackendNeverFollowsRedirects(t *testing.T) {
+	var landedAuth string
+	reachedLanding := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/landed" {
+			reachedLanding = true
+			landedAuth = r.Header.Get("Authorization")
+			fmt.Fprint(w, "ok")
+			return
+		}
+		http.Redirect(w, r, "/landed", http.StatusFound)
+	}))
+	defer upstream.Close()
+
+	backend := NewBackend(upstream.URL, []byte("read-api-bearer-xyz"), time.Second)
+	_, err := backend.Runs(context.Background(), RunsFilter{})
+	var backendErr *BackendError
+	if !errors.As(err, &backendErr) || backendErr.Status != http.StatusFound {
+		t.Fatalf("Runs on a redirecting backend = %v, want *BackendError with status 302", err)
+	}
+	if err := backend.Health(context.Background()); err == nil {
+		t.Fatal("Health on a redirecting backend = nil, want a failed probe")
+	}
+	if reachedLanding {
+		t.Errorf("the redirect was followed; landing path received Authorization %q", landedAuth)
+	}
+}
+
 // singleCookieJar is the minimal cookie jar the tests need: one fixed
 // cookie on every request. The mutex keeps it safe when a test polls the
 // jar while the client is still writing a response's cookies.
