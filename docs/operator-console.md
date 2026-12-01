@@ -308,6 +308,18 @@ escapes every value the read API returns, including a name or label that a
 repository or model authored. It shows the pull request as a number, not a
 link, because the run projection carries no repository URL to trust.
 
+The detail page has a Source attempt block. It names the run's retry posture
+with a closed derived vocabulary: no retry request, retry requested, retry
+requeued, retry moot, retry refused, and unknown retry state. The block shows
+when the run asked for a retry and when the request settled, the refusal
+reason when the retry was refused, and how many repair attempts the run used
+against the lane's repair budget. A value the run never recorded renders as an
+em dash, never as a zero. An unknown retry state means the record holds a
+state the projection does not know, and the console shows that word instead of
+guessing a friendlier one. The block never shows the source attempt identity
+or any other source receipt. That redaction invariant holds for the whole
+console.
+
 The console reads a fixed set of GET paths on the configured backend:
 `GET /healthz`, `GET /v1/overview`, `GET /v1/lanes`, `GET /v1/sources`,
 `GET /v1/runs`, and `GET /v1/runs/{name}`. The detail name must pass

@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
@@ -171,5 +172,109 @@ func TestReadAPIReapMarkerSelectionMatchesController(t *testing.T) {
 				t.Fatalf("read model stamped %v where the controller starts a fresh window", readAPIAt)
 			}
 		})
+	}
+}
+
+// TestReadAPISourceAttemptMirrorPinsRetrySemantics pins the source-attempt
+// posture the run detail page states against this package's own retry record
+// translation. setRetryCondition is the only writer of the RetryRequest
+// condition and it tracks the record state one-for-one, so a posture that names
+// a different settlement than the condition reason would tell an operator the
+// retry settled when it did not. The refusal pin is the redaction half: the read
+// model admits reasons only from the closed set the controller is allowed to
+// persist, so a reason this package starts writing must be added there or the
+// page reads it as unknown.
+func TestReadAPISourceAttemptMirrorPinsRetrySemantics(t *testing.T) {
+	for _, tc := range []struct {
+		state  courierv1alpha1.RetryRequestState
+		status metav1.ConditionStatus
+		reason string
+	}{
+		{courierv1alpha1.RetryRequestStateRequested, metav1.ConditionUnknown, courierv1alpha1.ConditionReasonRetryRequested},
+		{courierv1alpha1.RetryRequestStateRequeued, metav1.ConditionTrue, courierv1alpha1.ConditionReasonRetryRequeued},
+		{courierv1alpha1.RetryRequestStateMoot, metav1.ConditionTrue, courierv1alpha1.ConditionReasonRetryMoot},
+		{courierv1alpha1.RetryRequestStateRefused, metav1.ConditionFalse, courierv1alpha1.ConditionReasonRetryRefused},
+	} {
+		run := &courierv1alpha1.CoderRun{}
+		setRetryCondition(run, tc.state, "upstream-closed", time.Now(), 1)
+		cond := apimeta.FindStatusCondition(run.Status.Conditions, courierv1alpha1.ConditionRetryRequest)
+		if cond == nil {
+			t.Fatalf("state %q wrote no RetryRequest condition", tc.state)
+		}
+		if cond.Status != tc.status || cond.Reason != tc.reason {
+			t.Fatalf("state %q wrote %s/%s, want %s/%s", tc.state, cond.Status, cond.Reason, tc.status, tc.reason)
+		}
+		posture := readapi.SourceAttemptPostureFor(tc.state)
+		if want := sourceAttemptPostureForConditionReason(cond.Reason); posture != want {
+			t.Errorf("state %q: condition reason %s, read model posture %q, want %q", tc.state, cond.Reason, posture, want)
+		}
+		if posture == readapi.SourceAttemptPostureUnknown {
+			t.Errorf("state %q projects an unknown posture: the read model does not track this state", tc.state)
+		}
+	}
+
+	// Every refusal or moot reason this package persists must be one the read
+	// model admits by name; anything else reaches the page as unknown.
+	for _, reason := range []string{
+		courierv1alpha1.RetryRefusalNotRetryablePhase,
+		courierv1alpha1.RetryRefusalAutomaticRecoveryChannel,
+		courierv1alpha1.RetryRefusalActiveOwnerExists,
+		courierv1alpha1.RetryRefusalAlreadyRequeued,
+		courierv1alpha1.RetryRefusalUpstreamClosed,
+		courierv1alpha1.RetryRefusalUnsupportedSource,
+		courierv1alpha1.RetryRefusalStaleGeneration,
+		courierv1alpha1.RetryRefusalSourceRefused,
+		courierv1alpha1.RetryRefusalHeldForHuman,
+	} {
+		if got := readapi.RetryRefusalFor(reason); got != reason {
+			t.Errorf("refusal reason %q reaches the page as %q", reason, got)
+		}
+	}
+}
+
+// sourceAttemptPostureForConditionReason is the controller-side half of the
+// posture pin: it names the posture the read model must derive for a condition
+// reason, independently of the read model's state mapping.
+func sourceAttemptPostureForConditionReason(reason string) string {
+	switch reason {
+	case courierv1alpha1.ConditionReasonRetryRequested:
+		return readapi.SourceAttemptPostureRequested
+	case courierv1alpha1.ConditionReasonRetryRequeued:
+		return readapi.SourceAttemptPostureRequeued
+	case courierv1alpha1.ConditionReasonRetryMoot:
+		return readapi.SourceAttemptPostureMoot
+	case courierv1alpha1.ConditionReasonRetryRefused:
+		return readapi.SourceAttemptPostureRefused
+	}
+	return ""
+}
+
+// TestReadAPILifecycleReportMirrorPinsControllerGate pins the read model's
+// lifecycle-report settlement against this package's own gate. The same rule
+// decides a reap hold and the source-attempt posture the page states, so a gate
+// that moves here and not there would let the page call an attempt settled while
+// the controller still holds the run, or the other way round.
+func TestReadAPILifecycleReportMirrorPinsControllerGate(t *testing.T) {
+	for _, cond := range []*metav1.Condition{
+		nil,
+		{Type: lifecycleReportedCondition, Status: metav1.ConditionTrue, Reason: lifecycleReportPublishedReason},
+		{Type: lifecycleReportedCondition, Status: metav1.ConditionTrue, Reason: lifecycleReportSupersededReason},
+		{Type: lifecycleReportedCondition, Status: metav1.ConditionTrue, Reason: lifecycleReportPermanentRefusalReason},
+		{Type: lifecycleReportedCondition, Status: metav1.ConditionTrue, Reason: "Retrying"},
+		{Type: lifecycleReportedCondition, Status: metav1.ConditionFalse, Reason: lifecycleReportPublishedReason},
+		{Type: lifecycleReportedCondition, Status: metav1.ConditionUnknown, Reason: lifecycleReportPublishedReason},
+		{Type: lifecycleReportedCondition, Status: metav1.ConditionFalse, Reason: "Backoff"},
+	} {
+		run := &courierv1alpha1.CoderRun{}
+		if cond != nil {
+			apimeta.SetStatusCondition(&run.Status.Conditions, *cond)
+		}
+		if got, want := readapi.LifecycleReportSettled(run), lifecycleReportSettled(run); got != want {
+			described := "<missing>"
+			if cond != nil {
+				described = string(cond.Status) + "/" + cond.Reason
+			}
+			t.Errorf("lifecycle report %s: read model %v, controller %v", described, got, want)
+		}
 	}
 }

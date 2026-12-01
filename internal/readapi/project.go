@@ -413,13 +413,6 @@ func ProjectRunTimeline(run *courierv1alpha1.CoderRun) ([]TimelineView, bool) {
 	return entries, truncated
 }
 
-// These settlement reasons mirror internal/controller/coderun_controller.go's lifecycle report gate.
-const (
-	lifecycleReportPublishedReason        = "Published"
-	lifecycleReportSupersededReason       = "Superseded"
-	lifecycleReportPermanentRefusalReason = "PermanentRefusal"
-)
-
 // markerPresent reports whether the run carries the named retention annotation
 // at all, however unreadable, so the reap block can distinguish "no marker yet"
 // from "a marker the controller's parse refuses".
@@ -476,16 +469,7 @@ func reapHolds(run *courierv1alpha1.CoderRun, marker string, markerAt *metav1.Ti
 	// but a Done run is reaped through resolveCompleted, which gates on the
 	// done-at marker and the source resolve instead, so an unsettled report
 	// must not read as a Done-run hold.
-	settled := false
-	for i := range run.Status.Conditions {
-		cond := run.Status.Conditions[i]
-		if cond.Type == courierv1alpha1.ConditionLifecycleReported && cond.Status == metav1.ConditionTrue &&
-			(cond.Reason == lifecycleReportPublishedReason || cond.Reason == lifecycleReportSupersededReason || cond.Reason == lifecycleReportPermanentRefusalReason) {
-			settled = true
-			break
-		}
-	}
-	if run.Status.Phase != courierv1alpha1.PhaseDone && !settled {
+	if run.Status.Phase != courierv1alpha1.PhaseDone && !LifecycleReportSettled(run) {
 		holds = append(holds, "source report not settled")
 	}
 	if run.Status.CISettlement != nil {
@@ -590,6 +574,42 @@ func ProjectRunSummary(run *courierv1alpha1.CoderRun, opts Options) RunSummary {
 	return summary
 }
 
+// projectSourceAttempt derives the run's source-attempt posture from the
+// durable retry record, the repair park and budget, and the lifecycle report
+// gate. The record's identity fields are source receipts: presence, state,
+// timestamps, and the closed refusal reason are everything a reader needs, and
+// no identity crosses this surface in any form.
+func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
+	health := SourceAttemptHealth{
+		Posture:          SourceAttemptPostureNone,
+		ReportSettlement: SourceAttemptReportNotDue,
+	}
+	if req := run.Status.RetryRequest; req != nil {
+		health.HasRetryRequest = true
+		health.Posture = SourceAttemptPostureFor(req.State)
+		if !req.RequestedAt.Time.IsZero() {
+			health.RequestedAt = req.RequestedAt.DeepCopy()
+		}
+		health.SettledAt = req.SettledAt.DeepCopy()
+		health.RefusalReason = RetryRefusalFor(req.Reason)
+	}
+	if park := run.Status.CIPark; park != nil {
+		consumed := int64(park.Attempts)
+		health.RepairAttemptsConsumed = &consumed
+	}
+	if repair := run.Status.CIRepair; repair != nil {
+		budget := int64(repair.MaxAttempts)
+		health.RepairBudgetMaxAttempts = &budget
+	}
+	switch {
+	case LifecycleReportSettled(run):
+		health.ReportSettlement = SourceAttemptReportSettled
+	case phaseIsTerminal(run.Status.Phase):
+		health.ReportSettlement = SourceAttemptReportOutstanding
+	}
+	return health
+}
+
 // ProjectRunDetail projects the single-run view. It is an allowlist: only the
 // fields copied below are ever served, and every free-form string passes
 // through boundTruncate.
@@ -674,6 +694,8 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 		detail.LifecycleReport.ObservedAt = cond.LastTransitionTime.DeepCopy()
 		break
 	}
+
+	detail.SourceAttempt = projectSourceAttempt(run)
 
 	detail.Admission = AdmissionHealth{
 		AdmittedAt: run.Status.AdmittedAt.DeepCopy(),
