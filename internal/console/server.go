@@ -267,9 +267,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 // no cookie is set and the form re-renders. Once a client hits the
 // failed-login limit its attempts are refused with 429 + Retry-After and the
 // form re-renders with the wait, before the token is compared at all (#889).
-// The retry check, the CSRF gate, the comparison, and the accounting run as
-// one serialized step per client key so concurrent requests behind one key
-// cannot race past the limit; rendering stays outside it.
+// The retry check, the CSRF gate, the comparison, and the accounting run in
+// that order as one serialized step per client key, so concurrent requests
+// behind one key cannot race past the limit. A throttled request that also
+// carries a bad CSRF token is answered 429, not 403: the throttle answers
+// first, and neither answer mints a session. Rendering stays outside it.
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	if s.auth.mode == AuthModeHeader {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -281,8 +283,9 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	key := s.loginClientKey(r)
 	// When a session already exists, its CSRF token must verify before the
-	// request may mint another one. The check is deferred into the
-	// serialized login step to keep the documented order.
+	// request may mint another one. The gate runs inside the serialized
+	// login step, after the retry check, so a throttled client never
+	// reaches it.
 	var csrfGate func() bool
 	if sessionID, ok := s.auth.SessionFromRequest(r); ok {
 		csrf := r.PostFormValue("csrf")

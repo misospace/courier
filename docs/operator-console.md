@@ -28,7 +28,10 @@ any page are redirected to `/login`.
 Wrong token attempts are throttled per client (#889): after five failed
 attempts within a 15-minute window, `POST /login` answers `429` with a
 `Retry-After` header and shows the sign-in form again with the wait, until
-that window ends, without comparing the token at all. A successful login
+that window ends, without comparing the token at all. The throttle answers
+before the sign-in form's CSRF token is checked, so a throttled client that is
+already signed in also gets `429`, not `403`. Neither answer grants a session,
+and a refused CSRF token does not add to the count. A successful login
 clears the client's count, and concurrent attempts from one client cannot
 reach the token together past the limit. The count keys on the direct TCP peer
 address. If your proxy already throttles logins itself, pass

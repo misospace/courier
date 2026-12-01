@@ -323,7 +323,8 @@ func (a *Authenticator) loginLock(key string) *sync.Mutex {
 // shard: a request that finds a sub-limit count records its own outcome
 // before any other request sharing the client key can compare again, so no
 // more than the limit of wrong tokens per window can reach the comparison.
-// Rendering and unrelated requests stay outside it.
+// The retry check is first, so a throttled caller is refused before the CSRF
+// gate. Rendering and unrelated requests stay outside it.
 func (a *Authenticator) loginAttempt(key, token string, verifyCSRF func() bool) (loginResult, *http.Cookie, time.Duration) {
 	mu := a.loginLock(key)
 	mu.Lock()
