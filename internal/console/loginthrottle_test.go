@@ -1,6 +1,8 @@
 package console
 
 import (
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -33,6 +35,47 @@ func postLoginFrom(t *testing.T, h http.Handler, remoteAddr, token string) *http
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"token": {token}}.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.RemoteAddr = remoteAddr
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// newProxyThrottleTestServer is newThrottleTestServer with trusted proxy
+// CIDRs configured for X-Forwarded-For trust.
+func newProxyThrottleTestServer(t *testing.T, secrets *testSecrets, trustedProxies ...string) *Server {
+	t.Helper()
+	var nets []*net.IPNet
+	for _, entry := range trustedProxies {
+		_, n, err := net.ParseCIDR(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nets = append(nets, n)
+	}
+	server, err := NewServer(Config{
+		Mode:           AuthModeToken,
+		SessionKey:     []byte(secrets.sessionKey),
+		OperatorTokens: [][]byte{[]byte(secrets.token)},
+		TrustedProxies: nets,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	server.auth.now = func() time.Time { return now }
+	return server
+}
+
+// postLoginFromProxy submits a login form with an X-Forwarded-For header;
+// an empty xff sends no header.
+func postLoginFromProxy(t *testing.T, h http.Handler, remoteAddr, xff, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"token": {token}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if xff != "" {
+		req.Header.Set("X-Forwarded-For", xff)
+	}
 	req.RemoteAddr = remoteAddr
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -182,5 +225,81 @@ func TestLoginRateLimitDisabledFlag(t *testing.T) {
 	}
 	if rec := postLoginFrom(t, h, "203.0.113.8:1", secrets.token); rec.Code != http.StatusSeeOther {
 		t.Fatalf("disabled-throttle correct login = %d, want 303", rec.Code)
+	}
+}
+
+func TestThrottledClientsIsolatedBehindTrustedProxy(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server := newProxyThrottleTestServer(t, secrets, "203.0.113.2/32")
+	h := server.Handler()
+	for i := 0; i <= failedLoginLimit; i++ {
+		if rec := postLoginFromProxy(t, h, "203.0.113.2:5555", "203.0.200.1", "wrong-token"); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("attempt %d = %d, want 401 or 429", i+1, rec.Code)
+		}
+	}
+	if rec := postLoginFromProxy(t, h, "203.0.113.2:5555", "203.0.200.1", secrets.token); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("throttled client via proxy = %d, want 429", rec.Code)
+	}
+	if rec := postLoginFromProxy(t, h, "203.0.113.2:5555", "203.0.200.2", secrets.token); rec.Code != http.StatusSeeOther {
+		t.Fatalf("other client behind same proxy = %d, want 303", rec.Code)
+	}
+}
+
+func TestUnconfiguredPeerForwardedHeaderIgnored(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server, _ := newThrottleTestServer(t, secrets, false)
+	h := server.Handler()
+	for i := 0; i <= failedLoginLimit; i++ {
+		postLoginFromProxy(t, h, "203.0.113.5:1", "198.51.100.7", "wrong-token")
+	}
+	// A different spoofed header from the same TCP peer is still its
+	// bucket: the header is never read when no proxy is configured.
+	if rec := postLoginFromProxy(t, h, "203.0.113.5:2", "198.51.100.99", secrets.token); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("same-peer spoofed-forward login = %d, want 429", rec.Code)
+	}
+	if rec := postLoginFromProxy(t, h, "203.0.113.6:1", "198.51.100.7", secrets.token); rec.Code != http.StatusSeeOther {
+		t.Fatalf("other-peer login = %d, want 303", rec.Code)
+	}
+}
+
+func TestMultiHopTrustedChainKeysLeftmostUntrusted(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server := newProxyThrottleTestServer(t, secrets, "203.0.113.2/32", "198.51.100.0/24")
+	h := server.Handler()
+	const chain = "198.51.100.9, 203.0.200.5, 203.0.113.2"
+	for i := 0; i <= failedLoginLimit; i++ {
+		postLoginFromProxy(t, h, "203.0.113.2:7", chain, "wrong-token")
+	}
+	if rec := postLoginFromProxy(t, h, "203.0.113.2:7", "203.0.200.6", secrets.token); rec.Code != http.StatusSeeOther {
+		t.Fatalf("leftmost-untrusted-is-203.0.200.6 login = %d, want 303", rec.Code)
+	}
+	if rec := postLoginFromProxy(t, h, "203.0.113.2:7", chain, secrets.token); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("original-chain login = %d, want 429", rec.Code)
+	}
+}
+
+func TestMalformedForwardedHeaderFallsBackToPeer(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server := newProxyThrottleTestServer(t, secrets, "203.0.113.2/32")
+	h := server.Handler()
+	for i := 0; i <= failedLoginLimit; i++ {
+		postLoginFromProxy(t, h, "203.0.113.2:9", "bogus", "wrong-token")
+	}
+	if rec := postLoginFromProxy(t, h, "203.0.113.2:9", "", secrets.token); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("no-header login after malformed-header failures = %d, want 429", rec.Code)
+	}
+}
+
+func TestLoginAttemptTrackerBoundsTrackedClients(t *testing.T) {
+	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	var tracker loginAttemptTracker
+	for i := 0; i < maxLoginTrackedClients+50; i++ {
+		tracker.recordFailure(fmt.Sprintf("10.0.%d.%d", i/256, i%256), start)
+	}
+	tracker.mu.Lock()
+	size := len(tracker.attempts)
+	tracker.mu.Unlock()
+	if size > maxLoginTrackedClients {
+		t.Fatalf("tracked clients = %d, want <= %d", size, maxLoginTrackedClients)
 	}
 }

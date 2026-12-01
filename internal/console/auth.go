@@ -84,11 +84,15 @@ const (
 	// client is admitted again no later than one window after the
 	// failure that opened its window, and denied attempts change nothing.
 	loginAttemptWindow = 15 * time.Minute
+	// maxLoginTrackedClients bounds the table: a spray churns it instead
+	// of growing it, mirroring ipLimiter.
+	maxLoginTrackedClients = 1024
 )
 
 // loginAttemptTracker counts wrong token attempts per client key. Like
 // sessionStore it sweeps expired entries on every write instead of running
-// a timer, so the map stays bounded by clients active within one window.
+// a timer, and it evicts an arbitrary entry on overflow, so the map stays
+// bounded.
 type loginAttemptTracker struct {
 	mu       sync.Mutex
 	attempts map[string]loginWindow
@@ -133,6 +137,12 @@ func (t *loginAttemptTracker) recordFailure(key string, now time.Time) {
 		entry.count++
 		t.attempts[key] = entry
 		return
+	}
+	if len(t.attempts) >= maxLoginTrackedClients {
+		for held := range t.attempts {
+			delete(t.attempts, held)
+			break
+		}
 	}
 	t.attempts[key] = loginWindow{count: 1, start: now}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -191,6 +192,51 @@ func TestParseFlagsLoginRateLimit(t *testing.T) {
 	}
 	if !cfg.DisableLoginRateLimit {
 		t.Fatal("--login-rate-limit=false did not opt out of the throttle")
+	}
+}
+
+// TestParseFlagsTrustedProxy pins the selective X-Forwarded-For trust
+// plumbing: the default trusts no forwarding header, CIDR and bare-IP
+// entries become proxy networks, and a malformed entry fails the parse.
+func TestParseFlagsTrustedProxy(t *testing.T) {
+	dir := t.TempDir()
+	sessionKeyFile := filepath.Join(dir, "session-key")
+	tokensFile := filepath.Join(dir, "tokens")
+	if err := os.WriteFile(sessionKeyFile, []byte("key-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokensFile, []byte("token-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"--session-key-file=" + sessionKeyFile, "--operator-tokens-file=" + tokensFile}
+
+	_, cfg, err := parseFlags(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.TrustedProxies) != 0 {
+		t.Fatalf("default configured %d trusted proxies, want 0", len(cfg.TrustedProxies))
+	}
+
+	_, cfg, err = parseFlags(append(base, "--trusted-proxy=10.0.0.0/8,192.168.1.5"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.TrustedProxies) != 2 {
+		t.Fatalf("trusted proxies = %d, want 2", len(cfg.TrustedProxies))
+	}
+	if !cfg.TrustedProxies[0].Contains(net.ParseIP("10.9.9.9")) {
+		t.Fatal("CIDR entry does not contain its network")
+	}
+	if !cfg.TrustedProxies[1].Contains(net.ParseIP("192.168.1.5")) {
+		t.Fatal("bare-IP entry does not contain its own address")
+	}
+	if cfg.TrustedProxies[1].Contains(net.ParseIP("192.168.1.6")) {
+		t.Fatal("bare-IP entry is wider than a single address")
+	}
+
+	if _, _, err := parseFlags(append(base, "--trusted-proxy=not-an-ip")); err == nil {
+		t.Fatal("--trusted-proxy=not-an-ip did not fail the parse")
 	}
 }
 

@@ -3232,11 +3232,19 @@ One authorization model: every authenticated identity is an operator, and
 future per-identity policy lands. Token mode (the default) exchanges a
 shared operator token for an HMAC-signed session cookie backed by an
 in-memory store (12-hour TTL; a console restart signs everyone out), and
-wrong-token attempts on `POST /login` are throttled per TCP peer address —
-five failures per fifteen-minute fixed window, then 429 with Retry-After
-until that window ends — so guessing the shared token is never free;
-`--login-rate-limit=false` opts out for a console behind a proxy that
-already throttles. Header
+wrong-token attempts on `POST /login` are throttled per client — five
+failures per fifteen-minute fixed window, then 429 with Retry-After until
+that window ends — so guessing the shared token is never free. The client
+key is the TCP peer unless `--trusted-proxy` names the proxy network in
+front of the console, in which case the first non-proxy
+`X-Forwarded-For` hop keys the throttle: an unnamed peer's forwarding
+header is never read, and a named network makes that header trusted, so
+the knob shrinks the shared-bucket lockout rather than the peer trust.
+The attempt table is bounded: expired windows are swept on every write
+and an overflow evicts one arbitrary entry, mirroring the dependency
+cache's per-IP table. `--login-rate-limit=false` opts out for a console
+behind a proxy that already throttles. Both flags reach the chart through
+raw `controllers.console.containers.console.args`. Header
 mode takes the identity verbatim from one configured trusted-proxy header,
 so the mode is only as strong as the network that carries it, and the chart
 enforces that precondition instead of documenting it: header mode fails the

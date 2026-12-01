@@ -88,6 +88,12 @@ type Config struct {
 	// attempts (#889). Set true only when a trusted proxy in front of the
 	// console already throttles login attempts.
 	DisableLoginRateLimit bool
+	// TrustedProxies are the proxy networks whose X-Forwarded-For the
+	// login throttle may trust; nil (the default) never trusts a
+	// forwarding header and the throttle key stays the TCP peer. Naming a
+	// network makes X-Forwarded-For from it trusted, so list only proxies
+	// you control.
+	TrustedProxies []*net.IPNet
 	// ContributeStatusURL is the base URL of the contribution status API
 	// (the manager's contribution listener serving GET
 	// /v1/contributions/<run>). Empty renders the contribution pages'
@@ -104,11 +110,13 @@ type Config struct {
 // Server is the console's HTTP server. Construct it with NewServer and serve
 // Handler.
 type Server struct {
-	auth       *Authenticator
-	backend    Backend
-	contribute *httpContributeClient
-	minter     contributeMinter
-	settled    contributeSettled
+	auth *Authenticator
+	// loginTrustedProxies mirrors cfg.TrustedProxies; see loginClientKey.
+	loginTrustedProxies []*net.IPNet
+	backend             Backend
+	contribute          *httpContributeClient
+	minter              contributeMinter
+	settled             contributeSettled
 	// contributions reads one contribution's lifecycle status from the
 	// contribution listener. Nil when no status backend is configured.
 	contributions contributeStatusClient
@@ -150,10 +158,11 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("parse console templates: %w", err)
 	}
 	s := &Server{
-		auth:       auth,
-		backend:    NewBackend(cfg.BackendURL, cfg.BackendToken, cfg.BackendTimeout),
-		contribute: contribute,
-		pages:      pages,
+		auth:                auth,
+		loginTrustedProxies: cfg.TrustedProxies,
+		backend:             NewBackend(cfg.BackendURL, cfg.BackendToken, cfg.BackendTimeout),
+		contribute:          contribute,
+		pages:               pages,
 	}
 	if cfg.ContributeStatusURL != "" {
 		contributions, err := newHTTPContributeStatusClient(cfg.ContributeStatusURL, cfg.ContributeStatusToken)
@@ -257,7 +266,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", http.StatusBadRequest)
 		return
 	}
-	key := loginClientKey(r)
+	key := s.loginClientKey(r)
 	if retry := s.auth.loginRetryAfter(key); retry > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
 		http.Error(w, "too many failed logins", http.StatusTooManyRequests)
@@ -284,15 +293,43 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// loginClientKey identifies the client behind a login attempt. The port is
-// dropped so one client's connection churn is not a fresh budget, and the
-// peer address is the only trusted source: X-Forwarded-For is client-
-// controlled and would hand the throttle off to the attacker.
-func loginClientKey(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+// loginClientKey keys the throttle on the TCP peer, or on the leftmost
+// untrusted X-Forwarded-For hop when the peer is a configured trusted proxy.
+// An untrusted peer's header is never read, so it cannot inject the key.
+func (s *Server) loginClientKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if len(s.loginTrustedProxies) == 0 {
 		return host
 	}
-	return r.RemoteAddr
+	peer := net.ParseIP(strings.SplitN(host, "%", 2)[0])
+	if peer == nil || !ipInProxies(peer, s.loginTrustedProxies) {
+		return host
+	}
+	hops := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop := strings.TrimSpace(hops[i])
+		hop = strings.TrimSuffix(strings.TrimPrefix(hop, "["), "]")
+		ip := net.ParseIP(hop)
+		if ip == nil {
+			break
+		}
+		if !ipInProxies(ip, s.loginTrustedProxies) {
+			return hop
+		}
+	}
+	return host
+}
+
+func ipInProxies(ip net.IP, proxies []*net.IPNet) bool {
+	for _, proxy := range proxies {
+		if proxy.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // handleLogout destroys the session. The POST must carry the session's CSRF
