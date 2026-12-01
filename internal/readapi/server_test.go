@@ -496,6 +496,19 @@ func TestServerRedactionEndToEnd(t *testing.T) {
 	run.Status.LifecycleReportActiveRetryToken = "SECRET-ACTIVE-RETRY-TOKEN"
 	run.Status.CheckFingerprint = "SECRET-CHECK-FINGERPRINT"
 	run.Status.FailedCheckFingerprint = "SECRET-FAILED-CHECK-FINGERPRINT"
+	// The durable retry record and the repair context both carry receipts: the
+	// run detail page states the derived posture, never these values.
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
+		ID:          "SECRET-RETRY-REQUEST-ID",
+		RequestedAt: metav1.NewTime(testNow.Add(-time.Hour)),
+		State:       courierv1alpha1.RetryRequestStateRefused,
+		Reason:      courierv1alpha1.RetryRefusalUpstreamClosed,
+		AttemptID:   "SECRET-ATTEMPT-ID",
+	}
+	run.Status.CIRepair = &courierv1alpha1.CIRepairContext{
+		Head: "abc123", Attempt: 1, Logs: "SECRET-REPAIR-LOGS",
+		FenceToken: "SECRET-REPAIR-FENCE-TOKEN", MaxAttempts: 3,
+	}
 	run.Status.Conditions = []metav1.Condition{
 		{Type: courierv1alpha1.ConditionLifecycleReported, Status: metav1.ConditionTrue, Reason: "SECRET-LIFECYCLE-REASON ghp_AAAAABBBBBCCCCCDDDDDEEEEE", LastTransitionTime: metav1.NewTime(testNow)},
 		{Type: courierv1alpha1.ConditionCapacityRecovery, Status: metav1.ConditionTrue, Reason: "SECRET-CAPACITY-REASON", LastTransitionTime: metav1.NewTime(testNow)},
@@ -540,6 +553,10 @@ func TestServerRedactionEndToEnd(t *testing.T) {
 			// never cross, whatever their condition type or content.
 			"SECRET-LIFECYCLE-REASON", "ghp_AAAAABBBBBCCCCCDDDDDEEEEE",
 			"SECRET-CAPACITY-REASON", "SECRET-UNLISTED-REASON",
+			// Retry request IDs, source attempt identities, and repair-context
+			// receipts are source receipts too: only the derived posture crosses.
+			"SECRET-RETRY-REQUEST-ID", "SECRET-ATTEMPT-ID",
+			"SECRET-REPAIR-LOGS", "SECRET-REPAIR-FENCE-TOKEN",
 			`"conditionReason"`,
 		} {
 			if strings.Contains(body, secret) {
@@ -552,6 +569,9 @@ func TestServerRedactionEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(detailRec.Body.String(), `"type":"`+courierv1alpha1.ConditionLifecycleReported+`"`) {
 		t.Error("expected the allowlisted condition itself to survive the round trip")
+	}
+	if !strings.Contains(detailRec.Body.String(), `"posture":"retry-refused"`) {
+		t.Error("expected the derived source-attempt posture to survive the round trip")
 	}
 }
 

@@ -174,6 +174,7 @@ type RunDetail struct {
 	Publication       PublicationHealth      `json:"publication"`
 	CIPark            *CIParkHealth          `json:"ciPark,omitempty"`
 	LifecycleReport   LifecycleReportHealth  `json:"lifecycleReport"`
+	SourceAttempt     SourceAttemptHealth    `json:"sourceAttempt"`
 	Admission         AdmissionHealth        `json:"admission"`
 	Reap              ReapHealth             `json:"reap"`
 	WorkspaceSafety   *WorkspaceSafetyView   `json:"workspaceSafety,omitempty"`
@@ -266,6 +267,32 @@ type LifecycleReportHealth struct {
 	ObservedAt          *metav1.Time `json:"observedAt,omitempty"`
 	HasActiveRetryToken bool         `json:"hasActiveRetryToken"`
 	HasLastRetryToken   bool         `json:"hasLastRetryToken"`
+}
+
+// SourceAttemptHealth is the derived source-attempt posture of a run: what the
+// operator's durable retry record, repair park, and lifecycle report say about
+// whether a source retry is outstanding and how it settled. It is always
+// present so a page never has to infer absence from a missing block. The
+// record's request ID and source attempt identity are receipts and are never
+// projected, in any form; the reason is admitted only through the closed
+// refusal vocabulary. Nil repair fields mean no record of that kind exists —
+// never a zero budget or zero attempts.
+type SourceAttemptHealth struct {
+	// Posture is one of the SourceAttemptPosture* values.
+	Posture         string       `json:"posture"`
+	HasRetryRequest bool         `json:"hasRetryRequest"`
+	RequestedAt     *metav1.Time `json:"requestedAt,omitempty"`
+	SettledAt       *metav1.Time `json:"settledAt,omitempty"`
+	RefusalReason   string       `json:"refusalReason,omitempty"`
+	// RepairAttemptsConsumed mirrors Status.CIPark.Attempts: repair
+	// opportunities the run has used. Nil means the run carries no park record.
+	RepairAttemptsConsumed *int64 `json:"repairAttemptsConsumed,omitempty"`
+	// RepairBudgetMaxAttempts mirrors Status.CIRepair.MaxAttempts, the lane
+	// budget the operator handed this run. Nil means the run was never handed a
+	// repair context, so no budget is recorded on it.
+	RepairBudgetMaxAttempts *int64 `json:"repairBudgetMaxAttempts,omitempty"`
+	// ReportSettlement is one of the SourceAttemptReport* values.
+	ReportSettlement string `json:"reportSettlement"`
 }
 
 // AdmissionHealth projects admission evidence and the phase/reservation

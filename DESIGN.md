@@ -3152,9 +3152,9 @@ never through JavaScript or a Kubernetes watch — and stops polling when the
 backend is unconfigured. The run-detail page (#826) reads the single-run
 projection (`/v1/runs/{name}`, still one named Get behind the read API) and
 renders the run's identity, the allowlisted status blocks (heartbeat,
-admission, checkpoint, publication, CI park, lifecycle report, coordinator
-diagnostic, reap, workspace safety), and a bounded event timeline derived
-only from recorded status timestamps (at most the newest
+admission, checkpoint, publication, CI park, lifecycle report, source attempt,
+coordinator diagnostic, reap, workspace safety), and a bounded event timeline
+derived only from recorded status timestamps (at most the newest
 `readapi.MaxTimelineEntries` entries, omission explicit, truncation stated).
 Every entry carries its own source of truth — the run-object field path that
 holds the stamp and which authority writes it — and the payload states the
@@ -3168,8 +3168,24 @@ release, an outstanding retry, and the capacity-recovery ownership hold whose
 unsafe-workspace case the controller itself records. The per-repository audit
 floor compares other runs and is never derivable per run; the payload states
 whether the run's phase is governed by it, and the page names it only for those
-phases rather than implying a hold that cannot apply. The console still probes the read API's
-`/healthz` path for the page backend note when `--backend-url` is configured.
+phases rather than implying a hold that cannot apply. The source-attempt block
+states the explicit-retry posture in a closed derived vocabulary
+(`no-retry-request`, `retry-requested`, `retry-requeued`, `retry-moot`,
+`retry-refused`, `retry-state-unknown`) with the record's request and
+settlement times, the refusal reason when one was recorded, the repair attempts
+used and the lane repair budget (present only while the run still carries a CI
+park or repair record, since the controller clears both when a park ends or is
+abandoned), and whether the source lifecycle report has settled. A stopped run
+reads as owing a report (`report-outstanding`) only on the phases the controller
+holds for one; a Done run is reaped through its source resolve, not the report
+gate, so it never reads as owing a report. The retry record's request ID and the
+source attempt identity are source receipts, so presence, state, timestamps,
+and the bounded refusal reason are all the projection serves: an operator
+reads which settlement a record is in and never gets a receipt handle. A
+state or reason this vocabulary does not know reads as unknown, and a repair
+count the run never recorded stays absent rather than zero. The console still
+probes the read API's `/healthz` path for the page backend note when
+`--backend-url` is configured.
 The console additionally carries a bounded
 contribution form, a mutating, credentialed
 outbound-HTTP surface that submits server-side through the operator's

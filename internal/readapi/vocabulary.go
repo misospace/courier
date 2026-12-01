@@ -12,6 +12,8 @@
 package readapi
 
 import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 )
 
@@ -153,6 +155,18 @@ func phaseIsTerminal(phase courierv1alpha1.Phase) bool {
 	return false
 }
 
+// phaseOwesLifecycleReport reports whether a stopped run is one the controller
+// holds for an unsettled source lifecycle report. It is phaseIsTerminal minus
+// Done: a Done run is reaped through resolveCompleted, which gates on the
+// done-at marker and the source resolve rather than the LifecycleReported
+// condition, so the controller never expects a report from it. This mirrors the
+// controller's terminal dispatch (internal/controller/coderun_controller.go) and
+// the reap-settlement hold, so the reap view and the source-attempt posture
+// share one rule for which phases owe a report.
+func phaseOwesLifecycleReport(phase courierv1alpha1.Phase) bool {
+	return phaseIsTerminal(phase) && phase != courierv1alpha1.PhaseDone
+}
+
 // capacityExhaustionCategories mirrors IsCapacityExhaustionRun in
 // internal/controller/capacity_recovery.go: the terminal diagnostic categories
 // that put a BlockedExternal run in the operator's capacity-recovery path.
@@ -235,4 +249,121 @@ const (
 	// TimelineAuthorityAPIServer is the API server's bookkeeping for the object
 	// itself, namely its creation timestamp.
 	TimelineAuthorityAPIServer = "apiserver"
+)
+
+// Source-attempt postures name, in derived terms, where the run's explicit
+// source retry stands: whether one is outstanding, and how it settled. They are
+// the only shape the durable retry record ever takes on this surface — its
+// request ID and source attempt identity are receipts and never cross.
+const (
+	SourceAttemptPostureNone      = "no-retry-request"
+	SourceAttemptPostureRequested = "retry-requested"
+	SourceAttemptPostureRequeued  = "retry-requeued"
+	SourceAttemptPostureMoot      = "retry-moot"
+	SourceAttemptPostureRefused   = "retry-refused"
+	SourceAttemptPostureUnknown   = "retry-state-unknown"
+)
+
+// SourceAttemptPostureFor maps a durable retry-request state onto its posture.
+// An empty or out-of-enum state is unknown rather than interpreted, so a record
+// this vocabulary does not know can never read as a settled posture. Absence of
+// a record is a fact about the record rather than its state, so the caller
+// projects it as SourceAttemptPostureNone. Exported so internal/controller can
+// pin the mapping against the condition its own retry translation writes.
+func SourceAttemptPostureFor(state courierv1alpha1.RetryRequestState) string {
+	switch state {
+	case courierv1alpha1.RetryRequestStateRequested:
+		return SourceAttemptPostureRequested
+	case courierv1alpha1.RetryRequestStateRequeued:
+		return SourceAttemptPostureRequeued
+	case courierv1alpha1.RetryRequestStateMoot:
+		return SourceAttemptPostureMoot
+	case courierv1alpha1.RetryRequestStateRefused:
+		return SourceAttemptPostureRefused
+	}
+	return SourceAttemptPostureUnknown
+}
+
+// The retry refusal/moot reason vocabulary, mirrored from the API's closed
+// RetryRefusal* set (api/v1alpha1/coderun_types.go), which the CRD pattern
+// enforces at the write path. This package only reads the values; the controller
+// remains their sole writer.
+const (
+	RetryRefusalNotRetryablePhase        = "not-retryable-phase"
+	RetryRefusalAutomaticRecoveryChannel = "automatic-recovery-channel"
+	RetryRefusalActiveOwnerExists        = "active-owner-exists"
+	RetryRefusalAlreadyRequeued          = "already-requeued"
+	RetryRefusalUpstreamClosed           = "upstream-closed"
+	RetryRefusalUnsupportedSource        = "unsupported-source"
+	RetryRefusalStaleGeneration          = "stale-generation"
+	RetryRefusalSourceRefused            = "source-refused"
+	RetryRefusalHeldForHuman             = "held-for-human"
+	// RetryRefusalUnknown names a reason outside the closed vocabulary: a value
+	// this package does not recognize is reported as unknown, never passed
+	// through, so unrecognized text cannot reach a response through this field.
+	RetryRefusalUnknown = "refusal-unknown"
+)
+
+// RetryRefusalFor admits only the closed refusal vocabulary: the empty reason
+// (no refusal stated) stays empty, a mirrored value crosses unchanged, and
+// anything else collapses to RetryRefusalUnknown. Free text never crosses.
+func RetryRefusalFor(reason string) string {
+	if reason == "" {
+		return ""
+	}
+	switch reason {
+	case RetryRefusalNotRetryablePhase, RetryRefusalAutomaticRecoveryChannel,
+		RetryRefusalActiveOwnerExists, RetryRefusalAlreadyRequeued,
+		RetryRefusalUpstreamClosed, RetryRefusalUnsupportedSource,
+		RetryRefusalStaleGeneration, RetryRefusalSourceRefused,
+		RetryRefusalHeldForHuman:
+		return reason
+	}
+	return RetryRefusalUnknown
+}
+
+// These lifecycle-report settlement reasons mirror
+// internal/controller/coderun_controller.go's lifecycle report gate.
+const (
+	lifecycleReportPublishedReason        = "Published"
+	lifecycleReportSupersededReason       = "Superseded"
+	lifecycleReportPermanentRefusalReason = "PermanentRefusal"
+)
+
+// LifecycleReportSettled mirrors lifecycleReportSettled in
+// internal/controller/coderun_controller.go: the source lifecycle report is
+// settled only when the LifecycleReported condition carries Status=True with
+// reason Published, Superseded, or PermanentRefusal. A missing, Unknown, or
+// False condition settles nothing, and Status=True with any other reason is
+// defended against by name. The first condition of the type wins, as the
+// controller's apimeta.FindStatusCondition lookup does. Exported so the
+// controller can pin the mirror and the reap and source-attempt views share one
+// settlement rule.
+func LifecycleReportSettled(run *courierv1alpha1.CoderRun) bool {
+	if run == nil {
+		return false
+	}
+	for i := range run.Status.Conditions {
+		cond := run.Status.Conditions[i]
+		if cond.Type != courierv1alpha1.ConditionLifecycleReported {
+			continue
+		}
+		if cond.Status != metav1.ConditionTrue {
+			return false
+		}
+		switch cond.Reason {
+		case lifecycleReportPublishedReason, lifecycleReportSupersededReason, lifecycleReportPermanentRefusalReason:
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+// Source-attempt report settlements: whether the run's source lifecycle report
+// has settled, is owed on a run that has stopped, or is not yet due.
+const (
+	SourceAttemptReportSettled     = "report-settled"
+	SourceAttemptReportOutstanding = "report-outstanding"
+	SourceAttemptReportNotDue      = "report-not-due"
 )

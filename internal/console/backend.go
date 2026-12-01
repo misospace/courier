@@ -224,6 +224,18 @@ type RunDetailResult struct {
 		HasActiveRetryToken bool   `json:"hasActiveRetryToken"`
 		HasLastRetryToken   bool   `json:"hasLastRetryToken"`
 	}
+	// SourceAttempt carries the read API's derived source-attempt vocabulary.
+	// It never carries a retry request ID or any other source receipt.
+	SourceAttempt struct {
+		Posture                 string `json:"posture"`
+		HasRetryRequest         bool   `json:"hasRetryRequest"`
+		RequestedAt             string `json:"requestedAt"`
+		SettledAt               string `json:"settledAt"`
+		RefusalReason           string `json:"refusalReason"`
+		RepairAttemptsConsumed  *int64 `json:"repairAttemptsConsumed"`
+		RepairBudgetMaxAttempts *int64 `json:"repairBudgetMaxAttempts"`
+		ReportSettlement        string `json:"reportSettlement"`
+	} `json:"sourceAttempt"`
 	Coordinator *struct {
 		Category   string `json:"category"`
 		ExitCode   *int32 `json:"exitCode"`
