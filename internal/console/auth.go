@@ -76,17 +76,21 @@ func (s *sessionStore) delete(id string) {
 // operator token: wrong guesses stay cheap for the console but must not be
 // free for the client.
 const (
-	// failedLoginLimit is how many wrong token attempts one client may
-	// make per window before POST /login is refused outright.
-	failedLoginLimit = 5
-	// loginAttemptWindow is the fixed window a client's failure count
-	// lives in. Fixed-window recovery is deterministic: a throttled
+	// DefaultLoginFailureLimit is how many wrong token attempts one client
+	// may make per window before POST /login is refused outright.
+	DefaultLoginFailureLimit = 5
+	// DefaultLoginFailureWindow is the fixed window a client's failure
+	// count lives in. Fixed-window recovery is deterministic: a throttled
 	// client is admitted again no later than one window after the
 	// failure that opened its window, and denied attempts change nothing.
-	loginAttemptWindow = 15 * time.Minute
+	DefaultLoginFailureWindow = 15 * time.Minute
 	// maxLoginTrackedClients bounds the table: a spray churns it instead
 	// of growing it, mirroring ipLimiter.
 	maxLoginTrackedClients = 1024
+
+	maxLoginFailureLimit  = 1000
+	minLoginFailureWindow = time.Second
+	maxLoginFailureWindow = 24 * time.Hour
 )
 
 // loginAttemptTracker counts wrong token attempts per client key. Like
@@ -96,6 +100,21 @@ const (
 type loginAttemptTracker struct {
 	mu       sync.Mutex
 	attempts map[string]loginWindow
+	// limit and window carry the configured posture; zero resolves to the
+	// defaults.
+	limit  int
+	window time.Duration
+}
+
+func (t *loginAttemptTracker) posture() (int, time.Duration) {
+	limit, window := t.limit, t.window
+	if limit == 0 {
+		limit = DefaultLoginFailureLimit
+	}
+	if window == 0 {
+		window = DefaultLoginFailureWindow
+	}
+	return limit, window
 }
 
 // loginWindow is one client's counted failures and the window they started
@@ -110,11 +129,12 @@ type loginWindow struct {
 func (t *loginAttemptTracker) retryAfter(key string, now time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	limit, window := t.posture()
 	entry, ok := t.attempts[key]
 	if !ok {
 		return 0
 	}
-	if reset := entry.start.Add(loginAttemptWindow); now.Before(reset) && entry.count >= failedLoginLimit {
+	if reset := entry.start.Add(window); now.Before(reset) && entry.count >= limit {
 		return reset.Sub(now)
 	}
 	return 0
@@ -125,15 +145,16 @@ func (t *loginAttemptTracker) retryAfter(key string, now time.Time) time.Duratio
 func (t *loginAttemptTracker) recordFailure(key string, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	_, window := t.posture()
 	if t.attempts == nil {
 		t.attempts = make(map[string]loginWindow)
 	}
 	for held, entry := range t.attempts {
-		if now.After(entry.start.Add(loginAttemptWindow)) {
+		if now.After(entry.start.Add(window)) {
 			delete(t.attempts, held)
 		}
 	}
-	if entry, ok := t.attempts[key]; ok && now.Before(entry.start.Add(loginAttemptWindow)) {
+	if entry, ok := t.attempts[key]; ok && now.Before(entry.start.Add(window)) {
 		entry.count++
 		t.attempts[key] = entry
 		return
@@ -166,6 +187,12 @@ type Authenticator struct {
 	key           []byte
 	sessions      sessionStore
 	attempts      loginAttemptTracker
+	// loginMu serializes the throttle check, the token comparison, and the
+	// success/failure accounting of one login exchange. The tracker's own
+	// lock only bounds its map; without this lock two requests sharing a
+	// client key could both observe a sub-limit count and both reach the
+	// comparison (#889 review).
+	loginMu sync.Mutex
 	// insecureCookies is the explicit opt-out of the Secure cookie
 	// posture (see Config.InsecureCookies). The zero value is the secure
 	// posture.
@@ -176,11 +203,20 @@ type Authenticator struct {
 	throttleDisabled bool
 	// now is the clock; tests pin it.
 	now func() time.Time
+	// loginHold is a test-only rendezvous inside the login critical
+	// section, used to observe its concurrency; nil in production.
+	loginHold func()
 }
 
 // newAuthenticator builds the authenticator from the server configuration,
 // failing closed on an incomplete or unknown mode.
 func newAuthenticator(cfg Config) (*Authenticator, error) {
+	if cfg.LoginFailureLimit != 0 && (cfg.LoginFailureLimit < 1 || cfg.LoginFailureLimit > maxLoginFailureLimit) {
+		return nil, fmt.Errorf("console: LoginFailureLimit %d is outside 1..%d", cfg.LoginFailureLimit, maxLoginFailureLimit)
+	}
+	if cfg.LoginFailureWindow != 0 && (cfg.LoginFailureWindow < minLoginFailureWindow || cfg.LoginFailureWindow > maxLoginFailureWindow) {
+		return nil, fmt.Errorf("console: LoginFailureWindow %s is outside %s..%s", cfg.LoginFailureWindow, minLoginFailureWindow, maxLoginFailureWindow)
+	}
 	a := &Authenticator{
 		mode:             cfg.Mode,
 		trustedHeader:    cfg.TrustedHeader,
@@ -188,7 +224,11 @@ func newAuthenticator(cfg Config) (*Authenticator, error) {
 		key:              cfg.SessionKey,
 		insecureCookies:  cfg.InsecureCookies,
 		throttleDisabled: cfg.DisableLoginRateLimit,
-		now:              time.Now,
+		attempts: loginAttemptTracker{
+			limit:  cfg.LoginFailureLimit,
+			window: cfg.LoginFailureWindow,
+		},
+		now: time.Now,
 	}
 	switch cfg.Mode {
 	case AuthModeToken:
@@ -246,27 +286,53 @@ func (a *Authenticator) sessionAndIdentity(r *http.Request) (sessionID string, o
 	return sessionID, ok
 }
 
-// loginRetryAfter reports how long the client behind key must wait before
-// its next token attempt, or zero when the attempt may proceed.
-func (a *Authenticator) loginRetryAfter(key string) time.Duration {
-	if a.throttleDisabled {
-		return 0
-	}
-	return a.attempts.retryAfter(key, a.now())
-}
+// loginResult distinguishes the outcomes of a throttled login exchange.
+type loginResult int
 
-// recordFailedLogin counts one wrong token attempt for the client behind
-// key.
-func (a *Authenticator) recordFailedLogin(key string) {
-	if a.throttleDisabled {
-		return
-	}
-	a.attempts.recordFailure(key, a.now())
-}
+const (
+	loginAccepted loginResult = iota
+	// loginThrottled means the client's window already holds the limit of
+	// failures; the token was never compared.
+	loginThrottled
+	// loginCSRFRejected means the request carried a session whose CSRF
+	// token did not verify; the token was never compared and no failure
+	// was counted.
+	loginCSRFRejected
+	// loginBadToken means the token did not match; one failure was
+	// counted for the client.
+	loginBadToken
+)
 
-// resetFailedLogins clears the failed-login count for the client behind key.
-func (a *Authenticator) resetFailedLogins(key string) {
+// loginAttempt exchanges a token for a session cookie under the failed-login
+// throttle. The retry check, the CSRF gate, the token comparison, and the
+// success/failure accounting run as one critical section: a request that
+// finds a sub-limit count records its own outcome before any other request
+// sharing the client key can compare again, so no more than the limit of
+// wrong tokens per window can reach the comparison. Rendering and unrelated
+// requests stay outside the lock.
+func (a *Authenticator) loginAttempt(key, token string, verifyCSRF func() bool) (loginResult, *http.Cookie, time.Duration) {
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	if a.loginHold != nil {
+		a.loginHold()
+	}
+	if !a.throttleDisabled {
+		if retry := a.attempts.retryAfter(key, a.now()); retry > 0 {
+			return loginThrottled, nil, retry
+		}
+	}
+	if verifyCSRF != nil && !verifyCSRF() {
+		return loginCSRFRejected, nil, 0
+	}
+	cookie, ok := a.Login(token)
+	if !ok {
+		if !a.throttleDisabled {
+			a.attempts.recordFailure(key, a.now())
+		}
+		return loginBadToken, nil, 0
+	}
 	a.attempts.reset(key)
+	return loginAccepted, cookie, 0
 }
 
 // Login checks the presented operator token against the accepted set and, on

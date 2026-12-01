@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/misospace/courier/internal/console"
 )
 
 // TestRunArgsFailsClosed covers the binary's flag validation: an incomplete
@@ -185,6 +187,9 @@ func TestParseFlagsLoginRateLimit(t *testing.T) {
 	if cfg.DisableLoginRateLimit {
 		t.Fatal("default posture does not throttle failed logins")
 	}
+	if cfg.LoginFailureLimit != console.DefaultLoginFailureLimit || cfg.LoginFailureWindow != console.DefaultLoginFailureWindow {
+		t.Fatalf("default throttle posture = (%d, %v), want (%d, %v)", cfg.LoginFailureLimit, cfg.LoginFailureWindow, console.DefaultLoginFailureLimit, console.DefaultLoginFailureWindow)
+	}
 
 	_, cfg, err = parseFlags(append(base, "--login-rate-limit=false"))
 	if err != nil {
@@ -192,6 +197,22 @@ func TestParseFlagsLoginRateLimit(t *testing.T) {
 	}
 	if !cfg.DisableLoginRateLimit {
 		t.Fatal("--login-rate-limit=false did not opt out of the throttle")
+	}
+
+	_, cfg, err = parseFlags(append(base, "--login-rate-limit-attempts=2", "--login-rate-limit-window=1m"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LoginFailureLimit != 2 || cfg.LoginFailureWindow != time.Minute {
+		t.Fatalf("custom throttle flags = (%d, %v), want (2, 1m)", cfg.LoginFailureLimit, cfg.LoginFailureWindow)
+	}
+
+	// Out-of-range settings fail at construction, not at first login.
+	if err := runArgs(append(base, "--login-rate-limit-attempts=0")); err == nil {
+		t.Fatal("--login-rate-limit-attempts=0 was accepted")
+	}
+	if err := runArgs(append(base, "--login-rate-limit-window=500ms")); err == nil {
+		t.Fatal("--login-rate-limit-window=500ms was accepted")
 	}
 }
 

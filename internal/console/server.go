@@ -88,11 +88,21 @@ type Config struct {
 	// attempts (#889). Set true only when a trusted proxy in front of the
 	// console already throttles login attempts.
 	DisableLoginRateLimit bool
+	// LoginFailureLimit is how many wrong token attempts one client may
+	// make per window before POST /login is refused. Zero uses
+	// DefaultLoginFailureLimit; valid values are 1 through 1000.
+	LoginFailureLimit int
+	// LoginFailureWindow is the fixed window LoginFailureLimit counts in.
+	// Zero uses DefaultLoginFailureWindow; valid values are 1s through
+	// 24h.
+	LoginFailureWindow time.Duration
 	// TrustedProxies are the proxy networks whose X-Forwarded-For the
 	// login throttle may trust; nil (the default) never trusts a
 	// forwarding header and the throttle key stays the TCP peer. Naming a
 	// network makes X-Forwarded-For from it trusted, so list only proxies
-	// you control.
+	// you control, and only ones that strip a client-supplied
+	// X-Forwarded-For or append the connecting peer's real address: the
+	// rightmost unnamed hop is taken to be the client.
 	TrustedProxies []*net.IPNet
 	// ContributeStatusURL is the base URL of the contribution status API
 	// (the manager's contribution listener serving GET
@@ -254,9 +264,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 // handleLoginSubmit exchanges an operator token for a session cookie. The
 // login POST verifies a CSRF token only when the request already carries a
 // session — the groundwork path — and always fails closed on a bad token:
-// no cookie is set and the form re-renders. Once a client exceeds the
+// no cookie is set and the form re-renders. Once a client hits the
 // failed-login limit its attempts are refused with 429 + Retry-After
-// before the token is compared at all (#889).
+// before the token is compared at all (#889). The retry check, the CSRF
+// gate, the comparison, and the accounting run as one serialized step so
+// concurrent requests behind one client key cannot race past the limit;
+// rendering stays outside it.
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	if s.auth.mode == AuthModeHeader {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -267,35 +280,37 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := s.loginClientKey(r)
-	if retry := s.auth.loginRetryAfter(key); retry > 0 {
+	// When a session already exists, its CSRF token must verify before the
+	// request may mint another one. The check is deferred into the
+	// serialized login step to keep the documented order.
+	var csrfGate func() bool
+	if sessionID, ok := s.auth.SessionFromRequest(r); ok {
+		csrf := r.PostFormValue("csrf")
+		csrfGate = func() bool { return csrfVerify(s.auth.key, sessionID, csrf) }
+	}
+	result, cookie, retry := s.auth.loginAttempt(key, r.PostFormValue("token"), csrfGate)
+	switch result {
+	case loginThrottled:
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
 		http.Error(w, "too many failed logins", http.StatusTooManyRequests)
-		return
-	}
-	// When a session already exists, its CSRF token must verify before the
-	// request may mint another one.
-	if sessionID, ok := s.auth.SessionFromRequest(r); ok {
-		if !csrfVerify(s.auth.key, sessionID, r.PostFormValue("csrf")) {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-	}
-	cookie, ok := s.auth.Login(r.PostFormValue("token"))
-	if !ok {
-		s.auth.recordFailedLogin(key)
+	case loginCSRFRejected:
+		http.Error(w, "forbidden", http.StatusForbidden)
+	case loginBadToken:
 		data := s.pageData(r, "Sign in", "")
 		data.LoginError = "That token was not accepted."
 		s.render(w, http.StatusUnauthorized, "login", data)
-		return
+	case loginAccepted:
+		http.SetCookie(w, cookie)
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 	}
-	s.auth.resetFailedLogins(key)
-	http.SetCookie(w, cookie)
-	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 // loginClientKey keys the throttle on the TCP peer, or, when the peer is a
 // named proxy, on the rightmost X-Forwarded-For hop that is not one. The scan
 // runs right to left, so hops a client prepends cannot move its own key.
+// Repeated header fields form one ordered list (RFC 7230 3.2.2), so every
+// field is scanned, not just the first. The key is the canonical address, so
+// alternate spellings of one client share one bucket.
 func (s *Server) loginClientKey(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -308,19 +323,31 @@ func (s *Server) loginClientKey(r *http.Request) string {
 	if peer == nil || !ipInProxies(peer, s.loginTrustedProxies) {
 		return host
 	}
-	hops := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	var hops []string
+	for _, field := range r.Header.Values("X-Forwarded-For") {
+		hops = append(hops, strings.Split(field, ",")...)
+	}
 	for i := len(hops) - 1; i >= 0; i-- {
-		hop := strings.TrimSpace(hops[i])
-		hop = strings.TrimSuffix(strings.TrimPrefix(hop, "["), "]")
-		ip := net.ParseIP(hop)
+		ip := parseForwardedHop(hops[i])
 		if ip == nil {
 			break
 		}
 		if !ipInProxies(ip, s.loginTrustedProxies) {
-			return hop
+			return ip.String()
 		}
 	}
 	return host
+}
+
+// parseForwardedHop parses one X-Forwarded-For element: a bare address,
+// optionally bracketed (IPv6) and with a zone id dropped.
+func parseForwardedHop(hop string) net.IP {
+	hop = strings.TrimSpace(hop)
+	hop = strings.TrimSuffix(strings.TrimPrefix(hop, "["), "]")
+	if zone := strings.IndexByte(hop, '%'); zone >= 0 {
+		hop = hop[:zone]
+	}
+	return net.ParseIP(hop)
 }
 
 func ipInProxies(ip net.IP, proxies []*net.IPNet) bool {

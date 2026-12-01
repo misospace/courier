@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -88,22 +91,22 @@ func TestLoginAttemptTrackerCountsWindows(t *testing.T) {
 	if got := tracker.retryAfter("10.0.0.1", start); got != 0 {
 		t.Fatalf("fresh client retryAfter = %v, want 0", got)
 	}
-	for i := 0; i < failedLoginLimit; i++ {
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
 		tracker.recordFailure("10.0.0.1", start.Add(time.Duration(i)*time.Second))
 	}
-	if got := tracker.retryAfter("10.0.0.1", start.Add(time.Minute)); got <= 0 || got > loginAttemptWindow {
-		t.Fatalf("throttled retryAfter = %v, want inside (0, %v]", got, loginAttemptWindow)
+	if got := tracker.retryAfter("10.0.0.1", start.Add(time.Minute)); got <= 0 || got > DefaultLoginFailureWindow {
+		t.Fatalf("throttled retryAfter = %v, want inside (0, %v]", got, DefaultLoginFailureWindow)
 	}
 	if got := tracker.retryAfter("10.0.0.2", start); got != 0 {
 		t.Fatalf("other client retryAfter = %v, want 0", got)
 	}
 	// Denials change nothing: waiting mid-window still recovers on the
 	// original window's expiry.
-	mid := start.Add(loginAttemptWindow - time.Minute)
+	mid := start.Add(DefaultLoginFailureWindow - time.Minute)
 	if got := tracker.retryAfter("10.0.0.1", mid); got != time.Minute {
 		t.Fatalf("mid-window retryAfter = %v, want 1m", got)
 	}
-	if got := tracker.retryAfter("10.0.0.1", start.Add(loginAttemptWindow+time.Second)); got != 0 {
+	if got := tracker.retryAfter("10.0.0.1", start.Add(DefaultLoginFailureWindow+time.Second)); got != 0 {
 		t.Fatalf("expired-window retryAfter = %v, want 0", got)
 	}
 }
@@ -111,7 +114,7 @@ func TestLoginAttemptTrackerCountsWindows(t *testing.T) {
 func TestLoginAttemptTrackerSuccessResets(t *testing.T) {
 	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	var tracker loginAttemptTracker
-	for i := 0; i < failedLoginLimit; i++ {
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
 		tracker.recordFailure("10.0.0.1", start)
 	}
 	if tracker.retryAfter("10.0.0.1", start) == 0 {
@@ -121,7 +124,7 @@ func TestLoginAttemptTrackerSuccessResets(t *testing.T) {
 	if got := tracker.retryAfter("10.0.0.1", start); got != 0 {
 		t.Fatalf("post-reset retryAfter = %v, want 0", got)
 	}
-	for i := 0; i < failedLoginLimit; i++ {
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
 		tracker.recordFailure("10.0.0.1", start)
 	}
 	if tracker.retryAfter("10.0.0.1", start) == 0 {
@@ -134,7 +137,7 @@ func TestFailedLoginBurstReturns429(t *testing.T) {
 	server, _ := newThrottleTestServer(t, secrets, false)
 	h := server.Handler()
 	const client = "203.0.113.5:41234"
-	for i := 0; i < failedLoginLimit; i++ {
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
 		rec := postLoginFrom(t, h, client, "wrong-token")
 		if rec.Code != http.StatusUnauthorized || len(rec.Result().Cookies()) != 0 {
 			t.Fatalf("attempt %d = %d with cookies %v, want 401 and no cookie", i+1, rec.Code, rec.Result().Cookies())
@@ -161,7 +164,7 @@ func TestThrottleIsPerClient(t *testing.T) {
 	secrets := newTestSecrets(t)
 	server, _ := newThrottleTestServer(t, secrets, false)
 	h := server.Handler()
-	for i := 0; i <= failedLoginLimit; i++ {
+	for i := 0; i <= DefaultLoginFailureLimit; i++ {
 		postLoginFrom(t, h, "203.0.113.5:1", "wrong-token")
 	}
 	// Same host, different port: still one client, still throttled.
@@ -181,7 +184,7 @@ func TestSuccessfulLoginResetsThrottle(t *testing.T) {
 	// Stay one failure short of the limit so the correct token can still
 	// land: the throttle denies at the limit, so a success that resets
 	// must arrive below it.
-	for i := 0; i < failedLoginLimit-1; i++ {
+	for i := 0; i < DefaultLoginFailureLimit-1; i++ {
 		if rec := postLoginFrom(t, h, client, "wrong-token"); rec.Code != http.StatusUnauthorized {
 			t.Fatalf("pre-success attempt %d = %d, want 401", i+1, rec.Code)
 		}
@@ -189,7 +192,7 @@ func TestSuccessfulLoginResetsThrottle(t *testing.T) {
 	if rec := postLoginFrom(t, h, client, secrets.token); rec.Code != http.StatusSeeOther {
 		t.Fatalf("correct login below the limit = %d, want 303", rec.Code)
 	}
-	for i := 0; i < failedLoginLimit; i++ {
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
 		if rec := postLoginFrom(t, h, client, "wrong-token"); rec.Code != http.StatusUnauthorized {
 			t.Fatalf("post-success attempt %d = %d, want 401 (counter reset)", i+1, rec.Code)
 		}
@@ -204,10 +207,10 @@ func TestThrottleRecoversAfterWindow(t *testing.T) {
 	server, now := newThrottleTestServer(t, secrets, false)
 	h := server.Handler()
 	const client = "203.0.113.7:1"
-	for i := 0; i <= failedLoginLimit; i++ {
+	for i := 0; i <= DefaultLoginFailureLimit; i++ {
 		postLoginFrom(t, h, client, "wrong-token")
 	}
-	*now = now.Add(loginAttemptWindow + time.Second)
+	*now = now.Add(DefaultLoginFailureWindow + time.Second)
 	if rec := postLoginFrom(t, h, client, secrets.token); rec.Code != http.StatusSeeOther {
 		t.Fatalf("post-window login status = %d, want 303", rec.Code)
 	}
@@ -217,7 +220,7 @@ func TestLoginRateLimitDisabledFlag(t *testing.T) {
 	secrets := newTestSecrets(t)
 	server, _ := newThrottleTestServer(t, secrets, true)
 	h := server.Handler()
-	for i := 0; i < 3*failedLoginLimit; i++ {
+	for i := 0; i < 3*DefaultLoginFailureLimit; i++ {
 		rec := postLoginFrom(t, h, "203.0.113.8:1", "wrong-token")
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("disabled-throttle attempt %d = %d, want 401", i+1, rec.Code)
@@ -232,7 +235,7 @@ func TestThrottledClientsIsolatedBehindTrustedProxy(t *testing.T) {
 	secrets := newTestSecrets(t)
 	server := newProxyThrottleTestServer(t, secrets, "203.0.113.2/32")
 	h := server.Handler()
-	for i := 0; i <= failedLoginLimit; i++ {
+	for i := 0; i <= DefaultLoginFailureLimit; i++ {
 		if rec := postLoginFromProxy(t, h, "203.0.113.2:5555", "203.0.200.1", "wrong-token"); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusTooManyRequests {
 			t.Fatalf("attempt %d = %d, want 401 or 429", i+1, rec.Code)
 		}
@@ -249,7 +252,7 @@ func TestUnconfiguredPeerForwardedHeaderIgnored(t *testing.T) {
 	secrets := newTestSecrets(t)
 	server, _ := newThrottleTestServer(t, secrets, false)
 	h := server.Handler()
-	for i := 0; i <= failedLoginLimit; i++ {
+	for i := 0; i <= DefaultLoginFailureLimit; i++ {
 		postLoginFromProxy(t, h, "203.0.113.5:1", "198.51.100.7", "wrong-token")
 	}
 	// A different spoofed header from the same TCP peer is still its
@@ -267,7 +270,7 @@ func TestMultiHopTrustedChainKeysRightmostUntrustedHop(t *testing.T) {
 	server := newProxyThrottleTestServer(t, secrets, "203.0.113.2/32", "198.51.100.0/24")
 	h := server.Handler()
 	const chain = "198.51.100.9, 203.0.200.5, 203.0.113.2"
-	for i := 0; i <= failedLoginLimit; i++ {
+	for i := 0; i <= DefaultLoginFailureLimit; i++ {
 		postLoginFromProxy(t, h, "203.0.113.2:7", chain, "wrong-token")
 	}
 	if rec := postLoginFromProxy(t, h, "203.0.113.2:7", "203.0.200.6", secrets.token); rec.Code != http.StatusSeeOther {
@@ -282,12 +285,199 @@ func TestMalformedForwardedHeaderFallsBackToPeer(t *testing.T) {
 	secrets := newTestSecrets(t)
 	server := newProxyThrottleTestServer(t, secrets, "203.0.113.2/32")
 	h := server.Handler()
-	for i := 0; i <= failedLoginLimit; i++ {
+	for i := 0; i <= DefaultLoginFailureLimit; i++ {
 		postLoginFromProxy(t, h, "203.0.113.2:9", "bogus", "wrong-token")
 	}
 	if rec := postLoginFromProxy(t, h, "203.0.113.2:9", "", secrets.token); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("no-header login after malformed-header failures = %d, want 429", rec.Code)
 	}
+}
+
+// postLoginFromProxyFields submits a login form carrying one
+// X-Forwarded-For field per entry, as a chain of proxies each appending
+// its own field would.
+func postLoginFromProxyFields(t *testing.T, h http.Handler, remoteAddr string, fields []string, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"token": {token}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, field := range fields {
+		req.Header.Add("X-Forwarded-For", field)
+	}
+	req.RemoteAddr = remoteAddr
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestConcurrentFailedLoginsStayAtTheLimit is the check/use regression
+// (#889 review): with the limit not yet reached, arbitrarily many
+// concurrent requests must not all pass the retry check and reach the
+// token comparison before any records its failure. The loginHold hook
+// observes the critical section from the inside: at most one request may
+// be in it at a time, and across a burst exactly the limit may answer 401
+// (every wrong-token answer is a comparison) while the rest are refused
+// before comparing.
+func TestConcurrentFailedLoginsStayAtTheLimit(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server, _ := newThrottleTestServer(t, secrets, false)
+	var inside, peak atomic.Int64
+	server.auth.loginHold = func() {
+		n := inside.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		runtime.Gosched()
+		inside.Add(-1)
+	}
+	h := server.Handler()
+	const goroutines = 4 * DefaultLoginFailureLimit
+	const rounds = 8
+	for round := 0; round < rounds; round++ {
+		client := fmt.Sprintf("203.0.%d.5:1", round)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		codes := make(chan int, goroutines)
+		for i := 0; i < goroutines; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				rec := postLoginFrom(t, h, client, "wrong-token")
+				codes <- rec.Code
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(codes)
+		var denied, refused int
+		for code := range codes {
+			switch code {
+			case http.StatusUnauthorized:
+				denied++
+			case http.StatusTooManyRequests:
+				refused++
+			default:
+				t.Fatalf("concurrent wrong-token status = %d, want 401 or 429", code)
+			}
+		}
+		if denied != DefaultLoginFailureLimit {
+			t.Fatalf("round %d: comparisons reached = %d, want exactly %d", round, denied, DefaultLoginFailureLimit)
+		}
+		if refused != goroutines-DefaultLoginFailureLimit {
+			t.Fatalf("round %d: refused = %d, want %d", round, refused, goroutines-DefaultLoginFailureLimit)
+		}
+	}
+	if p := peak.Load(); p != 1 {
+		t.Fatalf("peak concurrent requests inside the login critical section = %d, want 1", p)
+	}
+}
+
+func TestRepeatedForwardedFieldsKeyAppendedHop(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server := newProxyThrottleTestServer(t, secrets, "203.0.113.2/32")
+	h := server.Handler()
+	// The attacker sends one spoofed field; the trusted proxy appends the
+	// real client address in a separate field. The key must be the real
+	// appended hop, so a fresh spoof cannot move the count.
+	flood := func(spoof string) {
+		postLoginFromProxyFields(t, h, "203.0.113.2:5", []string{spoof, "198.51.100.23"}, "wrong-token")
+	}
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
+		flood(fmt.Sprintf("203.0.113.%d", 100+i))
+	}
+	rec := postLoginFromProxyFields(t, h, "203.0.113.2:5", []string{"203.0.113.250", "198.51.100.23"}, secrets.token)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("spoofed-field login behind real hop = %d, want 429", rec.Code)
+	}
+	if rec := postLoginFromProxyFields(t, h, "203.0.113.2:5", []string{"203.0.113.251", "198.51.100.24"}, secrets.token); rec.Code != http.StatusSeeOther {
+		t.Fatalf("other real hop behind same proxy = %d, want 303", rec.Code)
+	}
+}
+
+func TestForwardedHopSpellingsShareOneBucket(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server := newProxyThrottleTestServer(t, secrets, "203.0.113.2/32")
+	h := server.Handler()
+	const long = "2001:0DB8:0000:0000:0000:0000:0000:0007"
+	const short = "2001:db8::7"
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
+		postLoginFromProxy(t, h, "203.0.113.2:5", long, "wrong-token")
+	}
+	if rec := postLoginFromProxy(t, h, "203.0.113.2:5", short, secrets.token); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("re-spelled hop login = %d, want 429 (one bucket)", rec.Code)
+	}
+}
+
+func TestCustomThrottleSettings(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server, err := NewServer(Config{
+		Mode:               AuthModeToken,
+		SessionKey:         []byte(secrets.sessionKey),
+		OperatorTokens:     [][]byte{[]byte(secrets.token)},
+		LoginFailureLimit:  2,
+		LoginFailureWindow: 2 * time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	server.auth.now = func() time.Time { return now }
+	h := server.Handler()
+	const client = "203.0.113.40:1"
+	for i := 0; i < 2; i++ {
+		if rec := postLoginFrom(t, h, client, "wrong-token"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("custom-limit attempt %d = %d, want 401", i+1, rec.Code)
+		}
+	}
+	rec := postLoginFrom(t, h, client, secrets.token)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("third attempt with custom limit 2 = %d, want 429", rec.Code)
+	}
+	if ra := rec.Header().Get("Retry-After"); ra != "120" {
+		t.Fatalf("Retry-After = %q, want 120 (custom 2m window)", ra)
+	}
+	now = now.Add(2*time.Minute + time.Second)
+	if rec := postLoginFrom(t, h, client, secrets.token); rec.Code != http.StatusSeeOther {
+		t.Fatalf("post-custom-window login = %d, want 303", rec.Code)
+	}
+}
+
+func TestThrottleSettingsValidation(t *testing.T) {
+	secrets := newTestSecrets(t)
+	base := Config{
+		Mode:           AuthModeToken,
+		SessionKey:     []byte(secrets.sessionKey),
+		OperatorTokens: [][]byte{[]byte(secrets.token)},
+	}
+	for _, cfg := range []Config{
+		withThrottle(base, -1, 0),
+		withThrottle(base, 0, -time.Second),
+		withThrottle(base, maxLoginFailureLimit+1, 0),
+		withThrottle(base, 0, maxLoginFailureWindow+time.Hour),
+		withThrottle(base, 0, time.Millisecond),
+	} {
+		if _, err := NewServer(cfg); err == nil {
+			t.Fatalf("out-of-range throttle settings (limit %d, window %v) were accepted", cfg.LoginFailureLimit, cfg.LoginFailureWindow)
+		}
+	}
+	for _, cfg := range []Config{
+		withThrottle(base, 1, time.Second),
+		withThrottle(base, maxLoginFailureLimit, maxLoginFailureWindow),
+	} {
+		if _, err := NewServer(cfg); err != nil {
+			t.Fatalf("bounded throttle settings (limit %d, window %v) rejected: %v", cfg.LoginFailureLimit, cfg.LoginFailureWindow, err)
+		}
+	}
+}
+
+func withThrottle(base Config, limit int, window time.Duration) Config {
+	cfg := base
+	cfg.LoginFailureLimit = limit
+	cfg.LoginFailureWindow = window
+	return cfg
 }
 
 func TestLoginAttemptTrackerBoundsTrackedClients(t *testing.T) {

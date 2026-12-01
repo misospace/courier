@@ -107,6 +107,8 @@ func parseFlags(args []string) (string, console.Config, error) {
 	var contributeURL, contributeStatusURL, contributeTokenFile, contributeStatusTokenFile, readAPITokenFile string
 	var backendTimeout, contributeTimeout time.Duration
 	var cookieSecure, loginRateLimit bool
+	var loginFailureLimit int
+	var loginFailureWindow time.Duration
 	var trustedProxy string
 	flags.StringVar(&bind, "bind", defaultBind, "listen address")
 	flags.StringVar(&authMode, "auth-mode", string(console.AuthModeToken), "authentication mode: token or header")
@@ -123,13 +125,18 @@ func parseFlags(args []string) (string, console.Config, error) {
 	flags.DurationVar(&contributeTimeout, "contribute-timeout", defaultContributeTimeout, "contribution admission timeout")
 	flags.BoolVar(&cookieSecure, "cookie-secure", true, "set the Secure attribute on session cookies; false is an explicit opt-out for a console reachable only over plaintext the operator controls")
 	flags.BoolVar(&loginRateLimit, "login-rate-limit", true, "throttle failed operator-token login attempts per client; false is an explicit opt-out for a console whose trusted proxy already throttles them")
-	flags.StringVar(&trustedProxy, "trusted-proxy", "", "comma-separated CIDRs or bare IPs whose connections may carry X-Forwarded-For for the login throttle; ignored in header mode")
+	flags.IntVar(&loginFailureLimit, "login-rate-limit-attempts", console.DefaultLoginFailureLimit, "wrong token attempts one client may make per window before POST /login is refused; 1..1000")
+	flags.DurationVar(&loginFailureWindow, "login-rate-limit-window", console.DefaultLoginFailureWindow, "fixed window the failed-login count lives in; 1s..24h")
+	flags.StringVar(&trustedProxy, "trusted-proxy", "", "comma-separated CIDRs or bare IPs whose connections may carry X-Forwarded-For for the login throttle; list only proxies that strip a client-supplied header or append your real peer; ignored in header mode")
 	if err := flags.Parse(args); err != nil {
 		return "", console.Config{}, err
 	}
 	proxies, err := parseTrustedProxies(trustedProxy)
 	if err != nil {
 		return "", console.Config{}, err
+	}
+	if loginFailureLimit == 0 || loginFailureWindow == 0 {
+		return "", console.Config{}, errors.New("courier-console --login-rate-limit-attempts and --login-rate-limit-window must not be zero; omit them for the defaults")
 	}
 	if (contributeURL == "") != (contributeTokenFile == "") {
 		return "", console.Config{}, errors.New("courier-console contribution admission requires both --contribute-url and --contribute-token-file")
@@ -147,6 +154,8 @@ func parseFlags(args []string) (string, console.Config, error) {
 		ContributeStatusURL:   contributeStatusURL,
 		InsecureCookies:       !cookieSecure,
 		DisableLoginRateLimit: !loginRateLimit,
+		LoginFailureLimit:     loginFailureLimit,
+		LoginFailureWindow:    loginFailureWindow,
 		TrustedProxies:        proxies,
 	}
 	if contributeTokenFile != "" {
