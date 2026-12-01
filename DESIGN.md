@@ -3253,11 +3253,11 @@ failures per fifteen-minute fixed window, then 429 with Retry-After and the
 login form again with the wait until that window ends — so guessing the shared
 token is never free. The retry check, the CSRF gate, the token comparison, and
 the success/failure accounting for one client key run inside one critical
-section, in that order, so a throttled request is refused before its CSRF token
-is examined and a CSRF refusal costs no attempt. The section is sharded by
-client key so a flood from one client cannot queue unrelated logins behind it. The client
-key is the TCP peer unless `--trusted-proxy` names the proxy network in
-front of the console, in which case the rightmost non-proxy
+section, in that order, so a throttled request is refused before its CSRF
+token is examined and a CSRF refusal costs no attempt. The section is sharded
+by client key so a flood from one client cannot queue unrelated logins behind
+it. The client key is the TCP peer unless `--trusted-proxy` names the proxy
+network in front of the console, in which case the rightmost non-proxy
 `X-Forwarded-For` hop keys the throttle: an unnamed peer's forwarding
 header is never read, and a named network makes that header trusted, so
 the knob shrinks the shared-bucket lockout rather than the peer trust.
