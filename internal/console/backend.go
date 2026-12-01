@@ -457,7 +457,18 @@ func NewBackend(baseURL string, token []byte, timeout time.Duration) Backend {
 	return &HTTPBackend{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
-		client:  &http.Client{Timeout: timeout},
+		client: &http.Client{
+			Timeout: timeout,
+			// Go's default policy keeps Authorization on a redirect that stays
+			// on the same host or moves to a subdomain of it, so a rewriting
+			// proxy or a hijacked subdomain would receive the read-API
+			// bearer. The read API never redirects: a 3xx is a
+			// misconfiguration, so none is followed and it surfaces as a
+			// *BackendError (or a failed health probe) instead.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
