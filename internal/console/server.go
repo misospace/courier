@@ -293,9 +293,9 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// loginClientKey keys the throttle on the TCP peer, or on the leftmost
-// untrusted X-Forwarded-For hop when the peer is a configured trusted proxy.
-// An untrusted peer's header is never read, so it cannot inject the key.
+// loginClientKey keys the throttle on the TCP peer, or, when the peer is a
+// named proxy, on the rightmost X-Forwarded-For hop that is not one. The scan
+// runs right to left, so hops a client prepends cannot move its own key.
 func (s *Server) loginClientKey(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

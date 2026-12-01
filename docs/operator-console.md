@@ -29,22 +29,20 @@ Wrong token attempts are throttled per client (#889): after five failed
 attempts within a 15-minute window, `POST /login` answers `429` with a
 `Retry-After` header until that window ends, without comparing the token at
 all. A successful login clears the client's count. The count keys on the
-direct TCP peer address; `X-Forwarded-For` is ignored unless a proxy is
-named. If your proxy already throttles logins itself, pass
+direct TCP peer address. If your proxy already throttles logins itself, pass
 `--login-rate-limit=false` (add the arg to
 `controllers.console.containers.console.args`).
 
 When the console sits behind a proxy, name it with `--trusted-proxy`
-(also via raw args; comma-separated CIDRs or bare IPs). The throttle then
-keys on the first `X-Forwarded-For` address that is not itself a named
-proxy, so clients behind the proxy keep separate counts instead of
-collapsing into one bucket the proxy shares. Naming a network makes the
-console trust that header from it, so list only proxies you control, and
-configure your proxy to overwrite `X-Forwarded-For` rather than append to
-what the client sent. A browser can still name another address in that
-header, so a throttled denial can land on the address it claims: the
-throttle no longer locks every client out at once, and it does not stop
-that one client from claiming a fresh address each try.
+(comma-separated CIDRs or bare IPs, also via raw args). The console reads
+`X-Forwarded-For` only from a peer in one of those networks. It keys on the
+rightmost hop that is not itself a named proxy. That hop is the one your
+proxy appends, so a client cannot move its own count by adding entries to
+the header. Clients behind the proxy keep separate counts rather than one
+shared bucket. Name only proxies you control. An unnamed hop in front of the
+client becomes the key for everyone behind it. When the header holds no
+usable address, the count falls back to the TCP peer. The throttle raises
+the cost of guessing. It is not an access control.
 
 **Header mode**. The console trusts an upstream authenticating proxy and
 takes the operator identity from one configured header

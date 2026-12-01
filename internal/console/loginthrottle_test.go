@@ -262,7 +262,7 @@ func TestUnconfiguredPeerForwardedHeaderIgnored(t *testing.T) {
 	}
 }
 
-func TestMultiHopTrustedChainKeysLeftmostUntrusted(t *testing.T) {
+func TestMultiHopTrustedChainKeysRightmostUntrustedHop(t *testing.T) {
 	secrets := newTestSecrets(t)
 	server := newProxyThrottleTestServer(t, secrets, "203.0.113.2/32", "198.51.100.0/24")
 	h := server.Handler()
@@ -271,7 +271,7 @@ func TestMultiHopTrustedChainKeysLeftmostUntrusted(t *testing.T) {
 		postLoginFromProxy(t, h, "203.0.113.2:7", chain, "wrong-token")
 	}
 	if rec := postLoginFromProxy(t, h, "203.0.113.2:7", "203.0.200.6", secrets.token); rec.Code != http.StatusSeeOther {
-		t.Fatalf("leftmost-untrusted-is-203.0.200.6 login = %d, want 303", rec.Code)
+		t.Fatalf("client keyed off the chain = %d, want 303", rec.Code)
 	}
 	if rec := postLoginFromProxy(t, h, "203.0.113.2:7", chain, secrets.token); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("original-chain login = %d, want 429", rec.Code)
