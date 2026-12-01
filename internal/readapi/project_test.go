@@ -631,6 +631,14 @@ func TestSourceAttemptReportSettlement(t *testing.T) {
 	if got := ProjectRunDetail(&running, testOptions()).SourceAttempt.ReportSettlement; got != SourceAttemptReportNotDue {
 		t.Fatalf("non-terminal report = %q, want %q", got, SourceAttemptReportNotDue)
 	}
+	// A Done run is reaped through resolveCompleted, not the report gate, so the
+	// controller never expects a report from it: an unsettled Done run reads as
+	// not-due, never as owing a report. This matches the reap hold, which also
+	// omits the report hold for Done runs.
+	done := runFixture("done-unsettled", "source", "lane", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
+	if got := ProjectRunDetail(&done, testOptions()).SourceAttempt.ReportSettlement; got != SourceAttemptReportNotDue {
+		t.Fatalf("Done-run unsettled report = %q, want %q", got, SourceAttemptReportNotDue)
+	}
 
 	for _, tc := range []struct {
 		name    string

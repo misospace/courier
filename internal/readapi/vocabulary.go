@@ -155,6 +155,18 @@ func phaseIsTerminal(phase courierv1alpha1.Phase) bool {
 	return false
 }
 
+// phaseOwesLifecycleReport reports whether a stopped run is one the controller
+// holds for an unsettled source lifecycle report. It is phaseIsTerminal minus
+// Done: a Done run is reaped through resolveCompleted, which gates on the
+// done-at marker and the source resolve rather than the LifecycleReported
+// condition, so the controller never expects a report from it. This mirrors the
+// controller's terminal dispatch (internal/controller/coderun_controller.go) and
+// the reap-settlement hold, so the reap view and the source-attempt posture
+// share one rule for which phases owe a report.
+func phaseOwesLifecycleReport(phase courierv1alpha1.Phase) bool {
+	return phaseIsTerminal(phase) && phase != courierv1alpha1.PhaseDone
+}
+
 // capacityExhaustionCategories mirrors IsCapacityExhaustionRun in
 // internal/controller/capacity_recovery.go: the terminal diagnostic categories
 // that put a BlockedExternal run in the operator's capacity-recovery path.

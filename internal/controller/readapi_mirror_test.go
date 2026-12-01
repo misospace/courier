@@ -213,6 +213,21 @@ func TestReadAPISourceAttemptMirrorPinsRetrySemantics(t *testing.T) {
 		}
 	}
 
+	// The default arms differ on purpose and this pins that divergence. The CRD
+	// enum (api/v1alpha1/coderun_types.go) limits State to the four values above,
+	// so no other state reaches either writer; if one somehow did,
+	// setRetryCondition falls through to Requested/Unknown while
+	// SourceAttemptPostureFor falls through to unknown posture. The read model
+	// refusing to interpret an unrecognized state is the safe side of that
+	// divergence, so it is asserted here rather than left implicit.
+	outOfEnum := courierv1alpha1.RetryRequestState("Requeued-And-Moot")
+	if got := readapi.SourceAttemptPostureFor(outOfEnum); got != readapi.SourceAttemptPostureUnknown {
+		t.Errorf("out-of-enum state posture = %q, want %q", got, readapi.SourceAttemptPostureUnknown)
+	}
+	if got := sourceAttemptPostureForConditionReason("SomeUnwrittenReason"); got != "" {
+		t.Errorf("unrecognized condition reason mapped to posture %q, want empty: the pin must not invent a posture", got)
+	}
+
 	// Every refusal or moot reason this package persists must be one the read
 	// model admits by name; anything else reaches the page as unknown.
 	for _, reason := range []string{

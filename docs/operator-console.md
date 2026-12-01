@@ -311,14 +311,19 @@ link, because the run projection carries no repository URL to trust.
 The detail page has a Source attempt block. It names the run's retry posture
 with a closed derived vocabulary: no retry request, retry requested, retry
 requeued, retry moot, retry refused, and unknown retry state. The block shows
-when the run asked for a retry and when the request settled, the refusal
-reason when the retry was refused, and how many repair attempts the run used
-against the lane's repair budget. A value the run never recorded renders as an
-em dash, never as a zero. An unknown retry state means the record holds a
-state the projection does not know, and the console shows that word instead of
-guessing a friendlier one. The block never shows the source attempt identity
-or any other source receipt. That redaction invariant holds for the whole
-console.
+when the run asked for a retry and when the request settled, and the refusal
+reason when the retry was refused. It also shows the repair attempts the run has
+used and the lane's repair budget, but only while the run still carries a CI
+park or repair record. When the park ends or is abandoned, the controller clears
+both records, so a run that has settled shows em dashes for those two figures
+rather than the total it once used. A value the run never recorded renders as an
+em dash, never as a zero. The lifecycle-report line says whether the source
+report settled. It reads "outstanding" only for a run that has stopped and still
+owes that report; a Done run is reaped through its source resolve instead and so
+never reads as owing one. An unknown retry state means the record holds a state
+the projection does not know, and the console shows that word instead of
+guessing a friendlier one. The block never shows the source attempt identity or
+any other source receipt. That redaction invariant holds for the whole console.
 
 The console reads a fixed set of GET paths on the configured backend:
 `GET /healthz`, `GET /v1/overview`, `GET /v1/lanes`, `GET /v1/sources`,

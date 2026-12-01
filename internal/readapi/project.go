@@ -469,7 +469,7 @@ func reapHolds(run *courierv1alpha1.CoderRun, marker string, markerAt *metav1.Ti
 	// but a Done run is reaped through resolveCompleted, which gates on the
 	// done-at marker and the source resolve instead, so an unsettled report
 	// must not read as a Done-run hold.
-	if run.Status.Phase != courierv1alpha1.PhaseDone && !LifecycleReportSettled(run) {
+	if phaseOwesLifecycleReport(run.Status.Phase) && !LifecycleReportSettled(run) {
 		holds = append(holds, "source report not settled")
 	}
 	if run.Status.CISettlement != nil {
@@ -604,7 +604,7 @@ func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 	switch {
 	case LifecycleReportSettled(run):
 		health.ReportSettlement = SourceAttemptReportSettled
-	case phaseIsTerminal(run.Status.Phase):
+	case phaseOwesLifecycleReport(run.Status.Phase):
 		health.ReportSettlement = SourceAttemptReportOutstanding
 	}
 	return health

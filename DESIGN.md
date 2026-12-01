@@ -3172,9 +3172,13 @@ phases rather than implying a hold that cannot apply. The source-attempt block
 states the explicit-retry posture in a closed derived vocabulary
 (`no-retry-request`, `retry-requested`, `retry-requeued`, `retry-moot`,
 `retry-refused`, `retry-state-unknown`) with the record's request and
-settlement times, the refusal reason when one was recorded, the repair
-attempts the run used against its lane's repair budget, and whether the
-source lifecycle report has settled. The retry record's request ID and the
+settlement times, the refusal reason when one was recorded, the repair attempts
+used and the lane repair budget (present only while the run still carries a CI
+park or repair record, since the controller clears both when a park ends or is
+abandoned), and whether the source lifecycle report has settled. A stopped run
+reads as owing a report (`report-outstanding`) only on the phases the controller
+holds for one; a Done run is reaped through its source resolve, not the report
+gate, so it never reads as owing a report. The retry record's request ID and the
 source attempt identity are source receipts, so presence, state, timestamps,
 and the bounded refusal reason are all the projection serves: an operator
 reads which settlement a record is in and never gets a receipt handle. A
