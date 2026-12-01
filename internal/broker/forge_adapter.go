@@ -52,7 +52,7 @@ func NewForgeAdapter(p Policy, provider forge.Provider, repositories forge.Repos
 func (a *ForgeAdapter) checkedRepository(ctx context.Context, pinned forge.Repository) (forge.Repository, error) {
 	live, err := a.policy.ResolveRepository(ctx, pinned.Canonical)
 	if err != nil {
-		return forge.Repository{}, &readFailure{op: "canonical repository revalidation", cause: err}
+		return forge.Repository{}, &providerFailure{message: "forge adapter: canonical repository revalidation read failed", cause: err}
 	}
 	if live.ID == "" || live.Canonical != pinned.Canonical || live.ID != pinned.ID || live.DefaultRef == "" {
 		return forge.Repository{}, errors.New("forge adapter: canonical repository identity changed")
@@ -71,19 +71,20 @@ func (a *ForgeAdapter) readRepository(ctx context.Context, repo string, capabili
 	return a.checkedRepository(ctx, pinned)
 }
 
-// readFailure collapses a provider read or repository revalidation error to a
-// fixed, credential-free message while preserving its transient-availability
-// classification: a transient failure means the world was never observed, and
-// the route layer must answer it retryably, never as a verified denial.
-type readFailure struct {
-	op    string
-	cause error
+// providerFailure collapses a provider read, write, or repository
+// revalidation error to a fixed, credential-free message while preserving the
+// cause's transient-availability classification: a transient failure means
+// the world was never observed, and the route layer must answer it retryably,
+// never as a verified denial. A definite refusal carries no marker, so it
+// stays definite through every boundary that wraps it.
+type providerFailure struct {
+	message string
+	cause   error
 }
 
-func (e *readFailure) Error() string { return "forge adapter: " + e.op + " read failed" }
-func (e *readFailure) Unwrap() error { return e.cause }
-
-func (e *readFailure) TransientAvailability() bool { return forge.IsTransientAvailability(e.cause) }
+func (e *providerFailure) Error() string               { return e.message }
+func (e *providerFailure) Unwrap() error               { return e.cause }
+func (e *providerFailure) TransientAvailability() bool { return forge.IsTransientAvailability(e.cause) }
 
 // WorkItem reads one work item from a repository pinned to this run.
 func (a *ForgeAdapter) WorkItem(ctx context.Context, repo, id string) (forge.WorkItem, error) {
@@ -93,7 +94,7 @@ func (a *ForgeAdapter) WorkItem(ctx context.Context, repo, id string) (forge.Wor
 	}
 	item, err := a.provider.ReadWorkItem(ctx, forge.WorkItemRef{Repo: canonical.Canonical, ID: id})
 	if err != nil {
-		return forge.WorkItem{}, &readFailure{op: "work item", cause: err}
+		return forge.WorkItem{}, &providerFailure{message: "forge adapter: work item read failed", cause: err}
 	}
 	return item, nil
 }
@@ -106,7 +107,7 @@ func (a *ForgeAdapter) Reviews(ctx context.Context, repo string, number int) ([]
 	}
 	reviews, err := a.provider.ListReviews(ctx, forge.PullRequestRef{Repo: canonical.Canonical, Number: number})
 	if err != nil {
-		return nil, &readFailure{op: "reviews", cause: err}
+		return nil, &providerFailure{message: "forge adapter: reviews read failed", cause: err}
 	}
 	return reviews, nil
 }
@@ -119,7 +120,7 @@ func (a *ForgeAdapter) Comments(ctx context.Context, repo string, number int) ([
 	}
 	comments, err := a.provider.ListComments(ctx, forge.PullRequestRef{Repo: canonical.Canonical, Number: number})
 	if err != nil {
-		return nil, &readFailure{op: "comments", cause: err}
+		return nil, &providerFailure{message: "forge adapter: comments read failed", cause: err}
 	}
 	return comments, nil
 }
@@ -135,7 +136,7 @@ func (a *ForgeAdapter) Checks(ctx context.Context, repo string, number int, head
 	}
 	checks, err := a.provider.ReadChecks(ctx, forge.PullRequestRef{Repo: canonical.Canonical, Number: number}, headSHA)
 	if err != nil {
-		return nil, &readFailure{op: "checks", cause: err}
+		return nil, &providerFailure{message: "forge adapter: checks read failed", cause: err}
 	}
 	return checks, nil
 }
@@ -148,7 +149,7 @@ func (a *ForgeAdapter) ReadPullRequest(ctx context.Context, repo string, number 
 	}
 	pr, err := a.provider.ReadPullRequest(ctx, forge.PullRequestRef{Repo: canonical.Canonical, Number: number})
 	if err != nil {
-		return forge.PullRequest{}, &readFailure{op: "pull request", cause: err}
+		return forge.PullRequest{}, &providerFailure{message: "forge adapter: pull request read failed", cause: err}
 	}
 	return pr, nil
 }
@@ -164,7 +165,7 @@ func (a *ForgeAdapter) Repository(ctx context.Context, repo, ref string) (Reposi
 	}
 	state, err := a.policy.ReadRef(ctx, live, ref)
 	if err != nil {
-		return RepositoryState{}, errors.New("forge adapter: live ref read failed")
+		return RepositoryState{}, &providerFailure{message: "forge adapter: live ref read failed", cause: err}
 	}
 	if state.Ref != ref || state.Exists && state.OID == "" {
 		return RepositoryState{}, errors.New("forge adapter: provider returned incomplete or different ref identity")
@@ -206,18 +207,24 @@ func (a *ForgeAdapter) readPullRequest(ctx context.Context, number int) (PullReq
 	}
 	pr, err := a.provider.ReadPullRequest(ctx, forge.PullRequestRef{Repo: base.Canonical, Number: number})
 	if err != nil {
-		return PullRequestState{}, errors.New("forge adapter: pull request read failed")
+		return PullRequestState{}, &providerFailure{message: "forge adapter: pull request read failed", cause: err}
 	}
 	if pr.Number != number || pr.BaseRepo == "" || pr.BaseRef == "" || pr.BaseSHA == "" || pr.HeadRepo == "" || pr.HeadRef == "" || pr.HeadSHA == "" {
 		return PullRequestState{}, errors.New("forge adapter: pull request identity is incomplete")
 	}
 	// Resolve both identities afresh; same-name substitutions are not accepted.
 	actualBase, err := a.policy.ResolveRepository(ctx, pr.BaseRepo)
-	if err != nil || actualBase.ID == "" || actualBase.ID != base.ID || actualBase.Canonical != base.Canonical {
+	if err != nil {
+		return PullRequestState{}, &providerFailure{message: "forge adapter: pull request base repository resolution failed", cause: err}
+	}
+	if actualBase.ID == "" || actualBase.ID != base.ID || actualBase.Canonical != base.Canonical {
 		return PullRequestState{}, errors.New("forge adapter: pull request base identity mismatch")
 	}
 	actualHead, err := a.policy.ResolveRepository(ctx, pr.HeadRepo)
-	if err != nil || actualHead.ID == "" || actualHead.ID != work.ID || actualHead.Canonical != work.Canonical {
+	if err != nil {
+		return PullRequestState{}, &providerFailure{message: "forge adapter: pull request head repository resolution failed", cause: err}
+	}
+	if actualHead.ID == "" || actualHead.ID != work.ID || actualHead.Canonical != work.Canonical {
 		return PullRequestState{}, errors.New("forge adapter: pull request head identity mismatch")
 	}
 	return PullRequestState{Number: pr.Number, State: pr.State, BaseRepo: actualBase.Canonical, BaseRef: pr.BaseRef, BaseOID: pr.BaseSHA, HeadRepo: actualHead.Canonical, HeadRef: pr.HeadRef, HeadOID: pr.HeadSHA, Title: pr.Title, Body: pr.Body, Draft: pr.Draft}, nil
@@ -240,7 +247,7 @@ func (a *ForgeAdapter) FindPullRequest(ctx context.Context, headRepo, headRef st
 	}
 	pulls, err := a.heads.ListPullRequestsByHead(ctx, forge.PullRequestRef{Repo: base.Canonical}, work.Canonical, headRef)
 	if err != nil {
-		return nil, errors.New("forge adapter: pull request head listing failed")
+		return nil, &providerFailure{message: "forge adapter: pull request head listing failed", cause: err}
 	}
 	out := make([]PullRequestState, 0, len(pulls))
 	for _, pr := range pulls {
@@ -289,7 +296,7 @@ func (a *ForgeAdapter) CreatePullRequest(ctx context.Context, in CreatePullReque
 	head := work.Canonical + ":" + in.HeadRef
 	created, err := a.provider.CreatePullRequest(ctx, forge.CreatePullRequestInput{Repo: base.Canonical, Head: head, HeadRepo: work.Canonical, HeadRef: in.HeadRef, Base: in.BaseRef, Title: in.Title, Body: in.Body, Draft: in.Draft})
 	if err != nil {
-		return 0, errors.New("forge adapter: create pull request failed")
+		return 0, &providerFailure{message: "forge adapter: create pull request failed", cause: err}
 	}
 	if created.Number <= 0 {
 		return 0, errors.New("forge adapter: provider returned invalid pull request number")
@@ -338,11 +345,11 @@ func (a *ForgeAdapter) UpdatePullRequest(ctx context.Context, number int, in Upd
 	}
 	_, err = a.provider.UpdatePullRequest(ctx, forge.PullRequestRef{Repo: a.base.Canonical, Number: number}, forge.UpdatePullRequestInput{Title: in.Title, Body: in.Body})
 	if err != nil {
-		return errors.New("forge adapter: update pull request failed")
+		return &providerFailure{message: "forge adapter: update pull request failed", cause: err}
 	}
 	after, err := a.PullRequest(ctx, number)
 	if err != nil {
-		return errors.New("forge adapter: post-update pull request read failed")
+		return &providerFailure{message: "forge adapter: post-update pull request read failed", cause: err}
 	}
 	if before.BaseRepo != after.BaseRepo || before.BaseRef != after.BaseRef || before.HeadRepo != after.HeadRepo || before.HeadRef != after.HeadRef || before.HeadOID != after.HeadOID {
 		return errors.New("forge adapter: pull request identity changed during metadata update")

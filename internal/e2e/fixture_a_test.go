@@ -258,12 +258,13 @@ func (p *fixturePublisher) OpenPullRequest(ctx context.Context, title, body stri
 // failure, and a call that never received an answer is an infrastructure
 // failure.
 //
-// The rule is the route's own: the broker answers every engine error with
-// HTTP 422 (internal/broker/server.go), and the control-side client reads a
-// definite 4xx as a denial and everything else — a transport failure, a
-// retryable status, a malformed answer — as a failure it may retry. The
-// fixture classifies the answer, never the engine's wording, so a reworded
-// refusal still reads as a refusal.
+// The rule is the route's own: the broker answers a definite engine error
+// with HTTP 422 and transient provider unavailability with a retryable 503
+// (internal/broker/server.go), and the control-side client reads a definite
+// 4xx as a denial and everything else — a transport failure, a retryable
+// status, a malformed answer — as a failure it may retry. The fixture
+// classifies the answer, never the engine's wording, so a reworded refusal
+// still reads as a refusal.
 func classifyRouteRefusal(what string, err error) error {
 	if err == nil {
 		return nil
@@ -355,10 +356,9 @@ func TestCreateRefusalClassification(t *testing.T) {
 
 // TestCreateRouteRefusalIsAPublicationBlock proves the classification
 // against the production route itself: the broker's create route refuses a
-// body that closes no work item, answers that refusal with the status it
-// answers every engine error with, and the seam reads the answer as a
-// blocked world — never an infrastructure failure — while the refusal
-// reaches no forge.
+// body that closes no work item with the definite 422, and the seam reads
+// the answer as a blocked world — never an infrastructure failure — while
+// the refusal reaches no forge.
 func TestCreateRouteRefusalIsAPublicationBlock(t *testing.T) {
 	if envtestClient == nil {
 		t.Skip("KUBEBUILDER_ASSETS is not set")
@@ -390,7 +390,7 @@ func TestCreateRouteRefusalIsAPublicationBlock(t *testing.T) {
 	if !errors.As(err, &blocked) {
 		t.Fatalf("create refusal = %v, want a publication block", err)
 	}
-	// The refusal is the route's own answer: the broker answers every
+	// The refusal is the route's own answer: the broker answers a definite
 	// engine error with 422, so the classification reads the status the
 	// route stated and not the engine's wording.
 	var callErr *harness.BrokerCallError
@@ -398,7 +398,7 @@ func TestCreateRouteRefusalIsAPublicationBlock(t *testing.T) {
 		t.Fatalf("create refusal = %v, want the broker's own answer", err)
 	}
 	if callErr.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("create refusal status = %d, want %d: the route answers every engine error with 422", callErr.StatusCode, http.StatusUnprocessableEntity)
+		t.Fatalf("create refusal status = %d, want %d: the route answers a definite engine error with 422", callErr.StatusCode, http.StatusUnprocessableEntity)
 	}
 	// The refusal reached no forge: no pull request claims the pinned head
 	// and no create was recorded.

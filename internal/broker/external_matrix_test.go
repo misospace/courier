@@ -704,3 +704,67 @@ func TestExternalMatrixClosedOrMergedUpstreamWorkDeniesFixPR(t *testing.T) {
 		})
 	}
 }
+
+// TestExternalMatrixTransientPublicationFailuresStayRetryable pins #898 at the
+// engine boundary: every publication-path read, revalidation, and write
+// preserves the provider failure's transient-availability classification end
+// to end, so the route layer answers retryably instead of stating a verified
+// denial, while a definite provider error stays definite.
+func TestExternalMatrixTransientPublicationFailuresStayRetryable(t *testing.T) {
+	resolve := func(*forgetest.Fake, *Policy) {}
+	fixPR := func(f *forgetest.Fake, p *Policy) {
+		p.Mode = ModeFixPR
+		p.PRNumber = 7
+		p.HeadAnchorOID = matrixAnchorOID
+		p.WorkAnchorOID = matrixAnchorOID
+		p.SourceIssue = SourceIssue{}
+		f.AddPullRequest(forge.PullRequest{Number: 7, Repo: matrixBaseCanonical, BaseRepo: matrixBaseCanonical, BaseRef: matrixBaseRef, BaseSHA: matrixBaseOID, HeadRepo: matrixWorkCanonical, HeadRef: matrixWorkRef, HeadSHA: matrixAnchorOID, State: "open", Title: "before", Body: "old"})
+	}
+	cases := []struct {
+		name   string
+		kind   forgetest.OpKind
+		mutate func(*forgetest.Fake, *Policy)
+		call   func(*PolicyEngine) error
+	}{
+		{"publish live ref read", forgetest.OpReadRef, resolve, func(e *PolicyEngine) error {
+			_, err := e.Publish(context.Background(), matrixPublishRequest(matrixAnchorOID))
+			return err
+		}},
+		{"create head listing", forgetest.OpListPullRequestsByHead, resolve, func(e *PolicyEngine) error {
+			_, _, err := e.CreatePullRequest(context.Background(), matrixAnchorOID, "issue 123", "Ships the packaging fix.\n\nCloses up/base#123", false)
+			return err
+		}},
+		{"create provider write", forgetest.OpCreatePullRequest, resolve, func(e *PolicyEngine) error {
+			_, _, err := e.CreatePullRequest(context.Background(), matrixAnchorOID, "issue 123", "Ships the packaging fix.\n\nCloses up/base#123", false)
+			return err
+		}},
+		{"fix-pr pinned pull request read", forgetest.OpReadPullRequest, fixPR, func(e *PolicyEngine) error {
+			return e.UpdateFixPR(context.Background(), UpdatePullRequest{Title: "after"})
+		}},
+		{"fix-pr metadata write", forgetest.OpUpdatePullRequest, fixPR, func(e *PolicyEngine) error {
+			return e.UpdateFixPR(context.Background(), UpdatePullRequest{Title: "after"})
+		}},
+	}
+	for _, tc := range cases {
+		for _, variant := range []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{"transient", transientForgeError{}, true},
+			{"definite", errMissing, false},
+		} {
+			t.Run(tc.name+"/"+variant.name, func(t *testing.T) {
+				fake, _, engine := newMatrixFixture(t, tc.mutate)
+				fake.FailNext(tc.kind, variant.err)
+				err := tc.call(engine)
+				if err == nil {
+					t.Fatal("the injected failure did not fail the call")
+				}
+				if got := forge.IsTransientAvailability(err); got != variant.want {
+					t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, variant.want, err)
+				}
+			})
+		}
+	}
+}

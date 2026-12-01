@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/misospace/courier/internal/forge"
 	couriergit "github.com/misospace/courier/internal/git"
 )
 
@@ -281,7 +282,10 @@ func (s *Server) importBundle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	if !s.validImportTip(r.Context(), req.ExpectedTip) {
+	if valid, err := s.validImportTip(r.Context(), req.ExpectedTip); err != nil {
+		respondImportObservation(w, err)
+		return
+	} else if !valid {
 		http.Error(w, "import denied", http.StatusUnprocessableEntity)
 		return
 	}
@@ -317,7 +321,10 @@ func (s *Server) importBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	// Re-observe while serialized with other imports so an admitted tip cannot
 	// change between the initial check and importing the worker bundle.
-	if !s.validImportTip(r.Context(), req.ExpectedTip) {
+	if valid, err := s.validImportTip(r.Context(), req.ExpectedTip); err != nil {
+		respondImportObservation(w, err)
+		return
+	} else if !valid {
 		http.Error(w, "import denied", http.StatusUnprocessableEntity)
 		return
 	}
@@ -332,27 +339,51 @@ func (s *Server) importBundle(w http.ResponseWriter, r *http.Request) {
 	respond(w, map[string]bool{"imported": true}, nil)
 }
 
-func (s *Server) validImportTip(ctx context.Context, expected string) bool {
+// validImportTip reports whether the bundle's tip is one this run may
+// re-stage. A failed observation is returned, never collapsed into a denial:
+// the retry the retryable answer enables must reach the re-observation
+// instead of landing on the definite "import denied". Every other refusal is
+// a check the observed world actually failed.
+func (s *Server) validImportTip(ctx context.Context, expected string) (bool, error) {
 	p := s.policy.policy
 	if err := ctx.Err(); err != nil {
-		return false
+		return false, nil
 	}
 	s.policy.mu.Lock()
 	defer s.policy.mu.Unlock()
 	base, work, pr, err := s.policy.observe(ctx)
-	if err != nil || s.policy.checkBase(base) != nil || s.policy.checkDestination(work) != nil {
-		return false
+	if err != nil {
+		return false, err
 	}
-	if err := s.policy.checkPR(pr, work.OID, s.policy.confirmed); err != nil {
-		return false
+	if s.policy.checkBase(base) != nil || s.policy.checkDestination(work) != nil {
+		return false, nil
+	}
+	// Import re-stages the worker bundle so the retry can re-run Publish; it is
+	// not a publication and enforces no live-base ancestry of its own. It trusts
+	// runTip so a tip pushed under an interrupted postflight may be re-imported,
+	// while Publish remains the place the mandatory postflight is enforced.
+	if s.policy.checkPR(pr, work.OID, s.policy.runTip()) != nil {
+		return false, nil
 	}
 	if expected == "" {
-		return p.WorkInitiallyAbsent && !work.Exists
+		return p.WorkInitiallyAbsent && !work.Exists, nil
 	}
 	if !work.Exists || work.OID != expected {
-		return false
+		return false, nil
 	}
-	return expected == p.WorkAnchorOID || expected == p.HeadAnchorOID || expected == s.policy.confirmed
+	return expected == p.WorkAnchorOID || expected == p.HeadAnchorOID || expected == s.policy.runTip(), nil
+}
+
+// respondImportObservation answers a failed tip re-observation. A transient
+// failure means the world was never observed: the same retryable 503 every
+// publication route gives, so the harness retries. A definite observation
+// failure is the denial the route always stated.
+func respondImportObservation(w http.ResponseWriter, err error) {
+	if forge.IsTransientAvailability(err) {
+		http.Error(w, "operation is temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	http.Error(w, "import denied", http.StatusUnprocessableEntity)
 }
 
 // snapshotForControl serves the seed snapshot: the live observed tips in
@@ -370,6 +401,10 @@ func (s *Server) snapshotForControl(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, ErrSnapshotTipMoved) {
 			http.Error(w, "snapshot race, retry", http.StatusServiceUnavailable)
+			return
+		}
+		if forge.IsTransientAvailability(err) {
+			http.Error(w, "operation is temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		http.Error(w, "operation denied", http.StatusUnprocessableEntity)
@@ -470,11 +505,19 @@ func decodeJSONBody(r *http.Request, target any) error {
 	return nil
 }
 
+// respond answers one publication-route result or failure. A transient
+// provider failure means the world was never observed: the answer is the same
+// retryable 503 the forge-read route gives, so the harness retries instead of
+// reading a broker-stated denial. Every other failure is the definite 422.
 func respond(w http.ResponseWriter, value any, err error) {
 	if err != nil {
 		var cerr *CriteriaError
 		if errors.As(err, &cerr) {
 			respondCriteriaViolation(w, cerr)
+			return
+		}
+		if forge.IsTransientAvailability(err) {
+			http.Error(w, "operation is temporarily unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		http.Error(w, "operation denied", http.StatusUnprocessableEntity)

@@ -71,10 +71,14 @@ func (f *adapterForge) ListPullRequestsByHead(_ context.Context, base forge.Pull
 
 type adapterRepos struct {
 	repos map[string]forge.Repository
+	errs  map[string]error
 	err   error
 }
 
 func (r adapterRepos) ResolveRepository(_ context.Context, name string) (forge.Repository, error) {
+	if err, ok := r.errs[name]; ok {
+		return forge.Repository{}, err
+	}
 	if r.err != nil {
 		return forge.Repository{}, r.err
 	}
@@ -259,5 +263,53 @@ func TestForgeAdapterContributeAmbiguousHeadFailsClosed(t *testing.T) {
 	}
 	if provider.created != 0 {
 		t.Fatalf("provider created = %d, want 0", provider.created)
+	}
+}
+
+// TestForgeAdapterIdentityResolutionFailureNamesTheRead pins what a failed
+// re-resolution of a pull request's base or head reports: the read that failed,
+// never an identity mismatch that was never observed, and the cause's
+// classification, so a definite refusal never becomes retryable.
+func TestForgeAdapterIdentityResolutionFailureNamesTheRead(t *testing.T) {
+	base := forge.Repository{ID: "1", Canonical: "org/repo", DefaultRef: "main"}
+	work := forge.Repository{ID: "2", Canonical: "fork/repo", DefaultRef: "main"}
+	policy := Policy{RunUID: "uid", Mode: ModeFixPR, PRNumber: 7, Provider: "test", BaseRepo: base.Canonical, BaseRef: "main", BaseOID: "base-oid", WorkRepo: work.Canonical, WorkRef: "courier/work", WorkAnchorOID: "work-oid", HeadAnchorOID: "work-oid"}
+	for _, tc := range []struct {
+		name   string
+		alias  string
+		prBase string
+		prHead string
+		want   string
+	}{
+		{"base", "org/repo-renamed", "org/repo-renamed", work.Canonical, "pull request base repository resolution failed"},
+		{"head", "fork/repo-renamed", base.Canonical, "fork/repo-renamed", "pull request head repository resolution failed"},
+	} {
+		for _, variant := range []struct {
+			name  string
+			err   error
+			retry bool
+		}{
+			{"transient", transientForgeError{}, true},
+			{"definite", errMissing, false},
+		} {
+			t.Run(tc.name+"/"+variant.name, func(t *testing.T) {
+				provider := &adapterForge{cfg: forge.ProviderConfig{Name: "test"}, pr: forge.PullRequest{Number: 7, Repo: base.Canonical, BaseRepo: tc.prBase, BaseRef: "main", BaseSHA: "base-oid", HeadRepo: tc.prHead, HeadRef: "courier/work", HeadSHA: "work-oid", State: "open"}}
+				repos := adapterRepos{repos: map[string]forge.Repository{base.Canonical: base, work.Canonical: work}, errs: map[string]error{tc.alias: variant.err}}
+				adapter, err := NewForgeAdapter(policy, provider, repos, base, work)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = adapter.PullRequest(context.Background(), policy.PRNumber)
+				if err == nil {
+					t.Fatal("the injected resolution failure did not fail the read")
+				}
+				if !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "mismatch") {
+					t.Fatalf("error = %v, want %q and no asserted mismatch", err, tc.want)
+				}
+				if got := forge.IsTransientAvailability(err); got != variant.retry {
+					t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, variant.retry, err)
+				}
+			})
+		}
 	}
 }
