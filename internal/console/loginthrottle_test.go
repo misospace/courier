@@ -596,3 +596,94 @@ func TestLoginAttemptTrackerBoundsTrackedClients(t *testing.T) {
 		t.Fatalf("tracked clients = %d, want <= %d", size, maxLoginTrackedClients)
 	}
 }
+
+// postLoginAsSession submits a login form carrying a session cookie and a CSRF
+// value, the way a signed-in browser does.
+func postLoginAsSession(t *testing.T, h http.Handler, remoteAddr, session, csrf, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	body := url.Values{"token": {token}, "csrf": {csrf}}
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(body.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Cookie", session)
+	req.RemoteAddr = remoteAddr
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// sessionForClient signs one client in and returns its session cookie header
+// with the CSRF token that session accepts.
+func sessionForClient(t *testing.T, h http.Handler, server *Server, remoteAddr string, secrets *testSecrets) (string, string) {
+	t.Helper()
+	rec := postLoginFrom(t, h, remoteAddr, secrets.token)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("bootstrap login = %d, want 303", rec.Code)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("bootstrap login set %d cookies, want 1", len(cookies))
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(cookies[0])
+	sessionID, ok := server.auth.SessionFromRequest(req)
+	if !ok {
+		t.Fatal("bootstrap session cookie not accepted")
+	}
+	return cookies[0].String(), csrfToken(server.auth.key, sessionID)
+}
+
+// TestThrottleAnswersBeforeTheCSRFCheck pins which of the two gates answers a
+// signed-in request that is both throttled and carries a bad CSRF token: the
+// throttle, so 429 rather than 403. A bad CSRF token below the limit is still
+// 403, still costs no attempt, and a verified one still mints a session.
+func TestThrottleAnswersBeforeTheCSRFCheck(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server, _ := newThrottleTestServer(t, secrets, false)
+	h := server.Handler()
+	const client = "203.0.113.90:1"
+	// The session's own CSRF token is deliberately not sent here.
+	session, _ := sessionForClient(t, h, server, client, secrets)
+
+	if rec := postLoginAsSession(t, h, client, session, "not-the-csrf-token", "wrong-token"); rec.Code != http.StatusForbidden {
+		t.Fatalf("bad-CSRF login = %d, want 403", rec.Code)
+	} else if len(rec.Result().Cookies()) != 0 {
+		t.Fatal("bad-CSRF login set a cookie")
+	}
+	// The refusal counted nothing: the whole limit of wrong tokens is still
+	// available and answers 401.
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
+		if rec := postLoginFrom(t, h, client, "wrong-token"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d after a CSRF refusal = %d, want 401", i+1, rec.Code)
+		}
+	}
+	// Throttled now, so the retry check answers first and the bad CSRF
+	// token never reaches the gate.
+	rec := postLoginAsSession(t, h, client, session, "not-the-csrf-token", secrets.token)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("throttled bad-CSRF login = %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("throttled bad-CSRF login carries no Retry-After")
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatal("throttled bad-CSRF login set a cookie")
+	}
+}
+
+// TestSessionWithVerifiedCSRFMayReLogin is the other half of the gate: below
+// the limit, a signed-in request carrying its session's CSRF token still
+// exchanges a correct token for a new session.
+func TestSessionWithVerifiedCSRFMayReLogin(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server, _ := newThrottleTestServer(t, secrets, false)
+	h := server.Handler()
+	const client = "203.0.113.91:1"
+	session, csrf := sessionForClient(t, h, server, client, secrets)
+	rec := postLoginAsSession(t, h, client, session, csrf, secrets.token)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("verified-CSRF login = %d, want 303", rec.Code)
+	}
+	if len(rec.Result().Cookies()) == 0 {
+		t.Fatal("verified-CSRF login set no new session cookie")
+	}
+}
