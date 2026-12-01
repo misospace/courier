@@ -176,9 +176,15 @@ func TestProjectRunTimelineProvenance(t *testing.T) {
 		}
 	}
 	// A nil run still states when it was read rather than pretending to know
-	// nothing about its own clock.
+	// nothing about its own clock, and carries the source-attempt vocabulary's
+	// defaults rather than empty strings.
 	if empty := ProjectRunDetail(nil, testOptions()); empty.TimelineObservedAt == nil {
 		t.Error("nil run lost the projection observation instant")
+	} else if empty.SourceAttempt.Posture != SourceAttemptPostureNone ||
+		empty.SourceAttempt.ReportSettlement != SourceAttemptReportNotDue {
+		t.Errorf("nil run source attempt = %q/%q, want %q/%q",
+			empty.SourceAttempt.Posture, empty.SourceAttempt.ReportSettlement,
+			SourceAttemptPostureNone, SourceAttemptReportNotDue)
 	}
 }
 
@@ -436,6 +442,233 @@ func TestProjectRunReapCapacityOwnership(t *testing.T) {
 	done.Annotations = map[string]string{AnnotationDoneAt: testNow.Add(-200 * time.Hour).Format(time.RFC3339)}
 	if got := fmt.Sprint(ProjectRunDetail(&done, testOptions()).Reap.Holds); got != "[]" {
 		t.Errorf("done-with-evidence holds = %s, want none", got)
+	}
+}
+
+// TestSourceAttemptPosture pins the derived posture of the durable retry
+// record: the four states, an out-of-enum state read as unknown rather than
+// interpreted, and absence of a record as its own posture.
+func TestSourceAttemptPosture(t *testing.T) {
+	requestedAt := metav1.NewTime(testNow.Add(-time.Hour))
+	settledAt := metav1.NewTime(testNow.Add(-30 * time.Minute))
+	record := func(state courierv1alpha1.RetryRequestState, settled *metav1.Time) *courierv1alpha1.RetryRequest {
+		return &courierv1alpha1.RetryRequest{ID: "request-id", RequestedAt: requestedAt, State: state, SettledAt: settled}
+	}
+	tests := []struct {
+		name          string
+		record        *courierv1alpha1.RetryRequest
+		posture       string
+		hasRecord     bool
+		wantRequested bool
+		wantSettled   bool
+	}{
+		{name: "no-record", posture: SourceAttemptPostureNone},
+		{name: "requested", record: record(courierv1alpha1.RetryRequestStateRequested, nil),
+			posture: SourceAttemptPostureRequested, hasRecord: true, wantRequested: true},
+		{name: "requeued", record: record(courierv1alpha1.RetryRequestStateRequeued, ptrTime(settledAt)),
+			posture: SourceAttemptPostureRequeued, hasRecord: true, wantRequested: true, wantSettled: true},
+		{name: "moot", record: record(courierv1alpha1.RetryRequestStateMoot, ptrTime(settledAt)),
+			posture: SourceAttemptPostureMoot, hasRecord: true, wantRequested: true, wantSettled: true},
+		{name: "refused", record: record(courierv1alpha1.RetryRequestStateRefused, ptrTime(settledAt)),
+			posture: SourceAttemptPostureRefused, hasRecord: true, wantRequested: true, wantSettled: true},
+		{name: "out-of-enum", record: record(courierv1alpha1.RetryRequestState("SettledBySomeoneElse"), nil),
+			posture: SourceAttemptPostureUnknown, hasRecord: true, wantRequested: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			run := runFixture("attempt", "source", "lane", courierv1alpha1.PhaseRunning, testNow.Add(-2*time.Hour))
+			run.Status.RetryRequest = tc.record
+			attempt := ProjectRunDetail(&run, testOptions()).SourceAttempt
+			if attempt.Posture != tc.posture {
+				t.Errorf("posture = %q, want %q", attempt.Posture, tc.posture)
+			}
+			if attempt.HasRetryRequest != tc.hasRecord {
+				t.Errorf("hasRetryRequest = %v, want %v", attempt.HasRetryRequest, tc.hasRecord)
+			}
+			if got := attempt.RequestedAt != nil; got != tc.wantRequested {
+				t.Errorf("requestedAt present = %v, want %v", got, tc.wantRequested)
+			}
+			if tc.wantRequested && !attempt.RequestedAt.Equal(&requestedAt) {
+				t.Errorf("requestedAt = %v, want %v", attempt.RequestedAt, requestedAt)
+			}
+			if got := attempt.SettledAt != nil; got != tc.wantSettled {
+				t.Errorf("settledAt present = %v, want %v", got, tc.wantSettled)
+			}
+			if tc.wantSettled && !attempt.SettledAt.Equal(&settledAt) {
+				t.Errorf("settledAt = %v, want %v", attempt.SettledAt, settledAt)
+			}
+		})
+	}
+	for state, want := range map[courierv1alpha1.RetryRequestState]string{
+		courierv1alpha1.RetryRequestStateRequested: SourceAttemptPostureRequested,
+		courierv1alpha1.RetryRequestStateRequeued:  SourceAttemptPostureRequeued,
+		courierv1alpha1.RetryRequestStateMoot:      SourceAttemptPostureMoot,
+		courierv1alpha1.RetryRequestStateRefused:   SourceAttemptPostureRefused,
+		"":                                         SourceAttemptPostureUnknown,
+		"Requested-and-Moot":                       SourceAttemptPostureUnknown,
+	} {
+		if got := SourceAttemptPostureFor(state); got != want {
+			t.Errorf("SourceAttemptPostureFor(%q) = %q, want %q", state, got, want)
+		}
+	}
+}
+
+// TestSourceAttemptRefusalReasonVocabulary pins the refusal reason to the
+// closed vocabulary: a mirrored value crosses unchanged and anything else reads
+// as unknown, never as the text it was given.
+func TestSourceAttemptRefusalReasonVocabulary(t *testing.T) {
+	for mirrored, api := range map[string]string{
+		RetryRefusalNotRetryablePhase:        courierv1alpha1.RetryRefusalNotRetryablePhase,
+		RetryRefusalAutomaticRecoveryChannel: courierv1alpha1.RetryRefusalAutomaticRecoveryChannel,
+		RetryRefusalActiveOwnerExists:        courierv1alpha1.RetryRefusalActiveOwnerExists,
+		RetryRefusalAlreadyRequeued:          courierv1alpha1.RetryRefusalAlreadyRequeued,
+		RetryRefusalUpstreamClosed:           courierv1alpha1.RetryRefusalUpstreamClosed,
+		RetryRefusalUnsupportedSource:        courierv1alpha1.RetryRefusalUnsupportedSource,
+		RetryRefusalStaleGeneration:          courierv1alpha1.RetryRefusalStaleGeneration,
+		RetryRefusalSourceRefused:            courierv1alpha1.RetryRefusalSourceRefused,
+		RetryRefusalHeldForHuman:             courierv1alpha1.RetryRefusalHeldForHuman,
+	} {
+		if mirrored != api {
+			t.Errorf("mirrored refusal %q != api %q", mirrored, api)
+		}
+		if got := RetryRefusalFor(api); got != api {
+			t.Errorf("RetryRefusalFor(%q) = %q, want it unchanged", api, got)
+		}
+	}
+	if got := RetryRefusalFor(""); got != "" {
+		t.Errorf("RetryRefusalFor(\"\") = %q, want empty", got)
+	}
+	if got := RetryRefusalFor("ghp_AAAAABBBBBCCCCCDDDDDEEEEE"); got != RetryRefusalUnknown {
+		t.Errorf("RetryRefusalFor(unlisted) = %q, want %q", got, RetryRefusalUnknown)
+	}
+
+	refused := runFixture("refused", "source", "lane", courierv1alpha1.PhaseFailed, testNow.Add(-time.Hour))
+	refused.Status.RetryRequest = &courierv1alpha1.RetryRequest{
+		ID:          "request-id",
+		RequestedAt: metav1.NewTime(testNow.Add(-time.Hour)),
+		State:       courierv1alpha1.RetryRequestStateRefused,
+		Reason:      courierv1alpha1.RetryRefusalSourceRefused,
+		SettledAt:   ptrTime(metav1.NewTime(testNow)),
+	}
+	if got := ProjectRunDetail(&refused, testOptions()).SourceAttempt.RefusalReason; got != RetryRefusalSourceRefused {
+		t.Fatalf("refusal reason = %q, want %q", got, RetryRefusalSourceRefused)
+	}
+
+	freeText := refused.DeepCopy()
+	freeText.Status.RetryRequest.Reason = "SECRET-SHAPED-FREE-TEXT"
+	detail := ProjectRunDetail(freeText, testOptions())
+	if detail.SourceAttempt.RefusalReason != RetryRefusalUnknown {
+		t.Errorf("unlisted refusal = %q, want %q", detail.SourceAttempt.RefusalReason, RetryRefusalUnknown)
+	}
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(raw), "SECRET-SHAPED-FREE-TEXT") {
+		t.Errorf("refusal free-text leak in marshaled projection:\n%s", raw)
+	}
+}
+
+// TestSourceAttemptRepairBudgetPresence pins the repair fields to record
+// presence: no park or repair context projects absence, never a zero, and only
+// the budget and consumed count cross — the repair context's fence token, logs,
+// and head never do.
+func TestSourceAttemptRepairBudgetPresence(t *testing.T) {
+	run := runFixture("repair", "source", "lane", courierv1alpha1.PhaseAwaitingReview, testNow.Add(-time.Hour))
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.SourceAttempt.RepairAttemptsConsumed != nil || detail.SourceAttempt.RepairBudgetMaxAttempts != nil {
+		t.Fatalf("absent park/repair must project nil: %+v", detail.SourceAttempt)
+	}
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, field := range []string{"repairAttemptsConsumed", "repairBudgetMaxAttempts"} {
+		if strings.Contains(string(raw), field) {
+			t.Errorf("%q must be absent without its record:\n%s", field, raw)
+		}
+	}
+
+	run.Status.CIPark = &courierv1alpha1.CIParkState{
+		Head: "abc123", ParkedAt: metav1.NewTime(testNow.Add(-30 * time.Minute)), Attempts: 2,
+	}
+	run.Status.CIRepair = &courierv1alpha1.CIRepairContext{
+		Head:        "SECRET-REPAIR-HEAD",
+		Attempt:     2,
+		Logs:        "SECRET-REPAIR-LOGS",
+		FenceToken:  "SECRET-REPAIR-FENCE-TOKEN",
+		MaxAttempts: 3,
+	}
+	detail = ProjectRunDetail(&run, testOptions())
+	if got := detail.SourceAttempt.RepairAttemptsConsumed; got == nil || *got != 2 {
+		t.Errorf("repairAttemptsConsumed = %v, want 2", got)
+	}
+	if got := detail.SourceAttempt.RepairBudgetMaxAttempts; got == nil || *got != 3 {
+		t.Errorf("repairBudgetMaxAttempts = %v, want 3", got)
+	}
+	raw, err = json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, secret := range []string{"SECRET-REPAIR-HEAD", "SECRET-REPAIR-LOGS", "SECRET-REPAIR-FENCE-TOKEN"} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("repair-context leak: %q appears in marshaled projection:\n%s", secret, raw)
+		}
+	}
+}
+
+// TestSourceAttemptReportSettlement pins the report posture to the settled gate
+// and phase, and pins the gate itself against the controller's rule.
+func TestSourceAttemptReportSettlement(t *testing.T) {
+	terminal := runFixture("outstanding", "source", "lane", courierv1alpha1.PhaseFailed, testNow.Add(-time.Hour))
+	if got := ProjectRunDetail(&terminal, testOptions()).SourceAttempt.ReportSettlement; got != SourceAttemptReportOutstanding {
+		t.Fatalf("terminal unsettled report = %q, want %q", got, SourceAttemptReportOutstanding)
+	}
+	terminal.Status.Conditions = []metav1.Condition{{
+		Type:               courierv1alpha1.ConditionLifecycleReported,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Published",
+		LastTransitionTime: metav1.NewTime(testNow),
+	}}
+	if got := ProjectRunDetail(&terminal, testOptions()).SourceAttempt.ReportSettlement; got != SourceAttemptReportSettled {
+		t.Fatalf("terminal settled report = %q, want %q", got, SourceAttemptReportSettled)
+	}
+	running := runFixture("notdue", "source", "lane", courierv1alpha1.PhaseRunning, testNow.Add(-time.Hour))
+	if got := ProjectRunDetail(&running, testOptions()).SourceAttempt.ReportSettlement; got != SourceAttemptReportNotDue {
+		t.Fatalf("non-terminal report = %q, want %q", got, SourceAttemptReportNotDue)
+	}
+	// A Done run is reaped through resolveCompleted, not the report gate, so the
+	// controller never expects a report from it: an unsettled Done run reads as
+	// not-due, never as owing a report. This matches the reap hold, which also
+	// omits the report hold for Done runs.
+	done := runFixture("done-unsettled", "source", "lane", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
+	if got := ProjectRunDetail(&done, testOptions()).SourceAttempt.ReportSettlement; got != SourceAttemptReportNotDue {
+		t.Fatalf("Done-run unsettled report = %q, want %q", got, SourceAttemptReportNotDue)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		cond    *metav1.Condition
+		settled bool
+	}{
+		{name: "missing", cond: nil},
+		{name: "true-published", cond: &metav1.Condition{Type: courierv1alpha1.ConditionLifecycleReported, Status: metav1.ConditionTrue, Reason: "Published"}, settled: true},
+		{name: "true-superseded", cond: &metav1.Condition{Type: courierv1alpha1.ConditionLifecycleReported, Status: metav1.ConditionTrue, Reason: "Superseded"}, settled: true},
+		{name: "true-permanent-refusal", cond: &metav1.Condition{Type: courierv1alpha1.ConditionLifecycleReported, Status: metav1.ConditionTrue, Reason: "PermanentRefusal"}, settled: true},
+		{name: "true-other-reason", cond: &metav1.Condition{Type: courierv1alpha1.ConditionLifecycleReported, Status: metav1.ConditionTrue, Reason: "Accepted"}},
+		{name: "false-published", cond: &metav1.Condition{Type: courierv1alpha1.ConditionLifecycleReported, Status: metav1.ConditionFalse, Reason: "Published"}},
+		{name: "unknown-published", cond: &metav1.Condition{Type: courierv1alpha1.ConditionLifecycleReported, Status: metav1.ConditionUnknown, Reason: "Published"}},
+		{name: "other-type-true-published", cond: &metav1.Condition{Type: courierv1alpha1.ConditionRetryRequest, Status: metav1.ConditionTrue, Reason: "Published"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := runFixture("gate", "source", "lane", courierv1alpha1.PhaseFailed, testNow)
+			if tc.cond != nil {
+				run.Status.Conditions = []metav1.Condition{*tc.cond}
+			}
+			if got := LifecycleReportSettled(&run); got != tc.settled {
+				t.Errorf("LifecycleReportSettled = %v, want %v", got, tc.settled)
+			}
+		})
 	}
 }
 
@@ -936,6 +1169,14 @@ func TestRedaction(t *testing.T) {
 		},
 	}
 
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
+		ID:          "SECRET-RETRY-REQUEST-ID",
+		AttemptID:   "SECRET-ATTEMPT-ID",
+		RequestedAt: metav1.NewTime(testNow.Add(-time.Minute)),
+		State:       courierv1alpha1.RetryRequestStateRequeued,
+		SettledAt:   ptrTime(metav1.NewTime(testNow)),
+	}
+
 	detail := ProjectRunDetail(&run, testOptions())
 	raw, err := json.Marshal(detail)
 	if err != nil {
@@ -948,6 +1189,7 @@ func TestRedaction(t *testing.T) {
 		"SECRET-CHECK-FINGERPRINT", "SECRET-FAILED-CHECK-FINGERPRINT",
 		"SECRET-KIND", "SECRET-POD-NAME", "SECRET-POD-UID", "SECRET-CONTAINER-ID",
 		"SECRET-IMAGE", "SECRET-NODE",
+		"SECRET-RETRY-REQUEST-ID", "SECRET-ATTEMPT-ID",
 	} {
 		if strings.Contains(rendered, secret) {
 			t.Errorf("redaction leak: %q appears in marshaled projection:\n%s", secret, rendered)
@@ -955,10 +1197,13 @@ func TestRedaction(t *testing.T) {
 	}
 
 	// The redacted keepers must still be present.
-	for _, keep := range []string{`"name":"coordinator"`, `"restartCount":3`, `"terminationReason":"OOMKilled"`, `"exitCode":137`, `"hasHeartbeat":true`} {
+	for _, keep := range []string{`"name":"coordinator"`, `"restartCount":3`, `"terminationReason":"OOMKilled"`, `"exitCode":137`, `"hasHeartbeat":true`, `"posture":"retry-requeued"`} {
 		if !strings.Contains(rendered, keep) {
 			t.Errorf("expected redacted-but-kept %s in projection:\n%s", keep, rendered)
 		}
+	}
+	if !detail.SourceAttempt.HasRetryRequest {
+		t.Errorf("retry-request presence must stay projected: %+v", detail.SourceAttempt)
 	}
 	if detail.Coordinator == nil || detail.Coordinator.Category != "kubernetes-failure" {
 		t.Errorf("coordinator diagnostic = %+v", detail.Coordinator)

@@ -70,7 +70,7 @@ func TestRunDetailWireConstantsAndNameValidation(t *testing.T) {
 
 func TestRunDetailPageAndBackendRequest(t *testing.T) {
 	const token = "read-token"
-	body := `{"apiVersion":"courier.misospace.dev/v1","kind":"RunDetail","payload":{"name":"run-one","namespace":"ns","phase":"Done","terminal":true,"ageSeconds":65,"source":"dispatch","lane":"fast","prNumber":42,"branch":"work","headSHA":"abc123","restarts":2,"terminalReason":"finished","heartbeat":{"hasHeartbeat":true,"lastHeartbeatAt":"2026-01-01T00:00:00Z","freshness":"Fresh"},"admission":{"disagreement":false},"checkpoint":{"present":true,"briefCount":2},"publication":{"lastCommit":"abc123","hasCheckFingerprint":true},"ciPark":{"head":"abc123","parkedAt":"2026-01-01T00:00:00Z","attempts":1,"lastOutcome":"repushed"},"lifecycleReport":{"conditionPresent":true,"conditionStatus":"True","hasActiveRetryToken":false,"hasLastRetryToken":true},"coordinator":{"category":"workload-failure","exitCode":1,"outcome":"failed","reason":"exit","observedAt":"2026-01-01T00:00:00Z","freshness":"Fresh","container":{"name":"coordinator","restartCount":2,"terminationReason":"Error"}},"reap":{"markerAnnotation":"courier.misospace.dev/done-at","markerAt":"2026-01-01T00:00:00Z","reason":"resolved","eligibleByPhase":true,"retentionWindowSeconds":300,"retentionExpiresAt":"2026-01-01T00:05:00Z","holds":["retention window still open"]},"workspaceSafety":{"state":"pushed","branch":"work","head":"abc123"},"nativeResultKind":"published","conditions":[{"type":"LifecycleReported","status":"True","observedAt":"2026-01-01T00:00:00Z"}],"timeline":[{"at":"2026-01-01T00:00:00Z","label":"created","source":"metadata.creationTimestamp","authority":"apiserver"},{"at":"2026-01-01T00:01:00Z","label":"finished","detail":"Done","source":"status.finishedAt","authority":"operator"}],"timelineTruncated":false,"timelineObservedAt":"2026-01-01T00:02:00Z"}}`
+	body := `{"apiVersion":"courier.misospace.dev/v1","kind":"RunDetail","payload":{"name":"run-one","namespace":"ns","phase":"Done","terminal":true,"ageSeconds":65,"source":"dispatch","lane":"fast","prNumber":42,"branch":"work","headSHA":"abc123","restarts":2,"terminalReason":"finished","heartbeat":{"hasHeartbeat":true,"lastHeartbeatAt":"2026-01-01T00:00:00Z","freshness":"Fresh"},"admission":{"disagreement":false},"checkpoint":{"present":true,"briefCount":2},"publication":{"lastCommit":"abc123","hasCheckFingerprint":true},"ciPark":{"head":"abc123","parkedAt":"2026-01-01T00:00:00Z","attempts":1,"lastOutcome":"repushed"},"lifecycleReport":{"conditionPresent":true,"conditionStatus":"True","hasActiveRetryToken":false,"hasLastRetryToken":true},"sourceAttempt":{"posture":"retry-requeued","hasRetryRequest":true,"requestedAt":"2026-01-01T00:00:00Z","settledAt":"2026-01-01T00:05:00Z","repairAttemptsConsumed":2,"repairBudgetMaxAttempts":3,"reportSettlement":"report-settled"},"coordinator":{"category":"workload-failure","exitCode":1,"outcome":"failed","reason":"exit","observedAt":"2026-01-01T00:00:00Z","freshness":"Fresh","container":{"name":"coordinator","restartCount":2,"terminationReason":"Error"}},"reap":{"markerAnnotation":"courier.misospace.dev/done-at","markerAt":"2026-01-01T00:00:00Z","reason":"resolved","eligibleByPhase":true,"retentionWindowSeconds":300,"retentionExpiresAt":"2026-01-01T00:05:00Z","holds":["retention window still open"]},"workspaceSafety":{"state":"pushed","branch":"work","head":"abc123"},"nativeResultKind":"published","conditions":[{"type":"LifecycleReported","status":"True","observedAt":"2026-01-01T00:00:00Z"}],"timeline":[{"at":"2026-01-01T00:00:00Z","label":"created","source":"metadata.creationTimestamp","authority":"apiserver"},{"at":"2026-01-01T00:01:00Z","label":"finished","detail":"Done","source":"status.finishedAt","authority":"operator"}],"timelineTruncated":false,"timelineObservedAt":"2026-01-01T00:02:00Z"}}`
 	capture := &stubCapture{}
 	backend := newStubReadAPI(t, http.StatusOK, body, capture)
 	defer backend.Close()
@@ -82,6 +82,7 @@ func TestRunDetailPageAndBackendRequest(t *testing.T) {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	for _, want := range []string{"run-one", "dispatch", "fast", "Done", "1m", "#42", "abc123", "Checkpoint", "completed briefs", "CI park", "repushed", "retention window still open", "5m", "2026-01-01T00:05:00Z",
+		"Source attempt", "retry-requeued",
 		"created", "finished", "apiserver", "metadata.creationTimestamp", "operator", "status.finishedAt",
 		"recorded by", "No logs or model transcripts", "2026-01-01T00:02:00Z"} {
 		if !strings.Contains(page, want) {
@@ -132,6 +133,68 @@ func TestRunDetailReapHoldStatesRendering(t *testing.T) {
 			}
 			if got := strings.Contains(page, floorSentence); got != tc.wantFloorSeen {
 				t.Errorf("audit-floor wording present = %v, want %v:\n%s", got, tc.wantFloorSeen, page)
+			}
+		})
+	}
+}
+
+// TestRunDetailSourceAttemptRendering pins the derived source-attempt block:
+// the closed posture vocabulary renders verbatim, absent stamps and repair
+// counts render as the muted em dash rather than a zero, and the console never
+// renames an unknown retry state.
+func TestRunDetailSourceAttemptRendering(t *testing.T) {
+	const mutedRepairUsed = `<dt>Repair attempts used</dt><dd><span class="muted">—</span></dd>`
+	const mutedRepairBudget = `<dt>Repair budget</dt><dd><span class="muted">—</span></dd>`
+	cases := []struct {
+		name          string
+		sourceAttempt string
+		want          []string
+		deny          []string
+	}{
+		{"settled requeue",
+			`{"posture":"retry-requeued","hasRetryRequest":true,"requestedAt":"2026-01-01T00:00:00Z","settledAt":"2026-01-01T00:05:00Z","repairAttemptsConsumed":2,"repairBudgetMaxAttempts":3,"reportSettlement":"report-settled"}`,
+			[]string{"Source attempt", "retry-requeued", "2026-01-01T00:00:00Z", "2026-01-01T00:05:00Z",
+				"<dt>Repair attempts used</dt><dd>2</dd>", "<dt>Repair budget</dt><dd>3</dd>", "report-settled"},
+			nil},
+		{"refusal",
+			`{"posture":"retry-refused","hasRetryRequest":true,"refusalReason":"upstream-closed","reportSettlement":"report-outstanding"}`,
+			[]string{"retry-refused", "upstream-closed", "report-outstanding", mutedRepairUsed, mutedRepairBudget},
+			[]string{"<dt>Repair attempts used</dt><dd>0</dd>", "<dt>Repair budget</dt><dd>0</dd>"}},
+		{"no retry request",
+			`{"posture":"no-retry-request","reportSettlement":"report-not-due"}`,
+			[]string{"no-retry-request", "report-not-due"},
+			nil},
+		{"out-of-enum posture passthrough",
+			`{"posture":"retry-state-unknown","reportSettlement":"report-not-due"}`,
+			[]string{"retry-state-unknown", "report-not-due"},
+			nil},
+		// A read API older than the block sends neither these fields nor the key
+		// at all, and the page must say "not recorded" rather than guess.
+		{"older read api without the vocabulary",
+			`{}`,
+			[]string{`<dt>Posture</dt><dd><span class="muted">—</span></dd>`,
+				`<dt>Lifecycle report</dt><dd><span class="muted">—</span></dd>`,
+				`<dt>Retry request recorded</dt><dd><span class="muted">—</span></dd>`},
+			[]string{"retry-requeued", "report-settled"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"apiVersion":"courier.misospace.dev/v1","kind":"RunDetail","payload":{"name":"run-one","phase":"Done","sourceAttempt":` + tc.sourceAttempt + `}}`
+			stub := newStubReadAPI(t, http.StatusOK, body, nil)
+			defer stub.Close()
+			secrets := newTestSecrets(t)
+			_, base := newTestServerWithToken(t, secrets, stub.URL, "tok")
+			client := login(t, base, secrets.token)
+			_, page := get(t, client, base+"/runs/run-one")
+			for _, want := range tc.want {
+				if !strings.Contains(page, want) {
+					t.Errorf("page missing %q:\n%s", want, page)
+				}
+			}
+			for _, deny := range tc.deny {
+				if strings.Contains(page, deny) {
+					t.Errorf("page contains %q:\n%s", deny, page)
+				}
 			}
 		})
 	}
