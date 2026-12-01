@@ -61,6 +61,9 @@ func runArgs(args []string) error {
 	if err != nil {
 		return fmt.Errorf("courier-console: %w", err)
 	}
+	if notice := loginThrottleNotice(cfg); notice != "" {
+		log.Printf("courier-console: %s", notice)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	httpServer := newHTTPServer(bind, server.Handler())
@@ -96,6 +99,16 @@ func newHTTPServer(bind string, handler http.Handler) *http.Server {
 		WriteTimeout:      writeTimeout,
 		IdleTimeout:       idleTimeout,
 	}
+}
+
+// loginThrottleNotice returns the startup warning for a token-mode console
+// whose throttle keys on the TCP peer: behind a proxy every login shares
+// one failure bucket until --trusted-proxy names it.
+func loginThrottleNotice(cfg console.Config) string {
+	if cfg.Mode != console.AuthModeToken || cfg.DisableLoginRateLimit || len(cfg.TrustedProxies) != 0 {
+		return ""
+	}
+	return "login throttle keys on the TCP peer, so behind a proxy every login shares one failure bucket; name the proxy with --trusted-proxy"
 }
 
 // parseFlags builds the server configuration from the command line. Secrets

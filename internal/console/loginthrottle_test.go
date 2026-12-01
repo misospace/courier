@@ -321,7 +321,7 @@ func TestConcurrentFailedLoginsStayAtTheLimit(t *testing.T) {
 	secrets := newTestSecrets(t)
 	server, _ := newThrottleTestServer(t, secrets, false)
 	var inside, peak atomic.Int64
-	server.auth.loginHold = func() {
+	server.auth.loginHold = func(string) {
 		n := inside.Add(1)
 		for {
 			p := peak.Load()
@@ -478,6 +478,94 @@ func withThrottle(base Config, limit int, window time.Duration) Config {
 	cfg.LoginFailureLimit = limit
 	cfg.LoginFailureWindow = window
 	return cfg
+}
+
+// TestThrottledLoginRendersTheFormAgain pins the throttled answer: 429 and
+// Retry-After stay, and the form re-renders with the wait instead of a bare
+// plain-text error a browser has to navigate back from.
+func TestThrottledLoginRendersTheFormAgain(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server, _ := newThrottleTestServer(t, secrets, false)
+	h := server.Handler()
+	const client = "203.0.113.70:1"
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
+		if rec := postLoginFrom(t, h, client, "wrong-token"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d = %d, want 401", i+1, rec.Code)
+		}
+	}
+	rec := postLoginFrom(t, h, client, secrets.token)
+	cookies := rec.Result().Cookies()
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("throttled login status = %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("429 carries no Retry-After")
+	}
+	if len(cookies) != 0 {
+		t.Fatal("throttled login set a cookie")
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("throttled Content-Type = %q, want an HTML page", ct)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `action="/login"`) || !strings.Contains(body, `name="token"`) {
+		t.Fatalf("throttled page lost the login form")
+	}
+	if !strings.Contains(body, "Try again in") {
+		t.Fatal("throttled page states no wait")
+	}
+}
+
+// TestLoginLocksSerializeOneClientOnly is the sharding counterpart of
+// TestConcurrentFailedLoginsStayAtTheLimit: a login held inside the critical
+// section for one client key must not delay another key's exchange.
+func TestLoginLocksSerializeOneClientOnly(t *testing.T) {
+	secrets := newTestSecrets(t)
+	server, _ := newThrottleTestServer(t, secrets, false)
+	heldKey, otherKey := distinctShardClientKeys(t, server.auth)
+	entered, release := make(chan struct{}), make(chan struct{})
+	server.auth.loginHold = func(key string) {
+		if key != heldKey {
+			return
+		}
+		close(entered)
+		<-release
+	}
+	h := server.Handler()
+	held := make(chan struct{})
+	go func() {
+		defer close(held)
+		postLoginFrom(t, h, heldKey+":1", "wrong-token")
+	}()
+	<-entered
+	other := make(chan int, 1)
+	go func() {
+		other <- postLoginFrom(t, h, otherKey+":1", secrets.token).Code
+	}()
+	select {
+	case code := <-other:
+		if code != http.StatusSeeOther {
+			t.Fatalf("other-client login = %d, want 303", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a login for another client key waited on the held critical section")
+	}
+	close(release)
+	<-held
+}
+
+// distinctShardClientKeys returns two client keys whose login locks differ.
+func distinctShardClientKeys(t *testing.T, a *Authenticator) (string, string) {
+	t.Helper()
+	const first = "203.0.113.10"
+	for i := 0; i < 4*loginLockShards; i++ {
+		candidate := fmt.Sprintf("203.0.114.%d", i)
+		if a.loginLock(first) != a.loginLock(candidate) {
+			return first, candidate
+		}
+	}
+	t.Fatal("no client key landed in a different login shard")
+	return "", ""
 }
 
 func TestLoginAttemptTrackerBoundsTrackedClients(t *testing.T) {

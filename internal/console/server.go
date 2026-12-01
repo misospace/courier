@@ -265,11 +265,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 // login POST verifies a CSRF token only when the request already carries a
 // session — the groundwork path — and always fails closed on a bad token:
 // no cookie is set and the form re-renders. Once a client hits the
-// failed-login limit its attempts are refused with 429 + Retry-After
-// before the token is compared at all (#889). The retry check, the CSRF
-// gate, the comparison, and the accounting run as one serialized step so
-// concurrent requests behind one client key cannot race past the limit;
-// rendering stays outside it.
+// failed-login limit its attempts are refused with 429 + Retry-After and the
+// form re-renders with the wait, before the token is compared at all (#889).
+// The retry check, the CSRF gate, the comparison, and the accounting run as
+// one serialized step per client key so concurrent requests behind one key
+// cannot race past the limit; rendering stays outside it.
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	if s.auth.mode == AuthModeHeader {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -291,8 +291,11 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	result, cookie, retry := s.auth.loginAttempt(key, r.PostFormValue("token"), csrfGate)
 	switch result {
 	case loginThrottled:
-		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
-		http.Error(w, "too many failed logins", http.StatusTooManyRequests)
+		seconds := int64(math.Ceil(retry.Seconds()))
+		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+		data := s.pageData(r, "Sign in", "")
+		data.LoginError = "Too many failed sign-in attempts. Try again in " + humanDuration(&seconds) + "."
+		s.render(w, http.StatusTooManyRequests, "login", data)
 	case loginCSRFRejected:
 		http.Error(w, "forbidden", http.StatusForbidden)
 	case loginBadToken:

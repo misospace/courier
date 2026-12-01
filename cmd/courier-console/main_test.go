@@ -362,3 +362,52 @@ func TestParseFlagsContributeStatus(t *testing.T) {
 		t.Fatal("parseFlags with a missing contribution status token file = nil, want an error")
 	}
 }
+
+// TestLoginThrottleNotice pins when the binary warns at startup: only a
+// token-mode console whose enabled throttle still keys on the TCP peer.
+func TestLoginThrottleNotice(t *testing.T) {
+	_, proxy, err := net.ParseCIDR("10.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		cfg  console.Config
+		warn bool
+	}{
+		{
+			name: "token mode without trusted proxies",
+			cfg:  console.Config{Mode: console.AuthModeToken},
+			warn: true,
+		},
+		{
+			name: "token mode with a trusted proxy",
+			cfg:  console.Config{Mode: console.AuthModeToken, TrustedProxies: []*net.IPNet{proxy}},
+		},
+		{
+			name: "token mode with the throttle opted out",
+			cfg:  console.Config{Mode: console.AuthModeToken, DisableLoginRateLimit: true},
+		},
+		{
+			name: "header mode",
+			cfg:  console.Config{Mode: console.AuthModeHeader, TrustedHeader: "X-Auth-User"},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			notice := loginThrottleNotice(testCase.cfg)
+			if !testCase.warn {
+				if notice != "" {
+					t.Fatalf("loginThrottleNotice(%#v) = %q, want empty", testCase.cfg, notice)
+				}
+				return
+			}
+			if notice == "" {
+				t.Fatalf("loginThrottleNotice(%#v) = empty, want a warning", testCase.cfg)
+			}
+			if !strings.Contains(notice, "--trusted-proxy") {
+				t.Fatalf("notice %q does not name the --trusted-proxy remedy", notice)
+			}
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"strings"
 	"sync"
@@ -187,12 +188,12 @@ type Authenticator struct {
 	key           []byte
 	sessions      sessionStore
 	attempts      loginAttemptTracker
-	// loginMu serializes the throttle check, the token comparison, and the
-	// success/failure accounting of one login exchange. The tracker's own
-	// lock only bounds its map; without this lock two requests sharing a
-	// client key could both observe a sub-limit count and both reach the
-	// comparison (#889 review).
-	loginMu sync.Mutex
+	// loginLocks guard the login critical section (see loginAttempt):
+	// without them two requests sharing a client key could both observe a
+	// sub-limit count and both reach the comparison (#889 review). They are
+	// sharded by client key so a flood from one client delays only the
+	// clients sharing its shard.
+	loginLocks [loginLockShards]sync.Mutex
 	// insecureCookies is the explicit opt-out of the Secure cookie
 	// posture (see Config.InsecureCookies). The zero value is the secure
 	// posture.
@@ -205,7 +206,7 @@ type Authenticator struct {
 	now func() time.Time
 	// loginHold is a test-only rendezvous inside the login critical
 	// section, used to observe its concurrency; nil in production.
-	loginHold func()
+	loginHold func(key string)
 }
 
 // newAuthenticator builds the authenticator from the server configuration,
@@ -303,18 +304,31 @@ const (
 	loginBadToken
 )
 
+// loginLockShards bounds the number of login critical sections. One client
+// key always maps to the same shard, so a key's attempts stay serialized
+// while unrelated logins contend only within a shard.
+const loginLockShards = 64
+
+// loginLock returns the shard guarding the client key's login exchange.
+func (a *Authenticator) loginLock(key string) *sync.Mutex {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(key))
+	return &a.loginLocks[hash.Sum32()%loginLockShards]
+}
+
 // loginAttempt exchanges a token for a session cookie under the failed-login
 // throttle. The retry check, the CSRF gate, the token comparison, and the
-// success/failure accounting run as one critical section: a request that
-// finds a sub-limit count records its own outcome before any other request
-// sharing the client key can compare again, so no more than the limit of
-// wrong tokens per window can reach the comparison. Rendering and unrelated
-// requests stay outside the lock.
+// success/failure accounting run as one critical section of the client key's
+// shard: a request that finds a sub-limit count records its own outcome
+// before any other request sharing the client key can compare again, so no
+// more than the limit of wrong tokens per window can reach the comparison.
+// Rendering and unrelated requests stay outside it.
 func (a *Authenticator) loginAttempt(key, token string, verifyCSRF func() bool) (loginResult, *http.Cookie, time.Duration) {
-	a.loginMu.Lock()
-	defer a.loginMu.Unlock()
+	mu := a.loginLock(key)
+	mu.Lock()
+	defer mu.Unlock()
 	if a.loginHold != nil {
-		a.loginHold()
+		a.loginHold(key)
 	}
 	if !a.throttleDisabled {
 		if retry := a.attempts.retryAfter(key, a.now()); retry > 0 {

@@ -27,11 +27,12 @@ any page are redirected to `/login`.
 
 Wrong token attempts are throttled per client (#889): after five failed
 attempts within a 15-minute window, `POST /login` answers `429` with a
-`Retry-After` header until that window ends, without comparing the token at
-all. A successful login clears the client's count, and concurrent attempts
-from one client cannot reach the token together past the limit. The count
-keys on the direct TCP peer address. If your proxy already throttles logins
-itself, pass `--login-rate-limit=false` (add the arg to
+`Retry-After` header and shows the sign-in form again with the wait, until
+that window ends, without comparing the token at all. A successful login
+clears the client's count, and concurrent attempts from one client cannot
+reach the token together past the limit. The count keys on the direct TCP peer
+address. If your proxy already throttles logins itself, pass
+`--login-rate-limit=false` (add the arg to
 `controllers.console.containers.console.args`).
 
 The limit and the window are configuration, not fixed constants:
@@ -55,7 +56,10 @@ spoofed first one. The key is the canonical address, so two spellings of one
 address share one count. An unnamed hop in front of the client becomes the
 key for everyone behind it. When the header holds no usable address, the
 count falls back to the TCP peer. The throttle raises the cost of guessing.
-It is not an access control.
+It is not an access control. While `--trusted-proxy` is unset and the throttle
+is on, the console warns at startup that the throttle keys on the connecting
+address, because in the chart's deployment that address is the proxy and every
+login shares one bucket.
 
 **Header mode**. The console trusts an upstream authenticating proxy and
 takes the operator identity from one configured header
