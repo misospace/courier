@@ -523,9 +523,10 @@ func TestLoginLocksSerializeOneClientOnly(t *testing.T) {
 	secrets := newTestSecrets(t)
 	server, _ := newThrottleTestServer(t, secrets, false)
 	heldKey, otherKey := distinctShardClientKeys(t, server.auth)
+	heldHost := clientKeyOf(t, heldKey)
 	entered, release := make(chan struct{}), make(chan struct{})
 	server.auth.loginHold = func(key string) {
-		if key != heldKey {
+		if key != heldHost {
 			return
 		}
 		close(entered)
@@ -535,13 +536,16 @@ func TestLoginLocksSerializeOneClientOnly(t *testing.T) {
 	held := make(chan struct{})
 	go func() {
 		defer close(held)
-		postLoginFrom(t, h, heldKey+":1", "wrong-token")
+		postLoginFrom(t, h, heldKey, "wrong-token")
 	}()
 	<-entered
 	other := make(chan int, 1)
 	go func() {
-		other <- postLoginFrom(t, h, otherKey+":1", secrets.token).Code
+		other <- postLoginFrom(t, h, otherKey, secrets.token).Code
 	}()
+	var once sync.Once
+	wait := func() { once.Do(func() { close(release) }); <-held }
+	defer wait()
 	select {
 	case code := <-other:
 		if code != http.StatusSeeOther {
@@ -550,22 +554,33 @@ func TestLoginLocksSerializeOneClientOnly(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a login for another client key waited on the held critical section")
 	}
-	close(release)
-	<-held
+	wait()
 }
 
-// distinctShardClientKeys returns two client keys whose login locks differ.
+// distinctShardClientKeys returns two remote addresses whose client keys land
+// in different login shards. The keys drop the port the way loginClientKey
+// does, so the helper compares what the handler actually keys on.
 func distinctShardClientKeys(t *testing.T, a *Authenticator) (string, string) {
 	t.Helper()
-	const first = "203.0.113.10"
+	const first = "203.0.113.10:1"
 	for i := 0; i < 4*loginLockShards; i++ {
-		candidate := fmt.Sprintf("203.0.114.%d", i)
-		if a.loginLock(first) != a.loginLock(candidate) {
+		candidate := fmt.Sprintf("203.0.114.%d:1", i)
+		if a.loginLock(clientKeyOf(t, first)) != a.loginLock(clientKeyOf(t, candidate)) {
 			return first, candidate
 		}
 	}
 	t.Fatal("no client key landed in a different login shard")
 	return "", ""
+}
+
+// clientKeyOf is the host part loginClientKey keys on for a remote address.
+func clientKeyOf(t *testing.T, remoteAddr string) string {
+	t.Helper()
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return host
 }
 
 func TestLoginAttemptTrackerBoundsTrackedClients(t *testing.T) {

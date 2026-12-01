@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
-	"hash/fnv"
 	"net/http"
 	"strings"
 	"sync"
@@ -190,9 +189,9 @@ type Authenticator struct {
 	attempts      loginAttemptTracker
 	// loginLocks guard the login critical section (see loginAttempt):
 	// without them two requests sharing a client key could both observe a
-	// sub-limit count and both reach the comparison (#889 review). They are
-	// sharded by client key so a flood from one client delays only the
-	// clients sharing its shard.
+	// sub-limit count and both reach the comparison. They are sharded by
+	// client key so a flood from one client delays only the clients sharing
+	// its shard.
 	loginLocks [loginLockShards]sync.Mutex
 	// insecureCookies is the explicit opt-out of the Secure cookie
 	// posture (see Config.InsecureCookies). The zero value is the secure
@@ -311,9 +310,11 @@ const loginLockShards = 64
 
 // loginLock returns the shard guarding the client key's login exchange.
 func (a *Authenticator) loginLock(key string) *sync.Mutex {
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(key))
-	return &a.loginLocks[hash.Sum32()%loginLockShards]
+	var hash uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		hash = (hash ^ uint32(key[i])) * 16777619
+	}
+	return &a.loginLocks[hash%loginLockShards]
 }
 
 // loginAttempt exchanges a token for a session cookie under the failed-login

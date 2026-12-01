@@ -250,7 +250,7 @@ func orDefaultPageSize(size int) int {
 	return size
 }
 
-// humanDuration renders a run's age in coarse units. The input is a bounded,
+// humanDuration renders a duration in coarse units. The input is a bounded,
 // projected count; a nil value (no creation timestamp) reads as an em dash,
 // never a fabricated zero age.
 func humanDuration(seconds *int64) string {
