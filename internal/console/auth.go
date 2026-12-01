@@ -72,19 +72,98 @@ func (s *sessionStore) delete(id string) {
 	delete(s.sessions, id)
 }
 
+// The failed-login throttle bounds brute-force guesses against the shared
+// operator token: wrong guesses stay cheap for the console but must not be
+// free for the client.
+const (
+	// failedLoginLimit is how many wrong token attempts one client may
+	// make per window before POST /login is refused outright.
+	failedLoginLimit = 5
+	// loginAttemptWindow is the fixed window a client's failure count
+	// lives in. Fixed-window recovery is deterministic: a throttled
+	// client is admitted again no later than one window after the
+	// failure that opened its window, and denied attempts change nothing.
+	loginAttemptWindow = 15 * time.Minute
+)
+
+// loginAttemptTracker counts wrong token attempts per client key. Like
+// sessionStore it sweeps expired entries on every write instead of running
+// a timer, so the map stays bounded by clients active within one window.
+type loginAttemptTracker struct {
+	mu       sync.Mutex
+	attempts map[string]loginWindow
+}
+
+// loginWindow is one client's counted failures and the window they started
+// in.
+type loginWindow struct {
+	count int
+	start time.Time
+}
+
+// retryAfter returns how long the client key must wait before its next
+// token attempt, or zero when the attempt may proceed.
+func (t *loginAttemptTracker) retryAfter(key string, now time.Time) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry, ok := t.attempts[key]
+	if !ok {
+		return 0
+	}
+	if reset := entry.start.Add(loginAttemptWindow); now.Before(reset) && entry.count >= failedLoginLimit {
+		return reset.Sub(now)
+	}
+	return 0
+}
+
+// recordFailure counts one wrong token attempt for the client key, opening
+// a fresh window when the client's previous one has expired.
+func (t *loginAttemptTracker) recordFailure(key string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.attempts == nil {
+		t.attempts = make(map[string]loginWindow)
+	}
+	for held, entry := range t.attempts {
+		if now.After(entry.start.Add(loginAttemptWindow)) {
+			delete(t.attempts, held)
+		}
+	}
+	if entry, ok := t.attempts[key]; ok && now.Before(entry.start.Add(loginAttemptWindow)) {
+		entry.count++
+		t.attempts[key] = entry
+		return
+	}
+	t.attempts[key] = loginWindow{count: 1, start: now}
+}
+
+// reset drops the client key's counted failures. A successful login is the
+// proof the client is not brute-forcing, whatever it did before.
+func (t *loginAttemptTracker) reset(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.attempts, key)
+}
+
 // Authenticator implements the console's one authorization model: every
 // authenticated identity is an operator. It owns the mode selection, the
-// accepted operator tokens, and the session store.
+// accepted operator tokens, the session store, and the failed-login
+// throttle.
 type Authenticator struct {
 	mode          AuthMode
 	trustedHeader string
 	tokens        [][]byte
 	key           []byte
 	sessions      sessionStore
+	attempts      loginAttemptTracker
 	// insecureCookies is the explicit opt-out of the Secure cookie
 	// posture (see Config.InsecureCookies). The zero value is the secure
 	// posture.
 	insecureCookies bool
+	// throttleDisabled is the explicit opt-out of the failed-login
+	// throttle (see Config.DisableLoginRateLimit). The zero value is the
+	// throttled posture.
+	throttleDisabled bool
 	// now is the clock; tests pin it.
 	now func() time.Time
 }
@@ -93,12 +172,13 @@ type Authenticator struct {
 // failing closed on an incomplete or unknown mode.
 func newAuthenticator(cfg Config) (*Authenticator, error) {
 	a := &Authenticator{
-		mode:            cfg.Mode,
-		trustedHeader:   cfg.TrustedHeader,
-		tokens:          cfg.OperatorTokens,
-		key:             cfg.SessionKey,
-		insecureCookies: cfg.InsecureCookies,
-		now:             time.Now,
+		mode:             cfg.Mode,
+		trustedHeader:    cfg.TrustedHeader,
+		tokens:           cfg.OperatorTokens,
+		key:              cfg.SessionKey,
+		insecureCookies:  cfg.InsecureCookies,
+		throttleDisabled: cfg.DisableLoginRateLimit,
+		now:              time.Now,
 	}
 	switch cfg.Mode {
 	case AuthModeToken:
@@ -154,6 +234,29 @@ func (a *Authenticator) Identity(r *http.Request) (identity, sessionID string, o
 func (a *Authenticator) sessionAndIdentity(r *http.Request) (sessionID string, ok bool) {
 	_, sessionID, ok = a.Identity(r)
 	return sessionID, ok
+}
+
+// loginRetryAfter reports how long the client behind key must wait before
+// its next token attempt, or zero when the attempt may proceed.
+func (a *Authenticator) loginRetryAfter(key string) time.Duration {
+	if a.throttleDisabled {
+		return 0
+	}
+	return a.attempts.retryAfter(key, a.now())
+}
+
+// recordFailedLogin counts one wrong token attempt for the client behind
+// key.
+func (a *Authenticator) recordFailedLogin(key string) {
+	if a.throttleDisabled {
+		return
+	}
+	a.attempts.recordFailure(key, a.now())
+}
+
+// resetFailedLogins clears the failed-login count for the client behind key.
+func (a *Authenticator) resetFailedLogins(key string) {
+	a.attempts.reset(key)
 }
 
 // Login checks the presented operator token against the accepted set and, on

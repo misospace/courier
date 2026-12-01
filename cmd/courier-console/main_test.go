@@ -162,6 +162,38 @@ func TestParseFlagsCookiePosture(t *testing.T) {
 	}
 }
 
+// TestParseFlagsLoginRateLimit pins the throttle plumbing (#889): the
+// default throttles failed logins, and --login-rate-limit=false is the only
+// opt-out for a console whose trusted proxy already throttles them.
+func TestParseFlagsLoginRateLimit(t *testing.T) {
+	dir := t.TempDir()
+	sessionKeyFile := filepath.Join(dir, "session-key")
+	tokensFile := filepath.Join(dir, "tokens")
+	if err := os.WriteFile(sessionKeyFile, []byte("key-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokensFile, []byte("token-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"--session-key-file=" + sessionKeyFile, "--operator-tokens-file=" + tokensFile}
+
+	_, cfg, err := parseFlags(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DisableLoginRateLimit {
+		t.Fatal("default posture does not throttle failed logins")
+	}
+
+	_, cfg, err = parseFlags(append(base, "--login-rate-limit=false"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.DisableLoginRateLimit {
+		t.Fatal("--login-rate-limit=false did not opt out of the throttle")
+	}
+}
+
 // TestParseFlagsReadAPITokenFile pins the explorer-enablement plumbing:
 // without --readapi-token-file the explorer stays off, with one the token is
 // read trimmed, and a configured-but-unreadable file fails the parse

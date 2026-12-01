@@ -18,7 +18,10 @@ import (
 	"fmt"
 	"html/template"
 	"io/fs"
+	"math"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,6 +83,11 @@ type Config struct {
 	// inferred from r.TLS. Set true only for a console reachable solely
 	// over plaintext the operator controls.
 	InsecureCookies bool
+	// DisableLoginRateLimit opts out of the failed-login throttle on
+	// POST /login. The default (false) throttles per-client wrong-token
+	// attempts (#889). Set true only when a trusted proxy in front of the
+	// console already throttles login attempts.
+	DisableLoginRateLimit bool
 	// ContributeStatusURL is the base URL of the contribution status API
 	// (the manager's contribution listener serving GET
 	// /v1/contributions/<run>). Empty renders the contribution pages'
@@ -237,7 +245,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 // handleLoginSubmit exchanges an operator token for a session cookie. The
 // login POST verifies a CSRF token only when the request already carries a
 // session — the groundwork path — and always fails closed on a bad token:
-// no cookie is set and the form re-renders.
+// no cookie is set and the form re-renders. Once a client exceeds the
+// failed-login limit its attempts are refused with 429 + Retry-After
+// before the token is compared at all (#889).
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	if s.auth.mode == AuthModeHeader {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -245,6 +255,12 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	key := loginClientKey(r)
+	if retry := s.auth.loginRetryAfter(key); retry > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+		http.Error(w, "too many failed logins", http.StatusTooManyRequests)
 		return
 	}
 	// When a session already exists, its CSRF token must verify before the
@@ -257,13 +273,26 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	cookie, ok := s.auth.Login(r.PostFormValue("token"))
 	if !ok {
+		s.auth.recordFailedLogin(key)
 		data := s.pageData(r, "Sign in", "")
 		data.LoginError = "That token was not accepted."
 		s.render(w, http.StatusUnauthorized, "login", data)
 		return
 	}
+	s.auth.resetFailedLogins(key)
 	http.SetCookie(w, cookie)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// loginClientKey identifies the client behind a login attempt. The port is
+// dropped so one client's connection churn is not a fresh budget, and the
+// peer address is the only trusted source: X-Forwarded-For is client-
+// controlled and would hand the throttle off to the attacker.
+func loginClientKey(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 // handleLogout destroys the session. The POST must carry the session's CSRF

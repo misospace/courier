@@ -3231,7 +3231,12 @@ One authorization model: every authenticated identity is an operator, and
 `IsOperator` in `internal/console/auth.go` is the single seam where a
 future per-identity policy lands. Token mode (the default) exchanges a
 shared operator token for an HMAC-signed session cookie backed by an
-in-memory store (12-hour TTL; a console restart signs everyone out). Header
+in-memory store (12-hour TTL; a console restart signs everyone out), and
+wrong-token attempts on `POST /login` are throttled per TCP peer address —
+five failures per fifteen-minute fixed window, then 429 with Retry-After
+until that window ends — so guessing the shared token is never free;
+`--login-rate-limit=false` opts out for a console behind a proxy that
+already throttles. Header
 mode takes the identity verbatim from one configured trusted-proxy header,
 so the mode is only as strong as the network that carries it, and the chart
 enforces that precondition instead of documenting it: header mode fails the

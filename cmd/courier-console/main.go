@@ -105,7 +105,7 @@ func parseFlags(args []string) (string, console.Config, error) {
 	var bind, authMode, sessionKeyFile, operatorTokensFile, trustedHeader, backendURL string
 	var contributeURL, contributeStatusURL, contributeTokenFile, contributeStatusTokenFile, readAPITokenFile string
 	var backendTimeout, contributeTimeout time.Duration
-	var cookieSecure bool
+	var cookieSecure, loginRateLimit bool
 	flags.StringVar(&bind, "bind", defaultBind, "listen address")
 	flags.StringVar(&authMode, "auth-mode", string(console.AuthModeToken), "authentication mode: token or header")
 	flags.StringVar(&sessionKeyFile, "session-key-file", "", "file holding the HMAC session-signing key (required in token mode)")
@@ -120,6 +120,7 @@ func parseFlags(args []string) (string, console.Config, error) {
 	flags.StringVar(&contributeTokenFile, "contribute-token-file", "", "file holding the contribution admission bearer token")
 	flags.DurationVar(&contributeTimeout, "contribute-timeout", defaultContributeTimeout, "contribution admission timeout")
 	flags.BoolVar(&cookieSecure, "cookie-secure", true, "set the Secure attribute on session cookies; false is an explicit opt-out for a console reachable only over plaintext the operator controls")
+	flags.BoolVar(&loginRateLimit, "login-rate-limit", true, "throttle failed operator-token login attempts per client; false is an explicit opt-out for a console whose trusted proxy already throttles them")
 	if err := flags.Parse(args); err != nil {
 		return "", console.Config{}, err
 	}
@@ -130,14 +131,15 @@ func parseFlags(args []string) (string, console.Config, error) {
 		return "", console.Config{}, fmt.Errorf("courier-console --contribute-timeout must be greater than zero and less than %s so the console write deadline can return the admission result", writeTimeout)
 	}
 	cfg := console.Config{
-		Mode:                console.AuthMode(authMode),
-		TrustedHeader:       trustedHeader,
-		BackendURL:          backendURL,
-		BackendTimeout:      backendTimeout,
-		ContributeURL:       contributeURL,
-		ContributeTimeout:   contributeTimeout,
-		ContributeStatusURL: contributeStatusURL,
-		InsecureCookies:     !cookieSecure,
+		Mode:                  console.AuthMode(authMode),
+		TrustedHeader:         trustedHeader,
+		BackendURL:            backendURL,
+		BackendTimeout:        backendTimeout,
+		ContributeURL:         contributeURL,
+		ContributeTimeout:     contributeTimeout,
+		ContributeStatusURL:   contributeStatusURL,
+		InsecureCookies:       !cookieSecure,
+		DisableLoginRateLimit: !loginRateLimit,
 	}
 	if contributeTokenFile != "" {
 		token, err := readTrimmedFile(contributeTokenFile)

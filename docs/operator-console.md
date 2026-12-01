@@ -25,6 +25,14 @@ cookie (a random id, HMAC-signed with the session key, `HttpOnly`,
 process's memory: a restart signs everyone out. Unauthenticated requests to
 any page are redirected to `/login`.
 
+Wrong token attempts are throttled per client (#889): after five failed
+attempts within a 15-minute window, `POST /login` answers `429` with a
+`Retry-After` header until that window ends, without comparing the token at
+all. A successful login clears the client's count. The count keys on the
+direct TCP peer address, never on `X-Forwarded-For`, which the client
+controls. If your proxy does not preserve the operator's source address, or
+already throttles logins itself, pass `--login-rate-limit=false`.
+
 **Header mode**. The console trusts an upstream authenticating proxy and
 takes the operator identity from one configured header
 (`--trusted-header`, e.g. `X-Forwarded-User`). The mode is safe only when
