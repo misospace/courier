@@ -434,10 +434,12 @@ operatorConsole:
     #    contributeAPI.enabled is set with contributeAPI.readKeySecret. url
     #    and tokenSecret must be set together; both empty leaves the status
     #    view off. A url additionally requires the manager to serve status
-    #    reads: contributeAPI.enabled with contributeAPI.readKeySecret, or raw
-    #    --contribute-read-key-secret and --contribute-admission-bind manager
-    #    args. The effective args resolve the way the flags do, so an operator
-    #    override counts and an explicit empty read key or bind does not.
+    #    reads, which needs a bind, an admission key, and a read key: either
+    #    contributeAPI.enabled (whose keySecret is the admission key) with
+    #    contributeAPI.readKeySecret, or raw --contribute-read-key-secret,
+    #    --contribute-admission-bind, and --contribute-admission-key-secret
+    #    manager args. The effective args resolve the way the flags do, so an
+    #    operator override counts and an explicit empty value does not.
     url: ""
     # -- Name of a Secret in the release namespace whose tokenSecretKey entry
     #    holds the contribution status-read bearer token; the entry is

@@ -3648,9 +3648,9 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		}
 	}
 
-	// The manager serves status reads only when it holds a read key and a
-	// bind, so every render that points the console at the status URL
-	// enables it.
+	// The manager starts its admission listener (which answers status reads)
+	// only with a bind, an admission key, and a read key, so every render that
+	// points the console at the status URL enables contributeAPI in full.
 	statusReadKey := []string{
 		"--set", "contributeAPI.enabled=true",
 		"--set", "contributeAPI.keySecret=contribute-admission-key",
@@ -3889,15 +3889,16 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("readKeySecret render is missing the read key or the status flag:\n%s", readKeyEnabled)
 	}
 
-	// A raw main-controller read-key pair satisfies the guard even with
-	// contributeAPI off, in both spellings, because the chart's own scan of
-	// the manager args runs regardless of contributeAPI.enabled.
+	// A raw main-controller read key, admission bind, and admission key
+	// satisfy the guard even with contributeAPI off, because the chart's own
+	// scan of the manager args runs regardless of contributeAPI.enabled.
 	rawReadKeyPair := runHelm(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
 		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
 		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
 		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-read-key",
 		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-key-secret=courier-admission-key",
 	)...)
 	if !strings.Contains(rawReadKeyPair, "--contribute-read-key-secret=courier-read-key") || !strings.Contains(rawReadKeyPair, "--contribute-status-url=http://operator-override") {
 		t.Fatalf("raw status pair with a raw main read-key arg did not render:\n%s", rawReadKeyPair)
@@ -3910,6 +3911,7 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret",
 		"--set-string", "controllers.main.containers.main.args[1]=courier-read-key",
 		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key-secret=courier-admission-key",
 	)...)
 	if !strings.Contains(bareRawReadKeyPair, "--contribute-status-url=http://operator-override") {
 		t.Fatalf("bare raw main read-key arg did not render the status pair:\n%s", bareRawReadKeyPair)
@@ -3929,9 +3931,10 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("empty raw read-key arg render error = %v, want the guard after the empty arg clears the values-derived read key:\n%s", err, out)
 	}
 
-	// The chart reads a bare flag exactly as the operator's flag parser does:
-	// a dash-prefixed next argument is not a value, so the bare read key does
-	// not complete the pair even when the bind is present on the next arg.
+	// A bare flag consumes the next argument as its value even when that
+	// argument is itself dash-prefixed, exactly as Go's flag parser does: here
+	// the bind flag is swallowed as the read key's value, so no bind is set and
+	// the guard fails because the listener can never start.
 	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
@@ -3942,15 +3945,43 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("bare read-key arg with a dash-prefixed value render error = %v, want the guard:\n%s", err, out)
 	}
 
+	// A bind and a read key with no admission key render a manager that exits
+	// at startup (validateContributeAdmissionFlags), so the guard needs all
+	// three manager args, not just the read pair.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-read-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:8083",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("read key and bind without an admission key render error = %v, want the guard:\n%s", err, out)
+	}
+
+	// The single-dash spelling is accepted by Go's flag parser, so a raw
+	// -contribute-read-key-secret / -contribute-admission-bind /
+	// -contribute-admission-key-secret set satisfies the guard, not only --flag.
+	singleDashReadKey := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=-contribute-read-key-secret=courier-read-key",
+		"--set-string", "controllers.main.containers.main.args[1]=-contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[2]=-contribute-admission-key-secret=courier-admission-key",
+	)...)
+	if !strings.Contains(singleDashReadKey, "--contribute-status-url=http://operator-override") {
+		t.Fatalf("single-dash manager args did not satisfy the status-read guard:\n%s", singleDashReadKey)
+	}
+
 	// The same list is valid when the bare flag is followed by a non-dash
-	// value, so the dash check reads the next arg the way the operator's flag
-	// parser does without changing last-occurrence-wins semantics.
+	// value and every required manager arg is present.
 	bareReadKeyPair := runHelm(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
 		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret",
 		"--set-string", "controllers.main.containers.main.args[1]=courier-read-key",
 		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key-secret=courier-admission-key",
 	)...)
 	if !strings.Contains(bareReadKeyPair, "--contribute-read-key-secret") {
 		t.Fatalf("valid bare flag list unexpectedly failed the guard:\n%s", bareReadKeyPair)

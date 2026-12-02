@@ -3306,7 +3306,10 @@ separate status-read bearer token — the same token the Secret named by
 `contributeAPI.readKeySecret` holds — as `--contribute-status-token-file`
 beside `--contribute-status-url`, not the operator read API token or the
 admission token. A status-read token cannot
-admit a contribution, and an admission token cannot read status. The page
+admit a contribution, and an admission token cannot read status. The chart sets a status URL only when the
+manager can answer it: the render fails unless the manager starts its listener
+with a bind, an admission key, and a read key, so the console is never pointed
+at a listener that serves no reads. The page
 renders recorded state only: each phase maps to one honest word, `unknown`
 stays unknown, and an unrecognized phase shows its raw word marked unknown. It
 never calls a published pull request or a `Done` run merged or successful,

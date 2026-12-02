@@ -755,31 +755,38 @@ path instead of rendering an unstartable pairing. */}}
 {{- if and $consoleContributeStatusValues.tokenSecret (hasKey $consoleContributeStatusValues "tokenSecretKey") (empty $consoleContributeStatusValues.tokenSecretKey) }}
 {{- fail "operatorConsole.contributeStatus.tokenSecretKey must name a Secret entry when tokenSecret is set" }}
 {{- end }}
-{{- /* The read key and the listener bind live on the main controller, not
-  the console, and the status listener only serves GET /v1/contributions/<run>
-  when the binary settled both a bind and a read key at startup
-  (cmd/main.go), so pointing the console at the status URL without them would
-  render a console that can only ever fail its status reads. The guard
-  derives the effective manager args the same way the flags resolve: the
-  values-derived pair counts only while contributeAPI.enabled keeps
-  injecting them, a raw arg overrides its values-derived twin in either
-  spelling, last occurrence wins, and an explicit empty value clears. The
-  scan runs whether or not contributeAPI.enabled settled the flags above,
-  so the raw-arg path cannot bypass the guard. */}}
+{{- /* The status listener answers GET /v1/contributions/<run> only when the
+  manager starts its admission listener: the binary exits when a bind has no
+  admission key (validateContributeAdmissionFlags, cmd/main.go), and it serves
+  reads only with a read key on top, so all three of bind, admission key, and
+  read key must resolve or the console can only fail its status reads. The
+  args already carry the injected values-derived flags plus raw overrides, so
+  this single left-to-right scan reads exactly what Go's flag parser resolves:
+  both -flag and --flag are accepted, a bare flag takes the next argument as
+  its value regardless of that argument's spelling (clearing when there is
+  none), and the last occurrence wins. The scan runs whether or not
+  contributeAPI.enabled settled the flags above, so a raw arg cannot bypass it. */}}
 {{- if not (empty $effectiveContributeStatusURL) }}
 {{- $mainArgCount := len $args }}
 {{- $effectiveReadKeySecret := "" }}
-{{- if and $contributeAPI.enabled (not (empty $contributeAPI.readKeySecret)) }}{{- $effectiveReadKeySecret = $contributeAPI.readKeySecret }}{{- end }}
 {{- $effectiveAdmissionBind := "" }}
-{{- if $contributeAPI.enabled }}{{- $effectiveAdmissionBind = printf ":%d" (int $contributeAPI.port) }}{{- end }}
+{{- $effectiveAdmissionKeySecret := "" }}
+{{- $statusReadSkipNext := false }}
 {{- range $i, $arg := $args }}
-{{- if hasPrefix "--contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "--contribute-read-key-secret=" $arg }}{{- end }}
-{{- if and (eq $arg "--contribute-read-key-secret") (lt (add1 $i) $mainArgCount) (not (hasPrefix "-" (index $args (add1 $i)))) }}{{- $effectiveReadKeySecret = index $args (add1 $i) }}{{- end }}
-{{- if hasPrefix "--contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trimPrefix "--contribute-admission-bind=" $arg }}{{- end }}
-{{- if and (eq $arg "--contribute-admission-bind") (lt (add1 $i) $mainArgCount) (not (hasPrefix "-" (index $args (add1 $i)))) }}{{- $effectiveAdmissionBind = index $args (add1 $i) }}{{- end }}
+{{- if $statusReadSkipNext }}{{- $statusReadSkipNext = false }}
+{{- else if hasPrefix "--contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "--contribute-read-key-secret=" $arg }}
+{{- else if hasPrefix "-contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "-contribute-read-key-secret=" $arg }}
+{{- else if or (eq $arg "--contribute-read-key-secret") (eq $arg "-contribute-read-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKeySecret = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKeySecret = "" }}{{- end }}
+{{- else if hasPrefix "--contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trimPrefix "--contribute-admission-bind=" $arg }}
+{{- else if hasPrefix "-contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trimPrefix "-contribute-admission-bind=" $arg }}
+{{- else if or (eq $arg "--contribute-admission-bind") (eq $arg "-contribute-admission-bind") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionBind = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionBind = "" }}{{- end }}
+{{- else if hasPrefix "--contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trimPrefix "--contribute-admission-key-secret=" $arg }}
+{{- else if hasPrefix "-contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trimPrefix "-contribute-admission-key-secret=" $arg }}
+{{- else if or (eq $arg "--contribute-admission-key-secret") (eq $arg "-contribute-admission-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKeySecret = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKeySecret = "" }}{{- end }}
 {{- end }}
-{{- if or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) }}
-{{- fail "operatorConsole.contributeStatus.url requires the manager to serve status reads (contributeAPI.enabled with contributeAPI.readKeySecret, or raw --contribute-read-key-secret and --contribute-admission-bind manager args): the contribution listener only answers status reads with a read key on a started admission listener" }}
+{{- end }}
+{{- if or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret) }}
+{{- fail "operatorConsole.contributeStatus.url requires the manager to serve status reads (contributeAPI.enabled with contributeAPI.readKeySecret, or raw --contribute-read-key-secret, --contribute-admission-bind, and --contribute-admission-key-secret manager args): the contribution listener answers status reads only with a read key on an admission listener started with its key" }}
 {{- end }}
 {{- end }}
 {{- if and $consoleContributeStatusValues.url (not $hasConsoleContributeStatusURL) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-status-url=%s" $consoleContributeStatusValues.url) }}{{- end }}

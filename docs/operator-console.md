@@ -411,10 +411,11 @@ then you point the console at it. Set `contributeAPI.enabled` with its
 `readKeySecret` first. Then set `operatorConsole.contributeStatus.url` and
 `operatorConsole.contributeStatus.tokenSecret` together. The chart fails the
 render when you set only one. A url also needs a manager that answers status
-reads. The manager answers them only when it has a read key and a listener
-bind. If it has neither, the chart fails the render. A raw
-`--contribute-read-key-secret` or `--contribute-admission-bind` manager arg
-supplies one of the two, and an explicit empty value does not. The token
+reads. The manager answers them only when it starts its listener with a bind,
+an admission key, and a read key. If one is missing, the chart fails the
+render. A raw `--contribute-read-key-secret`, `--contribute-admission-bind`,
+or `--contribute-admission-key-secret` manager arg supplies one of the three,
+and an explicit empty value does not. The token
 Secret holds the same bearer token that `contributeAPI.readKeySecret` names,
 and its entry key defaults to
 `token`. A raw `--contribute-status-url` or `--contribute-status-token-file`
