@@ -594,18 +594,25 @@
   manager starts its admission listener: the binary exits when a bind has no
   admission key (validateContributeAdmissionFlags, cmd/main.go), and it serves
   reads only with a read key on top, so all three of bind, admission key, and
-  read key must resolve or the console can only fail its status reads. The
-  manager args already carry the injected values-derived flags plus raw
-  overrides, so this single left-to-right scan reads what Go's flag
-  parser resolves: both -flag and --flag are accepted, a bare flag takes the
-  next argument as its value regardless of that argument's spelling, and the
-  last occurrence wins. Parsing stops at the first argument Go does not treat
-  as a flag — a value without a leading dash, a bare -, or -- — and the scan
-  stops there too, so a flag behind that boundary neither satisfies the
-  read-surface guard nor clears an effective value. A trailing bare flag makes
-  Go exit rather than clear it; the scan clears it instead, so a console never
-  passes the read-surface guard when the manager it points at could not have
-  started.
+  read key must resolve or the console can only fail its status reads. main.go
+  reads those three with strings.TrimSpace, so the scan trims every value it
+  resolves: a whitespace-only secret is empty to the manager and to the guard.
+  The manager args already carry the injected values-derived flags plus raw
+  overrides, so this single left-to-right scan follows Go's flag parser: both
+  -flag and --flag are accepted, a bare flag takes the next argument as its
+  value regardless of that argument's spelling, and the last occurrence wins.
+  Go stops at the first argument it does not treat as a flag, so a flag behind
+  that boundary neither satisfies the read-surface guard nor clears an
+  effective value. The chart cannot know the manager's whole flag registry, so
+  it models the boundary conservatively: an argument that carries no value
+  itself and does not begin with a dash is the boundary only when it does not
+  follow a bare flag (a dash-prefixed token with no =). That keeps an unrelated
+  split-value flag such as --metrics-bind-address :8080, whose value Go feeds
+  to the flag and never to the parser, from standing where no boundary is, at
+  the cost of never reading a boundary after a bare boolean flag, a mixing no
+  manager arg list uses. A trailing bare flag makes Go exit rather than clear
+  it; the scan clears it instead, so a console never passes the read-surface
+  guard when the manager it points at could not have started.
    The scan also tracks the two credential entry names, which default to
    token: with the read Secret naming the same entry as the admission
    Secret, validateContributeReadFlags (cmd/main.go) exits the manager at
@@ -626,25 +633,27 @@
 {{- $statusReadKeyParseBroken := false }}
 {{- $statusReadSkipNext := false }}
 {{- $statusReadScanStop := false }}
+{{- $statusReadAwaitValue := false }}
 {{- range $i, $arg := $args }}
 {{- if $statusReadScanStop }}{{- /* past Go's first-non-flag boundary: the parser sees nothing */ -}}
-{{- else if $statusReadSkipNext }}{{- $statusReadSkipNext = false }}
-{{- else if or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg)) }}{{- $statusReadScanStop = true }}
-{{- else if hasPrefix "--contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "--contribute-read-key-secret=" $arg }}
-{{- else if hasPrefix "-contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "-contribute-read-key-secret=" $arg }}
-{{- else if or (eq $arg "--contribute-read-key-secret") (eq $arg "-contribute-read-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKeySecret = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKeySecret = "" }}{{- end }}
-{{- else if hasPrefix "--contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trimPrefix "--contribute-admission-bind=" $arg }}
-{{- else if hasPrefix "-contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trimPrefix "-contribute-admission-bind=" $arg }}
-{{- else if or (eq $arg "--contribute-admission-bind") (eq $arg "-contribute-admission-bind") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionBind = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionBind = "" }}{{- end }}
-{{- else if hasPrefix "--contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trimPrefix "--contribute-admission-key-secret=" $arg }}
-{{- else if hasPrefix "-contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trimPrefix "-contribute-admission-key-secret=" $arg }}
-{{- else if or (eq $arg "--contribute-admission-key-secret") (eq $arg "-contribute-admission-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKeySecret = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKeySecret = "" }}{{- end }}
-{{- else if hasPrefix "--contribute-read-key=" $arg }}{{- $effectiveReadKey = trimPrefix "--contribute-read-key=" $arg }}
-{{- else if hasPrefix "-contribute-read-key=" $arg }}{{- $effectiveReadKey = trimPrefix "-contribute-read-key=" $arg }}
-{{- else if or (eq $arg "--contribute-read-key") (eq $arg "-contribute-read-key") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKey = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKey = "" }}{{- $statusReadKeyParseBroken = true }}{{- end }}
-{{- else if hasPrefix "--contribute-admission-key=" $arg }}{{- $effectiveAdmissionKey = trimPrefix "--contribute-admission-key=" $arg }}
-{{- else if hasPrefix "-contribute-admission-key=" $arg }}{{- $effectiveAdmissionKey = trimPrefix "-contribute-admission-key=" $arg }}
-{{- else if or (eq $arg "--contribute-admission-key") (eq $arg "-contribute-admission-key") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKey = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKey = "" }}{{- $statusReadKeyParseBroken = true }}{{- end }}
+{{- else if $statusReadSkipNext }}{{- $statusReadSkipNext = false }}{{- $statusReadAwaitValue = false }}
+{{- else if and (not $statusReadAwaitValue) (or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg))) }}{{- $statusReadScanStop = true }}
+{{- else if hasPrefix "--contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trim (trimPrefix "--contribute-read-key-secret=" $arg) }}{{- $statusReadAwaitValue = false }}
+{{- else if hasPrefix "-contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trim (trimPrefix "-contribute-read-key-secret=" $arg) }}{{- $statusReadAwaitValue = false }}
+{{- else if or (eq $arg "--contribute-read-key-secret") (eq $arg "-contribute-read-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKeySecret = trim (index $args (add1 $i)) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKeySecret = "" }}{{- end }}{{- $statusReadAwaitValue = false }}
+{{- else if hasPrefix "--contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trim (trimPrefix "--contribute-admission-bind=" $arg) }}{{- $statusReadAwaitValue = false }}
+{{- else if hasPrefix "-contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trim (trimPrefix "-contribute-admission-bind=" $arg) }}{{- $statusReadAwaitValue = false }}
+{{- else if or (eq $arg "--contribute-admission-bind") (eq $arg "-contribute-admission-bind") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionBind = trim (index $args (add1 $i)) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionBind = "" }}{{- end }}{{- $statusReadAwaitValue = false }}
+{{- else if hasPrefix "--contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trim (trimPrefix "--contribute-admission-key-secret=" $arg) }}{{- $statusReadAwaitValue = false }}
+{{- else if hasPrefix "-contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trim (trimPrefix "-contribute-admission-key-secret=" $arg) }}{{- $statusReadAwaitValue = false }}
+{{- else if or (eq $arg "--contribute-admission-key-secret") (eq $arg "-contribute-admission-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKeySecret = trim (index $args (add1 $i)) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKeySecret = "" }}{{- end }}{{- $statusReadAwaitValue = false }}
+{{- else if hasPrefix "--contribute-read-key=" $arg }}{{- $effectiveReadKey = trim (trimPrefix "--contribute-read-key=" $arg) }}{{- $statusReadAwaitValue = false }}
+{{- else if hasPrefix "-contribute-read-key=" $arg }}{{- $effectiveReadKey = trim (trimPrefix "-contribute-read-key=" $arg) }}{{- $statusReadAwaitValue = false }}
+{{- else if or (eq $arg "--contribute-read-key") (eq $arg "-contribute-read-key") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKey = trim (index $args (add1 $i)) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKey = "" }}{{- $statusReadKeyParseBroken = true }}{{- end }}{{- $statusReadAwaitValue = false }}
+{{- else if hasPrefix "--contribute-admission-key=" $arg }}{{- $effectiveAdmissionKey = trim (trimPrefix "--contribute-admission-key=" $arg) }}{{- $statusReadAwaitValue = false }}
+{{- else if hasPrefix "-contribute-admission-key=" $arg }}{{- $effectiveAdmissionKey = trim (trimPrefix "-contribute-admission-key=" $arg) }}{{- $statusReadAwaitValue = false }}
+{{- else if or (eq $arg "--contribute-admission-key") (eq $arg "-contribute-admission-key") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKey = trim (index $args (add1 $i)) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKey = "" }}{{- $statusReadKeyParseBroken = true }}{{- end }}{{- $statusReadAwaitValue = false }}
+{{- else }}{{- $statusReadAwaitValue = and (hasPrefix "-" $arg) (ge (len $arg) 2) (ne $arg "--") (not (contains "=" $arg)) }}
 {{- end }}
 {{- end }}
 {{- if and (not (empty $effectiveReadKeySecret)) (eq $effectiveReadKeySecret $effectiveAdmissionKeySecret) (eq $effectiveReadKey $effectiveAdmissionKey) }}
@@ -662,13 +671,15 @@
 {{- $rawContributeStatusURL := "" }}
 {{- $statusURLSkipNext := false }}
 {{- $statusURLScanStop := false }}
+{{- $statusURLAwaitValue := false }}
 {{- range $i, $arg := $rawConsoleArgs }}
 {{- if $statusURLScanStop }}{{- /* past Go's first-non-flag boundary: the parser sees nothing */ -}}
-{{- else if $statusURLSkipNext }}{{- $statusURLSkipNext = false }}
-{{- else if or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg)) }}{{- $statusURLScanStop = true }}
-{{- else if hasPrefix "--contribute-status-url=" $arg }}{{- $rawContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}
-{{- else if hasPrefix "-contribute-status-url=" $arg }}{{- $rawContributeStatusURL = trimPrefix "-contribute-status-url=" $arg }}
-{{- else if or (eq $arg "--contribute-status-url") (eq $arg "-contribute-status-url") }}{{- if lt (add1 $i) $rawConsoleArgCount }}{{- $rawContributeStatusURL = index $rawConsoleArgs (add1 $i) }}{{- $statusURLSkipNext = true }}{{- else }}{{- $rawContributeStatusURL = "" }}{{- end }}
+{{- else if $statusURLSkipNext }}{{- $statusURLSkipNext = false }}{{- $statusURLAwaitValue = false }}
+{{- else if and (not $statusURLAwaitValue) (or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg))) }}{{- $statusURLScanStop = true }}
+{{- else if hasPrefix "--contribute-status-url=" $arg }}{{- $rawContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}{{- $statusURLAwaitValue = false }}
+{{- else if hasPrefix "-contribute-status-url=" $arg }}{{- $rawContributeStatusURL = trimPrefix "-contribute-status-url=" $arg }}{{- $statusURLAwaitValue = false }}
+{{- else if or (eq $arg "--contribute-status-url") (eq $arg "-contribute-status-url") }}{{- if lt (add1 $i) $rawConsoleArgCount }}{{- $rawContributeStatusURL = index $rawConsoleArgs (add1 $i) }}{{- $statusURLSkipNext = true }}{{- else }}{{- $rawContributeStatusURL = "" }}{{- end }}{{- $statusURLAwaitValue = false }}
+{{- else }}{{- $statusURLAwaitValue = and (hasPrefix "-" $arg) (ge (len $arg) 2) (ne $arg "--") (not (contains "=" $arg)) }}
 {{- end }}
 {{- end }}
 {{- if and (not (empty $rawContributeStatusURL)) (not $managerServesStatusReads) }}
@@ -745,16 +756,18 @@ the pair guard below rather than an opaque template error. */}}
   including a raw single-dash -contribute-status-url. */}}
 {{- $statusArgSkipNext := false }}
 {{- $statusArgScanStop := false }}
+{{- $statusArgAwaitValue := false }}
 {{- range $i, $arg := $consoleArgs }}
 {{- if $statusArgScanStop }}{{- /* past Go's first-non-flag boundary: the parser sees nothing */ -}}
-{{- else if $statusArgSkipNext }}{{- $statusArgSkipNext = false }}
-{{- else if or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg)) }}{{- $statusArgScanStop = true }}
-{{- else if hasPrefix "--contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}
-{{- else if hasPrefix "-contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "-contribute-status-url=" $arg }}
-{{- else if or (eq $arg "--contribute-status-url") (eq $arg "-contribute-status-url") }}{{- $hasConsoleContributeStatusURL = true }}{{- if lt (add1 $i) $consoleArgCount }}{{- $effectiveContributeStatusURL = index $consoleArgs (add1 $i) }}{{- $statusArgSkipNext = true }}{{- else }}{{- $effectiveContributeStatusURL = "" }}{{- end }}
-{{- else if hasPrefix "--contribute-status-token-file=" $arg }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = trimPrefix "--contribute-status-token-file=" $arg }}
-{{- else if hasPrefix "-contribute-status-token-file=" $arg }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = trimPrefix "-contribute-status-token-file=" $arg }}
-{{- else if or (eq $arg "--contribute-status-token-file") (eq $arg "-contribute-status-token-file") }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- if lt (add1 $i) $consoleArgCount }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = index $consoleArgs (add1 $i) }}{{- $statusArgSkipNext = true }}{{- end }}
+{{- else if $statusArgSkipNext }}{{- $statusArgSkipNext = false }}{{- $statusArgAwaitValue = false }}
+{{- else if and (not $statusArgAwaitValue) (or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg))) }}{{- $statusArgScanStop = true }}
+{{- else if hasPrefix "--contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}{{- $statusArgAwaitValue = false }}
+{{- else if hasPrefix "-contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "-contribute-status-url=" $arg }}{{- $statusArgAwaitValue = false }}
+{{- else if or (eq $arg "--contribute-status-url") (eq $arg "-contribute-status-url") }}{{- $hasConsoleContributeStatusURL = true }}{{- if lt (add1 $i) $consoleArgCount }}{{- $effectiveContributeStatusURL = index $consoleArgs (add1 $i) }}{{- $statusArgSkipNext = true }}{{- else }}{{- $effectiveContributeStatusURL = "" }}{{- end }}{{- $statusArgAwaitValue = false }}
+{{- else if hasPrefix "--contribute-status-token-file=" $arg }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = trimPrefix "--contribute-status-token-file=" $arg }}{{- $statusArgAwaitValue = false }}
+{{- else if hasPrefix "-contribute-status-token-file=" $arg }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = trimPrefix "-contribute-status-token-file=" $arg }}{{- $statusArgAwaitValue = false }}
+{{- else if or (eq $arg "--contribute-status-token-file") (eq $arg "-contribute-status-token-file") }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- if lt (add1 $i) $consoleArgCount }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = index $consoleArgs (add1 $i) }}{{- $statusArgSkipNext = true }}{{- end }}{{- $statusArgAwaitValue = false }}
+{{- else }}{{- $statusArgAwaitValue = and (hasPrefix "-" $arg) (ge (len $arg) 2) (ne $arg "--") (not (contains "=" $arg)) }}
 {{- end }}
 {{- end }}
 {{- range $i, $arg := $consoleArgs }}

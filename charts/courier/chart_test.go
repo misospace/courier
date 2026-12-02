@@ -4048,6 +4048,50 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		}
 	}
 
+	// An unrelated split-value manager arg is not Go's first-non-flag boundary:
+	// Go feeds :8080 to --metrics-bind-address and keeps parsing, so the
+	// values-injected read surface written behind it still satisfies the guard.
+	// (The same arg list is a valid deployment the chart must not reject.)
+	metricsSplitValue := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-read-key",
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--metrics-bind-address",
+		"--set-string", "controllers.main.containers.main.args[1]=:8080",
+	)...)
+	if !strings.Contains(metricsSplitValue, "--contribute-status-url=http://courier-contribute-api") {
+		t.Fatalf("an unrelated split-value manager arg falsely tripped the read-surface boundary:\n%s", metricsSplitValue)
+	}
+
+	// main.go reads the read key with strings.TrimSpace, so a whitespace-only
+	// raw read secret starts no status reads and must fail the guard rather
+	// than satisfy it on a value the manager treats as empty.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret= ",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-key-secret=courier-admission-key",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("whitespace-only raw read secret render error = %v, want the read-surface guard:\n%s", err, out)
+	}
+
+	// The console's own split-value raw arg is not a boundary either: Go feeds
+	// :8084 to --bind and still parses a following --contribute-status-url, so
+	// the URL is effective and the read-surface guard fires without a manager.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--bind",
+		"--set-string", "controllers.console.containers.console.args[1]=:8084",
+		"--set-string", "controllers.console.containers.console.args[2]=--contribute-status-url=http://operator-override",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("console split-value raw arg hid the status URL from the guard, render error = %v:\n%s", err, out)
+	}
+
 	// The boundary also shields earlier effective flags: a clearing
 	// occurrence behind a positional argument is invisible to Go, so the
 	// read surface that precedes it still satisfies the guard.
