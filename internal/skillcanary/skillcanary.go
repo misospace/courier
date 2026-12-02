@@ -1553,13 +1553,11 @@ type recordedExchange struct {
 }
 
 // record installs the recording transport on the gateway's client, so every
-// request and response the harness exchanged is available as evidence.
+// request and response the harness exchanged is available as evidence. The
+// transport wraps the client the gateway would otherwise use, so recording
+// never drops the harness-owned first-byte stall bound (#754, #921).
 func record(gateway *harness.Gateway) (*recorder, error) {
-	client := gateway.HTTP
-	if client == nil {
-		client = &http.Client{}
-	}
-	clone := *client
+	clone := *gateway.ModelClient()
 	base := clone.Transport
 	if base == nil {
 		base = http.DefaultTransport

@@ -508,3 +508,53 @@ func TestCanaryStopsWhenTheGatewayNeverAnswers(t *testing.T) {
 		t.Fatalf("the ending check passed a run whose gateway never answered: %s", check.Detail)
 	}
 }
+
+// TestOpenGatewayClientCarriesTheStallBound pins that the client openGateway
+// installs on the gateway wraps the harness-owned default on both the stub
+// and the real-gateway path, so every canary turn keeps the first-byte stall
+// bound (#754, #921): a gateway that accepts the connection and never
+// answers must fail the turn as a transport error, not hold the canary until
+// its outer run bound expires.
+func TestOpenGatewayClientCarriesTheStallBound(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+
+	stubRun := &canary{}
+	if err := stubRun.openGateway(); err != nil {
+		t.Fatalf("openGateway (stub): %v", err)
+	}
+	defer stubRun.stub.close()
+	gatewayRun := &canary{opts: Options{GatewayURL: server.URL}}
+	if err := gatewayRun.openGateway(); err != nil {
+		t.Fatalf("openGateway (gateway): %v", err)
+	}
+
+	defaultTransport, ok := (&harness.Gateway{}).ModelClient().Transport.(*http.Transport)
+	if !ok || defaultTransport.ResponseHeaderTimeout <= 0 {
+		t.Fatal("the harness default model client carries no first-byte stall bound")
+	}
+	for _, path := range []struct {
+		name   string
+		runner *canary
+	}{
+		{"stub", stubRun},
+		{"gateway", gatewayRun},
+	} {
+		opened, ok := path.runner.gateway.(*harness.Gateway)
+		if !ok {
+			t.Fatalf("%s path: gateway = %T, want *harness.Gateway", path.name, path.runner.gateway)
+		}
+		installed, ok := opened.HTTP.Transport.(*recordingTransport)
+		if !ok {
+			t.Fatalf("%s path: installed transport = %T, want the recording transport", path.name, opened.HTTP.Transport)
+		}
+		base, ok := installed.base.(*http.Transport)
+		if !ok {
+			t.Fatalf("%s path: recorded-over transport = %T, want the harness *http.Transport", path.name, installed.base)
+		}
+		if base.ResponseHeaderTimeout != defaultTransport.ResponseHeaderTimeout {
+			t.Fatalf("%s path: ResponseHeaderTimeout = %v, want the harness stall bound %v",
+				path.name, base.ResponseHeaderTimeout, defaultTransport.ResponseHeaderTimeout)
+		}
+	}
+}
