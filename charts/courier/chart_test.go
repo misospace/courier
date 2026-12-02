@@ -3629,8 +3629,9 @@ func TestChartRendersConsoleContributeForm(t *testing.T) {
 // wiring: operatorConsole.contributeStatus.url and tokenSecret inject
 // --contribute-status-url and --contribute-status-token-file and mount the
 // Secret in BOTH auth modes — the status view is mode-independent — while
-// half a pair fails the render, raw args win over the values-derived flags
-// and still count toward the pair guard in both spellings.
+// half a pair fails the render, a URL whose manager serves no status reads
+// fails it, and raw args win over the values-derived flags and still count
+// toward the pair guard in both spellings.
 func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -3647,10 +3648,18 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		}
 	}
 
-	configured := []string{
+	// The manager serves status reads only when it holds a read key and a
+	// bind, so every render that points the console at the status URL
+	// enables it.
+	statusReadKey := []string{
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-read-key",
+	}
+	configured := append([]string{
 		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
-	}
+	}, statusReadKey...)
 	enabled := runHelm(t, chartDir, operatorConsoleRenderArgs(configured...)...)
 	for _, want := range []string{
 		"--contribute-status-url=http://courier-contribute-api",
@@ -3692,10 +3701,10 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatal("raw contribution status URL override dropped the values-derived token-file flag")
 	}
 
-	rawURLWithValuesToken := runHelm(t, chartDir, operatorConsoleRenderArgs(
+	rawURLWithValuesToken := runHelm(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
 		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
-	)...)
+	)...)...)
 	if !strings.Contains(rawURLWithValuesToken, "--contribute-status-url=http://operator-override") || strings.Contains(rawURLWithValuesToken, "--contribute-status-url=http://courier-contribute-api") {
 		t.Fatal("raw contribution status URL plus values token did not render as a complete effective pair")
 	}
@@ -3740,11 +3749,11 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("bare raw URL without token error = %v, want effective-pair message:\n%s", err, out)
 	}
 
-	bareWithValue := runHelm(t, chartDir, operatorConsoleRenderArgs(
+	bareWithValue := runHelm(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
 		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url",
 		"--set-string", "controllers.console.containers.console.args[1]=http://operator-override",
-	)...)
+	)...)...)
 	if !strings.Contains(bareWithValue, "--contribute-status-token-file=/etc/courier/console/contribute-status-token") {
 		t.Fatal("bare raw URL with a values token did not render the canonical token-file flag")
 	}
@@ -3790,11 +3799,11 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	// A raw token-file arg naming the canonical path survives alongside
 	// tokenSecret without a duplicated flag, and the rendered Deployment and
 	// argv agree: the arg's path is exactly the mount path.
-	rawArgWithSecret := runHelm(t, chartDir, operatorConsoleRenderArgs(
+	rawArgWithSecret := runHelm(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
 		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
 		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
-	)...)
+	)...)...)
 	rawArgDeployment := findDocument(t, rawArgWithSecret, "kind: Deployment", "name: courier-console")
 	if strings.Count(rawArgDeployment, "--contribute-status-token-file=") != 1 {
 		t.Fatalf("raw canonical token-file arg did not suppress the values-derived flag:\n%s", rawArgDeployment)
@@ -3821,6 +3830,130 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	)...)
 	if err == nil || !strings.Contains(out, "operatorConsole.contributeStatus.tokenSecretKey must name a Secret entry") {
 		t.Fatalf("empty tokenSecretKey render error = %v, want the empty-entry guard:\n%s", err, out)
+	}
+
+	// The read key lives on the manager, not the console: the status view is
+	// useless when the console points at a listener that serves no reads, so
+	// the chart fails the render for the values pair without a read key.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") || !strings.Contains(out, "contributeAPI.readKeySecret") {
+		t.Fatalf("status pair without a manager read key render error = %v, want the read-surface guard:\n%s", err, out)
+	}
+
+	// The same missing read key fails the render when the URL arrives as a
+	// raw arg rather than through values.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("raw status URL with no read key render error = %v, want the read-surface guard:\n%s", err, out)
+	}
+
+	// contributeAPI.enabled with an empty readKeySecret is the common
+	// misconfiguration: the listener runs, but it serves no reads.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("enabled render with an empty readKeySecret error = %v, want the read-surface guard:\n%s", err, out)
+	}
+
+	// A read key without a listener bind cannot serve reads either, so the
+	// guard needs both effective args.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-read-key",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("read key without admission bind render error = %v, want the guard:\n%s", err, out)
+	}
+
+	// contributeAPI.enabled with an explicit readKeySecret supplies the read
+	// key the status view needs, and the manager flag rides the render.
+	readKeyEnabled := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-read-key",
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+	)...)
+	if !strings.Contains(readKeyEnabled, "--contribute-read-key-secret=contribute-read-key") || !strings.Contains(readKeyEnabled, "--contribute-status-url=http://courier-contribute-api") {
+		t.Fatalf("readKeySecret render is missing the read key or the status flag:\n%s", readKeyEnabled)
+	}
+
+	// A raw main-controller read-key pair satisfies the guard even with
+	// contributeAPI off, in both spellings, because the chart's own scan of
+	// the manager args runs regardless of contributeAPI.enabled.
+	rawReadKeyPair := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-read-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:8083",
+	)...)
+	if !strings.Contains(rawReadKeyPair, "--contribute-read-key-secret=courier-read-key") || !strings.Contains(rawReadKeyPair, "--contribute-status-url=http://operator-override") {
+		t.Fatalf("raw status pair with a raw main read-key arg did not render:\n%s", rawReadKeyPair)
+	}
+
+	bareRawReadKeyPair := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret",
+		"--set-string", "controllers.main.containers.main.args[1]=courier-read-key",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:8083",
+	)...)
+	if !strings.Contains(bareRawReadKeyPair, "--contribute-status-url=http://operator-override") {
+		t.Fatalf("bare raw main read-key arg did not render the status pair:\n%s", bareRawReadKeyPair)
+	}
+
+	// A raw --contribute-read-key-secret= clears the values-derived read key
+	// exactly as the operator's flag parser clears it: last occurrence wins.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-read-key",
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("empty raw read-key arg render error = %v, want the guard after the empty arg clears the values-derived read key:\n%s", err, out)
+	}
+
+	// The chart reads a bare flag exactly as the operator's flag parser does:
+	// a dash-prefixed next argument is not a value, so the bare read key does
+	// not complete the pair even when the bind is present on the next arg.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:8083",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("bare read-key arg with a dash-prefixed value render error = %v, want the guard:\n%s", err, out)
+	}
+
+	// The same list is valid when the bare flag is followed by a non-dash
+	// value, so the dash check reads the next arg the way the operator's flag
+	// parser does without changing last-occurrence-wins semantics.
+	bareReadKeyPair := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret",
+		"--set-string", "controllers.main.containers.main.args[1]=courier-read-key",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:8083",
+	)...)
+	if !strings.Contains(bareReadKeyPair, "--contribute-read-key-secret") {
+		t.Fatalf("valid bare flag list unexpectedly failed the guard:\n%s", bareReadKeyPair)
 	}
 }
 

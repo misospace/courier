@@ -430,9 +430,14 @@ operatorConsole:
   contributeStatus:
     # -- Points the console at the contribution status API — the same
     #    listener as the contribution admission API, GET
-    #    /v1/contributions/<run>, served by the manager when
-    #    contributeAPI.readKeySecret is set. url and tokenSecret must be set
-    #    together; both empty leaves the status view off.
+    #    /v1/contributions/<run>. The manager serves it only when
+    #    contributeAPI.enabled is set with contributeAPI.readKeySecret. url
+    #    and tokenSecret must be set together; both empty leaves the status
+    #    view off. A url additionally requires the manager to serve status
+    #    reads: contributeAPI.enabled with contributeAPI.readKeySecret, or raw
+    #    --contribute-read-key-secret and --contribute-admission-bind manager
+    #    args. The effective args resolve the way the flags do, so an operator
+    #    override counts and an explicit empty read key or bind does not.
     url: ""
     # -- Name of a Secret in the release namespace whose tokenSecretKey entry
     #    holds the contribution status-read bearer token; the entry is
