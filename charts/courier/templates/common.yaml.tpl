@@ -596,11 +596,14 @@
   reads only with a read key on top, so all three of bind, admission key, and
   read key must resolve or the console can only fail its status reads. The
   manager args already carry the injected values-derived flags plus raw
-  overrides, so this single left-to-right scan reads exactly what Go's flag
+  overrides, so this single left-to-right scan reads what Go's flag
   parser resolves: both -flag and --flag are accepted, a bare flag takes the
-  next argument as its value regardless of that argument's spelling (clearing
-  when there is none), and the last occurrence wins. The scan runs whether or
-  not contributeAPI.enabled settled the flags above, so a raw arg cannot
+  next argument as its value regardless of that argument's spelling, and the
+  last occurrence wins. A trailing bare flag makes Go exit rather than clear
+  it; the scan clears it instead, so a console never passes the read-surface
+  guard when the manager it points at could not have started.
+  The scan runs whether or not contributeAPI.enabled settled the flags above,
+  so a raw arg cannot
   bypass it. It is derived for every live console, so the read-surface guard
   below covers both the operatorConsole.enabled convenience path and a console
   started only by raw controllers.console.enabled=true. */}}
@@ -703,6 +706,25 @@ the pair guard below rather than an opaque template error. */}}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
 {{- $effectiveTrustedHeader := $operatorConsole.auth.trustedHeader }}
 {{- $consoleArgCount := len $consoleArgs }}
+{{- /* The contribution-status pair is detected with the same left-to-right Go
+  flag model as the manager and raw-console scans: -flag and --flag, a bare
+  flag consumes the following argument as its value regardless of that
+  argument's spelling (last occurrence wins), and a trailing bare flag clears.
+  A trailing bare flag makes Go exit; the scan clears it so the pair guard
+  fails the render rather than booting a console that exits. So the read-surface
+  guard and the pair guard below see the URL the console binary actually runs,
+  including a raw single-dash -contribute-status-url. */}}
+{{- $statusArgSkipNext := false }}
+{{- range $i, $arg := $consoleArgs }}
+{{- if $statusArgSkipNext }}{{- $statusArgSkipNext = false }}
+{{- else if hasPrefix "--contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}
+{{- else if hasPrefix "-contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "-contribute-status-url=" $arg }}
+{{- else if or (eq $arg "--contribute-status-url") (eq $arg "-contribute-status-url") }}{{- $hasConsoleContributeStatusURL = true }}{{- if lt (add1 $i) $consoleArgCount }}{{- $effectiveContributeStatusURL = index $consoleArgs (add1 $i) }}{{- $statusArgSkipNext = true }}{{- else }}{{- $effectiveContributeStatusURL = "" }}{{- end }}
+{{- else if hasPrefix "--contribute-status-token-file=" $arg }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = trimPrefix "--contribute-status-token-file=" $arg }}
+{{- else if hasPrefix "-contribute-status-token-file=" $arg }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = trimPrefix "-contribute-status-token-file=" $arg }}
+{{- else if or (eq $arg "--contribute-status-token-file") (eq $arg "-contribute-status-token-file") }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- if lt (add1 $i) $consoleArgCount }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = index $consoleArgs (add1 $i) }}{{- $statusArgSkipNext = true }}{{- end }}
+{{- end }}
+{{- end }}
 {{- range $i, $arg := $consoleArgs }}
 {{- if hasPrefix "--auth-mode=" $arg }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = trimPrefix "--auth-mode=" $arg }}{{- end }}
 {{- if hasPrefix "--trusted-header=" $arg }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = trimPrefix "--trusted-header=" $arg }}{{- end }}
@@ -721,20 +743,6 @@ own parser also accepts, so the pair guard below sees what it will run. */}}
 {{- if and (eq $arg "--contribute-token-file") (lt (add1 $i) $consoleArgCount) (not (hasPrefix "-" (index $consoleArgs (add1 $i)))) }}
 {{- $hasConsoleContributeTokenFile = true }}
 {{- $effectiveContributeToken = true }}
-{{- end }}
-{{- /* the contribute-status flags count in both spellings: --flag=value and a
-bare --flag whose value is the next argument, the spelling the binary's
-own parser also accepts, so the pair guard below sees what it will run. */}}
-{{- if hasPrefix "--contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}{{- end }}
-{{- if and (eq $arg "--contribute-status-url") (lt (add1 $i) $consoleArgCount) (not (hasPrefix "-" (index $consoleArgs (add1 $i)))) }}
-{{- $hasConsoleContributeStatusURL = true }}
-{{- $effectiveContributeStatusURL = index $consoleArgs (add1 $i) }}
-{{- end }}
-{{- if hasPrefix "--contribute-status-token-file=" $arg }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = trimPrefix "--contribute-status-token-file=" $arg }}{{- end }}
-{{- if and (eq $arg "--contribute-status-token-file") (lt (add1 $i) $consoleArgCount) (not (hasPrefix "-" (index $consoleArgs (add1 $i)))) }}
-{{- $hasConsoleContributeStatusTokenFile = true }}
-{{- $effectiveContributeStatusToken = true }}
-{{- $effectiveContributeStatusTokenFilePath = index $consoleArgs (add1 $i) }}
 {{- end }}
 {{- if hasPrefix "--readapi-token-file=" $arg }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
 {{- if hasPrefix "--bind=" $arg }}{{- $hasConsoleBind = true }}{{- end }}

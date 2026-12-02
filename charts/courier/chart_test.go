@@ -3986,6 +3986,48 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	if !strings.Contains(bareReadKeyPair, "--contribute-read-key-secret") {
 		t.Fatalf("valid bare flag list unexpectedly failed the guard:\n%s", bareReadKeyPair)
 	}
+
+	// The read-surface guard reads the effective status URL the enabled-path
+	// console scan resolves, so a raw single-dash -contribute-status-url (the
+	// spelling Go's flag parser accepts) must clear it too, not only --flag.
+	// Without a manager read surface it fails, exactly as the double-dash form does.
+	for _, urlArg := range []string{
+		"--contribute-status-url=http://operator-override",
+		"-contribute-status-url=http://operator-override",
+	} {
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+			"--set-string", "controllers.console.containers.console.args[0]="+urlArg,
+		)...)
+		if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+			t.Fatalf("enabled-path console with %q and no read surface render error = %v, want the read-surface guard:\n%s", urlArg, err, out)
+		}
+	}
+
+	// A bare -contribute-status-url consumes the next argument as its value even
+	// when that argument is dash-prefixed, so the console still points at a
+	// listener that must serve reads and the guard fails without one.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=-contribute-status-url",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("bare single-dash status URL render error = %v, want the read-surface guard:\n%s", err, out)
+	}
+
+	// A raw single-dash status URL satisfies the guard once the manager resolves
+	// the read surface, and the single-dash spelling survives into the render.
+	singleDashStatusOverride := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=-contribute-status-url=http://operator-override",
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-read-key",
+	)...)
+	if !strings.Contains(singleDashStatusOverride, "-contribute-status-url=http://operator-override") {
+		t.Fatalf("single-dash status URL with a read surface did not render:\n%s", singleDashStatusOverride)
+	}
 }
 
 // TestChartOperatorConsoleRawEnabledContributeStatus closes the same
