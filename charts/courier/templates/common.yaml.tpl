@@ -606,16 +606,24 @@
   Go exit rather than clear it; the scan clears it instead, so a console never
   passes the read-surface guard when the manager it points at could not have
   started.
-  The scan runs whether or not contributeAPI.enabled settled the flags above,
-  so a raw arg cannot bypass it. It is derived for every live console, so the
-  read-surface guard below covers both the operatorConsole.enabled convenience
-  path and a console started only by raw controllers.console.enabled=true. */}}
+   The scan also tracks the two credential entry names, which default to
+   token: with the read Secret naming the same entry as the admission
+   Secret, validateContributeReadFlags (cmd/main.go) exits the manager at
+   startup, so a live console fails the render on that pairing before any
+   status URL check.
+   The scan runs whether or not contributeAPI.enabled settled the flags above,
+   so a raw arg cannot bypass it. It is derived for every live console, so the
+   read-surface guard below covers both the operatorConsole.enabled convenience
+   path and a console started only by raw controllers.console.enabled=true. */}}
 {{- $managerServesStatusReads := true }}
 {{- if $consoleLive }}
 {{- $mainArgCount := len $args }}
 {{- $effectiveReadKeySecret := "" }}
 {{- $effectiveAdmissionBind := "" }}
 {{- $effectiveAdmissionKeySecret := "" }}
+{{- $effectiveAdmissionKey := "token" }}
+{{- $effectiveReadKey := "token" }}
+{{- $statusReadKeyParseBroken := false }}
 {{- $statusReadSkipNext := false }}
 {{- $statusReadScanStop := false }}
 {{- range $i, $arg := $args }}
@@ -631,9 +639,18 @@
 {{- else if hasPrefix "--contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trimPrefix "--contribute-admission-key-secret=" $arg }}
 {{- else if hasPrefix "-contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trimPrefix "-contribute-admission-key-secret=" $arg }}
 {{- else if or (eq $arg "--contribute-admission-key-secret") (eq $arg "-contribute-admission-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKeySecret = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKeySecret = "" }}{{- end }}
+{{- else if hasPrefix "--contribute-read-key=" $arg }}{{- $effectiveReadKey = trimPrefix "--contribute-read-key=" $arg }}
+{{- else if hasPrefix "-contribute-read-key=" $arg }}{{- $effectiveReadKey = trimPrefix "-contribute-read-key=" $arg }}
+{{- else if or (eq $arg "--contribute-read-key") (eq $arg "-contribute-read-key") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKey = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKey = "" }}{{- $statusReadKeyParseBroken = true }}{{- end }}
+{{- else if hasPrefix "--contribute-admission-key=" $arg }}{{- $effectiveAdmissionKey = trimPrefix "--contribute-admission-key=" $arg }}
+{{- else if hasPrefix "-contribute-admission-key=" $arg }}{{- $effectiveAdmissionKey = trimPrefix "-contribute-admission-key=" $arg }}
+{{- else if or (eq $arg "--contribute-admission-key") (eq $arg "-contribute-admission-key") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKey = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKey = "" }}{{- $statusReadKeyParseBroken = true }}{{- end }}
 {{- end }}
 {{- end }}
-{{- $managerServesStatusReads = not (or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret)) }}
+{{- if and (not (empty $effectiveReadKeySecret)) (eq $effectiveReadKeySecret $effectiveAdmissionKeySecret) (eq $effectiveReadKey $effectiveAdmissionKey) }}
+{{- fail "contributeAPI.readKeySecret (or raw --contribute-read-key-secret) must not name the same Secret entry as the admission credential (--contribute-admission-key-secret with --contribute-admission-key, both key token by default): the manager exits at startup when one entry authenticates both admissions and status reads" }}
+{{- end }}
+{{- $managerServesStatusReads = not (or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret) $statusReadKeyParseBroken) }}
 {{- if not $operatorConsole.enabled }}
 {{- /* A raw-enabled console takes its status URL only from raw args, and the
   console binary parses them with the same Go rule as the manager args above,

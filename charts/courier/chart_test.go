@@ -4076,6 +4076,61 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	if !strings.Contains(boundaryInertURL, "name: courier-console") {
 		t.Fatalf("console behind a positional raw arg did not render:\n%s", boundaryInertURL)
 	}
+
+	// One Secret entry for both jobs makes validateContributeReadFlags exit
+	// the manager at startup, so equal effective read and admission entries
+	// fail the render even when bind, admission key, and read key are set.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-admission-key",
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+	)...)
+	if err == nil || !strings.Contains(out, "same Secret entry") {
+		t.Fatalf("values-derived shared read/admission entry render error = %v, want the shared-entry guard:\n%s", err, out)
+	}
+
+	// Raw manager args collide the same way: last-occurrence effective names,
+	// and the default token key on both sides.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-admission-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-key-secret=courier-admission-key",
+	)...)
+	if err == nil || !strings.Contains(out, "same Secret entry") {
+		t.Fatalf("raw shared read/admission entry render error = %v, want the shared-entry guard:\n%s", err, out)
+	}
+
+	// The manager check only rejects one entry serving both jobs, so the same
+	// Secret with distinct effective entry names stays valid.
+	sharedSecretSplitEntries := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-contribute-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-key-secret=courier-contribute-key",
+		"--set-string", "controllers.main.containers.main.args[3]=--contribute-read-key=status-token",
+		"--set-string", "controllers.main.containers.main.args[4]=--contribute-admission-key=admission-token",
+	)...)
+	if !strings.Contains(sharedSecretSplitEntries, "--contribute-status-url=http://operator-override") {
+		t.Fatalf("shared Secret with distinct entry names did not render:\n%s", sharedSecretSplitEntries)
+	}
+
+	// A live console with a shared entry cannot start its manager at all, so
+	// the pairing fails the render even with no status URL configured.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-admission-key",
+	)...)
+	if err == nil || !strings.Contains(out, "same Secret entry") {
+		t.Fatalf("live console with a shared read/admission entry and no status URL render error = %v, want the shared-entry guard:\n%s", err, out)
+	}
 }
 
 // TestChartOperatorConsoleRawEnabledContributeStatus closes the same
