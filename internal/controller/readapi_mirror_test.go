@@ -247,6 +247,28 @@ func TestReadAPISourceAttemptMirrorPinsRetrySemantics(t *testing.T) {
 	}
 }
 
+// TestReadAPIModeVocabularyPinsAPIEnum pins the read model's accepted work-mode
+// set to the API enum. ValidMode gates what the projection projects and the list
+// filters on, and the API carries no CRD enum on the field: a mode the API adds
+// that the read model omits is withheld from every row and unmatched by any
+// filter, while a mode it accepts that the API dropped filters on a value no run
+// can hold.
+func TestReadAPIModeVocabularyPinsAPIEnum(t *testing.T) {
+	for _, mode := range []courierv1alpha1.Mode{
+		courierv1alpha1.ModeResolveIssue, courierv1alpha1.ModeFixPR,
+		courierv1alpha1.ModeContribute, courierv1alpha1.ModeRebase,
+	} {
+		if !readapi.ValidMode(mode) {
+			t.Errorf("read model rejects API mode %q", mode)
+		}
+	}
+	for _, mode := range []courierv1alpha1.Mode{"", "resolve_issue", "delete-everything"} {
+		if readapi.ValidMode(mode) {
+			t.Errorf("read model accepts mode %q the API enum does not define", mode)
+		}
+	}
+}
+
 // sourceAttemptPostureForConditionReason is the controller-side half of the
 // posture pin: it names the posture the read model must derive for a condition
 // reason, independently of the read model's state mapping.
@@ -291,5 +313,45 @@ func TestReadAPILifecycleReportMirrorPinsControllerGate(t *testing.T) {
 			}
 			t.Errorf("lifecycle report %s: read model %v, controller %v", described, got, want)
 		}
+	}
+}
+
+// TestReadAPIDiagnosticCategoryVocabularyPinsAPIEnum pins the read model's
+// projected terminal-diagnostic vocabulary to the API enum. A category the API
+// defines but the projection omits folds onto "unknown" and strips the cause an
+// operator triages from; an unrecognized category must fold, never echo verbatim
+// unbounded text.
+func TestReadAPIDiagnosticCategoryVocabularyPinsAPIEnum(t *testing.T) {
+	for _, category := range []courierv1alpha1.TerminalDiagnosticCategory{
+		courierv1alpha1.TerminalDiagnosticCategoryExecutorCrash,
+		courierv1alpha1.TerminalDiagnosticCategoryModelTransportError,
+		courierv1alpha1.TerminalDiagnosticCategoryContinuationExhaustion,
+		courierv1alpha1.TerminalDiagnosticCategoryVerifierRejection,
+		courierv1alpha1.TerminalDiagnosticCategoryKubernetesFailure,
+		courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision,
+		courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal,
+		courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion,
+		courierv1alpha1.TerminalDiagnosticCategoryProviderUnavailable,
+		courierv1alpha1.TerminalDiagnosticCategoryForgeUnavailable,
+		courierv1alpha1.TerminalDiagnosticCategoryWorkloadFailure,
+		courierv1alpha1.TerminalDiagnosticCategoryInfrastructureFailure,
+		courierv1alpha1.TerminalDiagnosticCategoryUnknown,
+	} {
+		run := &courierv1alpha1.CoderRun{Status: courierv1alpha1.CoderRunStatus{
+			Phase:              courierv1alpha1.PhaseFailed,
+			TerminalDiagnostic: &courierv1alpha1.TerminalDiagnostic{Category: category},
+		}}
+		summary := readapi.ProjectRunSummary(run, readapi.Options{})
+		if summary.Diagnostic == nil || summary.Diagnostic.Category != string(category) {
+			t.Errorf("category %q projected %q: a known API category must survive, not fold to unknown",
+				category, summary.Diagnostic.Category)
+		}
+	}
+	unrecognized := &courierv1alpha1.CoderRun{Status: courierv1alpha1.CoderRunStatus{
+		Phase:              courierv1alpha1.PhaseFailed,
+		TerminalDiagnostic: &courierv1alpha1.TerminalDiagnostic{Category: "brand-new-cause"},
+	}}
+	if got := readapi.ProjectRunSummary(unrecognized, readapi.Options{}).Diagnostic.Category; got != string(courierv1alpha1.TerminalDiagnosticCategoryUnknown) {
+		t.Errorf("unrecognized category projected %q, want it to fold to %q", got, courierv1alpha1.TerminalDiagnosticCategoryUnknown)
 	}
 }

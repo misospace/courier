@@ -3810,6 +3810,37 @@ process metrics, so freshness stays derived from run activity: an idle
 configured source reads freshness unknown, which names the absence of
 observation and never asserts a discovery failure.
 
+The run-list projection (`/v1/runs`, #884) is the bounded answer to list-level
+operator questions, so a consumer never reads CoderRun objects to triage them.
+It filters server-side on `lane`, `source`, `phase`, `repo`, `mode`, `ref`,
+`attempt`, and an inclusive phase-age window, and it rejects a value outside a
+filter's vocabulary instead of rewriting the request. Each row is an allowlist of
+triage datums: phase and terminality, creation and phase-entry times with the
+name of the stamp the phase age measured from, the latest activity the object
+records with its freshness, repository and work-item identity, the coordinator
+heartbeat and a presence derived from it, publication and CI-park state, the
+explicit-retry record, a compact terminal cause, and the attempt class.
+
+The attempt class (`current`, `parked`, `retained`, `reapable`, `unknown`)
+answers the durability question an operator asks of a row: is this the live
+attempt, or a record of one that ended. It derives only from controller-owned
+state — the phase's terminality, whether the reaper manages that phase, and the
+same retention holds the detail projection reads — never from the object's age,
+and each row states the fact that decided it. No retention period is inferred
+anywhere in the read model.
+
+Repository identity crosses only as a strict `owner/name`. The field's own CRD
+pattern permits dot segments, which would let a consumer compose a forge path
+resolving somewhere other than the named repository, so such a value is left out
+and named in `withheld`. The read model serves no forge URL: it has nothing
+trusted to say which host serves a repository, so the link is the consumer's
+composition once it knows its own host. Coordinator presence is derived from the
+run's own phase and heartbeat — the run list reads no pods — so it states only
+what this object proves, and a non-terminal run with no heartbeat is `Unknown`
+rather than absent. Row and detail cannot state two values for shared state: the
+detail embeds the row, and both read one heartbeat, publication, and
+retention-expiry computation.
+
 ### Rebase lane
 
 A Dispatch-classified `REBASE` followup materializes as a CoderRun with

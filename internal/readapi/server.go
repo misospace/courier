@@ -353,9 +353,12 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleRuns serves GET /v1/runs: the paginated run list with exact-match
-// lane/source/phase filters, sorted newest-first. The namespace scan is the
-// bounded pass in listRuns; filters apply to the fetched window, so Total
-// and More describe that window, and a capped scan is stated as truncated.
+// lane/source/phase/repo/mode/attempt filters and a bounded phase-age window,
+// sorted newest-first. The namespace scan is the bounded pass in listRuns;
+// filters apply to the fetched window, so Total and More describe that window,
+// and a capped scan is stated as truncated. Filtering and projection share one
+// observation instant, so a row's projected class can never disagree with the
+// class its filter matched.
 func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	query, err := parseRunsQuery(r)
 	if err != nil {
@@ -375,21 +378,15 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	opts := s.options()
 	filtered := make([]courierv1alpha1.CoderRun, 0, len(runs))
 	for i := range runs {
-		run := &runs[i]
-		if query.lane != "" && run.Spec.Lane != query.lane {
+		if !matchesRunsQuery(&runs[i], query, opts) {
 			continue
 		}
-		if query.source != "" && run.Spec.Source != query.source {
-			continue
-		}
-		if query.phase != "" && string(run.Status.Phase) != query.phase {
-			continue
-		}
-		filtered = append(filtered, *run)
+		filtered = append(filtered, runs[i])
 	}
-	list := ProjectRunSummaries(filtered, query.page+1, query.pageSize, s.options())
+	list := ProjectRunSummaries(filtered, query.page+1, query.pageSize, opts)
 	// The HTTP contract counts pages from zero; the projector counts from
 	// one. The response echoes the page the client asked for, so the
 	// client can verify it got the window it requested. A capped fetch
@@ -432,28 +429,48 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 }
 
 // runsQuery is the parsed /v1/runs query string. Page is the 0-based offset
-// the HTTP contract uses; PageSize is already defaulted.
+// the HTTP contract uses; PageSize is already defaulted. An empty filter string
+// and a zero ref mean "no filter"; minPhaseAge and maxPhaseAge are inclusive
+// bounds and use -1 for unset, because a zero-second bound is a real question.
 type runsQuery struct {
-	lane     string
-	source   string
-	phase    string
-	page     int
-	pageSize int
+	lane        string
+	source      string
+	phase       string
+	repo        string
+	mode        string
+	attempt     string
+	ref         int
+	minPhaseAge int64
+	maxPhaseAge int64
+	page        int
+	pageSize    int
 }
+
+// maxFilterAgeSeconds bounds an accepted phase-age bound: a century is past any
+// honest retention question, and the cap keeps the comparison free of overflow.
+const maxFilterAgeSeconds int64 = 100 * 365 * 24 * 60 * 60
 
 // parseRunsQuery validates the /v1/runs query string. Every input is
 // bounded: a page size outside 1..MaxPageSize, a negative page, a
-// non-integer page or pageSize, or a phase outside the enum is a client
-// bug and is rejected with a 400 rather than clamped, so a caller never
-// mistakes a rewritten request for the one it sent.
+// non-integer page or pageSize, a phase outside the enum, a repository outside
+// the strict owner/name shape, a mode outside the API's work modes, an attempt
+// class outside the projected vocabulary, a non-positive ref, or a phase-age
+// bound outside 0..maxFilterAgeSeconds is a client bug and is rejected with a
+// 400 rather than clamped, so a caller never mistakes a rewritten request for
+// the one it sent.
 func parseRunsQuery(r *http.Request) (runsQuery, error) {
 	params := r.URL.Query()
 	query := runsQuery{
-		lane:     params.Get("lane"),
-		source:   params.Get("source"),
-		phase:    params.Get("phase"),
-		page:     0,
-		pageSize: DefaultPageSize,
+		lane:        params.Get("lane"),
+		source:      params.Get("source"),
+		phase:       params.Get("phase"),
+		repo:        params.Get("repo"),
+		mode:        params.Get("mode"),
+		attempt:     params.Get("attempt"),
+		minPhaseAge: -1,
+		maxPhaseAge: -1,
+		page:        0,
+		pageSize:    DefaultPageSize,
 	}
 	if raw := params.Get("pageSize"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -479,7 +496,88 @@ func parseRunsQuery(r *http.Request) (runsQuery, error) {
 	if query.phase != "" && !ValidPhase(courierv1alpha1.Phase(query.phase)) {
 		return query, errors.New("phase is not a known CoderRun phase")
 	}
+	if query.repo != "" && SafeRepoIdentity(query.repo) == "" {
+		return query, errors.New("repo must be a valid owner/name repository identity")
+	}
+	if query.mode != "" && !ValidMode(courierv1alpha1.Mode(query.mode)) {
+		return query, errors.New("mode is not a known CoderRun work mode")
+	}
+	if query.attempt != "" && !ValidAttemptClass(query.attempt) {
+		return query, errors.New("attempt is not a known attempt class")
+	}
+	if raw := params.Get("ref"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return query, errors.New("ref must be a positive integer")
+		}
+		query.ref = n
+	}
+	if minRaw, maxRaw := params.Get("phaseAgeSecondsGte"), params.Get("phaseAgeSecondsLte"); minRaw != "" || maxRaw != "" {
+		for _, field := range []struct {
+			param string
+			raw   string
+			dst   *int64
+		}{{"phaseAgeSecondsGte", minRaw, &query.minPhaseAge}, {"phaseAgeSecondsLte", maxRaw, &query.maxPhaseAge}} {
+			if field.raw == "" {
+				continue
+			}
+			n, err := strconv.ParseInt(field.raw, 10, 64)
+			if err != nil || n < 0 || n > maxFilterAgeSeconds {
+				return query, fmt.Errorf("%s must be an integer between 0 and %d", field.param, maxFilterAgeSeconds)
+			}
+			*field.dst = n
+		}
+		if query.minPhaseAge >= 0 && query.maxPhaseAge >= 0 && query.minPhaseAge > query.maxPhaseAge {
+			return query, errors.New("phaseAgeSecondsGte must not exceed phaseAgeSecondsLte")
+		}
+	}
 	return query, nil
+}
+
+// matchesRunsQuery applies one parsed query to one run. Every predicate reads
+// the same durable state, and the same helpers, that the row projection
+// publishes, so a filtered row always carries the value its filter matched. A
+// run whose phase age has no clock is excluded by an age bound rather than
+// guessed into it, because unknown is never a match for a stated range.
+func matchesRunsQuery(run *courierv1alpha1.CoderRun, query runsQuery, opts Options) bool {
+	if query.lane != "" && run.Spec.Lane != query.lane {
+		return false
+	}
+	if query.source != "" && run.Spec.Source != query.source {
+		return false
+	}
+	if query.phase != "" && string(run.Status.Phase) != query.phase {
+		return false
+	}
+	if query.repo != "" && SafeRepoIdentity(run.Spec.Repo) != query.repo {
+		return false
+	}
+	if query.mode != "" && string(run.Spec.Mode) != query.mode {
+		return false
+	}
+	if query.ref > 0 && run.Spec.Ref != query.ref {
+		return false
+	}
+	if query.attempt != "" && projectAttempt(run, opts).Class != query.attempt {
+		return false
+	}
+	if query.minPhaseAge >= 0 || query.maxPhaseAge >= 0 {
+		_, age, ok := phaseAgeEvidence(run, opts)
+		if !ok {
+			return false
+		}
+		// Compare the same whole-second value the row displays (secondsOf), so a
+		// row showing phaseAgeSeconds=N is admitted by exactly the bounds that
+		// show it: a 10.5s row reads 10 and must satisfy Lte=10, not be excluded.
+		seconds := *secondsOf(age)
+		if query.minPhaseAge >= 0 && seconds < query.minPhaseAge {
+			return false
+		}
+		if query.maxPhaseAge >= 0 && seconds > query.maxPhaseAge {
+			return false
+		}
+	}
+	return true
 }
 
 // listBounded walks a namespace-scoped list through the bounded, live,
