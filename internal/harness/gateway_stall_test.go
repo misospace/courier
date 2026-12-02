@@ -120,7 +120,7 @@ func TestOwnedModelClientCarriesStallGuard(t *testing.T) {
 		name      string
 		transport http.RoundTripper
 	}{
-		{"openai", (&Gateway{}).client().Transport},
+		{"openai", (&Gateway{}).ModelClient().Transport},
 		{"anthropic", (&AnthropicTransport{}).client().Transport},
 	} {
 		transport, ok := tc.transport.(*http.Transport)

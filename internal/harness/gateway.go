@@ -49,11 +49,14 @@ type Gateway struct {
 	usageUnsupported atomic.Bool
 }
 
-func (g *Gateway) client() *http.Client {
+// ModelClient returns the client every model turn of this transport rides
+// on: the supplied one, or the harness-owned default carrying the first-byte
+// stall bound (#754). Callers that wrap or extend it must clone it first;
+// the shared default is never modified.
+func (g *Gateway) ModelClient() *http.Client {
 	if g.HTTP != nil {
 		return g.HTTP
 	}
-	// The harness-owned default carries the first-byte stall bound (#754):
 	// http.DefaultClient has no timeouts at all, so a gateway that accepted
 	// the connection and stalled would hold the turn on the bare run context.
 	return ownedModelClient
@@ -300,7 +303,7 @@ func (g *Gateway) post(ctx context.Context, req ChatRequest, includeUsage bool) 
 	if g.APIKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+g.APIKey)
 	}
-	resp, err := g.client().Do(httpReq)
+	resp, err := g.ModelClient().Do(httpReq)
 	if err != nil {
 		return nil, true, &GatewayTransportError{Err: err}
 	}
@@ -372,7 +375,7 @@ const maxModelInfoBody = 1 << 20
 // reads under maxModelInfoBody, so a hostile 200 cannot amplify memory at
 // startup.
 func (g *Gateway) ModelInputLimit(ctx context.Context, model string) (int, error) {
-	return modelInfoInputLimit(ctx, g.client(), g.BaseURL, g.APIKey, model, g.signals())
+	return modelInfoInputLimit(ctx, g.ModelClient(), g.BaseURL, g.APIKey, model, g.signals())
 }
 
 // modelInfoInputLimit is the shared /model/info read behind every transport's
