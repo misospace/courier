@@ -4065,6 +4065,92 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("an unrelated split-value manager arg falsely tripped the read-surface boundary:\n%s", metricsSplitValue)
 	}
 
+	// A registered boolean flag never consumes a separate value, so the
+	// boundary written right after --leader-elect is still Go's first
+	// non-flag argument: the values-injected read surface written behind it
+	// is one the manager never parses, and the render must fail.
+	for _, boundaryArg := range []string{"--", "positional"} {
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set", "contributeAPI.enabled=true",
+			"--set", "contributeAPI.keySecret=contribute-admission-key",
+			"--set", "contributeAPI.readKeySecret=contribute-read-key",
+			"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+			"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+			"--set-string", "controllers.main.containers.main.args[0]=--leader-elect",
+			"--set-string", "controllers.main.containers.main.args[1]="+boundaryArg,
+		)...)
+		if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+			t.Fatalf("bool manager flag followed by boundary %q render error = %v, want the read-surface guard:\n%s", boundaryArg, err, out)
+		}
+	}
+
+	// The same boolean flag alone consumes nothing: the values-injected read
+	// surface behind it is still parsed, so the render succeeds.
+	leaderElectBool := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-read-key",
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--leader-elect",
+	)...)
+	if !strings.Contains(leaderElectBool, "--contribute-status-url=http://courier-contribute-api") {
+		t.Fatalf("bool manager flag consumed the values-injected read surface:\n%s", leaderElectBool)
+	}
+
+	// A value-taking manager flag consumes the next argument whatever that
+	// argument looks like: a raw read key written as --git-author-name's
+	// value is never parsed as a read key, so the guard fails.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--git-author-name",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-read-key-secret=courier-read-key",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("read key swallowed as --git-author-name's value render error = %v, want the read-surface guard:\n%s", err, out)
+	}
+
+	// -h/--help makes the manager print usage and exit, so even a complete
+	// raw credential trio behind it never serves reads.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--help",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-read-key-secret=courier-read-key",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key-secret=courier-admission-key",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("--help before the raw credential trio render error = %v, want the read-surface guard:\n%s", err, out)
+	}
+
+	// The console's own boolean flag consumes nothing, so a positional
+	// argument behind --cookie-secure is a boundary the console binary
+	// honors: the status URL behind it is one the console never parses. The
+	// render succeeding is the proof — a parsed URL would fail the pair
+	// guard here (no tokenSecret) and then the read-surface guard. The raw
+	// args stay in the container untouched.
+	runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--cookie-secure",
+		"--set-string", "controllers.console.containers.console.args[1]=positional",
+		"--set-string", "controllers.console.containers.console.args[2]=--contribute-status-url=http://operator-override",
+	)...)
+
+	// The boolean flag on its own still leaves the following flag parsed:
+	// the status URL right after --cookie-secure is effective and its
+	// read-surface guard fires.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--cookie-secure",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-url=http://operator-override",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("status URL behind a console boolean flag render error = %v, want the read-surface guard:\n%s", err, out)
+	}
+
 	// main.go reads the read key with strings.TrimSpace, so a whitespace-only
 	// raw read secret starts no status reads and must fail the guard rather
 	// than satisfy it on a value the manager treats as empty.
@@ -4217,6 +4303,16 @@ func TestChartOperatorConsoleRawEnabledContributeStatus(t *testing.T) {
 		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token")...)
 	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
 		t.Fatalf("bare raw status URL render error = %v, want the read-surface guard:\n%s", err, out)
+	}
+
+	// A trailing bare value-taking console flag is one courier-console
+	// exits on, so the render fails rather than booting a console that
+	// crash-loops.
+	out, err = runHelmOutput(t, chartDir, append(append([]string{}, rawConsole...),
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://courier-contribute-api",
+		"--set-string", "controllers.console.containers.console.args[1]=--trusted-proxy")...)
+	if err == nil || !strings.Contains(out, "courier-console exits at startup") {
+		t.Fatalf("trailing bare console flag render error = %v, want the parser-exit guard:\n%s", err, out)
 	}
 
 	// The same render succeeds once the manager resolves the bind, admission

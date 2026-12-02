@@ -595,93 +595,54 @@
   admission key (validateContributeAdmissionFlags, cmd/main.go), and it serves
   reads only with a read key on top, so all three of bind, admission key, and
   read key must resolve or the console can only fail its status reads. main.go
-  reads those three with strings.TrimSpace, so the scan trims every value it
+  reads those values with strings.TrimSpace, so the scan trims every value it
   resolves: a whitespace-only secret is empty to the manager and to the guard.
   The manager args already carry the injected values-derived flags plus raw
-  overrides, so this single left-to-right scan follows Go's flag parser: both
-  -flag and --flag are accepted, a bare flag takes the next argument as its
-  value regardless of that argument's spelling, and the last occurrence wins.
-  Go stops at the first argument it does not treat as a flag, so a flag behind
-  that boundary neither satisfies the read-surface guard nor clears an
-  effective value. The chart cannot know the manager's whole flag registry, so
-  it models the boundary conservatively: an argument that carries no value
-  itself and does not begin with a dash is the boundary only when it does not
-  follow a bare flag (a dash-prefixed token with no =). That keeps an unrelated
-  split-value flag such as --metrics-bind-address :8080, whose value Go feeds
-  to the flag and never to the parser, from standing where no boundary is, at
-  the cost of never reading a boundary after a bare boolean flag, a mixing no
-  manager arg list uses. A trailing bare flag makes Go exit rather than clear
-  it; the scan clears it instead, so a console never passes the read-surface
-  guard when the manager it points at could not have started.
+  overrides, so one scan of them resolves what the manager actually runs,
+  whether or not contributeAPI.enabled settled the flags above, so a raw arg
+  cannot bypass it. It is derived for every live console, so the read-surface
+  guard below covers both the operatorConsole.enabled convenience path and a
+  console started only by raw controllers.console.enabled=true.
    The scan also tracks the two credential entry names, which default to
    token: with the read Secret naming the same entry as the admission
    Secret, validateContributeReadFlags (cmd/main.go) exits the manager at
    startup, so a live console fails the render on that pairing before any
-   status URL check.
-   The scan runs whether or not contributeAPI.enabled settled the flags above,
-   so a raw arg cannot bypass it. It is derived for every live console, so the
-   read-surface guard below covers both the operatorConsole.enabled convenience
-   path and a console started only by raw controllers.console.enabled=true. */}}
+   status URL check. */}}
+{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
+  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
+  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
+  pins both lists to those sources. */}}
+{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
+{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
 {{- $managerServesStatusReads := true }}
 {{- if $consoleLive }}
-{{- $mainArgCount := len $args }}
-{{- $effectiveReadKeySecret := "" }}
-{{- $effectiveAdmissionBind := "" }}
-{{- $effectiveAdmissionKeySecret := "" }}
+{{- $statusRead := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "contribute-read-key-secret" "contribute-admission-bind" "contribute-admission-key-secret" "contribute-read-key" "contribute-admission-key") "out" $statusRead) }}
+{{- $effectiveReadKeySecret := trim (default "" (get $statusRead "contribute-read-key-secret")) }}
+{{- $effectiveAdmissionBind := trim (default "" (get $statusRead "contribute-admission-bind")) }}
+{{- $effectiveAdmissionKeySecret := trim (default "" (get $statusRead "contribute-admission-key-secret")) }}
 {{- $effectiveAdmissionKey := "token" }}
+{{- if hasKey $statusRead "contribute-admission-key" }}{{- $effectiveAdmissionKey = trim (get $statusRead "contribute-admission-key") }}{{- end }}
 {{- $effectiveReadKey := "token" }}
-{{- $statusReadKeyParseBroken := false }}
-{{- $statusReadSkipNext := false }}
-{{- $statusReadScanStop := false }}
-{{- $statusReadAwaitValue := false }}
-{{- range $i, $arg := $args }}
-{{- if $statusReadScanStop }}{{- /* past Go's first-non-flag boundary: the parser sees nothing */ -}}
-{{- else if $statusReadSkipNext }}{{- $statusReadSkipNext = false }}{{- $statusReadAwaitValue = false }}
-{{- else if and (not $statusReadAwaitValue) (or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg))) }}{{- $statusReadScanStop = true }}
-{{- else if hasPrefix "--contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trim (trimPrefix "--contribute-read-key-secret=" $arg) }}{{- $statusReadAwaitValue = false }}
-{{- else if hasPrefix "-contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trim (trimPrefix "-contribute-read-key-secret=" $arg) }}{{- $statusReadAwaitValue = false }}
-{{- else if or (eq $arg "--contribute-read-key-secret") (eq $arg "-contribute-read-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKeySecret = trim (index $args (add1 $i)) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKeySecret = "" }}{{- end }}{{- $statusReadAwaitValue = false }}
-{{- else if hasPrefix "--contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trim (trimPrefix "--contribute-admission-bind=" $arg) }}{{- $statusReadAwaitValue = false }}
-{{- else if hasPrefix "-contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trim (trimPrefix "-contribute-admission-bind=" $arg) }}{{- $statusReadAwaitValue = false }}
-{{- else if or (eq $arg "--contribute-admission-bind") (eq $arg "-contribute-admission-bind") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionBind = trim (index $args (add1 $i)) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionBind = "" }}{{- end }}{{- $statusReadAwaitValue = false }}
-{{- else if hasPrefix "--contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trim (trimPrefix "--contribute-admission-key-secret=" $arg) }}{{- $statusReadAwaitValue = false }}
-{{- else if hasPrefix "-contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trim (trimPrefix "-contribute-admission-key-secret=" $arg) }}{{- $statusReadAwaitValue = false }}
-{{- else if or (eq $arg "--contribute-admission-key-secret") (eq $arg "-contribute-admission-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKeySecret = trim (index $args (add1 $i)) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKeySecret = "" }}{{- end }}{{- $statusReadAwaitValue = false }}
-{{- else if hasPrefix "--contribute-read-key=" $arg }}{{- $effectiveReadKey = trim (trimPrefix "--contribute-read-key=" $arg) }}{{- $statusReadAwaitValue = false }}
-{{- else if hasPrefix "-contribute-read-key=" $arg }}{{- $effectiveReadKey = trim (trimPrefix "-contribute-read-key=" $arg) }}{{- $statusReadAwaitValue = false }}
-{{- else if or (eq $arg "--contribute-read-key") (eq $arg "-contribute-read-key") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKey = trim (index $args (add1 $i)) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKey = "" }}{{- $statusReadKeyParseBroken = true }}{{- end }}{{- $statusReadAwaitValue = false }}
-{{- else if hasPrefix "--contribute-admission-key=" $arg }}{{- $effectiveAdmissionKey = trim (trimPrefix "--contribute-admission-key=" $arg) }}{{- $statusReadAwaitValue = false }}
-{{- else if hasPrefix "-contribute-admission-key=" $arg }}{{- $effectiveAdmissionKey = trim (trimPrefix "-contribute-admission-key=" $arg) }}{{- $statusReadAwaitValue = false }}
-{{- else if or (eq $arg "--contribute-admission-key") (eq $arg "-contribute-admission-key") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKey = trim (index $args (add1 $i)) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKey = "" }}{{- $statusReadKeyParseBroken = true }}{{- end }}{{- $statusReadAwaitValue = false }}
-{{- else }}{{- $statusReadAwaitValue = and (hasPrefix "-" $arg) (ge (len $arg) 2) (ne $arg "--") (not (contains "=" $arg)) }}
-{{- end }}
-{{- end }}
+{{- if hasKey $statusRead "contribute-read-key" }}{{- $effectiveReadKey = trim (get $statusRead "contribute-read-key") }}{{- end }}
 {{- if and (not (empty $effectiveReadKeySecret)) (eq $effectiveReadKeySecret $effectiveAdmissionKeySecret) (eq $effectiveReadKey $effectiveAdmissionKey) }}
 {{- fail "contributeAPI.readKeySecret (or raw --contribute-read-key-secret) must not name the same Secret entry as the admission credential (--contribute-admission-key-secret with --contribute-admission-key, both key token by default): the manager exits at startup when one entry authenticates both admissions and status reads" }}
 {{- end }}
-{{- $managerServesStatusReads = not (or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret) $statusReadKeyParseBroken) }}
+{{- $managerServesStatusReads = and (not (get $statusRead "broken")) (not (or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret))) }}
 {{- if not $operatorConsole.enabled }}
-{{- /* A raw-enabled console takes its status URL only from raw args, and the
-  console binary parses them with the same Go rule as the manager args above,
-  so the effective URL is the last occurrence's value, an empty one clears it,
-  and nothing behind the first-non-flag boundary counts. */}}
+{{- /* A raw-enabled console takes its status URL only from raw args, and
+  courier-console parses them the same way, so the effective URL is the last
+  value parsed, an empty one clears it, and nothing past the end of the flags
+  counts. A scan courier-console would exit on fails the render: a live
+  console could never serve its status page. */}}
 {{- $rawConsoleContainers := dig "containers" "console" (dict) $consoleController }}
 {{- $rawConsoleArgs := default (list) (get $rawConsoleContainers "args") }}
-{{- $rawConsoleArgCount := len $rawConsoleArgs }}
-{{- $rawContributeStatusURL := "" }}
-{{- $statusURLSkipNext := false }}
-{{- $statusURLScanStop := false }}
-{{- $statusURLAwaitValue := false }}
-{{- range $i, $arg := $rawConsoleArgs }}
-{{- if $statusURLScanStop }}{{- /* past Go's first-non-flag boundary: the parser sees nothing */ -}}
-{{- else if $statusURLSkipNext }}{{- $statusURLSkipNext = false }}{{- $statusURLAwaitValue = false }}
-{{- else if and (not $statusURLAwaitValue) (or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg))) }}{{- $statusURLScanStop = true }}
-{{- else if hasPrefix "--contribute-status-url=" $arg }}{{- $rawContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}{{- $statusURLAwaitValue = false }}
-{{- else if hasPrefix "-contribute-status-url=" $arg }}{{- $rawContributeStatusURL = trimPrefix "-contribute-status-url=" $arg }}{{- $statusURLAwaitValue = false }}
-{{- else if or (eq $arg "--contribute-status-url") (eq $arg "-contribute-status-url") }}{{- if lt (add1 $i) $rawConsoleArgCount }}{{- $rawContributeStatusURL = index $rawConsoleArgs (add1 $i) }}{{- $statusURLSkipNext = true }}{{- else }}{{- $rawContributeStatusURL = "" }}{{- end }}{{- $statusURLAwaitValue = false }}
-{{- else }}{{- $statusURLAwaitValue = and (hasPrefix "-" $arg) (ge (len $arg) 2) (ne $arg "--") (not (contains "=" $arg)) }}
+{{- $rawStatusRead := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $rawConsoleArgs "boolFlags" $consoleBoolFlags "watch" (list "contribute-status-url") "out" $rawStatusRead) }}
+{{- if get $rawStatusRead "broken" }}
+{{- fail "controllers.console.containers.console.args end on a bare flag or carry a malformed flag or -h/--help: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
 {{- end }}
-{{- end }}
+{{- $rawContributeStatusURL := default "" (get $rawStatusRead "contribute-status-url") }}
 {{- if and (not (empty $rawContributeStatusURL)) (not $managerServesStatusReads) }}
 {{- fail "operatorConsole.contributeStatus.url requires the manager to serve status reads (contributeAPI.enabled with contributeAPI.readKeySecret, or raw --contribute-read-key-secret, --contribute-admission-bind, and --contribute-admission-key-secret manager args): the contribution listener answers status reads only with a read key on an admission listener started with its key" }}
 {{- end }}
@@ -743,32 +704,23 @@ the pair guard below rather than an opaque template error. */}}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
 {{- $effectiveTrustedHeader := $operatorConsole.auth.trustedHeader }}
 {{- $consoleArgCount := len $consoleArgs }}
-{{- /* The contribution-status pair is detected with the same left-to-right Go
-  flag model as the manager and raw-console scans: -flag and --flag, a bare
-  flag consumes the following argument as its value regardless of that
-  argument's spelling (last occurrence wins), and a trailing bare flag clears.
-  The scan also stops at Go's first-non-flag boundary — a value without a
-  leading dash, a bare -, or -- — so flags the console binary never parses
-  satisfy neither the pair guard nor the read-surface guard below.
-  A trailing bare flag makes Go exit; the scan clears it so the pair guard
-  fails the render rather than booting a console that exits. So the read-surface
-  guard and the pair guard below see the URL the console binary actually runs,
-  including a raw single-dash -contribute-status-url. */}}
-{{- $statusArgSkipNext := false }}
-{{- $statusArgScanStop := false }}
-{{- $statusArgAwaitValue := false }}
-{{- range $i, $arg := $consoleArgs }}
-{{- if $statusArgScanStop }}{{- /* past Go's first-non-flag boundary: the parser sees nothing */ -}}
-{{- else if $statusArgSkipNext }}{{- $statusArgSkipNext = false }}{{- $statusArgAwaitValue = false }}
-{{- else if and (not $statusArgAwaitValue) (or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg))) }}{{- $statusArgScanStop = true }}
-{{- else if hasPrefix "--contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}{{- $statusArgAwaitValue = false }}
-{{- else if hasPrefix "-contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "-contribute-status-url=" $arg }}{{- $statusArgAwaitValue = false }}
-{{- else if or (eq $arg "--contribute-status-url") (eq $arg "-contribute-status-url") }}{{- $hasConsoleContributeStatusURL = true }}{{- if lt (add1 $i) $consoleArgCount }}{{- $effectiveContributeStatusURL = index $consoleArgs (add1 $i) }}{{- $statusArgSkipNext = true }}{{- else }}{{- $effectiveContributeStatusURL = "" }}{{- end }}{{- $statusArgAwaitValue = false }}
-{{- else if hasPrefix "--contribute-status-token-file=" $arg }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = trimPrefix "--contribute-status-token-file=" $arg }}{{- $statusArgAwaitValue = false }}
-{{- else if hasPrefix "-contribute-status-token-file=" $arg }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = trimPrefix "-contribute-status-token-file=" $arg }}{{- $statusArgAwaitValue = false }}
-{{- else if or (eq $arg "--contribute-status-token-file") (eq $arg "-contribute-status-token-file") }}{{- $hasConsoleContributeStatusTokenFile = true }}{{- if lt (add1 $i) $consoleArgCount }}{{- $effectiveContributeStatusToken = true }}{{- $effectiveContributeStatusTokenFilePath = index $consoleArgs (add1 $i) }}{{- $statusArgSkipNext = true }}{{- end }}{{- $statusArgAwaitValue = false }}
-{{- else }}{{- $statusArgAwaitValue = and (hasPrefix "-" $arg) (ge (len $arg) 2) (ne $arg "--") (not (contains "=" $arg)) }}
+{{- /* The contribution-status pair is detected with the same courier.scanGoFlags
+  model as the manager and raw-console scans, so the pair and read-surface
+  guards below see the URL and token file the console binary actually runs:
+  both -flag and --flag spellings, a bare flag consuming the following
+  argument whatever it looks like, last occurrence winning, and nothing past
+  the end of the flags counting. A scan courier-console would exit on fails
+  the render rather than booting a console that exits. */}}
+{{- $statusArgScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $consoleArgs "boolFlags" $consoleBoolFlags "watch" (list "contribute-status-url" "contribute-status-token-file") "out" $statusArgScan) }}
+{{- if get $statusArgScan "broken" }}
+{{- fail "controllers.console.containers.console.args end on a bare flag or carry a malformed flag or -h/--help: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
 {{- end }}
+{{- if hasKey $statusArgScan "contribute-status-url" }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = get $statusArgScan "contribute-status-url" }}{{- end }}
+{{- if hasKey $statusArgScan "contribute-status-token-file" }}
+{{- $hasConsoleContributeStatusTokenFile = true }}
+{{- $effectiveContributeStatusToken = true }}
+{{- $effectiveContributeStatusTokenFilePath = get $statusArgScan "contribute-status-token-file" }}
 {{- end }}
 {{- range $i, $arg := $consoleArgs }}
 {{- if hasPrefix "--auth-mode=" $arg }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = trimPrefix "--auth-mode=" $arg }}{{- end }}
