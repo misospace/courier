@@ -4028,6 +4028,54 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	if !strings.Contains(singleDashStatusOverride, "-contribute-status-url=http://operator-override") {
 		t.Fatalf("single-dash status URL with a read surface did not render:\n%s", singleDashStatusOverride)
 	}
+
+	// Go stops flag parsing at the first argument it does not treat as a
+	// flag, so read-surface args written behind that boundary reach neither
+	// the manager nor the guard: the render must fail, not read them as a
+	// satisfied read surface.
+	for _, boundaryArg := range []string{"positional", "--", "-"} {
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+			"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
+			"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
+			"--set-string", "controllers.main.containers.main.args[0]="+boundaryArg,
+			"--set-string", "controllers.main.containers.main.args[1]=--contribute-read-key-secret=courier-read-key",
+			"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:8083",
+			"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key-secret=courier-admission-key",
+		)...)
+		if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+			t.Fatalf("manager read args behind boundary %q render error = %v, want the read-surface guard:\n%s", boundaryArg, err, out)
+		}
+	}
+
+	// The boundary also shields earlier effective flags: a clearing
+	// occurrence behind a positional argument is invisible to Go, so the
+	// read surface that precedes it still satisfies the guard.
+	postBoundaryClear := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-read-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-key-secret=courier-admission-key",
+		"--set-string", "controllers.main.containers.main.args[3]=positional",
+		"--set-string", "controllers.main.containers.main.args[4]=--contribute-read-key-secret=",
+	)...)
+	if !strings.Contains(postBoundaryClear, "--contribute-status-url=http://operator-override") {
+		t.Fatalf("read-key clear behind a positional arg falsely cleared the effective read key:\n%s", postBoundaryClear)
+	}
+
+	// The console's own scan stops at the same boundary: a raw status URL
+	// behind a positional argument is one the console binary never parses,
+	// so it triggers neither the pair guard nor the read-surface guard and
+	// the render succeeds with status reads unconfigured.
+	boundaryInertURL := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=positional",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-url=http://operator-override",
+	)...)
+	if !strings.Contains(boundaryInertURL, "name: courier-console") {
+		t.Fatalf("console behind a positional raw arg did not render:\n%s", boundaryInertURL)
+	}
 }
 
 // TestChartOperatorConsoleRawEnabledContributeStatus closes the same
@@ -4098,6 +4146,16 @@ func TestChartOperatorConsoleRawEnabledContributeStatus(t *testing.T) {
 		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://courier-contribute-api")
 	if strings.Contains(inert, "name: courier-console") {
 		t.Fatalf("disabled console with a raw status URL produced a console workload:\n%s", inert)
+	}
+
+	// Go stops flag parsing at the first argument it does not treat as a
+	// flag, so a raw status URL behind a positional argument never reaches
+	// the console binary and must not trip the read-surface guard either.
+	boundaryInert := runHelm(t, chartDir, append(append([]string{}, rawConsole...),
+		"--set-string", "controllers.console.containers.console.args[0]=positional",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-url=http://courier-contribute-api")...)
+	if !strings.Contains(boundaryInert, "name: courier-console") {
+		t.Fatalf("raw-enabled console with a status URL behind a positional arg did not render:\n%s", boundaryInert)
 	}
 }
 

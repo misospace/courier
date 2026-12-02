@@ -599,14 +599,17 @@
   overrides, so this single left-to-right scan reads what Go's flag
   parser resolves: both -flag and --flag are accepted, a bare flag takes the
   next argument as its value regardless of that argument's spelling, and the
-  last occurrence wins. A trailing bare flag makes Go exit rather than clear
-  it; the scan clears it instead, so a console never passes the read-surface
-  guard when the manager it points at could not have started.
+  last occurrence wins. Parsing stops at the first argument Go does not treat
+  as a flag — a value without a leading dash, a bare -, or -- — and the scan
+  stops there too, so a flag behind that boundary neither satisfies the
+  read-surface guard nor clears an effective value. A trailing bare flag makes
+  Go exit rather than clear it; the scan clears it instead, so a console never
+  passes the read-surface guard when the manager it points at could not have
+  started.
   The scan runs whether or not contributeAPI.enabled settled the flags above,
-  so a raw arg cannot
-  bypass it. It is derived for every live console, so the read-surface guard
-  below covers both the operatorConsole.enabled convenience path and a console
-  started only by raw controllers.console.enabled=true. */}}
+  so a raw arg cannot bypass it. It is derived for every live console, so the
+  read-surface guard below covers both the operatorConsole.enabled convenience
+  path and a console started only by raw controllers.console.enabled=true. */}}
 {{- $managerServesStatusReads := true }}
 {{- if $consoleLive }}
 {{- $mainArgCount := len $args }}
@@ -614,8 +617,11 @@
 {{- $effectiveAdmissionBind := "" }}
 {{- $effectiveAdmissionKeySecret := "" }}
 {{- $statusReadSkipNext := false }}
+{{- $statusReadScanStop := false }}
 {{- range $i, $arg := $args }}
-{{- if $statusReadSkipNext }}{{- $statusReadSkipNext = false }}
+{{- if $statusReadScanStop }}{{- /* past Go's first-non-flag boundary: the parser sees nothing */ -}}
+{{- else if $statusReadSkipNext }}{{- $statusReadSkipNext = false }}
+{{- else if or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg)) }}{{- $statusReadScanStop = true }}
 {{- else if hasPrefix "--contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "--contribute-read-key-secret=" $arg }}
 {{- else if hasPrefix "-contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "-contribute-read-key-secret=" $arg }}
 {{- else if or (eq $arg "--contribute-read-key-secret") (eq $arg "-contribute-read-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKeySecret = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKeySecret = "" }}{{- end }}
@@ -631,15 +637,18 @@
 {{- if not $operatorConsole.enabled }}
 {{- /* A raw-enabled console takes its status URL only from raw args, and the
   console binary parses them with the same Go rule as the manager args above,
-  so the effective URL is the last occurrence's value and an empty one
-  clears it. */}}
+  so the effective URL is the last occurrence's value, an empty one clears it,
+  and nothing behind the first-non-flag boundary counts. */}}
 {{- $rawConsoleContainers := dig "containers" "console" (dict) $consoleController }}
 {{- $rawConsoleArgs := default (list) (get $rawConsoleContainers "args") }}
 {{- $rawConsoleArgCount := len $rawConsoleArgs }}
 {{- $rawContributeStatusURL := "" }}
 {{- $statusURLSkipNext := false }}
+{{- $statusURLScanStop := false }}
 {{- range $i, $arg := $rawConsoleArgs }}
-{{- if $statusURLSkipNext }}{{- $statusURLSkipNext = false }}
+{{- if $statusURLScanStop }}{{- /* past Go's first-non-flag boundary: the parser sees nothing */ -}}
+{{- else if $statusURLSkipNext }}{{- $statusURLSkipNext = false }}
+{{- else if or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg)) }}{{- $statusURLScanStop = true }}
 {{- else if hasPrefix "--contribute-status-url=" $arg }}{{- $rawContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}
 {{- else if hasPrefix "-contribute-status-url=" $arg }}{{- $rawContributeStatusURL = trimPrefix "-contribute-status-url=" $arg }}
 {{- else if or (eq $arg "--contribute-status-url") (eq $arg "-contribute-status-url") }}{{- if lt (add1 $i) $rawConsoleArgCount }}{{- $rawContributeStatusURL = index $rawConsoleArgs (add1 $i) }}{{- $statusURLSkipNext = true }}{{- else }}{{- $rawContributeStatusURL = "" }}{{- end }}
@@ -710,13 +719,19 @@ the pair guard below rather than an opaque template error. */}}
   flag model as the manager and raw-console scans: -flag and --flag, a bare
   flag consumes the following argument as its value regardless of that
   argument's spelling (last occurrence wins), and a trailing bare flag clears.
+  The scan also stops at Go's first-non-flag boundary — a value without a
+  leading dash, a bare -, or -- — so flags the console binary never parses
+  satisfy neither the pair guard nor the read-surface guard below.
   A trailing bare flag makes Go exit; the scan clears it so the pair guard
   fails the render rather than booting a console that exits. So the read-surface
   guard and the pair guard below see the URL the console binary actually runs,
   including a raw single-dash -contribute-status-url. */}}
 {{- $statusArgSkipNext := false }}
+{{- $statusArgScanStop := false }}
 {{- range $i, $arg := $consoleArgs }}
-{{- if $statusArgSkipNext }}{{- $statusArgSkipNext = false }}
+{{- if $statusArgScanStop }}{{- /* past Go's first-non-flag boundary: the parser sees nothing */ -}}
+{{- else if $statusArgSkipNext }}{{- $statusArgSkipNext = false }}
+{{- else if or (eq $arg "--") (lt (len $arg) 2) (not (hasPrefix "-" $arg)) }}{{- $statusArgScanStop = true }}
 {{- else if hasPrefix "--contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}
 {{- else if hasPrefix "-contribute-status-url=" $arg }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = trimPrefix "-contribute-status-url=" $arg }}
 {{- else if or (eq $arg "--contribute-status-url") (eq $arg "-contribute-status-url") }}{{- $hasConsoleContributeStatusURL = true }}{{- if lt (add1 $i) $consoleArgCount }}{{- $effectiveContributeStatusURL = index $consoleArgs (add1 $i) }}{{- $statusArgSkipNext = true }}{{- else }}{{- $effectiveContributeStatusURL = "" }}{{- end }}
