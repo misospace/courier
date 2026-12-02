@@ -3988,6 +3988,77 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	}
 }
 
+// TestChartOperatorConsoleRawEnabledContributeStatus closes the same
+// deployment-boundary bypass on the read-surface guard: a console started
+// only by raw controllers.console.enabled=true takes its
+// --contribute-status-url from raw args, so that spelling must clear the
+// manager status-read check exactly as the operatorConsole.enabled path does.
+func TestChartOperatorConsoleRawEnabledContributeStatus(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	rawConsole := []string{"template", "courier", ".",
+		"--set", "controllers.console.enabled=true",
+		"--set", "controllers.console.containers.console.image.tag=v0.1.25",
+	}
+
+	// A raw status URL with no manager read surface fails the render in
+	// every spelling Go's flag parser accepts.
+	for _, urlArg := range []string{
+		"--contribute-status-url=http://courier-contribute-api",
+		"-contribute-status-url=http://courier-contribute-api",
+	} {
+		out, err := runHelmOutput(t, chartDir, append(append([]string{}, rawConsole...),
+			"--set-string", "controllers.console.containers.console.args[0]="+urlArg)...)
+		if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+			t.Fatalf("raw-enabled console with %q render error = %v, want the read-surface guard:\n%s", urlArg, err, out)
+		}
+	}
+
+	// A bare flag consumes the next argument as its value even when that
+	// argument is itself dash-prefixed, so the console still points at a
+	// listener that must serve reads.
+	out, err := runHelmOutput(t, chartDir, append(append([]string{}, rawConsole...),
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token")...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
+		t.Fatalf("bare raw status URL render error = %v, want the read-surface guard:\n%s", err, out)
+	}
+
+	// The same render succeeds once the manager resolves the bind, admission
+	// key, and read key, from contributeAPI values or from raw manager args.
+	fromValues := runHelm(t, chartDir, append(append([]string{}, rawConsole...),
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://courier-contribute-api",
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-read-key")...)
+	if !strings.Contains(fromValues, "name: courier-console") || !strings.Contains(fromValues, "--contribute-status-url=http://courier-contribute-api") {
+		t.Fatalf("raw-enabled console with contributeAPI values did not render:\n%s", fromValues)
+	}
+
+	fromRawArgs := runHelm(t, chartDir, append(append([]string{}, rawConsole...),
+		"--set-string", "controllers.console.containers.console.args[0]=-contribute-status-url=http://courier-contribute-api",
+		"--set-string", "controllers.main.containers.main.args[0]=-contribute-read-key-secret=courier-read-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-key-secret=courier-admission-key")...)
+	if !strings.Contains(fromRawArgs, "contribute-status-url=http://courier-contribute-api") {
+		t.Fatalf("raw-enabled console with raw manager read args did not render:\n%s", fromRawArgs)
+	}
+
+	// With no live console the raw args are inert: the same status URL
+	// renders because no console pod will ever call it.
+	inert := runHelm(t, chartDir, "template", "courier", ".",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://courier-contribute-api")
+	if strings.Contains(inert, "name: courier-console") {
+		t.Fatalf("disabled console with a raw status URL produced a console workload:\n%s", inert)
+	}
+}
+
 // TestChartOperatorConsoleReadAPIToken covers the read API bearer-token
 // wiring (#825): operatorConsole.readAPITokenSecret injects
 // --readapi-token-file and mounts the Secret in BOTH auth modes — the run

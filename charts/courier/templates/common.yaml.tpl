@@ -590,6 +590,63 @@
 {{- fail "controllers.console.strategy must be Recreate: a rolling update would run two consoles at once and contribution attempt state is per-process" }}
 {{- end }}
 {{- end }}
+{{- /* The status listener answers GET /v1/contributions/<run> only when the
+  manager starts its admission listener: the binary exits when a bind has no
+  admission key (validateContributeAdmissionFlags, cmd/main.go), and it serves
+  reads only with a read key on top, so all three of bind, admission key, and
+  read key must resolve or the console can only fail its status reads. The
+  manager args already carry the injected values-derived flags plus raw
+  overrides, so this single left-to-right scan reads exactly what Go's flag
+  parser resolves: both -flag and --flag are accepted, a bare flag takes the
+  next argument as its value regardless of that argument's spelling (clearing
+  when there is none), and the last occurrence wins. The scan runs whether or
+  not contributeAPI.enabled settled the flags above, so a raw arg cannot
+  bypass it. It is derived for every live console, so the read-surface guard
+  below covers both the operatorConsole.enabled convenience path and a console
+  started only by raw controllers.console.enabled=true. */}}
+{{- $managerServesStatusReads := true }}
+{{- if $consoleLive }}
+{{- $mainArgCount := len $args }}
+{{- $effectiveReadKeySecret := "" }}
+{{- $effectiveAdmissionBind := "" }}
+{{- $effectiveAdmissionKeySecret := "" }}
+{{- $statusReadSkipNext := false }}
+{{- range $i, $arg := $args }}
+{{- if $statusReadSkipNext }}{{- $statusReadSkipNext = false }}
+{{- else if hasPrefix "--contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "--contribute-read-key-secret=" $arg }}
+{{- else if hasPrefix "-contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "-contribute-read-key-secret=" $arg }}
+{{- else if or (eq $arg "--contribute-read-key-secret") (eq $arg "-contribute-read-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKeySecret = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKeySecret = "" }}{{- end }}
+{{- else if hasPrefix "--contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trimPrefix "--contribute-admission-bind=" $arg }}
+{{- else if hasPrefix "-contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trimPrefix "-contribute-admission-bind=" $arg }}
+{{- else if or (eq $arg "--contribute-admission-bind") (eq $arg "-contribute-admission-bind") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionBind = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionBind = "" }}{{- end }}
+{{- else if hasPrefix "--contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trimPrefix "--contribute-admission-key-secret=" $arg }}
+{{- else if hasPrefix "-contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trimPrefix "-contribute-admission-key-secret=" $arg }}
+{{- else if or (eq $arg "--contribute-admission-key-secret") (eq $arg "-contribute-admission-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKeySecret = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKeySecret = "" }}{{- end }}
+{{- end }}
+{{- end }}
+{{- $managerServesStatusReads = not (or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret)) }}
+{{- if not $operatorConsole.enabled }}
+{{- /* A raw-enabled console takes its status URL only from raw args, and the
+  console binary parses them with the same Go rule as the manager args above,
+  so the effective URL is the last occurrence's value and an empty one
+  clears it. */}}
+{{- $rawConsoleContainers := dig "containers" "console" (dict) $consoleController }}
+{{- $rawConsoleArgs := default (list) (get $rawConsoleContainers "args") }}
+{{- $rawConsoleArgCount := len $rawConsoleArgs }}
+{{- $rawContributeStatusURL := "" }}
+{{- $statusURLSkipNext := false }}
+{{- range $i, $arg := $rawConsoleArgs }}
+{{- if $statusURLSkipNext }}{{- $statusURLSkipNext = false }}
+{{- else if hasPrefix "--contribute-status-url=" $arg }}{{- $rawContributeStatusURL = trimPrefix "--contribute-status-url=" $arg }}
+{{- else if hasPrefix "-contribute-status-url=" $arg }}{{- $rawContributeStatusURL = trimPrefix "-contribute-status-url=" $arg }}
+{{- else if or (eq $arg "--contribute-status-url") (eq $arg "-contribute-status-url") }}{{- if lt (add1 $i) $rawConsoleArgCount }}{{- $rawContributeStatusURL = index $rawConsoleArgs (add1 $i) }}{{- $statusURLSkipNext = true }}{{- else }}{{- $rawContributeStatusURL = "" }}{{- end }}
+{{- end }}
+{{- end }}
+{{- if and (not (empty $rawContributeStatusURL)) (not $managerServesStatusReads) }}
+{{- fail "operatorConsole.contributeStatus.url requires the manager to serve status reads (contributeAPI.enabled with contributeAPI.readKeySecret, or raw --contribute-read-key-secret, --contribute-admission-bind, and --contribute-admission-key-secret manager args): the contribution listener answers status reads only with a read key on an admission listener started with its key" }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if $operatorConsole.enabled }}
 {{- /* The console is the chart's second controller. Its image and its
   operator-supplied args follow the same has* guard pattern as the manager
@@ -755,39 +812,8 @@ path instead of rendering an unstartable pairing. */}}
 {{- if and $consoleContributeStatusValues.tokenSecret (hasKey $consoleContributeStatusValues "tokenSecretKey") (empty $consoleContributeStatusValues.tokenSecretKey) }}
 {{- fail "operatorConsole.contributeStatus.tokenSecretKey must name a Secret entry when tokenSecret is set" }}
 {{- end }}
-{{- /* The status listener answers GET /v1/contributions/<run> only when the
-  manager starts its admission listener: the binary exits when a bind has no
-  admission key (validateContributeAdmissionFlags, cmd/main.go), and it serves
-  reads only with a read key on top, so all three of bind, admission key, and
-  read key must resolve or the console can only fail its status reads. The
-  args already carry the injected values-derived flags plus raw overrides, so
-  this single left-to-right scan reads exactly what Go's flag parser resolves:
-  both -flag and --flag are accepted, a bare flag takes the next argument as
-  its value regardless of that argument's spelling (clearing when there is
-  none), and the last occurrence wins. The scan runs whether or not
-  contributeAPI.enabled settled the flags above, so a raw arg cannot bypass it. */}}
-{{- if not (empty $effectiveContributeStatusURL) }}
-{{- $mainArgCount := len $args }}
-{{- $effectiveReadKeySecret := "" }}
-{{- $effectiveAdmissionBind := "" }}
-{{- $effectiveAdmissionKeySecret := "" }}
-{{- $statusReadSkipNext := false }}
-{{- range $i, $arg := $args }}
-{{- if $statusReadSkipNext }}{{- $statusReadSkipNext = false }}
-{{- else if hasPrefix "--contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "--contribute-read-key-secret=" $arg }}
-{{- else if hasPrefix "-contribute-read-key-secret=" $arg }}{{- $effectiveReadKeySecret = trimPrefix "-contribute-read-key-secret=" $arg }}
-{{- else if or (eq $arg "--contribute-read-key-secret") (eq $arg "-contribute-read-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveReadKeySecret = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveReadKeySecret = "" }}{{- end }}
-{{- else if hasPrefix "--contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trimPrefix "--contribute-admission-bind=" $arg }}
-{{- else if hasPrefix "-contribute-admission-bind=" $arg }}{{- $effectiveAdmissionBind = trimPrefix "-contribute-admission-bind=" $arg }}
-{{- else if or (eq $arg "--contribute-admission-bind") (eq $arg "-contribute-admission-bind") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionBind = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionBind = "" }}{{- end }}
-{{- else if hasPrefix "--contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trimPrefix "--contribute-admission-key-secret=" $arg }}
-{{- else if hasPrefix "-contribute-admission-key-secret=" $arg }}{{- $effectiveAdmissionKeySecret = trimPrefix "-contribute-admission-key-secret=" $arg }}
-{{- else if or (eq $arg "--contribute-admission-key-secret") (eq $arg "-contribute-admission-key-secret") }}{{- if lt (add1 $i) $mainArgCount }}{{- $effectiveAdmissionKeySecret = index $args (add1 $i) }}{{- $statusReadSkipNext = true }}{{- else }}{{- $effectiveAdmissionKeySecret = "" }}{{- end }}
-{{- end }}
-{{- end }}
-{{- if or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret) }}
+{{- if and (not (empty $effectiveContributeStatusURL)) (not $managerServesStatusReads) }}
 {{- fail "operatorConsole.contributeStatus.url requires the manager to serve status reads (contributeAPI.enabled with contributeAPI.readKeySecret, or raw --contribute-read-key-secret, --contribute-admission-bind, and --contribute-admission-key-secret manager args): the contribution listener answers status reads only with a read key on an admission listener started with its key" }}
-{{- end }}
 {{- end }}
 {{- if and $consoleContributeStatusValues.url (not $hasConsoleContributeStatusURL) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-status-url=%s" $consoleContributeStatusValues.url) }}{{- end }}
 {{- if and $consoleContributeStatusValues.tokenSecret (not $hasConsoleContributeStatusTokenFile) }}{{- $consoleArgs = append $consoleArgs "--contribute-status-token-file=/etc/courier/console/contribute-status-token" }}{{- end }}
