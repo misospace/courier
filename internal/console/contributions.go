@@ -630,7 +630,8 @@ func safeContributionURL(raw string) string {
 // to the segment lengths forges accept. Admission accepts a looser shape
 // (internal/source/adhoc's repoPattern), so this is the link-safety bound,
 // not the identity bound: only a value of this shape is ever embedded in a
-// derived repository link, and anything longer stays plain text.
+// derived repository link, and anything longer stays plain text. It mirrors
+// readapi.SafeRepoIdentity, pinned by TestContributionRepoLinkBoundPinsReadAPI.
 var contributeRepoPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$`)
 
 // contributeSHAPattern is a hexadecimal commit SHA. Only this shape is ever

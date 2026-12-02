@@ -1012,6 +1012,32 @@ func TestStaleWedgeDetail(t *testing.T) {
 	}
 }
 
+// TestPendingAgeAbsenceOmittedOnHealthSurfaces pins that the lane and source
+// pending-age surfaces treat "no clock at all" as absence, like the run row's
+// phaseAgeSeconds, rather than as a literal zero age.
+func TestPendingAgeAbsenceOmittedOnHealthSurfaces(t *testing.T) {
+	lane := laneFixture("local", 1)
+	noclock := runFixture("run-noclock", "src", "local", courierv1alpha1.PhasePending, time.Time{})
+
+	laneHealth := ProjectLaneHealth("local", &lane, []courierv1alpha1.CoderRun{noclock}, testOptions())
+	if laneHealth.PendingOldestSeconds != nil {
+		t.Errorf("lane PendingOldestSeconds = %d, want nil: no stamp means no clock, not a zero age", *laneHealth.PendingOldestSeconds)
+	}
+	sourceHealth := ProjectSourceHealth("src", []courierv1alpha1.CoderRun{noclock}, testOptions())
+	if sourceHealth.OldestPendingSeconds != nil {
+		t.Errorf("source OldestPendingSeconds = %d, want nil: no stamp means no clock, not a zero age", *sourceHealth.OldestPendingSeconds)
+	}
+
+	// A run that does carry a clock still projects its age on both surfaces.
+	stamped := runFixture("run-stamped", "src", "local", courierv1alpha1.PhasePending, testNow.Add(-time.Hour))
+	if health := ProjectLaneHealth("local", &lane, []courierv1alpha1.CoderRun{stamped}, testOptions()); health.PendingOldestSeconds == nil || *health.PendingOldestSeconds != 3600 {
+		t.Errorf("lane PendingOldestSeconds = %v, want 3600", health.PendingOldestSeconds)
+	}
+	if health := ProjectSourceHealth("src", []courierv1alpha1.CoderRun{stamped}, testOptions()); health.OldestPendingSeconds == nil || *health.OldestPendingSeconds != 3600 {
+		t.Errorf("source OldestPendingSeconds = %v, want 3600", health.OldestPendingSeconds)
+	}
+}
+
 // TestSaturatedLaneCounts pins admission counting against the operator's
 // semantics: Claimed+Running consume capacity, Verifying does not.
 func TestSaturatedLaneCounts(t *testing.T) {

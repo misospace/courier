@@ -345,7 +345,8 @@ for the phases that consume a floor slot and never implies it elsewhere. The
 console
 escapes every value the read API returns, including a name or label that a
 repository or model authored. It shows the pull request as a number, not a
-link, because the run projection carries no repository URL to trust.
+link: the run projection carries a validated repository identity and number, but
+no forge URL to trust. See "What the run list answers" below.
 
 The detail page has a Source attempt block. It names the run's retry posture
 with a closed derived vocabulary: no retry request, retry requested, retry
@@ -370,6 +371,51 @@ The console reads a fixed set of GET paths on the configured backend:
 DNS-subdomain validation before it is composed into the path; it cannot add a
 path segment or steer the request to another host. Only the query string of the
 run-list request varies, and the console bounds it before it leaves.
+
+### What the run list answers (#884)
+
+`GET /v1/runs` answers the list-level questions an operator asks before opening
+a run, so nobody has to read CoderRun objects to answer them. Besides `lane`,
+`source`, and `phase` it filters on `repo`, `mode`, `ref`, `attempt`, and a
+phase-age window (`phaseAgeSecondsGte` and `phaseAgeSecondsLte`, inclusive
+seconds). Every filter matches a server-side value exactly. A value outside its
+vocabulary — a repository that is not `owner/name`, a mode or attempt class the
+API does not define, a `ref` that is not positive, an inverted or out-of-range
+age bound — is a 400, never a quietly rewritten request.
+
+Each row carries: the phase and whether it is terminal; creation and
+phase-entry times, with the name of the stamp the phase age measured from; the
+latest activity the object records, with a freshness judgment; repository and
+work-item identity; the coordinator heartbeat plus a presence read derived from
+it; publication and CI-park state; any explicit-retry record; a compact terminal
+cause; and the attempt class.
+
+The attempt class answers "is this the live attempt, or a record of one that
+ended": `current`, `parked`, `retained`, `reapable`, or `unknown`. Each row
+states the controller-owned fact that decided it — the phase, a reaper hold, an
+unsettled source report, outstanding CI work — never the object's age, and never
+an assumed retention period. `parked` and `retained` use the same sentences the
+detail page's retention block uses, so the two views cannot disagree.
+
+Repository identity crosses only in a shape this read model can call safe: a
+strict `owner/name`. The field's own schema check allows dot segments, so such a
+value is left out and named in `withheld`. The read API serves no forge URL,
+because nothing tells it which host serves a repository. A consumer that knows
+its own forge host can build the issue or pull-request link from the repository
+and number, and the console still shows a plain pull-request number.
+
+Nothing else crosses. `spec.workItemID`, `spec.sourceContext`, source receipts,
+pod names, UIDs, images and environments, condition and retry reasons, and model
+text stay out of every row. Unknown stays unknown: a run with no phase-entry
+stamp is left out of an age filter rather than guessed into it, and a missing
+timestamp reads as unknown freshness, never as new. The row and the detail page
+report the same heartbeat, publication, and retention-expiry values, because one
+projection produces both.
+
+The console page offers `lane`, `source`, and `phase` today and renders the
+phase, source, lane, age, pull-request number, and restart count. The wider
+filters and row fields are there for a consumer that reads the read API
+directly; rendering them in the explorer is the deferred part of #825.
 
 The console reaches the read API inside the cluster, so the read API Service
 must accept traffic from the console pod. The chart's own NetworkPolicies do
