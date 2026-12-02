@@ -439,7 +439,11 @@ operatorConsole:
     #    contributeAPI.readKeySecret, or raw --contribute-read-key-secret,
     #    --contribute-admission-bind, and --contribute-admission-key-secret
     #    manager args. The effective args resolve the way the flags do, so an
-    #    operator override counts and an explicit empty value does not.
+    #    operator override counts and an explicit empty value does not. The
+    #    read key must name a different Secret entry than the admission key
+    #    (both default to key token), or the manager exits at startup. The
+    #    guard reads only this release's manager args: a url fronted by an
+    #    ingress or proxy still needs them on this release's manager.
     url: ""
     # -- Name of a Secret in the release namespace whose tokenSecretKey entry
     #    holds the contribution status-read bearer token; the entry is
