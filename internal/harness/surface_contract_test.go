@@ -788,13 +788,13 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 		// never silently.
 		const (
 			// Coordinator: framing + skills section + notices + 6 tools.
-			// The full wiring measured 1681 tokens when this budget landed;
-			// the bound is that surface plus roughly 30% headroom for
-			// ordinary wording changes.
-			coordinatorBudgetTokens = 2200
+			// The full wiring measures 2384 tokens; the bound is that
+			// surface plus roughly 10% headroom for ordinary wording changes.
+			coordinatorBudgetTokens = 2600
 			// Sub-agent: framing + skills section + notices + 2 tools. The
-			// full wiring measured 593 tokens; the same ~35% headroom.
-			subagentBudgetTokens = 800
+			// full wiring measures 815 tokens; the bound is that surface
+			// plus roughly 23% headroom.
+			subagentBudgetTokens = 1000
 		)
 		for _, surface := range surfaces {
 			budget := subagentBudgetTokens

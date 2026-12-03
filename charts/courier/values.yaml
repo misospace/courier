@@ -403,6 +403,12 @@ operatorConsole:
   # -- Base URL of the operator read API; empty renders the
   #    backend-unavailable states and leaves the run explorer off.
   backendURL: ""
+  # -- This deployment's forge origin (for example https://github.com). When
+  #    set, the run explorer links each row to its issue and pull request on
+  #    this origin, composed only from a repository the read API projected as
+  #    a strict owner/name. Empty renders plain numbers and composes no
+  #    outbound link. Rendered as the console's --forge-base-url arg.
+  forgeURL: ""
   # -- Name of a Secret in the release namespace holding the bearer token the
   #    console presents to the read API, enabling the run explorer; empty
   #    renders the explorer's not-configured state. The entry key defaults to

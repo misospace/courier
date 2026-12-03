@@ -330,8 +330,17 @@ the read API refused the token.
 A read API that is down, busy, or that rejects the token shows its own message.
 An operator never reads an outage as an empty namespace.
 
-Each row links to that run's detail page and shows the run's phase, source,
-lane, age, pull-request number, and restart count. The detail page shows the
+Each row links to that run's detail page and shows the run's attempt class
+(`current`, `parked`, `retained`, `reapable`, or `unknown`), phase with its
+in-phase duration and the stamp it measures from, work identity (safe issue
+and pull-request links when a forge origin is configured, plain numbers
+otherwise, with withheld fields named), source, lane, age, last-activity and
+heartbeat freshness, coordinator presence (the availability state and whether
+the run object records a coordinator pod start), publication and CI-park
+state, any explicit-retry record, the compact terminal cause, and the restart
+count. An
+absent value renders as a dash and an unknown state as its own word, so a row
+never reads a missing fact as a healthy zero. The detail page shows the
 allowlisted per-run status blocks, retention holds, and a bounded timeline of
 recorded timestamps. Each timeline entry names the run-object field that holds
 its timestamp and the authority that writes it — the operator, the run's
@@ -344,9 +353,12 @@ per-repository audit floor is not a per-run fact, so the page mentions it only
 for the phases that consume a floor slot and never implies it elsewhere. The
 console
 escapes every value the read API returns, including a name or label that a
-repository or model authored. It shows the pull request as a number, not a
-link: the run projection carries a validated repository identity and number, but
-no forge URL to trust. See "What the run list answers" below.
+repository or model authored. It links a run to its issue or pull request only
+when `--forge-base-url` names this deployment's forge origin, and only from a
+repository identity that passes the strict `owner/name` shape check; otherwise
+it shows plain numbers. The run projection carries no forge URL, so a link
+destination is always the configured origin, never projected text. See "What
+the run list answers" below.
 
 The detail page has a Source attempt block. It names the run's retry posture
 with a closed derived vocabulary: no retry request, retry requested, retry
@@ -412,10 +424,21 @@ timestamp reads as unknown freshness, never as new. The row and the detail page
 report the same heartbeat, publication, and retention-expiry values, because one
 projection produces both.
 
-The console page offers `lane`, `source`, and `phase` today and renders the
-phase, source, lane, age, pull-request number, and restart count. The wider
-filters and row fields are there for a consumer that reads the read API
-directly; rendering them in the explorer is the deferred part of #825.
+The console run page offers every run-list filter as plain GET query state, so
+any view is a shareable URL: `lane`, `source`, `phase`, `repo`, `mode`, `ref`,
+`attempt`, and the inclusive phase-age window `phaseAgeSecondsGte` /
+`phaseAgeSecondsLte`. The page rejects a value outside a filter's vocabulary
+with an inline message and never forwards it, so the read API is never driven
+by an unbounded or hostile query. The page renders the list-level triage fields
+the read API supplies (see the row description above), including the attempt
+class that tells an operator at a glance whether a row is the live attempt or a
+retained record. Outbound issue and pull-request links are composed only from a
+repository that passes the strict `owner/name` shape and, when `--forge-base-url`
+(`operatorConsole.forgeURL` in the chart) is set, that configured forge origin;
+without it the page shows plain numbers,
+and a withheld or dot-segment identity never composes a link. Rendering the
+wider run-list contract in the explorer is #885; per-run detail and the timeline
+stay on the detail page (#826).
 
 The console reaches the read API inside the cluster, so the read API Service
 must accept traffic from the console pod. The chart's own NetworkPolicies do

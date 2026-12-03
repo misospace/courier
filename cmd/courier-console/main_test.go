@@ -165,6 +165,39 @@ func TestParseFlagsCookiePosture(t *testing.T) {
 	}
 }
 
+// TestParseFlagsForgeBaseURL pins the --forge-base-url plumbing (#885): the
+// default is empty (no outbound forge links), and the flag carries the
+// deployment's forge origin into the config verbatim. Shape validation is the
+// console package's job at NewServer, so parseFlags only plumbs the string.
+func TestParseFlagsForgeBaseURL(t *testing.T) {
+	dir := t.TempDir()
+	sessionKeyFile := filepath.Join(dir, "session-key")
+	tokensFile := filepath.Join(dir, "tokens")
+	if err := os.WriteFile(sessionKeyFile, []byte("key-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokensFile, []byte("token-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"--session-key-file=" + sessionKeyFile, "--operator-tokens-file=" + tokensFile}
+
+	_, cfg, err := parseFlags(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ForgeBaseURL != "" {
+		t.Fatalf("default forge base URL = %q, want empty (no outbound links)", cfg.ForgeBaseURL)
+	}
+
+	_, cfg, err = parseFlags(append(base, "--forge-base-url=https://github.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ForgeBaseURL != "https://github.com" {
+		t.Fatalf("forge base URL = %q, want https://github.com", cfg.ForgeBaseURL)
+	}
+}
+
 // TestParseFlagsLoginRateLimit pins the throttle plumbing (#889): the
 // default throttles failed logins, and --login-rate-limit=false is the only
 // opt-out for a console whose trusted proxy already throttles them.

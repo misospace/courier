@@ -681,6 +681,7 @@ exits on its missing --trusted-header. */}}
 {{- $hasConsoleTokensFile := false }}
 {{- $hasConsoleTrustedHeader := false }}
 {{- $hasConsoleBackendURL := false }}
+{{- $hasConsoleForgeURL := false }}
 {{- $hasConsoleContributeURL := false }}
 {{- /* default dict keeps a values override that omits the contribute
 block an empty map instead of nil, so field access fails closed through
@@ -728,6 +729,7 @@ the pair guard below rather than an opaque template error. */}}
 {{- if hasPrefix "--session-key-file=" $arg }}{{- $hasConsoleSessionKeyFile = true }}{{- end }}
 {{- if hasPrefix "--operator-tokens-file=" $arg }}{{- $hasConsoleTokensFile = true }}{{- end }}
 {{- if hasPrefix "--backend-url=" $arg }}{{- $hasConsoleBackendURL = true }}{{- end }}
+{{- if hasPrefix "--forge-base-url=" $arg }}{{- $hasConsoleForgeURL = true }}{{- end }}
 {{- /* the contribute flags count in both spellings: --flag=value and a
 bare --flag whose value is the next argument, the spelling the binary's
 own parser also accepts, so the pair guard below sees what it will run. */}}
@@ -779,6 +781,9 @@ concurrent template rendering stays deterministic per failure class. */}}
 {{- end }}
 {{- if and $operatorConsole.backendURL (not $hasConsoleBackendURL) }}
 {{- $consoleArgs = append $consoleArgs (printf "--backend-url=%s" $operatorConsole.backendURL) }}
+{{- end }}
+{{- if and $operatorConsole.forgeURL (not $hasConsoleForgeURL) }}
+{{- $consoleArgs = append $consoleArgs (printf "--forge-base-url=%s" $operatorConsole.forgeURL) }}
 {{- end }}
 {{- /* The effective contribution pair mirrors the binary's own startup
 rule: values and raw args both count, and half a pair fails the render

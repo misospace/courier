@@ -486,6 +486,22 @@ func TestBackendRunsContract(t *testing.T) {
 		t.Fatalf("page = %q, want 2", got)
 	}
 
+	// A zero-value filter sends no phase-age bound; an explicit zero-second
+	// bound is a real question and crosses as 0.
+	if _, err := backend.Runs(t.Context(), RunsFilter{}); err != nil {
+		t.Fatalf("Runs with a zero-value filter: %v", err)
+	}
+	if capture.query.Has("phaseAgeSecondsGte") || capture.query.Has("phaseAgeSecondsLte") {
+		t.Fatalf("zero-value filter sent phase-age bounds: %v", capture.query)
+	}
+	zeroAge := int64(0)
+	if _, err := backend.Runs(t.Context(), RunsFilter{MinPhaseAge: &zeroAge, MaxPhaseAge: &zeroAge}); err != nil {
+		t.Fatalf("Runs with zero-second bounds: %v", err)
+	}
+	if capture.query.Get("phaseAgeSecondsGte") != "0" || capture.query.Get("phaseAgeSecondsLte") != "0" {
+		t.Fatalf("explicit zero-second bounds not carried: %v", capture.query)
+	}
+
 	if _, err := NewBackend("", nil, time.Second).Runs(t.Context(), RunsFilter{}); err != ErrBackendUnavailable {
 		t.Fatalf("Runs without a backend URL = %v, want ErrBackendUnavailable", err)
 	}

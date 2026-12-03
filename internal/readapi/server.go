@@ -446,16 +446,18 @@ type runsQuery struct {
 	pageSize    int
 }
 
-// maxFilterAgeSeconds bounds an accepted phase-age bound: a century is past any
-// honest retention question, and the cap keeps the comparison free of overflow.
-const maxFilterAgeSeconds int64 = 100 * 365 * 24 * 60 * 60
+// MaxFilterAgeSeconds bounds an accepted phase-age bound: a century is past
+// any honest retention question, and the cap keeps the comparison free of
+// overflow. Exported so a consumer-facing filter can reject the same range
+// rather than forward a query this API answers with a 400.
+const MaxFilterAgeSeconds int64 = 100 * 365 * 24 * 60 * 60
 
 // parseRunsQuery validates the /v1/runs query string. Every input is
 // bounded: a page size outside 1..MaxPageSize, a negative page, a
 // non-integer page or pageSize, a phase outside the enum, a repository outside
 // the strict owner/name shape, a mode outside the API's work modes, an attempt
 // class outside the projected vocabulary, a non-positive ref, or a phase-age
-// bound outside 0..maxFilterAgeSeconds is a client bug and is rejected with a
+// bound outside 0..MaxFilterAgeSeconds is a client bug and is rejected with a
 // 400 rather than clamped, so a caller never mistakes a rewritten request for
 // the one it sent.
 func parseRunsQuery(r *http.Request) (runsQuery, error) {
@@ -522,8 +524,8 @@ func parseRunsQuery(r *http.Request) (runsQuery, error) {
 				continue
 			}
 			n, err := strconv.ParseInt(field.raw, 10, 64)
-			if err != nil || n < 0 || n > maxFilterAgeSeconds {
-				return query, fmt.Errorf("%s must be an integer between 0 and %d", field.param, maxFilterAgeSeconds)
+			if err != nil || n < 0 || n > MaxFilterAgeSeconds {
+				return query, fmt.Errorf("%s must be an integer between 0 and %d", field.param, MaxFilterAgeSeconds)
 			}
 			*field.dst = n
 		}

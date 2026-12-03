@@ -26,6 +26,10 @@ var pageFuncs = template.FuncMap{
 	"availabilityLabel":   availabilityLabel,
 	"freshnessClass":      freshnessClass,
 	"freshnessLabel":      freshnessLabel,
+	"attemptClass":        attemptClass,
+	"attemptLabel":        attemptLabel,
+	"retryClass":          retryClass,
+	"podPresenceLabel":    podPresenceLabel,
 	"runsLaneURL":         runsLaneURL,
 	"runsLanePhaseURL":    runsLanePhaseURL,
 	"runsSourceURL":       runsSourceURL,
@@ -40,13 +44,17 @@ var pageFuncs = template.FuncMap{
 // inline message) instead of forwarding a query the read API would answer
 // with a bare 400. maxExplorerPageSize mirrors readapi.MaxPageSize and
 // defaultPageSize mirrors readapi.DefaultPageSize; a test pins both so the two
-// cannot drift. maxExplorerPage mirrors the read API's page ceiling. The phase
-// set is validated against readapi.ValidPhase by a test.
+// cannot drift. maxExplorerPage mirrors the read API's page ceiling.
+// maxExplorerPhaseAge mirrors readapi.MaxFilterAgeSeconds. The phase, mode,
+// and attempt sets are validated against readapi.ValidPhase, ValidMode, and
+// ValidAttemptClass by a test, and the repository shape against
+// readapi.SafeRepoIdentity.
 const (
 	maxExplorerPageSize  = 200
 	defaultPageSize      = 50
 	maxExplorerPage      = 1_000_000
 	maxExplorerFilterLen = 253
+	maxExplorerPhaseAge  = int64(100 * 365 * 24 * 60 * 60)
 )
 
 // explorerPageSizes is the page-size dropdown. A requested size outside this
@@ -71,13 +79,70 @@ var phaseFilterOptions = []string{
 	"Failed",
 }
 
-var knownPhases = func() map[string]bool {
-	set := make(map[string]bool, len(phaseFilterOptions))
-	for _, p := range phaseFilterOptions {
-		set[p] = true
-	}
-	return set
-}()
+// modeFilterOptions is the work-mode dropdown; ValidMode guards it in a test.
+var modeFilterOptions = []string{
+	"resolve-issue",
+	"fix-pr",
+	"contribute",
+	"rebase",
+}
+
+// attemptFilterOptions is the attempt-class dropdown, from the read API's
+// attempt vocabulary; ValidAttemptClass guards it in a test.
+var attemptFilterOptions = []string{
+	"current",
+	"parked",
+	"retained",
+	"reapable",
+	"unknown",
+}
+
+var (
+	knownPhases = func() map[string]bool {
+		set := make(map[string]bool, len(phaseFilterOptions))
+		for _, p := range phaseFilterOptions {
+			set[p] = true
+		}
+		return set
+	}()
+	knownModes = func() map[string]bool {
+		set := make(map[string]bool, len(modeFilterOptions))
+		for _, m := range modeFilterOptions {
+			set[m] = true
+		}
+		return set
+	}()
+	knownAttemptClasses = func() map[string]bool {
+		set := make(map[string]bool, len(attemptFilterOptions))
+		for _, c := range attemptFilterOptions {
+			set[c] = true
+		}
+		return set
+	}()
+)
+
+// runsRowView is one table row: the decoded projection plus the link and
+// label decisions the template must not recompute. Numbers and repositories
+// reach a URL only through the pre-composed fields, so every outbound forge
+// link has already passed safeRepoIdentity and the configured-origin check.
+type runsRowView struct {
+	RunRow
+	// IssueNumber is the run's source issue (its ref for a resolve-issue
+	// run), 0 when the run has none or its mode is not resolve-issue — an
+	// unknown mode makes ref's kind unstatable, so it stays text elsewhere.
+	IssueNumber int
+	// IssueURL is the safe forge link for IssueNumber, empty when no safe
+	// link exists (no forge origin, withheld-shaped repository, or a
+	// backend that drifted).
+	IssueURL string
+	// PRNumber is the pull request to display: the published PR, or a
+	// fix-pr/rebase run's ref while its status PR is not yet recorded.
+	// 0 means the row shows no PR at all.
+	PRNumber int
+	// PRURL is the safe forge link for PRNumber, empty under the same
+	// conditions as IssueURL.
+	PRURL string
+}
 
 // handleRuns serves the run explorer: it validates the query state, reads one
 // page from the read API, and renders it. A backend that is unreachable or
@@ -86,6 +151,8 @@ var knownPhases = func() map[string]bool {
 func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	data := s.pageData(r, "Runs", "runs")
 	data.PhaseOptions = phaseFilterOptions
+	data.ModeOptions = modeFilterOptions
+	data.AttemptOptions = attemptFilterOptions
 
 	filter, fieldErr := parseRunsFilter(r.URL.Query())
 	data.Filter = filter
@@ -108,7 +175,9 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data.Runs = result.Items
+	for _, row := range result.Items {
+		data.Runs = append(data.Runs, s.runRowView(row))
+	}
 	data.Total = result.Total
 	data.More = result.More
 	data.Truncated = result.Truncated
@@ -119,7 +188,7 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	data.PageNumber = filter.Page + 1
 	data.PageSize = orDefaultPageSize(filter.PageSize)
 	data.PageSizes = pageSizesWithOptions(data.PageSize)
-	data.Filtered = filter.Lane != "" || filter.Source != "" || filter.Phase != ""
+	data.Filtered = filter.anyFilter()
 	if filter.Page > 0 {
 		data.PrevURL = runsURL(filter.Page-1, filter)
 	}
@@ -129,17 +198,46 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "runs", data)
 }
 
+// runRowView decides the row's numbers and links. The displayed PR is the
+// published one when the status recorded it; a fix-pr or rebase run whose PR
+// is not yet recorded shows the PR it was delegated to work on (its ref). A
+// link is composed only through forgeLinks, which refuses an unsafe
+// repository or number, so a hostile or drifted projection can never steer an
+// outbound href.
+func (s *Server) runRowView(row RunRow) runsRowView {
+	view := runsRowView{RunRow: row}
+	if row.Work.Mode == "resolve-issue" && row.Work.Ref != nil {
+		view.IssueNumber = *row.Work.Ref
+		view.IssueURL = s.forge.issueURL(row.Work.Repo, view.IssueNumber)
+	}
+	if row.PRNumber != nil {
+		view.PRNumber = *row.PRNumber
+	} else if row.Work.Ref != nil && (row.Work.Mode == "fix-pr" || row.Work.Mode == "rebase") {
+		view.PRNumber = *row.Work.Ref
+	}
+	if view.PRNumber > 0 {
+		view.PRURL = s.forge.pullURL(row.Work.Repo, view.PRNumber)
+	}
+	return view
+}
+
 // parseRunsFilter reads the explorer's query state into a RunsFilter and
 // validates it. Every input is bounded: an out-of-range page or page size, an
-// unknown phase, or an over-long or control-character-bearing filter value is
-// rejected with an operator-facing message rather than forwarded, so the
-// browser never drives an unbounded backend query. A returned non-empty
-// message means the filter must not be sent.
+// unknown phase, mode, or attempt class, a repository outside the strict
+// owner/name shape, a non-positive ref, an over-long or
+// control-character-bearing filter value, or a phase-age bound outside
+// 0..maxExplorerPhaseAge (inclusive bounds, gte <= lte) is rejected with an
+// operator-facing message rather than forwarded, so the browser never drives
+// an unbounded backend query. A returned non-empty message means the filter
+// must not be sent.
 func parseRunsFilter(q url.Values) (RunsFilter, string) {
 	filter := RunsFilter{
-		Lane:   strings.TrimSpace(q.Get("lane")),
-		Source: strings.TrimSpace(q.Get("source")),
-		Phase:  strings.TrimSpace(q.Get("phase")),
+		Lane:    strings.TrimSpace(q.Get("lane")),
+		Source:  strings.TrimSpace(q.Get("source")),
+		Phase:   strings.TrimSpace(q.Get("phase")),
+		Repo:    strings.TrimSpace(q.Get("repo")),
+		Mode:    strings.TrimSpace(q.Get("mode")),
+		Attempt: strings.TrimSpace(q.Get("attempt")),
 	}
 	for _, value := range []string{filter.Lane, filter.Source} {
 		if len(value) > maxExplorerFilterLen {
@@ -151,6 +249,39 @@ func parseRunsFilter(q url.Values) (RunsFilter, string) {
 	}
 	if filter.Phase != "" && !knownPhases[filter.Phase] {
 		return filter, "The phase filter must be one of the listed CoderRun phases."
+	}
+	if filter.Repo != "" && safeRepoIdentity(filter.Repo) == "" {
+		return filter, "The repository filter must be a plain owner/name identity."
+	}
+	if filter.Mode != "" && !knownModes[filter.Mode] {
+		return filter, "The mode filter must be one of the listed work modes."
+	}
+	if filter.Attempt != "" && !knownAttemptClasses[filter.Attempt] {
+		return filter, "The attempt filter must be one of the listed attempt classes."
+	}
+	if raw := q.Get("ref"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return filter, "The work-item reference must be a positive integer."
+		}
+		filter.Ref = n
+	}
+	minRaw, maxRaw := q.Get("phaseAgeSecondsGte"), q.Get("phaseAgeSecondsLte")
+	for _, field := range []struct {
+		raw string
+		dst **int64
+	}{{minRaw, &filter.MinPhaseAge}, {maxRaw, &filter.MaxPhaseAge}} {
+		if field.raw == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(field.raw, 10, 64)
+		if err != nil || n < 0 || n > maxExplorerPhaseAge {
+			return filter, fmt.Sprintf("Phase-age bounds must be integers between 0 and %d seconds.", maxExplorerPhaseAge)
+		}
+		*field.dst = &n
+	}
+	if filter.MinPhaseAge != nil && filter.MaxPhaseAge != nil && *filter.MinPhaseAge > *filter.MaxPhaseAge {
+		return filter, "The minimum phase age must not exceed the maximum phase age."
 	}
 	if raw := q.Get("page"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -167,6 +298,14 @@ func parseRunsFilter(q url.Values) (RunsFilter, string) {
 		filter.PageSize = n
 	}
 	return filter, ""
+}
+
+// anyFilter reports whether any filter is active, so the page offers a
+// clear-filters affordance and labels its count as filtered whenever it is.
+func (f RunsFilter) anyFilter() bool {
+	return f.Lane != "" || f.Source != "" || f.Phase != "" ||
+		f.Repo != "" || f.Mode != "" || f.Attempt != "" || f.Ref > 0 ||
+		f.MinPhaseAge != nil || f.MaxPhaseAge != nil
 }
 
 // runsErrorMessage maps a backend error to an operator-facing message. Each
@@ -216,6 +355,24 @@ func runsURL(page int, filter RunsFilter) string {
 	}
 	if filter.Phase != "" {
 		query.Set("phase", filter.Phase)
+	}
+	if filter.Repo != "" {
+		query.Set("repo", filter.Repo)
+	}
+	if filter.Mode != "" {
+		query.Set("mode", filter.Mode)
+	}
+	if filter.Attempt != "" {
+		query.Set("attempt", filter.Attempt)
+	}
+	if filter.Ref > 0 {
+		query.Set("ref", strconv.Itoa(filter.Ref))
+	}
+	if filter.MinPhaseAge != nil {
+		query.Set("phaseAgeSecondsGte", strconv.FormatInt(*filter.MinPhaseAge, 10))
+	}
+	if filter.MaxPhaseAge != nil {
+		query.Set("phaseAgeSecondsLte", strconv.FormatInt(*filter.MaxPhaseAge, 10))
 	}
 	if filter.PageSize > 0 {
 		query.Set("pageSize", strconv.Itoa(filter.PageSize))
@@ -272,4 +429,57 @@ func humanDuration(seconds *int64) string {
 	default:
 		return fmt.Sprintf("%dd", int64(d.Hours())/24)
 	}
+}
+
+// attemptClass maps the read API's attempt vocabulary to a badge class. The
+// live attempt reads distinct from every ended-record class; an unrecognized
+// value reads as unknown, never as current.
+func attemptClass(class string) string {
+	switch class {
+	case "current":
+		return "badge badge-current"
+	case "parked", "retained":
+		return "badge badge-retained"
+	case "reapable":
+		return "badge badge-reapable"
+	default:
+		return "badge badge-unknown"
+	}
+}
+
+// attemptLabel names the attempt class; a value outside the vocabulary reads
+// "unknown" so a drifted projection never echoes an invented class word.
+func attemptLabel(class string) string {
+	switch class {
+	case "current", "parked", "retained", "reapable":
+		return class
+	default:
+		return "unknown"
+	}
+}
+
+// retryClass maps the projected retry-request state to a badge class. Moot is
+// a settled state and reads neutral, not broken; the read API folds an
+// out-of-enum state onto Unknown, so the default stays unknown defensively.
+func retryClass(state string) string {
+	switch state {
+	case "Requested", "Requeued":
+		return "badge badge-current"
+	case "Refused":
+		return "badge badge-stale"
+	case "Moot":
+		return "badge badge-retained"
+	default:
+		return "badge badge-unknown"
+	}
+}
+
+// podPresenceLabel names the row's coordinator pod evidence. The read API
+// derives it from durable status, so an unrecorded start states missing
+// evidence, never a claim that no pod existed.
+func podPresenceLabel(started bool) string {
+	if started {
+		return "pod started"
+	}
+	return "pod start not recorded"
 }
