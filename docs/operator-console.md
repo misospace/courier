@@ -335,8 +335,10 @@ Each row links to that run's detail page and shows the run's attempt class
 in-phase duration and the stamp it measures from, work identity (safe issue
 and pull-request links when a forge origin is configured, plain numbers
 otherwise, with withheld fields named), source, lane, age, last-activity and
-heartbeat freshness, coordinator presence, publication and CI-park state, any
-explicit-retry record, the compact terminal cause, and the restart count. An
+heartbeat freshness, coordinator presence (the availability state and whether
+the run object records a coordinator pod start), publication and CI-park
+state, any explicit-retry record, the compact terminal cause, and the restart
+count. An
 absent value renders as a dash and an unknown state as its own word, so a row
 never reads a missing fact as a healthy zero. The detail page shows the
 allowlisted per-run status blocks, retention holds, and a bounded timeline of

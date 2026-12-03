@@ -29,6 +29,7 @@ var pageFuncs = template.FuncMap{
 	"attemptClass":        attemptClass,
 	"attemptLabel":        attemptLabel,
 	"retryClass":          retryClass,
+	"podPresenceLabel":    podPresenceLabel,
 	"runsLaneURL":         runsLaneURL,
 	"runsLanePhaseURL":    runsLanePhaseURL,
 	"runsSourceURL":       runsSourceURL,
@@ -474,4 +475,14 @@ func retryClass(state string) string {
 	default:
 		return "badge badge-unknown"
 	}
+}
+
+// podPresenceLabel names the row's coordinator pod evidence. The read API
+// derives it from durable status, so an unrecorded start states missing
+// evidence, never a claim that no pod existed.
+func podPresenceLabel(started bool) string {
+	if started {
+		return "pod started"
+	}
+	return "pod start not recorded"
 }

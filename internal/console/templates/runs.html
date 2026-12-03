@@ -120,7 +120,10 @@
         <span class="sub-note">activity <span class="{{freshnessClass .ActivityFreshness}}">{{freshnessLabel .ActivityFreshness}}</span></span>
         <span class="sub-note">heartbeat {{if .Heartbeat.HasHeartbeat}}<span class="{{freshnessClass .Heartbeat.Freshness}}">{{freshnessLabel .Heartbeat.Freshness}}</span>{{else}}<span class="muted">none</span>{{end}}</span>
       </td>
-      <td><span class="{{availabilityClass .Coordinator.Availability}}">{{availabilityLabel .Coordinator.Availability}}</span></td>
+      <td>
+        <span class="{{availabilityClass .Coordinator.Availability}}">{{availabilityLabel .Coordinator.Availability}}</span>
+        <span class="sub-note muted">{{podPresenceLabel .Coordinator.Started}}</span>
+      </td>
       <td>
         {{if .Publication.DeclaredNoChange}}<span class="tag tag-nochange">no change</span>{{end}}
         {{if .Publication.HasFailedCheckFingerprint}}<span class="tag tag-failedchecks">failed checks</span>{{end}}

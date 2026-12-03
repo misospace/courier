@@ -222,8 +222,11 @@ type HeartbeatRow struct {
 
 // CoordinatorRow mirrors the row-rendered part of readapi.CoordinatorPresence:
 // what the run object proves about its coordinator, derived from durable
-// status — never a live pod view.
+// status — never a live pod view. Started is the pod-presence evidence: the
+// container reached Running at least once; false means no start was recorded,
+// not that no pod ever existed.
 type CoordinatorRow struct {
+	Started      bool   `json:"started"`
 	Availability string `json:"availability"`
 }
 

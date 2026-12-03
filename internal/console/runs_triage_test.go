@@ -80,7 +80,9 @@ func TestRunRowDecoderMatchesReadAPIDTO(t *testing.T) {
 		PhaseAgeBasis:     readapi.PhaseAgeBasisPhaseEnteredAt,
 		Attempt:           readapi.AttemptState{Class: readapi.AttemptCurrent},
 		Heartbeat:         readapi.HeartbeatHealth{HasHeartbeat: true, Freshness: "Fresh"},
-		CoordinatorState:  readapi.CoordinatorPresence{Availability: readapi.AvailabilityHealthy},
+		CoordinatorState: readapi.CoordinatorPresence{
+			Started: true, Availability: readapi.AvailabilityHealthy,
+		},
 		Publication: readapi.PublicationHealth{
 			HasCheckFingerprint: true, HasFailedCheckFingerprint: true, DeclaredNoChange: true,
 		},
@@ -111,7 +113,7 @@ func TestRunRowDecoderMatchesReadAPIDTO(t *testing.T) {
 		t.Fatalf("attempt class did not decode: %+v", row.Attempt)
 	case !row.Heartbeat.HasHeartbeat || row.Heartbeat.Freshness != "Fresh":
 		t.Fatalf("heartbeat did not decode: %+v", row.Heartbeat)
-	case row.Coordinator.Availability != string(readapi.AvailabilityHealthy):
+	case !row.Coordinator.Started || row.Coordinator.Availability != string(readapi.AvailabilityHealthy):
 		t.Fatalf("coordinator presence did not decode: %+v", row.Coordinator)
 	case !row.Publication.HasCheckFingerprint || !row.Publication.HasFailedCheckFingerprint || !row.Publication.DeclaredNoChange:
 		t.Fatalf("publication state did not decode: %+v", row.Publication)
@@ -135,7 +137,7 @@ func TestRunExplorerTriageColumnsRender(t *testing.T) {
 		"work":              map[string]any{"mode": "resolve-issue", "ref": 815},
 		"attempt":           map[string]any{"class": "current"},
 		"heartbeat":         map[string]any{"hasHeartbeat": true, "freshness": "Stale"},
-		"coordinatorState":  map[string]any{"availability": "Healthy"},
+		"coordinatorState":  map[string]any{"started": true, "availability": "Healthy"},
 		"publication":       map[string]any{"hasCheckFingerprint": true, "hasFailedCheckFingerprint": true},
 		"activityFreshness": "Stale",
 		"phaseAgeSeconds":   125,
@@ -156,6 +158,7 @@ func TestRunExplorerTriageColumnsRender(t *testing.T) {
 		`activity <span class="badge badge-stale">Stale`,  // activity freshness, distinct from healthy
 		`heartbeat <span class="badge badge-stale">Stale`, // heartbeat freshness
 		`badge-healthy">Healthy`,                          // coordinator presence
+		"pod started",                                     // pod presence evidence
 		"failed checks", "checks",                         // publication summary
 		"Requested",               // retry state
 		"ExecutorCrash", "exit 2", // compact terminal cause
@@ -191,6 +194,9 @@ func TestRunExplorerTriageAbsenceIsExplicit(t *testing.T) {
 	}
 	if !strings.Contains(htmlBody, "activity <span class=\"badge badge-unknown\">Unknown") {
 		t.Fatalf("absent activity must read Unknown, never Fresh:\n%s", htmlBody)
+	}
+	if !strings.Contains(htmlBody, "pod start not recorded") {
+		t.Fatalf("a row without pod-start evidence must state the absence, never a start:\n%s", htmlBody)
 	}
 	// No work identity means no forge links on the row.
 	if strings.Contains(htmlBody, `href="https://github.com/`) {
