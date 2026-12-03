@@ -472,9 +472,10 @@ func TestRunFailsClosedWhenCompactionCannotFit(t *testing.T) {
 // tool result is a few dozen tokens — only that combination puts a scripted
 // run's growth across the compact point.
 func TestRunCompactsAcrossItsTurnsAndReportsTelemetry(t *testing.T) {
-	// Effective limit 1750, compact point 1312. The pinned goal plus
-	// harness framing is ~400 tokens and each turn ~215, so an early
-	// boundary crosses the point.
+	// Effective limit 2300, compact point 1725. The pinned goal plus harness
+	// framing is ~545 tokens, the coordinator toolset ~756, and each turn
+	// ~215, so an early boundary crosses the point with older turns still
+	// digestible.
 	turn := strings.Repeat("reasoning about the workspace. ", 25)
 	script := make([]gatewayResponse, 0, 6)
 	for i := 0; i < 5; i++ {
@@ -500,7 +501,7 @@ func TestRunCompactsAcrossItsTurnsAndReportsTelemetry(t *testing.T) {
 		Worker:    delegator,
 		Snapshot:  snapshotProvider("snap-tip"),
 		ContextBudgets: map[string]ContextBudgetInput{
-			RoleCoordinator: {Role: RoleCoordinator, DeclaredMaxInputTokens: 1750, ProbedMaxInputTokens: 1750},
+			RoleCoordinator: {Role: RoleCoordinator, DeclaredMaxInputTokens: 2300, ProbedMaxInputTokens: 2300},
 		},
 		Compactions: sink,
 	})
@@ -655,7 +656,7 @@ func TestRunBriefCompactsAndCarriesSettledState(t *testing.T) {
 		Transport: gateway,
 		Bindings:  testBindings(),
 		ContextBudgets: map[string]ContextBudgetInput{
-			"coder": {Role: "coder", DeclaredMaxInputTokens: 800, ProbedMaxInputTokens: 800},
+			"coder": {Role: "coder", DeclaredMaxInputTokens: 1000, ProbedMaxInputTokens: 1000},
 		},
 		Compactions: sink,
 	})
@@ -743,7 +744,7 @@ func TestRunCompactionNeverOrphansToolResults(t *testing.T) {
 		Worker:    delegator,
 		Snapshot:  snapshotProvider("snap-tip"),
 		ContextBudgets: map[string]ContextBudgetInput{
-			RoleCoordinator: {Role: RoleCoordinator, DeclaredMaxInputTokens: 1750, ProbedMaxInputTokens: 1750},
+			RoleCoordinator: {Role: RoleCoordinator, DeclaredMaxInputTokens: 2300, ProbedMaxInputTokens: 2300},
 		},
 		Compactions: sink,
 	})
