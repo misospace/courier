@@ -302,7 +302,7 @@ func TestContributeUnsettledAbandonMintsFreshKey(t *testing.T) {
 	_, base, client := newContributionTestServer(t, admission.URL, time.Second)
 	_, page := get(t, client, base+"/contribute")
 	csrf := findCSRFToken(t, page)
-	resp, page := postContribution(t, client, base, csrf, contributionValues("goal"))
+	_, page = postContribution(t, client, base, csrf, contributionValues("goal"))
 	if !strings.Contains(page, "may have been admitted") {
 		t.Fatalf("uncertain response: %s", page)
 	}
@@ -317,7 +317,7 @@ func TestContributeUnsettledAbandonMintsFreshKey(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("new response = %d", resp.StatusCode)
 	}
-	resp, page = postContribution(t, client, base, csrf, contributionValues("goal"))
+	_, page = postContribution(t, client, base, csrf, contributionValues("goal"))
 	if !strings.Contains(page, "may have been admitted") {
 		t.Fatalf("post-abandon resubmission response: %s", page)
 	}
@@ -532,7 +532,7 @@ func TestContributeOutcomeRetryAndCSRF(t *testing.T) {
 	// The form stays submittable: re-entering the earlier content unchanged
 	// is the retry path, and the server refuses changed content before any
 	// admission call.
-	_, page = postContribution(t, client, base, csrf, contributionValues("goal"))
+	_, _ = postContribution(t, client, base, csrf, contributionValues("goal"))
 	if len(keys) != 2 || keys[0] != keys[1] {
 		t.Fatalf("retry keys = %v", keys)
 	}
@@ -555,7 +555,7 @@ func TestContributeOutcomeRetryAndCSRF(t *testing.T) {
 	if !strings.Contains(page, "busy") {
 		t.Fatalf("refusal message missing: %s", page)
 	}
-	_, page = postContribution(t, client, base, csrf, contributionValues("goal"))
+	_, _ = postContribution(t, client, base, csrf, contributionValues("goal"))
 	if keys[2] != keys[0] || keys[3] != keys[0] {
 		t.Fatalf("refused outcome lost the settled key mapping: %v", keys)
 	}
@@ -590,7 +590,7 @@ func TestContributeLocalValidationAndNewIntent(t *testing.T) {
 	if calls != before || !strings.Contains(page, "lane is required") {
 		t.Fatalf("missing field reached API or did not refuse")
 	}
-	_, page = postContribution(t, client, base, csrf, contributionValues("goal"))
+	_, _ = postContribution(t, client, base, csrf, contributionValues("goal"))
 	key, _, _, ok := verifyContributeIntent(intentCookie(client).Value, server.auth.key)
 	if !ok {
 		t.Fatal("uncertain outcome did not retain intent cookie")
