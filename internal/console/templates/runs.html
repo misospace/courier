@@ -11,11 +11,41 @@
       {{end}}
     </select>
   </label>
+  <label>Attempt
+    <select name="attempt">
+      <option value="">Current &amp; retained</option>
+      {{$attempt := .Filter.Attempt}}
+      {{range .AttemptOptions}}
+      <option value="{{.}}"{{if eq . $attempt}} selected{{end}}>{{.}}</option>
+      {{end}}
+    </select>
+  </label>
+  <label>Mode
+    <select name="mode">
+      <option value="">All modes</option>
+      {{$mode := .Filter.Mode}}
+      {{range .ModeOptions}}
+      <option value="{{.}}"{{if eq . $mode}} selected{{end}}>{{.}}</option>
+      {{end}}
+    </select>
+  </label>
+  <label>Repository
+    <input type="text" name="repo" value="{{.Filter.Repo}}" placeholder="owner/name" autocomplete="off" size="16">
+  </label>
+  <label>Work item #
+    <input type="text" name="ref" value="{{if .Filter.Ref}}{{.Filter.Ref}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
+  </label>
   <label>Lane
     <input type="text" name="lane" value="{{.Filter.Lane}}" autocomplete="off">
   </label>
   <label>Source
     <input type="text" name="source" value="{{.Filter.Source}}" autocomplete="off">
+  </label>
+  <label>In phase &ge; (s)
+    <input type="text" name="phaseAgeSecondsGte" value="{{if ge .Filter.MinPhaseAge 0}}{{.Filter.MinPhaseAge}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
+  </label>
+  <label>In phase &le; (s)
+    <input type="text" name="phaseAgeSecondsLte" value="{{if ge .Filter.MaxPhaseAge 0}}{{.Filter.MaxPhaseAge}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
   </label>
   <label>Per page
     <select name="pageSize">
@@ -42,12 +72,17 @@
   <thead>
     <tr>
       <th scope="col">Run</th>
+      <th scope="col">Attempt</th>
       <th scope="col">Phase</th>
+      <th scope="col">Work</th>
       <th scope="col">Source</th>
       <th scope="col">Lane</th>
       <th scope="col">Age</th>
-      <th scope="col">PR</th>
-      <th scope="col">Retries</th>
+      <th scope="col">Liveness</th>
+      <th scope="col">Publication</th>
+      <th scope="col">Retry</th>
+      <th scope="col">Cause</th>
+      <th scope="col">Restarts</th>
     </tr>
   </thead>
   <tbody>
@@ -56,12 +91,54 @@
       <td>
         <a href="/runs/{{.Name}}">{{.Name}}</a>
         {{if .Terminal}}<span class="tag tag-terminal">terminal</span>{{end}}
+        {{if .CIParked}}<span class="tag tag-ci">ci-parked</span>{{end}}
       </td>
-      <td>{{.Phase}}</td>
+      <td><span class="{{attemptClass .Attempt.Class}}">{{attemptLabel .Attempt.Class}}</span></td>
+      <td>
+        <span class="phase-name">{{.Phase}}</span>
+        {{if .PhaseAgeSeconds}}
+        <span class="sub-note">in phase {{humanDuration .PhaseAgeSeconds}}{{if .PhaseAgeBasis}} ({{.PhaseAgeBasis}}){{end}}</span>
+        {{else}}
+        <span class="sub-note muted">in phase —</span>
+        {{end}}
+      </td>
+      <td>
+        {{if .IssueNumber}}
+          {{if .IssueURL}}<a href="{{.IssueURL}}">#{{.IssueNumber}} issue</a>{{else}}#{{.IssueNumber}} issue{{end}}
+        {{end}}
+        {{if .PRNumber}}
+          {{if .PRURL}}<a href="{{.PRURL}}">#{{.PRNumber}} PR</a>{{else}}#{{.PRNumber}} PR{{end}}
+        {{end}}
+        {{if .Work.Repo}}<span class="sub-note">{{.Work.Repo}}</span>{{end}}
+        {{if .Work.Withheld}}<span class="sub-note muted">identity withheld: {{range $i, $w := .Work.Withheld}}{{if $i}}, {{end}}{{$w}}{{end}}</span>{{end}}
+        {{if not (or .IssueNumber .PRNumber .Work.Repo .Work.Withheld)}}<span class="muted">—</span>{{end}}
+      </td>
       <td>{{if .Source}}{{.Source}}{{else}}<span class="muted">—</span>{{end}}{{if isAdhocSource .Source}} <a href="{{contributeStatusURL .Name .Namespace}}">status</a>{{end}}</td>
       <td>{{if .Lane}}{{.Lane}}{{else}}<span class="muted">—</span>{{end}}</td>
-      <td>{{humanDuration .AgeSeconds}}</td>
-      <td>{{if .PRNumber}}#{{.PRNumber}}{{else}}<span class="muted">—</span>{{end}}</td>
+      <td>
+        <span class="run-age">{{humanDuration .AgeSeconds}}</span>
+        <span class="sub-note">activity <span class="{{freshnessClass .ActivityFreshness}}">{{freshnessLabel .ActivityFreshness}}</span></span>
+        <span class="sub-note">heartbeat {{if .Heartbeat.HasHeartbeat}}<span class="{{freshnessClass .Heartbeat.Freshness}}">{{freshnessLabel .Heartbeat.Freshness}}</span>{{else}}<span class="muted">none</span>{{end}}</span>
+      </td>
+      <td>
+        <span class="{{availabilityClass .Coordinator.Availability}}">{{availabilityLabel .Coordinator.Availability}}</span>
+        <span class="sub-note muted">{{podPresenceLabel .Coordinator.Started}}</span>
+      </td>
+      <td>
+        {{if .Publication.DeclaredNoChange}}<span class="tag tag-nochange">no change</span>{{end}}
+        {{if .Publication.HasFailedCheckFingerprint}}<span class="tag tag-failedchecks">failed checks</span>{{end}}
+        {{if .Publication.HasCheckFingerprint}}<span class="tag tag-checks">checks</span>{{end}}
+        {{if not (or .Publication.DeclaredNoChange .Publication.HasFailedCheckFingerprint .Publication.HasCheckFingerprint)}}<span class="muted">—</span>{{end}}
+      </td>
+      <td>
+        {{if .Retry}}<span class="{{retryClass .Retry.State}}">{{.Retry.State}}</span>{{else}}<span class="muted">—</span>{{end}}
+      </td>
+      <td>
+        {{if .Diagnostic}}
+        <span class="tag tag-cause">{{.Diagnostic.Category}}</span>
+        {{if .Diagnostic.ExitCode}}<span class="sub-note">exit {{.Diagnostic.ExitCode}}</span>{{end}}
+        {{else}}<span class="muted">—</span>{{end}}
+      </td>
       <td>{{if .Restarts}}{{.Restarts}}{{else}}<span class="muted">0</span>{{end}}</td>
     </tr>
     {{end}}

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/misospace/courier/internal/readapi"
 	"github.com/misospace/courier/internal/source/adhoc"
 )
 
@@ -846,6 +847,31 @@ func TestContributionForgeLinks(t *testing.T) {
 	for _, sha := range []string{"", "xyz", "0f4a9c", "0f4a9c8b../", "0f4a9c8b?x=1", "0f4a9c8b z", strings.Repeat("0", 65)} {
 		if got := contributionCommitLink(pr, sha); got != "" {
 			t.Errorf("contributionCommitLink(%q) = %q, want rejected", sha, got)
+		}
+	}
+}
+
+// TestContributionRepoLinkBoundPinsReadAPI pins the console's repository
+// link-safety bound to the read model's shape: both must accept and reject the
+// same "owner/name" values. safeRepoIdentity mirrors
+// readapi.SafeRepoIdentity by hand because the console never imports readapi in
+// production code, so this is what keeps the two bounds from drifting.
+func TestContributionRepoLinkBoundPinsReadAPI(t *testing.T) {
+	const pr = "https://github.com/misospace/courier/pull/42"
+	for _, repo := range []string{
+		// Accepted shapes, including the segment-length limit both bounds share.
+		"misospace/courier", "contributor/fork", "dot./ok", "o/hidden.txt",
+		strings.Repeat("a", 100) + "/" + strings.Repeat("b", 100),
+		// Rejected shapes: anything that could resolve off the named repo,
+		// overflow a forge's segment limit, or is not owner/name at all.
+		"", "solo", "a/b/c", "bad name", "bad?x=1", "https://evil.example/o",
+		"user:pw@evil.example/o", "/escape", "o/", "./x", "../x", "o/.", "o/..",
+		strings.Repeat("a", 101) + "/b", "a/" + strings.Repeat("b", 101),
+	} {
+		linked := contributionRepoLink(pr, repo) != ""
+		safe := readapi.SafeRepoIdentity(repo) != ""
+		if linked != safe {
+			t.Errorf("repo %q: console link-accepting=%v, readapi identity-safe=%v; the two bounds must agree", repo, linked, safe)
 		}
 	}
 }

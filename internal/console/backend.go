@@ -136,13 +136,22 @@ type Backend interface {
 // RunsFilter is one validated run-list request. The console bounds and
 // validates every field before it reaches the backend, so the backend never
 // sees an unbounded or hostile query. Empty filter fields are omitted, not
-// sent as empty parameters.
+// sent as empty parameters. MinPhaseAge and MaxPhaseAge are inclusive bounds
+// and use -1 for unset, because a zero-second bound is a real question; the
+// param names and vocabulary the browser sees mirror the read API's own, so a
+// filter state reads the same on either surface.
 type RunsFilter struct {
-	Lane     string
-	Source   string
-	Phase    string
-	Page     int
-	PageSize int
+	Lane        string
+	Source      string
+	Phase       string
+	Repo        string
+	Mode        string
+	Attempt     string
+	Ref         int
+	MinPhaseAge int64
+	MaxPhaseAge int64
+	Page        int
+	PageSize    int
 }
 
 // RunRow is one run's explorer row, decoded from the read API's RunSummary.
@@ -153,16 +162,97 @@ type RunsFilter struct {
 // the read API does not project (source receipts, opaque identifiers) has no
 // place to leak into. Timestamps are kept as raw strings — the row shows age,
 // not absolute times — so no time-parsing dependency crosses into the console.
+//
+// The triage blocks below carry the read API's explicit state vocabulary:
+// every one states presence and freshness, so the row renders an absent block
+// as a dash or a named state, never as a healthy zero. A test pins the work
+// identity, attempt-class, presence, retry, and diagnostic wire shapes
+// against the read API's DTO so a rename cannot silently blank a column.
 type RunRow struct {
-	Name       string `json:"name"`
-	Namespace  string `json:"namespace"`
-	Phase      string `json:"phase"`
-	Terminal   bool   `json:"terminal"`
-	AgeSeconds *int64 `json:"ageSeconds,omitempty"`
-	Source     string `json:"source"`
-	Lane       string `json:"lane"`
-	PRNumber   *int   `json:"prNumber,omitempty"`
-	Restarts   int    `json:"restarts"`
+	Name              string         `json:"name"`
+	Namespace         string         `json:"namespace"`
+	Phase             string         `json:"phase"`
+	Terminal          bool           `json:"terminal"`
+	AgeSeconds        *int64         `json:"ageSeconds,omitempty"`
+	Source            string         `json:"source"`
+	Lane              string         `json:"lane"`
+	PRNumber          *int           `json:"prNumber,omitempty"`
+	Restarts          int            `json:"restarts"`
+	Work              WorkIdentity   `json:"work"`
+	ObservedAt        string         `json:"observedAt,omitempty"`
+	ActivityFreshness string         `json:"activityFreshness"`
+	PhaseAgeSeconds   *int64         `json:"phaseAgeSeconds,omitempty"`
+	PhaseAgeBasis     string         `json:"phaseAgeBasis,omitempty"`
+	Attempt           AttemptRow     `json:"attempt"`
+	Heartbeat         HeartbeatRow   `json:"heartbeat"`
+	Coordinator       CoordinatorRow `json:"coordinatorState"`
+	Publication       PublicationRow `json:"publication"`
+	CIParked          bool           `json:"ciParked"`
+	Retry             *RetryRow      `json:"retry,omitempty"`
+	Diagnostic        *DiagnosticRow `json:"diagnostic,omitempty"`
+}
+
+// WorkIdentity mirrors the list-relevant fields of readapi.WorkIdentity: the
+// repository and work-item identity the read model can call safe, plus the
+// closed vocabulary of fields it withheld. Repo crosses only as a strict
+// owner/name; the console re-checks the shape before composing any outbound
+// forge link, because a composed path from a withheld-shaped value could
+// resolve somewhere other than the named repository. The detail-only
+// workRepo/headRepo fields are not decoded here.
+type WorkIdentity struct {
+	Repo     string   `json:"repo,omitempty"`
+	Mode     string   `json:"mode,omitempty"`
+	Ref      *int     `json:"ref,omitempty"`
+	Withheld []string `json:"withheld,omitempty"`
+}
+
+// AttemptRow mirrors the row-rendered part of readapi.AttemptState: the
+// current-versus-retained class. The basis sentences and expiry belong to the
+// detail page's retention block, which carries the same facts.
+type AttemptRow struct {
+	Class string `json:"class"`
+}
+
+// HeartbeatRow mirrors the row-rendered part of readapi.HeartbeatHealth: the
+// heartbeat's presence and freshness, not its raw stamp.
+type HeartbeatRow struct {
+	HasHeartbeat bool   `json:"hasHeartbeat"`
+	Freshness    string `json:"freshness"`
+}
+
+// CoordinatorRow mirrors the row-rendered part of readapi.CoordinatorPresence:
+// what the run object proves about its coordinator, derived from durable
+// status — never a live pod view. Started is the pod-presence evidence: the
+// container reached Running at least once; false means no start was recorded,
+// not that no pod ever existed.
+type CoordinatorRow struct {
+	Started      bool   `json:"started"`
+	Availability string `json:"availability"`
+}
+
+// PublicationRow mirrors the row-rendered part of readapi.PublicationHealth:
+// verification and declaration state as presence booleans. Fingerprints and
+// the commit sha belong to the detail page.
+type PublicationRow struct {
+	HasCheckFingerprint       bool `json:"hasCheckFingerprint"`
+	HasFailedCheckFingerprint bool `json:"hasFailedCheckFingerprint"`
+	DeclaredNoChange          bool `json:"declaredNoChange"`
+}
+
+// RetryRow mirrors the row-rendered part of readapi.RetryState. The row is
+// absent when no retry was ever requested, so absence renders as a dash,
+// never as a state.
+type RetryRow struct {
+	State string `json:"state"`
+}
+
+// DiagnosticRow mirrors the row-rendered part of
+// readapi.TerminalDiagnosticSummary: the compact terminal cause. The
+// free-form reason never crosses; the read API already folds an unrecognized
+// category onto its own unknown category.
+type DiagnosticRow struct {
+	Category string `json:"category"`
+	ExitCode *int32 `json:"exitCode,omitempty"`
 }
 
 // RunListResult is one decoded run-list page, shaped for the template.
@@ -631,6 +721,24 @@ func (b *HTTPBackend) Runs(ctx context.Context, filter RunsFilter) (*RunListResu
 	}
 	if filter.Phase != "" {
 		query.Set("phase", filter.Phase)
+	}
+	if filter.Repo != "" {
+		query.Set("repo", filter.Repo)
+	}
+	if filter.Mode != "" {
+		query.Set("mode", filter.Mode)
+	}
+	if filter.Attempt != "" {
+		query.Set("attempt", filter.Attempt)
+	}
+	if filter.Ref > 0 {
+		query.Set("ref", strconv.Itoa(filter.Ref))
+	}
+	if filter.MinPhaseAge >= 0 {
+		query.Set("phaseAgeSecondsGte", strconv.FormatInt(filter.MinPhaseAge, 10))
+	}
+	if filter.MaxPhaseAge >= 0 {
+		query.Set("phaseAgeSecondsLte", strconv.FormatInt(filter.MaxPhaseAge, 10))
 	}
 	if filter.Page > 0 {
 		query.Set("page", strconv.Itoa(filter.Page))
