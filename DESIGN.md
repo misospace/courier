@@ -3138,7 +3138,18 @@ cluster and reaches the operator
 read API over fixed GET paths plus one composed run-detail path. The run explorer reads the
 read API's paginated run projection (`/v1/runs`, issue #825) and renders it
 server-side, with no client-side JavaScript, so filters and pagination are GET
-query state and every view is a shareable URL. The overview page (#824)
+query state and every view is a shareable URL. The explorer consumes the
+enriched list contract (#885): it offers every run-list filter (`lane`,
+`source`, `phase`, `repo`, `mode`, `ref`, `attempt`, and the inclusive
+phase-age window) as validated query state and renders each row's attempt
+class, work identity, activity and heartbeat freshness, coordinator presence,
+publication and CI-park state, retry record, and compact terminal cause, each
+absent value as a dash and each unknown as its own word. The read model
+projects no forge URL, so the explorer composes an outbound issue or
+pull-request link only from a repository that passes the strict `owner/name`
+shape and, when `--forge-base-url` is set, that configured origin; with no
+origin it shows plain numbers, and a projected value can never steer a link
+destination. The overview page (#824)
 consumes the namespace summary, lane health, and source health projections
 (`/v1/overview`, `/v1/lanes`, `/v1/sources`) and renders run totals with
 phase drilldowns, a lane table with capacity, reservation, and cooldown
@@ -3834,7 +3845,9 @@ pattern permits dot segments, which would let a consumer compose a forge path
 resolving somewhere other than the named repository, so such a value is left out
 and named in `withheld`. The read model serves no forge URL: it has nothing
 trusted to say which host serves a repository, so the link is the consumer's
-composition once it knows its own host. Coordinator presence is derived from the
+composition once it knows its own host: the operator console (#885) composes one
+only from a strict `owner/name` repository and its configured `--forge-base-url`,
+and shows plain numbers when that origin is unset. Coordinator presence is derived from the
 run's own phase and heartbeat — the run list reads no pods — so it states only
 what this object proves, and a non-terminal run with no heartbeat is `Unknown`
 rather than absent. Row and detail cannot state two values for shared state: the

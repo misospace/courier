@@ -853,7 +853,7 @@ func TestContributionForgeLinks(t *testing.T) {
 
 // TestContributionRepoLinkBoundPinsReadAPI pins the console's repository
 // link-safety bound to the read model's shape: both must accept and reject the
-// same "owner/name" values. contributeRepoPattern mirrors
+// same "owner/name" values. safeRepoIdentity mirrors
 // readapi.SafeRepoIdentity by hand because the console never imports readapi in
 // production code, so this is what keeps the two bounds from drifting.
 func TestContributionRepoLinkBoundPinsReadAPI(t *testing.T) {
