@@ -82,7 +82,7 @@ func serveRebaseOffer(t *testing.T, intake map[string]any) http.HandlerFunc {
 			return
 		}
 		q := r.URL.Query()
-		if q.Get("work_scope") != "rebase-only" || q.Get("work_scope_version") != "1" || q.Get("capabilities") != "rebase-executor:1,pr-ownership-evidence:1" {
+		if q.Get("work_scope") != "rebase-only" || q.Get("work_scope_version") != "1" || q.Get("capabilities") != "rebase-executor:1,pr-ownership-evidence:1,rebase-model-executor:1" {
 			t.Fatalf("rebase-only intake declaration missing or wrong: %s", r.URL.RawQuery)
 		}
 		body := map[string]any{
@@ -747,7 +747,7 @@ func serveCapableOffer(t *testing.T, intake map[string]any, offer map[string]any
 		if q.Has("work_scope") || q.Has("work_scope_version") {
 			t.Fatalf("rebase-capable poll must not declare a work scope: %s", r.URL.RawQuery)
 		}
-		if q.Get("capabilities") != "rebase-executor:1,pr-ownership-evidence:1" {
+		if q.Get("capabilities") != "rebase-executor:1,pr-ownership-evidence:1,rebase-model-executor:1" {
 			t.Fatalf("rebase-executor capability declaration missing or wrong: %s", r.URL.RawQuery)
 		}
 		if intake != nil {

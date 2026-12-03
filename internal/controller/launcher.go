@@ -271,6 +271,11 @@ func (l *CoordinatorLauncher) Launch(ctx context.Context, run *courierv1alpha1.C
 		return err
 	}
 	podConfig.Contribution = contribution
+	// Model-assisted rebase resolution is authorized per hand-out by the
+	// source's grant, never by deployment configuration alone (#924).
+	if podConfig.RebaseModelAssist && run.Spec.Mode == courierv1alpha1.ModeRebase {
+		podConfig.RebaseModelAssist = launchRebaseModelGrant(l.Sources, run)
+	}
 	// A fix-pr run's coordinator pod must carry the pinned pull request's
 	// live target ref, never the deployment default: the run repairs a
 	// request that was opened against that base, and a stacked or fork

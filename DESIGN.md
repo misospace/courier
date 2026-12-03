@@ -3923,7 +3923,9 @@ carry both designations. Concurrency one per rebase is Dispatch's serialized
 lane admission plus the generation-pinned claim, not the connector count.
 
 Model-assisted conflict resolution (#732) is an explicit operator-selected
-capability, off by default. When enabled, the engine hands the episode's first
+capability, off by default, and authorized per run only by Dispatch's
+per-hand-out grant (#924) — configuration alone never arms it. When enabled,
+the engine hands the episode's first
 mechanically-rejected file set to the configured coordinator model for exactly
 one validated resolution attempt per rebase episode — one coordinator,
 sequential, no delegation. The trust boundary stays where it was: the engine
@@ -3942,16 +3944,29 @@ implicates `go.mod`/`go.sum`, the allowlisted `go mod tidy` runs once inside
 the workspace — a tool invocation with its own bounded timeout, not a model
 constraint. The model turn itself runs on the run's context with no
 executor-side output bound, matching the platform's model-turn discipline.
-Enablement variables are rendered into rebase-run coordinator pods only; a
-gateway API key rides a SecretKeyRef in the shared credential enumeration the
-evidence intake re-scans, and enabled-but-unconfigured configuration fails at
-startup, at pod build, and in the executor — never a silent half-capability.
-Model invocation is task/session evidence (the `rebase.model.assist` run
-event), never the `run.start` model field, and a deterministic-only run is
-never reported as model execution. The cross-repository capability negotiation
-that would let Dispatch route model-backed rebase work is not yet settled
-(misospace/dispatch#1540); the wire contract stays `rebase-executor:1` and the
-mode stays an explicit operator choice until it lands.
+Enablement variables are rendered into rebase-run coordinator pods only, and
+only for runs whose durable Dispatch receipt carries the validated per-hand-out
+grant; a gateway API key rides a SecretKeyRef in the shared credential
+enumeration the evidence intake re-scans, and enabled-but-unconfigured
+configuration fails at startup, at pod build, and in the executor — never a
+silent half-capability. Model invocation is task/session evidence (the
+`rebase.model.assist` run event), never the `run.start` model field, and a
+deterministic-only run is never reported as model execution. Per-hand-out
+authorization is Dispatch's model-assist protocol (misospace/dispatch#1674):
+rebase polls declare `rebase-model-executor:1` alongside `rebase-executor:1`,
+and Dispatch attaches the versioned `rebaseModel` transport block (capability,
+version 1, bounded semantic-conflict context) only to REBASE hand-outs it
+authorized — negotiated capability plus the operator model-worker pool plus
+the linked-parent classification. A run records the grant only when the intake
+acknowledgment granted `rebase-model-executor:1` at the requested version and
+the exact offer carried a valid block; the grant is scoped to its hand-out
+generation, and a re-claim at another receipt never inherits it. An absent,
+malformed, unknown-capability, or non-version-1 answer denies model assist and
+keeps the mechanical-only path — never a poll failure — so a pre-#1674
+Dispatch changes nothing observable about the mechanical lane. The launch gate
+asks the owning adapter through the optional `RebaseModelGrantContext`
+surface — core never decodes source context — so local configuration alone
+never renders the enablement environment or builds the resolver.
 
 ## Terminal retention and closed-unmerged PRs
 
@@ -4766,7 +4781,9 @@ control code — registration grants no shell, forge, or Kubernetes authority.
   pathspecs. The gateway
   credential is scoped to rebase-run pods through the shared credential
   enumeration, and a deterministic-only run is never reported as model
-  execution.
+  execution. Model assist requires operator configuration plus Dispatch's
+  validated per-hand-out `rebaseModel` grant; configuration alone renders no
+  enablement environment, and every denial keeps the mechanical-only default.
 - Secrets are redacted from logs before stdout.
 - **Failure-evidence surfaces (#115):** the operator serves an authenticated,
   write-only evidence intake listener (in-cluster, token-gated, no read path)

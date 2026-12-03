@@ -224,7 +224,7 @@ func main() {
 	var rebaseModelGatewayURL string
 	var rebaseModelGatewayKeySecret string
 	var rebaseModelGatewayKeyName string
-	flag.BoolVar(&rebaseModelAssist, "rebase-model-assist", false, "Enable model-assisted conflict resolution in rebase-run coordinator pods; requires --rebase-model-gateway-url.")
+	flag.BoolVar(&rebaseModelAssist, "rebase-model-assist", false, "Enable the model-assisted conflict resolution capability in rebase-run coordinator pods, additionally authorized per run by Dispatch's rebaseModel grant; requires --rebase-model-gateway-url.")
 	flag.StringVar(&rebaseModelGatewayURL, "rebase-model-gateway-url", "", "OpenAI-compatible model gateway API root the rebase assist resolves conflicts through; required when --rebase-model-assist is enabled.")
 	flag.StringVar(&rebaseModelGatewayKeySecret, "rebase-model-gateway-key-secret", "", "Bare name of a Secret in each run namespace holding the model-gateway API key, injected into rebase pods only when --rebase-model-assist is enabled; empty means an unauthenticated gateway.")
 	flag.StringVar(&rebaseModelGatewayKeyName, "rebase-model-gateway-key-name", "key", "Key within the model-gateway API key Secret.")
