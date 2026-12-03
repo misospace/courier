@@ -118,6 +118,7 @@ func parseFlags(args []string) (string, console.Config, error) {
 	flags := flag.NewFlagSet("courier-console", flag.ContinueOnError)
 	var bind, authMode, sessionKeyFile, operatorTokensFile, trustedHeader, backendURL string
 	var contributeURL, contributeStatusURL, contributeTokenFile, contributeStatusTokenFile, readAPITokenFile string
+	var forgeBaseURL string
 	var backendTimeout, contributeTimeout time.Duration
 	var cookieSecure, loginRateLimit bool
 	var loginFailureLimit int
@@ -129,6 +130,7 @@ func parseFlags(args []string) (string, console.Config, error) {
 	flags.StringVar(&operatorTokensFile, "operator-tokens-file", "", "file holding newline-separated accepted operator tokens (required in token mode)")
 	flags.StringVar(&trustedHeader, "trusted-header", "", "trusted upstream identity header (required in header mode)")
 	flags.StringVar(&backendURL, "backend-url", "", "base URL of the operator read API; empty renders the backend-unavailable states")
+	flags.StringVar(&forgeBaseURL, "forge-base-url", "", "this deployment's forge origin (for example https://github.com) used to link run rows to their issue and pull request; empty renders plain numbers and composes no outbound link; must be an http(s) origin with no path, query, fragment, or userinfo")
 	flags.StringVar(&readAPITokenFile, "readapi-token-file", "", "file holding the read API bearer token that enables the run explorer; empty leaves the explorer off")
 	flags.StringVar(&contributeStatusURL, "contribute-status-url", "", "base URL of the contribution status API (GET /v1/contributions/<run> on the contribution listener); empty renders the contribution pages' not-configured state")
 	flags.StringVar(&contributeStatusTokenFile, "contribute-status-token-file", "", "file holding the contribution status-read bearer token; required with --contribute-status-url, and it authenticates status reads only")
@@ -161,6 +163,7 @@ func parseFlags(args []string) (string, console.Config, error) {
 		Mode:                  console.AuthMode(authMode),
 		TrustedHeader:         trustedHeader,
 		BackendURL:            backendURL,
+		ForgeBaseURL:          forgeBaseURL,
 		BackendTimeout:        backendTimeout,
 		ContributeURL:         contributeURL,
 		ContributeTimeout:     contributeTimeout,

@@ -6,8 +6,6 @@ package git
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -1063,52 +1061,6 @@ func (w *Workspace) PushForceWithLease(ctx context.Context, expectedRemoteHead s
 		"--force-with-lease="+lease,
 		w.RemoteName, "HEAD:refs/heads/"+w.Branch)
 	return err
-}
-
-// BranchName returns the deterministic work-branch name for a run.  A missing
-// or non-positive ref is an error rather than a fallback, preventing unrelated
-// runs from colliding on a shared branch.
-func BranchName(repo string, ref int, mode string) (string, error) {
-	if strings.TrimSpace(repo) == "" {
-		return "", errors.New("branch name: repository is required")
-	}
-	if ref <= 0 {
-		return "", errors.New("branch name: ref must be positive")
-	}
-	if strings.TrimSpace(mode) == "" {
-		return "", errors.New("branch name: mode is required")
-	}
-	repoSlug := slug(repo)
-	// Keep the readable legacy name for ordinary owner/name identities, but
-	// retain a stable digest whenever slugging discards repository characters.
-	// Without this, e.g. acme/foo.bar and acme/foo-bar resolve to one branch.
-	canonical := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(repo, "/", "-")))
-	if repoSlug != canonical {
-		digest := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(repo))))
-		repoSlug += "-" + hex.EncodeToString(digest[:])[:8]
-	}
-	branch := "courier/" + slug(mode) + "/" + repoSlug + "/" + strconv.Itoa(ref)
-	if err := validateRef(branch, "branch"); err != nil {
-		return "", err
-	}
-	return branch, nil
-}
-
-func slug(value string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(value)) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('-')
-		}
-	}
-	result := strings.Trim(b.String(), "-")
-	if result == "" {
-		return "repo"
-	}
-	return result
 }
 
 func validateRef(ref, label string) error {

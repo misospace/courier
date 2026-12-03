@@ -1035,37 +1035,6 @@ func TestCommitsOnBranchSince(t *testing.T) {
 	}
 }
 
-func TestBranchNameRejectsMissingRef(t *testing.T) {
-	if _, err := BranchName("acme/widget", 0, "resolve-issue"); err == nil {
-		t.Fatal("BranchName accepted a missing ref")
-	}
-	first, err := BranchName("acme/widget", 12, "resolve-issue")
-	if err != nil {
-		t.Fatalf("BranchName: %v", err)
-	}
-	second, err := BranchName("acme/widget", 12, "resolve-issue")
-	if err != nil {
-		t.Fatalf("BranchName second call: %v", err)
-	}
-	if first != second {
-		t.Fatalf("BranchName is not deterministic: %q != %q", first, second)
-	}
-}
-
-func TestBranchNamePreservesRepositoryIdentityWhenSlugging(t *testing.T) {
-	dotted, err := BranchName("acme/foo.bar", 12, "resolve-issue")
-	if err != nil {
-		t.Fatalf("dotted BranchName: %v", err)
-	}
-	dashed, err := BranchName("acme/foo-bar", 12, "resolve-issue")
-	if err != nil {
-		t.Fatalf("dashed BranchName: %v", err)
-	}
-	if dotted == dashed {
-		t.Fatalf("distinct repositories collided on branch %q", dotted)
-	}
-}
-
 func initBare(t *testing.T, directory string) {
 	t.Helper()
 	git(t, filepath.Dir(directory), "init", "--bare", directory)
