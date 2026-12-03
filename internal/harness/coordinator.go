@@ -1364,7 +1364,7 @@ func coordinatorToolsFor(forge ForgeOps, skills *SkillSet) []ToolDef {
 					"role":         map[string]any{"type": "string", "description": "The role to run, e.g. coder or reviewer."},
 					"objective":    map[string]any{"type": "string", "description": "The concrete work, self-contained: name the referents (paths, identifiers, findings) instead of pointing at this conversation."},
 					"decisions":    map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"summary": map[string]any{"type": "string"}, "value": map[string]any{"type": "string"}}, "required": []string{"summary", "value"}}, "description": "Settled decisions the delegate applies exactly, with their exact values and known uncertainty."},
-					"ownedFiles":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "The files the delegate may change; nothing else."},
+					"ownedFiles":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "The files the delegate is expected to keep its changes within; the list travels into the brief as the coordinator's guidance, not an enforced boundary."},
 					"nonGoals":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Explicit exclusions that keep the brief bounded."},
 					"successCheck": map[string]any{"type": "string", "description": "The observable check that decides success."},
 				},

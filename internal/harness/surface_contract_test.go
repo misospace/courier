@@ -788,13 +788,12 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 		// never silently.
 		const (
 			// Coordinator: framing + skills section + notices + 6 tools.
-			// The full wiring measured 2363 tokens after #943 added the
-			// self-contained-brief handoff guidance; the bound is that
+			// The full wiring measures 2384 tokens; the bound is that
 			// surface plus roughly 10% headroom for ordinary wording changes.
 			coordinatorBudgetTokens = 2600
 			// Sub-agent: framing + skills section + notices + 2 tools. The
-			// full wiring measured 841 tokens after #943 stated the
-			// fresh-session/evidence-not-authority contract; same headroom.
+			// full wiring measures 815 tokens; the bound is that surface
+			// plus roughly 23% headroom.
 			subagentBudgetTokens = 1000
 		)
 		for _, surface := range surfaces {
