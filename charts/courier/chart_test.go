@@ -4207,6 +4207,57 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("console behind a positional raw arg did not render:\n%s", boundaryInertURL)
 	}
 
+	// The same boundary shields the values-derived flags, which ride after
+	// the raw args: even with the manager read trio valid the render must
+	// fail rather than claim a status view courier-console never parses.
+	for _, boundaryArg := range []string{"positional", "--"} {
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
+			"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+			"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+			"--set-string", "controllers.console.containers.console.args[0]="+boundaryArg,
+		)...)...)
+		if err == nil || !strings.Contains(out, "behind a positional argument or --") || !strings.Contains(out, "--contribute-status-url") {
+			t.Fatalf("boundary %q hiding the injected status flags render error = %v, want the reachability guard:\n%s", boundaryArg, err, out)
+		}
+	}
+
+	// The reachability guard fires before the read-surface guard, so the
+	// same input with no manager reads names the boundary, not a read
+	// surface missing for an inert URL.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--",
+	)...)
+	if err == nil || !strings.Contains(out, "behind a positional argument or --") {
+		t.Fatalf("inert values status URL with no manager reads render error = %v, want the reachability guard:\n%s", err, out)
+	}
+
+	// A raw status URL parsed before the boundary still leaves the injected
+	// token-file flag behind it, so the console starts url-without-token-file
+	// and the guard names that flag.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
+		"--set-string", "controllers.console.containers.console.args[1]=--",
+	)...)
+	if err == nil || !strings.Contains(out, "behind a positional argument or --") || !strings.Contains(out, "--contribute-status-token-file") {
+		t.Fatalf("raw URL with boundary-hidden injected token-file render error = %v, want the token-file reachability guard:\n%s", err, out)
+	}
+
+	// Flags the raw scan resolves before any boundary need no injected flag,
+	// so the guard stays out and the render survives.
+	rawPairBeforeBoundary := runHelm(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
+		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
+		"--set-string", "controllers.console.containers.console.args[2]=positional",
+	)...)...)
+	if !strings.Contains(rawPairBeforeBoundary, "--contribute-status-url=http://operator-override") {
+		t.Fatalf("raw status pair before a boundary did not render:\n%s", rawPairBeforeBoundary)
+	}
+
 	// One Secret entry for both jobs makes validateContributeReadFlags exit
 	// the manager at startup, so equal effective read and admission entries
 	// fail the render even when bind, admission key, and read key are set.

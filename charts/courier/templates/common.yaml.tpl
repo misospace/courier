@@ -723,6 +723,28 @@ the pair guard below rather than an opaque template error. */}}
 {{- $effectiveContributeStatusToken = true }}
 {{- $effectiveContributeStatusTokenFilePath = get $statusArgScan "contribute-status-token-file" }}
 {{- end }}
+{{- $contributeStatusTokenPath := "/etc/courier/console/contribute-status-token" }}
+{{- /* The values-derived status flags are appended after the raw args, so
+  resolve them against the final argv with the same scan: a positional or --
+  in the raw args leaves an injected flag past where courier-console stops
+  parsing. Fail the render rather than let the pair and read-surface guards
+  below claim a status view the binary never parses. Other values-derived
+  flags sit between here and there but every one is an inline --flag=value,
+  transparent to the parser, so this scan sees what the appended flags will
+  see at the end of the real argv. */}}
+{{- $pendingStatusArgs := list }}
+{{- if and $consoleContributeStatusValues.url (not $hasConsoleContributeStatusURL) }}{{- $pendingStatusArgs = append $pendingStatusArgs (printf "--contribute-status-url=%s" $consoleContributeStatusValues.url) }}{{- end }}
+{{- if and $consoleContributeStatusValues.tokenSecret (not $hasConsoleContributeStatusTokenFile) }}{{- $pendingStatusArgs = append $pendingStatusArgs (printf "--contribute-status-token-file=%s" $contributeStatusTokenPath) }}{{- end }}
+{{- if $pendingStatusArgs }}
+{{- $renderedStatusScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" (concat $consoleArgs $pendingStatusArgs) "boolFlags" $consoleBoolFlags "watch" (list "contribute-status-url" "contribute-status-token-file") "out" $renderedStatusScan) }}
+{{- if and $consoleContributeStatusValues.url (not (hasKey $renderedStatusScan "contribute-status-url")) }}
+{{- fail "operatorConsole.contributeStatus.url cannot reach courier-console: the injected --contribute-status-url rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
+{{- end }}
+{{- if and $consoleContributeStatusValues.tokenSecret (not (hasKey $renderedStatusScan "contribute-status-token-file")) }}
+{{- fail "operatorConsole.contributeStatus.tokenSecret cannot reach courier-console: the injected --contribute-status-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
+{{- end }}
+{{- end }}
 {{- range $i, $arg := $consoleArgs }}
 {{- if hasPrefix "--auth-mode=" $arg }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = trimPrefix "--auth-mode=" $arg }}{{- end }}
 {{- if hasPrefix "--trusted-header=" $arg }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = trimPrefix "--trusted-header=" $arg }}{{- end }}
@@ -815,7 +837,6 @@ path, so a raw token-file arg is only usable when it names that path: any
 other value completes the flag pair but points the binary at a file that is
 never mounted, and the console would exit at startup. Force the canonical
 path instead of rendering an unstartable pairing. */}}
-{{- $contributeStatusTokenPath := "/etc/courier/console/contribute-status-token" }}
 {{- if and $hasConsoleContributeStatusTokenFile (ne $effectiveContributeStatusTokenFilePath $contributeStatusTokenPath) }}
 {{- fail (printf "operatorConsole.contributeStatus: a raw --contribute-status-token-file arg must name the canonical path %s, the only path the chart mounts the token Secret at" $contributeStatusTokenPath) }}
 {{- end }}
@@ -826,7 +847,7 @@ path instead of rendering an unstartable pairing. */}}
 {{- fail "operatorConsole.contributeStatus.url requires the manager to serve status reads (contributeAPI.enabled with contributeAPI.readKeySecret, or raw --contribute-read-key-secret, --contribute-admission-bind, and --contribute-admission-key-secret manager args): the contribution listener answers status reads only with a read key on an admission listener started with its key" }}
 {{- end }}
 {{- if and $consoleContributeStatusValues.url (not $hasConsoleContributeStatusURL) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-status-url=%s" $consoleContributeStatusValues.url) }}{{- end }}
-{{- if and $consoleContributeStatusValues.tokenSecret (not $hasConsoleContributeStatusTokenFile) }}{{- $consoleArgs = append $consoleArgs "--contribute-status-token-file=/etc/courier/console/contribute-status-token" }}{{- end }}
+{{- if and $consoleContributeStatusValues.tokenSecret (not $hasConsoleContributeStatusTokenFile) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-status-token-file=%s" $contributeStatusTokenPath) }}{{- end }}
 {{- if and $operatorConsole.readAPITokenSecret (not $hasConsoleReadAPITokenFile) }}
 {{- $consoleArgs = append $consoleArgs "--readapi-token-file=/etc/courier/console/readapi-token" }}
 {{- end }}
