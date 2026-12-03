@@ -3898,3 +3898,43 @@ func TestChartOperatorConsoleReadAPIToken(t *testing.T) {
 		t.Fatal("default --readapi-token-file was injected despite a raw override")
 	}
 }
+
+// TestChartOperatorConsoleForgeURL pins the #885 run-explorer forge link: an
+// empty operatorConsole.forgeURL composes no outbound link (no --forge-base-url
+// arg), a set value injects --forge-base-url, and a raw args value wins over
+// the default injection.
+func TestChartOperatorConsoleForgeURL(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// Default: no forge origin, so the explorer composes no outbound link.
+	plain := runHelm(t, chartDir, operatorConsoleRenderArgs()...)
+	if strings.Contains(plain, "--forge-base-url") {
+		t.Fatalf("render with no operatorConsole.forgeURL unexpectedly set --forge-base-url:\n%s", plain)
+	}
+
+	// A configured forge origin reaches the console as --forge-base-url.
+	linked := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.forgeURL=https://github.com",
+	)...)
+	if !strings.Contains(linked, "--forge-base-url=https://github.com") {
+		t.Fatalf("render with operatorConsole.forgeURL is missing the injected arg:\n%s", linked)
+	}
+
+	// A raw --forge-base-url override wins: the default is never appended
+	// beside it.
+	overridden := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.forgeURL=https://github.com",
+		"--set", "controllers.console.containers.console.args[0]=--forge-base-url=https://forge.internal",
+	)...)
+	if !strings.Contains(overridden, "--forge-base-url=https://forge.internal") {
+		t.Fatalf("raw --forge-base-url override is missing from the render:\n%s", overridden)
+	}
+	if strings.Contains(overridden, "--forge-base-url=https://github.com") {
+		t.Fatalf("default --forge-base-url was injected despite a raw override:\n%s", overridden)
+	}
+}

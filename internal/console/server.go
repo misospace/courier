@@ -115,6 +115,14 @@ type Config struct {
 	// status-read token cannot admit, an admission token cannot read.
 	// Secrets reach it as bytes read from a mounted file by the caller.
 	ContributeStatusToken []byte
+	// ForgeBaseURL is this deployment's forge origin (for example
+	// https://github.com), the host the console trusts enough to link to.
+	// The read API projects repository and work-item identity but no forge
+	// URL, so composing a link is the consumer's decision. Empty (the
+	// default) renders plain issue and pull-request numbers and composes no
+	// outbound link. It must be an http(s) origin with no path, query,
+	// fragment, or userinfo.
+	ForgeBaseURL string
 }
 
 // Server is the console's HTTP server. Construct it with NewServer and serve
@@ -130,8 +138,12 @@ type Server struct {
 	// contributions reads one contribution's lifecycle status from the
 	// contribution listener. Nil when no status backend is configured.
 	contributions contributeStatusClient
-	pages         map[string]*template.Template
-	mux           *http.ServeMux
+	// forge composes outbound issue and pull-request links for the run
+	// explorer. It is never nil; with no ForgeBaseURL configured it
+	// composes nothing.
+	forge *forgeLinks
+	pages map[string]*template.Template
+	mux   *http.ServeMux
 }
 
 // pageTemplates are the rendered pages; each is parsed together with the
@@ -167,11 +179,16 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse console templates: %w", err)
 	}
+	forge, err := newForgeLinks(cfg.ForgeBaseURL)
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{
 		auth:                auth,
 		loginTrustedProxies: cfg.TrustedProxies,
 		backend:             NewBackend(cfg.BackendURL, cfg.BackendToken, cfg.BackendTimeout),
 		contribute:          contribute,
+		forge:               forge,
 		pages:               pages,
 	}
 	if cfg.ContributeStatusURL != "" {
@@ -447,17 +464,20 @@ type pageData struct {
 	// Runs are the current page's rows (may be empty — an empty page is a
 	// valid result, distinct from RunsErr, which means no data could be
 	// shown).
-	Runs []RunRow
+	Runs []runsRowView
 	// RunsErr is a non-empty operator-facing state message that replaces
 	// the table: the explorer is unconfigured, the read API is unreachable
 	// or refused the token, or the submitted filters are invalid.
 	RunsErr string
 	// Filter echoes the current (validated) filter back into the form.
 	Filter RunsFilter
-	// PhaseOptions is the phase dropdown; PageSizes is the page-size
-	// dropdown, always including the active page size.
-	PhaseOptions []string
-	PageSizes    []int
+	// PhaseOptions, ModeOptions, and AttemptOptions are the phase, work-mode,
+	// and attempt-class dropdowns; PageSizes is the page-size dropdown,
+	// always including the active page size.
+	PhaseOptions   []string
+	ModeOptions    []string
+	AttemptOptions []string
+	PageSizes      []int
 	// PageSize is the page size actually in effect, for the dropdown.
 	PageSize int
 	// PageNumber is the 1-based page number shown to the operator.

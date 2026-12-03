@@ -352,7 +352,7 @@ func TestFilterUnknownClockExcludedByAgeBound(t *testing.T) {
 	if strings.Contains(fmt.Sprint(fltNames(gte)), "no-clock") {
 		t.Errorf("gte=0 served %v: a run with no phase clock cannot satisfy a stated range", fltNames(gte))
 	}
-	lte := fltList(t, handler, fmt.Sprintf("?phaseAgeSecondsLte=%d", maxFilterAgeSeconds))
+	lte := fltList(t, handler, fmt.Sprintf("?phaseAgeSecondsLte=%d", MaxFilterAgeSeconds))
 	if strings.Contains(fmt.Sprint(fltNames(lte)), "no-clock") {
 		t.Errorf("lte at the cap served %v: unknown is never a match for a stated range", fltNames(lte))
 	}
@@ -427,7 +427,7 @@ func TestFilterRejectsInvalidValuesWithoutClusterRead(t *testing.T) {
 		"?ref=abc",
 		"?phaseAgeSecondsGte=-1",
 		"?phaseAgeSecondsLte=abc",
-		fmt.Sprintf("?phaseAgeSecondsGte=%d", maxFilterAgeSeconds+1),
+		fmt.Sprintf("?phaseAgeSecondsGte=%d", MaxFilterAgeSeconds+1),
 		"?phaseAgeSecondsGte=100&phaseAgeSecondsLte=50",
 	}
 	for _, query := range queries {

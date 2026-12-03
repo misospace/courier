@@ -181,6 +181,11 @@ table.runs td a:hover { text-decoration: underline; }
   background: #f6f8fa;
 }
 .tag-terminal { color: #57606a; }
+.tag-ci { color: #7d4e00; border-color: #bf8700; background: #fff8c5; }
+.tag-nochange { color: #57606a; border-color: #afb8c1; background: #eef1f4; }
+.tag-checks { color: #1a7f37; border-color: #1a7f37; background: #dafbe1; }
+.tag-failedchecks { color: #cf222e; border-color: #cf222e; background: #ffebe9; }
+.tag-cause { color: #6639ba; border-color: #8250df; background: #fbefff; }
 .pager {
   display: flex;
   gap: 1rem;
@@ -212,6 +217,11 @@ section h2 { margin-bottom: 0.5rem; }
 .badge-blocked { color: #cf222e; border-color: #cf222e; background: #ffebe9; }
 .badge-unsupported { color: #6639ba; border-color: #8250df; background: #fbefff; }
 .badge-unknown { color: #57606a; border-color: #afb8c1; background: #eef1f4; }
+/* Attempt classes: the live attempt (current) reads apart from every ended
+   record, so an operator distinguishes them at a glance. */
+.badge-current { color: #0550ae; border-color: #0969da; background: #ddf4ff; }
+.badge-retained { color: #57606a; border-color: #afb8c1; background: #eef1f4; }
+.badge-reapable { color: #57606a; border-color: #afb8c1; background: #f6f8fa; opacity: 0.8; }
 .chips {
   list-style: none;
   display: flex;

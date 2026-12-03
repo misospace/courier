@@ -626,14 +626,6 @@ func safeContributionURL(raw string) string {
 	return u.String()
 }
 
-// contributeRepoPattern is the forge "owner/name" repository shape, bounded
-// to the segment lengths forges accept. Admission accepts a looser shape
-// (internal/source/adhoc's repoPattern), so this is the link-safety bound,
-// not the identity bound: only a value of this shape is ever embedded in a
-// derived repository link, and anything longer stays plain text. It mirrors
-// readapi.SafeRepoIdentity, pinned by TestContributionRepoLinkBoundPinsReadAPI.
-var contributeRepoPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$`)
-
 // contributeSHAPattern is a hexadecimal commit SHA. Only this shape is ever
 // embedded in a derived commit link.
 var contributeSHAPattern = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
@@ -644,12 +636,7 @@ var contributeSHAPattern = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 // common case before a pull request is published — or a value outside the
 // "owner/name" shape it returns empty and the page renders plain text.
 func contributionRepoLink(prLink, repo string) string {
-	if prLink == "" || !contributeRepoPattern.MatchString(repo) {
-		return ""
-	}
-	// A dot-only segment would let a projected value collapse onto another
-	// path in a browser; a repository identity is not that shape.
-	if owner, name, _ := strings.Cut(repo, "/"); owner == "." || owner == ".." || name == "." || name == ".." {
+	if prLink == "" || safeRepoIdentity(repo) == "" {
 		return ""
 	}
 	u, err := url.Parse(prLink)
