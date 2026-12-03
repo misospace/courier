@@ -42,10 +42,10 @@
     <input type="text" name="source" value="{{.Filter.Source}}" autocomplete="off">
   </label>
   <label>In phase &ge; (s)
-    <input type="text" name="phaseAgeSecondsGte" value="{{if ge .Filter.MinPhaseAge 0}}{{.Filter.MinPhaseAge}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
+    <input type="text" name="phaseAgeSecondsGte" value="{{with .Filter.MinPhaseAge}}{{.}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
   </label>
   <label>In phase &le; (s)
-    <input type="text" name="phaseAgeSecondsLte" value="{{if ge .Filter.MaxPhaseAge 0}}{{.Filter.MaxPhaseAge}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
+    <input type="text" name="phaseAgeSecondsLte" value="{{with .Filter.MaxPhaseAge}}{{.}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
   </label>
   <label>Per page
     <select name="pageSize">

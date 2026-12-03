@@ -431,3 +431,22 @@ func TestRunExplorerEscapesHostileWorkIdentity(t *testing.T) {
 		t.Fatalf("composed a forge link from an unsafe repository identity:\n%s", htmlBody)
 	}
 }
+
+// TestRetryClassCoversReadAPIRetryStates pins every in-enum retry state the
+// read API projects to its own badge, so settled Moot never reads as the
+// unknown style beside its own name.
+func TestRetryClassCoversReadAPIRetryStates(t *testing.T) {
+	for state, want := range map[courierv1alpha1.RetryRequestState]string{
+		courierv1alpha1.RetryRequestStateRequested: "badge badge-current",
+		courierv1alpha1.RetryRequestStateRequeued:  "badge badge-current",
+		courierv1alpha1.RetryRequestStateMoot:      "badge badge-retained",
+		courierv1alpha1.RetryRequestStateRefused:   "badge badge-stale",
+	} {
+		if got := retryClass(string(state)); got != want {
+			t.Errorf("retryClass(%q) = %q, want %q", state, got, want)
+		}
+	}
+	if got := retryClass("Unknown"); got != "badge badge-unknown" {
+		t.Errorf("retryClass on the read API's unknown fold = %q, want the unknown badge", got)
+	}
+}
