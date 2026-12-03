@@ -136,10 +136,11 @@ type Backend interface {
 // RunsFilter is one validated run-list request. The console bounds and
 // validates every field before it reaches the backend, so the backend never
 // sees an unbounded or hostile query. Empty filter fields are omitted, not
-// sent as empty parameters. MinPhaseAge and MaxPhaseAge are inclusive bounds
-// and use -1 for unset, because a zero-second bound is a real question; the
-// param names and vocabulary the browser sees mirror the read API's own, so a
-// filter state reads the same on either surface.
+// sent as empty parameters. MinPhaseAge and MaxPhaseAge are inclusive bounds,
+// nil for unset, so the zero-value filter sends neither bound while a
+// zero-second bound stays a real question; the param names and vocabulary the
+// browser sees mirror the read API's own, so a filter state reads the same on
+// either surface.
 type RunsFilter struct {
 	Lane        string
 	Source      string
@@ -148,8 +149,8 @@ type RunsFilter struct {
 	Mode        string
 	Attempt     string
 	Ref         int
-	MinPhaseAge int64
-	MaxPhaseAge int64
+	MinPhaseAge *int64
+	MaxPhaseAge *int64
 	Page        int
 	PageSize    int
 }
@@ -734,11 +735,11 @@ func (b *HTTPBackend) Runs(ctx context.Context, filter RunsFilter) (*RunListResu
 	if filter.Ref > 0 {
 		query.Set("ref", strconv.Itoa(filter.Ref))
 	}
-	if filter.MinPhaseAge >= 0 {
-		query.Set("phaseAgeSecondsGte", strconv.FormatInt(filter.MinPhaseAge, 10))
+	if filter.MinPhaseAge != nil {
+		query.Set("phaseAgeSecondsGte", strconv.FormatInt(*filter.MinPhaseAge, 10))
 	}
-	if filter.MaxPhaseAge >= 0 {
-		query.Set("phaseAgeSecondsLte", strconv.FormatInt(filter.MaxPhaseAge, 10))
+	if filter.MaxPhaseAge != nil {
+		query.Set("phaseAgeSecondsLte", strconv.FormatInt(*filter.MaxPhaseAge, 10))
 	}
 	if filter.Page > 0 {
 		query.Set("page", strconv.Itoa(filter.Page))

@@ -50,12 +50,11 @@ var pageFuncs = template.FuncMap{
 // ValidAttemptClass by a test, and the repository shape against
 // readapi.SafeRepoIdentity.
 const (
-	maxExplorerPageSize        = 200
-	defaultPageSize            = 50
-	maxExplorerPage            = 1_000_000
-	maxExplorerFilterLen       = 253
-	maxExplorerPhaseAge        = int64(100 * 365 * 24 * 60 * 60)
-	unsetPhaseAge        int64 = -1
+	maxExplorerPageSize  = 200
+	defaultPageSize      = 50
+	maxExplorerPage      = 1_000_000
+	maxExplorerFilterLen = 253
+	maxExplorerPhaseAge  = int64(100 * 365 * 24 * 60 * 60)
 )
 
 // explorerPageSizes is the page-size dropdown. A requested size outside this
@@ -233,14 +232,12 @@ func (s *Server) runRowView(row RunRow) runsRowView {
 // must not be sent.
 func parseRunsFilter(q url.Values) (RunsFilter, string) {
 	filter := RunsFilter{
-		Lane:        strings.TrimSpace(q.Get("lane")),
-		Source:      strings.TrimSpace(q.Get("source")),
-		Phase:       strings.TrimSpace(q.Get("phase")),
-		Repo:        strings.TrimSpace(q.Get("repo")),
-		Mode:        strings.TrimSpace(q.Get("mode")),
-		Attempt:     strings.TrimSpace(q.Get("attempt")),
-		MinPhaseAge: unsetPhaseAge,
-		MaxPhaseAge: unsetPhaseAge,
+		Lane:    strings.TrimSpace(q.Get("lane")),
+		Source:  strings.TrimSpace(q.Get("source")),
+		Phase:   strings.TrimSpace(q.Get("phase")),
+		Repo:    strings.TrimSpace(q.Get("repo")),
+		Mode:    strings.TrimSpace(q.Get("mode")),
+		Attempt: strings.TrimSpace(q.Get("attempt")),
 	}
 	for _, value := range []string{filter.Lane, filter.Source} {
 		if len(value) > maxExplorerFilterLen {
@@ -270,23 +267,21 @@ func parseRunsFilter(q url.Values) (RunsFilter, string) {
 		filter.Ref = n
 	}
 	minRaw, maxRaw := q.Get("phaseAgeSecondsGte"), q.Get("phaseAgeSecondsLte")
-	if minRaw != "" || maxRaw != "" {
-		for _, field := range []struct {
-			raw string
-			dst *int64
-		}{{minRaw, &filter.MinPhaseAge}, {maxRaw, &filter.MaxPhaseAge}} {
-			if field.raw == "" {
-				continue
-			}
-			n, err := strconv.ParseInt(field.raw, 10, 64)
-			if err != nil || n < 0 || n > maxExplorerPhaseAge {
-				return filter, fmt.Sprintf("Phase-age bounds must be integers between 0 and %d seconds.", maxExplorerPhaseAge)
-			}
-			*field.dst = n
+	for _, field := range []struct {
+		raw string
+		dst **int64
+	}{{minRaw, &filter.MinPhaseAge}, {maxRaw, &filter.MaxPhaseAge}} {
+		if field.raw == "" {
+			continue
 		}
-		if filter.MinPhaseAge >= 0 && filter.MaxPhaseAge >= 0 && filter.MinPhaseAge > filter.MaxPhaseAge {
-			return filter, "The minimum phase age must not exceed the maximum phase age."
+		n, err := strconv.ParseInt(field.raw, 10, 64)
+		if err != nil || n < 0 || n > maxExplorerPhaseAge {
+			return filter, fmt.Sprintf("Phase-age bounds must be integers between 0 and %d seconds.", maxExplorerPhaseAge)
 		}
+		*field.dst = &n
+	}
+	if filter.MinPhaseAge != nil && filter.MaxPhaseAge != nil && *filter.MinPhaseAge > *filter.MaxPhaseAge {
+		return filter, "The minimum phase age must not exceed the maximum phase age."
 	}
 	if raw := q.Get("page"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -310,7 +305,7 @@ func parseRunsFilter(q url.Values) (RunsFilter, string) {
 func (f RunsFilter) anyFilter() bool {
 	return f.Lane != "" || f.Source != "" || f.Phase != "" ||
 		f.Repo != "" || f.Mode != "" || f.Attempt != "" || f.Ref > 0 ||
-		f.MinPhaseAge >= 0 || f.MaxPhaseAge >= 0
+		f.MinPhaseAge != nil || f.MaxPhaseAge != nil
 }
 
 // runsErrorMessage maps a backend error to an operator-facing message. Each
@@ -373,11 +368,11 @@ func runsURL(page int, filter RunsFilter) string {
 	if filter.Ref > 0 {
 		query.Set("ref", strconv.Itoa(filter.Ref))
 	}
-	if filter.MinPhaseAge >= 0 {
-		query.Set("phaseAgeSecondsGte", strconv.FormatInt(filter.MinPhaseAge, 10))
+	if filter.MinPhaseAge != nil {
+		query.Set("phaseAgeSecondsGte", strconv.FormatInt(*filter.MinPhaseAge, 10))
 	}
-	if filter.MaxPhaseAge >= 0 {
-		query.Set("phaseAgeSecondsLte", strconv.FormatInt(filter.MaxPhaseAge, 10))
+	if filter.MaxPhaseAge != nil {
+		query.Set("phaseAgeSecondsLte", strconv.FormatInt(*filter.MaxPhaseAge, 10))
 	}
 	if filter.PageSize > 0 {
 		query.Set("pageSize", strconv.Itoa(filter.PageSize))
@@ -463,15 +458,17 @@ func attemptLabel(class string) string {
 	}
 }
 
-// retryClass maps the projected retry-request state to a badge class. The
-// read API folds an out-of-enum state onto Unknown, so the same rule applies
-// here defensively.
+// retryClass maps the projected retry-request state to a badge class. Moot is
+// a settled state and reads neutral, not broken; the read API folds an
+// out-of-enum state onto Unknown, so the default stays unknown defensively.
 func retryClass(state string) string {
 	switch state {
 	case "Requested", "Requeued":
 		return "badge badge-current"
 	case "Refused":
 		return "badge badge-stale"
+	case "Moot":
+		return "badge badge-retained"
 	default:
 		return "badge badge-unknown"
 	}
