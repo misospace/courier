@@ -633,8 +633,3 @@ func (g *LocalGit) record(op LocalGitOp) {
 func LocalGitWorkItemKey(repo, id string) string {
 	return repo + "/" + id
 }
-
-// LocalGitDescribe renders one recorded op for a failure message.
-func LocalGitDescribe(op LocalGitOp) string {
-	return fmt.Sprintf("%s(repo=%q ref=%q pr=%d)", op.Kind, op.Repo, op.Ref, op.Number)
-}

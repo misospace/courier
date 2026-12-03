@@ -368,15 +368,6 @@ func GoalWithContributionAndRebaseAssist(run *courierv1alpha1.CoderRun, contribu
 	return goalWithInputs(run, contribution, rebaseModelAssist, "")
 }
 
-// GoalWithReviewHandoff renders the coordinator goal like
-// GoalWithContribution and, for a fix-pr run, folds the reviewer's validated
-// machine-readable remediation handoff (#755) into the goal as a bounded,
-// verbatim-quoted block of untrusted task data. For every other mode the
-// handoff is ignored and the goal is byte-identical to GoalWithContribution's.
-func GoalWithReviewHandoff(run *courierv1alpha1.CoderRun, contribution ContributionExecution, reviewHandoff string) (string, error) {
-	return goalWithInputs(run, contribution, false, reviewHandoff)
-}
-
 func goalWithInputs(run *courierv1alpha1.CoderRun, contribution ContributionExecution, rebaseModelAssist bool, reviewHandoff string) (string, error) {
 	if run == nil {
 		return "", ErrNilRun
