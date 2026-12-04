@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.28](https://github.com/misospace/courier/compare/v0.1.27...v0.1.28) (2026-12-04)
+
+
+### Bug Fixes
+
+* **controller:** register superseded installation tokens on the secure rotation path ([#992](https://github.com/misospace/courier/issues/992)) ([3a3d189](https://github.com/misospace/courier/commit/3a3d189adc9770ee90022d9051983105df1b6198))
+
+
+### Chores
+
+* **container:** update image node (0042e17 → c54438b) ([#990](https://github.com/misospace/courier/issues/990)) ([df72f23](https://github.com/misospace/courier/commit/df72f236265fb86c9cf53dc1259a6d360f845f3a))
+
 ## [0.1.27](https://github.com/misospace/courier/compare/v0.1.26...v0.1.27) (2026-12-04)
 
 
