@@ -577,13 +577,13 @@ func (i *EvidenceIntake) credentialScanner(ctx context.Context, run *courierv1al
 	// which replace the static pair that CredentialEnvRefs deliberately omits
 	// in that mode. Register every entry, and every entry the last rotation
 	// superseded but GitHub may still honor (both rotation paths populate the
-	// superseded key), so a captured bundle is scrubbed
-	// against every credential that could have existed in the pod. An absent
-	// document Secret — every static run — registers nothing, and so does a
-	// credentials Secret that exists without the document key (the secure
-	// broker's static credential copy shares the Secret name); a key that is
-	// present but carries no parseable value fails the scan closed, because
-	// the intake cannot then prove the bundle clean. The registration name is
+	// superseded key), so a captured bundle is scrubbed against every
+	// credential that could have existed in the pod. An absent document
+	// Secret — every static run — registers nothing, and so does a credentials
+	// Secret that exists without the document key (the secure broker's static
+	// credential copy shares the Secret name); a key that is present but
+	// carries no parseable value fails the scan closed, because the intake
+	// cannot then prove the bundle clean. The registration name is
 	// secret-shaped so the scanner's short-value retention rule applies; the
 	// per-entry tokens are registered individually under it.
 	data, err := readSecret(ctx, i.APIReader, run.Namespace, topology.CredentialsSecretName(run.Name))
