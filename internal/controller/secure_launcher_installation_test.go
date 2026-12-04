@@ -186,6 +186,7 @@ func TestEnsureInstallationTokenCredential(t *testing.T) {
 		t.Fatalf("fresh credential caused %d mints, want 2", minter.calls)
 	}
 
+	initialExpiry := entry.ExpiresAt
 	now = entry.ExpiresAt.Add(-installationTokenRefreshLead + time.Minute)
 	control.Config.Now = func() time.Time { return now }
 	minter.token = "rotated-token"
@@ -198,8 +199,88 @@ func TestEnsureInstallationTokenCredential(t *testing.T) {
 	}
 	secret = readInstallationSecret(t, c, run)
 	document = decodeInstallationDocument(t, secret.Data[topology.CredKeyInstallationToken])
-	if entry, ok := document.Entry(policy.BaseRepo); !ok || entry.Token != "rotated-token-3" || entry.ReadToken != "rotated-token-4" || len(secret.Data) != 1 {
+	if entry, ok := document.Entry(policy.BaseRepo); !ok || entry.Token != "rotated-token-3" || entry.ReadToken != "rotated-token-4" || len(secret.Data) != 2 {
 		t.Fatalf("rotated credential document = %+v; keys %v", document, secret.Data)
+	}
+	// #911: the rotation keeps the still-live write and read credentials it
+	// retired recoverable for the evidence intake's re-scan.
+	var superseded []topology.InstallationTokenEntry
+	supersededRaw := secret.Data[topology.CredKeyInstallationTokenSuperseded]
+	if err := json.Unmarshal(supersededRaw, &superseded); err != nil {
+		t.Fatalf("superseded entries = %s: %v", supersededRaw, err)
+	}
+	if len(superseded) != 1 {
+		t.Fatalf("superseded = %+v, want the one retired entry", superseded)
+	}
+	if got := superseded[0]; got.Token != "initial-token-1" || got.ReadToken != "initial-token-2" ||
+		!got.ExpiresAt.Equal(initialExpiry) || !got.ReadExpiresAt.Equal(initialExpiry) {
+		t.Fatalf("superseded entry = %+v, want the retired write and read profiles with their expiries", got)
+	}
+}
+
+// TestEnsureInstallationTokenRotationSupersedesBothProfiles pins #911: the
+// secure-path rotation carries the still-live write and read credentials it
+// retires, with their own expiries, into the superseded key the evidence
+// intake reads, alongside a still-valid carry-over from the previous list,
+// while expired and replaced credentials are dropped.
+func TestEnsureInstallationTokenRotationSupersedesBothProfiles(t *testing.T) {
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	run := secureRun("installation-rotate")
+	registration, err := secureRegistry().Select(run.Spec.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Status.PublicationPolicy = installationPolicy(run, registration, "Acme/Widgets", "Acme/Widgets")
+	document := topology.InstallationTokenDocument{
+		Version: topology.InstallationTokenDocumentVersion, Owner: "Acme", Endpoint: "https://api.github.com/",
+		Entries: []topology.InstallationTokenEntry{
+			{Repository: "Acme/Widgets", Token: "live-write", ExpiresAt: now.Add(10 * time.Minute), ReadToken: "live-read", ReadExpiresAt: now.Add(6 * time.Minute)},
+		},
+	}
+	raw, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := json.Marshal([]topology.InstallationTokenEntry{
+		{Repository: "Acme/Widgets", Token: "expired-write", ExpiresAt: now.Add(-time.Minute), ReadToken: "expired-read", ReadExpiresAt: now.Add(-time.Minute)},
+		{Repository: "Acme/Widgets", Token: "carry-write", ExpiresAt: now.Add(30 * time.Minute), ReadToken: "carry-read", ReadExpiresAt: now.Add(20 * time.Minute)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned := installationSecret(run, raw, controllerOwnerRef(run.Name, run.UID))
+	owned.Data[topology.CredKeyInstallationTokenSuperseded] = previous
+	control, c := secureControl(t, run, owned)
+	minter := &fixedInstallationTokenMinter{token: "rotated", expiresAt: now.Add(2 * time.Hour)}
+	control.Config.InstallationTokenMinter = minter
+	control.Config.Now = func() time.Time { return now }
+	if err := control.ensureCredentialsCopy(context.Background(), run); err != nil {
+		t.Fatalf("rotating ensureCredentialsCopy: %v", err)
+	}
+	var superseded []topology.InstallationTokenEntry
+	supersededRaw := readInstallationSecret(t, c, run).Data[topology.CredKeyInstallationTokenSuperseded]
+	if err := json.Unmarshal(supersededRaw, &superseded); err != nil {
+		t.Fatalf("superseded entries = %s: %v", supersededRaw, err)
+	}
+	if len(superseded) != 2 {
+		t.Fatalf("superseded = %+v, want the retired entry plus the still-valid carry-over", superseded)
+	}
+	if got := superseded[0]; got.Token != "live-write" || got.ReadToken != "live-read" ||
+		!got.ExpiresAt.Equal(now.Add(10*time.Minute)) || !got.ReadExpiresAt.Equal(now.Add(6*time.Minute)) {
+		t.Fatalf("retired entry = %+v, want both profiles with their own expiries", got)
+	}
+	tokens := map[string]bool{}
+	for _, entry := range superseded {
+		tokens[entry.Token] = true
+		tokens[entry.ReadToken] = true
+	}
+	if !tokens["carry-write"] || !tokens["carry-read"] {
+		t.Fatalf("superseded = %+v, want the still-valid carry-over kept", superseded)
+	}
+	for _, refuse := range []string{"expired-write", "expired-read", "rotated-1", "rotated-2"} {
+		if tokens[refuse] {
+			t.Fatalf("superseded = %+v, must not carry %s", superseded, refuse)
+		}
 	}
 }
 

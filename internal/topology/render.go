@@ -87,10 +87,11 @@ const (
 )
 
 // CredKeyInstallationTokenSuperseded carries, as a JSON array of
-// InstallationTokenEntry, the credentials a legacy App-mode rotation replaced
-// but that GitHub still honors until their expiry. The legacy launcher writes
-// it on rotation and the evidence intake re-scans captured bundles against it;
-// no credential-serving path (broker, askpass helper, observer) reads it.
+// InstallationTokenEntry, the credentials an App-mode rotation replaced but
+// that GitHub still honors until their expiry. Both rotation paths (the secure
+// broker's and the legacy launcher's) write it on rotation and the evidence
+// intake re-scans captured bundles against it; no credential-serving path
+// (broker, askpass helper, observer) reads it.
 const CredKeyInstallationTokenSuperseded = "forge-installation-token-superseded"
 
 // Labels returns the standard label set for one component of one run. The
