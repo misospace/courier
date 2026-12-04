@@ -28,16 +28,18 @@ const (
 )
 
 // rebaseModelGrantWire mirrors Dispatch's per-hand-out rebaseModel transport
-// block (dispatch#1674).
+// block (dispatch#1674). The block also carries semanticConflict, which
+// json.Unmarshal into this struct cannot validate or distinguish, so
+// validateRebaseModelGrant checks it on the decoded field map instead.
 type rebaseModelGrantWire struct {
-	Capability       string          `json:"capability"`
-	Version          int             `json:"version"`
-	SemanticConflict json.RawMessage `json:"semanticConflict,omitempty"`
+	Capability string `json:"capability"`
+	Version    int    `json:"version"`
 }
 
 // validateRebaseModelGrant reports whether a task's raw rebaseModel block is
-// a well-formed version-1 grant. The semanticConflict value must be absent,
-// JSON null, or a JSON object; anything else is malformed denial.
+// a well-formed version-1 grant. Dispatch emits semanticConflict on every
+// authorized block, as JSON null before a conflict is persisted or as an
+// object once it is, so an omitted key is malformed and denies.
 func validateRebaseModelGrant(raw json.RawMessage) bool {
 	if len(raw) == 0 {
 		return false
@@ -49,8 +51,15 @@ func validateRebaseModelGrant(raw json.RawMessage) bool {
 	if grant.Capability != rebaseModelCapabilityName || grant.Version != rebaseModelCapabilityVersion {
 		return false
 	}
-	conflict := bytes.TrimSpace(grant.SemanticConflict)
-	if len(conflict) == 0 || bytes.Equal(conflict, []byte("null")) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false
+	}
+	conflict, ok := fields["semanticConflict"]
+	if !ok {
+		return false
+	}
+	if conflict = bytes.TrimSpace(conflict); bytes.Equal(conflict, []byte("null")) {
 		return true
 	}
 	var object map[string]json.RawMessage
