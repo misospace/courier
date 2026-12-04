@@ -98,13 +98,18 @@ A binding configured as a rebase executor declares the intake contract on
 every `next-task` call:
 
 ```
-GET /api/agents/<agent>/next-task?...&work_scope=rebase-only&work_scope_version=1&capabilities=rebase-executor:1
+GET /api/agents/<agent>/next-task?...&work_scope=rebase-only&work_scope_version=1&capabilities=rebase-executor:1,rebase-model-executor:1
 ```
 
 - `work_scope=rebase-only` — the poll serves only mechanical rebase work.
 - `work_scope_version=1` — the version of the `work_scope` shape.
 - `capabilities=rebase-executor:1` — Courier implements the mechanical rebase
   execution contract (the capability is proof, not a request).
+- `capabilities=rebase-model-executor:1` — Courier implements the
+  model-assisted rebase contract (misospace/dispatch#1674). It rides
+  alongside the mechanical proof, never instead of it, and a denial of this
+  capability never fails rebase negotiation — it only withholds model
+  authorization (see "Model-assisted conflict resolution").
 
 A deployment that has adopted the contract answers with a versioned intake
 acknowledgment on the task:
@@ -116,7 +121,8 @@ acknowledgment on the task:
     "scope": "rebase-only",
     "scopeEnforced": true,
     "capabilities": [
-      { "name": "rebase-executor", "requested": 1, "granted": true }
+      { "name": "rebase-executor", "requested": 1, "granted": true },
+      { "name": "rebase-model-executor", "requested": 1, "granted": true }
     ]
   }
 }
@@ -138,6 +144,11 @@ Fail-closed rules — none of these is ever read as successful negotiation:
   `granted: false` unlocks nothing.
 - **Capability requested at another version**: a `rebase-executor` verdict
   with `requested` other than `1` is a different claim and fails negotiation.
+- **Model-assist verdict**: a `rebase-model-executor` verdict that is absent
+  or `granted: false` — a pre-#1674 Dispatch answers `unknown-capability` —
+  removes model authorization from this poll's offers. Unlike the
+  `rebase-executor` verdict it never fails rebase negotiation: the
+  mechanical-only path stays correct.
 - **Ignored scope**: ordinary work returned to a negotiated rebase-only
   connector is a protocol error, never accepted and never released on the
   item's behalf.
@@ -191,7 +202,8 @@ marks such a binding **rebase-capable**:
 
 or, in the chart, `rebaseCapable: true` on the lane entry (which needs an
 explicit `agentName`). A rebase-capable binding differs from a rebase
-executor in one thing: it declares `capabilities=rebase-executor:1` on every
+executor in one thing: it declares
+`capabilities=rebase-executor:1,rebase-model-executor:1` on every
 `next-task` call **without** `work_scope=rebase-only`. Dispatch (misospace/
 dispatch#1532) reads the capability as the proof this client can execute a
 mechanical rebase and may hand it REBASE followups, while the unscoped poll
@@ -356,7 +368,7 @@ REBASE work offered to that binding is declined, so the lane looks idle.
 lane can carry several bindings. Use `--dispatch-rebase-executor` with the agent
 identity of the binding.
 
-### Model-assisted conflict resolution (#732)
+### Model-assisted conflict resolution (#732, #924)
 
 Off by default. The operator enables it on the coordinator launcher with
 `--rebase-model-assist` plus `--rebase-model-gateway-url` (the
@@ -369,8 +381,29 @@ fix-pr, resolve-issue, or contribute pod — as up to three environment
 variables: `COURIER_REBASE_MODEL_ASSIST=enabled`,
 `COURIER_MODEL_GATEWAY_URL`, and, when a key Secret is configured, the
 `COURIER_MODEL_GATEWAY_API_KEY` SecretKeyRef. They are emitted only when
-the capability is enabled, because their absence is the meaningful
-fail-closed default. The engine consults the
+the capability is enabled **and** Dispatch granted model assist for this
+run's hand-out (the grant gate below), because their absence is the
+meaningful fail-closed default.
+
+**The grant gate (#924).** The deployment flag arms the capability;
+Dispatch authorizes each run. Rebase polls declare
+`rebase-model-executor:1` (misospace/dispatch#1674), and Dispatch attaches
+a top-level `rebaseModel` block — `{ "capability":
+"rebase-model-executor", "version": 1, "semanticConflict": null | {...} }`
+— only to REBASE hand-outs it authorized: the negotiated capability plus
+the operator model-worker pool plus the linked parent's classification.
+Courier records the grant on the hand-out's durable receipt only when the
+intake acknowledgment granted `rebase-model-executor:1` at the requested
+version **and** this exact offer carried a valid block; the grant is scoped
+to its hand-out generation, and a re-claim at another receipt never
+inherits it. The launch path renders the three variables only when the
+deployment and the grant both arm them. A missing block, a malformed
+block, another capability name or version, or an ungranted or absent
+verdict leaves the run mechanical-only: the resolver is never built and the
+model is never called. An older Dispatch never sends the block, so every
+offer against it stays deterministic.
+
+The engine consults the
 configured coordinator model exactly once per rebase episode for the first
 rejected set the mechanical rules produce; a later conflict round in the
 same episode has already spent that one attempt, and the attempt stops for

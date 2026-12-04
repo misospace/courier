@@ -3,9 +3,11 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/connector"
 	"github.com/misospace/courier/internal/source"
 )
@@ -207,6 +209,25 @@ func (a *Adapter) CIParkLifecycleUnsupported() bool {
 // WorkIdentity implements source.WorkIdentifier.
 func (a *Adapter) WorkIdentity(workItemID string) string {
 	return WorkIdentity(workItemID)
+}
+
+// RebaseModelGranted reports whether the run's durable Dispatch receipt
+// carries the validated per-hand-out rebaseModel grant (#924). It reads the
+// claim-written status receipt alone — never the spec-editable source context —
+// and fails closed.
+func (a *Adapter) RebaseModelGranted(run *courierv1alpha1.CoderRun) bool {
+	if run == nil {
+		return false
+	}
+	raw := run.Status.SourceReceipt
+	if raw == "" {
+		return false
+	}
+	var receipt dispatchContext
+	if json.Unmarshal([]byte(raw), &receipt) != nil {
+		return false
+	}
+	return receipt.RebaseModel
 }
 
 func (a *Adapter) Discover(ctx context.Context) ([]source.WorkItem, error) {

@@ -77,7 +77,10 @@ type Task struct {
 	// tasks, which is how an older or unversioned peer fails the ownership
 	// gate closed.
 	Ownership *OwnershipEvidence `json:"ownership,omitempty"`
-	Reasons   []string           `json:"reasons,omitempty"`
+	// RebaseModel is Dispatch's #1674 model-assist transport block, kept raw
+	// so absent and malformed stay distinguishable and both read as denial.
+	RebaseModel json.RawMessage `json:"rebaseModel,omitempty"`
+	Reasons     []string        `json:"reasons,omitempty"`
 }
 
 // PRFixItem identifies one generation of a queued PR followup. FixType is
@@ -532,8 +535,9 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 	// A peer that does not know the capability grants nothing and emits no
 	// ownership block; the gate then declines every followup-pr as
 	// evidence-missing, which is the same fail-closed posture as before
-	// the capability existed. The rebase-executor declaration is prepended
-	// because the rebase-only intake contract requires it.
+	// the capability existed. On rebase polls the rebase-executor declaration
+	// is prepended and the rebase-model-executor declaration appended because
+	// the rebase intake contracts require them.
 	capabilities := prOwnershipEvidenceCapabilityRequest
 	if c.rebaseCapabilityEnabled {
 		// The versioned rebase-only intake declaration rides every next-task
@@ -544,7 +548,7 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 		// parameters (400) or ignores them; either way the response
 		// validation below is what keeps that skew from becoming silent
 		// acceptance.
-		capabilities = rebaseCapabilityRequest + "," + capabilities
+		capabilities = rebaseCapabilityRequest + "," + capabilities + "," + rebaseModelCapabilityRequest
 		queryParts = append(queryParts,
 			workScopeQueryParam+"="+rebaseOnlyScope,
 			workScopeVersionQueryParam+"="+rebaseOnlyScopeVersion)
@@ -553,7 +557,7 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 		// without the rebase-only scope: the capability alone is what makes
 		// this poll eligible for a REBASE hand-out, while the unscoped poll
 		// keeps serving the lane's ordinary work.
-		capabilities = rebaseCapabilityRequest + "," + capabilities
+		capabilities = rebaseCapabilityRequest + "," + capabilities + "," + rebaseModelCapabilityRequest
 	}
 	queryParts = append(queryParts, capabilityQueryParam+"="+capabilities)
 	if query != nil {
@@ -730,6 +734,7 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 		receipt.PRFixID, receipt.Generation = task.PRFixItem.ID, task.PRFixItem.Generation
 		receipt.HandoutToken = task.PRFixItem.HandoutToken
 		receipt.FixType = task.PRFixItem.FixType
+		receipt.RebaseModel = mode == "rebase" && rebaseModelAuthorized(response.Intake, task.RebaseModel)
 		encoded, _ := json.Marshal(receipt)
 		context = string(encoded)
 	}
@@ -744,6 +749,10 @@ type dispatchContext struct {
 	// FixType survives in the durable receipt so a rebase-marked attempt
 	// stays rebase-marked through recovery and settlement (#715).
 	FixType string `json:"fixType,omitempty"`
+	// RebaseModel records that Dispatch granted model-assist resolution for
+	// this exact hand-out (#924); the launch path combines it with local
+	// config, and local config alone never arms the resolver.
+	RebaseModel bool `json:"rebaseModel,omitempty"`
 }
 
 func encodeDispatchContext(existing, token, fixID string, generation int) string {
@@ -753,6 +762,9 @@ func encodeDispatchContext(existing, token, fixID string, generation int) string
 		value.ClaimToken = token
 	}
 	if fixID != "" {
+		// The grant authorizes one hand-out generation: a re-claim at
+		// another receipt never inherits it (#924).
+		value.RebaseModel = value.RebaseModel && value.PRFixID == fixID && value.Generation == generation
 		value.PRFixID, value.Generation = fixID, generation
 	}
 	encoded, _ := json.Marshal(value)
