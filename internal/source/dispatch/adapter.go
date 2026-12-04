@@ -212,16 +212,14 @@ func (a *Adapter) WorkIdentity(workItemID string) string {
 }
 
 // RebaseModelGranted reports whether the run's durable Dispatch receipt
-// carries the validated per-hand-out rebaseModel grant (#924). It reads
-// durable state alone and fails closed.
+// carries the validated per-hand-out rebaseModel grant (#924). It reads the
+// claim-written status receipt alone — never the spec-editable source context —
+// and fails closed.
 func (a *Adapter) RebaseModelGranted(run *courierv1alpha1.CoderRun) bool {
 	if run == nil {
 		return false
 	}
 	raw := run.Status.SourceReceipt
-	if raw == "" {
-		raw = run.Spec.SourceContext
-	}
 	if raw == "" {
 		return false
 	}

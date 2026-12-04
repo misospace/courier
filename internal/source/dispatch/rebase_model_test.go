@@ -325,9 +325,9 @@ func TestAdapterRebaseModelGrantedReadsDurableReceipt(t *testing.T) {
 		want bool
 	}{
 		{"nil-run", nil, false},
-		{"spec-grant", &courierv1alpha1.CoderRun{Spec: courierv1alpha1.CoderRunSpec{SourceContext: grant}}, true},
+		{"spec-only-denies", &courierv1alpha1.CoderRun{Spec: courierv1alpha1.CoderRunSpec{SourceContext: grant}}, false},
 		{"receipt-grant", &courierv1alpha1.CoderRun{Status: courierv1alpha1.CoderRunStatus{SourceReceipt: grant}}, true},
-		{"receipt-overrides-spec", &courierv1alpha1.CoderRun{Spec: courierv1alpha1.CoderRunSpec{SourceContext: grant}, Status: courierv1alpha1.CoderRunStatus{SourceReceipt: denial}}, false},
+		{"receipt-denies-despite-spec-grant", &courierv1alpha1.CoderRun{Spec: courierv1alpha1.CoderRunSpec{SourceContext: grant}, Status: courierv1alpha1.CoderRunStatus{SourceReceipt: denial}}, false},
 		{"garbage-context", &courierv1alpha1.CoderRun{Status: courierv1alpha1.CoderRunStatus{SourceReceipt: "not-json"}}, false},
 		{"empty-both", &courierv1alpha1.CoderRun{}, false},
 		{"receipt-without-field", &courierv1alpha1.CoderRun{Status: courierv1alpha1.CoderRunStatus{SourceReceipt: denial}}, false},
