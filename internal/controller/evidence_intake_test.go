@@ -1997,3 +1997,63 @@ func TestCredentialScannerRegistersInstallationTokenEntries(t *testing.T) {
 		t.Fatal("unparseable superseded installation entries must fail the scan closed")
 	}
 }
+
+// TestSecureRotationSupersededCredentialsAreScrubbed pins #911 end to end:
+// after a secure-path rotation retires a still-live write and read
+// credential, a capture carrying exactly those tokens is withheld, because
+// the rotation registered them under the superseded key the intake reads.
+func TestSecureRotationSupersededCredentialsAreScrubbed(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	run := newIntakeRun("run-911", "default", "uid-911", courierv1alpha1.PhaseFailed)
+	registration, err := secureRegistry().Select(run.Spec.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Status.PublicationPolicy = installationPolicy(run, registration, "acme/widgets", "acme/widgets")
+	minter := &fixedInstallationTokenMinter{token: "issued", expiresAt: now.Add(2 * time.Hour)}
+	control, c := secureControl(t, run)
+	control.Config.InstallationTokenMinter = minter
+	control.Config.Now = func() time.Time { return now }
+	if err := control.ensureCredentialsCopy(context.Background(), run); err != nil {
+		t.Fatalf("launch ensureCredentialsCopy: %v", err)
+	}
+	now = now.Add(2*time.Hour - installationTokenRefreshLead + time.Minute)
+	control.Config.Now = func() time.Time { return now }
+	minter.token = "reissued"
+	minter.expiresAt = now.Add(2 * time.Hour)
+	if err := control.ensureCredentialsCopy(context.Background(), run); err != nil {
+		t.Fatalf("rotation ensureCredentialsCopy: %v", err)
+	}
+	if _, ok := readInstallationSecret(t, c, run).Data[topology.CredKeyInstallationTokenSuperseded]; !ok {
+		t.Fatal("rotation left no superseded key")
+	}
+
+	pod := executor.PodConfig{InstallationGit: &executor.InstallationGitConfig{Owner: "acme", APIEndpoint: "https://api.github.com/", CredentialsSecret: topology.CredentialsSecretName(run.Name)}}
+	i := &EvidenceIntake{Client: c, APIReader: c, Scheme: launcherScheme(t), Key: testKey, Pod: pod}
+
+	const retiredWrite = "issued-1"
+	const retiredRead = "issued-2"
+	content := "pushed with " + retiredWrite + " and fetched via " + retiredRead + "\n"
+	m := sampleIntakeManifest(run, content)
+	req, _ := intakeRequest(t, testKey, run, m, map[string][]byte{"src/a.go": []byte(content)}, testNonce())
+	if rec := doIntake(i, req); rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	secret := getSecret(t, i, evidenceSecretName(run.Name, testNonce()))
+	pm := persistedManifest(t, secret)
+	if pm.Entries[0].Disposition != evidence.DispositionWithheld {
+		t.Fatalf("just-rotated-out token entry disposition = %q, want withheld", pm.Entries[0].Disposition)
+	}
+	if pm.Totals.Withheld != 1 || pm.Totals.Stored != 0 {
+		t.Fatalf("totals = %+v, want withheld 1, stored 0", pm.Totals)
+	}
+	for _, retired := range []string{retiredWrite, retiredRead} {
+		if bytes.Contains(secret.Data[evidenceManifestKey], []byte(retired)) {
+			t.Errorf("persisted manifest still contains rotated-out credential %q", retired)
+		}
+	}
+	if names, _ := readArchive(t, secret.Data[evidenceBundleKey]); len(names) != 0 {
+		t.Errorf("persisted members = %v, want none", names)
+	}
+}

@@ -1259,6 +1259,19 @@ func (s *SecureControl) ensureInstallationTokenCredential(ctx context.Context, r
 	if err != nil {
 		return fmt.Errorf("secure topology: render installation-token credentials: %w", err)
 	}
+	// A superseded installation token stays valid on GitHub until its own
+	// expiry, and the run held it while the previous document was live, so it
+	// must remain recoverable for the evidence intake's re-scan. The intake is
+	// the only reader of this key.
+	if !missing {
+		if superseded := installationSupersededEntries(existing.Data, entries, now); len(superseded) > 0 {
+			raw, err := json.Marshal(superseded)
+			if err != nil {
+				return fmt.Errorf("secure topology: render superseded entries: %w", err)
+			}
+			secret.Data[topology.CredKeyInstallationTokenSuperseded] = raw
+		}
+	}
 	if missing {
 		if err := s.Client.Create(ctx, secret); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
