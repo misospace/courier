@@ -1,5 +1,84 @@
 # Changelog
 
+## [0.1.27](https://github.com/misospace/courier/compare/v0.1.26...v0.1.27) (2026-12-04)
+
+
+### Features
+
+* bound coordinator tool calls and wall clock so lanes cannot stall ([#904](https://github.com/misospace/courier/issues/904)) ([84ade2b](https://github.com/misospace/courier/commit/84ade2b8fdac4d3c65ddef06786e1b214ebc1ddf))
+* **contribute-ui:** authenticated new-contribution form over existing admission ([#878](https://github.com/misospace/courier/issues/878)) ([cd08678](https://github.com/misospace/courier/commit/cd086785d0473f8515e3e8b99dae0cb99983e38b))
+* **contribute-ui:** contribution status/history and published PR drilldown ([#899](https://github.com/misospace/courier/issues/899)) ([ddcaef6](https://github.com/misospace/courier/commit/ddcaef6f8d7d331580acc27bd10843326eec42c4))
+* **deps:** update module github.com/modelcontextprotocol/go-sdk (v1.8.0 → v1.9.0) ([#954](https://github.com/misospace/courier/issues/954)) ([77da049](https://github.com/misospace/courier/commit/77da049064c67b97e99c3b2a0827ff9d52f4a6d0))
+* **dispatch:** gate the rebase model resolver on Dispatch's per-hand-out rebaseModel grant ([#988](https://github.com/misospace/courier/issues/988)) ([08ce68e](https://github.com/misospace/courier/commit/08ce68e6fa53dff179c41f18f1f6ca551c8d2b49))
+* **dispatch:** let the owning lane claim rebase work behind a capability-only declaration ([#913](https://github.com/misospace/courier/issues/913)) ([2777499](https://github.com/misospace/courier/commit/2777499446a1f423ddd54ffcd1da324b3e80f0c7))
+* **executor:** rebase a conflicting PR branch before fix-pr fixes ([#945](https://github.com/misospace/courier/issues/945)) ([24d30a8](https://github.com/misospace/courier/commit/24d30a8e4317b047f29871ca870dbc571656d382))
+* **git-guard:** dedicated per-run guard pod so the coordinator pod's egress refuses the forge ([#923](https://github.com/misospace/courier/issues/923)) ([0a190aa](https://github.com/misospace/courier/commit/0a190aa5227c32dfe4a652b6a05f5c06c5eee930))
+* **github-app:** enforce the run ref and operation on legacy-pod git writes behind a trusted boundary ([#909](https://github.com/misospace/courier/issues/909)) ([f794cfb](https://github.com/misospace/courier/commit/f794cfb4b1ff47822d536d365ce50c389215ccd2))
+* **github-app:** opt-in per-run egress allowlist reducing legacy coordinator blast radius (part of [#908](https://github.com/misospace/courier/issues/908)) ([#916](https://github.com/misospace/courier/issues/916)) ([3d640e6](https://github.com/misospace/courier/commit/3d640e6b01ba38557899e1a20d219a1eeefb8a20))
+* **github-app:** read-scoped installation token for model-facing forge reads ([#912](https://github.com/misospace/courier/issues/912)) ([42dc5e8](https://github.com/misospace/courier/commit/42dc5e8d6afd90a54bb3aa4c75b2a96fb8207a15))
+* **github-app:** refreshable PAT-free credentials for legacy git checkout, push, and rebase ([#897](https://github.com/misospace/courier/issues/897)) ([b1d7112](https://github.com/misospace/courier/commit/b1d711273a5cc0089b2ef492a3fe7bf7f1df3681))
+* **github-app:** repository-scoped installation credentials for trusted broker forge access ([#879](https://github.com/misospace/courier/issues/879)) ([4e7be31](https://github.com/misospace/courier/commit/4e7be31f6225b28878c2f9f9976d1bbc6716029c))
+* **github-app:** trusted model-facing forge read path through the broker ([#872](https://github.com/misospace/courier/issues/872)) ([#895](https://github.com/misospace/courier/issues/895)) ([6d0bf11](https://github.com/misospace/courier/commit/6d0bf11493405fc6e75faba33a52e865046a3567))
+* **harness:** make native delegate briefs self-contained at the coordinator boundary ([#979](https://github.com/misospace/courier/issues/979)) ([4572e86](https://github.com/misospace/courier/commit/4572e86fb3b5625f1dff235a5f33f3bc53e7688c))
+* **operator-ui:** authenticated console shell and independent deployment scaffold ([#832](https://github.com/misospace/courier/issues/832)) ([3f9b859](https://github.com/misospace/courier/commit/3f9b8597988271bb61c976496c3a2f9ba403d27e))
+* **operator-ui:** consume the enriched run-list contract for advanced filters and operational columns ([#975](https://github.com/misospace/courier/issues/975)) ([4b1d975](https://github.com/misospace/courier/commit/4b1d975e5f297037a8230ca8217ff5426d993dab))
+* **operator-ui:** namespace-scoped safe read model for lanes, sources, and runs ([#834](https://github.com/misospace/courier/issues/834)) ([f81b20f](https://github.com/misospace/courier/commit/f81b20fa179befbc5686c33d46c780e6caa98802))
+* **operator-ui:** per-run state page and bounded event timeline ([#826](https://github.com/misospace/courier/issues/826)) ([#907](https://github.com/misospace/courier/issues/907)) ([d81d26a](https://github.com/misospace/courier/commit/d81d26a8162070c3aab1a62301ce80b0a2924231))
+* **operator-ui:** read-only overview of source health, capacity and admission wedges ([#891](https://github.com/misospace/courier/issues/891)) ([39a6a78](https://github.com/misospace/courier/commit/39a6a78b085b80054ed23293444197b0d81f4c10))
+* **operator-ui:** searchable, paginated CoderRun explorer ([#882](https://github.com/misospace/courier/issues/882)) ([1ddb863](https://github.com/misospace/courier/commit/1ddb8638c8930f6c9119f6350938ea2ef955e17d))
+* **operator-ui:** surface derived source-attempt state on the run detail page ([#961](https://github.com/misospace/courier/issues/961)) ([0e4cbbf](https://github.com/misospace/courier/commit/0e4cbbfe5230ea9bdf7848add65d2bf6c32e982c))
+* **readapi:** enrich the CoderRun list projection for operator triage ([#948](https://github.com/misospace/courier/issues/948)) ([6175547](https://github.com/misospace/courier/commit/617554729beffcf31e79dacdde75120a2a5120ce))
+* **readapi:** project terminalDiagnostic.providerResetAt into the run detail ([#949](https://github.com/misospace/courier/issues/949)) ([d1bac5c](https://github.com/misospace/courier/commit/d1bac5c3c5bd2e26a42163a81a6b092aa45e243c))
+* **readapi:** surface configured idle sources as Empty on GET /v1/sources ([#883](https://github.com/misospace/courier/issues/883)) ([f9b35f9](https://github.com/misospace/courier/commit/f9b35f9d996c098ffaceb6e53c4f73d4b1b3ac23))
+* support GitHub App authentication for operator reads ([#868](https://github.com/misospace/courier/issues/868)) ([f83bc16](https://github.com/misospace/courier/commit/f83bc16034962787df3f6c29fb55b4dbfa123fe4))
+
+
+### Bug Fixes
+
+* **broker:** bound the forge-read route to a response budget and classify over-bound reads non-retryable ([#914](https://github.com/misospace/courier/issues/914)) ([d5d4731](https://github.com/misospace/courier/commit/d5d47315dda3ac94cb23a2ecc27be41685e95b3d))
+* **broker:** preserve transient-availability classification in the forge publication path ([#955](https://github.com/misospace/courier/issues/955)) ([f6927bc](https://github.com/misospace/courier/commit/f6927bcc124af980444921f3527c6ca5bdf3e69a))
+* **chart:** fail the render when a console status URL has no manager reads ([#968](https://github.com/misospace/courier/issues/968)) ([52af042](https://github.com/misospace/courier/commit/52af042e1f7e6e42785d1d17ba0c0ef234fa18f6))
+* **console:** never forward the read-API bearer on a redirect ([#962](https://github.com/misospace/courier/issues/962)) ([4a11952](https://github.com/misospace/courier/commit/4a11952633faf4bceccc7bff09dcde1c8c8e61f9))
+* **console:** ship only validatable status links and pin the handler shape gate ([#926](https://github.com/misospace/courier/issues/926)) ([4686320](https://github.com/misospace/courier/commit/46863208c98ac6f9ab20b3deb4c51d2e910ae235))
+* **console:** throttle failed operator-token login attempts per client ([#957](https://github.com/misospace/courier/issues/957)) ([7d20f67](https://github.com/misospace/courier/commit/7d20f67701734ecaad24d4d0e018cec05779a61b))
+* **deps:** update dependency astro (7.4.12 → 7.4.13) ([#864](https://github.com/misospace/courier/issues/864)) ([fe0de25](https://github.com/misospace/courier/commit/fe0de252afb88cd342cf5353f86b508f4aa18328))
+* **deps:** update dependency astro (7.4.13 → 7.4.14) ([#965](https://github.com/misospace/courier/issues/965)) ([7a2a231](https://github.com/misospace/courier/commit/7a2a231c0663bfa49c86790f5e7d01aef631a4ad))
+* **deps:** update kubernetes monorepo (v0.37.2 → v0.37.3) ([#928](https://github.com/misospace/courier/issues/928)) ([39b0bf0](https://github.com/misospace/courier/commit/39b0bf07f8af6741d8823a9e438e52ebe71a9d8c))
+* **devenv:** redirect mise state off the root-owned home the bake leaves ([#859](https://github.com/misospace/courier/issues/859)) ([e46d458](https://github.com/misospace/courier/commit/e46d458a69127999b37b68260c59b7b8a3fa3a60))
+* **github:** route the installation permission warning through the injected logger ([#951](https://github.com/misospace/courier/issues/951)) ([5c49103](https://github.com/misospace/courier/commit/5c49103f62bddd22046aee4a2ab44a15475ad958))
+* honor provider quota reset times across capacity handoffs ([#869](https://github.com/misospace/courier/issues/869)) ([168afef](https://github.com/misospace/courier/commit/168afefc131b291a0eabbe234e50e9fbf0b25e97))
+* **operator-ui:** drop the phase-age sentinel and give Moot its own retry badge ([#977](https://github.com/misospace/courier/issues/977)) ([30c364b](https://github.com/misospace/courier/commit/30c364bce1652b65f80aa1fb318e702afe0c54ff))
+* pin the govulncheck version used by CI ([#857](https://github.com/misospace/courier/issues/857)) ([ff2d9fd](https://github.com/misospace/courier/commit/ff2d9fd5591e6837dc35923a5f6708ec779391fe))
+* prove run ownership before trusting a static-mode credential copy ([#952](https://github.com/misospace/courier/issues/952)) ([953b0f9](https://github.com/misospace/courier/commit/953b0f99c5e310cb95038d9d8350981adfcc2783))
+* **skillcanary:** keep the harness model stall bound on the recording client ([#972](https://github.com/misospace/courier/issues/972)) ([e8e22df](https://github.com/misospace/courier/commit/e8e22df6ec2421e90be17ada15fea36f5e5b8d56)), closes [#921](https://github.com/misospace/courier/issues/921)
+
+
+### Chores
+
+* add LiteLLM review session affinity ([#874](https://github.com/misospace/courier/issues/874)) ([7ec9563](https://github.com/misospace/courier/commit/7ec95637ef413592a9de35eda5a568abfcbf0010))
+* adopt AGPL-3.0-only for Courier ([#936](https://github.com/misospace/courier/issues/936)) ([f02fcbb](https://github.com/misospace/courier/commit/f02fcbb87a0f38906a1be61dd42008385c492d5d))
+* **console:** drop unused resp/page assignments in contribute tests ([#976](https://github.com/misospace/courier/issues/976)) ([d8c70b2](https://github.com/misospace/courier/commit/d8c70b23b0f1f42a6c992d01e9ef627f01feb76a))
+* **container:** update image gcr.io/distroless/static (aafe993 → 8ce6dd8) ([#900](https://github.com/misospace/courier/issues/900)) ([23450d6](https://github.com/misospace/courier/commit/23450d60ab887576f0a5c75d9faa7590732c4fec))
+* **container:** update image golang (205c763 → 5f1b98f) ([#944](https://github.com/misospace/courier/issues/944)) ([b5067a8](https://github.com/misospace/courier/commit/b5067a8b421b2c11fda564df3e3cddab40d05c9c))
+* **container:** update image golang (5e8afd4 → 205c763) ([#867](https://github.com/misospace/courier/issues/867)) ([5ecd11a](https://github.com/misospace/courier/commit/5ecd11ab01b0df7b8585d9ebcc51dda7fe4363a5))
+* **container:** update image golang (5f1b98f → 6c84d96) ([#989](https://github.com/misospace/courier/issues/989)) ([0abcdf3](https://github.com/misospace/courier/commit/0abcdf3522ff8e9bc984846b9df280e738d7a038))
+* **container:** update image node (3fcc460 → 0042e17) ([#938](https://github.com/misospace/courier/issues/938)) ([26f753f](https://github.com/misospace/courier/commit/26f753f5cee6d49ba1937ed4a5296a352831df18))
+* **container:** update image node (5df7998 → 3fcc460) ([#910](https://github.com/misospace/courier/issues/910)) ([b0f64c1](https://github.com/misospace/courier/commit/b0f64c1f79b079488c60deab5443783ff16686bd))
+* **deps:** lock file maintenance ([#903](https://github.com/misospace/courier/issues/903)) ([3da0f32](https://github.com/misospace/courier/commit/3da0f32d1f4aa2862e8451dd9a50969134c2ab56))
+* **deps:** lock file maintenance ([#950](https://github.com/misospace/courier/issues/950)) ([69adfa7](https://github.com/misospace/courier/commit/69adfa7eebadfa31300ff936e8bab55976696013))
+
+
+### Documentation
+
+* codify repository independence from Dispatch ([#925](https://github.com/misospace/courier/issues/925)) ([e35be65](https://github.com/misospace/courier/commit/e35be65490837f84271fdf1696ff7a7f576ebfc3))
+* require concise source comments ([#931](https://github.com/misospace/courier/issues/931)) ([8cf2cba](https://github.com/misospace/courier/commit/8cf2cba384c5dc18e9e31415d2947e45f00fa52d))
+
+
+### Refactors
+
+* **labels:** hold the run-label scheme once and delegate from topology ([#927](https://github.com/misospace/courier/issues/927)) ([21ce027](https://github.com/misospace/courier/commit/21ce027b265b3f16b4476f5524740c8c4d4dea79))
+* **metrics:** serve terminal age and backlog gauges from one scoped CoderRun list ([#856](https://github.com/misospace/courier/issues/856)) ([f9a17bb](https://github.com/misospace/courier/commit/f9a17bbdf2020011b5ab50c3c5971493a3fdffef))
+
 ## [0.1.26](https://github.com/misospace/courier/compare/v0.1.25...v0.1.26) (2026-11-17)
 
 
