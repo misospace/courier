@@ -4519,3 +4519,163 @@ func TestChartOperatorConsoleForgeURL(t *testing.T) {
 		t.Fatalf("default --forge-base-url was injected despite a raw override:\n%s", overridden)
 	}
 }
+
+// TestChartExternalCapacity checks the #981 externalCapacity checks
+// transport: off by default renders no flag, ConfigMap, or mount; one
+// minimax check renders the checks.yaml ConfigMap the manager reads through
+// the --external-capacity-checks-file seam carrying Secret references only,
+// the read-only mount, and the flag; a half-configured check or an empty
+// list fails the render; and an explicit --external-capacity-checks-file arg
+// disables the transport.
+func TestChartExternalCapacity(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// Off by default: no flag, no ConfigMap, no mount.
+	disabled := runHelm(t, chartDir, "template", "courier", ".")
+	for _, unwanted := range []string{
+		"--external-capacity-checks-file",
+		"courier-external-capacity-checks",
+		"/etc/courier/external-capacity",
+	} {
+		if strings.Contains(disabled, unwanted) {
+			t.Fatalf("external-capacity-disabled chart output unexpectedly contains %q", unwanted)
+		}
+	}
+
+	enabled := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
+		"--set", "externalCapacity.checks[0].provider=minimax",
+		"--set", "externalCapacity.checks[0].modelName=general",
+		"--set", "externalCapacity.checks[0].credentialSecretName=courier-minimax",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "externalCapacity.checks[0].blockAtPercent=50",
+		"--set", "externalCapacity.checks[0].baseURL=https://api.minimax.io",
+	)
+	for _, want := range []string{
+		"--external-capacity-checks-file=/etc/courier/external-capacity/checks.yaml",
+		"name: courier-external-capacity-checks",
+		"mountPath: /etc/courier/external-capacity",
+		"checksum/configMaps:",
+	} {
+		if !strings.Contains(enabled, want) {
+			t.Fatalf("external-capacity chart output is missing %q", want)
+		}
+	}
+
+	configMap := findDocument(t, enabled, "kind: ConfigMap", "name: courier-external-capacity-checks")
+	var rendered struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := yaml.Unmarshal([]byte(configMap), &rendered); err != nil {
+		t.Fatalf("parse rendered external-capacity ConfigMap: %v", err)
+	}
+	config, ok := rendered.Data["checks.yaml"]
+	if !ok {
+		t.Fatalf("external-capacity ConfigMap carries no checks.yaml key:\n%s", configMap)
+	}
+	var checksFile struct {
+		Checks []map[string]any `json:"checks"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &checksFile); err != nil {
+		t.Fatalf("parse rendered checks.yaml: %v", err)
+	}
+	if len(checksFile.Checks) != 1 {
+		t.Fatalf("checks.yaml carries %d checks, want 1:\n%s", len(checksFile.Checks), config)
+	}
+	check := checksFile.Checks[0]
+	for key, want := range map[string]string{
+		"capacityID":           "minimax-pool",
+		"provider":             "minimax",
+		"modelName":            "general",
+		"credentialSecretName": "courier-minimax",
+		"credentialSecretKey":  "token",
+		"baseURL":              "https://api.minimax.io",
+	} {
+		if got := fmt.Sprintf("%v", check[key]); got != want {
+			t.Fatalf("checks.yaml %s = %q, want %q:\n%s", key, got, want, config)
+		}
+	}
+	if got := fmt.Sprintf("%v", check["blockAtPercent"]); got != "50" {
+		t.Fatalf("checks.yaml blockAtPercent = %s, want 50:\n%s", got, config)
+	}
+	// Empty optional keys are omitted, never rendered empty.
+	for _, absent := range []string{"resumeAtPercent", "pollIntervalSeconds", "timeoutSeconds"} {
+		if _, ok := check[absent]; ok {
+			t.Fatalf("checks.yaml carries unset optional key %q:\n%s", absent, config)
+		}
+	}
+	// Secret references only: the check's key set is exactly the schema's,
+	// so no field can carry a token value, and the render carries no
+	// bearer-token surface of its own.
+	wantKeys := []string{"capacityID", "provider", "modelName", "credentialSecretName", "credentialSecretKey", "blockAtPercent", "baseURL"}
+	if len(check) != len(wantKeys) {
+		t.Fatalf("checks.yaml check carries %d keys, want the %d schema keys:\n%s", len(check), len(wantKeys), config)
+	}
+	for _, key := range wantKeys {
+		if _, ok := check[key]; !ok {
+			t.Fatalf("checks.yaml check is missing key %q:\n%s", key, config)
+		}
+	}
+	for _, unwanted := range []string{"Bearer ", "Authorization:", "minimax-api-key-value"} {
+		if strings.Contains(enabled, unwanted) {
+			t.Fatalf("external-capacity chart output unexpectedly contains %q", unwanted)
+		}
+	}
+
+	// Enabled with no checks fails the render.
+	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail without externalCapacity.checks, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "externalCapacity.enabled requires at least one entry in externalCapacity.checks") {
+		t.Fatalf("helm template failed without the expected checks message:\n%s", out)
+	}
+
+	// A check missing a credential reference fails the render.
+	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
+		"--set", "externalCapacity.checks[0].provider=minimax",
+		"--set", "externalCapacity.checks[0].modelName=general",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail for a check without credentialSecretName, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "requires each check to set capacityID, provider, modelName, credentialSecretName, and credentialSecretKey") {
+		t.Fatalf("helm template failed without the expected per-check message:\n%s", out)
+	}
+
+	// An explicit --external-capacity-checks-file arg disables the chart
+	// transport: no ConfigMap, no mount, no injected flag, no checksum.
+	overridden := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
+		"--set", "externalCapacity.checks[0].provider=minimax",
+		"--set", "externalCapacity.checks[0].modelName=general",
+		"--set", "externalCapacity.checks[0].credentialSecretName=courier-minimax",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--external-capacity-checks-file=/custom/checks.yaml}",
+	)
+	if !strings.Contains(overridden, "--external-capacity-checks-file=/custom/checks.yaml") {
+		t.Fatalf("explicit --external-capacity-checks-file arg missing from output")
+	}
+	for _, unwanted := range []string{
+		"courier-external-capacity-checks",
+		"/etc/courier/external-capacity",
+		"checksum/configMaps",
+	} {
+		if strings.Contains(overridden, unwanted) {
+			t.Fatalf("explicit file arg did not disable the externalCapacity transport: output contains %q", unwanted)
+		}
+	}
+}

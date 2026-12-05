@@ -837,6 +837,28 @@ controller restarts. A transient rate limit never carries the hint — its
 `Retry-After` belongs to in-process retry policy. Operators may inspect the
 `CapacityRecovery` condition and LaneProfile `capacityCooldown` status.
 
+Opt-in external capacity admission (#981) gates the same capacity identity on a
+provider's *observed* remaining quota rather than a run's exhaustion report.
+`internal/extcap` runs one poller per configured check (checks file rendered by
+the chart, mounted at `--external-capacity-checks-file`; empty file disables the
+whole seam) and answers a bounded posture — available, blocked, or unknown — per
+identity. A reading at or below `blockAtPercent` (default 50) blocks; only a
+reading at or above `resumeAtPercent` (default 60) resumes, so a reading inside
+the band keeps the current decision and an unknown or stale one never resumes.
+Missing, malformed, duplicate-model, out-of-range, or fetch-failed observations
+fail closed. Source discovery, Pending admission, and CI-repair reacquisition
+consult the posture, while already-admitted runs finish untouched; admission
+re-checks freshness rather than reusing an allow that outlived the observation,
+so a restart cannot replay a stale decision. Provider credentials are Secret
+key references resolved per fetch through the direct API reader — never inline
+values — and MiniMax's adapter reads only the subscription-plan remains
+endpoint's validated percentages (the countdown field is known-broken upstream),
+refusing redirects and honoring the business error the endpoint rides on HTTP
+200. The MiniMax provider needs no RBAC change: the manager already reads
+Secrets. Metrics (`courier_external_capacity_*`) and the read API's
+`LaneHealth.externalCapacity` carry only the closed-vocabulary state, reason,
+age, and block duration.
+
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or
 terminating. A source may implement optional `CapacityRecoveryPreparer` and

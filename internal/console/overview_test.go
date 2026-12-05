@@ -34,7 +34,10 @@ const fixtureLanesJSON = `{"apiVersion":"courier.misospace.dev/v1","kind":"LaneH
 	 "configuredConcurrency":2,"admitted":0,"reserved":1,"pendingOldestSeconds":5400},
 	{"name":"gpu","availability":"Blocked","freshness":"Unknown","notes":["capacity cooldown active"],
 	 "configuredConcurrency":1,"cooldown":{"capacityID":"pool-a","reason":"provider quota exhausted","exhaustionCount":3,"nextEligibleAt":"2026-11-21T22:00:00Z"},
-	 "suspended":true}]}}`
+	 "suspended":true},
+	{"name":"minimax","availability":"Blocked","freshness":"Unknown","notes":["external capacity blocked (below-block-threshold)"],
+	 "configuredConcurrency":1,
+	 "externalCapacity":{"state":"blocked","reason":"below-block-threshold","remainingPercent":37.5,"observedAt":"2026-11-21T21:55:00Z","blockedSince":"2026-11-21T21:30:00Z"}}]}}`
 
 const fixtureSourcesJSON = `{"apiVersion":"courier.misospace.dev/v1","kind":"SourceHealthList","payload":{"items":[
 	{"name":"github","availability":"Healthy","freshness":"Fresh","observedAt":"2026-11-21T19:59:40Z","lastSuccessAt":"2026-11-21T19:55:00Z","totalRuns":5,"runsByPhase":{"Running":2}},
@@ -167,6 +170,17 @@ func TestOverviewRendersAllSixFixtureStates(t *testing.T) {
 		t.Fatalf("unsafe-workspace note missing:\n%s", body)
 	}
 
+	// State 7: the externally-blocked lane carries its own tag and the bounded
+	// external-capacity detail (reason, remaining, and the age it began).
+	if !strings.Contains(body, `class="tag">external capacity blocked<`) {
+		t.Fatalf("external-capacity tag missing:\n%s", body)
+	}
+	if !strings.Contains(body, "external capacity blocked: below-block-threshold") ||
+		!strings.Contains(body, "38% remaining") ||
+		!strings.Contains(body, "observed 2026-11-21T21:55:00Z") ||
+		!strings.Contains(body, "held since 2026-11-21T21:30:00Z") {
+		t.Fatalf("external-capacity detail missing:\n%s", body)
+	}
 	// The healthy rows still read Healthy, so the sweep is not "everything
 	// red". The badge class attribute, not the bare word, is the assertion.
 	if !strings.Contains(body, `class="badge badge-healthy">Healthy<`) {
