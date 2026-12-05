@@ -514,12 +514,6 @@
 {{- $args = append $args "--skill-bundles-file=/etc/courier/skill-bundles-config/bundles.yaml" }}
 {{- end }}
 {{- end }}
-{{- /* External capacity checks serialize into a chart ConfigMap mounted into
-  the manager and passed through the --external-capacity-checks-file seam,
-  mirroring the bootstrap-lane-profiles transport: the library's built-in
-  configMaps checksum rolls the manager on a values change, and an explicit
-  --external-capacity-checks-file arg takes precedence. The file carries
-  Secret references only; provider token values never appear in the chart. */}}
 {{- $externalCapacity := .Values.externalCapacity | default (dict) }}
 {{- if $externalCapacity.enabled }}
 {{- $hasExternalCapacityFile := false }}
