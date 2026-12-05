@@ -698,3 +698,71 @@ The cluster canary proves the kubelet's projection and the worker pod's read
 of an asset. The checkout canary proves the chain and the model's use of the
 instruction. Neither one replaces the other.
 
+## External capacity admission (#981)
+
+External capacity admission gates new work on a provider's reported
+remaining quota instead of cluster resources. When enabled, the manager
+polls each configured provider check and, for the capacity identity it
+names, blocks new discovery and admission once the provider reports
+remaining at or below `blockAtPercent`, resuming only once remaining is at
+or above `resumeAtPercent`. Unknown, stale, or invalid observations fail
+closed: the identity stays blocked until a fresh, valid reading says
+otherwise. Runs already admitted finish — the gate stops new work, it never
+cancels live work. An identity with no configured check is unrestricted.
+
+The check's `capacityID` is the effective capacity identity of a lane: its
+`capacityGroup` when set, otherwise its name. Point checks at the
+identities your lanes actually use.
+
+Credentials are Secret references only. The checks file carries
+`credentialSecretName` and `credentialSecretKey` — the name of a Secret in
+the operator's namespace and the entry within it — and never a token value.
+For MiniMax the Secret entry must hold a **subscription-plan** key: the
+provider's `token_plan/remains` endpoint refuses pay-as-you-go keys, so a
+wrong key type shows up as a provider-error posture (blocked), not as
+usable capacity.
+
+```sh
+kubectl -n <operator-namespace> create secret generic courier-minimax \
+  --from-literal=token=<subscription key>
+```
+
+```yaml
+# charts/courier values
+externalCapacity:
+  enabled: true
+  checks:
+    - capacityID: pool-a
+      provider: minimax
+      modelName: general
+      credentialSecretName: courier-minimax
+      credentialSecretKey: token
+      blockAtPercent: 50
+      resumeAtPercent: 60
+```
+
+You never hand-write the checks file: the chart serializes `checks` into the
+`<release>-external-capacity-checks` ConfigMap, mounts it read-only at
+`/etc/courier/external-capacity`, and adds
+`--external-capacity-checks-file=/etc/courier/external-capacity/checks.yaml`
+to the manager. Omitted optional fields take the manager defaults
+(`blockAtPercent: 50`, `resumeAtPercent: 60`, `pollIntervalSeconds: 60`,
+`timeoutSeconds: 10`, `maxAgeSeconds` of twice the poll interval, and the
+provider's default `baseURL`, which must be
+https unless the host is loopback). A values change rolls the manager on a
+normal `helm upgrade`. An explicit `--external-capacity-checks-file` arg
+under `controllers.main.containers.main.args` takes precedence and disables
+this transport.
+
+This is a soft admission reserve, not a hard cross-client spending guarantee.
+An observation is a point-in-time read of the provider's remaining quota, so
+the value moves between the last fetch and the moment a task starts using the
+API: another client can consume the allowance in that window
+(observation-to-use race), and a task Courier already admitted keeps drawing
+down the allowance until it finishes regardless of any later threshold breach
+(in-flight consumption). The block/resume hysteresis band exists so that
+in-flight drawdown does not make an identity flap between admitting and
+pausing. Courier never claims to hold headroom for other clients; it only
+stops taking new work once the provider reports the pool low, and it fails
+closed whenever the reading is missing, stale, or invalid.
+

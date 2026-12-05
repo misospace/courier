@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 // their results in context.
 var pageFuncs = template.FuncMap{
 	"humanDuration":       humanDuration,
+	"formatPercent":       formatPercent,
 	"availabilityClass":   availabilityClass,
 	"availabilityLabel":   availabilityLabel,
 	"freshnessClass":      freshnessClass,
@@ -429,6 +431,16 @@ func humanDuration(seconds *int64) string {
 	default:
 		return fmt.Sprintf("%dd", int64(d.Hours())/24)
 	}
+}
+
+// formatPercent renders an external-capacity remaining percentage rounded to
+// whole percent; a nil value (no fresh reading) renders the em dash, never a
+// zero that could read as an empty pool.
+func formatPercent(percent *float64) string {
+	if percent == nil {
+		return "—"
+	}
+	return fmt.Sprintf("%.0f%%", math.Round(*percent))
 }
 
 // attemptClass maps the read API's attempt vocabulary to a badge class. The

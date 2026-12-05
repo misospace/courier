@@ -93,11 +93,39 @@ type LaneHealth struct {
 	Saturated             bool            `json:"saturated"`
 	Suspended             bool            `json:"suspended"`
 	Cooldown              *CooldownHealth `json:"cooldown,omitempty"`
-	PendingOldestSeconds  *int64          `json:"pendingOldestSeconds,omitempty"`
+	// ExternalCapacity is the manager's live external-provider posture for
+	// this lane's capacity identity (#981). It is process state injected by
+	// the wiring, never cluster state: it is absent when the deployment
+	// configures no check for the identity, and every field inside carries
+	// the extcap closed vocabulary.
+	ExternalCapacity     *ExternalCapacityHealth `json:"externalCapacity,omitempty"`
+	PendingOldestSeconds *int64                  `json:"pendingOldestSeconds,omitempty"`
 	// DerivedFrom documents how the counts above were derived, so a consumer
 	// never mistakes them for a live scheduler view.
 	DerivedFrom string `json:"derivedFrom"`
 }
+
+// ExternalCapacityHealth is the bounded projection of one capacity identity's
+// external observation. State and Reason mirror internal/extcap exactly:
+// State in {available, blocked, unknown}; Reason in {within-threshold,
+// below-block-threshold, never-observed, provider-error, invalid-observation,
+// stale}. RemainingPercent rides only on a fresh verdict; ObservedAt is the
+// last successful fetch; BlockedSince dates the current non-available spell.
+type ExternalCapacityHealth struct {
+	State            string       `json:"state"`
+	Reason           string       `json:"reason"`
+	RemainingPercent *float64     `json:"remainingPercent,omitempty"`
+	ObservedAt       *metav1.Time `json:"observedAt,omitempty"`
+	BlockedSince     *metav1.Time `json:"blockedSince,omitempty"`
+}
+
+// External capacity posture states, mirroring internal/extcap's State
+// vocabulary; a lane is held only by ExternalCapacityAvailable.
+const (
+	ExternalCapacityAvailable = "available"
+	ExternalCapacityBlocked   = "blocked"
+	ExternalCapacityUnknown   = "unknown"
+)
 
 // CooldownHealth projects a lane's active capacity cooldown.
 type CooldownHealth struct {

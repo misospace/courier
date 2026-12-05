@@ -1,0 +1,271 @@
+package extcap
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"sync"
+	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/log"
+)
+
+// ErrInvalid classifies a provider failure as a malformed observation (the
+// response parsed but carried an unexpected model set) rather than a
+// transport/provider failure; Registry maps it to ReasonInvalid.
+var ErrInvalid = errors.New("extcap: invalid provider observation")
+
+// runtimeCheck is one check plus its mutable observation state, guarded by
+// Registry.mu.
+type runtimeCheck struct {
+	cfg      CheckConfig
+	provider Provider
+	now      func() time.Time
+
+	available    bool
+	blockedSince time.Time
+	remaining    float64
+	observedAt   time.Time
+	// lastFailure is the closed-vocabulary reason of the latest fetch
+	// failure; "" means the latest fetch succeeded.
+	lastFailure string
+}
+
+// New builds a Registry: each check is validated/defaulted, then its provider
+// is constructed via opts.NewProvider or the builtin adapter.
+func New(checks []CheckConfig, opts Options) (*Registry, error) {
+	if len(checks) == 0 {
+		return nil, errors.New("extcap: at least one check is required")
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	client := opts.HTTPClient
+	if client == nil {
+		client = NewHTTPClient()
+	}
+	r := &Registry{checks: make([]runtimeCheck, 0, len(checks))}
+	seen := make(map[string]bool, len(checks))
+	for i := range checks {
+		cfg := checks[i]
+		if err := ValidateCheck(&cfg); err != nil {
+			return nil, err
+		}
+		if seen[cfg.CapacityID] {
+			return nil, fmt.Errorf("extcap: duplicate capacityID %q", cfg.CapacityID)
+		}
+		seen[cfg.CapacityID] = true
+		provider, err := buildProvider(cfg, client, opts)
+		if err != nil {
+			return nil, err
+		}
+		r.checks = append(r.checks, runtimeCheck{cfg: cfg, provider: provider, now: now})
+	}
+	return r, nil
+}
+
+func buildProvider(cfg CheckConfig, client *http.Client, opts Options) (Provider, error) {
+	if opts.NewProvider != nil {
+		return opts.NewProvider(cfg, client, opts.LookupToken)
+	}
+	spec, ok := builtinProviders[cfg.ProviderName]
+	if !ok {
+		return nil, fmt.Errorf("check %q: unknown provider %q", cfg.CapacityID, cfg.ProviderName)
+	}
+	return spec.newProvider(cfg, client, opts.LookupToken)
+}
+
+// Posture answers the admission posture for one capacity identity; ok=false
+// means no check is configured and gates treat the identity as unrestricted.
+func (r *Registry) Posture(capacityID string) (Posture, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rc := r.lookupLocked(capacityID)
+	if rc == nil {
+		return Posture{}, false
+	}
+	return r.postureLocked(rc, rc.now()), true
+}
+
+// Snapshots returns one entry per check sorted by capacityID.
+func (r *Registry) Snapshots() []Snapshot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.snapshotsLocked(r.nowLocked()())
+}
+
+// Fetch runs one pass over every check with a per-check timeout context,
+// folds each result, and returns the joined fetch errors; a failure updates
+// state fail-closed and never aborts the pass.
+func (r *Registry) Fetch(ctx context.Context) error {
+	var errs []error
+	for i := range r.checks {
+		if err := r.fetchOne(ctx, &r.checks[i]); err != nil {
+			errs = append(errs, fmt.Errorf("capacity %q: %w", r.checks[i].cfg.CapacityID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Start runs one poller goroutine per check — immediate fetch, then on the
+// poll interval until ctx ends — and blocks until all pollers exit. Fetch
+// failures are logged and never abort the loop.
+func (r *Registry) Start(ctx context.Context) error {
+	var wg sync.WaitGroup
+	for i := range r.checks {
+		wg.Add(1)
+		go func(rc *runtimeCheck) {
+			defer wg.Done()
+			interval := time.Duration(rc.cfg.PollIntervalSeconds) * time.Second
+			for {
+				_ = r.fetchOne(ctx, rc)
+				timer := time.NewTimer(interval)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+		}(&r.checks[i])
+	}
+	wg.Wait()
+	return nil
+}
+
+// NeedLeaderElection reports that the pollers run on every replica, not just
+// the leader: the read API and metrics serve on every replica and must see a
+// live posture, and a provider fetch is a side-effect-free read.
+func (r *Registry) NeedLeaderElection() bool { return false }
+
+func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(rc.cfg.TimeoutSeconds)*time.Second)
+	defer cancel()
+	remaining, err := rc.provider.Remaining(callCtx)
+
+	logger := log.FromContext(ctx)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := rc.now()
+	before := r.postureLocked(rc, now)
+	if err != nil {
+		if errors.Is(err, ErrInvalid) {
+			rc.lastFailure = ReasonInvalid
+		} else {
+			rc.lastFailure = ReasonProviderError
+		}
+		logger.V(1).Info("external capacity fetch failed", "capacityID", rc.cfg.CapacityID, "reason", rc.lastFailure, "error", err)
+	} else {
+		// The fold forgets available across a fetch failure or a stale
+		// gap: releasing a fail-closed identity requires a reading at or
+		// above resumeAtPercent, never a retained bit plus an in-band one.
+		continuous := rc.lastFailure == "" && now.Sub(rc.observedAt) <= stalenessTTL(rc.cfg)
+		decision := rc.available && continuous
+		switch {
+		case remaining <= *rc.cfg.BlockAtPercent:
+			decision = false
+		case remaining >= *rc.cfg.ResumeAtPercent:
+			decision = true
+		}
+		rc.available = decision
+		rc.remaining = remaining
+		rc.observedAt = now
+		rc.lastFailure = ""
+	}
+	after := r.postureLocked(rc, now)
+	if after.State != before.State {
+		logger.Info("external capacity posture changed", "capacityID", rc.cfg.CapacityID, "from", before.State, "to", after.State, "reason", after.Reason)
+	}
+	return err
+}
+
+// postureLocked folds time-dependent staleness into the posture and dates the
+// current non-available hold the first time a real observation finds it held.
+func (r *Registry) postureLocked(rc *runtimeCheck, now time.Time) Posture {
+	p := Posture{
+		State:            StateUnknown,
+		RemainingPercent: rc.remaining,
+		ObservedAt:       rc.observedAt,
+		BlockedSince:     rc.blockedSince,
+	}
+	switch {
+	case rc.lastFailure != "":
+		p.Reason = rc.lastFailure
+	case rc.observedAt.IsZero():
+		p.Reason = ReasonNeverObserved
+	case now.Sub(rc.observedAt) > stalenessTTL(rc.cfg):
+		p.Reason = ReasonStale
+	case rc.available:
+		p.State = StateAvailable
+		p.Reason = ReasonWithinThreshold
+	default:
+		p.State = StateBlocked
+		p.Reason = ReasonBelowBlock
+	}
+	if p.State == StateAvailable {
+		rc.blockedSince = time.Time{}
+		p.BlockedSince = time.Time{}
+	} else if rc.blockedSince.IsZero() && (!rc.observedAt.IsZero() || rc.lastFailure != "") {
+		// Begin the hold the first time a real observation (a reading or a
+		// fetch failure) finds the identity non-available: an identity that
+		// was blocked at startup is dated at its first check. The pristine
+		// never-observed state is never dated — there is no evidence to age.
+		rc.blockedSince = now
+		p.BlockedSince = now
+	}
+	return p
+}
+
+func (r *Registry) snapshotsLocked(now time.Time) []Snapshot {
+	snapshots := make([]Snapshot, 0, len(r.checks))
+	for i := range r.checks {
+		rc := &r.checks[i]
+		snapshots = append(snapshots, Snapshot{
+			CapacityID: rc.cfg.CapacityID,
+			Provider:   rc.cfg.ProviderName,
+			ModelName:  rc.cfg.ModelName,
+			BlockAt:    *rc.cfg.BlockAtPercent,
+			ResumeAt:   *rc.cfg.ResumeAtPercent,
+			Posture:    r.postureLocked(rc, now),
+		})
+	}
+	sort.Slice(snapshots, func(i, j int) bool {
+		return snapshots[i].CapacityID < snapshots[j].CapacityID
+	})
+	return snapshots
+}
+
+// collectSnapshot takes one consistent snapshot with the registry clock, for
+// the metrics collector's age computations.
+func (r *Registry) collectSnapshot() ([]Snapshot, time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.nowLocked()()
+	return r.snapshotsLocked(now), now
+}
+
+func (r *Registry) lookupLocked(capacityID string) *runtimeCheck {
+	for i := range r.checks {
+		if r.checks[i].cfg.CapacityID == capacityID {
+			return &r.checks[i]
+		}
+	}
+	return nil
+}
+
+func (r *Registry) nowLocked() func() time.Time {
+	if len(r.checks) == 0 {
+		return time.Now
+	}
+	return r.checks[0].now
+}
+
+func stalenessTTL(cfg CheckConfig) time.Duration {
+	if cfg.MaxAgeSeconds != 0 {
+		return time.Duration(cfg.MaxAgeSeconds) * time.Second
+	}
+	return StalenessTTLMultiplier * time.Duration(cfg.PollIntervalSeconds) * time.Second
+}
