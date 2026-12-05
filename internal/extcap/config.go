@@ -61,7 +61,8 @@ func ValidateCheck(cfg *CheckConfig) error {
 	if cfg.ProviderName == "" {
 		return fmt.Errorf("%s: provider is required", name)
 	}
-	if cfg.ProviderName != ProviderMiniMax {
+	spec, ok := builtinProviders[cfg.ProviderName]
+	if !ok {
 		return fmt.Errorf("%s: unknown provider %q", name, cfg.ProviderName)
 	}
 	cfg.ModelName = strings.TrimSpace(cfg.ModelName)
@@ -106,7 +107,7 @@ func ValidateCheck(cfg *CheckConfig) error {
 	}
 	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	if cfg.BaseURL == "" {
-		cfg.BaseURL = MiniMaxDefaultBaseURL
+		cfg.BaseURL = spec.defaultBaseURL
 	}
 	if err := validateBaseURL(name, cfg.BaseURL); err != nil {
 		return err

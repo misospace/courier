@@ -107,10 +107,9 @@ type CheckConfig struct {
 	CredentialSecretKey  string `json:"credentialSecretKey" yaml:"credentialSecretKey"`
 }
 
-// Provider names are a closed set for now; new adapters register here.
-const (
-	ProviderMiniMax = "minimax"
-)
+// ProviderMiniMax names the builtin MiniMax adapter; builtin providers
+// resolve through builtinProviders, where a new adapter registers.
+const ProviderMiniMax = "minimax"
 
 // Defaults for a CheckConfig. Block at 50% or below, resume only at 60% or
 // above: an unknown reading inside the band never resumes (#981).
@@ -155,7 +154,7 @@ type Provider interface {
 }
 
 // Options wires a Registry. The zero value uses production defaults except
-// LookupToken, which a minimax check requires.
+// LookupToken, which builtin adapters holding credential references require.
 type Options struct {
 	// Now is the time source, injectable so tests never sleep.
 	Now func() time.Time

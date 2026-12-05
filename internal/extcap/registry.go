@@ -71,15 +71,11 @@ func buildProvider(cfg CheckConfig, client *http.Client, opts Options) (Provider
 	if opts.NewProvider != nil {
 		return opts.NewProvider(cfg, client, opts.LookupToken)
 	}
-	switch cfg.ProviderName {
-	case ProviderMiniMax:
-		if opts.LookupToken == nil {
-			return nil, fmt.Errorf("check %q: provider %q requires Options.LookupToken", cfg.CapacityID, cfg.ProviderName)
-		}
-		return newMiniMaxProvider(cfg, client, opts.LookupToken)
-	default:
+	spec, ok := builtinProviders[cfg.ProviderName]
+	if !ok {
 		return nil, fmt.Errorf("check %q: unknown provider %q", cfg.CapacityID, cfg.ProviderName)
 	}
+	return spec.newProvider(cfg, client, opts.LookupToken)
 }
 
 // Posture answers the admission posture for one capacity identity; ok=false
