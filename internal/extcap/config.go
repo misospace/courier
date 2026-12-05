@@ -68,20 +68,20 @@ func ValidateCheck(cfg *CheckConfig) error {
 	if cfg.ModelName == "" {
 		return fmt.Errorf("%s: modelName is required", name)
 	}
-	if cfg.BlockAtPercent == 0 {
-		cfg.BlockAtPercent = DefaultBlockAtPercent
+	if cfg.BlockAtPercent == nil {
+		cfg.BlockAtPercent = percent(DefaultBlockAtPercent)
 	}
-	if cfg.ResumeAtPercent == 0 {
-		cfg.ResumeAtPercent = DefaultResumeAtPercent
+	if cfg.ResumeAtPercent == nil {
+		cfg.ResumeAtPercent = percent(DefaultResumeAtPercent)
 	}
-	if cfg.BlockAtPercent < 1 || cfg.BlockAtPercent > 100 {
-		return fmt.Errorf("%s: blockAtPercent %v is outside [1,100]", name, cfg.BlockAtPercent)
+	if *cfg.BlockAtPercent < 1 || *cfg.BlockAtPercent > 100 {
+		return fmt.Errorf("%s: blockAtPercent %v is outside [1,100]", name, *cfg.BlockAtPercent)
 	}
-	if cfg.ResumeAtPercent < 1 || cfg.ResumeAtPercent > 100 {
-		return fmt.Errorf("%s: resumeAtPercent %v is outside [1,100]", name, cfg.ResumeAtPercent)
+	if *cfg.ResumeAtPercent < 1 || *cfg.ResumeAtPercent > 100 {
+		return fmt.Errorf("%s: resumeAtPercent %v is outside [1,100]", name, *cfg.ResumeAtPercent)
 	}
-	if cfg.BlockAtPercent > cfg.ResumeAtPercent {
-		return fmt.Errorf("%s: blockAtPercent %v must not exceed resumeAtPercent %v", name, cfg.BlockAtPercent, cfg.ResumeAtPercent)
+	if *cfg.BlockAtPercent > *cfg.ResumeAtPercent {
+		return fmt.Errorf("%s: blockAtPercent %v must not exceed resumeAtPercent %v", name, *cfg.BlockAtPercent, *cfg.ResumeAtPercent)
 	}
 	if cfg.PollIntervalSeconds == 0 {
 		cfg.PollIntervalSeconds = int(DefaultPollInterval / time.Second)
@@ -127,6 +127,8 @@ func ValidateCheck(cfg *CheckConfig) error {
 	}
 	return nil
 }
+
+func percent(v float64) *float64 { return &v }
 
 // validateBaseURL keeps a subscription token off the wire in plaintext: only
 // https origins, or plain http to a loopback host for tests, and never a

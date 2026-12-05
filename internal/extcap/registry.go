@@ -169,9 +169,9 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 		continuous := rc.lastFailure == "" && now.Sub(rc.observedAt) <= stalenessTTL(rc.cfg)
 		decision := rc.available && continuous
 		switch {
-		case remaining <= rc.cfg.BlockAtPercent:
+		case remaining <= *rc.cfg.BlockAtPercent:
 			decision = false
-		case remaining >= rc.cfg.ResumeAtPercent:
+		case remaining >= *rc.cfg.ResumeAtPercent:
 			decision = true
 		}
 		rc.available = decision
@@ -231,8 +231,8 @@ func (r *Registry) snapshotsLocked(now time.Time) []Snapshot {
 			CapacityID: rc.cfg.CapacityID,
 			Provider:   rc.cfg.ProviderName,
 			ModelName:  rc.cfg.ModelName,
-			BlockAt:    rc.cfg.BlockAtPercent,
-			ResumeAt:   rc.cfg.ResumeAtPercent,
+			BlockAt:    *rc.cfg.BlockAtPercent,
+			ResumeAt:   *rc.cfg.ResumeAtPercent,
 			Posture:    r.postureLocked(rc, now),
 		})
 	}

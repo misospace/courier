@@ -542,8 +542,9 @@
 {{- fail (printf "externalCapacity.enabled requires each check to set capacityID, provider, modelName, credentialSecretName, and credentialSecretKey (check %d)" $checkIndex) }}
 {{- end }}
 {{- $entry := dict "capacityID" $check.capacityID "provider" $check.provider "modelName" $check.modelName "credentialSecretName" $check.credentialSecretName "credentialSecretKey" $check.credentialSecretKey }}
-{{- if $check.blockAtPercent }}{{- $_ := set $entry "blockAtPercent" $check.blockAtPercent }}{{- end }}
-{{- if $check.resumeAtPercent }}{{- $_ := set $entry "resumeAtPercent" $check.resumeAtPercent }}{{- end }}
+{{- /* hasKey, not truthiness: an explicit 0 threshold must reach the manager and fail there, never silently default. */}}
+{{- if hasKey $check "blockAtPercent" }}{{- $_ := set $entry "blockAtPercent" $check.blockAtPercent }}{{- end }}
+{{- if hasKey $check "resumeAtPercent" }}{{- $_ := set $entry "resumeAtPercent" $check.resumeAtPercent }}{{- end }}
 {{- if $check.pollIntervalSeconds }}{{- $_ := set $entry "pollIntervalSeconds" $check.pollIntervalSeconds }}{{- end }}
 {{- if $check.timeoutSeconds }}{{- $_ := set $entry "timeoutSeconds" $check.timeoutSeconds }}{{- end }}
 {{- if $check.maxAgeSeconds }}{{- $_ := set $entry "maxAgeSeconds" $check.maxAgeSeconds }}{{- end }}

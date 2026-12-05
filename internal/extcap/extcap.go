@@ -82,11 +82,15 @@ type CheckConfig struct {
 	ProviderName string `json:"provider" yaml:"provider"`
 	// ModelName selects the provider's per-model entry; it is matched
 	// exactly and must resolve to exactly one entry.
-	ModelName           string  `json:"modelName" yaml:"modelName"`
-	BlockAtPercent      float64 `json:"blockAtPercent,omitempty" yaml:"blockAtPercent,omitempty"`
-	ResumeAtPercent     float64 `json:"resumeAtPercent,omitempty" yaml:"resumeAtPercent,omitempty"`
-	PollIntervalSeconds int     `json:"pollIntervalSeconds,omitempty" yaml:"pollIntervalSeconds,omitempty"`
-	TimeoutSeconds      int     `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
+	ModelName string `json:"modelName" yaml:"modelName"`
+	// BlockAtPercent and ResumeAtPercent are pointers so an explicit 0 is
+	// distinguishable from an unset key: unset takes the default, while an
+	// explicit value (0 included) is validated and rejected when outside
+	// [1,100].
+	BlockAtPercent      *float64 `json:"blockAtPercent,omitempty" yaml:"blockAtPercent,omitempty"`
+	ResumeAtPercent     *float64 `json:"resumeAtPercent,omitempty" yaml:"resumeAtPercent,omitempty"`
+	PollIntervalSeconds int      `json:"pollIntervalSeconds,omitempty" yaml:"pollIntervalSeconds,omitempty"`
+	TimeoutSeconds      int      `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
 	// MaxAgeSeconds bounds how old a successful observation may be before
 	// the identity fails closed as stale. Zero defaults to twice the poll
 	// interval (one missed poll tolerated); a set value must be at least the

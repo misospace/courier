@@ -4629,6 +4629,22 @@ func TestChartExternalCapacity(t *testing.T) {
 		}
 	}
 
+	// An explicit zero threshold is passed through for the manager to
+	// reject, never dropped as falsy into a silent default.
+	zeroed := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
+		"--set", "externalCapacity.checks[0].provider=minimax",
+		"--set", "externalCapacity.checks[0].modelName=general",
+		"--set", "externalCapacity.checks[0].credentialSecretName=courier-minimax",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "externalCapacity.checks[0].blockAtPercent=0",
+	)
+	zeroConfigMap := findDocument(t, zeroed, "kind: ConfigMap", "name: courier-external-capacity-checks")
+	if !strings.Contains(zeroConfigMap, "blockAtPercent: 0") {
+		t.Fatalf("explicit blockAtPercent=0 was dropped from the rendered checks:\n%s", zeroConfigMap)
+	}
+
 	// Enabled with no checks fails the render.
 	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
 		"--set", "externalCapacity.enabled=true",

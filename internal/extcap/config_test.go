@@ -23,7 +23,7 @@ func TestParseChecksAppliesDefaults(t *testing.T) {
 		t.Fatalf("len = %d, want 1", len(checks))
 	}
 	got := checks[0]
-	if got.BlockAtPercent != DefaultBlockAtPercent || got.ResumeAtPercent != DefaultResumeAtPercent {
+	if *got.BlockAtPercent != DefaultBlockAtPercent || *got.ResumeAtPercent != DefaultResumeAtPercent {
 		t.Fatalf("thresholds = %v/%v, want %v/%v", got.BlockAtPercent, got.ResumeAtPercent, DefaultBlockAtPercent, DefaultResumeAtPercent)
 	}
 	if got.PollIntervalSeconds != 60 || got.TimeoutSeconds != 10 {
@@ -31,6 +31,41 @@ func TestParseChecksAppliesDefaults(t *testing.T) {
 	}
 	if got.BaseURL != MiniMaxDefaultBaseURL {
 		t.Fatalf("BaseURL = %q, want %q", got.BaseURL, MiniMaxDefaultBaseURL)
+	}
+}
+
+func TestParseChecksPercentExplicitValues(t *testing.T) {
+	const base = `checks:
+  - capacityID: minimax-pool
+    provider: minimax
+    modelName: general
+    credentialSecretName: courier-minimax
+    credentialSecretKey: token
+`
+	for _, tc := range []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"block zero rejected", "    blockAtPercent: 0\n", "blockAtPercent"},
+		{"resume zero rejected", "    resumeAtPercent: 0\n", "resumeAtPercent"},
+		{"explicit null takes default", "    blockAtPercent: null\n    resumeAtPercent: null\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checks, err := ParseChecks([]byte(base + tc.extra))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseChecks error = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseChecks: %v", err)
+			}
+			if *checks[0].BlockAtPercent != DefaultBlockAtPercent || *checks[0].ResumeAtPercent != DefaultResumeAtPercent {
+				t.Fatalf("thresholds = %v/%v, want defaults", *checks[0].BlockAtPercent, *checks[0].ResumeAtPercent)
+			}
+		})
 	}
 }
 
@@ -117,10 +152,12 @@ func TestValidateCheck(t *testing.T) {
 		{"unknown provider", mutate(func(c *CheckConfig) { c.ProviderName = "openai" }), "unknown provider"},
 		{"missing provider", mutate(func(c *CheckConfig) { c.ProviderName = "" }), "provider is required"},
 		{"missing modelName", mutate(func(c *CheckConfig) { c.ModelName = "" }), "modelName is required"},
-		{"block above resume", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = 70, 60 }), "must not exceed"},
-		{"block below range", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = 0.5, 60 }), "blockAtPercent"},
-		{"resume above range", mutate(func(c *CheckConfig) { c.ResumeAtPercent = 101 }), "resumeAtPercent"},
-		{"percent negative", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = -1, 60 }), "blockAtPercent"},
+		{"block above resume", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(70), percent(60) }), "must not exceed"},
+		{"block below range", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(0.5), percent(60) }), "blockAtPercent"},
+		{"resume above range", mutate(func(c *CheckConfig) { c.ResumeAtPercent = percent(101) }), "resumeAtPercent"},
+		{"percent negative", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(-1), percent(60) }), "blockAtPercent"},
+		{"block explicit zero rejected", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(0), percent(60) }), "blockAtPercent"},
+		{"resume explicit zero rejected", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(30), percent(0) }), "resumeAtPercent"},
 		{"interval too small", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = 4 }), "pollIntervalSeconds"},
 		{"interval too large", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = 3601 }), "pollIntervalSeconds"},
 		{"timeout too small", mutate(func(c *CheckConfig) { c.TimeoutSeconds = -1 }), "timeoutSeconds"},

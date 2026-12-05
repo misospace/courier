@@ -385,7 +385,7 @@ func TestNewValidation(t *testing.T) {
 	})
 	t.Run("invalid check is rejected", func(t *testing.T) {
 		cfg := testCheck("pool")
-		cfg.BlockAtPercent, cfg.ResumeAtPercent = 70, 60
+		cfg.BlockAtPercent, cfg.ResumeAtPercent = percent(70), percent(60)
 		if _, err := New([]CheckConfig{cfg}, testOptions(clock, providers)); err == nil || !strings.Contains(err.Error(), "blockAtPercent") {
 			t.Fatalf("New block>resume error = %v", err)
 		}
