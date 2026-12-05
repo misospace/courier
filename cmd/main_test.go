@@ -2513,3 +2513,67 @@ func TestBuildSecureControlPreservesLaneRuntimeImageEmptiness(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveLiteLLMDiscovery(t *testing.T) {
+	tests := []struct {
+		name       string
+		namespaces []string
+		selector   string
+		wantNS     []string
+		wantSel    string
+		wantErr    string
+	}{
+		{name: "unset disables the subsystem"},
+		{
+			name:       "namespaces are trimmed and deduplicated",
+			namespaces: []string{" llm-a ", "llm-a", "", "llm-b"},
+			wantNS:     []string{"llm-a", "llm-b"},
+		},
+		{
+			name:       "selector parses",
+			namespaces: []string{"llm-a"},
+			selector:   "app=litellm,tier in (a,b)",
+			wantNS:     []string{"llm-a"},
+			wantSel:    "app=litellm,tier in (a,b)",
+		},
+		{
+			name:     "a selector without a namespace is refused",
+			selector: "app=litellm",
+			wantErr:  "would never run",
+		},
+		{
+			name:       "an unparsable selector is refused",
+			namespaces: []string{"llm-a"},
+			selector:   "app~x",
+			wantErr:    "invalid --litellm-proxy-selector",
+		},
+		{
+			name:       "an invalid namespace name is refused",
+			namespaces: []string{"LLM_A"},
+			wantErr:    "invalid --litellm-operator-namespace",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			namespaces, selector, err := resolveLiteLLMDiscovery(stringSliceValue(test.namespaces), test.selector)
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("err = %v, want it to contain %q", err, test.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveLiteLLMDiscovery: %v", err)
+			}
+			if !reflect.DeepEqual(namespaces, test.wantNS) {
+				t.Fatalf("namespaces = %v, want %v", namespaces, test.wantNS)
+			}
+			switch {
+			case test.wantSel == "" && selector != nil:
+				t.Fatalf("selector = %v, want nil", selector)
+			case test.wantSel != "" && (selector == nil || selector.String() != test.wantSel):
+				t.Fatalf("selector = %v, want %q", selector, test.wantSel)
+			}
+		})
+	}
+}

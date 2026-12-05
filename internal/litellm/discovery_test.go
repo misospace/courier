@@ -1,0 +1,498 @@
+package litellm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/misospace/courier/internal/connector"
+)
+
+func findSeries(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) (float64, bool) {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, f := range families {
+		if f.GetName() != name {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			match := true
+			for _, lp := range m.GetLabel() {
+				if labels[lp.GetName()] != lp.GetValue() {
+					match = false
+					break
+				}
+			}
+			if match {
+				switch {
+				case m.GetCounter() != nil:
+					return m.GetCounter().GetValue(), true
+				case m.GetGauge() != nil:
+					return m.GetGauge().GetValue(), true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func availabilityCount(t *testing.T, reg *prometheus.Registry, state string) float64 {
+	t.Helper()
+	got, ok := findSeries(t, reg, connector.MetricDiagnosticsTotal, map[string]string{
+		"connector": connectorName, "signal": connector.SignalAvailability, "reason": state,
+	})
+	if !ok {
+		return 0
+	}
+	return got
+}
+
+func capabilityState(t *testing.T, reg *prometheus.Registry) (string, int) {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	states := map[string]int{}
+	for _, f := range families {
+		if f.GetName() != connector.MetricCapabilityInfo {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labelValues := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labelValues[lp.GetName()] = lp.GetValue()
+			}
+			if labelValues["connector"] != connectorName || labelValues["capability"] != connector.CapabilityDiscovery {
+				continue
+			}
+			states[labelValues["state"]]++
+		}
+	}
+	if len(states) != 1 {
+		t.Fatalf("capability states: %v, want exactly one advertised state", states)
+	}
+	for state, count := range states {
+		return state, count
+	}
+	return "", 0
+}
+
+func registerEmitter(t *testing.T) (*prometheus.Registry, *connector.Emitter) {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	emitter := connector.NewEmitter(reg, nil)
+	emitter.RegisterConnector(connectorName, map[string][]string{
+		connector.SignalAvailability: {
+			connector.AvailabilityAvailable,
+			connector.AvailabilityDegraded,
+			connector.AvailabilityUnreachable,
+			connector.AvailabilityUnsupported,
+			connector.AvailabilityUnknown,
+		},
+	})
+	return reg, emitter
+}
+
+func fakeDynamic(objects ...runtime.Object) *dynamicfake.FakeDynamicClient {
+	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		proxyGVR: "LiteLLMProxyList",
+		modelGVR: "LiteLLMModelList",
+	}, objects...)
+}
+
+func proxyObject(namespace, name string, spec map[string]any, ready bool) *unstructured.Unstructured {
+	status := map[string]any{}
+	if ready {
+		status["conditions"] = []any{map[string]any{
+			"type":               "Ready",
+			"status":             "True",
+			"reason":             "Reconciled",
+			"message":            "proxy ready",
+			"lastTransitionTime": "2026-01-01T00:00:00Z",
+		}}
+	}
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": group + "/" + version,
+		"kind":       "LiteLLMProxy",
+		"metadata": map[string]any{
+			"namespace": namespace,
+			"name":      name,
+		},
+		"spec":   map[string]any{},
+		"status": status,
+	}}
+	if spec != nil {
+		obj.Object["spec"] = spec
+	}
+	return obj
+}
+
+func modelObject(namespace, name string, lbls map[string]string, ref, refNS string) *unstructured.Unstructured {
+	metadata := map[string]any{"namespace": namespace, "name": name}
+	if lbls != nil {
+		anyLabels := map[string]any{}
+		for k, v := range lbls {
+			anyLabels[k] = v
+		}
+		metadata["labels"] = anyLabels
+	}
+	spec := map[string]any{
+		"modelName": name,
+		"params":    map[string]any{"model": "openai/gpt-mini"},
+	}
+	if ref != "" {
+		spec["proxyRef"] = ref
+	}
+	if refNS != "" {
+		spec["proxyNamespace"] = refNS
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": group + "/" + version,
+		"kind":       "LiteLLMModel",
+		"metadata":   metadata,
+		"spec":       spec,
+	}}
+}
+
+func selectorSpec(matchLabels map[string]string) map[string]any {
+	anyLabels := map[string]any{}
+	for k, v := range matchLabels {
+		anyLabels[k] = v
+	}
+	return map[string]any{"modelSelector": map[string]any{"matchLabels": anyLabels}}
+}
+
+func sampleContains(samples []string, want string) bool {
+	return strings.Contains(strings.Join(samples, ","), want)
+}
+
+func TestDiscoverBindingClassification(t *testing.T) {
+	dyn := fakeDynamic(
+		// ns a: one adopting proxy and one not-Ready proxy whose selector adopts nothing.
+		proxyObject("a", "adopt", nil, true),
+		proxyObject("a", "stale", selectorSpec(map[string]string{"tier": "none"}), false),
+		// ns g: an overlapping selector pair, giving one single-owner and one ambiguous model.
+		proxyObject("g", "gold", selectorSpec(map[string]string{"tier": "gold"}), true),
+		proxyObject("g", "shard", selectorSpec(map[string]string{"shard": "two"}), true),
+		// models: pinned, default-adopted, selector-matched, ambiguous, dangling.
+		modelObject("a", "pinned", nil, "adopt", ""),
+		modelObject("a", "adopted", nil, "", ""),
+		modelObject("g", "gold-only", map[string]string{"tier": "gold"}, "", ""),
+		modelObject("g", "ambiguous", map[string]string{"tier": "gold", "shard": "two"}, "", ""),
+		modelObject("a", "dangling", nil, "ghost", ""),
+		// ns b: no proxies; a model pinned across namespaces and one dangling there.
+		modelObject("b", "cross-pinned", nil, "adopt", "a"),
+		modelObject("b", "orphan", nil, "adopt", "b"),
+	)
+	reg, emitter := registerEmitter(t)
+	d := &Discovery{Dynamic: dyn, Namespaces: []string{"a", "b", "g"}, Emitter: emitter}
+
+	res := d.Discover(context.Background())
+
+	if got := res.TotalProxies(); got != 4 {
+		t.Errorf("TotalProxies = %d, want 4", got)
+	}
+	if got := res.TotalModels(); got != 7 {
+		t.Errorf("TotalModels = %d, want 7", got)
+	}
+	if got := res.Diagnostics.Ambiguous.Count; got != 1 || !sampleContains(res.Diagnostics.Ambiguous.Samples, "g/ambiguous") {
+		t.Errorf("ambiguous = %d %v, want exactly g/ambiguous", got, res.Diagnostics.Ambiguous.Samples)
+	}
+	if got := res.Diagnostics.Dangling.Count; got != 2 || !sampleContains(res.Diagnostics.Dangling.Samples, "a/dangling") ||
+		!sampleContains(res.Diagnostics.Dangling.Samples, "b/orphan") {
+		t.Errorf("dangling = %d %v, want a/dangling and b/orphan", got, res.Diagnostics.Dangling.Samples)
+	}
+	if got := res.Diagnostics.NotReady.Count; got != 1 || !sampleContains(res.Diagnostics.NotReady.Samples, "a/stale") {
+		t.Errorf("notReady = %d %v, want a/stale", got, res.Diagnostics.NotReady.Samples)
+	}
+	if res.Availability != connector.AvailabilityDegraded {
+		t.Errorf("availability = %q, want degraded", res.Availability)
+	}
+	if res.Capability != connector.CapabilitySupported {
+		t.Errorf("capability = %q, want supported", res.Capability)
+	}
+	if got := availabilityCount(t, reg, connector.AvailabilityDegraded); got != 1 {
+		t.Errorf("availability counter = %v, want 1", got)
+	}
+}
+
+func TestDiscoverAllAdoptingProxyIsSufficient(t *testing.T) {
+	dyn := fakeDynamic(
+		proxyObject("ns", "solo", nil, true),
+		modelObject("ns", "m", nil, "", ""),
+	)
+	d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+	res := d.Discover(context.Background())
+
+	if res.Availability != connector.AvailabilityAvailable {
+		t.Errorf("availability = %q, want available", res.Availability)
+	}
+	if res.Diagnostics.Ambiguous.Count != 0 {
+		t.Errorf("ambiguous = %d, want 0 for one adopting proxy", res.Diagnostics.Ambiguous.Count)
+	}
+}
+
+func TestDiscoverDiagnosticsBounded(t *testing.T) {
+	var objects []runtime.Object
+	objects = append(objects, proxyObject("ns", "gw", nil, true))
+	for i := 0; i < 40; i++ {
+		objects = append(objects, modelObject("ns", fmt.Sprintf("ghost-%02d", i), nil, "missing", ""))
+	}
+	d := &Discovery{Dynamic: fakeDynamic(objects...), Namespaces: []string{"ns"}}
+
+	res := d.Discover(context.Background())
+
+	if res.Diagnostics.Dangling.Count != 40 {
+		t.Errorf("dangling count = %d, want 40", res.Diagnostics.Dangling.Count)
+	}
+	if len(res.Diagnostics.Dangling.Samples) != maxSamples {
+		t.Errorf("dangling samples = %d, want capped at %d", len(res.Diagnostics.Dangling.Samples), maxSamples)
+	}
+}
+
+func TestDiscoverProxySelectorScoped(t *testing.T) {
+	labeled := proxyObject("ns", "managed", nil, true)
+	labeled.SetLabels(map[string]string{"app": "litellm"})
+	dyn := fakeDynamic(
+		labeled,
+		proxyObject("ns", "unmanaged", nil, true),
+		modelObject("ns", "m", nil, "", ""),
+	)
+	d := &Discovery{
+		Dynamic:       dyn,
+		Namespaces:    []string{"ns"},
+		ProxySelector: labels.SelectorFromSet(labels.Set{"app": "litellm"}),
+	}
+
+	res := d.Discover(context.Background())
+
+	if res.TotalProxies() != 1 {
+		t.Fatalf("proxies = %d, want only the labeled proxy", res.TotalProxies())
+	}
+	for _, action := range dyn.Actions() {
+		listAction, ok := action.(k8stesting.ListActionImpl)
+		if !ok {
+			continue
+		}
+		switch listAction.GetResource().Resource {
+		case proxyResource:
+			if got := listAction.ListOptions.LabelSelector; got != "app=litellm" {
+				t.Errorf("proxy list label selector = %q, want app=litellm", got)
+			}
+		case modelResource:
+			if got := listAction.ListOptions.LabelSelector; got != "" {
+				t.Errorf("model list label selector = %q, want empty", got)
+			}
+		}
+		if listAction.GetResource().Resource == proxyResource && listAction.ListOptions.Limit != listPageLimit {
+			t.Errorf("proxy list limit = %d, want %d", listAction.ListOptions.Limit, listPageLimit)
+		}
+	}
+}
+
+func TestDiscoverListErrorClassification(t *testing.T) {
+	forbiddenOnce := func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == "denied" {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Group: group, Resource: action.GetResource().Resource}, "litellm", errors.New("nope"))
+		}
+		return false, nil, nil
+	}
+	for _, tc := range []struct {
+		name       string
+		reactor    k8stesting.ReactionFunc
+		namespaces []string
+		wantAbsent bool
+		wantCap    string
+		wantAvail  string
+		wantCounts map[string]int
+	}{
+		{
+			name: "unmapped kind is absent",
+			reactor: func(k8stesting.Action) (bool, runtime.Object, error) {
+				wrapped := fmt.Errorf("restmapper: %w", &meta.NoKindMatchError{
+					GroupKind:        schema.GroupKind{Group: group, Kind: "LiteLLMProxy"},
+					SearchedVersions: []string{version},
+				})
+				return true, nil, wrapped
+			},
+			namespaces: []string{"a"},
+			wantAbsent: true,
+			wantCap:    connector.CapabilityUnsupported,
+			wantAvail:  connector.AvailabilityUnsupported,
+		},
+		{
+			name: "unserved collection path is absent",
+			reactor: func(action k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewNotFound(
+					schema.GroupResource{Group: group, Resource: action.GetResource().Resource}, "")
+			},
+			namespaces: []string{"a"},
+			wantAbsent: true,
+			wantCap:    connector.CapabilityUnsupported,
+			wantAvail:  connector.AvailabilityUnsupported,
+		},
+		{
+			name: "every namespace forbidden is unreachable",
+			reactor: func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewForbidden(
+					schema.GroupResource{Group: group, Resource: "litellmproxies"}, "litellm", errors.New("nope"))
+			},
+			namespaces: []string{"a", "b"},
+			wantCap:    connector.CapabilitySupported,
+			wantAvail:  connector.AvailabilityUnreachable,
+			wantCounts: map[string]int{"forbidden": 2},
+		},
+		{
+			name:       "partial forbidden is degraded",
+			reactor:    forbiddenOnce,
+			namespaces: []string{"denied", "open"},
+			wantCap:    connector.CapabilitySupported,
+			wantAvail:  connector.AvailabilityDegraded,
+			wantCounts: map[string]int{"forbidden": 1},
+		},
+		{
+			name: "transport errors keep only a bounded class",
+			reactor: func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("dial tcp 10.0.0.1:6443: connect: connection refused (secret body must not surface)")
+			},
+			namespaces: []string{"a"},
+			wantCap:    connector.CapabilitySupported,
+			wantAvail:  connector.AvailabilityUnreachable,
+			wantCounts: map[string]int{"transport": 2},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dyn := fakeDynamic()
+			if tc.name == "partial forbidden is degraded" {
+				// The open namespace still needs readable content to be otherwise healthy.
+				dyn = fakeDynamic(proxyObject("open", "gw", nil, true), modelObject("open", "m", nil, "", ""))
+			}
+			dyn.PrependReactor("list", "*", tc.reactor)
+			d := &Discovery{Dynamic: dyn, Namespaces: tc.namespaces}
+
+			res := d.Discover(context.Background())
+
+			if res.Diagnostics.CRDsAbsent != tc.wantAbsent {
+				t.Errorf("crdsAbsent = %v, want %v", res.Diagnostics.CRDsAbsent, tc.wantAbsent)
+			}
+			if res.Capability != tc.wantCap {
+				t.Errorf("capability = %q, want %q", res.Capability, tc.wantCap)
+			}
+			if res.Availability != tc.wantAvail {
+				t.Errorf("availability = %q, want %q", res.Availability, tc.wantAvail)
+			}
+			counts := map[string]int{
+				"forbidden": res.Diagnostics.Forbidden.Count,
+				"transport": res.Diagnostics.Transport.Count,
+			}
+			for key, want := range tc.wantCounts {
+				if counts[key] != want {
+					t.Errorf("%s count = %d, want %d", key, counts[key], want)
+				}
+			}
+			for _, sample := range res.Diagnostics.Transport.Samples {
+				if strings.Contains(sample, "connection refused") || strings.Contains(sample, "nope") {
+					t.Errorf("transport sample %q leaks the error body", sample)
+				}
+			}
+		})
+	}
+}
+
+func TestDiscoverEmitterReportsCapabilityAndTransitions(t *testing.T) {
+	reg, emitter := registerEmitter(t)
+	dyn := fakeDynamic(proxyObject("ns", "gw", nil, true), modelObject("ns", "m", nil, "", ""))
+	d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}, Emitter: emitter}
+
+	d.Discover(context.Background())
+
+	if state, _ := capabilityState(t, reg); state != connector.CapabilitySupported {
+		t.Fatalf("capability state = %q, want supported", state)
+	}
+	if got := availabilityCount(t, reg, connector.AvailabilityAvailable); got != 1 {
+		t.Fatalf("available counter = %v, want 1", got)
+	}
+
+	dyn.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(
+			schema.GroupResource{Group: group, Resource: "litellmproxies"}, "litellm", errors.New("nope"))
+	})
+	d.Discover(context.Background())
+
+	if got := availabilityCount(t, reg, connector.AvailabilityUnreachable); got != 1 {
+		t.Errorf("unreachable counter = %v, want 1", got)
+	}
+	if got := availabilityCount(t, reg, connector.AvailabilityAvailable); got != 1 {
+		t.Errorf("available counter = %v after transition, want the pass count preserved", got)
+	}
+
+	dyn2 := fakeDynamic()
+	dyn2.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: group, Kind: "LiteLLMProxy"}}
+	})
+	d.Dynamic = dyn2
+	d.Discover(context.Background())
+
+	if state, count := capabilityState(t, reg); state != connector.CapabilityUnsupported || count != 1 {
+		t.Errorf("capability state = %q (%d series), want a single unsupported series", state, count)
+	}
+	if got := availabilityCount(t, reg, connector.AvailabilityUnsupported); got != 1 {
+		t.Errorf("unsupported counter = %v, want 1", got)
+	}
+}
+
+func TestStartRequiresDynamicClient(t *testing.T) {
+	d := &Discovery{}
+	if err := d.Start(context.Background()); err == nil {
+		t.Fatal("Start without a dynamic client must fail")
+	}
+}
+
+func TestStartRunsPassesUntilContextEnd(t *testing.T) {
+	reg, emitter := registerEmitter(t)
+	dyn := fakeDynamic(proxyObject("ns", "gw", nil, true), modelObject("ns", "m", nil, "", ""))
+	d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}, Emitter: emitter, Interval: 5 * time.Millisecond}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Start(ctx) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if availabilityCount(t, reg, connector.AvailabilityAvailable) >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Start returned %v after ctx cancel, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after ctx cancel")
+	}
+	if got := availabilityCount(t, reg, connector.AvailabilityAvailable); got < 2 {
+		t.Errorf("availability counter = %v, want at least an immediate and a ticked pass", got)
+	}
+}
