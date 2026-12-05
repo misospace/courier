@@ -2548,6 +2548,25 @@ design records the #286 exclusion-overflow outage as the
 motivating case while leaving the overflow *strategy* to #286 and retention to
 #287; #290 owns the source-health semantics and #292 the views this layer feeds.
 
+**Opt-in LiteLLM operator discovery (#958).**
+With `--litellm-operator-namespace` set (repeatable), the manager runs
+in-process passes over the listed namespaces, listing the LiteLLM operator's
+`LiteLLMProxy` and `LiteLLMModel` resources through a dynamic unstructured
+client: no operator types are vendored, and the reads use their own client so
+the cached-client informer boundary is untouched. Each pass classifies bounded
+findings — CRDs absent, Forbidden, ambiguous or dangling proxy bindings,
+proxies not `Ready`, empty inventory — and reports them as the `litellm`
+connector's `discovery` capability state and availability in the connector
+diagnostics vocabulary: absent CRDs are unsupported, refusals unreachable,
+configuration findings degraded, otherwise available. Nothing is retained
+beyond counts and capped name samples, and no finding is a silent fallback.
+Unset flags build and list nothing: the chart renders neither flags nor RBAC,
+so the default deployment is identical to one without the feature. The chart's
+`litellm` values block renders the flags plus a namespaced read-only
+Role/RoleBinding pair per operator namespace for the operator ServiceAccount —
+never cluster-scoped rules. Virtual-key lifecycle, secret binding, and per-run
+credential minting are out of scope; discovery is read-only observation.
+
 **Portable views and alerts (#292).**
 [docs/observability-dashboards-and-alerts.md](./docs/observability-dashboards-and-alerts.md)
 specifies the backend-neutral dashboard information architecture and alert

@@ -531,6 +531,21 @@
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
 {{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
 {{- end }}
+{{- $litellm := .Values.litellm }}
+{{- if $litellm.enabled }}
+{{- if not $litellm.operatorNamespaces }}
+{{- fail "litellm.enabled requires litellm.operatorNamespaces" }}
+{{- end }}
+{{- $hasLitellmProxySelector := false }}
+{{- range $arg := $args }}
+{{- if hasPrefix "--litellm-proxy-selector=" $arg }}{{- $hasLitellmProxySelector = true }}{{- end }}
+{{- end }}
+{{- range $ns := $litellm.operatorNamespaces }}
+{{- $flag := printf "--litellm-operator-namespace=%s" $ns }}
+{{- if not (has $flag $args) }}{{- $args = append $args $flag }}{{- end }}
+{{- end }}
+{{- if and $litellm.proxySelector (not $hasLitellmProxySelector) }}{{- $args = append $args (printf "--litellm-proxy-selector=%s" $litellm.proxySelector) }}{{- end }}
+{{- end }}
 {{- $contributeAPI := .Values.contributeAPI }}
 {{- if $contributeAPI.enabled }}
 {{- if not $contributeAPI.keySecret }}
