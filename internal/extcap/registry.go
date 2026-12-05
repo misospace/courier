@@ -153,7 +153,8 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 	logger := log.FromContext(ctx)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	before := r.postureLocked(rc, rc.now())
+	now := rc.now()
+	before := r.postureLocked(rc, now)
 	if err != nil {
 		if errors.Is(err, ErrInvalid) {
 			rc.lastFailure = ReasonInvalid
@@ -162,7 +163,11 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 		}
 		logger.V(1).Info("external capacity fetch failed", "capacityID", rc.cfg.CapacityID, "reason", rc.lastFailure, "error", err)
 	} else {
-		decision := rc.available
+		// The fold forgets available across a fetch failure or a stale
+		// gap: releasing a fail-closed identity requires a reading at or
+		// above resumeAtPercent, never a retained bit plus an in-band one.
+		continuous := rc.lastFailure == "" && now.Sub(rc.observedAt) <= stalenessTTL(rc.cfg)
+		decision := rc.available && continuous
 		switch {
 		case remaining <= rc.cfg.BlockAtPercent:
 			decision = false
@@ -171,10 +176,10 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 		}
 		rc.available = decision
 		rc.remaining = remaining
-		rc.observedAt = rc.now()
+		rc.observedAt = now
 		rc.lastFailure = ""
 	}
-	after := r.postureLocked(rc, rc.now())
+	after := r.postureLocked(rc, now)
 	if after.State != before.State {
 		logger.Info("external capacity posture changed", "capacityID", rc.cfg.CapacityID, "from", before.State, "to", after.State, "reason", after.Reason)
 	}

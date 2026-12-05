@@ -195,7 +195,10 @@ type Snapshot struct {
 // as unrestricted. Start fetches each check immediately, then on its poll
 // interval, until ctx ends; fetch failures never abort the loop. The folded
 // decision persists across fetches: once non-available, only a fresh
-// observation at or above ResumeAtPercent returns the identity to available.
+// observation at or above ResumeAtPercent returns the identity to available,
+// and a fetch failure or a stale gap likewise drops a retained available
+// decision, so release from fail-closed always requires a reading at or
+// above ResumeAtPercent.
 type Registry struct {
 	checks []runtimeCheck
 	// mu guards every runtimeCheck's observation state.

@@ -194,6 +194,56 @@ func TestFetchFailuresClassify(t *testing.T) {
 	})
 }
 
+// TestFailureOrStalenessForgetsAvailable pins that a fetch failure or a
+// stale gap clears the retained available decision: the first successful
+// in-band reading after fail-closed stays blocked, and only a reading at or
+// above resumeAtPercent releases the identity.
+func TestFailureOrStalenessForgetsAvailable(t *testing.T) {
+	ctx := context.Background()
+	t.Run("fetch failure between polls", func(t *testing.T) {
+		r, _, providers := newTestRegistry(t, "pool")
+		providers["pool"].set(80, nil)
+		if err := r.Fetch(ctx); err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		providers["pool"].set(0, errors.New("transport down"))
+		if err := r.Fetch(ctx); err == nil {
+			t.Fatal("Fetch error = nil, want provider error")
+		}
+		providers["pool"].set(55, nil)
+		if err := r.Fetch(ctx); err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		p, _ := r.Posture("pool")
+		if p.State != StateBlocked || p.Reason != ReasonBelowBlock {
+			t.Fatalf("in-band reading after fetch failure: posture = %s/%s, want blocked/%s", p.State, p.Reason, ReasonBelowBlock)
+		}
+		providers["pool"].set(60, nil)
+		if err := r.Fetch(ctx); err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		if p, _ := r.Posture("pool"); p.State != StateAvailable {
+			t.Fatalf("reading at resumeAt after failure: state = %s, want available", p.State)
+		}
+	})
+	t.Run("stale gap between polls", func(t *testing.T) {
+		r, clock, providers := newTestRegistry(t, "pool")
+		providers["pool"].set(80, nil)
+		if err := r.Fetch(ctx); err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		clock.Advance(StalenessTTLMultiplier*DefaultPollInterval + time.Second)
+		providers["pool"].set(55, nil)
+		if err := r.Fetch(ctx); err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+		p, _ := r.Posture("pool")
+		if p.State != StateBlocked || p.Reason != ReasonBelowBlock {
+			t.Fatalf("in-band reading after stale gap: posture = %s/%s, want blocked/%s", p.State, p.Reason, ReasonBelowBlock)
+		}
+	})
+}
+
 func TestStalenessViaInjectedClock(t *testing.T) {
 	ctx := context.Background()
 	r, clock, providers := newTestRegistry(t, "pool")
