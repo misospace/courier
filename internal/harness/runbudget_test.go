@@ -537,7 +537,7 @@ func TestBudgetHandoffReasonIsStructuredAndBounded(t *testing.T) {
 	if len(doc.Findings) != 1 || !strings.Contains(doc.Findings[0], "b1: integrated as abc1234") {
 		t.Fatalf("findings = %+v, want b1's integration", doc.Findings)
 	}
-	if len(doc.Remaining) != 1 || !strings.Contains(doc.Remaining[0], "b2 "+failedHandoffItemMarker+": review the wiring") {
+	if len(doc.Remaining) != 1 || !strings.Contains(doc.Remaining[0], failedHandoffItemMarker+" b2: review the wiring") {
 		t.Fatalf("remaining = %+v, want b2's unfinished objective marked as ended without result", doc.Remaining)
 	}
 	for _, item := range doc.Remaining {
@@ -547,7 +547,7 @@ func TestBudgetHandoffReasonIsStructuredAndBounded(t *testing.T) {
 	}
 	// The coverage census counts the whole ledger by disposition and marks
 	// nothing omitted when everything rendered (#941).
-	if doc.Coverage != (HandoffCoverage{TotalBriefs: 3, CompletedTotal: 1, RemainingTotal: 1, CancelledTotal: 1, RemainingShown: 1, FindingsShown: 1}) {
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 3, CompletedTotal: 1, RemainingTotal: 1, CancelledTotal: 1, RemainingShown: 1, FindingsShown: 1}) {
 		t.Fatalf("coverage = %+v, want the 3-brief ledger counted by disposition with nothing omitted", doc.Coverage)
 	}
 
@@ -684,7 +684,7 @@ func TestBudgetHandoffCoverageEdgeLedgers(t *testing.T) {
 	}
 
 	empty, _ := parse(t, NewBriefRegistry())
-	if empty.Coverage != (HandoffCoverage{}) || len(empty.Remaining)+len(empty.Findings)+len(empty.Decisions) != 0 {
+	if empty.Coverage != (handoffCoverage{}) || len(empty.Remaining)+len(empty.Findings)+len(empty.Decisions) != 0 {
 		t.Fatalf("empty-ledger handoff = %+v, want the zero census and no lists", empty)
 	}
 
@@ -698,7 +698,7 @@ func TestBudgetHandoffCoverageEdgeLedgers(t *testing.T) {
 		}
 	}
 	doc, _ := parse(t, cancelled)
-	if doc.Coverage != (HandoffCoverage{TotalBriefs: 2, CancelledTotal: 2}) || len(doc.Remaining) != 0 {
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 2, CancelledTotal: 2}) || len(doc.Remaining) != 0 {
 		t.Fatalf("cancelled-ledger handoff = %+v remaining %+v, want two cancelled briefs and no owed work", doc.Coverage, doc.Remaining)
 	}
 
@@ -708,11 +708,28 @@ func TestBudgetHandoffCoverageEdgeLedgers(t *testing.T) {
 	}
 	failed.MarkTerminal("f1")
 	doc, _ = parse(t, failed)
-	if doc.Coverage != (HandoffCoverage{TotalBriefs: 1, RemainingTotal: 1, RemainingShown: 1}) {
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 1, RemainingTotal: 1, RemainingShown: 1}) {
 		t.Fatalf("failed-ledger coverage = %+v, want the terminal brief counted as remaining", doc.Coverage)
 	}
-	if len(doc.Remaining) != 1 || !strings.Contains(doc.Remaining[0], "f1 "+failedHandoffItemMarker) {
-		t.Fatalf("remaining = %+v, want f1 marked ended without result", doc.Remaining)
+	if len(doc.Remaining) != 1 || !strings.HasPrefix(doc.Remaining[0], failedHandoffItemMarker+" f1: ") {
+		t.Fatalf("remaining = %+v, want the marker leading f1", doc.Remaining)
+	}
+
+	// The marker leads ahead of the ID, so even a brief ID at the
+	// maxBriefIDLength cap — which clips everything after it — cannot cost
+	// the ended-without-result disclosure.
+	failedLong := NewBriefRegistry()
+	maxID := strings.Repeat("x", maxBriefIDLength)
+	if _, err := failedLong.Register(Brief{ID: maxID, Role: "coder", Objective: "crashed mid-flight", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	failedLong.MarkTerminal(maxID)
+	doc, _ = parse(t, failedLong)
+	if len(doc.Remaining) != 1 || !strings.HasPrefix(doc.Remaining[0], failedHandoffItemMarker+" "+maxID[:10]) {
+		t.Fatalf("remaining = %+v, want the marker leading a capped ID", doc.Remaining)
+	}
+	if len(doc.Remaining) == 1 && len(doc.Remaining[0]) > maxHandoffItemBytes {
+		t.Fatalf("remaining item is %d bytes, over the per-item bound", len(doc.Remaining[0]))
 	}
 
 	padded := NewBriefRegistry()

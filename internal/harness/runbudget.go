@@ -483,12 +483,13 @@ const (
 )
 
 // failedHandoffItemMarker marks a remaining-work item whose brief ended in
-// failure — terminal with no recorded result (#941). It rides before the
-// objective so byte clipping can only ever cost objective text, never the
-// disclosure that the brief is a known failure rather than work in flight.
+// failure — terminal with no recorded result (#941). It leads the item,
+// ahead of even the brief ID, so the per-item clip can cost the tail (an ID
+// at the 96-byte cap clips what follows it) but never the disclosure that
+// the brief is a known failure rather than work in flight.
 const failedHandoffItemMarker = "[ended without result]"
 
-// HandoffCoverage is the ledger census the handoff always carries (#941):
+// handoffCoverage is the ledger census the handoff always carries (#941):
 // every registered brief counted by disposition — completed, unfinished
 // (still owed, including known failures), cancelled — independently of what
 // fit the byte bound, with how many unfinished and completed entries the
@@ -497,8 +498,10 @@ const failedHandoffItemMarker = "[ended without result]"
 // of bytes can never read as a complete account of the run: omitted
 // unfinished work is disclosed by number even when it cannot be shown by
 // ID. Cancelled briefs are counted apart from unfinished ones: deliberate
-// cancellation is not an owed obligation.
-type HandoffCoverage struct {
+// cancellation is not an owed obligation. Truncated reports omitted owed
+// work or landed findings only; settled-decision context dropped by the
+// bound never sets it, because decisions are context, not obligations.
+type handoffCoverage struct {
 	TotalBriefs      int  `json:"total_briefs"`
 	CompletedTotal   int  `json:"completed_total"`
 	RemainingTotal   int  `json:"remaining_total"`
@@ -521,7 +524,7 @@ type budgetHandoff struct {
 	Limit          int             `json:"limit"`
 	ElapsedSeconds int64           `json:"elapsed_seconds"`
 	GraceTurns     int             `json:"grace_turns_used"`
-	Coverage       HandoffCoverage `json:"coverage"`
+	Coverage       handoffCoverage `json:"coverage"`
 	Remaining      []string        `json:"remaining,omitempty"`
 	Findings       []string        `json:"findings,omitempty"`
 	Decisions      []string        `json:"decisions,omitempty"`
@@ -559,7 +562,7 @@ func (b *runBudgetLedger) handoffReason(graceTurnsUsed int, briefs *BriefRegistr
 	b.mu.Unlock()
 
 	entries := briefs.HandoffEntries()
-	var totals HandoffCoverage
+	var totals handoffCoverage
 	for _, entry := range entries {
 		totals.TotalBriefs++
 		switch {
@@ -605,7 +608,7 @@ func (b *runBudgetLedger) handoffReason(graceTurnsUsed int, briefs *BriefRegistr
 		}
 		item := entry.ID + ": " + entry.Objective
 		if entry.Failed {
-			item = entry.ID + " " + failedHandoffItemMarker + ": " + entry.Objective
+			item = failedHandoffItemMarker + " " + entry.ID + ": " + entry.Objective
 		}
 		shownRemaining++
 		candidate := withCoverage(doc)
