@@ -504,9 +504,14 @@ const failedHandoffItemMarker = "[ended without result]"
 // never read as a complete account of the run: omitted unfinished work is
 // disclosed by number even when it cannot be shown by ID. Cancelled briefs
 // are counted apart from unfinished ones: deliberate cancellation is not an
-// owed obligation. Truncated reports omitted owed work or landed findings
-// only; settled-decision context dropped by the bound never sets it, because
-// decisions are context, not obligations.
+// owed obligation. A recorded result wins over a later tombstone: a brief
+// cancelled after it still recorded a result counts only under
+// results_recorded_total, because the landed result is its meaningful
+// disposition and its finding shows in the list; a tomb is counted as
+// cancelled only when cancellation was the final disposition. Truncated
+// reports omitted owed work or landed findings only; settled-decision context
+// dropped by the bound never sets it, because decisions are context, not
+// obligations.
 type handoffCoverage struct {
 	TotalBriefs          int  `json:"total_briefs"`
 	ResultsRecordedTotal int  `json:"results_recorded_total"`
