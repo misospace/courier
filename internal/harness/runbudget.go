@@ -496,7 +496,10 @@ const failedHandoffItemMarker = "[ended without result]"
 // completed entries the lists actually show and how many the bound omitted.
 // results_recorded_total counts briefs whose model recorded a result
 // summary — the same untrusted claim the transcript carries, never
-// independently validated delivery (#941). The counts are trusted-control
+// independently validated delivery (#941). failed_total is a subset of
+// remaining_total — the owed briefs known to have ended without a result —
+// so a failed brief the bound omitted is still disclosed as a failure, not
+// only as generic owed work. The counts are trusted-control
 // tallies over the whole ledger, so a handoff that ran out of bytes can
 // never read as a complete account of the run: omitted unfinished work is
 // disclosed by number even when it cannot be shown by ID. Cancelled briefs
@@ -508,6 +511,7 @@ type handoffCoverage struct {
 	TotalBriefs          int  `json:"total_briefs"`
 	ResultsRecordedTotal int  `json:"results_recorded_total"`
 	RemainingTotal       int  `json:"remaining_total"`
+	FailedTotal          int  `json:"failed_total"`
 	CancelledTotal       int  `json:"cancelled_total"`
 	RemainingShown       int  `json:"remaining_shown"`
 	FindingsShown        int  `json:"findings_shown"`
@@ -575,6 +579,9 @@ func (b *runBudgetLedger) handoffReason(graceTurnsUsed int, briefs *BriefRegistr
 			totals.CancelledTotal++
 		default:
 			totals.RemainingTotal++
+			if entry.Failed {
+				totals.FailedTotal++
+			}
 		}
 	}
 	// shown carries the per-list counts as items land; every candidate is
@@ -604,22 +611,29 @@ func (b *runBudgetLedger) handoffReason(graceTurnsUsed int, briefs *BriefRegistr
 		Note:           budgetHandoffNote,
 	})
 	// Unfinished work first (#941): owed briefs — in flight or ended in
-	// failure — render before anything that already landed.
-	for _, entry := range entries {
-		if entry.Result != nil || entry.Cancelled {
-			continue
-		}
-		item := entry.ID + ": " + entry.Objective
-		if entry.Failed {
-			item = failedHandoffItemMarker + " " + entry.ID + ": " + entry.Objective
-		}
-		shownRemaining++
-		candidate := withCoverage(doc)
-		candidate.Remaining = append(append([]string(nil), doc.Remaining...), clipBudgetText(item, maxHandoffItemBytes))
-		if fits(candidate) {
-			doc = candidate
-		} else {
-			shownRemaining--
+	// failure — render before anything that already landed. Within the list,
+	// known failures lead, so a byte-bound omission costs in-flight work
+	// before it ever costs a failed brief's disclosure.
+	for pass := 0; pass < 2; pass++ {
+		for _, entry := range entries {
+			if entry.Result != nil || entry.Cancelled {
+				continue
+			}
+			if (pass == 0) != entry.Failed {
+				continue
+			}
+			item := entry.ID + ": " + entry.Objective
+			if entry.Failed {
+				item = failedHandoffItemMarker + " " + entry.ID + ": " + entry.Objective
+			}
+			shownRemaining++
+			candidate := withCoverage(doc)
+			candidate.Remaining = append(append([]string(nil), doc.Remaining...), clipBudgetText(item, maxHandoffItemBytes))
+			if fits(candidate) {
+				doc = candidate
+			} else {
+				shownRemaining--
+			}
 		}
 	}
 	for _, entry := range entries {

@@ -547,7 +547,7 @@ func TestBudgetHandoffReasonIsStructuredAndBounded(t *testing.T) {
 	}
 	// The coverage census counts the whole ledger by disposition and marks
 	// nothing omitted when everything rendered (#941).
-	if doc.Coverage != (handoffCoverage{TotalBriefs: 3, ResultsRecordedTotal: 1, RemainingTotal: 1, CancelledTotal: 1, RemainingShown: 1, FindingsShown: 1}) {
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 3, ResultsRecordedTotal: 1, RemainingTotal: 1, FailedTotal: 1, CancelledTotal: 1, RemainingShown: 1, FindingsShown: 1}) {
 		t.Fatalf("coverage = %+v, want the 3-brief ledger counted by disposition with nothing omitted", doc.Coverage)
 	}
 
@@ -708,7 +708,7 @@ func TestBudgetHandoffCoverageEdgeLedgers(t *testing.T) {
 	}
 	failed.MarkTerminal("f1")
 	doc, _ = parse(t, failed)
-	if doc.Coverage != (handoffCoverage{TotalBriefs: 1, RemainingTotal: 1, RemainingShown: 1}) {
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 1, RemainingTotal: 1, FailedTotal: 1, RemainingShown: 1}) {
 		t.Fatalf("failed-ledger coverage = %+v, want the terminal brief counted as remaining", doc.Coverage)
 	}
 	if len(doc.Remaining) != 1 || !strings.HasPrefix(doc.Remaining[0], failedHandoffItemMarker+" f1: ") {
@@ -730,6 +730,27 @@ func TestBudgetHandoffCoverageEdgeLedgers(t *testing.T) {
 	}
 	if len(doc.Remaining) == 1 && len(doc.Remaining[0]) > maxHandoffItemBytes {
 		t.Fatalf("remaining item is %d bytes, over the per-item bound", len(doc.Remaining[0]))
+	}
+
+	// Known failures lead the remaining list: an in-flight brief
+	// registered earlier cannot push a later failed brief's disclosure to
+	// the tail the byte bound omits first.
+	ordering := NewBriefRegistry()
+	if _, err := ordering.Register(Brief{ID: "live", Role: "coder", Objective: "still in flight", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ordering.Register(Brief{ID: "boom", Role: "coder", Objective: "crashed mid-flight", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	ordering.MarkTerminal("boom")
+	doc, _ = parse(t, ordering)
+	if doc.Coverage.RemainingTotal != 2 || doc.Coverage.FailedTotal != 1 {
+		t.Fatalf("census = %+v, want two owed briefs of which one failed", doc.Coverage)
+	}
+	if len(doc.Remaining) != 2 ||
+		!strings.HasPrefix(doc.Remaining[0], failedHandoffItemMarker+" boom: ") ||
+		!strings.HasPrefix(doc.Remaining[1], "live: ") {
+		t.Fatalf("remaining = %+v, want the failed brief ahead of the in-flight one", doc.Remaining)
 	}
 
 	padded := NewBriefRegistry()
