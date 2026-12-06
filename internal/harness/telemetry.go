@@ -120,7 +120,10 @@ type ModelTelemetry struct {
 	next  ModelRequestSink
 	total int
 
-	probes, work, retries      int
+	probes, work, retries int
+	// completed counts accepted work requests: the native counterpart of
+	// the legacy executor's completed model steps (#960 review).
+	completed                  int
 	reported, missing          int
 	input, output              int64
 	cacheRead, cacheWrite      int64
@@ -207,6 +210,12 @@ type ModelTelemetrySummary struct {
 	// failed attempt. The transport-rejected request a seam turn sent
 	// shares its attempt's index but is not counted here (#738).
 	Retries int
+	// CompletedWorkRequests is the accepted work requests — the work
+	// observations whose stream terminalized without error. Probes, failed
+	// attempts, and transport-rejected requests never count. It is the
+	// native counterpart of the legacy executor's "completed model steps"
+	// and the compact status's modelCalls (#960 review).
+	CompletedWorkRequests int
 	// ByRoleModel splits the tallies per role and gateway-visible model, so a
 	// bound "provider/x" and a bare "x" share one cell (#960), sorted by role
 	// then model. Observations past the cell cap share the synthetic "*" cell.
@@ -267,6 +276,7 @@ func (t *ModelTelemetry) Summary() ModelTelemetrySummary {
 		ProbeRequests:            t.probes,
 		WorkRequests:             t.work,
 		Retries:                  t.retries,
+		CompletedWorkRequests:    t.completed,
 		TotalRequests:            t.total,
 		UsageReported:            t.reported,
 		UsageMissing:             t.missing,
@@ -332,10 +342,14 @@ func (t *ModelTelemetry) tallyRequest(observation RequestObservation) {
 		// The transport-rejected request a seam turn sent shares its
 		// attempt's index but is the transport's fallback, not an in-process
 		// retry of a failed attempt (#738): it counts as a request, never as
-		// a retry.
+		// a retry, and its OK is false by construction, so only accepted
+		// requests complete a model step (#960 review).
 		if observation.Attempt > 0 && !observation.Rejected {
 			t.retries++
 			cell.retries++
+		}
+		if observation.OK {
+			t.completed++
 		}
 	}
 	if observation.Usage != nil {

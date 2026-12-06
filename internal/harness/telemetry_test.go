@@ -53,6 +53,9 @@ func TestModelTelemetryTalliesProbeAndWork(t *testing.T) {
 	if summary.Retries != 1 {
 		t.Fatalf("Retries = %d, want 1 (one work attempt at index 1)", summary.Retries)
 	}
+	if summary.CompletedWorkRequests != 3 {
+		t.Fatalf("CompletedWorkRequests = %d, want 3 (the accepted work requests, probes excluded)", summary.CompletedWorkRequests)
+	}
 
 	coordinator := summary.cell(t, "coordinator", "coordinator")
 	if coordinator.Requests != 3 {
@@ -610,6 +613,9 @@ func TestSessionTallyCountsTheSeamRequestButNotAsARetry(t *testing.T) {
 	}
 	if summary.Retries != 1 {
 		t.Fatalf("summary retries = %d, want 1: only the accepted attempt is an in-process retry; the transport-rejected request is not", summary.Retries)
+	}
+	if summary.CompletedWorkRequests != 1 {
+		t.Fatalf("summary completed work requests = %d, want 1: only the accepted request completes a model step; the failed attempt and the transport-rejected request do not (#960 review)", summary.CompletedWorkRequests)
 	}
 	if len(summary.ByRoleModel) != 1 || summary.ByRoleModel[0].Retries != 1 {
 		t.Fatalf("cell tallies = %+v, want one cell with one retry", summary.ByRoleModel)

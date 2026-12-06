@@ -1018,17 +1018,18 @@ func TestEmitModelTelemetryWithNoReportedUsageOmitsTokenSums(t *testing.T) {
 // TestRunTelemetryFrom pins the #960 compact status projection: a run with no
 // observed request claims nothing; reported spend sums under "reported"; a
 // gateway that never named a spend is explicitly "unknown" with no SpendUSD,
-// never a zero.
+// never a zero. ModelCalls counts completed model turns only: probes, failed
+// retries, and transport-rejected requests stay in the log split, not status.
 func TestRunTelemetryFrom(t *testing.T) {
 	if got := runTelemetryFrom(harness.ModelTelemetrySummary{}); got != nil {
 		t.Fatalf("runTelemetryFrom(zero) = %+v, want nil", got)
 	}
 	reported := runTelemetryFrom(harness.ModelTelemetrySummary{
-		TotalRequests: 4, UsageReported: 3, InputTokens: 100, OutputTokens: 20,
+		TotalRequests: 4, CompletedWorkRequests: 2, UsageReported: 3, InputTokens: 100, OutputTokens: 20,
 		CacheReadTokens: 40, CacheWriteTokens: 2, SpendReported: 2, SpendUnknown: 2, SpendUSD: 0.0125,
 	})
-	if reported == nil || reported.ModelCalls != 4 {
-		t.Fatalf("reported = %+v, want 4 model calls", reported)
+	if reported == nil || reported.ModelCalls != 2 {
+		t.Fatalf("reported = %+v, want 2 completed model calls, not the 4 observed requests", reported)
 	}
 	if reported.Tokens == nil || reported.Tokens.Total != 162 {
 		t.Fatalf("tokens = %+v, want the reported parts summed", reported.Tokens)
@@ -1053,7 +1054,7 @@ func TestRunTelemetryFrom(t *testing.T) {
 func TestTerminationCarriesUsageSummary(t *testing.T) {
 	payload := terminationFor(executor.HarnessResult{Outcome: executor.OutcomeChanges})
 	payload.Summary = runTelemetryFrom(harness.ModelTelemetrySummary{
-		TotalRequests: 1, UsageReported: 1, SpendReported: 1, SpendUSD: 0.5,
+		TotalRequests: 2, CompletedWorkRequests: 1, UsageReported: 1, SpendReported: 1, SpendUSD: 0.5,
 	})
 	raw, err := json.Marshal(payload)
 	if err != nil {

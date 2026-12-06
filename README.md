@@ -212,9 +212,9 @@ never a zero. `status.telemetry.spendState` and `status.telemetry.spendUsd`
 hold these facts, and the read API run detail serves them in a nonsecret
 `usage` block. No credential material crosses that projection.
 
-The fields are additive. An older operator ignores them. Rolling the operator
-back only loses future spend attribution. The capability adds no RBAC rules
-and no manager flags.
+Upgrade, rollback, and RBAC guidance for these fields lives in
+[docs/observability-signals-and-health.md](docs/observability-signals-and-health.md)
+and [docs/native-graduation-runbook.md](docs/native-graduation-runbook.md).
 
 ## Design
 

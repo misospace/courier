@@ -217,6 +217,12 @@ and appears only with `reported`. No metric gained a label, so cardinality
 is unchanged. The read API run detail serves the same facts in a nonsecret
 `usage` block, and no key material crosses that projection.
 
+Migration and rollback need no steps: the fields are additive, an older
+operator ignores them, and spend already recorded on run objects survives an
+operator rollback — only runs that finish afterwards carry no attribution.
+The capability adds no RBAC rules and no manager flags, so chart values and
+RBAC are unchanged. Rollback details live in the native graduation runbook.
+
 ### 3.6 Lifecycle reporting (core)
 
 Reporting state already exists as two conditions —

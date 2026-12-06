@@ -713,15 +713,20 @@ func declare(result executor.HarnessResult, mode courierv1alpha1.Mode, reporter 
 
 // runTelemetryFrom folds the run's harness model-telemetry snapshot into the
 // compact status form (#960). A run that observed no model request yields nil:
-// the handoff claims nothing. Spend is the gateway's own report summed over
-// the requests that carried one; a gateway that never named a spend leaves
-// the run explicitly unknown, never zero. Token totals follow the shared
-// "sum of the reported parts" derivation the status metrics use.
+// the handoff claims nothing. ModelCalls is the run's completed model turns —
+// the same meaning the legacy executor's "completed model steps" carries —
+// so the gate's probes, failed retries, and transport-rejected requests ride
+// the model.telemetry log split, never the status count. Spend is the
+// gateway's own report summed over the requests that carried one; a gateway
+// that never named a spend leaves the run explicitly unknown, never zero.
+// Token totals follow the shared "sum of the reported parts" derivation the
+// status metrics use, and cover every observed request, as spend does: the
+// run's whole billed account, wider than the step count by design.
 func runTelemetryFrom(summary harness.ModelTelemetrySummary) *courierv1alpha1.RunTelemetry {
 	if summary.TotalRequests == 0 {
 		return nil
 	}
-	telemetry := &courierv1alpha1.RunTelemetry{ModelCalls: summary.TotalRequests}
+	telemetry := &courierv1alpha1.RunTelemetry{ModelCalls: summary.CompletedWorkRequests}
 	if summary.UsageReported > 0 {
 		telemetry.Tokens = &courierv1alpha1.TokenUsage{
 			Input:      summary.InputTokens,
