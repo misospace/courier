@@ -36,9 +36,11 @@ import (
 //     through a separately isolated sink, so run telemetry shows an operator
 //     a run approaching its ceiling before it binds. The ledger reports the
 //     run's whole consumption as a snapshot, and handoffReason renders the
-//     structured budget_exhausted handoff — decisions, findings, and
-//     remaining work read from the brief ledger — that the tripped ending
-//     carries as its pre-exit handoff text.
+//     structured budget_exhausted handoff that the tripped ending carries
+//     as its pre-exit handoff text: the brief ledger read in priority
+//     order — unfinished work before completed findings before settled
+//     decisions — with coverage counts over every registered brief so the
+//     byte bound discloses what it omitted (#941).
 //
 // The wiring — the reservation in the tool pump, the step-boundary wall-
 // clock check, the one-shot note injection, the bounded grace, and the
@@ -463,45 +465,84 @@ func (b *runBudgetLedger) consumption() BudgetConsumption {
 	return c
 }
 
-// The budget ending's structured-handoff bounds (#901): the issue requires
-// an exhausted run to end with a structured handoff — decisions, findings,
-// remaining work — never a silent truncation. The renderer reads only the
-// trusted brief ledger, clips each item to maxHandoffItemBytes flattened
-// single-line text, and stops adding items once the whole document exceeds
-// maxHandoffJSONBytes, so the rendered reason stays inside the termination
-// line's 1200-byte reason bound with the trip line and prefix beside.
+// The budget ending's structured-handoff bounds (#901, #941): the issue
+// requires an exhausted run to end with a structured handoff — decisions,
+// findings, remaining work — never a silent truncation. The renderer reads
+// only the trusted brief ledger, counts every registered brief by
+// disposition before rendering any item, and adds items in priority order —
+// unfinished work first, then completed findings, then settled-decision
+// context — checking the whole document against maxHandoffJSONBytes with the
+// coverage metadata already in place, so the coverage counts are reserved
+// bytes rather than bytes added after truncation. The rendered reason stays
+// inside the termination line's 1200-byte reason bound with the trip line
+// and prefix beside.
 const (
 	budgetHandoffPrefix = "budget_exhausted_handoff_v1 "
 	maxHandoffItemBytes = 96
 	maxHandoffJSONBytes = 900
 )
 
-// budgetHandoff is the structured document. Note is a fixed sentence naming
-// the renderer and its limits, never model data; the three lists carry the
-// coordinator's settled decisions, its landed findings (brief outcomes and
-// integration commits), and the registered work that ended unfinished.
-type budgetHandoff struct {
-	Axis           string   `json:"axis"`
-	Count          int      `json:"count"`
-	Limit          int      `json:"limit"`
-	ElapsedSeconds int64    `json:"elapsed_seconds"`
-	GraceTurns     int      `json:"grace_turns_used"`
-	Decisions      []string `json:"decisions,omitempty"`
-	Findings       []string `json:"findings,omitempty"`
-	Remaining      []string `json:"remaining,omitempty"`
-	Note           string   `json:"note"`
+// failedHandoffItemMarker marks a remaining-work item whose brief ended in
+// failure — terminal with no recorded result (#941). It rides before the
+// objective so byte clipping can only ever cost objective text, never the
+// disclosure that the brief is a known failure rather than work in flight.
+const failedHandoffItemMarker = "[ended without result]"
+
+// HandoffCoverage is the ledger census the handoff always carries (#941):
+// every registered brief counted by disposition — completed, unfinished
+// (still owed, including known failures), cancelled — independently of what
+// fit the byte bound, with how many unfinished and completed entries the
+// lists actually show and how many the bound omitted. The counts are
+// trusted-control tallies over the whole ledger, so a handoff that ran out
+// of bytes can never read as a complete account of the run: omitted
+// unfinished work is disclosed by number even when it cannot be shown by
+// ID. Cancelled briefs are counted apart from unfinished ones: deliberate
+// cancellation is not an owed obligation.
+type HandoffCoverage struct {
+	TotalBriefs      int  `json:"total_briefs"`
+	CompletedTotal   int  `json:"completed_total"`
+	RemainingTotal   int  `json:"remaining_total"`
+	CancelledTotal   int  `json:"cancelled_total"`
+	RemainingShown   int  `json:"remaining_shown"`
+	FindingsShown    int  `json:"findings_shown"`
+	OmittedRemaining int  `json:"omitted_remaining"`
+	OmittedFindings  int  `json:"omitted_findings"`
+	Truncated        bool `json:"truncated"`
 }
 
-const budgetHandoffNote = "rendered by trusted control from the run's brief ledger at the budget ending; a declaration is the model's, this is not; briefs beyond the size bound are omitted"
+// budgetHandoff is the structured document. Note is a fixed sentence naming
+// the renderer and its limits, never model data; Coverage carries the whole
+// ledger census; the three lists carry the unfinished work owed, the landed
+// findings (brief outcomes and integration commits), and the coordinator's
+// settled decisions, added in that priority order within the byte bound.
+type budgetHandoff struct {
+	Axis           string          `json:"axis"`
+	Count          int             `json:"count"`
+	Limit          int             `json:"limit"`
+	ElapsedSeconds int64           `json:"elapsed_seconds"`
+	GraceTurns     int             `json:"grace_turns_used"`
+	Coverage       HandoffCoverage `json:"coverage"`
+	Remaining      []string        `json:"remaining,omitempty"`
+	Findings       []string        `json:"findings,omitempty"`
+	Decisions      []string        `json:"decisions,omitempty"`
+	Note           string          `json:"note"`
+}
+
+const budgetHandoffNote = "rendered by trusted control from the run's brief ledger at the budget ending; a declaration is the model's, this is not; the coverage counts hold every registered brief, shown or omitted"
 
 // handoffReason renders the tripped ending's pre-exit handoff text: the
 // fixed trip line the kind has always carried, then the structured handoff
-// document (#901). The trip facts and the brief ledger are trusted-control
-// state; brief result summaries are the same untrusted claims the transcript
-// already carries, and the reason channel is exactly where model data may
-// travel (it never reaches the durable status reason, which stays the
-// code-owned kind label). A marshal failure degrades to the trip line
-// alone — the ending never fails over its handoff rendering.
+// document (#901, #941). The trip facts and the brief ledger are
+// trusted-control state; brief result summaries are the same untrusted
+// claims the transcript already carries and never evidence of completion,
+// and the reason channel is exactly where model data may travel (it never
+// reaches the durable status reason, which stays the code-owned kind
+// label). Every candidate document is measured with its coverage block in
+// place, so the byte bound reserves the disclosure before any item competes
+// for it, and unfinished briefs win that competition: a verbose completed
+// brief can omit other findings but never the ledger's owed work. A marshal
+// failure degrades to the trip line alone — the ending never fails over its
+// handoff rendering.
 func (b *runBudgetLedger) handoffReason(graceTurnsUsed int, briefs *BriefRegistry) string {
 	axis, count, limit := b.tripInfo()
 	line := fmt.Sprintf("coordination budget exhausted: %s %d/%d", axis, count, limit)
@@ -516,38 +557,94 @@ func (b *runBudgetLedger) handoffReason(graceTurnsUsed int, briefs *BriefRegistr
 		elapsed = int64(b.now().Sub(b.started) / time.Second)
 	}
 	b.mu.Unlock()
-	doc := budgetHandoff{
+
+	entries := briefs.HandoffEntries()
+	var totals HandoffCoverage
+	for _, entry := range entries {
+		totals.TotalBriefs++
+		switch {
+		case entry.Result != nil:
+			totals.CompletedTotal++
+		case entry.Cancelled:
+			totals.CancelledTotal++
+		default:
+			totals.RemainingTotal++
+		}
+	}
+	// shown carries the per-list counts as items land; every candidate is
+	// measured with the coverage those counts imply, so the final document
+	// is exactly what the bound was checked against.
+	var shownRemaining, shownFindings int
+	withCoverage := func(doc budgetHandoff) budgetHandoff {
+		cov := totals
+		cov.RemainingShown = shownRemaining
+		cov.FindingsShown = shownFindings
+		cov.OmittedRemaining = totals.RemainingTotal - shownRemaining
+		cov.OmittedFindings = totals.CompletedTotal - shownFindings
+		cov.Truncated = cov.OmittedRemaining > 0 || cov.OmittedFindings > 0
+		doc.Coverage = cov
+		return doc
+	}
+	fits := func(candidate budgetHandoff) bool {
+		raw, err := json.Marshal(candidate)
+		return err == nil && len(raw) <= maxHandoffJSONBytes
+	}
+	doc := withCoverage(budgetHandoff{
 		Axis:           axis,
 		Count:          count,
 		Limit:          limit,
 		ElapsedSeconds: elapsed,
 		GraceTurns:     graceTurnsUsed,
 		Note:           budgetHandoffNote,
+	})
+	// Unfinished work first (#941): owed briefs — in flight or ended in
+	// failure — render before anything that already landed.
+	for _, entry := range entries {
+		if entry.Result != nil || entry.Cancelled {
+			continue
+		}
+		item := entry.ID + ": " + entry.Objective
+		if entry.Failed {
+			item = entry.ID + " " + failedHandoffItemMarker + ": " + entry.Objective
+		}
+		shownRemaining++
+		candidate := withCoverage(doc)
+		candidate.Remaining = append(append([]string(nil), doc.Remaining...), clipBudgetText(item, maxHandoffItemBytes))
+		if fits(candidate) {
+			doc = candidate
+		} else {
+			shownRemaining--
+		}
 	}
-	for _, entry := range briefs.HandoffEntries() {
-		candidate := doc
-		if len(entry.Decisions) > 0 {
-			var clipped []string
-			for _, d := range entry.Decisions {
-				clipped = append(clipped, clipBudgetText(entry.ID+": "+d.Summary+"="+d.Value, maxHandoffItemBytes))
+	for _, entry := range entries {
+		if entry.Result == nil {
+			continue
+		}
+		var finding string
+		if entry.Result.Commit != "" {
+			finding = entry.ID + ": integrated as " + entry.Result.Commit + "; " + entry.Result.Summary
+		} else {
+			finding = entry.ID + ": settled with no committed changes; " + entry.Result.Summary
+		}
+		shownFindings++
+		candidate := withCoverage(doc)
+		candidate.Findings = append(append([]string(nil), doc.Findings...), clipBudgetText(finding, maxHandoffItemBytes))
+		if fits(candidate) {
+			doc = candidate
+		} else {
+			shownFindings--
+		}
+	}
+	// Settled-decision context last: useful within the bound, never worth
+	// an owed brief's place in it.
+	for _, entry := range entries {
+		for _, d := range entry.Decisions {
+			candidate := withCoverage(doc)
+			candidate.Decisions = append(append([]string(nil), doc.Decisions...), clipBudgetText(entry.ID+": "+d.Summary+"="+d.Value, maxHandoffItemBytes))
+			if fits(candidate) {
+				doc = candidate
 			}
-			candidate.Decisions = append(append([]string(nil), doc.Decisions...), clipped...)
 		}
-		if entry.Result != nil {
-			var finding string
-			if entry.Result.Commit != "" {
-				finding = entry.ID + ": integrated as " + entry.Result.Commit + "; " + entry.Result.Summary
-			} else {
-				finding = entry.ID + ": settled with no committed changes; " + entry.Result.Summary
-			}
-			candidate.Findings = append(append([]string(nil), doc.Findings...), clipBudgetText(finding, maxHandoffItemBytes))
-		} else if !entry.Cancelled {
-			candidate.Remaining = append(append([]string(nil), doc.Remaining...), clipBudgetText(entry.ID+": "+entry.Objective, maxHandoffItemBytes))
-		}
-		if raw, err := json.Marshal(candidate); err != nil || len(raw) > maxHandoffJSONBytes {
-			break
-		}
-		doc = candidate
 	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
