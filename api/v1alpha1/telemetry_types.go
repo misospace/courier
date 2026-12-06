@@ -23,6 +23,18 @@ type SubagentTally struct {
 	RuntimeMillis int64  `json:"runtimeMillis,omitempty"`
 }
 
+// SpendState values for RunTelemetry.SpendState (#960). The vocabulary is
+// closed: a run either carries gateway-reported spend or explicitly reports
+// that spend is unknown; gateway silence is never recorded as zero.
+const (
+	// SpendStateReported means the model gateway reported spend for at
+	// least one of the run's requests; SpendUSD sums those reports.
+	SpendStateReported = "reported"
+	// SpendStateUnknown means the run made model requests and the gateway
+	// reported spend for none of them. It is an explicit unknown, not zero.
+	SpendStateUnknown = "unknown"
+)
+
 // RunTelemetry is the compact per-run summary written to CoderRun.status
 // and included in the source lifecycle report (#172). It is deliberately
 // small: it rides the pod termination-message budget (4 KiB) alongside the
@@ -37,4 +49,15 @@ type RunTelemetry struct {
 	Subagents      []SubagentTally `json:"subagents,omitempty"`
 	DurationMillis int64           `json:"durationMillis,omitempty"`
 	Continuations  int             `json:"continuations,omitempty"`
+	// SpendState names the model gateway's spend report for the run:
+	// "reported" or "unknown" (#960). Empty means the run recorded no
+	// gateway telemetry at all, which is not a claim that spend is unknown.
+	SpendState string `json:"spendState,omitempty"`
+	// SpendUSD is the summed gateway-reported spend over the requests whose
+	// gateway named one, present only when SpendState is "reported". It is
+	// the gateway's own accounting, never an estimate, carried as a plain
+	// decimal string (no exponent) so no consumer has to parse a float.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^[0-9]+(\.[0-9]+)?$`
+	SpendUSD string `json:"spendUsd,omitempty"`
 }

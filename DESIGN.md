@@ -2592,8 +2592,27 @@ class and role/model, the reported/missing split, provider-reported token
 sums, the peak prompt size, and the compaction count with before/after
 context sizes. Every provider request the turn's transport sent is
 observed, including the one a `stream_options`-rejected usage-field retry
-forced before it, each with its explicit usage absence. Both events are
+forced before it, each with an explicit usage absence. Both events are
 observability only and carry no credentials and no provider response text.
+
+Run-correlatable gateway usage (#960): both native events also carry the run
+UID and lane beside the run name, and each `model.call` names the
+gateway-visible model half of the binding so a gateway's own usage log joins
+to run identity. The gateway's spend — the `cost` a LiteLLM-style proxy names
+in a usage report — decodes leniently beside the token counts: an unreadable
+or absent price is the same explicit absence as unreported usage, never a
+zero, and the run's role/model table keys on the normalized model id with a
+hard cell cap (overflow folds into one synthetic cell) so the table cannot
+grow without bound. The native terminal handoff gained the same compact
+`summary` the legacy executor carries, so `status.telemetry` records the
+run's request counts, provider-reported tokens, and an explicit
+`spendState`/`spendUsd` pair — `reported` with the gateway's own summed
+prices, or `unknown`; the CRD keeps the decimal as a string so it stays
+float-free. The operator persists it through the existing replace-once path
+and derives token counter deltas from the persisted status diff, so restarts
+and re-reconciles cannot double-count. The read API projects the same facts
+into a nonsecret per-run `usage` block; no key material crosses that
+projection, and no metric gained a label dimension.
 
 ## Custom resources
 

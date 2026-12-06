@@ -3,6 +3,8 @@ package harness
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"sync"
 	"testing"
@@ -14,9 +16,10 @@ import (
 // probe, the sessions, the coordinator) is covered by their own tests. These
 // tests pin the invariants an operator reads from the terminal summary: the
 // request split by class and by role/model cell, the usage outcome, the
-// provider token sums versus the harness estimate, the compaction account,
-// nil-receiver safety, and the chained-sink forwarding the structured-event
-// adapter rides.
+// provider token sums versus the harness estimate, the gateway-spend outcome
+// and the gateway-visible cell identity that correlates it (#960), the bounded
+// cell table, the compaction account, nil-receiver safety, and the chained-sink
+// forwarding the structured-event adapter rides.
 
 func probeObservation(role, model string) RequestObservation {
 	return RequestObservation{Class: RequestProbe, Role: role, Model: model, OK: true}
@@ -51,14 +54,14 @@ func TestModelTelemetryTalliesProbeAndWork(t *testing.T) {
 		t.Fatalf("Retries = %d, want 1 (one work attempt at index 1)", summary.Retries)
 	}
 
-	coordinator := summary.cell(t, "coordinator", "test/coordinator")
+	coordinator := summary.cell(t, "coordinator", "coordinator")
 	if coordinator.Requests != 3 {
 		t.Fatalf("coordinator cell Requests = %d, want 3 (one probe + two work)", coordinator.Requests)
 	}
 	if coordinator.Retries != 1 {
 		t.Fatalf("coordinator cell Retries = %d, want 1", coordinator.Retries)
 	}
-	coder := summary.cell(t, "coder", "test/coder")
+	coder := summary.cell(t, "coder", "coder")
 	if coder.Requests != 2 {
 		t.Fatalf("coder cell Requests = %d, want 2 (one probe + one work)", coder.Requests)
 	}
@@ -96,7 +99,7 @@ func TestModelTelemetrySplitsUsageReportedAndMissing(t *testing.T) {
 	if summary.UsageMissing != 2 {
 		t.Fatalf("UsageMissing = %d, want 2", summary.UsageMissing)
 	}
-	if got := summary.cell(t, "coder", "test/coder").UsageMissing; got != 1 {
+	if got := summary.cell(t, "coder", "coder").UsageMissing; got != 1 {
 		t.Fatalf("coder cell UsageMissing = %d, want 1 (the probe reported no usage)", got)
 	}
 }
@@ -163,6 +166,7 @@ func TestModelTelemetryNilReceiverIsANoOp(t *testing.T) {
 	summary := tally.Summary()
 	if summary.TotalRequests != 0 || summary.ProbeRequests != 0 || summary.WorkRequests != 0 ||
 		summary.UsageReported != 0 || summary.UsageMissing != 0 || summary.InputTokens != 0 ||
+		summary.SpendReported != 0 || summary.SpendUnknown != 0 || summary.SpendUSD != 0 ||
 		summary.Compactions != 0 || summary.CompactionsNetSaved != 0 || len(summary.ByRoleModel) != 0 {
 		t.Fatalf("nil receiver Summary = %+v, want the zero summary", summary)
 	}
@@ -197,20 +201,21 @@ type sinkFunc func(RequestObservation)
 func (f sinkFunc) ModelRequestObserved(observation RequestObservation) { f(observation) }
 
 // TestModelTelemetrySortsByRoleThenModel pins the summary table's stable
-// ordering: by role, then by model, so an operator reading the summary sees a
-// deterministic layout regardless of the order requests arrived.
+// ordering: by role, then by the cell's gateway-visible model, so an operator
+// reading the summary sees a deterministic layout regardless of the order
+// requests arrived.
 func TestModelTelemetrySortsByRoleThenModel(t *testing.T) {
 	tally := NewModelTelemetry(nil)
 	// Insert out of order: coder, then coordinator twice with two models.
 	tally.ModelRequestObserved(probeObservation("coder", "z/coder"))
-	tally.ModelRequestObserved(probeObservation("coordinator", "b/coordinator"))
-	tally.ModelRequestObserved(probeObservation("coordinator", "a/coordinator"))
+	tally.ModelRequestObserved(probeObservation("coordinator", "b/coord-b"))
+	tally.ModelRequestObserved(probeObservation("coordinator", "a/coord-a"))
 
 	summary := tally.Summary()
 	if len(summary.ByRoleModel) != 3 {
 		t.Fatalf("ByRoleModel has %d cells, want 3", len(summary.ByRoleModel))
 	}
-	want := [][2]string{{"coder", "z/coder"}, {"coordinator", "a/coordinator"}, {"coordinator", "b/coordinator"}}
+	want := [][2]string{{"coder", "coder"}, {"coordinator", "coord-a"}, {"coordinator", "coord-b"}}
 	for i, cell := range summary.ByRoleModel {
 		if cell.Role != want[i][0] || cell.Model != want[i][1] {
 			t.Fatalf("ByRoleModel[%d] = %s/%s, want %s/%s", i, cell.Role, cell.Model, want[i][0], want[i][1])
@@ -654,5 +659,108 @@ func TestProbeObservesTheSeamRequestOfARealGateway(t *testing.T) {
 	}
 	if accepted.Usage == nil || accepted.Usage.InputTokens != 50 || accepted.Usage.OutputTokens != 5 {
 		t.Fatalf("accepted retry usage = %+v, want the provider's report", accepted.Usage)
+	}
+}
+
+// --- gateway-reported spend and the bounded cell table (#960) ---------------
+
+// TestModelTelemetrySumsReportedSpendOnly pins the spend account (#960): the
+// sum runs over the requests whose gateway named a price only, and every other
+// observed request — a usage the gateway left unpriced as much as a request
+// that reported no usage — is an explicit unknown, never a free request.
+func TestModelTelemetrySumsReportedSpendOnly(t *testing.T) {
+	tally := NewModelTelemetry(nil)
+	tally.ModelRequestObserved(workObservation("coordinator", "litellm/priced", 0, &Usage{InputTokens: 100, SpendUSD: spendPtr(0.0042)}, 100))
+	tally.ModelRequestObserved(workObservation("coordinator", "litellm/priced", 1, &Usage{InputTokens: 200, SpendUSD: spendPtr(0.0008)}, 200))
+	tally.ModelRequestObserved(workObservation("coordinator", "litellm/unpriced", 0, &Usage{InputTokens: 300}, 300))
+	tally.ModelRequestObserved(workObservation("coordinator", "litellm/silent", 0, nil, 400))
+
+	summary := tally.Summary()
+	if summary.UsageReported != 3 || summary.UsageMissing != 1 {
+		t.Fatalf("usage split = %d/%d, want 3/1", summary.UsageReported, summary.UsageMissing)
+	}
+	if summary.SpendReported != 2 {
+		t.Fatalf("SpendReported = %d, want 2 (the requests whose gateway named a price)", summary.SpendReported)
+	}
+	if summary.SpendUnknown != 2 {
+		t.Fatalf("SpendUnknown = %d, want 2 (the unpriced report and the missing usage)", summary.SpendUnknown)
+	}
+	if math.Abs(summary.SpendUSD-0.005) > 1e-12 {
+		t.Fatalf("SpendUSD = %v, want 0.005 (the two reported prices, nothing else)", summary.SpendUSD)
+	}
+}
+
+// TestModelTelemetryCollapsesProviderPrefixedCells pins the cell identity a
+// gateway's own usage and spend logs read (#960): a bound "litellm/x" and a
+// bare "x" are one cell, so a run that reaches one model under both spellings
+// still reports one row.
+func TestModelTelemetryCollapsesProviderPrefixedCells(t *testing.T) {
+	tally := NewModelTelemetry(nil)
+	tally.ModelRequestObserved(probeObservation("coordinator", "litellm/qwen"))
+	tally.ModelRequestObserved(workObservation("coordinator", "qwen", 0, &Usage{InputTokens: 10, SpendUSD: spendPtr(0.0042)}, 10))
+
+	summary := tally.Summary()
+	if len(summary.ByRoleModel) != 1 {
+		t.Fatalf("cells = %+v, want one cell for the gateway-visible model", summary.ByRoleModel)
+	}
+	cell := summary.cell(t, "coordinator", "qwen")
+	if cell.Requests != 2 {
+		t.Fatalf("cell Requests = %d, want 2 (the prefixed probe and the bare work request)", cell.Requests)
+	}
+}
+
+// TestModelTelemetryFoldsOverflowCellsIntoOneBoundedCell pins the cardinality
+// bound (#960): past the cap, new role/model cells share one synthetic cell so
+// a gateway that answers for whatever id a request carries cannot grow the
+// run's table, while the cells the run already has keep their own attribution.
+func TestModelTelemetryFoldsOverflowCellsIntoOneBoundedCell(t *testing.T) {
+	tally := NewModelTelemetry(nil)
+	const distinct = maxTelemetryRoleModelCells + 6
+	for i := 0; i < distinct; i++ {
+		tally.ModelRequestObserved(probeObservation("coder", fmt.Sprintf("litellm/model-%02d", i)))
+	}
+	// A cell the table already has is not an overflow: it keeps its own row.
+	tally.ModelRequestObserved(probeObservation("coder", "model-00"))
+
+	summary := tally.Summary()
+	if summary.TotalRequests != distinct+1 {
+		t.Fatalf("TotalRequests = %d, want %d", summary.TotalRequests, distinct+1)
+	}
+	if len(summary.ByRoleModel) > maxTelemetryRoleModelCells {
+		t.Fatalf("cells = %d, want the map bounded at %d", len(summary.ByRoleModel), maxTelemetryRoleModelCells)
+	}
+	total := 0
+	for _, cell := range summary.ByRoleModel {
+		total += cell.Requests
+	}
+	if total != distinct+1 {
+		t.Fatalf("cell request total = %d, want every observation to stay in some cell", total)
+	}
+	wantFolded := distinct - (maxTelemetryRoleModelCells - 1)
+	if got := summary.cell(t, "*", "*").Requests; got != wantFolded {
+		t.Fatalf("overflow cell Requests = %d, want %d (every model past the reserved slots)", got, wantFolded)
+	}
+	if got := summary.cell(t, "coder", "model-00").Requests; got != 2 {
+		t.Fatalf("first model's cell Requests = %d, want 2 (a known cell is never overflow)", got)
+	}
+}
+
+// TestModelTelemetrySummaryIsAValue pins that Summary hands out a value: what
+// the caller does to the table it received never changes what the run tallied
+// or what the next Summary reports.
+func TestModelTelemetrySummaryIsAValue(t *testing.T) {
+	tally := NewModelTelemetry(nil)
+	tally.ModelRequestObserved(workObservation("coder", "litellm/coder", 0, &Usage{InputTokens: 10, SpendUSD: spendPtr(0.0042)}, 10))
+
+	summary := tally.Summary()
+	summary.ByRoleModel[0].Requests = 99
+	summary.SpendUSD = 1.0
+
+	again := tally.Summary()
+	if again.ByRoleModel[0].Requests != 1 {
+		t.Fatalf("cell Requests = %d, want the tally untouched by the caller's copy", again.ByRoleModel[0].Requests)
+	}
+	if again.SpendUSD != 0.0042 {
+		t.Fatalf("SpendUSD = %v, want the tally untouched by the caller's copy", again.SpendUSD)
 	}
 }

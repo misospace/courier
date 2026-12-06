@@ -83,6 +83,10 @@ type Usage struct {
 	OutputTokens     int64
 	CacheReadTokens  int64
 	CacheWriteTokens int64
+	// SpendUSD is the gateway-reported spend for the request when the gateway
+	// named one (the LiteLLM proxy reports `usage.cost` on chat responses).
+	// Nil is an explicit unknown, never an invented zero (#960).
+	SpendUSD *float64
 }
 
 // Event is one normalized stream event. Exactly the fields named by Kind are

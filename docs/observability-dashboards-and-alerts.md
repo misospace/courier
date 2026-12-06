@@ -135,11 +135,16 @@ closed `reason` on the skipped and paused series.
 event, carrying `time`, `event`, `run_id`, `repo`, `ref`, `mode`, `brief`,
 `role`, `model`, `status`, and a `detail` object. Event types include
 `run.start`, `run.exit`, `workspace.ready`, `executor.start`,
-`executor.continuation`, `model.call`, `tool.call`, `tool.result`,
+`executor.continuation`, `model.call`, `model.telemetry`, `tool.call`,
+`tool.result`,
 `brief.start`, `brief.complete`, `phase.transition`, `capability.status`,
 `outcome.declared`, `outcome.comment`, `linkage.read.failed`, `run.summary`,
 `workspace.bootstrap`, and
-`evidence.capture`. Log verbosity is set by `COURIER_LOG_LEVEL`, with a per-run
+`evidence.capture`. The `model.call` and `model.telemetry` lines additionally
+carry `run_uid` and `lane`, so gateway usage joins to run identity (#960).
+They also carry the gateway's spend fields. A per-request spend is reported
+or explicitly unknown, and the per-run summary carries `spend_reported` and
+`spend_usd`. Log verbosity is set by `COURIER_LOG_LEVEL`, with a per-run
 `debug` flag gating `detail` inclusion. Courier does **not** emit Kubernetes
 Events; all controller "events" are these stdout lines.
 
@@ -284,7 +289,7 @@ Run execution answers: *what happened to the runs, and why?*
 | Terminal diagnostic mix | Why runs ended badly | `courier_coderun_terminal_diagnostics_total`, `TerminalDiagnostic` category (status), `run.exit` log | counts by category | absent diagnostic ⇒ "unknown", never "success" | today |
 | Per-run timeline | One run's phases | `phase.transition` log, `run_id` correlation | event sequence for a run id | run absent ⇒ "not found" | log |
 | Liveness/restarts | Runs losing their coordinator | `courier_coderun_infra_restarts_total`, `Restarts` status | restart counts per lane/mode (cause not exported) | — | partial |
-| Token/model usage | Cost and model behaviour | `courier_coderun_tokens_total`, `status.telemetry`, `run.summary` log | tokens by kind, per lane/mode | absent telemetry ⇒ "not reported" | today |
+| Token/model usage | Cost and model behaviour | `courier_coderun_tokens_total`, `status.telemetry` (`spendState`, `spendUsd`), `run.summary`, `model.call`, and `model.telemetry` logs | tokens by kind, per lane/mode, plus gateway spend state and price | absent telemetry ⇒ "not reported"; spend state `unknown` ⇒ "unknown", never zero | today |
 
 Outcomes are split deliberately: **executor completion** (the run reached a
 terminal phase — the run's first terminal phase, per #290 §3.4/§4.1, which

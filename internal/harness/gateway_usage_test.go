@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -499,6 +500,162 @@ func TestGatewayStreamUnreadableCacheSubsetVoidsTheReport(t *testing.T) {
 		t.Fatalf("terminal usage = %+v, want nil: a present non-exact cache subset is not an exact report", last.Usage)
 	}
 }
+
+// --- gateway-reported spend (#960) -----------------------------------------
+//
+// The LiteLLM proxy prices a request inside its own usage object, as `cost`.
+// The harness records the price the gateway named and no other: an absent or
+// unreadable price stays an unknown, and a token report telemetry cannot honor
+// voids the price reported beside it.
+
+// TestDecodeUsageCarriesGatewaySpend pins the spend's presence rules on the
+// OpenAI-compatible report (#960): a named price rides the exact report, an
+// explicit zero is a report rather than an unknown, an unreadable one is the
+// absence the counts already define, and a void token report leaves no Usage at
+// all — spend rides exact reports only.
+func TestDecodeUsageCarriesGatewaySpend(t *testing.T) {
+	tests := []struct {
+		name      string
+		usage     string
+		wantOK    bool
+		wantSpend *float64
+	}{
+		{name: "a reported cost rides the report", usage: `{"prompt_tokens":120,"completion_tokens":30,"cost":0.0042}`, wantOK: true, wantSpend: spendPtr(0.0042)},
+		{name: "an absent cost is an unknown", usage: `{"prompt_tokens":120,"completion_tokens":30}`, wantOK: true},
+		{name: "an explicit zero cost is a report, not an unknown", usage: `{"prompt_tokens":120,"completion_tokens":30,"cost":0}`, wantOK: true, wantSpend: spendPtr(0)},
+		{name: "a negative cost is not a report", usage: `{"prompt_tokens":120,"completion_tokens":30,"cost":-0.5}`, wantOK: true},
+		{name: "an overflowing cost is not a report", usage: `{"prompt_tokens":120,"completion_tokens":30,"cost":1e999}`, wantOK: true},
+		{name: "a void token report voids the cost with it", usage: `{"prompt_tokens":120.5,"completion_tokens":30,"cost":0.5}`, wantOK: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			usage, ok := decodeUsage(json.RawMessage(tt.usage))
+			if ok != tt.wantOK {
+				t.Fatalf("exact report = %t, want %t", ok, tt.wantOK)
+			}
+			if !tt.wantOK {
+				if usage != nil {
+					t.Fatalf("usage = %+v, want none with the void token report", usage)
+				}
+				return
+			}
+			switch {
+			case tt.wantSpend == nil && usage.SpendUSD != nil:
+				t.Fatalf("spend = %v, want nil (an unreadable price is an absence)", *usage.SpendUSD)
+			case tt.wantSpend != nil && usage.SpendUSD == nil:
+				t.Fatal("spend = nil, want the price the gateway named")
+			case tt.wantSpend != nil && *usage.SpendUSD != *tt.wantSpend:
+				t.Fatalf("spend = %v, want %v", *usage.SpendUSD, *tt.wantSpend)
+			}
+			if usage.InputTokens != 120 || usage.OutputTokens != 30 {
+				t.Fatalf("usage = %+v, want the provider's exact token report to stand", usage)
+			}
+		})
+	}
+}
+
+// TestOptionalSpendReadsOnlyReadableReports pins the lenient price rule itself
+// (#960): absence, non-numeric text, non-finite values, and a negative price
+// all read as the same unknown, while a stated zero reads as a report.
+func TestOptionalSpendReadsOnlyReadableReports(t *testing.T) {
+	tests := []struct {
+		name   string
+		number json.Number
+		want   *float64
+	}{
+		{name: "absent", number: ""},
+		{name: "not a number", number: json.Number("priceless")},
+		{name: "NaN", number: json.Number("NaN")},
+		{name: "positive infinity", number: json.Number("Inf")},
+		{name: "negative infinity", number: json.Number("-Inf")},
+		{name: "overflowed exponent", number: json.Number("1e999")},
+		{name: "negative", number: json.Number("-0.01")},
+		{name: "free is a stated price", number: json.Number("0"), want: spendPtr(0)},
+		{name: "a stated price", number: json.Number("0.0042"), want: spendPtr(0.0042)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := optionalSpend(tt.number)
+			switch {
+			case tt.want == nil && got != nil:
+				t.Fatalf("optionalSpend(%q) = %v, want nil", tt.number, *got)
+			case tt.want != nil && got == nil:
+				t.Fatalf("optionalSpend(%q) = nil, want %v", tt.number, *tt.want)
+			case tt.want != nil && *got != *tt.want:
+				t.Fatalf("optionalSpend(%q) = %v, want %v", tt.number, *got, *tt.want)
+			}
+		})
+	}
+}
+
+// TestGatewayStreamCarriesReportedSpendOnTheFinal pins the price on the wire
+// path: the usage chunk's cost rides the turn's terminal beside the counts.
+func TestGatewayStreamCarriesReportedSpendOnTheFinal(t *testing.T) {
+	gateway, _, cleanup := gatewayFor(gatewayResponse{body: sse(
+		contentChunk("answer"),
+		finishChunk("stop"),
+		`{"usage":{"prompt_tokens":120,"completion_tokens":30,"cost":0.0042}}`,
+	)})
+	defer cleanup()
+	events, err := gateway.StreamChat(context.Background(), ChatRequest{Model: "m", Messages: []Message{{Role: "user", Content: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := events[len(events)-1]
+	if last.Usage == nil {
+		t.Fatal("the final terminal carries no usage, but the gateway reported one")
+	}
+	if last.Usage.SpendUSD == nil || *last.Usage.SpendUSD != 0.0042 {
+		t.Fatalf("terminal spend = %v, want the gateway's report", last.Usage.SpendUSD)
+	}
+}
+
+// TestGatewayStreamUnreadableSpendLeavesTheTokenReportExact pins that the
+// price never reaches the turn (#960): a cost the harness cannot read is an
+// absence the exact token report survives, never a failed stream.
+func TestGatewayStreamUnreadableSpendLeavesTheTokenReportExact(t *testing.T) {
+	gateway, _, cleanup := gatewayFor(gatewayResponse{body: sse(
+		contentChunk("answer"),
+		finishChunk("stop"),
+		`{"usage":{"prompt_tokens":120,"completion_tokens":30,"cost":-0.5}}`,
+	)})
+	defer cleanup()
+	events, err := gateway.StreamChat(context.Background(), ChatRequest{Model: "m", Messages: []Message{{Role: "user", Content: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := events[len(events)-1]
+	if last.Kind != KindFinal {
+		t.Fatalf("terminal event = %+v, want final (an unreadable price must not fail the turn)", last)
+	}
+	if last.Usage == nil {
+		t.Fatal("the final terminal carries no usage, but the gateway reported exact counts")
+	}
+	if last.Usage.SpendUSD != nil {
+		t.Fatalf("terminal spend = %v, want nil: an unreadable price is an absence", *last.Usage.SpendUSD)
+	}
+}
+
+// TestGatewayStreamUnreadableTokenReportVoidsTheSpend pins the whole-report
+// rule beside the price (#960): a usage chunk telemetry cannot read leaves no
+// report at all, not a partial one that kept the price it named.
+func TestGatewayStreamUnreadableTokenReportVoidsTheSpend(t *testing.T) {
+	gateway, _, cleanup := gatewayFor(gatewayResponse{body: sse(
+		contentChunk("answer"),
+		finishChunk("stop"),
+		`{"usage":{"prompt_tokens":120.5,"completion_tokens":30,"cost":0.5}}`,
+	)})
+	defer cleanup()
+	events, err := gateway.StreamChat(context.Background(), ChatRequest{Model: "m", Messages: []Message{{Role: "user", Content: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := events[len(events)-1]; last.Usage != nil {
+		t.Fatalf("terminal usage = %+v, want nil: the unusable counts void the price with them", last.Usage)
+	}
+}
+
+func spendPtr(value float64) *float64 { return &value }
 
 // TestGatewayStreamRetriesWithoutUsageWhenRetryTransportFails pins that the
 // rejected request is accounted even when the retry dies at the transport

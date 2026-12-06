@@ -325,9 +325,11 @@ type anthropicStreamEvent struct {
 
 // anthropicDeltaUsage is the output count a Messages message_delta carries,
 // decoded leniently. The count is cumulative within the message, not a
-// per-delta increment: each delta's value replaces the previous one.
+// per-delta increment: each delta's value replaces the previous one. Cost is
+// the gateway's price for the message where it names one (#960).
 type anthropicDeltaUsage struct {
 	OutputTokens json.Number `json:"output_tokens"`
+	Cost         json.Number `json:"cost,omitempty"`
 }
 
 // anthropicMessageStart is the message's opening envelope. Its usage is the
@@ -350,27 +352,29 @@ type anthropicMessageStart struct {
 // report is decoded: a present object missing it names no exact usage at
 // all, and an absent field is never an invented zero (#738). The
 // prompt-cache counts are optional and take their documented default of
-// zero when the provider omits them. The last return reports whether an
+// zero when the provider omits them, as does the gateway's spend (#960),
+// which a later message_delta may replace. The last return reports whether an
 // exact report was decoded.
-func decodeMessageStartUsage(raw json.RawMessage) (input, cacheRead, cacheWrite int64, ok bool) {
+func decodeMessageStartUsage(raw json.RawMessage) (input, cacheRead, cacheWrite int64, spend *float64, ok bool) {
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return 0, 0, 0, false
+		return 0, 0, 0, nil, false
 	}
 	var wire struct {
 		InputTokens              json.Number `json:"input_tokens"`
 		CacheReadInputTokens     json.Number `json:"cache_read_input_tokens"`
 		CacheCreationInputTokens json.Number `json:"cache_creation_input_tokens"`
+		Cost                     json.Number `json:"cost,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
-		return 0, 0, 0, false
+		return 0, 0, 0, nil, false
 	}
 	input, inputOK := wholeCount(wire.InputTokens)
 	cacheRead, readOK := optionalWholeCount(wire.CacheReadInputTokens)
 	cacheWrite, writeOK := optionalWholeCount(wire.CacheCreationInputTokens)
 	if !inputOK || !readOK || !writeOK {
-		return 0, 0, 0, false
+		return 0, 0, 0, nil, false
 	}
-	return input, cacheRead, cacheWrite, true
+	return input, cacheRead, cacheWrite, optionalSpend(wire.Cost), true
 }
 
 // decodeDeltaUsage decodes the message_delta's cumulative output count
@@ -378,16 +382,21 @@ func decodeMessageStartUsage(raw json.RawMessage) (input, cacheRead, cacheWrite 
 // the delta's mandatory total output count — output_tokens, the only place
 // the stream names the output produced — must be present and exact before
 // an exact report is decoded, and an absent field is never an invented
-// zero (#738).
-func decodeDeltaUsage(raw json.RawMessage) (output int64, ok bool) {
+// zero (#738). The gateway's spend is optional beside it and rides only an
+// exact count (#960).
+func decodeDeltaUsage(raw json.RawMessage) (output int64, spend *float64, ok bool) {
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return 0, false
+		return 0, nil, false
 	}
 	var wire anthropicDeltaUsage
 	if err := json.Unmarshal(raw, &wire); err != nil {
-		return 0, false
+		return 0, nil, false
 	}
-	return wholeCount(wire.OutputTokens)
+	output, ok = wholeCount(wire.OutputTokens)
+	if !ok {
+		return 0, nil, false
+	}
+	return output, optionalSpend(wire.Cost), true
 }
 
 type anthropicContentBlockHead struct {
@@ -562,7 +571,7 @@ func normalizeAnthropicStream(body io.Reader, signals ExhaustionSignals) ([]Even
 			// an output count an earlier delta named stays, so no exact
 			// count the provider reported is ever lost to a zero.
 			if event.Message != nil {
-				if input, cacheRead, cacheWrite, ok := decodeMessageStartUsage(event.Message.Usage); ok {
+				if input, cacheRead, cacheWrite, spend, ok := decodeMessageStartUsage(event.Message.Usage); ok {
 					if !usageUnusable {
 						if usage == nil {
 							usage = &Usage{}
@@ -570,6 +579,10 @@ func normalizeAnthropicStream(body io.Reader, signals ExhaustionSignals) ([]Even
 						usage.InputTokens = input
 						usage.CacheReadTokens = cacheRead
 						usage.CacheWriteTokens = cacheWrite
+						// An unpriced report leaves the spend's absence standing.
+						if spend != nil {
+							usage.SpendUSD = spend
+						}
 						usageSeen = true
 					}
 				} else if usageReported(event.Message.Usage) {
@@ -665,12 +678,17 @@ func normalizeAnthropicStream(body io.Reader, signals ExhaustionSignals) ([]Even
 			// worse than no report at all — and never fails the turn. An
 			// absent usage object changes nothing: a report assembled
 			// from what the provider exactly named stands.
-			if output, ok := decodeDeltaUsage(event.Usage); ok {
+			if output, spend, ok := decodeDeltaUsage(event.Usage); ok {
 				if !usageUnusable {
 					if usage == nil {
 						usage = &Usage{}
 					}
 					usage.OutputTokens = output
+					// The spend is cumulative like the count: the last value
+					// the stream named stands, and an unpriced delta leaves it.
+					if spend != nil {
+						usage.SpendUSD = spend
+					}
 					usageSeen = true
 				}
 			} else if usageReported(event.Usage) {

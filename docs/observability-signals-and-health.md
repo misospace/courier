@@ -208,6 +208,15 @@ kept separate from external disposition (§4.1).
 | `courier_coderun_verification_outcomes_total` | counter | runs | `lane`, `mode`, `result` | External verification disposition observed by the operator: `result` ∈ `green` (stable green → `AwaitingReview`), `red` (confirmed red → `HandedOff`/`Failed`), `unobservable` (draft/no-PR/unreadable → `NeedsHuman`) (`internal/controller/coderun_controller.go:885-963`). |
 | `courier_coderun_tokens_total` | counter | tokens | `lane`, `mode`, `kind` | Aggregate token totals from `RunTelemetry`; `kind` ∈ `input`, `output`, `reasoning`, `cache-read`, `cache-write`. `total` is the sum of these parts and is derived, not a separate series. Per-run and per-session detail stays in `status.telemetry` and the `run.summary` log; only the bounded aggregate is a metric. |
 
+Gateway spend rides durable telemetry and logs, not metric labels (#960).
+`status.telemetry` gained `spendState` and `spendUsd`. `spendState` is
+`reported` when the gateway priced at least one of the run's requests, and
+`unknown` when it priced none. A run with no gateway price records the
+explicit `unknown`, never a zero. `spendUsd` sums the gateway's own prices
+and appears only with `reported`. No metric gained a label, so cardinality
+is unchanged. The read API run detail serves the same facts in a nonsecret
+`usage` block, and no key material crosses that projection.
+
 ### 3.6 Lifecycle reporting (core)
 
 Reporting state already exists as two conditions —
@@ -296,6 +305,7 @@ lane for no diagnostic gain.
 | `courier_coderuns_reap_requests_total` | retained (§3.7) |
 | `courier_coderuns_oldest_terminal_age_seconds` | retained (§3.7) |
 | `run.exit`, `phase.transition`, `run.summary`, `capability.status`, `evidence.capture`, `outcome.*` events | retained as the log half; `phase.transition` is the source for `courier_coderun_phase_transitions_total`, `run.exit` for the terminal diagnostic category |
+| `model.call`, `model.telemetry` events | retained as the log half; the lines now carry `run_uid` and `lane` identity fields plus gateway spend fields, so usage joins to run identity (#960). The per-run summary carries `spend_reported` and `spend_usd`, and a per-request spend is reported or explicitly unknown |
 
 ## 4. State model
 
