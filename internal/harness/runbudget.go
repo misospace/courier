@@ -614,7 +614,8 @@ func (b *runBudgetLedger) handoffReason(graceTurnsUsed int, briefs *BriefRegistr
 	// failure — render before anything that already landed. Within the list,
 	// known failures lead, so a byte-bound omission costs in-flight work
 	// before it ever costs a failed brief's disclosure.
-	for pass := 0; pass < 2; pass++ {
+	owedWorkOmitted := false
+	for pass := 0; pass < 2 && !owedWorkOmitted; pass++ {
 		for _, entry := range entries {
 			if entry.Result != nil || entry.Cancelled {
 				continue
@@ -631,8 +632,15 @@ func (b *runBudgetLedger) handoffReason(graceTurnsUsed int, briefs *BriefRegistr
 			candidate.Remaining = append(append([]string(nil), doc.Remaining...), clipBudgetText(item, maxHandoffItemBytes))
 			if fits(candidate) {
 				doc = candidate
-			} else {
-				shownRemaining--
+				continue
+			}
+			shownRemaining--
+			// A failed brief's item that cannot fit stops the whole owed-work
+			// list: a shorter in-flight item must never render while a known
+			// failure is the one the bound omits.
+			if entry.Failed {
+				owedWorkOmitted = true
+				break
 			}
 		}
 	}

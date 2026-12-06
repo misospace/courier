@@ -753,6 +753,31 @@ func TestBudgetHandoffCoverageEdgeLedgers(t *testing.T) {
 		t.Fatalf("remaining = %+v, want the failed brief ahead of the in-flight one", doc.Remaining)
 	}
 
+	// A failed brief's item that cannot fit stops the whole owed-work
+	// list: a shorter in-flight item must not render while a known
+	// failure is the omission, only the census speaks for it.
+	crowded := NewBriefRegistry()
+	for i := 0; i < 12; i++ {
+		id := "cf-" + strconv.Itoa(i)
+		if _, err := crowded.Register(Brief{ID: id, Role: "coder",
+			Objective: strings.Repeat("crashed objective ", 12), SuccessCheck: "done"}); err != nil {
+			t.Fatal(err)
+		}
+		crowded.MarkTerminal(id)
+	}
+	if _, err := crowded.Register(Brief{ID: "short-live", Role: "coder", Objective: "x", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	doc, _ = parse(t, crowded)
+	if doc.Coverage.RemainingTotal != 13 || doc.Coverage.FailedTotal != 12 || doc.Coverage.OmittedRemaining <= 0 {
+		t.Fatalf("census = %+v, want the bound to omit owed work from thirteen briefs", doc.Coverage)
+	}
+	for _, item := range doc.Remaining {
+		if !strings.HasPrefix(item, failedHandoffItemMarker) {
+			t.Fatalf("remaining = %+v, want no in-flight item while a failed brief is omitted", doc.Remaining)
+		}
+	}
+
 	padded := NewBriefRegistry()
 	long := strings.Repeat("é日本語—", 100)
 	for i := 0; i < 15; i++ {
