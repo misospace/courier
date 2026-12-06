@@ -794,10 +794,11 @@ func ProjectRunSummary(run *courierv1alpha1.CoderRun, opts Options) RunSummary {
 		Restarts:       run.Status.Restarts,
 	}
 	if summary.CreatedAt != nil && !summary.CreatedAt.Time.IsZero() {
-		summary.AgeSeconds = secondsOf(opts.now().Sub(summary.CreatedAt.Time))
-		if summary.AgeSeconds != nil && *summary.AgeSeconds < 0 {
-			summary.AgeSeconds = secondsOf(0)
+		age := opts.now().Sub(summary.CreatedAt.Time)
+		if age < 0 {
+			age = 0
 		}
+		summary.AgeSeconds = secondsOf(age)
 	}
 	if activity := lastActivity(run); activity != nil {
 		summary.ObservedAt = activity.DeepCopy()
