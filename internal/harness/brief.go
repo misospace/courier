@@ -191,7 +191,8 @@ func (r *BriefRegistry) Result(briefID string) (BriefResult, bool) {
 // BriefHandoffEntry is one registered brief as the structured budget handoff
 // (#901) reads it: the brief's contract data plus, when one was recorded,
 // its result. A registered brief with no result and no cancellation tomb
-// ended unfinished; a tombstoned brief was deliberately cancelled.
+// ended unfinished; a tombstoned brief was deliberately cancelled; a brief
+// that ended in failure recorded no result (#941).
 type BriefHandoffEntry struct {
 	ID        string
 	Role      string
@@ -199,6 +200,7 @@ type BriefHandoffEntry struct {
 	Decisions []Decision
 	Result    *BriefResult
 	Cancelled bool
+	Failed    bool
 }
 
 // HandoffEntries snapshots the ledger in registration order for the budget
@@ -211,9 +213,14 @@ func (r *BriefRegistry) HandoffEntries() []BriefHandoffEntry {
 	for _, id := range r.order {
 		brief := r.briefs[id]
 		_, tomb := r.tombs[id]
+		_, term := r.terminal[id]
 		entry := BriefHandoffEntry{ID: brief.ID, Role: brief.Role, Objective: brief.Objective, Decisions: brief.Decisions, Cancelled: tomb}
 		if result, ok := r.results[id]; ok {
 			entry.Result = &result
+		} else {
+			// A tomb wins: cancelling an in-flight brief also ends tomb+terminal
+			// when its work unit returns, and the ledger keeps no order between flags.
+			entry.Failed = term && !tomb
 		}
 		entries = append(entries, entry)
 	}

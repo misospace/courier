@@ -537,13 +537,18 @@ func TestBudgetHandoffReasonIsStructuredAndBounded(t *testing.T) {
 	if len(doc.Findings) != 1 || !strings.Contains(doc.Findings[0], "b1: integrated as abc1234") {
 		t.Fatalf("findings = %+v, want b1's integration", doc.Findings)
 	}
-	if len(doc.Remaining) != 1 || !strings.Contains(doc.Remaining[0], "b2: review the wiring") {
-		t.Fatalf("remaining = %+v, want b2's unfinished objective", doc.Remaining)
+	if len(doc.Remaining) != 1 || !strings.Contains(doc.Remaining[0], failedHandoffItemMarker+" b2: review the wiring") {
+		t.Fatalf("remaining = %+v, want b2's unfinished objective marked as ended without result", doc.Remaining)
 	}
 	for _, item := range doc.Remaining {
 		if strings.Contains(item, "b3") {
 			t.Fatalf("remaining = %+v, want the deliberately cancelled b3 excluded", doc.Remaining)
 		}
+	}
+	// The coverage census counts the whole ledger by disposition and marks
+	// nothing omitted when everything rendered (#941).
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 3, ResultsRecordedTotal: 1, RemainingTotal: 1, FailedTotal: 1, CancelledTotal: 1, RemainingShown: 1, FindingsShown: 1}) {
+		t.Fatalf("coverage = %+v, want the 3-brief ledger counted by disposition with nothing omitted", doc.Coverage)
 	}
 
 	// The worst honest registry — many briefs with multi-kilobyte, rune-heavy
@@ -580,6 +585,248 @@ func TestBudgetHandoffReasonIsStructuredAndBounded(t *testing.T) {
 	quiet := newRunBudgetLedger(RunBudget{}, clock.now, nil, nil)
 	if got := quiet.handoffReason(0, NewBriefRegistry()); strings.Contains(got, budgetHandoffPrefix) {
 		t.Fatalf("untripped reason = %q, want the trip line with no handoff document", got)
+	}
+}
+
+// A verbose completed ledger cannot erase later unfinished work from the
+// handoff (#941): unfinished briefs render before anything that already
+// landed, and the coverage census discloses the completed summaries the
+// byte bound omitted — an exhausted run never reads as having nothing owed.
+func TestBudgetHandoffPrioritizesUnfinishedWorkAndDisclosesOmissions(t *testing.T) {
+	clock := &fakeBudgetClock{t: time.Unix(0, 0)}
+	ledger := newRunBudgetLedger(RunBudget{MaxToolCalls: 1}, clock.now, nil, nil)
+	ledger.begin()
+	ledger.reserveToolCall(RoleCoordinator)
+	if ledger.reserveToolCall(RoleCoordinator) {
+		t.Fatal("the second call must trip")
+	}
+	briefs := NewBriefRegistry()
+	long := strings.Repeat("verbose completed detail ", 40)
+	for i := 0; i < 8; i++ {
+		id := "done-" + strconv.Itoa(i)
+		if _, err := briefs.Register(Brief{
+			ID: id, Role: "coder", Objective: "registry survey " + id,
+			Decisions:    []Decision{{Summary: long, Value: long}, {Summary: long, Value: long}},
+			SuccessCheck: "done",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		briefs.RecordResult(id, BriefResult{Summary: long})
+	}
+	if _, err := briefs.Register(Brief{
+		ID: "owed-late", Role: "coder", Objective: "finish the disclosure", SuccessCheck: "tests pass",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reason := ledger.handoffReason(0, briefs)
+	payload, found := strings.CutPrefix(reason, "coordination budget exhausted: tool_calls 2/1; "+budgetHandoffPrefix)
+	if !found {
+		t.Fatalf("reason lost its handoff prefix: %q", reason)
+	}
+	var doc budgetHandoff
+	if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+		t.Fatalf("handoff payload is not valid JSON: %v", err)
+	}
+	if doc.Coverage.RemainingTotal != 1 || doc.Coverage.RemainingShown != 1 || doc.Coverage.OmittedRemaining != 0 {
+		t.Fatalf("coverage = %+v, want the one owed brief shown whatever the completed work cost", doc.Coverage)
+	}
+	if len(doc.Remaining) != 1 || !strings.Contains(doc.Remaining[0], "owed-late") {
+		t.Fatalf("remaining = %+v, want the later unfinished brief despite the verbose completed ledger", doc.Remaining)
+	}
+	if doc.Coverage.ResultsRecordedTotal != 8 || doc.Coverage.OmittedFindings <= 0 ||
+		doc.Coverage.FindingsShown != len(doc.Findings) ||
+		doc.Coverage.FindingsShown+doc.Coverage.OmittedFindings != doc.Coverage.ResultsRecordedTotal {
+		t.Fatalf("coverage = %+v with findings %+v, want the omitted completed summaries disclosed by number", doc.Coverage, doc.Findings)
+	}
+	if !doc.Coverage.Truncated {
+		t.Fatalf("coverage = %+v, want truncated set for the omitted findings", doc.Coverage)
+	}
+	// A reader that only knows the pre-#941 document still parses the lists:
+	// coverage is additive metadata, not a schema break.
+	var legacy struct {
+		Axis      string   `json:"axis"`
+		Decisions []string `json:"decisions"`
+		Findings  []string `json:"findings"`
+		Remaining []string `json:"remaining"`
+	}
+	if err := json.Unmarshal([]byte(payload), &legacy); err != nil {
+		t.Fatalf("a legacy reader cannot parse the payload: %v", err)
+	}
+	if legacy.Axis != budgetAxisToolCalls || len(legacy.Remaining) != 1 || !strings.Contains(legacy.Remaining[0], "owed-late") {
+		t.Fatalf("legacy read = %+v, want the owed brief and the unchanged trip facts", legacy)
+	}
+}
+
+// Edge ledgers — empty, all-cancelled, terminal-without-result, and a padded
+// mixed ledger — render a complete census with cancelled work distinct from
+// unresolved work, inside the byte bound, deterministically (#941).
+func TestBudgetHandoffCoverageEdgeLedgers(t *testing.T) {
+	clock := &fakeBudgetClock{t: time.Unix(0, 0)}
+	ledger := newRunBudgetLedger(RunBudget{MaxToolCalls: 1}, clock.now, nil, nil)
+	ledger.begin()
+	ledger.reserveToolCall(RoleCoordinator)
+	if ledger.reserveToolCall(RoleCoordinator) {
+		t.Fatal("the second call must trip")
+	}
+	parse := func(t *testing.T, briefs *BriefRegistry) (budgetHandoff, string) {
+		t.Helper()
+		reason := ledger.handoffReason(1, briefs)
+		payload, found := strings.CutPrefix(reason, "coordination budget exhausted: tool_calls 2/1; "+budgetHandoffPrefix)
+		if !found {
+			t.Fatalf("reason lost its handoff prefix: %q", reason)
+		}
+		var doc budgetHandoff
+		if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+			t.Fatalf("handoff payload is not valid JSON: %v: %q", err, payload)
+		}
+		return doc, reason
+	}
+
+	empty, _ := parse(t, NewBriefRegistry())
+	if empty.Coverage != (handoffCoverage{}) || len(empty.Remaining)+len(empty.Findings)+len(empty.Decisions) != 0 {
+		t.Fatalf("empty-ledger handoff = %+v, want the zero census and no lists", empty)
+	}
+
+	cancelled := NewBriefRegistry()
+	for _, id := range []string{"c1", "c2"} {
+		if _, err := cancelled.Register(Brief{ID: id, Role: "coder", Objective: "obsolete rework", SuccessCheck: "done"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cancelled.Cancel(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doc, _ := parse(t, cancelled)
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 2, CancelledTotal: 2}) || len(doc.Remaining) != 0 {
+		t.Fatalf("cancelled-ledger handoff = %+v remaining %+v, want two cancelled briefs and no owed work", doc.Coverage, doc.Remaining)
+	}
+
+	// Failure then cancellation stays a cancellation: tomb+terminal is also
+	// the normal end state of a cancelled in-flight brief, and the ledger
+	// keeps no order between the flags, so the coordinator's intent wins.
+	failedThenCancelled := NewBriefRegistry()
+	if _, err := failedThenCancelled.Register(Brief{ID: "fc1", Role: "coder", Objective: "crashed then dropped", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	failedThenCancelled.MarkTerminal("fc1")
+	if _, err := failedThenCancelled.Cancel("fc1"); err != nil {
+		t.Fatal(err)
+	}
+	doc, _ = parse(t, failedThenCancelled)
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 1, CancelledTotal: 1}) || len(doc.Remaining) != 0 {
+		t.Fatalf("failed-then-cancelled handoff = %+v remaining %+v, want the brief counted as cancelled, not failed", doc.Coverage, doc.Remaining)
+	}
+
+	failed := NewBriefRegistry()
+	if _, err := failed.Register(Brief{ID: "f1", Role: "coder", Objective: "crashed mid-flight", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	failed.MarkTerminal("f1")
+	doc, _ = parse(t, failed)
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 1, RemainingTotal: 1, FailedTotal: 1, RemainingShown: 1}) {
+		t.Fatalf("failed-ledger coverage = %+v, want the terminal brief counted as remaining", doc.Coverage)
+	}
+	if len(doc.Remaining) != 1 || !strings.HasPrefix(doc.Remaining[0], failedHandoffItemMarker+" f1: ") {
+		t.Fatalf("remaining = %+v, want the marker leading f1", doc.Remaining)
+	}
+
+	// The marker leads ahead of the ID, so even a brief ID at the
+	// maxBriefIDLength cap — which clips everything after it — cannot cost
+	// the ended-without-result disclosure.
+	failedLong := NewBriefRegistry()
+	maxID := strings.Repeat("x", maxBriefIDLength)
+	if _, err := failedLong.Register(Brief{ID: maxID, Role: "coder", Objective: "crashed mid-flight", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	failedLong.MarkTerminal(maxID)
+	doc, _ = parse(t, failedLong)
+	if len(doc.Remaining) != 1 || !strings.HasPrefix(doc.Remaining[0], failedHandoffItemMarker+" "+maxID[:10]) {
+		t.Fatalf("remaining = %+v, want the marker leading a capped ID", doc.Remaining)
+	}
+	if len(doc.Remaining) == 1 && len(doc.Remaining[0]) > maxHandoffItemBytes {
+		t.Fatalf("remaining item is %d bytes, over the per-item bound", len(doc.Remaining[0]))
+	}
+
+	// Known failures lead the remaining list: an in-flight brief
+	// registered earlier cannot push a later failed brief's disclosure to
+	// the tail the byte bound omits first.
+	ordering := NewBriefRegistry()
+	if _, err := ordering.Register(Brief{ID: "live", Role: "coder", Objective: "still in flight", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ordering.Register(Brief{ID: "boom", Role: "coder", Objective: "crashed mid-flight", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	ordering.MarkTerminal("boom")
+	doc, _ = parse(t, ordering)
+	if doc.Coverage.RemainingTotal != 2 || doc.Coverage.FailedTotal != 1 {
+		t.Fatalf("census = %+v, want two owed briefs of which one failed", doc.Coverage)
+	}
+	if len(doc.Remaining) != 2 ||
+		!strings.HasPrefix(doc.Remaining[0], failedHandoffItemMarker+" boom: ") ||
+		!strings.HasPrefix(doc.Remaining[1], "live: ") {
+		t.Fatalf("remaining = %+v, want the failed brief ahead of the in-flight one", doc.Remaining)
+	}
+
+	// A failed brief's item that cannot fit stops the whole owed-work
+	// list: a shorter in-flight item must not render while a known
+	// failure is the omission, only the census speaks for it.
+	crowded := NewBriefRegistry()
+	for i := 0; i < 12; i++ {
+		id := "cf-" + strconv.Itoa(i)
+		if _, err := crowded.Register(Brief{ID: id, Role: "coder",
+			Objective: strings.Repeat("crashed objective ", 12), SuccessCheck: "done"}); err != nil {
+			t.Fatal(err)
+		}
+		crowded.MarkTerminal(id)
+	}
+	if _, err := crowded.Register(Brief{ID: "short-live", Role: "coder", Objective: "x", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	doc, _ = parse(t, crowded)
+	if doc.Coverage.RemainingTotal != 13 || doc.Coverage.FailedTotal != 12 || doc.Coverage.OmittedRemaining <= 0 {
+		t.Fatalf("census = %+v, want the bound to omit owed work from thirteen briefs", doc.Coverage)
+	}
+	for _, item := range doc.Remaining {
+		if !strings.HasPrefix(item, failedHandoffItemMarker) {
+			t.Fatalf("remaining = %+v, want no in-flight item while a failed brief is omitted", doc.Remaining)
+		}
+	}
+
+	padded := NewBriefRegistry()
+	long := strings.Repeat("é日本語—", 100)
+	for i := 0; i < 15; i++ {
+		id := "p-" + strconv.Itoa(i)
+		if _, err := padded.Register(Brief{ID: id, Role: "coder", Objective: long, SuccessCheck: "done"}); err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 0 {
+			padded.RecordResult(id, BriefResult{Summary: long})
+		}
+	}
+	first := ledger.handoffReason(1, padded)
+	if second := ledger.handoffReason(1, padded); first != second {
+		t.Fatal("the same ledger rendered two different handoffs")
+	}
+	if len(first) > 1200 {
+		t.Fatalf("padded mixed-ledger reason is %d bytes, over the termination reason bound", len(first))
+	}
+	var big budgetHandoff
+	payload, _ := strings.CutPrefix(first, "coordination budget exhausted: tool_calls 2/1; "+budgetHandoffPrefix)
+	if err := json.Unmarshal([]byte(payload), &big); err != nil {
+		t.Fatalf("padded mixed-ledger payload is not valid JSON: %v", err)
+	}
+	if big.Coverage.TotalBriefs != 15 || big.Coverage.RemainingTotal != 7 || big.Coverage.ResultsRecordedTotal != 8 {
+		t.Fatalf("padded census = %+v, want 15 briefs: 7 unfinished, 8 with recorded results", big.Coverage)
+	}
+	if big.Coverage.RemainingShown+big.Coverage.OmittedRemaining != big.Coverage.RemainingTotal ||
+		big.Coverage.FindingsShown+big.Coverage.OmittedFindings != big.Coverage.ResultsRecordedTotal ||
+		big.Coverage.RemainingShown == 0 || !big.Coverage.Truncated {
+		t.Fatalf("padded census = %+v, want every disposition accounted for and unfinished work shown first", big.Coverage)
+	}
+	if len(big.Remaining) != big.Coverage.RemainingShown {
+		t.Fatalf("remaining list holds %d items but coverage shows %d", len(big.Remaining), big.Coverage.RemainingShown)
 	}
 }
 
