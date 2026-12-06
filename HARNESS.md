@@ -2436,6 +2436,11 @@ and the acceptance tests below are satisfied.
   the post-condition `After + outputReservation ≤ effective` holds whenever it
   compacts and the digest actually reclaims (`After < Before`), and it fails
   closed (`ErrCompactionCannotFit`) rather than truncating protected state.
+  Provenance: the digest is a pair — a system-role runtime note (the fixed
+  compaction header plus the settled state verbatim, harness-authored bytes
+  only) and a user-role quote digest (bounded per-message quotes framed as
+  untrusted data) — so compaction never promotes transcript text into
+  system/developer framing on any transport (#940).
   Hysteresis: a successful compaction returns a calibrated `BudgetAfter` whose
   compact point is raised above the post-compaction `After`, so the next step
   boundary's `ShouldCompact` does not re-fire on the just-compacted state —

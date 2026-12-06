@@ -59,15 +59,15 @@ func decodeRequest(t *testing.T, rawBody string) wireRequest {
 	return request
 }
 
-// digestFromRequest returns the compaction digest carried by one recorded
-// outbound request. Reading the digest itself rather than the whole body is
-// what makes a settled-state assertion specific: the pinned brief repeats the
-// same settled text on every request, so a whole-body search would pass even
-// with an empty digest.
+// digestFromRequest returns the compaction runtime note carried by one
+// recorded outbound request. Reading the digest itself rather than the whole
+// body is what makes a settled-state assertion specific: the pinned brief
+// repeats the same settled text on every request, so a whole-body search
+// would pass even with an empty digest.
 func digestFromRequest(t *testing.T, rawBody string) string {
 	t.Helper()
 	for _, message := range decodeRequest(t, rawBody).Messages {
-		if strings.Contains(message.Content, "[compacted:") {
+		if strings.Contains(message.Content, "[compacted: ") {
 			return message.Content
 		}
 	}
@@ -184,16 +184,20 @@ func TestCompactAtCompactPointPreservesOrderAndEmits(t *testing.T) {
 	}
 
 	// Every retained message is exactly where it was: the pinned goal, then
-	// the digest in place of the first digested turn, then the untouched
-	// turns that followed it — in order, byte for byte.
+	// the digest pair in place of the first digested turn, then the
+	// untouched turns that followed it — in order, byte for byte.
 	if !sameMessages(session.Messages[:1], original[:1]) {
 		t.Fatalf("pinned goal changed or moved: %+v", session.Messages[0])
 	}
-	digest := session.Messages[1]
-	if digest.Role != "system" || !strings.Contains(digest.Content, "compacted") {
-		t.Fatalf("digest = %+v, want a system message naming what it compacted", digest)
+	note := session.Messages[1]
+	if note.Role != "system" || !strings.Contains(note.Content, "compacted") {
+		t.Fatalf("digest note = %+v, want a system message naming what it compacted", note)
 	}
-	retained := session.Messages[2:]
+	quotes := session.Messages[2]
+	if quotes.Role != "user" || !strings.Contains(quotes.Content, "[compacted-message quotes:") {
+		t.Fatalf("quote digest = %+v, want a user message framed as untrusted quotes", quotes)
+	}
+	retained := session.Messages[3:]
 	if len(retained) >= len(original) || !sameMessages(retained, original[len(original)-len(retained):]) {
 		t.Fatalf("retained tail is not the untouched tail of the original transcript: %d of %d", len(retained), len(original))
 	}
