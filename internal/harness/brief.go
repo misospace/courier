@@ -218,6 +218,8 @@ func (r *BriefRegistry) HandoffEntries() []BriefHandoffEntry {
 		if result, ok := r.results[id]; ok {
 			entry.Result = &result
 		} else {
+			// A tomb wins: cancelling an in-flight brief also ends tomb+terminal
+			// when its work unit returns, and the ledger keeps no order between flags.
 			entry.Failed = term && !tomb
 		}
 		entries = append(entries, entry)

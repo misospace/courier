@@ -702,6 +702,22 @@ func TestBudgetHandoffCoverageEdgeLedgers(t *testing.T) {
 		t.Fatalf("cancelled-ledger handoff = %+v remaining %+v, want two cancelled briefs and no owed work", doc.Coverage, doc.Remaining)
 	}
 
+	// Failure then cancellation stays a cancellation: tomb+terminal is also
+	// the normal end state of a cancelled in-flight brief, and the ledger
+	// keeps no order between the flags, so the coordinator's intent wins.
+	failedThenCancelled := NewBriefRegistry()
+	if _, err := failedThenCancelled.Register(Brief{ID: "fc1", Role: "coder", Objective: "crashed then dropped", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	failedThenCancelled.MarkTerminal("fc1")
+	if _, err := failedThenCancelled.Cancel("fc1"); err != nil {
+		t.Fatal(err)
+	}
+	doc, _ = parse(t, failedThenCancelled)
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 1, CancelledTotal: 1}) || len(doc.Remaining) != 0 {
+		t.Fatalf("failed-then-cancelled handoff = %+v remaining %+v, want the brief counted as cancelled, not failed", doc.Coverage, doc.Remaining)
+	}
+
 	failed := NewBriefRegistry()
 	if _, err := failed.Register(Brief{ID: "f1", Role: "coder", Objective: "crashed mid-flight", SuccessCheck: "done"}); err != nil {
 		t.Fatal(err)
