@@ -547,7 +547,7 @@ func TestBudgetHandoffReasonIsStructuredAndBounded(t *testing.T) {
 	}
 	// The coverage census counts the whole ledger by disposition and marks
 	// nothing omitted when everything rendered (#941).
-	if doc.Coverage != (handoffCoverage{TotalBriefs: 3, CompletedTotal: 1, RemainingTotal: 1, CancelledTotal: 1, RemainingShown: 1, FindingsShown: 1}) {
+	if doc.Coverage != (handoffCoverage{TotalBriefs: 3, ResultsRecordedTotal: 1, RemainingTotal: 1, CancelledTotal: 1, RemainingShown: 1, FindingsShown: 1}) {
 		t.Fatalf("coverage = %+v, want the 3-brief ledger counted by disposition with nothing omitted", doc.Coverage)
 	}
 
@@ -634,9 +634,9 @@ func TestBudgetHandoffPrioritizesUnfinishedWorkAndDisclosesOmissions(t *testing.
 	if len(doc.Remaining) != 1 || !strings.Contains(doc.Remaining[0], "owed-late") {
 		t.Fatalf("remaining = %+v, want the later unfinished brief despite the verbose completed ledger", doc.Remaining)
 	}
-	if doc.Coverage.CompletedTotal != 8 || doc.Coverage.OmittedFindings <= 0 ||
+	if doc.Coverage.ResultsRecordedTotal != 8 || doc.Coverage.OmittedFindings <= 0 ||
 		doc.Coverage.FindingsShown != len(doc.Findings) ||
-		doc.Coverage.FindingsShown+doc.Coverage.OmittedFindings != doc.Coverage.CompletedTotal {
+		doc.Coverage.FindingsShown+doc.Coverage.OmittedFindings != doc.Coverage.ResultsRecordedTotal {
 		t.Fatalf("coverage = %+v with findings %+v, want the omitted completed summaries disclosed by number", doc.Coverage, doc.Findings)
 	}
 	if !doc.Coverage.Truncated {
@@ -755,11 +755,11 @@ func TestBudgetHandoffCoverageEdgeLedgers(t *testing.T) {
 	if err := json.Unmarshal([]byte(payload), &big); err != nil {
 		t.Fatalf("padded mixed-ledger payload is not valid JSON: %v", err)
 	}
-	if big.Coverage.TotalBriefs != 15 || big.Coverage.RemainingTotal != 7 || big.Coverage.CompletedTotal != 8 {
-		t.Fatalf("padded census = %+v, want 15 briefs: 7 unfinished, 8 completed", big.Coverage)
+	if big.Coverage.TotalBriefs != 15 || big.Coverage.RemainingTotal != 7 || big.Coverage.ResultsRecordedTotal != 8 {
+		t.Fatalf("padded census = %+v, want 15 briefs: 7 unfinished, 8 with recorded results", big.Coverage)
 	}
 	if big.Coverage.RemainingShown+big.Coverage.OmittedRemaining != big.Coverage.RemainingTotal ||
-		big.Coverage.FindingsShown+big.Coverage.OmittedFindings != big.Coverage.CompletedTotal ||
+		big.Coverage.FindingsShown+big.Coverage.OmittedFindings != big.Coverage.ResultsRecordedTotal ||
 		big.Coverage.RemainingShown == 0 || !big.Coverage.Truncated {
 		t.Fatalf("padded census = %+v, want every disposition accounted for and unfinished work shown first", big.Coverage)
 	}

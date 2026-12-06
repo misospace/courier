@@ -490,27 +490,30 @@ const (
 const failedHandoffItemMarker = "[ended without result]"
 
 // handoffCoverage is the ledger census the handoff always carries (#941):
-// every registered brief counted by disposition — completed, unfinished
-// (still owed, including known failures), cancelled — independently of what
-// fit the byte bound, with how many unfinished and completed entries the
-// lists actually show and how many the bound omitted. The counts are
-// trusted-control tallies over the whole ledger, so a handoff that ran out
-// of bytes can never read as a complete account of the run: omitted
-// unfinished work is disclosed by number even when it cannot be shown by
-// ID. Cancelled briefs are counted apart from unfinished ones: deliberate
-// cancellation is not an owed obligation. Truncated reports omitted owed
-// work or landed findings only; settled-decision context dropped by the
-// bound never sets it, because decisions are context, not obligations.
+// every registered brief counted by disposition — a recorded result,
+// unfinished (still owed, including known failures), cancelled —
+// independently of what fit the byte bound, with how many unfinished and
+// completed entries the lists actually show and how many the bound omitted.
+// results_recorded_total counts briefs whose model recorded a result
+// summary — the same untrusted claim the transcript carries, never
+// independently validated delivery (#941). The counts are trusted-control
+// tallies over the whole ledger, so a handoff that ran out of bytes can
+// never read as a complete account of the run: omitted unfinished work is
+// disclosed by number even when it cannot be shown by ID. Cancelled briefs
+// are counted apart from unfinished ones: deliberate cancellation is not an
+// owed obligation. Truncated reports omitted owed work or landed findings
+// only; settled-decision context dropped by the bound never sets it, because
+// decisions are context, not obligations.
 type handoffCoverage struct {
-	TotalBriefs      int  `json:"total_briefs"`
-	CompletedTotal   int  `json:"completed_total"`
-	RemainingTotal   int  `json:"remaining_total"`
-	CancelledTotal   int  `json:"cancelled_total"`
-	RemainingShown   int  `json:"remaining_shown"`
-	FindingsShown    int  `json:"findings_shown"`
-	OmittedRemaining int  `json:"omitted_remaining"`
-	OmittedFindings  int  `json:"omitted_findings"`
-	Truncated        bool `json:"truncated"`
+	TotalBriefs          int  `json:"total_briefs"`
+	ResultsRecordedTotal int  `json:"results_recorded_total"`
+	RemainingTotal       int  `json:"remaining_total"`
+	CancelledTotal       int  `json:"cancelled_total"`
+	RemainingShown       int  `json:"remaining_shown"`
+	FindingsShown        int  `json:"findings_shown"`
+	OmittedRemaining     int  `json:"omitted_remaining"`
+	OmittedFindings      int  `json:"omitted_findings"`
+	Truncated            bool `json:"truncated"`
 }
 
 // budgetHandoff is the structured document. Note is a fixed sentence naming
@@ -567,7 +570,7 @@ func (b *runBudgetLedger) handoffReason(graceTurnsUsed int, briefs *BriefRegistr
 		totals.TotalBriefs++
 		switch {
 		case entry.Result != nil:
-			totals.CompletedTotal++
+			totals.ResultsRecordedTotal++
 		case entry.Cancelled:
 			totals.CancelledTotal++
 		default:
@@ -583,7 +586,7 @@ func (b *runBudgetLedger) handoffReason(graceTurnsUsed int, briefs *BriefRegistr
 		cov.RemainingShown = shownRemaining
 		cov.FindingsShown = shownFindings
 		cov.OmittedRemaining = totals.RemainingTotal - shownRemaining
-		cov.OmittedFindings = totals.CompletedTotal - shownFindings
+		cov.OmittedFindings = totals.ResultsRecordedTotal - shownFindings
 		cov.Truncated = cov.OmittedRemaining > 0 || cov.OmittedFindings > 0
 		doc.Coverage = cov
 		return doc
