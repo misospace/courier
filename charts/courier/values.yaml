@@ -353,9 +353,12 @@ litellm:
   #    and the namespaced read-only RBAC they need.
   enabled: false
   # -- Namespaces holding LiteLLM operator CRDs (LiteLLMProxy/LiteLLMModel,
-  #    group litellm.home-operations.com). Required when enabled. Drives both
-  #    the rendered flags and their RBAC; a namespace passed to the manager
-  #    flags outside this list needs operator-managed RBAC.
+  #    group litellm.home-operations.com). Required when enabled. Each
+  #    namespace must already exist: the chart renders a namespaced Role and
+  #    RoleBinding in every listed namespace, so a missing namespace fails
+  #    the install. Drives both the rendered flags and their RBAC; a
+  #    namespace passed to the manager flags outside this list needs
+  #    operator-managed RBAC.
   operatorNamespaces: []
   # -- Optional label selector narrowing discovered LiteLLMProxy resources;
   #    requires operatorNamespaces.
