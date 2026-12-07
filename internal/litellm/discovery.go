@@ -8,6 +8,7 @@ package litellm
 import (
 	"context"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -77,6 +78,9 @@ type Diagnostics struct {
 	Dangling CategoryDiagnostic
 	// NotReady samples proxies lacking status condition Ready=True.
 	NotReady CategoryDiagnostic
+	// Unserved samples Ready proxies no discovered model is eligible to
+	// serve; an empty inventory stays NoModels' own finding.
+	Unserved CategoryDiagnostic
 	// Transport samples "<namespace>/<resource>:<class>" for List calls that
 	// failed for other reasons; the class is bounded, the body never is.
 	Transport CategoryDiagnostic
@@ -128,6 +132,7 @@ func (r Result) degraded() bool {
 		r.Diagnostics.Ambiguous.Count > 0 ||
 		r.Diagnostics.Dangling.Count > 0 ||
 		r.Diagnostics.NotReady.Count > 0 ||
+		r.Diagnostics.Unserved.Count > 0 ||
 		r.Diagnostics.NoProxies ||
 		r.Diagnostics.NoModels
 }
@@ -156,6 +161,7 @@ type proxyEntry struct {
 	key       string
 	namespace string
 	selector  labels.Selector
+	ready     bool
 }
 
 type modelEntry struct {
@@ -233,10 +239,11 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 				key:       ns + "/" + item.GetName(),
 				namespace: ns,
 				selector:  proxySelector(item),
+				ready:     proxyReady(item),
 			}
 			proxies[entry.key] = entry
 			st.Proxies++
-			if !proxyReady(item) {
+			if !entry.ready {
 				res.Diagnostics.NotReady.add(entry.key)
 			}
 		}
@@ -268,6 +275,12 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 		}
 	}
 
+	if res.TotalModels() > 0 {
+		for _, key := range unservedProxies(proxies, models) {
+			res.Diagnostics.Unserved.add(key)
+		}
+	}
+
 	res.Diagnostics.NoProxies = res.TotalProxies() == 0
 	res.Diagnostics.NoModels = res.TotalModels() == 0
 
@@ -286,6 +299,7 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 		"ambiguous", res.Diagnostics.Ambiguous.Count,
 		"dangling", res.Diagnostics.Dangling.Count,
 		"notReady", res.Diagnostics.NotReady.Count,
+		"unserved", res.Diagnostics.Unserved.Count,
 		"transport", res.Diagnostics.Transport.Count,
 	)
 	return res
@@ -402,6 +416,37 @@ func modelFrom(item unstructured.Unstructured) modelEntry {
 		ref:       ref,
 		refNS:     refNS,
 	}
+}
+
+// unservedProxies returns the sorted Ready proxy keys no discovered model is
+// eligible to serve, the case upstream still marks Ready (markReady renders
+// zero models happily): an explicit proxyRef pins to that proxy regardless of
+// selector or namespace; an unpinned model is adopted only by same-namespace
+// proxies with an omitted or matching modelSelector.
+func unservedProxies(proxies map[string]proxyEntry, models []modelEntry) []string {
+	served := make(map[string]bool, len(proxies))
+	for _, m := range models {
+		if m.ref != "" {
+			key := m.refNS + "/" + m.ref
+			if _, ok := proxies[key]; ok {
+				served[key] = true
+			}
+			continue
+		}
+		for key, p := range proxies {
+			if p.namespace == m.namespace && (p.selector == nil || p.selector.Matches(labels.Set(m.labels))) {
+				served[key] = true
+			}
+		}
+	}
+	var unserved []string
+	for key, p := range proxies {
+		if p.ready && !served[key] {
+			unserved = append(unserved, key)
+		}
+	}
+	sort.Strings(unserved)
+	return unserved
 }
 
 func servingProxies(proxies map[string]proxyEntry, m modelEntry) int {

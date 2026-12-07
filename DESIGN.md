@@ -2581,11 +2581,12 @@ in-process passes over the listed namespaces, listing the LiteLLM operator's
 client: no operator types are vendored, and the reads use their own client so
 the cached-client informer boundary is untouched. Each pass classifies bounded
 findings — CRDs absent, Forbidden, ambiguous or dangling proxy bindings,
-proxies not `Ready`, empty inventory — and reports them as the `litellm`
-connector's `discovery` capability state and availability in the connector
-diagnostics vocabulary: absent CRDs are unsupported, refusals unreachable,
-configuration findings degraded, otherwise available. Nothing is retained
-beyond counts and capped name samples, and no finding is a silent fallback.
+proxies not `Ready`, Ready proxies no discovered model can bind to, empty
+inventory — and reports them as the `litellm` connector's `discovery`
+capability state and availability in the connector diagnostics vocabulary:
+absent CRDs are unsupported, refusals unreachable, configuration findings
+degraded, otherwise available. Nothing is retained beyond counts and capped
+name samples, and no finding is a silent fallback.
 Unset flags build and list nothing: the chart renders neither flags nor RBAC,
 so the default deployment is identical to one without the feature. The chart's
 `litellm` values block renders the flags plus a namespaced read-only

@@ -222,6 +222,11 @@ func TestDiscoverBindingClassification(t *testing.T) {
 	if got := res.Diagnostics.NotReady.Count; got != 1 || !sampleContains(res.Diagnostics.NotReady.Samples, "a/stale") {
 		t.Errorf("notReady = %d %v, want a/stale", got, res.Diagnostics.NotReady.Samples)
 	}
+	// Every Ready proxy here serves a model (adopt also via the cross-namespace pin),
+	// and the not-Ready stale proxy's emptiness is NotReady's finding alone.
+	if res.Diagnostics.Unserved.Count != 0 {
+		t.Errorf("unserved = %d %v, want 0", res.Diagnostics.Unserved.Count, res.Diagnostics.Unserved.Samples)
+	}
 	if res.Availability != connector.AvailabilityDegraded {
 		t.Errorf("availability = %q, want degraded", res.Availability)
 	}
@@ -248,6 +253,56 @@ func TestDiscoverAllAdoptingProxyIsSufficient(t *testing.T) {
 	if res.Diagnostics.Ambiguous.Count != 0 {
 		t.Errorf("ambiguous = %d, want 0 for one adopting proxy", res.Diagnostics.Ambiguous.Count)
 	}
+}
+
+func TestDiscoverReadyProxyWithoutEligibleModel(t *testing.T) {
+	t.Run("selector mismatch with an existing model is degraded", func(t *testing.T) {
+		dyn := fakeDynamic(
+			proxyObject("ns", "gold", selectorSpec(map[string]string{"tier": "gold"}), true),
+			modelObject("ns", "silver", map[string]string{"tier": "silver"}, "", ""),
+		)
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if got := res.Diagnostics.Unserved.Count; got != 1 || !sampleContains(res.Diagnostics.Unserved.Samples, "ns/gold") {
+			t.Errorf("unserved = %d %v, want ns/gold", got, res.Diagnostics.Unserved.Samples)
+		}
+		if res.Availability != connector.AvailabilityDegraded {
+			t.Errorf("availability = %q, want degraded", res.Availability)
+		}
+	})
+
+	t.Run("explicit pin overrides a mismatched selector", func(t *testing.T) {
+		dyn := fakeDynamic(
+			proxyObject("ns", "gold", selectorSpec(map[string]string{"tier": "gold"}), true),
+			modelObject("ns", "silver", map[string]string{"tier": "silver"}, "gold", ""),
+		)
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if res.Diagnostics.Unserved.Count != 0 {
+			t.Errorf("unserved = %d %v, want 0 for a pinned model", res.Diagnostics.Unserved.Count, res.Diagnostics.Unserved.Samples)
+		}
+		if res.Availability != connector.AvailabilityAvailable {
+			t.Errorf("availability = %q, want available", res.Availability)
+		}
+	})
+
+	t.Run("empty inventory stays NoModels' finding", func(t *testing.T) {
+		dyn := fakeDynamic(proxyObject("ns", "gold", selectorSpec(map[string]string{"tier": "gold"}), true))
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if !res.Diagnostics.NoModels || res.Diagnostics.Unserved.Count != 0 {
+			t.Errorf("noModels = %v unserved = %d, want NoModels only", res.Diagnostics.NoModels, res.Diagnostics.Unserved.Count)
+		}
+		if res.Availability != connector.AvailabilityDegraded {
+			t.Errorf("availability = %q, want degraded", res.Availability)
+		}
+	})
 }
 
 func TestDiscoverDiagnosticsBounded(t *testing.T) {
