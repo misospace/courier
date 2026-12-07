@@ -325,6 +325,10 @@ type TerminalDiagnosticSummary struct {
 	ExitCode   *int32       `json:"exitCode,omitempty"`
 	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
 	Freshness  Freshness    `json:"freshness"`
+	// Notice is the bounded human-attention notice-delivery receipt (#942), so a
+	// run row distinguishes a needs-human whose notice landed from one whose
+	// delivery is missing or unknown. Absent when no notice was asked for.
+	Notice *NoticeDeliveryView `json:"notice,omitempty"`
 }
 
 // RunDetail is the single-run response for GET runs/{name}: a RunSummary plus
@@ -377,6 +381,22 @@ type CoordinatorDiagnostic struct {
 	// (LaneHealth.Cooldown.NextEligibleAt) is the operator's separate admission
 	// decision over every contributing exhaustion.
 	ProviderResetAt *metav1.Time `json:"providerResetAt,omitempty"`
+	// Notice mirrors status.terminalDiagnostic.notice: the bounded receipt of
+	// delivering the human-attention notice on a needs-decision or
+	// external-blocker ending (#942). It distinguishes a terminal needs-human
+	// whose notice is confirmed delivered (posted) from one whose delivery is
+	// missing (failed, not_attempted) or unknown. Absent when the ending asked
+	// for no notice; absence is never read as a delivered notice.
+	Notice *NoticeDeliveryView `json:"notice,omitempty"`
+}
+
+// NoticeDeliveryView is the redacted projection of a NoticeDelivery receipt:
+// only the closed delivery state and the bounded identifiers (#942). No
+// question, blocker text, or forge error is ever projected.
+type NoticeDeliveryView struct {
+	State     string `json:"state"`
+	NoticeID  string `json:"noticeID,omitempty"`
+	CommentID string `json:"commentID,omitempty"`
 }
 
 // ContainerIdentity carries only the coordinator container's name, restart

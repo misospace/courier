@@ -1649,6 +1649,10 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 					intent.diagnostic.ProviderResetAt = reset
 				}
 			}
+			// A decision or external-blocker ending may carry the executor's
+			// bounded notice-delivery receipt (#942). Copy it beside the cause;
+			// it never alters the phase, result, or category computed above.
+			intent.diagnostic.Notice = coordinatorHandoffNotice(pod)
 		}
 		result, err := r.transitionTerminal(ctx, run, phase, "", intent, terminationSummary)
 		if err == nil && noChangeHold {
@@ -2886,6 +2890,11 @@ type terminationMessage struct {
 	// until the exhausted allowance may return. Absent on every other ending,
 	// where it carries no meaning.
 	ProviderResetAfterSeconds int64 `json:"provider_reset_after_seconds,omitempty"`
+	// Notice is the executor's bounded receipt for delivering the human-attention
+	// notice on a needs-decision or external-blocker ending, carried apart from
+	// the work outcome (#942). It is copied onto the terminal diagnostic only
+	// after validation, and never read to decide the phase or result.
+	Notice *courierv1alpha1.NoticeDelivery `json:"notice,omitempty"`
 }
 
 func boundedWorkspaceSafety(in *courierv1alpha1.WorkspaceSafetyEvidence) *courierv1alpha1.WorkspaceSafetyEvidence {
@@ -2899,6 +2908,37 @@ func boundedWorkspaceSafety(in *courierv1alpha1.WorkspaceSafetyEvidence) *courie
 		return value
 	}
 	return &courierv1alpha1.WorkspaceSafetyEvidence{State: in.State, Branch: bound(in.Branch, 256), Head: bound(in.Head, 128), RemoteHead: bound(in.RemoteHead, 128)}
+}
+
+// boundedNoticeDelivery validates the notice receipt a validated handoff carried
+// (#942). Only a known delivery state survives; an unknown state or an
+// over-long identifier is dropped rather than persisted, so a malformed or
+// inflated handoff can never reach the durable status or the read model. The
+// receipt never changes the phase, result, or category — it is copied beside
+// them.
+func boundedNoticeDelivery(in *courierv1alpha1.NoticeDelivery) *courierv1alpha1.NoticeDelivery {
+	if in == nil {
+		return nil
+	}
+	switch in.State {
+	case courierv1alpha1.NoticeDeliveryNotAttempted,
+		courierv1alpha1.NoticeDeliveryPosted,
+		courierv1alpha1.NoticeDeliveryFailed,
+		courierv1alpha1.NoticeDeliveryUnknown:
+	default:
+		return nil
+	}
+	bound := func(value string, max int) string {
+		if len(value) > max {
+			return ""
+		}
+		return value
+	}
+	return &courierv1alpha1.NoticeDelivery{
+		State:     in.State,
+		NoticeID:  bound(in.NoticeID, 128),
+		CommentID: bound(in.CommentID, 128),
+	}
 }
 
 func validTerminationPhaseResult(exitCode int32, phase, result string) bool {
@@ -2995,6 +3035,18 @@ func providerResetDeadline(now time.Time, pod *corev1.Pod) (*metav1.Time, bool) 
 		return nil, false
 	}
 	return &metav1.Time{Time: now.UTC().Add(time.Duration(seconds) * time.Second)}, true
+}
+
+// coordinatorHandoffNotice reads the notice-delivery receipt a validated
+// termination handoff carried and returns it bounded and validated (#942). An
+// absent or invalid receipt yields nil; the read is advisory and never decides
+// the run's phase, result, or category.
+func coordinatorHandoffNotice(pod *corev1.Pod) *courierv1alpha1.NoticeDelivery {
+	message, valid := parseCoordinatorTermination(pod)
+	if !valid {
+		return nil
+	}
+	return boundedNoticeDelivery(message.Notice)
 }
 
 func coordinatorTermination(pod *corev1.Pod) (int32, string, string, *courierv1alpha1.RunTelemetry, bool) {

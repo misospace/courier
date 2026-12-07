@@ -545,6 +545,52 @@ type WorkspaceSafetyEvidence struct {
 	RemoteHead string `json:"remoteHead,omitempty"`
 }
 
+// NoticeDeliveryState is the bounded delivery state of a human-attention
+// notice — a needs-decision question or an external-blocker explanation —
+// recorded apart from the run's work outcome: a notice that never arrived does
+// not make correct work fail, and a delivered notice never makes work succeed
+// (#942).
+// +kubebuilder:validation:Enum=not_attempted;posted;failed;unknown
+type NoticeDeliveryState string
+
+const (
+	// NoticeDeliveryNotAttempted: nothing was submitted — the run was stale or
+	// cancelled, no target resolved, or the forge write was refused before
+	// submission (capability unavailable). Pre-submit refusals land here.
+	NoticeDeliveryNotAttempted NoticeDeliveryState = "not_attempted"
+	// NoticeDeliveryPosted: a forge response confirmed the comment, or an
+	// authoritative re-read found the notice already present for this identity.
+	NoticeDeliveryPosted NoticeDeliveryState = "posted"
+	// NoticeDeliveryFailed: the forge was reached and definitively refused the
+	// write (a non-availability answer), so no notice exists for this identity.
+	NoticeDeliveryFailed NoticeDeliveryState = "failed"
+	// NoticeDeliveryUnknown: the write may or may not have landed — a lost
+	// response, a transient forge failure, or unsupported reconciliation. Never
+	// proof of failure, so no blind retry.
+	NoticeDeliveryUnknown NoticeDeliveryState = "unknown"
+)
+
+// NoticeDelivery is the durable, bounded receipt of one human-attention
+// notice's delivery to the run's issue or pull request, carried separately
+// from the terminal work outcome (#942). It records only a machine-readable
+// state and identifiers: no question, blocker text, or forge error is retained,
+// so a receipt can never leak a token or unbounded model-authored text.
+type NoticeDelivery struct {
+	// State is the bounded delivery state.
+	State NoticeDeliveryState `json:"state"`
+	// NoticeID is the deterministic identity scoped to run, incarnation,
+	// outcome, and intended target, so reconciliation recognizes the same notice
+	// and never duplicates it.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	NoticeID string `json:"noticeID,omitempty"`
+	// CommentID is the forge-assigned comment identity, recorded only when a
+	// write response or an authoritative re-read observed it.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	CommentID string `json:"commentID,omitempty"`
+}
+
 // TerminalDiagnostic is the durable, bounded, redacted record of how a run's
 // coordinator ended. The operator captures it before pod cleanup so the cause
 // survives pod deletion and controller restart. It is best-effort: absent when
@@ -579,6 +625,13 @@ type TerminalDiagnostic struct {
 	// missing, malformed, or out of bounds; the operator never invents one.
 	// +optional
 	ProviderResetAt *metav1.Time `json:"providerResetAt,omitempty"`
+	// Notice reports delivery of the human-attention notice for a
+	// needs-decision or external-blocker ending, kept separate from the work
+	// outcome so the operator read model distinguishes a terminal needs-human
+	// from confirmed or missing notice delivery (#942). Absent when the ending
+	// asked for no notice or the handoff carried no delivery receipt.
+	// +optional
+	Notice *NoticeDelivery `json:"notice,omitempty"`
 }
 
 // TerminalContainerDiagnostic is the bounded pod/container identity retained
