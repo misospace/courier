@@ -576,20 +576,27 @@
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
 {{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
 {{- end }}
+{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
+  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
+  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
+  pins both lists to those sources. */}}
+{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
+{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
 {{- $litellm := .Values.litellm }}
 {{- if $litellm.enabled }}
 {{- if not $litellm.operatorNamespaces }}
 {{- fail "litellm.enabled requires litellm.operatorNamespaces" }}
 {{- end }}
-{{- $hasLitellmProxySelector := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--litellm-proxy-selector=" $arg }}{{- $hasLitellmProxySelector = true }}{{- end }}
-{{- end }}
+{{- /* Explicit args win, resolved with Go flag-package semantics so any
+  form (--flag, -flag, --flag value, --flag=value) counts and the manager's
+  own last-occurrence rule decides between it and the rendered value. */}}
+{{- $litellmScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "litellm-proxy-selector" "litellm-operator-namespace") "out" $litellmScan) }}
 {{- range $ns := $litellm.operatorNamespaces }}
 {{- $flag := printf "--litellm-operator-namespace=%s" $ns }}
-{{- if not (has $flag $args) }}{{- $args = append $args $flag }}{{- end }}
+{{- if and (not (has $flag $args)) (ne $ns (get $litellmScan "litellm-operator-namespace")) }}{{- $args = append $args $flag }}{{- end }}
 {{- end }}
-{{- if and $litellm.proxySelector (not $hasLitellmProxySelector) }}{{- $args = append $args (printf "--litellm-proxy-selector=%s" $litellm.proxySelector) }}{{- end }}
+{{- if and $litellm.proxySelector (not (get $litellmScan "litellm-proxy-selector.seen")) }}{{- $args = append $args (printf "--litellm-proxy-selector=%s" $litellm.proxySelector) }}{{- end }}
 {{- end }}
 {{- $contributeAPI := .Values.contributeAPI }}
 {{- if $contributeAPI.enabled }}
@@ -668,12 +675,6 @@
    Secret, validateContributeReadFlags (cmd/main.go) exits the manager at
    startup, so a live console fails the render on that pairing before any
    status URL check. */}}
-{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
-  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
-  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
-  pins both lists to those sources. */}}
-{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
-{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
 {{- $managerServesStatusReads := true }}
 {{- if $consoleLive }}
 {{- $statusRead := dict }}

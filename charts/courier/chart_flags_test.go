@@ -151,7 +151,7 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 
 	// Every flag courier.scanGoFlags watches must exist as a value-taking
 	// flag in the binary that resolves it.
-	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key"}
+	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace"}
 	consoleWatch := []string{"contribute-status-url", "contribute-status-token-file"}
 	for _, name := range managerWatch {
 		if !manager.value[name] {

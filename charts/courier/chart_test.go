@@ -642,6 +642,24 @@ func TestChartRendersLiteLLMDiscovery(t *testing.T) {
 		t.Fatal("explicit --litellm-proxy-selector arg missing from output")
 	}
 
+	// The same holds for the two-token form the Go flag package accepts:
+	// the chart must see it and stay out of the manager's last-occurrence way.
+	twoToken := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "litellm.proxySelector=app=litellm",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace,llm-a,--litellm-proxy-selector,user-chosen}",
+	)
+	if count := strings.Count(twoToken, "litellm-proxy-selector"); count != 1 {
+		t.Fatalf("explicit two-token --litellm-proxy-selector produced %d mentions, want exactly 1:\n%s", count, twoToken)
+	}
+	if count := strings.Count(twoToken, "litellm-operator-namespace"); count != 2 {
+		t.Fatalf("explicit two-token --litellm-operator-namespace llm-a with value llm-b produced %d mentions, want exactly 2:\n%s", count, twoToken)
+	}
+	if !strings.Contains(twoToken, "--litellm-operator-namespace=llm-b") {
+		t.Fatal("chart dropped the operator namespace that had no explicit flag")
+	}
+
 	// Enabled without any operator namespace fails the render.
 	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
 		"--set", "litellm.enabled=true",
