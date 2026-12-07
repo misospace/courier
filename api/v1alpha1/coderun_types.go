@@ -565,8 +565,9 @@ const (
 	// write (a non-availability answer), so no notice exists for this identity.
 	NoticeDeliveryFailed NoticeDeliveryState = "failed"
 	// NoticeDeliveryUnknown: the write may or may not have landed — a lost
-	// response, a transient forge failure, or unsupported reconciliation. Never
-	// proof of failure, so no blind retry.
+	// response, a transient forge failure, or a reconciliation read that could
+	// not rule out an earlier write, in which case the notice is withheld.
+	// Never proof of failure, so no blind retry.
 	NoticeDeliveryUnknown NoticeDeliveryState = "unknown"
 )
 

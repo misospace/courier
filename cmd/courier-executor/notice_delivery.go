@@ -78,11 +78,14 @@ func (r reporter) postOutcomeComment(ctx context.Context, body string) {
 
 // deliverNotice writes one notice through the forge capability and records its
 // delivery state. When reconcile is set it first reads authoritative existing
-// comments so a notice that already landed is never duplicated. A success is
-// only ever claimed from a forge response or an observed existing notice; a lost
-// response or a transient forge failure is unknown, never proof of failure, and
-// never triggers a blind retry. It is best-effort for the run's ending: the
-// receipt travels on the durable handoff while the ending stands on its own.
+// comments so a notice that already landed is never duplicated, and a listing
+// read that fails withholds the write as unknown: an unread world cannot rule
+// out an earlier delivery, so submitting anyway is the blind retry the
+// reconciliation contract forbids (#942). A success is only ever claimed from a
+// forge response or an observed existing notice; a lost response or a transient
+// forge failure is unknown, never proof of failure, and never triggers a blind
+// retry. It is best-effort for the run's ending: the receipt travels on the
+// durable handoff while the ending stands on its own.
 func (r reporter) deliverNotice(ctx context.Context, body, scope string, reconcile bool) *courierv1alpha1.NoticeDelivery {
 	identity := computeNoticeID(r.cfg.RunID, r.cfg.PodUID, scope, r.cfg.Repo, r.cfg.Ref)
 	delivery := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
@@ -107,7 +110,11 @@ func (r reporter) deliverNotice(ctx context.Context, body, scope string, reconci
 
 	if reconcile && provider.Capabilities().Available(forge.CapabilityListComments).Available {
 		commentID, found, lookupErr := findNoticeComment(ctx, provider, r.cfg.Repo, r.cfg.Ref, identity)
-		if lookupErr == nil && found {
+		if lookupErr != nil {
+			delivery.State = courierv1alpha1.NoticeDeliveryUnknown
+			return r.finishNotice(delivery, "existing notices could not be read; the notice was withheld so a possibly-landed earlier write is not duplicated")
+		}
+		if found {
 			delivery.State = courierv1alpha1.NoticeDeliveryPosted
 			delivery.CommentID = commentID
 			return r.finishNotice(delivery, "")

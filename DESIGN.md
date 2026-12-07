@@ -513,7 +513,9 @@ reconciles against authoritative existing comments by a deterministic identity
 scoped to run, pod incarnation, outcome, and target, so a notice that already
 landed is never duplicated and a stale or cancelled run delivers nothing. A lost
 or transiently-failed write is `unknown`, never proof of failure, and never
-triggers a blind retry (#942). Delivery is recorded on the terminal diagnostic
+triggers a blind retry; a reconciliation read that fails withholds the notice as
+`unknown` rather than submitting a write that could duplicate the delivery it
+cannot rule out (#942). Delivery is recorded on the terminal diagnostic
 as a bounded receipt — `not_attempted`, `posted`, `failed`, or `unknown` with the
 observed comment id — kept apart from the work outcome: a delivered notice never
 makes work succeed, and a missing or unknown notice never reclassifies a correct

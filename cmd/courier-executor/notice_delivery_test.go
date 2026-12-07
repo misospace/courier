@@ -22,7 +22,10 @@ func TestComputeNoticeIDIsDeterministic(t *testing.T) {
 	if len(base) != 64 {
 		t.Fatalf("identity %q is not a 64-hex digest", base)
 	}
-	variants := []struct{ name, runID, incarnation, scope, repo string; ref int }{
+	variants := []struct {
+		name, runID, incarnation, scope, repo string
+		ref                                   int
+	}{
 		{"run", "run-2", "uid-1", outcomeNeedsDecision, "acme/widgets", 7},
 		{"incarnation", "run-1", "uid-2", outcomeNeedsDecision, "acme/widgets", 7},
 		{"scope", "run-1", "uid-1", outcomeBlockedExternal, "acme/widgets", 7},
@@ -50,12 +53,14 @@ func TestBoundedNoticeReasonTrimsToBound(t *testing.T) {
 	}
 }
 
-// forgeFixture records every comment POST the run makes and answers comment
-// listings with a test-supplied body. postStatus 0 or 200 accepts the write.
+// forgeFixture answers comment listings with a test-supplied status and body,
+// answers comment writes with postStatus, and records only the comments the
+// forge actually created (status 0 means 200).
 type forgeFixture struct {
-	server *httptest.Server
-	mu     sync.Mutex
-	posted []string
+	server     *httptest.Server
+	mu         sync.Mutex
+	posted     []string
+	listStatus int
 }
 
 func (f *forgeFixture) comments() []string {
@@ -64,23 +69,28 @@ func (f *forgeFixture) comments() []string {
 	return append([]string(nil), f.posted...)
 }
 
-func newForgeFixture(t *testing.T, postStatus int, listBody string) *forgeFixture {
+func newForgeFixture(t *testing.T, postStatus, listStatus int, listBody string) *forgeFixture {
 	t.Helper()
-	fixture := &forgeFixture{}
+	fixture := &forgeFixture{listStatus: listStatus}
 	fixture.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/comments") {
 			if r.Method == http.MethodPost {
 				body, _ := io.ReadAll(r.Body)
-				fixture.mu.Lock()
-				fixture.posted = append(fixture.posted, string(body))
-				fixture.mu.Unlock()
 				if postStatus != 0 && postStatus != http.StatusOK {
 					w.WriteHeader(postStatus)
 					_, _ = io.WriteString(w, `{"message":"refused"}`)
 					return
 				}
+				fixture.mu.Lock()
+				fixture.posted = append(fixture.posted, string(body))
+				fixture.mu.Unlock()
 				_, _ = io.WriteString(w, `{"id":99}`)
+				return
+			}
+			if fixture.listStatus != 0 && fixture.listStatus != http.StatusOK {
+				w.WriteHeader(fixture.listStatus)
+				_, _ = io.WriteString(w, `{"message":"listing refused"}`)
 				return
 			}
 			if listBody != "" {
@@ -131,7 +141,7 @@ func noticeFromLine(t *testing.T, out string) map[string]any {
 }
 
 func TestOutcomeNoticePostedReceiptCarriedOnTermination(t *testing.T) {
-	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, ""), "7", "Which payment provider should the run use?")
+	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, 0, ""), "7", "Which payment provider should the run use?")
 	if code != exitNeedsHuman {
 		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
 	}
@@ -148,7 +158,7 @@ func TestOutcomeNoticePostedReceiptCarriedOnTermination(t *testing.T) {
 }
 
 func TestOutcomeNoticeUnknownWhenForgeWriteFails(t *testing.T) {
-	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusInternalServerError, ""), "7", "Which provider?")
+	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusInternalServerError, 0, ""), "7", "Which provider?")
 	if code != exitNeedsHuman {
 		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
 	}
@@ -162,7 +172,7 @@ func TestOutcomeNoticeUnknownWhenForgeWriteFails(t *testing.T) {
 }
 
 func TestOutcomeNoticeFailedOnDefinitiveRefusal(t *testing.T) {
-	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusUnprocessableEntity, ""), "7", "Which provider?")
+	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusUnprocessableEntity, 0, ""), "7", "Which provider?")
 	if code != exitNeedsHuman {
 		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
 	}
@@ -176,7 +186,7 @@ func TestOutcomeNoticeFailedOnDefinitiveRefusal(t *testing.T) {
 }
 
 func TestOutcomeNoticeNotAttemptedWithoutRef(t *testing.T) {
-	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, ""), "", "Which provider?")
+	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, 0, ""), "", "Which provider?")
 	if code != exitNeedsHuman {
 		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
 	}
@@ -196,7 +206,7 @@ func TestOutcomeNoticeNotAttemptedWithoutRef(t *testing.T) {
 func TestOutcomeNoticeNotDuplicatedWhenAlreadyPosted(t *testing.T) {
 	identity := computeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
 	seed := `[{"id":555,"body":"` + strings.ReplaceAll(noticeMarkerLine(identity), `"`, `\"`) + `"}]`
-	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, seed), "7", "Which payment provider should the run use?")
+	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, 0, seed), "7", "Which payment provider should the run use?")
 	if code != exitNeedsHuman {
 		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
 	}
@@ -209,5 +219,26 @@ func TestOutcomeNoticeNotDuplicatedWhenAlreadyPosted(t *testing.T) {
 	}
 	if notice["commentID"] != "555" {
 		t.Fatalf("notice commentID = %v, want the observed 555", notice["commentID"])
+	}
+}
+
+// TestOutcomeNoticeWithheldWhenReconcileReadFails pins the reconciliation
+// contract: an unread authoritative listing cannot rule out an earlier
+// delivery, so the write is suppressed and the receipt is unknown — for a
+// transient refusal and for a definitive one alike, because neither proves
+// absence.
+func TestOutcomeNoticeWithheldWhenReconcileReadFails(t *testing.T) {
+	for _, refusal := range []int{http.StatusInternalServerError, http.StatusForbidden} {
+		code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, refusal, ""), "7", "Which provider?")
+		if code != exitNeedsHuman {
+			t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
+		}
+		if len(comments) != 0 {
+			t.Fatalf("an unread listing (%d) must suppress the write, got %d comments", refusal, len(comments))
+		}
+		notice := noticeFromLine(t, out)
+		if notice["state"] != string(courierv1alpha1.NoticeDeliveryUnknown) {
+			t.Fatalf("an unread listing (%d) must be unknown, got %v", refusal, notice["state"])
+		}
 	}
 }
