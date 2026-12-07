@@ -3,11 +3,29 @@ package extcap
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
+)
+
+// ProviderMiniMax names the builtin MiniMax adapter; builtin providers
+// resolve through builtinProviders, where a new adapter registers.
+const ProviderMiniMax = "minimax"
+
+const (
+	// minimaxCodingModel is the one subscription-plan quota row that measures
+	// the coding allowance. Other rows (e.g. "video") meter separate pools
+	// and must never gate coding admission (#981).
+	minimaxCodingModel = "general"
+
+	miniMaxDefaultBaseURL     = "https://www.minimax.io"
+	miniMaxRemainsPath        = "/v1/token_plan/remains"
+	maxMiniMaxResponseBytes   = 1 << 20
+	miniMaxRequestContentType = "application/json"
 )
 
 // minimaxProvider reads MiniMax's subscription-plan remains endpoint. The
@@ -20,6 +38,11 @@ type minimaxProvider struct {
 }
 
 func newMiniMaxProvider(cfg CheckConfig, client *http.Client, lookup TokenFunc) (*minimaxProvider, error) {
+	if cfg.ModelName == "" {
+		cfg.ModelName = minimaxCodingModel
+	} else if cfg.ModelName != minimaxCodingModel {
+		return nil, fmt.Errorf("check %q: provider %q measures only the %q allowance, not %q", cfg.CapacityID, cfg.ProviderName, minimaxCodingModel, cfg.ModelName)
+	}
 	if lookup == nil {
 		return nil, fmt.Errorf("check %q: provider %q requires a token lookup function", cfg.CapacityID, cfg.ProviderName)
 	}
@@ -52,7 +75,7 @@ func (p *minimaxProvider) Remaining(ctx context.Context) (float64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("minimax: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
 	}
-	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + MiniMaxRemainsPath
+	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + miniMaxRemainsPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, fmt.Errorf("minimax: build request: %w", err)
@@ -62,6 +85,16 @@ func (p *minimaxProvider) Remaining(ctx context.Context) (float64, error) {
 
 	resp, err := p.client.Do(req)
 	if err != nil {
+		// Fixed-text refusal or the bare transport cause: both the
+		// redirect wrapper and url.Error quote a URL, and an admin-set
+		// baseURL path or a poisoned Location can carry credentials.
+		if errors.Is(err, errRedirectRefused) {
+			return 0, errRedirectRefused
+		}
+		var targetErr *url.Error
+		if errors.As(err, &targetErr) {
+			return 0, fmt.Errorf("minimax: request failed: %w", targetErr.Err)
+		}
 		return 0, fmt.Errorf("minimax: request failed: %w", err)
 	}
 	defer func() {

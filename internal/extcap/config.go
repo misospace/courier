@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
@@ -54,8 +55,12 @@ func ValidateCheck(cfg *CheckConfig) error {
 	if cfg.CapacityID == "" {
 		return fmt.Errorf("%s: capacityID is required", name)
 	}
-	if labelErrs := utilvalidation.IsDNS1123Label(cfg.CapacityID); len(labelErrs) > 0 {
-		return fmt.Errorf("%s: capacityID must be a valid DNS-1123 label; got: %s", name, strings.Join(labelErrs, ", "))
+	// The identity vocabulary is LaneProfile's own: a name (DNS subdomain)
+	// or an opaque trimmed capacityGroup, at most 253 characters. Anything
+	// narrower would make real shared-pool identities inexpressible (#981).
+	// Rune count, matching the CRD MaxLength semantics.
+	if n := utf8.RuneCountInString(cfg.CapacityID); n > maxCapacityIDLength {
+		return fmt.Errorf("%s: capacityID must not exceed %d characters; got %d", name, maxCapacityIDLength, n)
 	}
 	cfg.ProviderName = strings.TrimSpace(cfg.ProviderName)
 	if cfg.ProviderName == "" {
@@ -66,7 +71,12 @@ func ValidateCheck(cfg *CheckConfig) error {
 		return fmt.Errorf("%s: unknown provider %q", name, cfg.ProviderName)
 	}
 	cfg.ModelName = strings.TrimSpace(cfg.ModelName)
-	if cfg.ModelName == "" {
+	switch {
+	case spec.measuredModel != "" && cfg.ModelName == "":
+		cfg.ModelName = spec.measuredModel
+	case spec.measuredModel != "" && cfg.ModelName != spec.measuredModel:
+		return fmt.Errorf("%s: provider %q measures only %q; modelName %q is not supported", name, cfg.ProviderName, spec.measuredModel, cfg.ModelName)
+	case cfg.ModelName == "":
 		return fmt.Errorf("%s: modelName is required", name)
 	}
 	if cfg.BlockAtPercent == nil {
@@ -131,16 +141,26 @@ func ValidateCheck(cfg *CheckConfig) error {
 
 func percent(v float64) *float64 { return &v }
 
+// maxCapacityIDLength matches the LaneProfile name and capacityGroup ceiling
+// (MaxLength 253, counted in runes), the vocabulary a check's capacityID
+// answers to.
+const maxCapacityIDLength = 253
+
 // validateBaseURL keeps a subscription token off the wire in plaintext: only
-// https origins, or plain http to a loopback host for tests, and never a
-// query or fragment that could smuggle credentials into the request target.
+// https origins, or plain http to a loopback host for tests, never userinfo,
+// and never a query or fragment that could smuggle credentials into the
+// request target. Errors never quote the raw URL: it may itself carry the
+// credentials the check was meant to keep in a Secret.
 func validateBaseURL(name, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("%s: baseURL %q is not a valid URL: %v", name, raw, err)
+		return fmt.Errorf("%s: baseURL is not a valid URL", name)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s: baseURL must not carry userinfo; credentials belong in the credential Secret reference", name)
 	}
 	if u.Host == "" {
-		return fmt.Errorf("%s: baseURL %q must include a host", name, raw)
+		return fmt.Errorf("%s: baseURL must include a host", name)
 	}
 	switch u.Scheme {
 	case "https":
@@ -148,16 +168,16 @@ func validateBaseURL(name, raw string) error {
 		host := u.Hostname()
 		if ip := net.ParseIP(host); ip != nil {
 			if !ip.IsLoopback() {
-				return fmt.Errorf("%s: baseURL %q must be https unless the host is loopback", name, raw)
+				return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
 			}
 		} else if host != "localhost" {
-			return fmt.Errorf("%s: baseURL %q must be https unless the host is loopback", name, raw)
+			return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
 		}
 	default:
-		return fmt.Errorf("%s: baseURL %q must use the https scheme (or http with a loopback host)", name, raw)
+		return fmt.Errorf("%s: baseURL must use the https scheme (or http with a loopback host)", name)
 	}
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return fmt.Errorf("%s: baseURL %q must not carry a query or fragment", name, raw)
+		return fmt.Errorf("%s: baseURL must not carry a query or fragment", name)
 	}
 	return nil
 }

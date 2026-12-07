@@ -157,7 +157,9 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 		} else {
 			rc.lastFailure = ReasonProviderError
 		}
-		logger.V(1).Info("external capacity fetch failed", "capacityID", rc.cfg.CapacityID, "reason", rc.lastFailure, "error", err)
+		// Only the closed-vocabulary reason is logged: transport and
+		// provider error strings can quote URLs that carry credentials.
+		logger.V(1).Info("external capacity fetch failed", "capacityID", rc.cfg.CapacityID, "provider", rc.cfg.ProviderName, "reason", rc.lastFailure)
 	} else {
 		// The fold forgets available across a fetch failure or a stale
 		// gap: releasing a fail-closed identity requires a reading at or
@@ -204,6 +206,9 @@ func (r *Registry) postureLocked(rc *runtimeCheck, now time.Time) Posture {
 	default:
 		p.State = StateBlocked
 		p.Reason = ReasonBelowBlock
+		if rc.remaining > *rc.cfg.BlockAtPercent {
+			p.Reason = ReasonBelowResume
+		}
 	}
 	if p.State == StateAvailable {
 		rc.blockedSince = time.Time{}

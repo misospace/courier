@@ -119,6 +119,26 @@ func TestPostureInitialAndUnknownIdentity(t *testing.T) {
 	}
 }
 
+// TestSharedGroupIdentityIsAnsweredVerbatim pins that a capacityID taken from
+// a shared LaneProfile capacityGroup — opaque, possibly dotted — resolves in
+// the registry without normalization (#981).
+func TestSharedGroupIdentityIsAnsweredVerbatim(t *testing.T) {
+	ctx := context.Background()
+	const shared = "team-a.pool.b/shared-gpu"
+	r, _, providers := newTestRegistry(t, shared)
+	providers[shared].set(80, nil)
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	p, ok := r.Posture(shared)
+	if !ok || p.State != StateAvailable {
+		t.Fatalf("posture = %+v ok=%v, want available", p, ok)
+	}
+	if s := r.Snapshots(); len(s) != 1 || s[0].CapacityID != shared {
+		t.Fatalf("snapshots = %+v, want one for %q", s, shared)
+	}
+}
+
 func TestHysteresis(t *testing.T) {
 	ctx := context.Background()
 	r, _, providers := newTestRegistry(t, "pool")
@@ -129,7 +149,7 @@ func TestHysteresis(t *testing.T) {
 	}{
 		{80, StateAvailable, ReasonWithinThreshold},
 		{40, StateBlocked, ReasonBelowBlock},
-		{55, StateBlocked, ReasonBelowBlock},
+		{55, StateBlocked, ReasonBelowResume},
 		{60, StateAvailable, ReasonWithinThreshold},
 		{55, StateAvailable, ReasonWithinThreshold},
 	}
@@ -156,8 +176,8 @@ func TestFirstReadingInBandFailsClosed(t *testing.T) {
 		t.Fatalf("Fetch: %v", err)
 	}
 	p, _ := r.Posture("pool")
-	if p.State != StateBlocked || p.Reason != ReasonBelowBlock {
-		t.Fatalf("first-ever reading 55: posture = %s/%s, want blocked/%s", p.State, p.Reason, ReasonBelowBlock)
+	if p.State != StateBlocked || p.Reason != ReasonBelowResume {
+		t.Fatalf("first-ever reading 55: posture = %s/%s, want blocked/%s", p.State, p.Reason, ReasonBelowResume)
 	}
 }
 
@@ -215,8 +235,8 @@ func TestFailureOrStalenessForgetsAvailable(t *testing.T) {
 			t.Fatalf("Fetch: %v", err)
 		}
 		p, _ := r.Posture("pool")
-		if p.State != StateBlocked || p.Reason != ReasonBelowBlock {
-			t.Fatalf("in-band reading after fetch failure: posture = %s/%s, want blocked/%s", p.State, p.Reason, ReasonBelowBlock)
+		if p.State != StateBlocked || p.Reason != ReasonBelowResume {
+			t.Fatalf("in-band reading after fetch failure: posture = %s/%s, want blocked/%s", p.State, p.Reason, ReasonBelowResume)
 		}
 		providers["pool"].set(60, nil)
 		if err := r.Fetch(ctx); err != nil {
@@ -238,8 +258,8 @@ func TestFailureOrStalenessForgetsAvailable(t *testing.T) {
 			t.Fatalf("Fetch: %v", err)
 		}
 		p, _ := r.Posture("pool")
-		if p.State != StateBlocked || p.Reason != ReasonBelowBlock {
-			t.Fatalf("in-band reading after stale gap: posture = %s/%s, want blocked/%s", p.State, p.Reason, ReasonBelowBlock)
+		if p.State != StateBlocked || p.Reason != ReasonBelowResume {
+			t.Fatalf("in-band reading after stale gap: posture = %s/%s, want blocked/%s", p.State, p.Reason, ReasonBelowResume)
 		}
 	})
 }

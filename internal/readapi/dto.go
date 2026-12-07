@@ -108,9 +108,10 @@ type LaneHealth struct {
 // ExternalCapacityHealth is the bounded projection of one capacity identity's
 // external observation. State and Reason mirror internal/extcap exactly:
 // State in {available, blocked, unknown}; Reason in {within-threshold,
-// below-block-threshold, never-observed, provider-error, invalid-observation,
-// stale}. RemainingPercent rides only on a fresh verdict; ObservedAt is the
-// last successful fetch; BlockedSince dates the current non-available spell.
+// below-block-threshold, below-resume-threshold, never-observed,
+// provider-error, invalid-observation, stale}. RemainingPercent rides only on
+// a fresh verdict; ObservedAt is the last successful fetch; BlockedSince dates
+// the current non-available spell.
 type ExternalCapacityHealth struct {
 	State            string       `json:"state"`
 	Reason           string       `json:"reason"`

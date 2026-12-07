@@ -29,8 +29,8 @@ func TestParseChecksAppliesDefaults(t *testing.T) {
 	if got.PollIntervalSeconds != 60 || got.TimeoutSeconds != 10 {
 		t.Fatalf("interval/timeout = %d/%d, want 60/10", got.PollIntervalSeconds, got.TimeoutSeconds)
 	}
-	if got.BaseURL != MiniMaxDefaultBaseURL {
-		t.Fatalf("BaseURL = %q, want %q", got.BaseURL, MiniMaxDefaultBaseURL)
+	if got.BaseURL != miniMaxDefaultBaseURL {
+		t.Fatalf("BaseURL = %q, want %q", got.BaseURL, miniMaxDefaultBaseURL)
 	}
 }
 
@@ -148,10 +148,14 @@ func TestValidateCheck(t *testing.T) {
 	}{
 		{"valid", testCheck("pool"), ""},
 		{"missing capacityID", mutate(func(c *CheckConfig) { c.CapacityID = "" }), "capacityID is required"},
-		{"invalid capacityID", mutate(func(c *CheckConfig) { c.CapacityID = "Bad_ID" }), "DNS-1123"},
+		{"dotted capacityID accepted", mutate(func(c *CheckConfig) { c.CapacityID = "team-a.pool.b/shared" }), ""},
+		{"max-length capacityID accepted", mutate(func(c *CheckConfig) { c.CapacityID = strings.Repeat("x", 253) }), ""},
+		{"multibyte max-length capacityID accepted", mutate(func(c *CheckConfig) { c.CapacityID = strings.Repeat("é", 253) }), ""},
+		{"over-long capacityID rejected", mutate(func(c *CheckConfig) { c.CapacityID = strings.Repeat("x", 254) }), "must not exceed 253"},
+		{"over-long multibyte capacityID rejected", mutate(func(c *CheckConfig) { c.CapacityID = strings.Repeat("é", 254) }), "must not exceed 253"},
 		{"unknown provider", mutate(func(c *CheckConfig) { c.ProviderName = "openai" }), "unknown provider"},
 		{"missing provider", mutate(func(c *CheckConfig) { c.ProviderName = "" }), "provider is required"},
-		{"missing modelName", mutate(func(c *CheckConfig) { c.ModelName = "" }), "modelName is required"},
+		{"non-measured model rejected", mutate(func(c *CheckConfig) { c.ModelName = "video" }), "not supported"},
 		{"block above resume", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(70), percent(60) }), "must not exceed"},
 		{"block below range", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(0.5), percent(60) }), "blockAtPercent"},
 		{"resume above range", mutate(func(c *CheckConfig) { c.ResumeAtPercent = percent(101) }), "resumeAtPercent"},
@@ -171,6 +175,7 @@ func TestValidateCheck(t *testing.T) {
 		{"invalid secret key", mutate(func(c *CheckConfig) { c.CredentialSecretKey = "bad key!" }), "credentialSecretKey"},
 		{"http non-loopback rejected", mutate(func(c *CheckConfig) { c.BaseURL = "http://api.example.com" }), "https"},
 		{"non-http scheme rejected", mutate(func(c *CheckConfig) { c.BaseURL = "ftp://api.minimax.io" }), "scheme"},
+		{"userinfo rejected", mutate(func(c *CheckConfig) { c.BaseURL = "https://user:sup3rs3cret@proxy.example.com" }), "userinfo"},
 		{"query rejected", mutate(func(c *CheckConfig) { c.BaseURL = "https://api.minimax.io?token=x" }), "query or fragment"},
 		{"fragment rejected", mutate(func(c *CheckConfig) { c.BaseURL = "https://api.minimax.io#frag" }), "query or fragment"},
 		{"missing host rejected", mutate(func(c *CheckConfig) { c.BaseURL = "https://" }), "host"},
@@ -208,5 +213,48 @@ func TestValidateCheckAllowsLoopbackBaseURL(t *testing.T) {
 		if err := ValidateCheck(&cfg); err != nil {
 			t.Fatalf("ValidateCheck(%q): %v", raw, err)
 		}
+	}
+}
+
+// TestValidateCheckNeverEchoesCredentialBearingBaseURL pins that rejecting a
+// baseURL never repeats what it carried: the whole point of Secret-reference-
+// only configuration is that a pasted credential stays out of startup logs.
+func TestValidateCheckNeverEchoesCredentialBearingBaseURL(t *testing.T) {
+	for _, raw := range []string{
+		"https://user:SENTINEL-pa5sword@proxy.example.com",
+		"https://user@proxy.example.com",
+		"https://api.minimax.io?token=SENTINEL-query",
+		"https://api.minimax.io#SENTINEL-fragment",
+		"ftp://user:SENTINEL-ftp@proxy.example.com",
+		"https://SENTINEL-unparseable:%zz",
+	} {
+		cfg := testCheck("pool")
+		cfg.BaseURL = raw
+		err := ValidateCheck(&cfg)
+		if err == nil {
+			t.Fatalf("ValidateCheck(%q) = nil, want rejection", raw)
+		}
+		if strings.Contains(err.Error(), "SENTINEL") {
+			t.Fatalf("error echoes credential material: %v", err)
+		}
+	}
+}
+
+func TestParseChecksPinsProviderModel(t *testing.T) {
+	const base = `checks:
+  - capacityID: team-a.pool/shared
+    provider: minimax
+    credentialSecretName: courier-minimax
+    credentialSecretKey: token
+`
+	checks, err := ParseChecks([]byte(base))
+	if err != nil {
+		t.Fatalf("ParseChecks: %v", err)
+	}
+	if checks[0].ModelName != "general" {
+		t.Fatalf("ModelName = %q, want general", checks[0].ModelName)
+	}
+	if _, err := ParseChecks([]byte(base + "    modelName: video\n")); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("ParseChecks(video) error = %v, want not supported", err)
 	}
 }

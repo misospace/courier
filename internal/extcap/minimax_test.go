@@ -246,18 +246,102 @@ func TestMiniMaxRedirectRefused(t *testing.T) {
 	}))
 	defer target.Close()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, target.URL, http.StatusFound)
+		http.Redirect(w, r, target.URL+"/leak?subscription-token=SENTINEL-bearer-value", http.StatusFound)
 	}))
 	defer srv.Close()
 	p, err := newMiniMaxProvider(minimaxConfig(srv.URL), NewHTTPClient(), staticToken("tok"))
 	if err != nil {
 		t.Fatalf("newMiniMaxProvider: %v", err)
 	}
-	if _, err := p.Remaining(context.Background()); err == nil {
+	_, err = p.Remaining(context.Background())
+	if err == nil {
 		t.Fatal("Remaining error = nil, want redirect refusal")
+	}
+	if !errors.Is(err, errRedirectRefused) {
+		t.Fatalf("Remaining error = %v, want errRedirectRefused", err)
+	}
+	if strings.Contains(err.Error(), "SENTINEL") {
+		t.Fatalf("redirect refusal echoed the Location target: %v", err)
 	}
 	if hit != 0 {
 		t.Fatalf("redirect target was fetched %d times; the bearer must never follow a redirect", hit)
+	}
+}
+
+// TestVideoModelRejectedAgainstRealFixture runs the issue's fixture (general
+// at 20%, video at 100%) through ParseChecks and New with a video-model check
+// and pins that the check is refused before any fetch: a video row must never
+// release the coding gate (#981).
+func TestVideoModelRejectedAgainstRealFixture(t *testing.T) {
+	var hit int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit++
+		fmt.Fprint(w, `{"model_remains":[
+			{"model_name":"general","current_interval_total_count":0,"current_interval_usage_count":0,"current_interval_remaining_percent":20,"current_weekly_total_count":0,"current_weekly_usage_count":0,"current_weekly_remaining_percent":100},
+			{"model_name":"video","current_interval_total_count":0,"current_interval_usage_count":0,"current_interval_remaining_percent":100,"current_weekly_total_count":0,"current_weekly_usage_count":0,"current_weekly_remaining_percent":100}
+		],"base_resp":{"status_code":0,"status_msg":"success"}}`)
+	}))
+	defer srv.Close()
+	doc := fmt.Sprintf(`checks:
+  - capacityID: minimax-pool
+    provider: minimax
+    modelName: video
+    baseURL: %s
+    credentialSecretName: courier-minimax
+    credentialSecretKey: token
+`, srv.URL)
+	if _, err := ParseChecks([]byte(doc)); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("ParseChecks error = %v, want video not supported", err)
+	}
+	cfg := testCheck("pool")
+	cfg.ModelName = "video"
+	cfg.BaseURL = srv.URL
+	if _, err := New([]CheckConfig{cfg}, Options{
+		HTTPClient:  srv.Client(),
+		LookupToken: staticToken("tok"),
+	}); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("New error = %v, want video not supported", err)
+	}
+	if hit != 0 {
+		t.Fatalf("video check fetched the endpoint %d times; validation must reject before fetch", hit)
+	}
+}
+
+// TestMiniMaxTransportErrorQuotesNoURL pins that a transport failure names
+// the cause without repeating the request URL: an admin-set baseURL path may
+// itself carry routing secrets. 127.0.0.1:9 (discard) refuses connections
+// without hanging.
+func TestMiniMaxTransportErrorQuotesNoURL(t *testing.T) {
+	cfg := testCheck("pool")
+	cfg.BaseURL = "http://127.0.0.1:9/secret-proxy-path"
+	p, err := newMiniMaxProvider(cfg, NewHTTPClient(), staticToken("tok"))
+	if err != nil {
+		t.Fatalf("newMiniMaxProvider: %v", err)
+	}
+	_, err = p.Remaining(context.Background())
+	if err == nil {
+		t.Fatal("Remaining error = nil, want transport error")
+	}
+	// The bare dial cause naming host:port is fine; the url.Error quote of
+	// the full request URL — scheme and path included — is what must go.
+	if strings.Contains(err.Error(), "secret-proxy-path") || strings.Contains(err.Error(), "http") {
+		t.Fatalf("transport error quoted the request URL: %v", err)
+	}
+}
+
+func TestNewMiniMaxProviderPinsGeneralModel(t *testing.T) {
+	cfg := testCheck("pool")
+	cfg.ModelName = ""
+	p, err := newMiniMaxProvider(cfg, NewHTTPClient(), staticToken("tok"))
+	if err != nil {
+		t.Fatalf("newMiniMaxProvider: %v", err)
+	}
+	if p.cfg.ModelName != "general" {
+		t.Fatalf("ModelName = %q, want general", p.cfg.ModelName)
+	}
+	cfg.ModelName = "video"
+	if _, err := newMiniMaxProvider(cfg, NewHTTPClient(), staticToken("tok")); err == nil {
+		t.Fatal("newMiniMaxProvider(video) = nil error, want rejection")
 	}
 }
 
@@ -285,8 +369,8 @@ func TestMiniMaxEndpointPathAndRegistryIntegration(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if gotPath != MiniMaxRemainsPath {
-		t.Fatalf("request path = %q, want %q", gotPath, MiniMaxRemainsPath)
+	if gotPath != miniMaxRemainsPath {
+		t.Fatalf("request path = %q, want %q", gotPath, miniMaxRemainsPath)
 	}
 	p, ok := r.Posture("pool")
 	if !ok || p.State != StateAvailable || p.RemainingPercent != 67 {

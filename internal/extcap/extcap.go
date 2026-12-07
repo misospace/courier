@@ -5,15 +5,15 @@
 // stale, malformed, duplicate, or unavailable fails closed — unknown blocks
 // new work while runs already admitted finish.
 //
-// The package owns the observer contract, the MiniMax subscription-plan
-// adapter, threshold hysteresis, and the TTL'd observation cache. It never
+// The package owns the observer contract, the builtin adapter table and its
+// adapters, threshold hysteresis, and the TTL'd observation cache. It never
 // touches LaneProfile spec: the key is the effective capacity identity the
 // controller already derives (LaneProfile.CapacityIdentity).
 package extcap
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -40,6 +40,10 @@ const (
 	// ReasonBelowBlock: a fresh observation fell to or below the block
 	// threshold.
 	ReasonBelowBlock = "below-block-threshold"
+	// ReasonBelowResume: the latest observation sits inside the hysteresis
+	// band — above the block threshold but below the resume threshold — so
+	// it neither confirms the breach nor earns the identity back.
+	ReasonBelowResume = "below-resume-threshold"
 	// ReasonNeverObserved: no successful observation exists yet, so the
 	// identity fails closed.
 	ReasonNeverObserved = "never-observed"
@@ -81,7 +85,9 @@ type CheckConfig struct {
 	CapacityID   string `json:"capacityID" yaml:"capacityID"`
 	ProviderName string `json:"provider" yaml:"provider"`
 	// ModelName selects the provider's per-model entry; it is matched
-	// exactly and must resolve to exactly one entry.
+	// exactly and must resolve to exactly one entry. A builtin provider
+	// pinned to one measured model defaults an empty name to it and
+	// rejects any other value.
 	ModelName string `json:"modelName" yaml:"modelName"`
 	// BlockAtPercent and ResumeAtPercent are pointers so an explicit 0 is
 	// distinguishable from an unset key: unset takes the default, while an
@@ -107,28 +113,20 @@ type CheckConfig struct {
 	CredentialSecretKey  string `json:"credentialSecretKey" yaml:"credentialSecretKey"`
 }
 
-// ProviderMiniMax names the builtin MiniMax adapter; builtin providers
-// resolve through builtinProviders, where a new adapter registers.
-const ProviderMiniMax = "minimax"
-
 // Defaults for a CheckConfig. Block at 50% or below, resume only at 60% or
 // above: an unknown reading inside the band never resumes (#981).
 const (
-	DefaultBlockAtPercent     = 50.0
-	DefaultResumeAtPercent    = 60.0
-	DefaultPollInterval       = 60 * time.Second
-	DefaultTimeout            = 10 * time.Second
-	MinPollInterval           = 5 * time.Second
-	MaxPollInterval           = time.Hour
-	MinTimeout                = time.Second
-	MaxTimeout                = 2 * time.Minute
-	StalenessTTLMultiplier    = 2
-	MinFreshness              = 5 * time.Second
-	MaxFreshness              = 24 * time.Hour
-	MiniMaxDefaultBaseURL     = "https://www.minimax.io"
-	MiniMaxRemainsPath        = "/v1/token_plan/remains"
-	maxMiniMaxResponseBytes   = 1 << 20
-	miniMaxRequestContentType = "application/json"
+	DefaultBlockAtPercent  = 50.0
+	DefaultResumeAtPercent = 60.0
+	DefaultPollInterval    = 60 * time.Second
+	DefaultTimeout         = 10 * time.Second
+	MinPollInterval        = 5 * time.Second
+	MaxPollInterval        = time.Hour
+	MinTimeout             = time.Second
+	MaxTimeout             = 2 * time.Minute
+	StalenessTTLMultiplier = 2
+	MinFreshness           = 5 * time.Second
+	MaxFreshness           = 24 * time.Hour
 )
 
 // TokenFunc resolves one Secret key reference to its current value. The
@@ -136,19 +134,26 @@ const (
 // restart; an error fails the fetch closed.
 type TokenFunc func(ctx context.Context, secretName, secretKey string) (string, error)
 
+// errRedirectRefused is the fixed refusal text. net/http wraps a
+// CheckRedirect error in a url.Error quoting the redirect target verbatim,
+// and a Location query can carry the echoed bearer, so the wrapped error is
+// only ever matched with errors.Is and never quoted.
+var errRedirectRefused = errors.New("extcap: redirect refused")
+
 // NewHTTPClient returns the client for provider fetches when Options gives
 // none: any redirect is refused, because the remains endpoint is one
 // documented GET and following a redirect could carry the subscription
 // bearer to a destination the check did not pin (#981).
 func NewHTTPClient() *http.Client {
-	return &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		return fmt.Errorf("extcap: redirect refused to %s", req.URL.Redacted())
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errRedirectRefused
 	}}
 }
 
 // Provider fetches one validated remaining-percentage reading for a check
-// (0..100). Any error is fail-closed: the error text is logged by the
-// Registry but never reaches a Posture.
+// (0..100). Any error is fail-closed: the Registry records only its
+// closed-vocabulary class, and error text never reaches logs, Postures, or
+// status surfaces — adapters must keep URLs and credentials out of it.
 type Provider interface {
 	Remaining(ctx context.Context) (float64, error)
 }
