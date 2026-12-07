@@ -273,6 +273,29 @@ func TestDiscoverReadyProxyWithoutEligibleModel(t *testing.T) {
 		}
 	})
 
+	t.Run("a served proxy does not mask an unserved one", func(t *testing.T) {
+		dyn := fakeDynamic(
+			proxyObject("ns", "gold", selectorSpec(map[string]string{"tier": "gold"}), true),
+			proxyObject("ns", "plain", nil, true),
+			modelObject("ns", "silver", map[string]string{"tier": "silver"}, "", ""),
+		)
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if got := res.Diagnostics.Unserved.Count; got != 1 ||
+			!sampleContains(res.Diagnostics.Unserved.Samples, "ns/gold") ||
+			sampleContains(res.Diagnostics.Unserved.Samples, "ns/plain") {
+			t.Errorf("unserved = %d %v, want only ns/gold", got, res.Diagnostics.Unserved.Samples)
+		}
+		if res.Diagnostics.Ambiguous.Count != 0 {
+			t.Errorf("ambiguous = %d %v, want 0 for a single adopting proxy", res.Diagnostics.Ambiguous.Count, res.Diagnostics.Ambiguous.Samples)
+		}
+		if res.Availability != connector.AvailabilityDegraded {
+			t.Errorf("availability = %q, want degraded", res.Availability)
+		}
+	})
+
 	t.Run("explicit pin overrides a mismatched selector", func(t *testing.T) {
 		dyn := fakeDynamic(
 			proxyObject("ns", "gold", selectorSpec(map[string]string{"tier": "gold"}), true),
