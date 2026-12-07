@@ -589,7 +589,10 @@
 {{- end }}
 {{- /* Explicit args win, resolved with Go flag-package semantics so any
   form (--flag, -flag, --flag value, --flag=value) counts and the manager's
-  own last-occurrence rule decides between it and the rendered value. */}}
+  own last-occurrence rule decides between it and the rendered value. The
+  repeatable namespace flag accumulates instead of replacing: the chart
+  renders RBAC from litellm.operatorNamespaces, so an explicit namespace
+  adds a flag whose RBAC the operator must provide. */}}
 {{- $litellmScan := dict }}
 {{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "litellm-proxy-selector" "litellm-operator-namespace") "out" $litellmScan) }}
 {{- range $ns := $litellm.operatorNamespaces }}

@@ -356,9 +356,10 @@ litellm:
   #    group litellm.home-operations.com). Required when enabled. Each
   #    namespace must already exist: the chart renders a namespaced Role and
   #    RoleBinding in every listed namespace, so a missing namespace fails
-  #    the install. Drives both the rendered flags and their RBAC; a
-  #    namespace passed to the manager flags outside this list needs
-  #    operator-managed RBAC.
+  #    the install. Drives both the rendered flags and their RBAC; an
+  #    explicit --litellm-operator-namespace arg adds to this list instead of
+  #    replacing it, and a namespace outside the list needs operator-managed
+  #    RBAC.
   operatorNamespaces: []
   # -- Optional label selector narrowing discovered LiteLLMProxy resources;
   #    requires operatorNamespaces.
