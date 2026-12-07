@@ -11,6 +11,7 @@ import (
 	"time"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/extcap"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1022,6 +1023,80 @@ func TestRunnerPollCooldownUsesSharedCapacityIdentity(t *testing.T) {
 				t.Fatalf("discovery ran %d times, want %d", adapter.discoverCalls, tc.want)
 			}
 		})
+	}
+}
+
+// fakePosturer answers external capacity posture for a fixed identity set
+// (#981).
+type fakePosturer struct {
+	postures map[string]extcap.Posture
+}
+
+func (f fakePosturer) Posture(capacityID string) (extcap.Posture, bool) {
+	p, ok := f.postures[capacityID]
+	return p, ok
+}
+
+func TestRunnerPollPausesWhenExternalCapacityUnavailable(t *testing.T) {
+	grouped := testLane()
+	grouped.Name = "lane-a"
+	grouped.Spec.CapacityGroup = "pool-a"
+	item := WorkItem{ID: "opaque-a", Mode: "resolve-issue", Repo: "acme/widgets", Ref: 1}
+
+	for _, tc := range []struct {
+		name     string
+		posture  extcap.Posture
+		config   bool
+		wantCall int
+	}{
+		{"blocked pauses", extcap.Posture{State: extcap.StateBlocked}, true, 0},
+		{"unknown pauses", extcap.Posture{State: extcap.StateUnknown, Reason: extcap.ReasonProviderError}, true, 0},
+		{"available discovers", extcap.Posture{State: extcap.StateAvailable}, true, 1},
+		{"unconfigured identity discovers", extcap.Posture{}, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			postures := map[string]extcap.Posture{}
+			if tc.config {
+				postures["pool-a"] = tc.posture
+			}
+			adapter := &testAdapter{items: []WorkItem{item}}
+			kubeClient := newTestClient(t, grouped)
+			runner := NewRunner(kubeClient, adapter, RunnerConfig{Source: "dispatch", LaneProfile: "lane-a", Namespace: "courier"})
+			runner.ExternalCapacity = fakePosturer{postures: postures}
+			if err := runner.Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if adapter.discoverCalls != tc.wantCall {
+				t.Fatalf("discovery ran %d times, want %d", adapter.discoverCalls, tc.wantCall)
+			}
+		})
+	}
+}
+
+func TestRunnerPollResumesWhenExternalCapacityRecovers(t *testing.T) {
+	grouped := testLane()
+	grouped.Name = "lane-a"
+	grouped.Spec.CapacityGroup = "pool-a"
+	postures := map[string]extcap.Posture{"pool-a": {State: extcap.StateBlocked}}
+	adapter := &testAdapter{items: []WorkItem{{ID: "opaque-a", Mode: "resolve-issue", Repo: "acme/widgets", Ref: 1}}}
+	kubeClient := newTestClient(t, grouped)
+	runner := NewRunner(kubeClient, adapter, RunnerConfig{Source: "dispatch", LaneProfile: "lane-a", Namespace: "courier"})
+	runner.ExternalCapacity = fakePosturer{postures: postures}
+	if err := runner.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !runner.laneExtBlocked {
+		t.Fatal("runner did not record the external pause")
+	}
+	postures["pool-a"] = extcap.Posture{State: extcap.StateAvailable}
+	if err := runner.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if adapter.discoverCalls != 1 {
+		t.Fatalf("discovery ran %d times after recovery, want 1", adapter.discoverCalls)
+	}
+	if runner.laneExtBlocked {
+		t.Fatal("runner kept the pause flag after recovery")
 	}
 }
 

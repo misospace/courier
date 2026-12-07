@@ -469,17 +469,31 @@ type SourceListResult struct {
 // them as two labeled counts and never sums them. PendingOldestSeconds is nil
 // when no Pending run exists: absence renders as an em dash, never a zero.
 type LaneRow struct {
-	Name                  string       `json:"name"`
-	Availability          string       `json:"availability"`
-	Freshness             string       `json:"freshness"`
-	Notes                 []string     `json:"notes,omitempty"`
-	ConfiguredConcurrency int          `json:"configuredConcurrency"`
-	Admitted              int          `json:"admitted"`
-	Reserved              int          `json:"reserved"`
-	Saturated             bool         `json:"saturated"`
-	Suspended             bool         `json:"suspended"`
-	Cooldown              *CooldownRow `json:"cooldown,omitempty"`
-	PendingOldestSeconds  *int64       `json:"pendingOldestSeconds,omitempty"`
+	Name                  string               `json:"name"`
+	Availability          string               `json:"availability"`
+	Freshness             string               `json:"freshness"`
+	Notes                 []string             `json:"notes,omitempty"`
+	ConfiguredConcurrency int                  `json:"configuredConcurrency"`
+	Admitted              int                  `json:"admitted"`
+	Reserved              int                  `json:"reserved"`
+	Saturated             bool                 `json:"saturated"`
+	Suspended             bool                 `json:"suspended"`
+	Cooldown              *CooldownRow         `json:"cooldown,omitempty"`
+	ExternalCapacity      *ExternalCapacityRow `json:"externalCapacity,omitempty"`
+	PendingOldestSeconds  *int64               `json:"pendingOldestSeconds,omitempty"`
+}
+
+// ExternalCapacityRow is a lane's external-provider capacity posture for its
+// capacity identity (#981). State, Reason, and the timestamps are the read
+// API's bounded projection verbatim: the console renders the reason word and
+// the raw timestamps, deriving no countdown and never surfacing a raw
+// provider payload or credential.
+type ExternalCapacityRow struct {
+	State            string   `json:"state"`
+	Reason           string   `json:"reason"`
+	RemainingPercent *float64 `json:"remainingPercent,omitempty"`
+	ObservedAt       string   `json:"observedAt,omitempty"`
+	BlockedSince     string   `json:"blockedSince,omitempty"`
 }
 
 // CooldownRow is a lane's active capacity cooldown. NextEligibleAt is the

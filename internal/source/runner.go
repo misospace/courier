@@ -12,6 +12,7 @@ import (
 	"time"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/extcap"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -71,6 +72,13 @@ type RunnerConfig struct {
 	PollInterval time.Duration
 }
 
+// CapacityPosturer answers external capacity posture for a durable capacity
+// identity (#981); *extcap.Registry implements it. ok=false means the
+// identity carries no check and is unrestricted.
+type CapacityPosturer interface {
+	Posture(capacityID string) (extcap.Posture, bool)
+}
+
 // Runner polls a source and materializes source work as CoderRuns.
 type Runner struct {
 	client.Client
@@ -82,6 +90,12 @@ type Runner struct {
 	laneSuspended  bool
 	laneAtCapacity bool
 	laneCooling    bool
+	// ExternalCapacity gates discovery on provider-observed capacity for
+	// the lane's capacity identity (#981). A configured identity passes
+	// only while its posture is available; unknown, blocked, and stale all
+	// pause discovery. Nil admits every identity.
+	ExternalCapacity CapacityPosturer
+	laneExtBlocked   bool
 	// Now is the runner's time source, injectable so tests never sleep.
 	// Nil falls back to time.Now.
 	Now func() time.Time
@@ -259,6 +273,27 @@ func (r *Runner) Poll(ctx context.Context) error {
 	if r.laneCooling {
 		log.FromContext(ctx).Info("capacity cooldown expired, resuming source discovery", "laneProfile", r.Config.LaneProfile)
 		r.laneCooling = false
+	}
+	// External provider capacity (#981): a configured capacity identity
+	// whose observation is not available pauses discovery too — blocked,
+	// stale, and never-observed all fail closed. An identity with no
+	// configured check is unrestricted, so unrelated pools keep working.
+	if r.ExternalCapacity != nil {
+		if posture, configured := r.ExternalCapacity.Posture(lane.CapacityIdentity()); configured && posture.State != extcap.StateAvailable {
+			if !r.laneExtBlocked {
+				log.FromContext(ctx).Info("external capacity unavailable, pausing source discovery",
+					"laneProfile", r.Config.LaneProfile,
+					"capacityID", lane.CapacityIdentity(),
+					"state", posture.State, "reason", posture.Reason)
+				r.laneExtBlocked = true
+			}
+			r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, "external-capacity")
+			return nil
+		}
+		if r.laneExtBlocked {
+			log.FromContext(ctx).Info("external capacity available, resuming source discovery", "laneProfile", r.Config.LaneProfile)
+			r.laneExtBlocked = false
+		}
 	}
 
 	var runs courierv1alpha1.CoderRunList

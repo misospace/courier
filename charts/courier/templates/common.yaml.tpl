@@ -514,6 +514,51 @@
 {{- $args = append $args "--skill-bundles-file=/etc/courier/skill-bundles-config/bundles.yaml" }}
 {{- end }}
 {{- end }}
+{{- $externalCapacity := .Values.externalCapacity | default (dict) }}
+{{- if $externalCapacity.enabled }}
+{{- $hasExternalCapacityFile := false }}
+{{- range $arg := $args }}
+{{- if or (eq $arg "--external-capacity-checks-file") (hasPrefix "--external-capacity-checks-file=" $arg) }}{{- $hasExternalCapacityFile = true }}{{- end }}
+{{- end }}
+{{- if not $hasExternalCapacityFile }}
+{{- $checks := $externalCapacity.checks | default (list) }}
+{{- if not $checks }}
+{{- fail "externalCapacity.enabled requires at least one entry in externalCapacity.checks" }}
+{{- end }}
+{{- $entries := list }}
+{{- $checkIndex := 0 }}
+{{- range $check := $checks }}
+{{- $checkIndex = add1 $checkIndex }}
+{{- if not (kindIs "map" $check) }}
+{{- fail (printf "externalCapacity.checks entry %d must be a mapping of check fields" $checkIndex) }}
+{{- end }}
+{{- if or (not $check.capacityID) (not $check.provider) (not $check.modelName) (not $check.credentialSecretName) (not $check.credentialSecretKey) }}
+{{- fail (printf "externalCapacity.enabled requires each check to set capacityID, provider, modelName, credentialSecretName, and credentialSecretKey (check %d)" $checkIndex) }}
+{{- end }}
+{{- $entry := dict "capacityID" $check.capacityID "provider" $check.provider "modelName" $check.modelName "credentialSecretName" $check.credentialSecretName "credentialSecretKey" $check.credentialSecretKey }}
+{{- if hasKey $check "blockAtPercent" }}{{- $_ := set $entry "blockAtPercent" $check.blockAtPercent }}{{- end }}
+{{- if hasKey $check "resumeAtPercent" }}{{- $_ := set $entry "resumeAtPercent" $check.resumeAtPercent }}{{- end }}
+{{- if $check.pollIntervalSeconds }}{{- $_ := set $entry "pollIntervalSeconds" $check.pollIntervalSeconds }}{{- end }}
+{{- if $check.timeoutSeconds }}{{- $_ := set $entry "timeoutSeconds" $check.timeoutSeconds }}{{- end }}
+{{- if $check.maxAgeSeconds }}{{- $_ := set $entry "maxAgeSeconds" $check.maxAgeSeconds }}{{- end }}
+{{- if $check.baseURL }}{{- $_ := set $entry "baseURL" $check.baseURL }}{{- end }}
+{{- $entries = append $entries $entry }}
+{{- end }}
+{{- $checksConfig := toYaml (dict "checks" $entries) }}
+{{- $configMaps := deepCopy (.Values.configMaps | default dict) }}
+{{- $_ := set $configMaps "external-capacity-checks" (dict
+  "suffix" "external-capacity-checks"
+  "data" (dict "checks.yaml" $checksConfig)) }}
+{{- $_ := set .Values "configMaps" $configMaps }}
+{{- $persistence := deepCopy (.Values.persistence | default dict) }}
+{{- $_ := set $persistence "external-capacity-checks" (dict
+  "type" "configMap"
+  "identifier" "external-capacity-checks"
+  "globalMounts" (list (dict "path" "/etc/courier/external-capacity" "readOnly" true))) }}
+{{- $_ := set .Values "persistence" $persistence }}
+{{- $args = append $args "--external-capacity-checks-file=/etc/courier/external-capacity/checks.yaml" }}
+{{- end }}
+{{- end }}
 {{- $evidence := .Values.evidence }}
 {{- if $evidence.enabled }}
 {{- if not $evidence.keySecret }}

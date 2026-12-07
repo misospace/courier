@@ -119,6 +119,12 @@ type ServerConfig struct {
 	DoneRetention       time.Duration
 	FailedRetention     time.Duration
 	NeedsHumanRetention time.Duration
+	// ExternalCapacity projects the manager's live external-provider posture
+	// for one capacity identity (#981). Like KnownSources it is process
+	// state the wiring supplies (the extcap Registry), not cluster state;
+	// nil means no external capacity observer is configured, and lanes
+	// project as unrestricted.
+	ExternalCapacity func(capacityID string) *ExternalCapacityHealth
 }
 
 // Server serves the read-only HTTP projection API over CoderRun and
@@ -147,6 +153,7 @@ type Server struct {
 	doneRetention       time.Duration
 	failedRetention     time.Duration
 	needsHumanRetention time.Duration
+	externalCapacity    func(capacityID string) *ExternalCapacityHealth
 	readSlots           chan struct{}
 	disabled            bool
 }
@@ -176,6 +183,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 		doneRetention:       config.DoneRetention,
 		failedRetention:     config.FailedRetention,
 		needsHumanRetention: config.NeedsHumanRetention,
+		externalCapacity:    config.ExternalCapacity,
 		readSlots:           make(chan struct{}, MaxConcurrentReads),
 	}, nil
 }
@@ -673,6 +681,7 @@ func (s *Server) options() Options {
 		DoneRetention:       s.doneRetention,
 		FailedRetention:     s.failedRetention,
 		NeedsHumanRetention: s.needsHumanRetention,
+		ExternalCapacity:    s.externalCapacity,
 	}
 }
 

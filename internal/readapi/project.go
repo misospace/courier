@@ -43,12 +43,17 @@ const (
 // phase TTLs the reaper applies: the wiring passes the controller's own
 // configured values, and a zero falls back to the defaults mirrored from
 // internal/controller/reap.go, which are those flags' own defaults.
+// ExternalCapacity projects the manager's live external-provider posture for
+// one capacity identity (#981): the wiring closes over the extcap Registry,
+// and a nil function (or a nil result for an identity) means no check is
+// configured, so the lane projects as unrestricted.
 type Options struct {
 	Now                 time.Time
 	StaleWindow         time.Duration
 	DoneRetention       time.Duration
 	FailedRetention     time.Duration
 	NeedsHumanRetention time.Duration
+	ExternalCapacity    func(capacityID string) *ExternalCapacityHealth
 }
 
 // Retention defaults mirrored from internal/controller/reap.go, which remains
@@ -1057,6 +1062,9 @@ func projectLane(name string, lane *courierv1alpha1.LaneProfile, allLanes []cour
 				NextEligibleAt:  lane.Status.CapacityCooldown.NextEligibleAt.DeepCopy(),
 			}
 		}
+		if opts.ExternalCapacity != nil {
+			health.ExternalCapacity = opts.ExternalCapacity(lane.CapacityIdentity())
+		}
 	}
 
 	var oldestPending *courierv1alpha1.CoderRun
@@ -1108,6 +1116,18 @@ func projectLane(name string, lane *courierv1alpha1.LaneProfile, allLanes []cour
 					NextEligibleAt:  cooldown.NextEligibleAt.DeepCopy(),
 				}
 			}
+		} else if ext := health.ExternalCapacity; ext != nil && ext.State != ExternalCapacityAvailable {
+			// A configured identity's non-available posture holds admission
+			// exactly as the gates do (#981): a confirmed threshold breach
+			// reads Blocked, and unknown — never observed, failed, stale, or
+			// invalid — reads Unavailable because the evidence to admit is
+			// missing.
+			if ext.State == ExternalCapacityBlocked {
+				health.Availability = AvailabilityBlocked
+			} else {
+				health.Availability = AvailabilityUnavailable
+			}
+			health.Notes = append(health.Notes, "external capacity "+bound(ext.State)+" ("+bound(ext.Reason)+")")
 		} else if wedged {
 			health.Availability = AvailabilityStale
 			health.Notes = append(health.Notes, "an unadmitted run has held a discovery reservation past the staleness window")

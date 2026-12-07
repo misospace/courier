@@ -1058,6 +1058,50 @@ func TestSaturatedLaneCounts(t *testing.T) {
 	}
 }
 
+// TestLaneExternalCapacityProjectsHold pins the #981 lane-health surface: a
+// configured identity's blocked posture reads Blocked and its unknown posture
+// reads Unavailable, both carrying the bounded reason; available reads Healthy
+// with the view still surfaced; and an identity with no projected view is
+// unrestricted. Suspension still outranks the external hold.
+func TestLaneExternalCapacityProjectsHold(t *testing.T) {
+	lane := laneFixture("minimax", 2)
+	views := map[string]*ExternalCapacityHealth{
+		"minimax": {State: ExternalCapacityBlocked, Reason: "below-block-threshold"},
+	}
+	opts := testOptions()
+	opts.ExternalCapacity = func(capacityID string) *ExternalCapacityHealth { return views[capacityID] }
+
+	health := ProjectLaneHealth("minimax", &lane, nil, opts)
+	if health.Availability != AvailabilityBlocked || health.ExternalCapacity == nil ||
+		len(health.Notes) == 0 || health.Notes[len(health.Notes)-1] != "external capacity blocked (below-block-threshold)" {
+		t.Fatalf("blocked posture = %q/%v/%v", health.Availability, health.ExternalCapacity, health.Notes)
+	}
+
+	views["minimax"] = &ExternalCapacityHealth{State: ExternalCapacityUnknown, Reason: "stale"}
+	health = ProjectLaneHealth("minimax", &lane, nil, opts)
+	if health.Availability != AvailabilityUnavailable || health.Notes[len(health.Notes)-1] != "external capacity unknown (stale)" {
+		t.Fatalf("unknown posture = %q/%v", health.Availability, health.Notes)
+	}
+
+	views["minimax"] = &ExternalCapacityHealth{State: ExternalCapacityAvailable, Reason: "within-threshold"}
+	if health = ProjectLaneHealth("minimax", &lane, nil, opts); health.Availability != AvailabilityEmpty ||
+		health.ExternalCapacity == nil || health.ExternalCapacity.State != ExternalCapacityAvailable {
+		t.Fatalf("available posture = %q/%v, want Empty with the view", health.Availability, health.ExternalCapacity)
+	}
+
+	delete(views, "minimax")
+	if health = ProjectLaneHealth("minimax", &lane, nil, opts); health.Availability != AvailabilityEmpty || health.ExternalCapacity != nil {
+		t.Fatalf("unconfigured identity = %q/%v, want Empty with no view", health.Availability, health.ExternalCapacity)
+	}
+
+	lane.Annotations = map[string]string{courierv1alpha1.SuspendAnnotation: "true"}
+	views["minimax"] = &ExternalCapacityHealth{State: ExternalCapacityBlocked, Reason: "below-block-threshold"}
+	health = ProjectLaneHealth("minimax", &lane, nil, opts)
+	if health.Availability != AvailabilityBlocked || health.Notes[0] != "lane suspended by "+courierv1alpha1.SuspendAnnotation {
+		t.Fatalf("suspension must outrank the external hold: %q/%v", health.Availability, health.Notes)
+	}
+}
+
 // TestLaneDerivedFromMatchesComputation pins the served contract text
 // against the computation it documents: the reservation clause must name
 // every phase the discovery reservation covers and no phase it does not,

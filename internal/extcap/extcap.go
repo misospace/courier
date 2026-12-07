@@ -1,0 +1,214 @@
+// Package extcap observes external provider capacity for Courier's durable
+// capacity identities and answers a bounded admission posture per identity
+// (#981). It is an opt-in seam: a capacity identity with no configured check
+// is unrestricted, and a configured identity whose observation is missing,
+// stale, malformed, duplicate, or unavailable fails closed — unknown blocks
+// new work while runs already admitted finish.
+//
+// The package owns the observer contract, the builtin adapter table and its
+// adapters, threshold hysteresis, and the TTL'd observation cache. It never
+// touches LaneProfile spec: the key is the effective capacity identity the
+// controller already derives (LaneProfile.CapacityIdentity).
+package extcap
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// State is the bounded admission posture of one external capacity identity.
+// Only StateAvailable admits new work; StateBlocked is a confirmed threshold
+// breach and StateUnknown is fail-closed absence (never observed, failed,
+// stale, or invalid).
+type State string
+
+const (
+	StateAvailable State = "available"
+	StateBlocked   State = "blocked"
+	StateUnknown   State = "unknown"
+)
+
+// Posture reasons form a closed vocabulary: nothing provider-authored reaches
+// a posture, so status surfaces can render Reason verbatim.
+const (
+	// ReasonWithinThreshold: a fresh observation sits on the admitted side
+	// of the hysteresis fold.
+	ReasonWithinThreshold = "within-threshold"
+	// ReasonBelowBlock: a fresh observation fell to or below the block
+	// threshold.
+	ReasonBelowBlock = "below-block-threshold"
+	// ReasonBelowResume: the latest observation sits inside the hysteresis
+	// band — above the block threshold but below the resume threshold — so
+	// it neither confirms the breach nor earns the identity back.
+	ReasonBelowResume = "below-resume-threshold"
+	// ReasonNeverObserved: no successful observation exists yet, so the
+	// identity fails closed.
+	ReasonNeverObserved = "never-observed"
+	// ReasonProviderError: the latest fetch failed (transport, non-2xx, or
+	// a provider-reported business error).
+	ReasonProviderError = "provider-error"
+	// ReasonInvalid: the latest response parsed but carried an unexpected
+	// model set: a missing or duplicate configured model, or a missing or
+	// out-of-range remaining percentage.
+	ReasonInvalid = "invalid-observation"
+	// ReasonStale: the latest successful observation is older than the
+	// check's staleness TTL.
+	ReasonStale = "stale"
+)
+
+// Posture is what admission gates and status surfaces read for one capacity
+// identity. It carries no provider-authored text.
+type Posture struct {
+	State  State
+	Reason string
+	// RemainingPercent is the folded remaining percentage of the latest
+	// successful observation; it is meaningful only when State is not
+	// StateUnknown.
+	RemainingPercent float64
+	// ObservedAt is the latest successful observation time; zero when none
+	// exists. A non-zero ObservedAt with StateUnknown means the observation
+	// went stale or a later fetch failed.
+	ObservedAt time.Time
+	// BlockedSince is when the posture last transitioned from
+	// StateAvailable to non-available; zero while available.
+	BlockedSince time.Time
+}
+
+// CheckConfig is one opt-in external capacity check pinned to a durable
+// capacity identity.
+type CheckConfig struct {
+	// CapacityID matches LaneProfile.CapacityIdentity: the lane's
+	// capacityGroup when set, otherwise the lane name.
+	CapacityID   string `json:"capacityID" yaml:"capacityID"`
+	ProviderName string `json:"provider" yaml:"provider"`
+	// ModelName selects the provider's per-model entry; it is matched
+	// exactly and must resolve to exactly one entry. A builtin provider
+	// pinned to one measured model defaults an empty name to it and
+	// rejects any other value.
+	ModelName string `json:"modelName" yaml:"modelName"`
+	// BlockAtPercent and ResumeAtPercent are pointers so an explicit 0 is
+	// distinguishable from an unset key: unset takes the default, while an
+	// explicit value (0 included) is validated and rejected when outside
+	// [1,100].
+	BlockAtPercent      *float64 `json:"blockAtPercent,omitempty" yaml:"blockAtPercent,omitempty"`
+	ResumeAtPercent     *float64 `json:"resumeAtPercent,omitempty" yaml:"resumeAtPercent,omitempty"`
+	PollIntervalSeconds int      `json:"pollIntervalSeconds,omitempty" yaml:"pollIntervalSeconds,omitempty"`
+	TimeoutSeconds      int      `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
+	// MaxAgeSeconds bounds how old a successful observation may be before
+	// the identity fails closed as stale. Zero defaults to twice the poll
+	// interval (one missed poll tolerated); a set value must be at least the
+	// poll interval, so an identity never staleness-flaps between polls.
+	MaxAgeSeconds int `json:"maxAgeSeconds,omitempty" yaml:"maxAgeSeconds,omitempty"`
+	// BaseURL overrides the provider endpoint origin. It must be https
+	// unless the host is loopback, so a subscription token never leaves the
+	// cluster in plaintext.
+	BaseURL string `json:"baseURL,omitempty" yaml:"baseURL,omitempty"`
+	// CredentialSecretRef names the Kubernetes Secret key carrying the
+	// provider subscription token. Inline token values do not exist in
+	// this configuration surface.
+	CredentialSecretName string `json:"credentialSecretName" yaml:"credentialSecretName"`
+	CredentialSecretKey  string `json:"credentialSecretKey" yaml:"credentialSecretKey"`
+}
+
+// Defaults for a CheckConfig. Block at 50% or below, resume only at 60% or
+// above: an unknown reading inside the band never resumes (#981).
+const (
+	DefaultBlockAtPercent  = 50.0
+	DefaultResumeAtPercent = 60.0
+	DefaultPollInterval    = 60 * time.Second
+	DefaultTimeout         = 10 * time.Second
+	MinPollInterval        = 5 * time.Second
+	MaxPollInterval        = time.Hour
+	MinTimeout             = time.Second
+	MaxTimeout             = 2 * time.Minute
+	StalenessTTLMultiplier = 2
+	MinFreshness           = 5 * time.Second
+	MaxFreshness           = 24 * time.Hour
+)
+
+// TokenFunc resolves one Secret key reference to its current value. The
+// Registry calls it per fetch so a rotated key is picked up without a
+// restart; an error fails the fetch closed.
+type TokenFunc func(ctx context.Context, secretName, secretKey string) (string, error)
+
+// errRedirectRefused is the fixed refusal text. net/http wraps a
+// CheckRedirect error in a url.Error quoting the redirect target verbatim,
+// and a Location query can carry the echoed bearer, so the wrapped error is
+// only ever matched with errors.Is and never quoted.
+var errRedirectRefused = errors.New("extcap: redirect refused")
+
+// NewHTTPClient returns the client for provider fetches when Options gives
+// none: any redirect is refused, because the remains endpoint is one
+// documented GET and following a redirect could carry the subscription
+// bearer to a destination the check did not pin (#981).
+func NewHTTPClient() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errRedirectRefused
+	}}
+}
+
+// Provider fetches one validated remaining-percentage reading for a check
+// (0..100). Any error is fail-closed: the Registry records only its
+// closed-vocabulary class, and error text never reaches logs, Postures, or
+// status surfaces — adapters must keep URLs and credentials out of it.
+type Provider interface {
+	Remaining(ctx context.Context) (float64, error)
+}
+
+// Options wires a Registry. The zero value uses production defaults except
+// LookupToken, which builtin adapters holding credential references require.
+type Options struct {
+	// Now is the time source, injectable so tests never sleep.
+	Now func() time.Time
+	// HTTPClient issues provider requests; nil uses a default client and
+	// bounds each fetch by context timeout.
+	HTTPClient *http.Client
+	// LookupToken resolves check credential Secret references.
+	LookupToken TokenFunc
+	// NewProvider overrides provider construction; tests inject fakes.
+	NewProvider func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error)
+}
+
+// Snapshot is one check's configuration plus current posture, for metrics
+// and status surfaces.
+type Snapshot struct {
+	CapacityID string
+	Provider   string
+	ModelName  string
+	BlockAt    float64
+	ResumeAt   float64
+	Posture    Posture
+}
+
+// Registry runs every configured check on its poll interval and answers
+// admission postures. It implements manager.Runnable and reports
+// NeedLeaderElection() == false: the read API and the metrics collector serve
+// on every replica, so the (side-effect-free) observation must be live on
+// every replica too, or a standby would serve a false never-observed posture.
+// Admission and discovery consult it only on the leader, where those
+// reconcilers and runners run.
+//
+// The surface gates and wiring rely on exactly these methods (implemented in
+// registry.go):
+//
+//	func New(checks []CheckConfig, opts Options) (*Registry, error)
+//	func (r *Registry) Posture(capacityID string) (Posture, bool)
+//	func (r *Registry) Snapshots() []Snapshot
+//	func (r *Registry) Start(ctx context.Context) error
+//
+// Posture reports ok=false for an identity with no check, which gates treat
+// as unrestricted. Start fetches each check immediately, then on its poll
+// interval, until ctx ends; fetch failures never abort the loop. The folded
+// decision persists across fetches: once non-available, only a fresh
+// observation at or above ResumeAtPercent returns the identity to available,
+// and a fetch failure or a stale gap likewise drops a retained available
+// decision, so release from fail-closed always requires a reading at or
+// above ResumeAtPercent.
+type Registry struct {
+	checks []runtimeCheck
+	// mu guards every runtimeCheck's observation state.
+	mu sync.Mutex
+}
