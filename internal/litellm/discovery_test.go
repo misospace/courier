@@ -861,3 +861,101 @@ func TestStartRunsPassesUntilContextEnd(t *testing.T) {
 		t.Errorf("availability counter = %v, want at least an immediate and a ticked pass", got)
 	}
 }
+
+type capturingSink struct{ events []connector.DiagnosticEvent }
+
+func (s *capturingSink) EmitDiagnostic(event connector.DiagnosticEvent) {
+	s.events = append(s.events, event)
+}
+
+func TestDiscoverDiagnosticCarriesBoundedSummary(t *testing.T) {
+	sink := &capturingSink{}
+	reg := prometheus.NewRegistry()
+	emitter := connector.NewEmitter(reg, sink)
+	emitter.RegisterConnector(connectorName, map[string][]string{
+		connector.SignalAvailability: {
+			connector.AvailabilityAvailable,
+			connector.AvailabilityDegraded,
+			connector.AvailabilityUnreachable,
+			connector.AvailabilityUnsupported,
+			connector.AvailabilityUnknown,
+		},
+	})
+	// One not-Ready proxy and one pin confirmed dangling: both must reach the
+	// connector envelope's log half, not only the aggregate availability state.
+	dyn := fakeDynamic(
+		proxyObject("ns", "stale", selectorSpec(map[string]string{"tier": "none"}), false),
+		modelObject("ns", "dangling", nil, "ghost", ""),
+	)
+	d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}, Emitter: emitter}
+
+	d.Discover(context.Background())
+
+	if len(sink.events) != 1 {
+		t.Fatalf("diagnostic events = %d, want one availability event per pass", len(sink.events))
+	}
+	ev := sink.events[0]
+	if ev.Signal != connector.SignalAvailability {
+		t.Errorf("signal = %q, want availability", ev.Signal)
+	}
+	if ev.Reason != connector.AvailabilityDegraded {
+		t.Errorf("reason = %q, want degraded", ev.Reason)
+	}
+	for _, want := range []string{"dangling=1", "ns/dangling", "notReady=1", "ns/stale"} {
+		if !strings.Contains(ev.Detail, want) {
+			t.Errorf("diagnostic detail %q missing %q", ev.Detail, want)
+		}
+	}
+	if got := availabilityCount(t, reg, connector.AvailabilityDegraded); got != 1 {
+		t.Errorf("availability counter = %v, want 1 (metric half unchanged)", got)
+	}
+}
+
+func TestDiscoverPagesUpToButNotPastTheItemCap(t *testing.T) {
+	var proxyListCalls int
+	var fetchedSecondPage bool
+	dyn := fakeDynamic()
+	dyn.PrependReactor("list", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetResource().Resource != proxyResource {
+			return true, &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": group + "/" + version, "kind": "LiteLLMModelList",
+				"metadata": map[string]any{}, "items": []any{},
+			}}, nil
+		}
+		proxyListCalls++
+		listAction, ok := action.(k8stesting.ListActionImpl)
+		if !ok || listAction.ListOptions.Continue == "" {
+			items := make([]any, 0, listPageLimit)
+			for i := 0; i < listPageLimit; i++ {
+				items = append(items, proxyObject("a", fmt.Sprintf("gw-%d", i), nil, true).Object)
+			}
+			return true, &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": group + "/" + version, "kind": "LiteLLMProxyList",
+				"metadata": map[string]any{"continue": "page2"}, "items": items,
+			}}, nil
+		}
+		fetchedSecondPage = true
+		return true, &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": group + "/" + version, "kind": "LiteLLMProxyList",
+			"metadata": map[string]any{},
+			"items":    []any{proxyObject("a", "gw-tail", nil, true).Object},
+		}}, nil
+	})
+	d := &Discovery{Dynamic: dyn, Namespaces: []string{"a"}}
+
+	res := d.Discover(context.Background())
+
+	if !fetchedSecondPage {
+		t.Fatal("second page never fetched: discovery truncated after the first 500-item page")
+	}
+	if proxyListCalls != 2 {
+		t.Errorf("proxy list calls = %d, want 2: one full page plus its continuation", proxyListCalls)
+	}
+	if got := res.TotalProxies(); got != listPageLimit+1 {
+		t.Errorf("TotalProxies = %d, want %d accumulated across pages", got, listPageLimit+1)
+	}
+	if res.Diagnostics.Transport.Count != 0 {
+		t.Errorf("transport = %d %v, want no truncation while reads finish under the cap",
+			res.Diagnostics.Transport.Count, res.Diagnostics.Transport.Samples)
+	}
+}
