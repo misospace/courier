@@ -227,6 +227,10 @@ func TestDiscoverBindingClassification(t *testing.T) {
 	if res.Diagnostics.Unserved.Count != 0 {
 		t.Errorf("unserved = %d %v, want 0", res.Diagnostics.Unserved.Count, res.Diagnostics.Unserved.Samples)
 	}
+	// Every pin here targets a configured namespace, so nothing is out of scope.
+	if res.Diagnostics.OutOfScope.Count != 0 {
+		t.Errorf("outOfScope = %d %v, want 0", res.Diagnostics.OutOfScope.Count, res.Diagnostics.OutOfScope.Samples)
+	}
 	if res.Availability != connector.AvailabilityDegraded {
 		t.Errorf("availability = %q, want degraded", res.Availability)
 	}
@@ -328,6 +332,102 @@ func TestDiscoverReadyProxyWithoutEligibleModel(t *testing.T) {
 	})
 }
 
+func TestDiscoverPinsOutsideObservedScope(t *testing.T) {
+	t.Run("pin into an unlisted namespace is out of scope, not dangling", func(t *testing.T) {
+		dyn := fakeDynamic(
+			proxyObject("ns", "gw", nil, true),
+			modelObject("ns", "served", nil, "", ""),
+			modelObject("ns", "elsewhere", nil, "gw2", "unlisted"),
+		)
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if res.Diagnostics.Dangling.Count != 0 {
+			t.Errorf("dangling = %d %v, want 0 for an unobserved target", res.Diagnostics.Dangling.Count, res.Diagnostics.Dangling.Samples)
+		}
+		if got := res.Diagnostics.OutOfScope.Count; got != 1 || !sampleContains(res.Diagnostics.OutOfScope.Samples, "ns/elsewhere") {
+			t.Errorf("outOfScope = %d %v, want ns/elsewhere", got, res.Diagnostics.OutOfScope.Samples)
+		}
+		if res.Availability != connector.AvailabilityAvailable {
+			t.Errorf("availability = %q, want available: an out-of-scope pin is not a binding failure", res.Availability)
+		}
+	})
+
+	t.Run("pin to a selector-excluded proxy is out of scope, not dangling", func(t *testing.T) {
+		managed := proxyObject("ns", "managed", nil, true)
+		managed.SetLabels(map[string]string{"app": "litellm"})
+		dyn := fakeDynamic(
+			managed,
+			proxyObject("ns", "unmanaged", nil, true),
+			modelObject("ns", "served", nil, "", ""),
+			modelObject("ns", "pinned", nil, "unmanaged", ""),
+		)
+		d := &Discovery{
+			Dynamic:       dyn,
+			Namespaces:    []string{"ns"},
+			ProxySelector: labels.SelectorFromSet(labels.Set{"app": "litellm"}),
+		}
+
+		res := d.Discover(context.Background())
+
+		if res.Diagnostics.Dangling.Count != 0 {
+			t.Errorf("dangling = %d %v, want 0: the target may exist but be filtered", res.Diagnostics.Dangling.Count, res.Diagnostics.Dangling.Samples)
+		}
+		if got := res.Diagnostics.OutOfScope.Count; got != 1 || !sampleContains(res.Diagnostics.OutOfScope.Samples, "ns/pinned") {
+			t.Errorf("outOfScope = %d %v, want ns/pinned", got, res.Diagnostics.OutOfScope.Samples)
+		}
+		if res.Diagnostics.Unserved.Count != 0 {
+			t.Errorf("unserved = %d %v, want 0 for a managed proxy serving a model", res.Diagnostics.Unserved.Count, res.Diagnostics.Unserved.Samples)
+		}
+		if res.Availability != connector.AvailabilityAvailable {
+			t.Errorf("availability = %q, want available", res.Availability)
+		}
+	})
+}
+
+func TestDiscoverStaleReadyCondition(t *testing.T) {
+	t.Run("Ready left behind by an older generation is not ready", func(t *testing.T) {
+		stale := proxyObject("ns", "gw", nil, true)
+		stale.SetGeneration(2)
+		conds, _, _ := unstructured.NestedSlice(stale.Object, "status", "conditions")
+		conds[0].(map[string]any)["observedGeneration"] = int64(1)
+		_ = unstructured.SetNestedSlice(stale.Object, conds, "status", "conditions")
+
+		dyn := fakeDynamic(stale, modelObject("ns", "m", nil, "", ""))
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if got := res.Diagnostics.NotReady.Count; got != 1 || !sampleContains(res.Diagnostics.NotReady.Samples, "ns/gw") {
+			t.Errorf("notReady = %d %v, want ns/gw for a stale Ready condition", got, res.Diagnostics.NotReady.Samples)
+		}
+		if res.Availability != connector.AvailabilityDegraded {
+			t.Errorf("availability = %q, want degraded", res.Availability)
+		}
+	})
+
+	t.Run("Ready stamped with the current generation is ready", func(t *testing.T) {
+		current := proxyObject("ns", "gw", nil, true)
+		current.SetGeneration(2)
+		conds, _, _ := unstructured.NestedSlice(current.Object, "status", "conditions")
+		conds[0].(map[string]any)["observedGeneration"] = int64(2)
+		_ = unstructured.SetNestedSlice(current.Object, conds, "status", "conditions")
+
+		dyn := fakeDynamic(current, modelObject("ns", "m", nil, "", ""))
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if res.Diagnostics.NotReady.Count != 0 {
+			t.Errorf("notReady = %d %v, want 0", res.Diagnostics.NotReady.Count, res.Diagnostics.NotReady.Samples)
+		}
+		if res.Availability != connector.AvailabilityAvailable {
+			t.Errorf("availability = %q, want available", res.Availability)
+		}
+	})
+}
+
 func TestDiscoverDiagnosticsBounded(t *testing.T) {
 	var objects []runtime.Object
 	objects = append(objects, proxyObject("ns", "gw", nil, true))
@@ -395,13 +495,14 @@ func TestDiscoverListErrorClassification(t *testing.T) {
 		return false, nil, nil
 	}
 	for _, tc := range []struct {
-		name       string
-		reactor    k8stesting.ReactionFunc
-		namespaces []string
-		wantAbsent bool
-		wantCap    string
-		wantAvail  string
-		wantCounts map[string]int
+		name        string
+		reactor     k8stesting.ReactionFunc
+		namespaces  []string
+		wantAbsent  bool
+		wantCap     string
+		wantAvail   string
+		wantCounts  map[string]int
+		wantSamples []string
 	}{
 		{
 			name: "unmapped kind is absent",
@@ -457,6 +558,41 @@ func TestDiscoverListErrorClassification(t *testing.T) {
 			wantAvail:  connector.AvailabilityUnreachable,
 			wantCounts: map[string]int{"transport": 2},
 		},
+		{
+			name: "a missing namespace is not CRD absence",
+			reactor: func(action k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, action.GetNamespace())
+			},
+			namespaces:  []string{"typo"},
+			wantCap:     connector.CapabilitySupported,
+			wantAvail:   connector.AvailabilityUnreachable,
+			wantCounts:  map[string]int{"transport": 2},
+			wantSamples: []string{"typo/litellmproxies:namespace-absent", "typo/litellmmodels:namespace-absent"},
+		},
+		{
+			name: "paged reads stop at the item cap and report the incomplete pass",
+			reactor: func(action k8stesting.Action) (bool, runtime.Object, error) {
+				kind := "LiteLLMProxyList"
+				if action.GetResource().Resource == modelResource {
+					kind = "LiteLLMModelList"
+				}
+				items := make([]any, 0, listPageLimit)
+				for i := 0; i < listPageLimit; i++ {
+					items = append(items, proxyObject("a", fmt.Sprintf("gw-%d", i), nil, true).Object)
+				}
+				return true, &unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": group + "/" + version,
+					"kind":       kind,
+					"metadata":   map[string]any{"continue": "more"},
+					"items":      items,
+				}}, nil
+			},
+			namespaces:  []string{"a"},
+			wantCap:     connector.CapabilitySupported,
+			wantAvail:   connector.AvailabilityUnreachable,
+			wantCounts:  map[string]int{"transport": 2},
+			wantSamples: []string{"a/litellmproxies:truncated", "a/litellmmodels:truncated"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dyn := fakeDynamic()
@@ -485,6 +621,11 @@ func TestDiscoverListErrorClassification(t *testing.T) {
 			for key, want := range tc.wantCounts {
 				if counts[key] != want {
 					t.Errorf("%s count = %d, want %d", key, counts[key], want)
+				}
+			}
+			for _, want := range tc.wantSamples {
+				if !sampleContains(res.Diagnostics.Transport.Samples, want) {
+					t.Errorf("transport samples %v, want one containing %q", res.Diagnostics.Transport.Samples, want)
 				}
 			}
 			for _, sample := range res.Diagnostics.Transport.Samples {

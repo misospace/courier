@@ -34,9 +34,13 @@ const (
 	modelResource = "litellmmodels"
 
 	listPageLimit   = 500
+	maxListItems    = 5000
 	maxSamples      = 5
 	defaultInterval = time.Minute
 )
+
+// errListTruncated marks a read that hit maxListItems before its pages ended.
+var errListTruncated = errors.New("litellm discovery: list truncated at item cap")
 
 var (
 	proxyGVR = schema.GroupVersionResource{Group: group, Version: version, Resource: proxyResource}
@@ -74,9 +78,14 @@ type Diagnostics struct {
 	Forbidden CategoryDiagnostic
 	// Ambiguous samples models served by two or more proxies.
 	Ambiguous CategoryDiagnostic
-	// Dangling samples models whose spec.proxyRef names an undiscovered proxy.
+	// Dangling samples models whose spec.proxyRef names a proxy confirmed
+	// absent from a fully observed namespace.
 	Dangling CategoryDiagnostic
-	// NotReady samples proxies lacking status condition Ready=True.
+	// OutOfScope samples pinned models whose target proxy cannot be observed
+	// — the namespace is unlisted or the proxy is selector-excluded — so the
+	// pin is neither confirmed bound nor dangling; informational, never degraded.
+	OutOfScope CategoryDiagnostic
+	// NotReady samples proxies lacking a current Ready=True condition.
 	NotReady CategoryDiagnostic
 	// Unserved samples Ready proxies no discovered model is eligible to
 	// serve; an empty inventory stays NoModels' own finding.
@@ -226,6 +235,9 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 	res := Result{Namespaces: make([]NamespaceStatus, 0, len(d.Namespaces))}
 	proxies := map[string]proxyEntry{}
 	var models []modelEntry
+	// observed records namespaces whose proxy List succeeded; a pin can
+	// only be confirmed dangling where the proxy inventory is complete.
+	observed := map[string]bool{}
 
 	for _, ns := range d.Namespaces {
 		st := NamespaceStatus{Namespace: ns}
@@ -233,6 +245,8 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 		items, err := d.listKind(ctx, proxyGVR, ns, listOptions(d.ProxySelector))
 		if err != nil {
 			d.recordListError(&res, &st, ns, proxyResource, err)
+		} else {
+			observed[ns] = true
 		}
 		for _, item := range items {
 			entry := proxyEntry{
@@ -265,8 +279,17 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 
 	for _, m := range models {
 		if m.ref != "" {
-			if _, ok := proxies[m.refNS+"/"+m.ref]; !ok {
+			if _, ok := proxies[m.refNS+"/"+m.ref]; ok {
+				continue
+			}
+			// Absence is only confirmed where the pin's namespace was listed
+			// with an unfiltered proxy inventory; upstream matchingModels
+			// spans namespaces, so an unobserved target is out of scope, not
+			// a missing proxy.
+			if observed[m.refNS] && d.ProxySelector == nil {
 				res.Diagnostics.Dangling.add(m.key)
+			} else {
+				res.Diagnostics.OutOfScope.add(m.key)
 			}
 			continue
 		}
@@ -298,6 +321,7 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 		"forbidden", res.Diagnostics.Forbidden.Count,
 		"ambiguous", res.Diagnostics.Ambiguous.Count,
 		"dangling", res.Diagnostics.Dangling.Count,
+		"outOfScope", res.Diagnostics.OutOfScope.Count,
 		"notReady", res.Diagnostics.NotReady.Count,
 		"unserved", res.Diagnostics.Unserved.Count,
 		"transport", res.Diagnostics.Transport.Count,
@@ -305,7 +329,10 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 	return res
 }
 
-// listKind pages one kind in one namespace so memory stays bounded.
+// listKind pages one kind in one namespace, accumulating at most maxListItems:
+// paging bounds the round trips, the item cap bounds the accumulated slice,
+// and a read that cannot finish within either is an incomplete read, reported
+// as such and never mistaken for availability.
 func (d *Discovery) listKind(ctx context.Context, gvr schema.GroupVersionResource, ns string, opts metav1.ListOptions) ([]unstructured.Unstructured, error) {
 	opts.Limit = listPageLimit
 	var items []unstructured.Unstructured
@@ -318,23 +345,42 @@ func (d *Discovery) listKind(ctx context.Context, gvr schema.GroupVersionResourc
 		if list.GetContinue() == "" {
 			return items, nil
 		}
+		if len(items) >= maxListItems {
+			return nil, errListTruncated
+		}
 		opts.Continue = list.GetContinue()
 	}
 }
 
 // recordListError folds a List failure onto bounded diagnostics: an unmapped
-// kind is cluster-global absence, a 404 on the collection path means the CRD
-// is not served, a 403 is per-namespace, and anything else keeps only its
-// bounded class.
+// kind is cluster-global absence, a truncated paged read and a 404 about the
+// namespace itself are bounded incomplete-read findings, a 404 on the
+// collection path means the CRD is not served, a 403 is per-namespace, and
+// anything else keeps only its bounded class.
 func (d *Discovery) recordListError(res *Result, st *NamespaceStatus, ns, resource string, err error) {
 	switch {
-	case meta.IsNoMatchError(err), apierrors.IsNotFound(err):
+	case errors.Is(err, errListTruncated):
+		res.Diagnostics.Transport.add(ns + "/" + resource + ":truncated")
+	case meta.IsNoMatchError(err):
+		res.Diagnostics.CRDsAbsent = true
+	case apierrors.IsNotFound(err) && !namespaceNotFound(err):
 		res.Diagnostics.CRDsAbsent = true
 	case apierrors.IsForbidden(err):
 		st.Forbidden = true
 	default:
 		res.Diagnostics.Transport.add(ns + "/" + resource + ":" + transportClass(err))
 	}
+}
+
+// namespaceNotFound reports a 404 whose target is the namespace itself, which
+// a mistyped namespace returns; reading it as CRD absence would report the
+// whole connector unsupported instead of the one bad namespace.
+func namespaceNotFound(err error) bool {
+	var statusErr *apierrors.StatusError
+	if !errors.As(err, &statusErr) || statusErr.ErrStatus.Details == nil {
+		return false
+	}
+	return statusErr.ErrStatus.Details.Kind == "namespaces"
 }
 
 func (d *Discovery) logger() logr.Logger {
@@ -347,6 +393,8 @@ func (d *Discovery) logger() logr.Logger {
 // transportClass buckets an unclassified List error without retaining its body.
 func transportClass(err error) string {
 	switch {
+	case namespaceNotFound(err):
+		return "namespace-absent"
 	case apierrors.IsTimeout(err):
 		return "timeout"
 	case apierrors.IsServerTimeout(err):
@@ -384,6 +432,9 @@ func proxySelector(item unstructured.Unstructured) labels.Selector {
 	return converted
 }
 
+// proxyReady reports a current Ready=True condition: upstream stamps the
+// proxy's generation on every condition write, so a Ready left behind by an
+// older generation says nothing about the current spec.
 func proxyReady(item unstructured.Unstructured) bool {
 	conds, found, err := unstructured.NestedSlice(item.Object, "status", "conditions")
 	if err != nil || !found {
@@ -397,7 +448,14 @@ func proxyReady(item unstructured.Unstructured) bool {
 		condType, _, _ := unstructured.NestedString(cond, "type")
 		if condType == "Ready" {
 			status, _, _ := unstructured.NestedString(cond, "status")
-			return status == "True"
+			if status != "True" {
+				return false
+			}
+			observed, found, err := unstructured.NestedInt64(cond, "observedGeneration")
+			if found && err == nil && observed < item.GetGeneration() {
+				return false
+			}
+			return true
 		}
 	}
 	return false
