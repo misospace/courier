@@ -2585,8 +2585,13 @@ ambiguous bindings, pins confirmed dangling, pins to unobservable targets,
 proxies not `Ready`, Ready proxies no discovered model can bind to, empty
 inventory — and reports them as the `litellm` connector's `discovery`
 capability state and availability in the connector diagnostics vocabulary:
-absent CRDs are unsupported, an incomplete or refused read is unreachable,
-configuration findings degraded, otherwise available. Diagnostics are honest
+absent CRDs are unsupported; a pass that could not be completed at all — a
+transport failure, a read truncated at the item cap, or every listed namespace
+refused — is unreachable; a subset of namespaces refused, or any other
+configuration finding (ambiguous binding, dangling pin, proxy not `Ready`, empty
+inventory), is degraded, matching the connector vocabulary where `degraded`
+means reachable-but-failing-a-subset and `unreachable` means not reachable at
+all; otherwise available. Diagnostics are honest
 about their scope: only the listed namespaces and selector are observed, so a
 pin into an unobserved or selector-filtered target is an informational
 out-of-scope finding, `Dangling` fires only where the target namespace's proxy
@@ -2597,8 +2602,10 @@ serving pin that upstream's count already vouches for.
 Readiness means reconciled-CR evidence, not gateway inference health: a
 `Ready=True` condition stamped with an older `observedGeneration` counts as not
 ready, as the current spec is unreconciled.
-Nothing is retained beyond counts and capped name samples, and no finding is a
-silent fallback. Unset flags build and list nothing: the chart renders neither
+The aggregate state reaches the connector's metric half while the counts and
+capped name samples ride the redacted, debug-gated log half of the same
+diagnostic; nothing beyond them is retained, and no finding is a silent
+fallback. Unset flags build and list nothing: the chart renders neither
 flags nor RBAC, so the default deployment is identical to one without the
 feature. The chart's `litellm` values block renders the flags plus a namespaced
 read-only Role/RoleBinding pair per operator namespace for the operator
