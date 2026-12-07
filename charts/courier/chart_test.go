@@ -519,7 +519,8 @@ func TestChartRendersEvidenceIntake(t *testing.T) {
 // scoped to the LiteLLM operator API group and bound to the operator's main
 // ServiceAccount, plus the repeatable namespace flags and the optional proxy
 // selector, with explicit manager args winning; enabling without any
-// operator namespace fails the render.
+// operator namespace fails the render, as does raw manager args the manager
+// would exit at startup on.
 func TestChartRendersLiteLLMDiscovery(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -660,8 +661,36 @@ func TestChartRendersLiteLLMDiscovery(t *testing.T) {
 		t.Fatal("chart dropped the operator namespace that had no explicit flag")
 	}
 
-	// Enabled without any operator namespace fails the render.
+	// A bare watched flag whose value is the next argument swallows the
+	// chart-injected flag that follows it; the manager rejects that value as
+	// an invalid namespace, so the render fails instead.
 	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail on a bare --litellm-operator-namespace, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "invalid namespace or selector") {
+		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+
+	// A scan the manager would exit on fails the render too.
+	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "controllers.main.containers.main.args={--help}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail on --help in manager args, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "the manager exits at startup") {
+		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+
+	// Enabled without any operator namespace fails the render.
+	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
 		"--set", "litellm.enabled=true",
 	)
 	if err == nil {

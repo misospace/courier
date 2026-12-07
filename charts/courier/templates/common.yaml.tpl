@@ -592,9 +592,17 @@
   own last-occurrence rule decides between it and the rendered value. The
   repeatable namespace flag accumulates instead of replacing: the chart
   renders RBAC from litellm.operatorNamespaces, so an explicit namespace
-  adds a flag whose RBAC the operator must provide. */}}
+  adds a flag whose RBAC the operator must provide. A scan the manager
+  would exit on, or a bare watched flag that swallows a following chart
+  flag as its value, fails the render instead. */}}
 {{- $litellmScan := dict }}
 {{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "litellm-proxy-selector" "litellm-operator-namespace") "out" $litellmScan) }}
+{{- if get $litellmScan "broken" }}
+{{- fail "controllers.main.containers.main.args end on a bare flag or carry a malformed flag or -h/--help: the manager exits at startup, so litellm discovery cannot render usable flags" }}
+{{- end }}
+{{- if or (hasPrefix "-" (default "" (get $litellmScan "litellm-operator-namespace"))) (hasPrefix "-" (default "" (get $litellmScan "litellm-proxy-selector"))) }}
+{{- fail "a bare --litellm-operator-namespace or --litellm-proxy-selector in controllers.main.containers.main.args takes the next argument as its value, and that argument is a chart-injected flag the manager validates as an invalid namespace or selector: the manager exits at startup" }}
+{{- end }}
 {{- range $ns := $litellm.operatorNamespaces }}
 {{- $flag := printf "--litellm-operator-namespace=%s" $ns }}
 {{- if and (not (has $flag $args)) (ne $ns (get $litellmScan "litellm-operator-namespace")) }}{{- $args = append $args $flag }}{{- end }}
