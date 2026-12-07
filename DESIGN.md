@@ -2589,10 +2589,12 @@ absent CRDs are unsupported, an incomplete or refused read is unreachable,
 configuration findings degraded, otherwise available. Diagnostics are honest
 about their scope: only the listed namespaces and selector are observed, so a
 pin into an unobserved or selector-filtered target is an informational
-out-of-scope finding, and `Dangling` fires only where the target namespace's
-proxy inventory was complete. Readiness means reconciled-CR evidence, not
-gateway inference health: a `Ready=True` condition stamped with an older
-`observedGeneration` counts as not ready, as the current spec is unreconciled.
+out-of-scope finding, `Dangling` fires only where the target namespace's proxy
+inventory was complete, and `Unserved` only where every listed namespace's
+model inventory was read, since an unreadable one could hold a serving pin.
+Readiness means reconciled-CR evidence, not gateway inference health: a
+`Ready=True` condition stamped with an older `observedGeneration` counts as not
+ready, as the current spec is unreconciled.
 Nothing is retained beyond counts and capped name samples, and no finding is a
 silent fallback. Unset flags build and list nothing: the chart renders neither
 flags nor RBAC, so the default deployment is identical to one without the

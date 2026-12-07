@@ -88,7 +88,8 @@ type Diagnostics struct {
 	// NotReady samples proxies lacking a current Ready=True condition.
 	NotReady CategoryDiagnostic
 	// Unserved samples Ready proxies no discovered model is eligible to
-	// serve; an empty inventory stays NoModels' own finding.
+	// serve, and only where every listed namespace's model inventory was
+	// read; an empty inventory stays NoModels' own finding.
 	Unserved CategoryDiagnostic
 	// Transport samples "<namespace>/<resource>:<class>" for List calls that
 	// failed for other reasons; the class is bounded, the body never is.
@@ -238,6 +239,10 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 	// observed records namespaces whose proxy List succeeded; a pin can
 	// only be confirmed dangling where the proxy inventory is complete.
 	observed := map[string]bool{}
+	// modelsComplete is cleared once any namespace's model List fails, even
+	// another's: an explicit pin in an unreadable namespace can serve a proxy
+	// this pass sees, so no proxy's unserved state is then established.
+	modelsComplete := true
 
 	for _, ns := range d.Namespaces {
 		st := NamespaceStatus{Namespace: ns}
@@ -265,6 +270,7 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 		items, err = d.listKind(ctx, modelGVR, ns, listOptions(nil))
 		if err != nil {
 			d.recordListError(&res, &st, ns, modelResource, err)
+			modelsComplete = false
 		}
 		for _, item := range items {
 			models = append(models, modelFrom(item))
@@ -298,7 +304,7 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 		}
 	}
 
-	if res.TotalModels() > 0 {
+	if res.TotalModels() > 0 && modelsComplete {
 		for _, key := range unservedProxies(proxies, models) {
 			res.Diagnostics.Unserved.add(key)
 		}
@@ -414,15 +420,20 @@ func listOptions(selector labels.Selector) metav1.ListOptions {
 	return opts
 }
 
-// proxySelector returns nil for an omitted selector, which adopts every
-// unpinned model; a malformed selector matches nothing.
+// proxySelector returns nil for an omitted or null selector, which adopts every
+// unpinned model; a present non-map or otherwise invalid selector matches
+// nothing, so it can never be read as adopt-everything.
 func proxySelector(item unstructured.Unstructured) labels.Selector {
-	raw, found, err := unstructured.NestedMap(item.Object, "spec", "modelSelector")
-	if err != nil || !found {
+	raw, found, _ := unstructured.NestedFieldNoCopy(item.Object, "spec", "modelSelector")
+	if !found || raw == nil {
 		return nil
 	}
+	body, ok := raw.(map[string]any)
+	if !ok {
+		return labels.Nothing()
+	}
 	var sel metav1.LabelSelector
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &sel); err != nil {
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(body, &sel); err != nil {
 		return labels.Nothing()
 	}
 	converted, err := metav1.LabelSelectorAsSelector(&sel)

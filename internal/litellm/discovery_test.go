@@ -330,6 +330,118 @@ func TestDiscoverReadyProxyWithoutEligibleModel(t *testing.T) {
 			t.Errorf("availability = %q, want degraded", res.Availability)
 		}
 	})
+
+	t.Run("a modelSelector that is not a map matches nothing", func(t *testing.T) {
+		malformed := proxyObject("ns", "gold", map[string]any{"modelSelector": "tier=gold"}, true)
+		dyn := fakeDynamic(malformed, modelObject("ns", "silver", map[string]string{"tier": "silver"}, "", ""))
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if got := res.Diagnostics.Unserved.Count; got != 1 || !sampleContains(res.Diagnostics.Unserved.Samples, "ns/gold") {
+			t.Errorf("unserved = %d %v, want ns/gold: a present non-map selector is malformed, not adopt-everything", got, res.Diagnostics.Unserved.Samples)
+		}
+		if res.Availability != connector.AvailabilityDegraded {
+			t.Errorf("availability = %q, want degraded", res.Availability)
+		}
+	})
+
+	t.Run("an invalid matchExpression matches nothing", func(t *testing.T) {
+		broken := proxyObject("ns", "gold", map[string]any{"modelSelector": map[string]any{
+			"matchExpressions": []any{map[string]any{"key": "tier", "operator": "Bogus"}},
+		}}, true)
+		dyn := fakeDynamic(broken, modelObject("ns", "silver", map[string]string{"tier": "silver"}, "", ""))
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if got := res.Diagnostics.Unserved.Count; got != 1 || !sampleContains(res.Diagnostics.Unserved.Samples, "ns/gold") {
+			t.Errorf("unserved = %d %v, want ns/gold", got, res.Diagnostics.Unserved.Samples)
+		}
+		if res.Availability != connector.AvailabilityDegraded {
+			t.Errorf("availability = %q, want degraded", res.Availability)
+		}
+	})
+
+	t.Run("a null modelSelector adopts every model", func(t *testing.T) {
+		nullSelector := proxyObject("ns", "gw", map[string]any{"modelSelector": nil}, true)
+		dyn := fakeDynamic(nullSelector, modelObject("ns", "silver", map[string]string{"tier": "silver"}, "", ""))
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if res.Diagnostics.Unserved.Count != 0 {
+			t.Errorf("unserved = %d %v, want 0: upstream reads a null selector as unset", res.Diagnostics.Unserved.Count, res.Diagnostics.Unserved.Samples)
+		}
+		if res.Availability != connector.AvailabilityAvailable {
+			t.Errorf("availability = %q, want available", res.Availability)
+		}
+	})
+}
+
+func TestDiscoverUnservedNeedsCompleteModelInventory(t *testing.T) {
+	// A proxy in a fully read namespace can only be called unserved when no
+	// unreadable namespace holds an explicit pin to it.
+	failing := func(resource string, ns string, err func() error) k8stesting.ReactionFunc {
+		return func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetResource().Resource == resource && action.GetNamespace() == ns {
+				return true, nil, err()
+			}
+			return false, nil, nil
+		}
+	}
+	objects := func() []runtime.Object {
+		return []runtime.Object{
+			proxyObject("open", "gold", selectorSpec(map[string]string{"tier": "gold"}), true),
+			modelObject("open", "silver", map[string]string{"tier": "silver"}, "", ""),
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		reactor    k8stesting.ReactionFunc
+		wantUnserv int
+		wantAvail  string
+	}{
+		{
+			name: "a transport-failed namespace suppresses unserved",
+			reactor: failing(modelResource, "hidden", func() error {
+				return errors.New("dial tcp 10.0.0.1:6443: connect: connection refused")
+			}),
+			wantUnserv: 0,
+			wantAvail:  connector.AvailabilityUnreachable,
+		},
+		{
+			name: "a forbidden namespace suppresses unserved",
+			reactor: failing(modelResource, "hidden", func() error {
+				return apierrors.NewForbidden(schema.GroupResource{Group: group, Resource: modelResource}, "litellm", errors.New("nope"))
+			}),
+			wantUnserv: 0,
+			wantAvail:  connector.AvailabilityDegraded,
+		},
+		{
+			name: "a fully read inventory still reports unserved",
+			reactor: failing(modelResource, "never", func() error {
+				return errors.New("unused")
+			}),
+			wantUnserv: 1,
+			wantAvail:  connector.AvailabilityDegraded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dyn := fakeDynamic(objects()...)
+			dyn.PrependReactor("list", "*", tc.reactor)
+			d := &Discovery{Dynamic: dyn, Namespaces: []string{"open", "hidden"}}
+
+			res := d.Discover(context.Background())
+
+			if res.Diagnostics.Unserved.Count != tc.wantUnserv {
+				t.Errorf("unserved = %d %v, want %d", res.Diagnostics.Unserved.Count, res.Diagnostics.Unserved.Samples, tc.wantUnserv)
+			}
+			if res.Availability != tc.wantAvail {
+				t.Errorf("availability = %q, want %q", res.Availability, tc.wantAvail)
+			}
+		})
+	}
 }
 
 func TestDiscoverPinsOutsideObservedScope(t *testing.T) {
