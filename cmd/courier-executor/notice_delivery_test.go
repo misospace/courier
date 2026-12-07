@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -101,12 +102,12 @@ func needsDecisionRun(t *testing.T, fixture *forgeFixture, ref, question string)
 	root := t.TempDir()
 	remote := remoteWithExistingBranch(t, root)
 	fakeOpenCode := filepath.Join(root, "opencode")
-	writeExecutable(t, fakeOpenCode, `#!/bin/sh
+	writeExecutable(t, fakeOpenCode, fmt.Sprintf(`#!/bin/sh
 case "$1" in mcp) exit 0;; esac
 mkdir -p "$COURIER_SCRATCH_DIR"
 printf '{"outcome":"needs_decision","question":"%s"}' > "$COURIER_SCRATCH_DIR/outcome.json"
 exit 0
-`, question)
+`, question))
 	setResolveIssueEnv(t, root, remote, fixture.server.URL, fakeOpenCode)
 	if ref != "" {
 		t.Setenv("COURIER_REF", ref)
