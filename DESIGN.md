@@ -2591,7 +2591,9 @@ about their scope: only the listed namespaces and selector are observed, so a
 pin into an unobserved or selector-filtered target is an informational
 out-of-scope finding, `Dangling` fires only where the target namespace's proxy
 inventory was complete, and `Unserved` only where every listed namespace's
-model inventory was read, since an unreadable one could hold a serving pin.
+model inventory was read and the proxy's own `status.observedModels` reports
+no folded model, since an unreadable or unlisted namespace could hold a
+serving pin that upstream's count already vouches for.
 Readiness means reconciled-CR evidence, not gateway inference health: a
 `Ready=True` condition stamped with an older `observedGeneration` counts as not
 ready, as the current spec is unreconciled.

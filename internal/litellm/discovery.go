@@ -87,9 +87,10 @@ type Diagnostics struct {
 	OutOfScope CategoryDiagnostic
 	// NotReady samples proxies lacking a current Ready=True condition.
 	NotReady CategoryDiagnostic
-	// Unserved samples Ready proxies no discovered model is eligible to
-	// serve, and only where every listed namespace's model inventory was
-	// read; an empty inventory stays NoModels' own finding.
+	// Unserved samples Ready proxies that neither a discovered model nor
+	// upstream's own status.observedModels count evidences as served, and
+	// only where every listed namespace's model inventory was read; an empty
+	// inventory stays NoModels' own finding.
 	Unserved CategoryDiagnostic
 	// Transport samples "<namespace>/<resource>:<class>" for List calls that
 	// failed for other reasons; the class is bounded, the body never is.
@@ -172,6 +173,7 @@ type proxyEntry struct {
 	namespace string
 	selector  labels.Selector
 	ready     bool
+	serving   bool
 }
 
 type modelEntry struct {
@@ -259,6 +261,7 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 				namespace: ns,
 				selector:  proxySelector(item),
 				ready:     proxyReady(item),
+				serving:   proxyReportsModels(item),
 			}
 			proxies[entry.key] = entry
 			st.Proxies++
@@ -472,6 +475,15 @@ func proxyReady(item unstructured.Unstructured) bool {
 	return false
 }
 
+// proxyReportsModels reads upstream's own serving evidence: markReady stamps
+// status.observedModels with the cluster-wide count of models folded into the
+// config, so a positive count covers explicit pins from namespaces this pass
+// never listed. The field is omitted at zero and absent until first ready.
+func proxyReportsModels(item unstructured.Unstructured) bool {
+	models, found, err := unstructured.NestedInt64(item.Object, "status", "observedModels")
+	return err == nil && found && models > 0
+}
+
 func modelFrom(item unstructured.Unstructured) modelEntry {
 	ref, _, _ := unstructured.NestedString(item.Object, "spec", "proxyRef")
 	refNS, _, _ := unstructured.NestedString(item.Object, "spec", "proxyNamespace")
@@ -488,10 +500,12 @@ func modelFrom(item unstructured.Unstructured) modelEntry {
 }
 
 // unservedProxies returns the sorted Ready proxy keys no discovered model is
-// eligible to serve, the case upstream still marks Ready (markReady renders
-// zero models happily): an explicit proxyRef pins to that proxy regardless of
-// selector or namespace; an unpinned model is adopted only by same-namespace
-// proxies with an omitted or matching modelSelector.
+// eligible to serve and whose status reports no folded models, the case
+// upstream still marks Ready (markReady renders zero models happily): an
+// explicit proxyRef pins to that proxy regardless of selector or namespace;
+// an unpinned model is adopted only by same-namespace proxies with an omitted
+// or matching modelSelector. A serving status therefore vouches for pins this
+// pass could not observe, the way matchingModels spans namespaces upstream.
 func unservedProxies(proxies map[string]proxyEntry, models []modelEntry) []string {
 	served := make(map[string]bool, len(proxies))
 	for _, m := range models {
@@ -510,7 +524,7 @@ func unservedProxies(proxies map[string]proxyEntry, models []modelEntry) []strin
 	}
 	var unserved []string
 	for key, p := range proxies {
-		if p.ready && !served[key] {
+		if p.ready && !p.serving && !served[key] {
 			unserved = append(unserved, key)
 		}
 	}

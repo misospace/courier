@@ -444,6 +444,40 @@ func TestDiscoverUnservedNeedsCompleteModelInventory(t *testing.T) {
 	}
 }
 
+func TestDiscoverUnservedSuppressedByUpstreamStatus(t *testing.T) {
+	t.Run("observedModels covers a pin outside the listed namespaces", func(t *testing.T) {
+		proxy := proxyObject("ns", "gold", selectorSpec(map[string]string{"tier": "gold"}), true)
+		_ = unstructured.SetNestedField(proxy.Object, int64(1), "status", "observedModels")
+		dyn := fakeDynamic(proxy, modelObject("ns", "silver", map[string]string{"tier": "silver"}, "", ""))
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if res.Diagnostics.Unserved.Count != 0 {
+			t.Errorf("unserved = %d %v, want 0: upstream folded a pin this pass cannot see", res.Diagnostics.Unserved.Count, res.Diagnostics.Unserved.Samples)
+		}
+		if res.Availability != connector.AvailabilityAvailable {
+			t.Errorf("availability = %q, want available", res.Availability)
+		}
+	})
+
+	t.Run("a zero observedModels count is not serving evidence", func(t *testing.T) {
+		proxy := proxyObject("ns", "gold", selectorSpec(map[string]string{"tier": "gold"}), true)
+		_ = unstructured.SetNestedField(proxy.Object, int64(0), "status", "observedModels")
+		dyn := fakeDynamic(proxy, modelObject("ns", "silver", map[string]string{"tier": "silver"}, "", ""))
+		d := &Discovery{Dynamic: dyn, Namespaces: []string{"ns"}}
+
+		res := d.Discover(context.Background())
+
+		if got := res.Diagnostics.Unserved.Count; got != 1 || !sampleContains(res.Diagnostics.Unserved.Samples, "ns/gold") {
+			t.Errorf("unserved = %d %v, want ns/gold: upstream rendered zero models", got, res.Diagnostics.Unserved.Samples)
+		}
+		if res.Availability != connector.AvailabilityDegraded {
+			t.Errorf("availability = %q, want degraded", res.Availability)
+		}
+	})
+}
+
 func TestDiscoverPinsOutsideObservedScope(t *testing.T) {
 	t.Run("pin into an unlisted namespace is out of scope, not dangling", func(t *testing.T) {
 		dyn := fakeDynamic(
