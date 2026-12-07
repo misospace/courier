@@ -18,9 +18,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	validation "k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -40,6 +42,7 @@ import (
 	"github.com/misospace/courier/internal/extcap"
 	"github.com/misospace/courier/internal/forge"
 	couriergithub "github.com/misospace/courier/internal/github"
+	"github.com/misospace/courier/internal/litellm"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/readapi"
 	"github.com/misospace/courier/internal/skills"
@@ -173,6 +176,8 @@ func main() {
 	var modelGatewayKeyName string
 	var modelGatewayCIDR string
 	var modelGatewayPort int
+	var litellmOperatorNamespaces stringSliceValue
+	var litellmProxySelector string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
@@ -224,6 +229,8 @@ func main() {
 	flag.StringVar(&modelGatewayKeyName, "model-gateway-key-name", "key", "Secure mode: key within the model-gateway key Secret.")
 	flag.StringVar(&modelGatewayCIDR, "model-gateway-cidr", "", "Secure mode: CIDR of the model gateway for control egress policy; empty means no gateway egress slot.")
 	flag.IntVar(&modelGatewayPort, "model-gateway-port", 0, "Secure mode: model gateway port for control egress policy.")
+	flag.Var(&litellmOperatorNamespaces, "litellm-operator-namespace", "Repeatable opt-in namespace holding LiteLLM operator CRDs (#958): the manager discovers LiteLLMProxy and LiteLLMModel resources there through a dynamic client and reports bounded capability diagnostics. Empty disables the subsystem: nothing is listed, no diagnostics are emitted, and no CRD is required.")
+	flag.StringVar(&litellmProxySelector, "litellm-proxy-selector", "", "Optional label selector narrowing which LiteLLMProxy resources LiteLLM discovery counts; requires --litellm-operator-namespace (#958).")
 	var rebaseModelAssist bool
 	var rebaseModelGatewayURL string
 	var rebaseModelGatewayKeySecret string
@@ -796,6 +803,37 @@ func main() {
 	// signal vocabularies and capability declarations belong to each adapter.
 	diagnostics := connector.NewEmitter(crmetrics.Registry, connector.NewEventLogSink(runEvents))
 
+	// LiteLLM operator discovery (#958) is opt-in per namespace. It reads
+	// through its own dynamic client on the manager's rest config rather
+	// than the cached manager client, so the discovery set is exactly the
+	// configured namespaces and the watched-namespace informer boundary
+	// (#641, #642) never sees these kinds.
+	litellmNamespaces, litellmSelector, err := resolveLiteLLMDiscovery(litellmOperatorNamespaces, litellmProxySelector)
+	if err != nil {
+		setupLog.Error(err, "unable to configure LiteLLM operator discovery")
+		os.Exit(1)
+	}
+	if len(litellmNamespaces) > 0 {
+		litellmDynamic, err := dynamic.NewForConfig(mgr.GetConfig())
+		if err != nil {
+			setupLog.Error(err, "unable to build the LiteLLM discovery client")
+			os.Exit(1)
+		}
+		if err := mgr.Add(&litellm.Discovery{
+			Dynamic:       litellmDynamic,
+			Namespaces:    litellmNamespaces,
+			ProxySelector: litellmSelector,
+			Emitter:       diagnostics,
+			Logger:        setupLog.WithName("litellm-discovery"),
+		}); err != nil {
+			setupLog.Error(err, "unable to add LiteLLM operator discovery")
+			os.Exit(1)
+		}
+		setupLog.Info("LiteLLM operator discovery configured",
+			"operatorNamespaces", strings.Join(litellmNamespaces, ","),
+			"proxySelector", strings.TrimSpace(litellmProxySelector))
+	}
+
 	// Discovery metrics are process-wide and registered once; each source
 	// adapter emits into them nil-safely via the shared instance.
 	discoveryMetrics := source.NewDiscoveryMetrics(crmetrics.Registry)
@@ -1319,6 +1357,42 @@ func validateRebaseModelAssistFlags(enabled bool, gatewayURL string) error {
 		return fmt.Errorf("--rebase-model-assist is enabled but --rebase-model-gateway-url is not set")
 	}
 	return nil
+}
+
+// resolveLiteLLMDiscovery settles the #958 opt-in before anything polls:
+// namespaces are trimmed and deduplicated, each must be a valid namespace
+// name, the proxy selector must parse, and a selector without a namespace
+// is a designation the manager cannot apply, so startup stops instead of
+// carrying configuration it will never use (the #796 precedent).
+func resolveLiteLLMDiscovery(namespaces stringSliceValue, proxySelector string) ([]string, labels.Selector, error) {
+	var selector labels.Selector
+	if trimmed := strings.TrimSpace(proxySelector); trimmed != "" {
+		parsed, err := labels.Parse(trimmed)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --litellm-proxy-selector %q: %w", proxySelector, err)
+		}
+		selector = parsed
+	}
+	seen := map[string]bool{}
+	var resolved []string
+	for _, raw := range namespaces {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if errs := validation.IsDNS1123Label(entry); len(errs) > 0 {
+			return nil, nil, fmt.Errorf("invalid --litellm-operator-namespace %q: %s", raw, strings.Join(errs, "; "))
+		}
+		if seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		resolved = append(resolved, entry)
+	}
+	if len(resolved) == 0 && selector != nil {
+		return nil, nil, fmt.Errorf("--litellm-proxy-selector is set but no --litellm-operator-namespace is configured, so LiteLLM discovery would never run")
+	}
+	return resolved, selector, nil
 }
 
 // parseGitGuardCIDRFlag splits the comma-separated --git-guard-forge-cidrs

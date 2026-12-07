@@ -513,6 +513,194 @@ func TestChartRendersEvidenceIntake(t *testing.T) {
 	}
 }
 
+// TestChartRendersLiteLLMDiscovery checks the #958 opt-in: the default render
+// carries no litellm argument and no discovery RBAC at all; enabling it
+// renders exactly one Role and RoleBinding pair per operatorNamespaces entry,
+// scoped to the LiteLLM operator API group and bound to the operator's main
+// ServiceAccount, plus the repeatable namespace flags and the optional proxy
+// selector, with explicit manager args winning; enabling without any
+// operator namespace fails the render, as does raw manager args the manager
+// would exit at startup on.
+func TestChartRendersLiteLLMDiscovery(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// Off by default: no discovery flags and no discovery RBAC.
+	disabled := runHelm(t, chartDir, "template", "courier", ".")
+	if strings.Contains(disabled, "--litellm") {
+		t.Fatal("default chart output unexpectedly renders litellm discovery flags")
+	}
+	for _, kind := range []string{"kind: Role", "kind: RoleBinding"} {
+		for _, doc := range missingDocuments(disabled, kind, "name: courier-litellm-discovery") {
+			t.Fatalf("default chart output rendered a document with %q and %q:\n%s", kind, "name: courier-litellm-discovery", doc)
+		}
+	}
+
+	// Enabled: the flags and one Role + RoleBinding pair per namespace.
+	enabled := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "litellm.proxySelector=app=litellm",
+	)
+	for _, want := range []string{
+		"--litellm-operator-namespace=llm-a",
+		"--litellm-operator-namespace=llm-b",
+		"--litellm-proxy-selector=app=litellm",
+	} {
+		if !strings.Contains(enabled, want) {
+			t.Fatalf("litellm-enabled chart output is missing %q", want)
+		}
+	}
+
+	// Every object named courier-litellm-discovery is counted by kind and
+	// namespace: exactly two namespaced Roles and two RoleBindings, no
+	// cluster-scoped object of that name.
+	counts := map[string]int{}
+	for _, doc := range strings.Split(enabled, "\n---") {
+		var discovery struct {
+			Kind     string `json:"kind"`
+			Metadata struct {
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+			} `json:"metadata"`
+			RoleRef struct {
+				APIGroup string `json:"apiGroup"`
+				Kind     string `json:"kind"`
+				Name     string `json:"name"`
+			} `json:"roleRef"`
+			Subjects []struct {
+				Kind      string `json:"kind"`
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+			} `json:"subjects"`
+		}
+		if err := yaml.Unmarshal([]byte(doc), &discovery); err != nil {
+			continue
+		}
+		if discovery.Metadata.Name != "courier-litellm-discovery" {
+			continue
+		}
+		counts[discovery.Kind+"/"+discovery.Metadata.Namespace]++
+		switch discovery.Kind {
+		case "Role":
+			for _, want := range []string{
+				`apiGroups: ["litellm.home-operations.com"]`,
+				`resources: ["litellmproxies", "litellmmodels"]`,
+				`verbs: ["get", "list", "watch"]`,
+			} {
+				if !strings.Contains(doc, want) {
+					t.Fatalf("litellm discovery Role is missing %q:\n%s", want, doc)
+				}
+			}
+		case "RoleBinding":
+			if discovery.RoleRef.Kind != "Role" || discovery.RoleRef.Name != "courier-litellm-discovery" {
+				t.Fatalf("litellm discovery RoleBinding roleRef = %+v, want the local Role:\n%s", discovery.RoleRef, doc)
+			}
+			// The operator's main ServiceAccount lives in the release
+			// namespace; helm template without --namespace renders "default".
+			wantSubject := []struct {
+				Kind      string `json:"kind"`
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+			}{{Kind: "ServiceAccount", Name: "courier", Namespace: "default"}}
+			if !reflect.DeepEqual(discovery.Subjects, wantSubject) {
+				t.Fatalf("litellm discovery RoleBinding subjects = %+v, want the operator ServiceAccount:\n%s", discovery.Subjects, doc)
+			}
+		}
+	}
+	wantCounts := map[string]int{
+		"Role/llm-a":        1,
+		"Role/llm-b":        1,
+		"RoleBinding/llm-a": 1,
+		"RoleBinding/llm-b": 1,
+	}
+	if !reflect.DeepEqual(counts, wantCounts) {
+		t.Fatalf("litellm discovery RBAC objects = %v, want %v", counts, wantCounts)
+	}
+
+	// Explicit manager args win, per flag occurrence.
+	overridden := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "litellm.proxySelector=app=litellm",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace=llm-a,--litellm-proxy-selector=user-chosen}",
+	)
+	if count := strings.Count(overridden, "--litellm-operator-namespace=llm-a"); count != 1 {
+		t.Fatalf("explicit --litellm-operator-namespace=llm-a produced %d flags, want exactly 1", count)
+	}
+	if !strings.Contains(overridden, "--litellm-operator-namespace=llm-b") {
+		t.Fatal("chart dropped the operator namespace that had no explicit flag")
+	}
+	if strings.Contains(overridden, "--litellm-proxy-selector=app=litellm") {
+		t.Fatal("explicit --litellm-proxy-selector arg did not win over the value")
+	}
+	if !strings.Contains(overridden, "--litellm-proxy-selector=user-chosen") {
+		t.Fatal("explicit --litellm-proxy-selector arg missing from output")
+	}
+
+	// The same holds for the two-token form the Go flag package accepts:
+	// the chart must see it and stay out of the manager's last-occurrence way.
+	twoToken := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "litellm.proxySelector=app=litellm",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace,llm-a,--litellm-proxy-selector,user-chosen}",
+	)
+	if count := strings.Count(twoToken, "litellm-proxy-selector"); count != 1 {
+		t.Fatalf("explicit two-token --litellm-proxy-selector produced %d mentions, want exactly 1:\n%s", count, twoToken)
+	}
+	if count := strings.Count(twoToken, "litellm-operator-namespace"); count != 2 {
+		t.Fatalf("explicit two-token --litellm-operator-namespace llm-a with value llm-b produced %d mentions, want exactly 2:\n%s", count, twoToken)
+	}
+	if !strings.Contains(twoToken, "--litellm-operator-namespace=llm-b") {
+		t.Fatal("chart dropped the operator namespace that had no explicit flag")
+	}
+
+	// A bare watched flag whose value is the next argument swallows the
+	// chart-injected flag that follows it; the manager rejects that value as
+	// an invalid namespace, so the render fails instead.
+	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail on a bare --litellm-operator-namespace, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "invalid namespace or selector") {
+		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+
+	// A scan the manager would exit on fails the render too.
+	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "controllers.main.containers.main.args={--help}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail on --help in manager args, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "the manager exits at startup") {
+		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+
+	// Enabled without any operator namespace fails the render.
+	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail without litellm.operatorNamespaces, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "litellm.enabled requires litellm.operatorNamespaces") {
+		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+}
+
 // TestChartRendersContributeAPIStatusReads checks the #819 read token:
 // the manager flag is rendered only when contributeAPI.readKeySecret is
 // set, and never on its own — reads ride the admission listener.

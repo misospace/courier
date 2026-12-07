@@ -2574,6 +2574,41 @@ design records the #286 exclusion-overflow outage as the
 motivating case while leaving the overflow *strategy* to #286 and retention to
 #287; #290 owns the source-health semantics and #292 the views this layer feeds.
 
+**Opt-in LiteLLM operator discovery (#958).**
+With `--litellm-operator-namespace` set (repeatable), the manager runs
+in-process passes over the listed namespaces, listing the LiteLLM operator's
+`LiteLLMProxy` and `LiteLLMModel` resources through a dynamic unstructured
+client: no operator types are vendored, and the reads use their own client so
+the cached-client informer boundary is untouched. Each List is paged under a
+hard item cap. Each pass classifies bounded findings — CRDs absent, Forbidden,
+ambiguous bindings, pins confirmed dangling, pins to unobservable targets,
+proxies not `Ready`, Ready proxies no discovered model can bind to, empty
+inventory — and reports them as the `litellm` connector's `discovery`
+capability state and availability in the connector diagnostics vocabulary:
+absent CRDs are unsupported, an incomplete or refused read is unreachable,
+configuration findings degraded, otherwise available. Diagnostics are honest
+about their scope: only the listed namespaces and selector are observed, so a
+pin into an unobserved or selector-filtered target is an informational
+out-of-scope finding, `Dangling` fires only where the target namespace's proxy
+inventory was complete, and `Unserved` only where every listed namespace's
+model inventory was read and the proxy's own `status.observedModels` reports
+no folded model, since an unreadable or unlisted namespace could hold a
+serving pin that upstream's count already vouches for.
+Readiness means reconciled-CR evidence, not gateway inference health: a
+`Ready=True` condition stamped with an older `observedGeneration` counts as not
+ready, as the current spec is unreconciled.
+Nothing is retained beyond counts and capped name samples, and no finding is a
+silent fallback. Unset flags build and list nothing: the chart renders neither
+flags nor RBAC, so the default deployment is identical to one without the
+feature. The chart's `litellm` values block renders the flags plus a namespaced
+read-only Role/RoleBinding pair per operator namespace for the operator
+ServiceAccount — never cluster-scoped rules — so a namespace passed directly
+to the manager flags instead of `litellm.operatorNamespaces` needs
+operator-managed RBAC. That grant reads `LiteLLMModel` specs, whose params may
+carry provider keys, so namespace selection should account for that read
+surface. Virtual-key lifecycle, secret binding, and per-run credential minting
+are out of scope; discovery is read-only observation.
+
 **Portable views and alerts (#292).**
 [docs/observability-dashboards-and-alerts.md](./docs/observability-dashboards-and-alerts.md)
 specifies the backend-neutral dashboard information architecture and alert
