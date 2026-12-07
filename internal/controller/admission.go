@@ -4,7 +4,29 @@ import (
 	"context"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/extcap"
 )
+
+// CapacityPosturer answers the external capacity posture for one durable
+// capacity identity (#981); *extcap.Registry implements it.
+type CapacityPosturer interface {
+	Posture(capacityID string) (extcap.Posture, bool)
+}
+
+// externalCapacityBlocks reports whether observed external capacity withholds
+// admission for a capacity identity. An identity with no configured check is
+// unrestricted; a configured one passes only while available — blocked and
+// unknown (never observed, failed, stale, invalid) both fail closed.
+func externalCapacityBlocks(gate CapacityPosturer, capacityID string) (extcap.Posture, bool) {
+	if gate == nil {
+		return extcap.Posture{}, false
+	}
+	posture, configured := gate.Posture(capacityID)
+	if !configured || posture.State == extcap.StateAvailable {
+		return posture, false
+	}
+	return posture, true
+}
 
 // LaunchFunc starts the coordinator for an admitted CoderRun.
 //

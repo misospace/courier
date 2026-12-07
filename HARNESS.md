@@ -1696,8 +1696,13 @@ grace is honored exactly like any other ending; when the grace runs out or the
 model declares invalidly while tripped, the harness ends the run with the
 `budget_exhausted` terminal kind after settling status obligations, its
 pre-exit handoff reason carrying a structured handoff (`budget_exhausted_handoff_v1`:
-the trip facts plus the decisions, findings, and unfinished work read from the
-brief ledger) — never a silent truncation, never a crash-shaped
+the trip facts plus the brief ledger read in priority order — unfinished work
+before completed findings before settled-decision context, a terminal
+brief's entry marked as ended without result — and a coverage census counting
+every registered brief by disposition, completed, unfinished, and cancelled,
+with the counts each list shows and omits (#941), so the byte bound discloses
+the owed work and findings it could not carry instead of dropping them
+silently) — never a silent truncation, never a crash-shaped
 `infrastructure_failed`, and never a generic undeclared ending.
 The budget never preempts the operator soft-stop latch or a tripped workspace
 prerequisite, and an in-flight brief is never aborted by the trip: its calls

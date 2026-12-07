@@ -202,6 +202,13 @@ type CoderRunReconciler struct {
 	// already executing. Zero uses the package default.
 	CapacityCooldownWindow time.Duration
 
+	// ExternalCapacity gates new admission on observed external provider
+	// capacity for the lane's capacity identity (#981). A configured
+	// identity admits only while its posture is available; blocked and
+	// unknown fail closed, and already-admitted runs are never touched.
+	// Nil (the default) admits every identity.
+	ExternalCapacity CapacityPosturer
+
 	// Now is the reconciler's time source, injectable so tests never sleep.
 	// Nil falls back to time.Now.
 	Now func() time.Time
@@ -451,6 +458,17 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			"lane", run.Spec.Lane,
 			"capacityID", lane.CapacityIdentity(),
 			"nextEligibleAt", cooldown.NextEligibleAt.Time)
+		return ctrl.Result{RequeueAfter: capacityRequeueDelay}, nil
+	}
+	// External provider capacity (#981): a configured capacity identity whose
+	// latest observation is not available withholds admission — the posture
+	// is re-checked here even when discovery paused earlier, so a park that
+	// outlived the observation cannot ride a stale allow.
+	if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity()); blocked {
+		l.V(1).Info("external capacity unavailable, run waits",
+			"lane", run.Spec.Lane,
+			"capacityID", lane.CapacityIdentity(),
+			"state", posture.State, "reason", posture.Reason)
 		return ctrl.Result{RequeueAfter: capacityRequeueDelay}, nil
 	}
 

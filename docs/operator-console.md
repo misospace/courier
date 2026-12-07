@@ -284,7 +284,16 @@ The lane table shows configured concurrency, admitted runs, reserved runs, and
 the age of the oldest Pending run. Reserved includes admitted, so the page
 never adds the two. Cooldown and suspension appear as their own labels with
 the cooldown detail (capacity id, reason, exhaustion count, and next eligible
-time). The source table shows status, freshness, last run activity, the last
+time). When the operator configures external capacity checks (#981), each lane
+also carries a bounded `externalCapacity` view from the manager's live
+observation — state (`available`, `blocked`, or `unknown`), a closed-vocabulary
+reason, the folded remaining percentage, the last successful observation time,
+and the time the current hold began. A non-available posture holds the lane's
+admission and shows as a tag on the lane row with its reason and age: a
+confirmed threshold breach reads `Blocked` and an unknown observation (never
+observed, provider failure, stale, or invalid) reads `Unavailable`, so a missing
+reading never reads as capacity. The source table shows status, freshness,
+last run activity, the last
 recorded success (most recent `Done` or `AlreadyDone` run) and the last
 recorded error (most recent `Failed` run), run count, and the oldest Pending
 run, plus the notes the projection supplies, such as a forge-unavailable

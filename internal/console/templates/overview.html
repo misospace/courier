@@ -71,6 +71,7 @@
           {{if .Saturated}}<span class="tag">saturated</span>{{end}}
           {{if .Suspended}}<span class="tag">capacity paused</span>{{end}}
           {{if .Cooldown}}<span class="tag">provider cooldown</span>{{end}}
+          {{if and .ExternalCapacity (ne .ExternalCapacity.State "available")}}<span class="tag">external capacity {{.ExternalCapacity.State}}</span>{{end}}
         </td>
         <td>
           {{if gt .ConfiguredConcurrency 0}}
@@ -84,6 +85,12 @@
           <div>capacity {{.Cooldown.CapacityID}}{{if .Cooldown.Reason}}: {{.Cooldown.Reason}}{{end}}</div>
           {{if .Cooldown.ExhaustionCount}}<div class="sub-note">{{.Cooldown.ExhaustionCount}} exhaustion(s)</div>{{end}}
           {{if .Cooldown.NextEligibleAt}}<div class="sub-note">next eligible {{.Cooldown.NextEligibleAt}}</div>{{end}}
+          {{end}}
+          {{if .ExternalCapacity}}
+          <div>external capacity {{.ExternalCapacity.State}}{{if .ExternalCapacity.Reason}}: {{.ExternalCapacity.Reason}}{{end}}</div>
+          {{if .ExternalCapacity.RemainingPercent}}<div class="sub-note">{{formatPercent .ExternalCapacity.RemainingPercent}} remaining</div>{{end}}
+          {{if .ExternalCapacity.ObservedAt}}<div class="sub-note">observed {{.ExternalCapacity.ObservedAt}}</div>{{end}}
+          {{if .ExternalCapacity.BlockedSince}}<div class="sub-note">held since {{.ExternalCapacity.BlockedSince}}</div>{{end}}
           {{end}}
           {{range .Notes}}<div class="sub-note">{{.}}</div>{{end}}
         </td>

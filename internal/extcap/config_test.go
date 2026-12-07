@@ -1,0 +1,260 @@
+package extcap
+
+import (
+	"strings"
+	"testing"
+)
+
+const minimalChecks = `
+checks:
+  - capacityID: minimax-pool
+    provider: minimax
+    modelName: general
+    credentialSecretName: courier-minimax
+    credentialSecretKey: token
+`
+
+func TestParseChecksAppliesDefaults(t *testing.T) {
+	checks, err := ParseChecks([]byte(minimalChecks))
+	if err != nil {
+		t.Fatalf("ParseChecks: %v", err)
+	}
+	if len(checks) != 1 {
+		t.Fatalf("len = %d, want 1", len(checks))
+	}
+	got := checks[0]
+	if *got.BlockAtPercent != DefaultBlockAtPercent || *got.ResumeAtPercent != DefaultResumeAtPercent {
+		t.Fatalf("thresholds = %v/%v, want %v/%v", got.BlockAtPercent, got.ResumeAtPercent, DefaultBlockAtPercent, DefaultResumeAtPercent)
+	}
+	if got.PollIntervalSeconds != 60 || got.TimeoutSeconds != 10 {
+		t.Fatalf("interval/timeout = %d/%d, want 60/10", got.PollIntervalSeconds, got.TimeoutSeconds)
+	}
+	if got.BaseURL != miniMaxDefaultBaseURL {
+		t.Fatalf("BaseURL = %q, want %q", got.BaseURL, miniMaxDefaultBaseURL)
+	}
+}
+
+func TestParseChecksPercentExplicitValues(t *testing.T) {
+	const base = `checks:
+  - capacityID: minimax-pool
+    provider: minimax
+    modelName: general
+    credentialSecretName: courier-minimax
+    credentialSecretKey: token
+`
+	for _, tc := range []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"block zero rejected", "    blockAtPercent: 0\n", "blockAtPercent"},
+		{"resume zero rejected", "    resumeAtPercent: 0\n", "resumeAtPercent"},
+		{"explicit null takes default", "    blockAtPercent: null\n    resumeAtPercent: null\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checks, err := ParseChecks([]byte(base + tc.extra))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseChecks error = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseChecks: %v", err)
+			}
+			if *checks[0].BlockAtPercent != DefaultBlockAtPercent || *checks[0].ResumeAtPercent != DefaultResumeAtPercent {
+				t.Fatalf("thresholds = %v/%v, want defaults", *checks[0].BlockAtPercent, *checks[0].ResumeAtPercent)
+			}
+		})
+	}
+}
+
+func TestParseChecksTrims(t *testing.T) {
+	data := `
+checks:
+  - capacityID: "  minimax-pool  "
+    provider: " minimax"
+    modelName: " general "
+    credentialSecretName: " courier-minimax "
+    credentialSecretKey: " token "
+`
+	checks, err := ParseChecks([]byte(data))
+	if err != nil {
+		t.Fatalf("ParseChecks: %v", err)
+	}
+	got := checks[0]
+	if got.CapacityID != "minimax-pool" || got.ProviderName != "minimax" || got.ModelName != "general" ||
+		got.CredentialSecretName != "courier-minimax" || got.CredentialSecretKey != "token" {
+		t.Fatalf("fields not trimmed: %+v", got)
+	}
+}
+
+func TestParseChecksErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		data    string
+		wantErr string
+	}{
+		{
+			name:    "unknown field rejected",
+			data:    "checks:\n  - capacityID: pool\n    provider: minimax\n    modelName: general\n    credentialSecretName: s\n    credentialSecretKey: token\n    blockAt: 42\n",
+			wantErr: "unknown field",
+		},
+		{
+			name:    "inline token value does not exist",
+			data:    "checks:\n  - capacityID: pool\n    provider: minimax\n    modelName: general\n    credentialSecretName: s\n    credentialSecretKey: token\n    token: sk-abc\n",
+			wantErr: "unknown field",
+		},
+		{
+			name:    "empty checks",
+			data:    "checks: []\n",
+			wantErr: "at least one check",
+		},
+		{
+			name:    "missing checks key",
+			data:    "",
+			wantErr: "at least one check",
+		},
+		{
+			name:    "duplicate capacityID",
+			data:    minimalChecks + strings.Replace(minimalChecks, "checks:\n", "", 1),
+			wantErr: "duplicate capacityID",
+		},
+		{
+			name:    "malformed yaml",
+			data:    "checks: [",
+			wantErr: "parse external capacity checks",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseChecks([]byte(tc.data)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ParseChecks error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateCheck(t *testing.T) {
+	mutate := func(fn func(*CheckConfig)) CheckConfig {
+		cfg := testCheck("pool")
+		fn(&cfg)
+		return cfg
+	}
+	cases := []struct {
+		name    string
+		cfg     CheckConfig
+		wantErr string
+	}{
+		{"valid", testCheck("pool"), ""},
+		{"missing capacityID", mutate(func(c *CheckConfig) { c.CapacityID = "" }), "capacityID is required"},
+		{"dotted capacityID accepted", mutate(func(c *CheckConfig) { c.CapacityID = "team-a.pool.b/shared" }), ""},
+		{"max-length capacityID accepted", mutate(func(c *CheckConfig) { c.CapacityID = strings.Repeat("x", 253) }), ""},
+		{"multibyte max-length capacityID accepted", mutate(func(c *CheckConfig) { c.CapacityID = strings.Repeat("é", 253) }), ""},
+		{"over-long capacityID rejected", mutate(func(c *CheckConfig) { c.CapacityID = strings.Repeat("x", 254) }), "must not exceed 253"},
+		{"over-long multibyte capacityID rejected", mutate(func(c *CheckConfig) { c.CapacityID = strings.Repeat("é", 254) }), "must not exceed 253"},
+		{"unknown provider", mutate(func(c *CheckConfig) { c.ProviderName = "openai" }), "unknown provider"},
+		{"missing provider", mutate(func(c *CheckConfig) { c.ProviderName = "" }), "provider is required"},
+		{"non-measured model rejected", mutate(func(c *CheckConfig) { c.ModelName = "video" }), "not supported"},
+		{"block above resume", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(70), percent(60) }), "must not exceed"},
+		{"block below range", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(0.5), percent(60) }), "blockAtPercent"},
+		{"resume above range", mutate(func(c *CheckConfig) { c.ResumeAtPercent = percent(101) }), "resumeAtPercent"},
+		{"percent negative", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(-1), percent(60) }), "blockAtPercent"},
+		{"block explicit zero rejected", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(0), percent(60) }), "blockAtPercent"},
+		{"resume explicit zero rejected", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(30), percent(0) }), "resumeAtPercent"},
+		{"interval too small", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = 4 }), "pollIntervalSeconds"},
+		{"interval too large", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = 3601 }), "pollIntervalSeconds"},
+		{"timeout too small", mutate(func(c *CheckConfig) { c.TimeoutSeconds = -1 }), "timeoutSeconds"},
+		{"timeout too large", mutate(func(c *CheckConfig) { c.TimeoutSeconds = 121 }), "timeoutSeconds"},
+		{"freshness below floor", mutate(func(c *CheckConfig) { c.MaxAgeSeconds = 4 }), "maxAgeSeconds"},
+		{"freshness above cap", mutate(func(c *CheckConfig) { c.MaxAgeSeconds = 86401 }), "maxAgeSeconds"},
+		{"freshness below poll interval", mutate(func(c *CheckConfig) { c.PollIntervalSeconds, c.MaxAgeSeconds = 120, 60 }), "must cover at least one poll interval"},
+		{"missing secret name", mutate(func(c *CheckConfig) { c.CredentialSecretName = "" }), "credentialSecretName is required"},
+		{"invalid secret name", mutate(func(c *CheckConfig) { c.CredentialSecretName = "Bad Name" }), "DNS-1123 subdomain"},
+		{"missing secret key", mutate(func(c *CheckConfig) { c.CredentialSecretKey = "" }), "credentialSecretKey is required"},
+		{"invalid secret key", mutate(func(c *CheckConfig) { c.CredentialSecretKey = "bad key!" }), "credentialSecretKey"},
+		{"http non-loopback rejected", mutate(func(c *CheckConfig) { c.BaseURL = "http://api.example.com" }), "https"},
+		{"non-http scheme rejected", mutate(func(c *CheckConfig) { c.BaseURL = "ftp://api.minimax.io" }), "scheme"},
+		{"userinfo rejected", mutate(func(c *CheckConfig) { c.BaseURL = "https://user:sup3rs3cret@proxy.example.com" }), "userinfo"},
+		{"query rejected", mutate(func(c *CheckConfig) { c.BaseURL = "https://api.minimax.io?token=x" }), "query or fragment"},
+		{"fragment rejected", mutate(func(c *CheckConfig) { c.BaseURL = "https://api.minimax.io#frag" }), "query or fragment"},
+		{"missing host rejected", mutate(func(c *CheckConfig) { c.BaseURL = "https://" }), "host"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			err := ValidateCheck(&cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateCheck: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateCheck error = %v, want containing %q", err, tc.wantErr)
+			}
+			if !strings.HasPrefix(err.Error(), "check ") {
+				t.Fatalf("error %q lacks check prefix", err)
+			}
+		})
+	}
+}
+
+func TestValidateCheckAllowsLoopbackBaseURL(t *testing.T) {
+	for _, raw := range []string{
+		"http://127.0.0.1:8080",
+		"http://localhost:9",
+		"http://[::1]:8080",
+		"https://api.minimax.io",
+		"https://gateway.example.com/minimax",
+	} {
+		cfg := testCheck("pool")
+		cfg.BaseURL = raw
+		if err := ValidateCheck(&cfg); err != nil {
+			t.Fatalf("ValidateCheck(%q): %v", raw, err)
+		}
+	}
+}
+
+// TestValidateCheckNeverEchoesCredentialBearingBaseURL pins that rejecting a
+// baseURL never repeats what it carried: the whole point of Secret-reference-
+// only configuration is that a pasted credential stays out of startup logs.
+func TestValidateCheckNeverEchoesCredentialBearingBaseURL(t *testing.T) {
+	for _, raw := range []string{
+		"https://user:SENTINEL-pa5sword@proxy.example.com",
+		"https://user@proxy.example.com",
+		"https://api.minimax.io?token=SENTINEL-query",
+		"https://api.minimax.io#SENTINEL-fragment",
+		"ftp://user:SENTINEL-ftp@proxy.example.com",
+		"https://SENTINEL-unparseable:%zz",
+	} {
+		cfg := testCheck("pool")
+		cfg.BaseURL = raw
+		err := ValidateCheck(&cfg)
+		if err == nil {
+			t.Fatalf("ValidateCheck(%q) = nil, want rejection", raw)
+		}
+		if strings.Contains(err.Error(), "SENTINEL") {
+			t.Fatalf("error echoes credential material: %v", err)
+		}
+	}
+}
+
+func TestParseChecksPinsProviderModel(t *testing.T) {
+	const base = `checks:
+  - capacityID: team-a.pool/shared
+    provider: minimax
+    credentialSecretName: courier-minimax
+    credentialSecretKey: token
+`
+	checks, err := ParseChecks([]byte(base))
+	if err != nil {
+		t.Fatalf("ParseChecks: %v", err)
+	}
+	if checks[0].ModelName != "general" {
+		t.Fatalf("ModelName = %q, want general", checks[0].ModelName)
+	}
+	if _, err := ParseChecks([]byte(base + "    modelName: video\n")); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("ParseChecks(video) error = %v, want not supported", err)
+	}
+}
