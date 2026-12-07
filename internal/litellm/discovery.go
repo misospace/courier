@@ -8,7 +8,9 @@ package litellm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -146,6 +148,35 @@ func (r Result) degraded() bool {
 		r.Diagnostics.Unserved.Count > 0 ||
 		r.Diagnostics.NoProxies ||
 		r.Diagnostics.NoModels
+}
+
+// summary renders the bounded findings — a count and capped name sample per
+// category — for the connector diagnostic's redacted, debug-gated log half.
+func (dg Diagnostics) summary() string {
+	var b strings.Builder
+	add := func(name string, c CategoryDiagnostic) {
+		fmt.Fprintf(&b, " %s=%d", name, c.Count)
+		if len(c.Samples) > 0 {
+			fmt.Fprintf(&b, "[%s]", strings.Join(c.Samples, ","))
+		}
+	}
+	if dg.CRDsAbsent {
+		b.WriteString(" crdsAbsent=true")
+	}
+	add("forbidden", dg.Forbidden)
+	add("ambiguous", dg.Ambiguous)
+	add("dangling", dg.Dangling)
+	add("outOfScope", dg.OutOfScope)
+	add("notReady", dg.NotReady)
+	add("unserved", dg.Unserved)
+	add("transport", dg.Transport)
+	if dg.NoProxies {
+		b.WriteString(" noProxies=true")
+	}
+	if dg.NoModels {
+		b.WriteString(" noModels=true")
+	}
+	return strings.TrimPrefix(b.String(), " ")
 }
 
 // decide maps the pass outcome onto the closed capability and availability
@@ -318,7 +349,9 @@ func (d *Discovery) Discover(ctx context.Context) Result {
 
 	res.decide()
 	d.Emitter.Capability(connectorName, connector.CapabilityDiscovery, res.Capability)
-	d.Emitter.Availability(connectorName, res.Availability)
+	// The metric half carries the aggregate availability state; the bounded
+	// counts and capped samples ride the redacted debug-gated log half (§6.1, §6.3).
+	d.Emitter.DiagnosticDetail(connectorName, connector.SignalAvailability, res.Availability, res.Diagnostics.summary())
 
 	d.logger().Info("litellm discovery pass",
 		"namespaces", len(res.Namespaces),
