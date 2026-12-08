@@ -3341,8 +3341,14 @@ network in front of the console, in which case the rightmost non-proxy
 header is never read, and a named network makes that header trusted, so
 the knob shrinks the shared-bucket lockout rather than the peer trust.
 The attempt table is bounded: expired windows are swept on every write
-and an overflow evicts one arbitrary entry, mirroring the dependency
-cache's per-IP table. `--login-rate-limit=false` opts out for a console
+and a full table evicts nothing — an entry's presence is what denies, and
+evicting one hands a throttled client its budget back (#966). Failures
+from client keys a full table cannot track count into one shared overflow
+window, so untracked clients share a bounded guess budget instead of
+comparing for free; a correct token from an untracked address is refused
+only after that shared budget is spent, never by fullness alone. The
+dependency cache's per-IP table keeps its arbitrary eviction: it meters
+cache reads, not an auth boundary. `--login-rate-limit=false` opts out for a console
 behind a proxy that already throttles, and
 `--login-rate-limit-attempts`/`--login-rate-limit-window` bound the posture
 within 1..1000 and 1s..24h. The console warns at startup when the throttle is

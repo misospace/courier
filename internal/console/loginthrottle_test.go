@@ -600,8 +600,9 @@ func TestLoginAttemptTrackerBoundsTrackedClients(t *testing.T) {
 // TestLoginAttemptTrackerRefusesNewClientsWhenFull is the #966 unit
 // regression: a full table refuses new client keys instead of evicting
 // arbitrary live windows. The throttled key keeps its original window and
-// recovers on its expiry; a fresh address stays unthrottled while full,
-// because refusal is admission to the table, not to the login exchange.
+// recovers on its expiry. The untracked clients of a full table share one
+// overflow budget: it pays the limit of failures once, then refuses every
+// untracked key until the window ends.
 func TestLoginAttemptTrackerRefusesNewClientsWhenFull(t *testing.T) {
 	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	var tracker loginAttemptTracker
@@ -612,7 +613,7 @@ func TestLoginAttemptTrackerRefusesNewClientsWhenFull(t *testing.T) {
 	if tracker.retryAfter(victim, start) == 0 {
 		t.Fatal("victim not throttled below capacity")
 	}
-	for i := 0; i < 2*maxLoginTrackedClients; i++ {
+	for i := 0; i < maxLoginTrackedClients-1; i++ {
 		tracker.recordFailure(sprayKey(i), start)
 	}
 	tracker.mu.Lock()
@@ -624,15 +625,39 @@ func TestLoginAttemptTrackerRefusesNewClientsWhenFull(t *testing.T) {
 	if got := tracker.retryAfter(victim, start.Add(DefaultLoginFailureWindow-time.Minute)); got != time.Minute {
 		t.Fatalf("post-spray retryAfter = %v, want 1m (the original window still denies)", got)
 	}
-	const fresh = "198.51.100.7"
-	for i := 0; i < 2*DefaultLoginFailureLimit; i++ {
+	const fresh, other = "198.51.100.7", "198.51.100.8"
+	if got := tracker.retryAfter(fresh, start); got != 0 {
+		t.Fatalf("untracked retryAfter on an unspent budget = %v, want 0", got)
+	}
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
 		tracker.recordFailure(fresh, start)
 	}
-	if got := tracker.retryAfter(fresh, start); got != 0 {
-		t.Fatalf("untracked client retryAfter = %v, want 0", got)
+	if got := tracker.retryAfter(fresh, start); got != DefaultLoginFailureWindow {
+		t.Fatalf("untracked retryAfter once spent = %v, want %v", got, DefaultLoginFailureWindow)
+	}
+	if got := tracker.retryAfter(other, start.Add(DefaultLoginFailureWindow-time.Minute)); got != time.Minute {
+		t.Fatalf("other untracked retryAfter = %v, want 1m (the refusal is shared)", got)
+	}
+	if got := tracker.retryAfter(sprayKey(0), start); got != 0 {
+		t.Fatalf("tracked sub-limit retryAfter = %v, want 0 (overflow denies no tracked key)", got)
+	}
+	if got := tracker.retryAfter(other, start.Add(DefaultLoginFailureWindow+time.Second)); got != 0 {
+		t.Fatalf("post-window untracked retryAfter = %v, want 0", got)
 	}
 	if got := tracker.retryAfter(victim, start.Add(DefaultLoginFailureWindow+time.Second)); got != 0 {
 		t.Fatalf("post-window retryAfter = %v, want 0", got)
+	}
+	// The swept table admits tracked keys again: one failure opens the
+	// key's own window, not the shared one.
+	tracker.recordFailure(other, start.Add(DefaultLoginFailureWindow+time.Second))
+	if got := tracker.retryAfter(fresh, start.Add(DefaultLoginFailureWindow+time.Second)); got != 0 {
+		t.Fatalf("recovered untracked retryAfter = %v, want 0", got)
+	}
+	tracker.mu.Lock()
+	size = len(tracker.attempts)
+	tracker.mu.Unlock()
+	if size != 1 {
+		t.Fatalf("tracked clients after expiry = %d, want 1", size)
 	}
 }
 
@@ -642,11 +667,15 @@ func sprayKey(i int) string {
 }
 
 // TestSprayCannotResetThrottledClientWindow is the #966 handler regression:
-// two sweeps of 2x maxLoginTrackedClients wrong-token attempts from distinct
-// addresses must not reset a throttled client's window or let it reach a
-// sixth wrong-token comparison inside that window. The pinned clock makes the
-// evidence exact: every refusal answers with the original window's full
-// Retry-After, and recovery lands one window after the first failure.
+// a spray that fills the bounded table keeps its guesses bounded and cannot
+// reset a throttled client's window. Synthetic addresses fill the table
+// exactly (each admitted with 401); one further fresh address may spend only
+// the shared overflow budget of wrong-token comparisons — 401s up to the
+// limit, then 429 — while fullness alone still admits a correct token. The
+// victim keeps its window: no sixth comparison, and Retry-After stays the
+// original 900. No assertion here depends on map iteration order, so the
+// regression fails deterministically against any code that leaves overflow
+// guesses unbounded.
 func TestSprayCannotResetThrottledClientWindow(t *testing.T) {
 	secrets := newTestSecrets(t)
 	server, _ := newThrottleTestServer(t, secrets, false)
@@ -657,25 +686,52 @@ func TestSprayCannotResetThrottledClientWindow(t *testing.T) {
 			t.Fatalf("victim attempt %d = %d, want 401", i+1, rec.Code)
 		}
 	}
-	for round := 0; round < 2; round++ {
-		for i := 0; i < 2*maxLoginTrackedClients; i++ {
-			rec := postLoginFrom(t, h, sprayKey(i)+":1", "wrong-token")
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("spray %d/%d = %d, want 401", round, i, rec.Code)
-			}
+	// The victim's window plus maxLoginTrackedClients-1 fresh windows fill
+	// the table, and every admission still answers on its own count.
+	for i := 0; i < maxLoginTrackedClients-1; i++ {
+		rec := postLoginFrom(t, h, sprayKey(i)+":1", "wrong-token")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("spray %d = %d, want 401 while capacity remains", i, rec.Code)
 		}
-		// The victim's own attempts — wrong token included — stay refused
-		// before the comparison: no sixth 401 and no fresh window.
-		if rec := postLoginFrom(t, h, victim, "wrong-token"); rec.Code != http.StatusTooManyRequests {
-			t.Fatalf("victim wrong-token during spray %d = %d, want 429 (no sixth comparison)", round, rec.Code)
+	}
+	// Full table, unspent budget: a correct token from an address nobody
+	// tracks still exchanges a session. Fullness alone denies nobody.
+	rec := postLoginFrom(t, h, "198.51.100.10:1", secrets.token)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("correct token from an untracked address = %d, want 303", rec.Code)
+	}
+	// The table is full: one fresh address gets only the shared overflow
+	// budget of wrong-token comparisons, then 429 for the window's rest.
+	const fresh = "198.51.100.9:1"
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
+		rec := postLoginFrom(t, h, fresh, "wrong-token")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("overflow attempt %d = %d, want 401 while the shared budget lasts", i+1, rec.Code)
 		}
-		rec := postLoginFrom(t, h, victim, secrets.token)
+	}
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
+		rec := postLoginFrom(t, h, fresh, "wrong-token")
 		if rec.Code != http.StatusTooManyRequests {
-			t.Fatalf("victim correct-token during spray %d = %d, want 429", round, rec.Code)
+			t.Fatalf("overflow attempt %d = %d, want 429 once the budget is spent", DefaultLoginFailureLimit+i+1, rec.Code)
 		}
-		if ra := rec.Header().Get("Retry-After"); ra != "900" {
-			t.Fatalf("spray %d: victim Retry-After = %q, want 900 (window not reset)", round, ra)
-		}
+	}
+	// The spent budget refuses every untracked address, correct token
+	// included, while it lasts.
+	rec = postLoginFrom(t, h, "198.51.100.11:1", secrets.token)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("correct token after the budget is spent = %d, want 429", rec.Code)
+	}
+	// The victim's own window survives the spray: refused before the
+	// comparison, no sixth 401, and Retry-After unchanged.
+	if rec := postLoginFrom(t, h, victim, "wrong-token"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("victim wrong-token after the spray = %d, want 429 (no sixth comparison)", rec.Code)
+	}
+	rec = postLoginFrom(t, h, victim, secrets.token)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("victim correct-token after the spray = %d, want 429", rec.Code)
+	}
+	if ra := rec.Header().Get("Retry-After"); ra != "900" {
+		t.Fatalf("victim Retry-After = %q, want 900 (window not reset)", ra)
 	}
 }
 
