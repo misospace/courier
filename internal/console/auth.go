@@ -84,8 +84,8 @@ const (
 	// client is admitted again no later than one window after the
 	// failure that opened its window, and denied attempts change nothing.
 	DefaultLoginFailureWindow = 15 * time.Minute
-	// maxLoginTrackedClients bounds the table: a spray churns it instead
-	// of growing it, mirroring ipLimiter.
+	// maxLoginTrackedClients bounds the table's live windows: a full
+	// table refuses new client keys instead of evicting tracked ones.
 	maxLoginTrackedClients = 1024
 
 	maxLoginFailureLimit  = 1000
@@ -95,8 +95,8 @@ const (
 
 // loginAttemptTracker counts wrong token attempts per client key. Like
 // sessionStore it sweeps expired entries on every write instead of running
-// a timer, and it evicts an arbitrary entry on overflow, so the map stays
-// bounded.
+// a timer, and the map stays bounded because a full table refuses new
+// client keys rather than evicting live windows (#966).
 type loginAttemptTracker struct {
 	mu       sync.Mutex
 	attempts map[string]loginWindow
@@ -141,7 +141,11 @@ func (t *loginAttemptTracker) retryAfter(key string, now time.Time) time.Duratio
 }
 
 // recordFailure counts one wrong token attempt for the client key, opening
-// a fresh window when the client's previous one has expired.
+// a fresh window when the client's previous one has expired. A client key
+// the table is already full of is refused admission: its failure goes
+// uncounted, and no live window is evicted to make room. An entry's presence
+// is what denies, so evicting one hands a throttled client its budget back;
+// refusal keeps an address spray inside its own capacity (#966).
 func (t *loginAttemptTracker) recordFailure(key string, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -149,21 +153,20 @@ func (t *loginAttemptTracker) recordFailure(key string, now time.Time) {
 	if t.attempts == nil {
 		t.attempts = make(map[string]loginWindow)
 	}
+	// Expired means "no longer denies", the same instant retryAfter
+	// stops denying, so a swept key and its bucket reset together.
 	for held, entry := range t.attempts {
-		if now.After(entry.start.Add(window)) {
+		if !now.Before(entry.start.Add(window)) {
 			delete(t.attempts, held)
 		}
 	}
-	if entry, ok := t.attempts[key]; ok && now.Before(entry.start.Add(window)) {
+	if entry, ok := t.attempts[key]; ok {
 		entry.count++
 		t.attempts[key] = entry
 		return
 	}
 	if len(t.attempts) >= maxLoginTrackedClients {
-		for held := range t.attempts {
-			delete(t.attempts, held)
-			break
-		}
+		return
 	}
 	t.attempts[key] = loginWindow{count: 1, start: now}
 }

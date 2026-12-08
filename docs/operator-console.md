@@ -33,8 +33,12 @@ before the sign-in form's CSRF token is checked, so a throttled client that is
 already signed in also gets `429`, not `403`. Neither answer grants a session,
 and a refused CSRF token does not add to the count. A successful login
 clears the client's count, and concurrent attempts from one client cannot
-reach the token together past the limit. The count keys on the direct TCP peer
-address. If your proxy already throttles logins itself, pass
+reach the token together past the limit. The count table is bounded to 1,024
+client windows (#966). When it is full, a failure from a new address is not
+counted and no tracked window is evicted: an attacker who fills the table
+consumes only their own space and cannot reset a throttled client's window.
+New addresses are counted again as windows expire. The count keys on the
+direct TCP peer address. If your proxy already throttles logins itself, pass
 `--login-rate-limit=false` (add the arg to
 `controllers.console.containers.console.args`).
 
