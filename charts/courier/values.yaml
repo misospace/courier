@@ -147,38 +147,60 @@ cron:
   # -- Cron discovery poll interval.
   pollInterval: 30s
 
-# -- External provider capacity admission (#981). Disabled by default. When
-#    enabled the checks serialize into a release ConfigMap mounted into the
-#    manager and passed through --external-capacity-checks-file; the manager
-#    blocks new discovery and admission for a capacity identity while the
-#    provider reports remaining at or below blockAtPercent, and resumes only
-#    at or above resumeAtPercent. Unknown, stale, or invalid observations
-#    fail closed; runs already admitted finish. Each check sets capacityID
-#    (the LaneProfile capacity identity it gates), provider (minimax),
-#    modelName, and credentialSecretName plus credentialSecretKey naming the
-#    Secret entry holding the provider subscription key — the file carries
-#    Secret references only, never token values. Optional per-check fields
-#    fall back to the manager defaults when omitted: blockAtPercent 50,
-#    resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and the
-#    provider's default baseURL. A values change updates the ConfigMap and
-#    the pod template's configMaps checksum, so a normal helm upgrade rolls
-#    the manager. An explicit --external-capacity-checks-file arg under
-#    controllers.main.containers.main.args takes precedence and disables
+# -- External capacity admission (#981 minimax, #982 prometheus). Off by
+#    default. When enabled, the checks are written to a release ConfigMap,
+#    mounted into the manager, and read through --external-capacity-checks-file.
+#    The manager blocks new discovery and admission for a capacity identity
+#    while the provider reports remaining at or below blockAtPercent, and
+#    resumes only at or above resumeAtPercent. Unknown, stale, or invalid
+#    readings fail closed; runs already admitted finish. Each check sets
+#    capacityID (the LaneProfile capacity identity it gates) and provider
+#    (minimax or prometheus). Other fields depend on the provider, and the
+#    manager rejects a check that is missing one it needs:
+#      minimax: modelName, credentialSecretName, and credentialSecretKey
+#        naming the Secret entry holding the subscription key. The file
+#        carries Secret references only, never token values.
+#      prometheus: query (an instant-query expression returning remaining
+#        percent of usable capacity, 0..100) and maxSampleAgeSeconds (the
+#        freshest a backend sample may be before the identity fails closed).
+#        baseURL is required, and a credential is optional: an unauthenticated
+#        in-cluster Prometheus may use plain http, but a check that carries a
+#        credential must use https or a loopback host.
+#    Optional fields fall back to manager defaults when omitted: blockAtPercent
+#    50, resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and
+#    maxAgeSeconds 2x the poll interval. The chart forwards these fields as
+#    written and requires only capacityID and provider, so the manager stays
+#    the single source of truth for per-provider rules. A values change updates
+#    the ConfigMap and the pod template's configMaps checksum, so a normal helm
+#    upgrade rolls the manager. An explicit --external-capacity-checks-file arg
+#    under controllers.main.containers.main.args takes precedence and disables
 #    this transport.
 externalCapacity:
   enabled: false
   checks: []
+  # A minimax subscription-plan check (Secret-backed, https):
   # - capacityID: pool-a
   #   provider: minimax
   #   modelName: general
   #   credentialSecretName: courier-minimax
   #   credentialSecretKey: token
-  #   blockAtPercent: 50        # optional; block new work at or below this remaining percent
-  #   resumeAtPercent: 60       # optional; resume only at or above this percent (hysteresis band)
-  #   pollIntervalSeconds: 60   # optional; bounded provider poll interval
-  #   timeoutSeconds: 10        # optional; bounded per-fetch timeout
-  #   maxAgeSeconds: 120        # optional; staleness bound, defaults to 2x poll interval
-  #   baseURL: ""               # optional; provider origin override (https unless loopback)
+  #   blockAtPercent: 50        # block new work at or below this remaining percent
+  #   resumeAtPercent: 60       # resume only at or above this percent (hysteresis band)
+  #   pollIntervalSeconds: 60   # bounded provider poll interval
+  #   timeoutSeconds: 10        # bounded per-fetch timeout
+  #   maxAgeSeconds: 120        # Courier-side staleness bound, defaults to 2x poll interval
+  #   baseURL: ""               # provider origin override (https unless loopback)
+  # A prometheus contention check (in-cluster, unauthenticated, plain http).
+  # The query returns usable capacity minus busy slots, queue pressure, and
+  # interactive headroom, as a percent of usable capacity:
+  # - capacityID: local-pool
+  #   provider: prometheus
+  #   baseURL: http://prometheus-operated.monitoring.svc:9090
+  #   query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots)
+  #   maxSampleAgeSeconds: 90   # a sample older than this fails closed as stale
+  #   blockAtPercent: 15        # block when usable headroom falls to or below this
+  #   resumeAtPercent: 25       # resume only once this much headroom is back
+  #   pollIntervalSeconds: 30
 
 # -- Secure topology (HARNESS.md). Disabled by default: the legacy
 # single-pod coordinator remains explicitly insecure. When enabled, every

@@ -863,6 +863,39 @@ Secrets. Metrics (`courier_external_capacity_*`) and the read API's
 `LaneHealth.externalCapacity` carry only the closed-vocabulary state, reason,
 age, and block duration; fetch failures log only the identity and closed reason.
 
+A second builtin provider, `prometheus`, observes a serving pool that other
+clients also draw from (#982). It keeps the #981 identity and fold: the check
+is still pinned to a durable capacity identity — the lane's `capacityGroup`
+when set, else the lane name — and the same hysteresis applies. What changes is
+the source. The operator supplies an instant query (`query`) that the adapter
+runs against an operator-configured `baseURL` at `/api/v1/query`. Courier
+hardcodes no metric name, engine label, model name, hardware topology, or
+Prometheus address, so a new pool is a new check, never a code change. The
+query must return a single finite value in [0,100]: the remaining percent of
+usable capacity, typically a recording rule of healthy usable capacity minus
+busy slots, minus queue/deferred pressure, minus configurable headroom for
+interactive clients — for example
+`100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots)`.
+A minimum-available floor is then `blockAtPercent`, a percent of usable
+capacity, with the headroom baked into the rule.
+
+Freshness carries two separate bounds. `maxAgeSeconds` bounds Courier's own
+time since the last successful fetch (#981); the new `maxSampleAgeSeconds`
+bounds the backend sample's own timestamp, and a sample older than that bound
+fails the reading closed as stale even though the query succeeded, so a stalled
+metrics pipeline that keeps returning old samples blocks instead of looking
+healthy. Failures fail closed like the rest of the seam: an empty result, more
+than one result series, a non-finite (NaN/Inf), negative, or over-100 value, a
+malformed response, a Prometheus `error` status, a non-2xx HTTP status, a
+transport failure, or a bounded request timeout (`timeoutSeconds`) each drop
+the identity to unknown or blocked, withhold new work, and let already-admitted
+runs finish. A credential is optional — an unauthenticated in-cluster Prometheus
+needs none — and a plain http `baseURL` is allowed only when the check carries
+no credential; when a credential Secret is set the request sends
+`Authorization: Bearer <token>` and the `baseURL` must be https or loopback, so
+the #981 rule that a subscription bearer never crosses in cleartext is
+preserved while the common in-cluster case works.
+
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or
 terminating. A source may implement optional `CapacityRecoveryPreparer` and
@@ -913,6 +946,23 @@ There is deliberately **no** slot CRD and **no** GitOps of runtime load. GPU
 saturation is observed, not declared. An earlier design reached for a
 `ContentionDomain` CRD; that was wrong — you cannot declare a limit you can only
 discover at runtime.
+
+The `prometheus` contention check (#982) extends this accounting to a pool
+other clients share. Static lane concurrency only knows about Courier, so a
+local serving pool shared with other agents looks free when Courier
+under-observes it. Courier's own already-admitted runs stay reserved by the
+lane/group count above: a `Claimed` or `Running` run holds its lane entitlement
+even while it does shell or tool work and generates no tokens, so a run idle
+between tool calls does not release its slot. The query and threshold contract
+is defined so the recording rule's busy-slot signal, Courier's lane concurrency,
+and the configured headroom together leave the identity above `blockAtPercent`.
+This is best-effort admission, not an atomic reservation shared with unrelated
+clients: it does not coordinate with other agents, Dispatch, the router, or the
+inference server, and a residual race remains between an observation and a
+launch. Decisions stay independent per identity: a blocked local pool never
+gates an unrelated cloud lane, and lanes sharing one `capacityGroup` share a
+single posture instead of each reading one observation as its own free capacity.
+No new distributed lease or slot object.
 
 ### The metrics mini-MCP
 

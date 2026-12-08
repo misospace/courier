@@ -698,7 +698,7 @@ The cluster canary proves the kubelet's projection and the worker pod's read
 of an asset. The checkout canary proves the chain and the model's use of the
 instruction. Neither one replaces the other.
 
-## External capacity admission (#981)
+## External capacity admission (#981, #982)
 
 External capacity admission gates new work on a provider's reported
 remaining quota instead of cluster resources. When enabled, the manager
@@ -740,6 +740,54 @@ externalCapacity:
       blockAtPercent: 50
       resumeAtPercent: 60
 ```
+
+A second provider, `prometheus`, gates a capacity identity on a serving pool
+that other agents also draw from. You supply an instant `query` and point the
+check at an operator-configured `baseURL`; Courier hardcodes no metric name,
+engine label, model name, hardware topology, or Prometheus address, so a new
+pool is a new check, never a code change. The query must return a single finite
+value in [0,100] — the remaining percent of usable capacity, a recording rule
+of healthy usable capacity minus busy slots, minus queue/deferred pressure,
+minus headroom for interactive clients. Express a minimum-available floor as
+`blockAtPercent`, a percent of usable capacity, with that headroom baked into
+the rule. This provider requires `query`, `baseURL`, and `maxSampleAgeSeconds`.
+
+`maxSampleAgeSeconds` bounds the backend sample's own age: a sample older than
+that bound fails the identity closed as stale even though the query succeeded.
+It is separate from `maxAgeSeconds`, which bounds Courier's own time since the
+last successful fetch, so a stalled metrics pipeline that keeps returning old
+samples blocks instead of looking healthy. An empty result, more than one
+result series, a non-finite, negative, or over-100 value, a malformed response,
+a Prometheus `error` status, a non-2xx HTTP status, a transport failure, or a
+bounded request timeout (`timeoutSeconds`) all fail closed the same way. A
+credential is optional: an unauthenticated in-cluster Prometheus needs none and
+may use plain http, but a check that sets `credentialSecretName` and
+`credentialSecretKey` sends `Authorization: Bearer <token>` and its `baseURL`
+must be https or a loopback host.
+
+```yaml
+# charts/courier values — a prometheus contention check
+externalCapacity:
+  enabled: true
+  checks:
+    - capacityID: local-pool
+      provider: prometheus
+      baseURL: http://prometheus-operated.monitoring.svc:9090
+      query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots)
+      maxSampleAgeSeconds: 90
+      blockAtPercent: 15
+      resumeAtPercent: 25
+      pollIntervalSeconds: 30
+```
+
+This admission is best-effort, not an atomic reservation shared with other
+clients: it does not coordinate with other agents, Dispatch, the router, or the
+inference server, and a residual race remains between an observation and a
+launch. Courier's own already-admitted runs are still reserved by the
+lane/group concurrency count — a run holds its entitlement even while it is
+idle between tool calls. Each capacity identity has its own check and posture,
+so a blocked local pool never gates an unrelated cloud lane, and lanes sharing
+one `capacityGroup` share a single posture.
 
 You never hand-write the checks file: the chart serializes `checks` into the
 `<release>-external-capacity-checks` ConfigMap, mounts it read-only at

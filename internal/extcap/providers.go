@@ -5,25 +5,50 @@ import (
 )
 
 // providerSpec describes one builtin adapter through provider-neutral fields:
-// default endpoint origin, the quota model it measures, and constructor. Core
-// validation and construction resolve providers only through this table, so a
-// new adapter is one entry here plus its own file, never an edit to the core
-// paths.
+// default endpoint origin, the quota model it measures, which check fields it
+// requires or forbids, and its constructor. Core validation and construction
+// resolve providers only through this table, so a new adapter is one entry here
+// plus its own file, never an edit to the core paths.
 type providerSpec struct {
 	defaultBaseURL string
 	// measuredModel pins a provider with exactly one meaningful quota model:
 	// an empty cfg.ModelName defaults to it and any other value is rejected.
-	// Empty means the check chooses the model name freely.
+	// A provider with no per-model quota leaves it empty and chooses below.
 	measuredModel string
-	newProvider   func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error)
+	// requiresModel, with an empty measuredModel, makes modelName mandatory:
+	// a provider whose quota is metered per a freely chosen model. A provider
+	// with no model dimension leaves both empty and rejects any modelName.
+	requiresModel bool
+	// requiresCredential makes a credential Secret reference mandatory.
+	requiresCredential bool
+	// requiresQuery makes a query expression mandatory and forbids one where
+	// it is false.
+	requiresQuery bool
+	// requiresSampleAge makes MaxSampleAgeSeconds mandatory and forbids it
+	// where false.
+	requiresSampleAge bool
+	// allowInsecureBaseURL permits a plain http baseURL when the check carries
+	// no credential, so an unauthenticated in-cluster endpoint is reachable
+	// without ever sending a bearer in cleartext (#982).
+	allowInsecureBaseURL bool
+	newProvider          func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error)
 }
 
 var builtinProviders = map[string]providerSpec{
 	ProviderMiniMax: {
-		defaultBaseURL: miniMaxDefaultBaseURL,
-		measuredModel:  minimaxCodingModel,
+		defaultBaseURL:     miniMaxDefaultBaseURL,
+		measuredModel:      minimaxCodingModel,
+		requiresCredential: true,
 		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
 			return newMiniMaxProvider(cfg, client, lookup)
+		},
+	},
+	ProviderPrometheus: {
+		requiresQuery:        true,
+		requiresSampleAge:    true,
+		allowInsecureBaseURL: true,
+		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
+			return newPrometheusProvider(cfg, client, lookup)
 		},
 	},
 }
