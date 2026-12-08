@@ -1,0 +1,467 @@
+package operatorapi
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+)
+
+func conflict() error {
+	return k8serrors.NewConflict(schema.GroupResource{Group: "courier.misospace.dev", Resource: "coderruns"}, "r1", errors.New("stale"))
+}
+
+func retryRun(ns, name string, phase courierv1alpha1.Phase, annotations map[string]string, rec *courierv1alpha1.RetryRequest) *courierv1alpha1.CoderRun {
+	r := run(name, ns, phase, annotations)
+	r.Status.RetryRequest = rec
+	return r
+}
+
+func controlRun(ns, name string, annotations map[string]string, rec *courierv1alpha1.ControlRequest) *courierv1alpha1.CoderRun {
+	r := run(name, ns, courierv1alpha1.PhaseRunning, annotations)
+	r.Status.ControlRequest = rec
+	return r
+}
+
+// --- authentication ---------------------------------------------------------
+
+func TestUnauthorized(t *testing.T) {
+	for _, tc := range []struct{ name, token string }{{"missing", ""}, {"wrong", "nope"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			rec := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, tc.token, "")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+			if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
+				t.Fatal("unauthenticated request wrote an annotation")
+			}
+		})
+	}
+}
+
+// TestCookieDoesNotAuthenticate pins the CSRF posture: the API answers to a
+// bearer header only, so an ambient cookie carries no authority and a cross-site
+// request cannot act as the operator.
+func TestCookieDoesNotAuthenticate(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	req := httptest.NewRequest(http.MethodPost, "/v1/runs/r1/retry", strings.NewReader(`{"requestId":"req-1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: "session", Value: "forged"})
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
+		t.Fatal("cookie-only request wrote an annotation")
+	}
+}
+
+func TestHealthzUnauthenticated(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{})
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, want 200", rec.Code)
+	}
+}
+
+func TestWrongMethod(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{})
+	req := httptest.NewRequest(http.MethodGet, "/v1/runs/r1/retry", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", rec.Code)
+	}
+}
+
+// --- namespace authorization -----------------------------------------------
+
+func TestCrossNamespaceForbidden(t *testing.T) {
+	victim := run("r1", "team-b", courierv1alpha1.PhaseFailed, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{victim}, serverOpts{owned: []string{"team-a"}, defNS: "team-a"})
+	rec := post(t, srv, "/v1/runs/r1/retry", `{"namespace":"team-b","requestId":"req-1"}`, testToken, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if _, ok := annotationOf(t, c, "team-b", "r1", courierv1alpha1.RetryAnnotation); ok {
+		t.Fatal("cross-namespace request touched another namespace's run")
+	}
+}
+
+func TestDefaultNamespaceUsed(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	rec := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", rec.Code)
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); v != "req-1" {
+		t.Fatalf("default-namespace action did not target team-a: %q", v)
+	}
+}
+
+func TestNoNamespace400(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{})
+	rec := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
+
+// --- lookup -----------------------------------------------------------------
+
+func TestRunNotFound404(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{defNS: "team-a"})
+	rec := post(t, srv, "/v1/runs/ghost/retry", `{"requestId":"req-1"}`, testToken, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+}
+
+// TestInvalidName404NoClusterContact proves a hostile path segment is rejected
+// before any Get: the injected reader would fail, yet the response is 404.
+func TestInvalidName404NoClusterContact(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{
+		defNS: "team-a",
+		intercept: &interceptor.Funcs{Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey, ctrlclient.Object, ...ctrlclient.GetOption) error {
+			return errors.New("cluster unreachable")
+		}},
+	})
+	rec := post(t, srv, "/v1/runs/BAD%20NAME/retry", `{"requestId":"req-1"}`, testToken, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 without cluster contact", rec.Code)
+	}
+}
+
+// --- phase eligibility ------------------------------------------------------
+
+func TestRetryStalePhaseRefused(t *testing.T) {
+	for _, phase := range []courierv1alpha1.Phase{
+		courierv1alpha1.PhasePending, courierv1alpha1.PhaseClaimed, courierv1alpha1.PhaseRunning,
+		courierv1alpha1.PhaseVerifying, courierv1alpha1.PhaseAwaitingReview, courierv1alpha1.PhaseHandedOff,
+		courierv1alpha1.PhaseDone, courierv1alpha1.PhaseAlreadyDone,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			r := run("r1", "team-a", phase, nil)
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			rec := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want 409", rec.Code)
+			}
+			if got := bodyResult(t, rec); got.Result != resultRefused || got.Reason != reasonNotRetryablePhase {
+				t.Fatalf("result = %+v, want refused/not-retryable-phase", got)
+			}
+			if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
+				t.Fatal("refused retry wrote an annotation")
+			}
+		})
+	}
+}
+
+func TestRetryBlockedExternalRefused(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseBlockedExternal, nil)
+	srv, _, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	rec := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+	if got := bodyResult(t, rec); got.Reason != reasonAutomaticRecoveryChannel {
+		t.Fatalf("reason = %q, want automatic-recovery-channel", got.Reason)
+	}
+}
+
+func TestSoftStopNotRunningRefused(t *testing.T) {
+	for _, phase := range []courierv1alpha1.Phase{
+		courierv1alpha1.PhasePending, courierv1alpha1.PhaseVerifying, courierv1alpha1.PhaseFailed,
+		courierv1alpha1.PhaseNeedsHuman, courierv1alpha1.PhaseDone,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			r := run("r1", "team-a", phase, nil)
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			rec := post(t, srv, "/v1/runs/r1/soft-stop", `{"requestId":"ss-1"}`, testToken, "")
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want 409", rec.Code)
+			}
+			if got := bodyResult(t, rec); got.Reason != reasonNotRunningPhase {
+				t.Fatalf("reason = %q, want not-running-phase", got.Reason)
+			}
+			if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); ok {
+				t.Fatal("refused soft-stop wrote an annotation")
+			}
+		})
+	}
+}
+
+// --- idempotency ------------------------------------------------------------
+
+func TestRetryRequeuedSameIDIdempotent(t *testing.T) {
+	rec := &courierv1alpha1.RetryRequest{ID: "req-1", State: courierv1alpha1.RetryRequestStateRequeued}
+	r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed, nil, rec)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Result != resultAlreadyRequested || got.Retry == nil || got.Retry.State != "Requeued" {
+		t.Fatalf("result = %+v, want already-requested/Requeued", got)
+	}
+	if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
+		t.Fatal("idempotent replay must not write an annotation")
+	}
+}
+
+func TestRetryRequestedSameIDIdempotent(t *testing.T) {
+	rec := &courierv1alpha1.RetryRequest{ID: "req-1", State: courierv1alpha1.RetryRequestStateRequested}
+	r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed, map[string]string{courierv1alpha1.RetryAnnotation: "req-1"}, rec)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.Code)
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); v != "req-1" {
+		t.Fatalf("idempotent replay changed the annotation to %q", v)
+	}
+}
+
+func TestSoftStopSameIDIdempotent(t *testing.T) {
+	rec := &courierv1alpha1.ControlRequest{ID: "ss-1", Kind: courierv1alpha1.ControlRequestSoftStop}
+	r := controlRun("team-a", "r1", map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-1"}, rec)
+	srv, _, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/soft-stop", `{"requestId":"ss-1"}`, testToken, "")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Control == nil || !got.Control.Requested {
+		t.Fatalf("control state = %+v, want requested", got)
+	}
+}
+
+// --- supersession -----------------------------------------------------------
+
+func TestRetryRequeuedDifferentIDRefused(t *testing.T) {
+	rec := &courierv1alpha1.RetryRequest{ID: "req-1", State: courierv1alpha1.RetryRequestStateRequeued}
+	r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed, nil, rec)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-2"}`, testToken, "")
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Reason != reasonAlreadyRequeued {
+		t.Fatalf("reason = %q, want already-requeued", got.Reason)
+	}
+	if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
+		t.Fatal("a refused second replacement must not overwrite the annotation")
+	}
+}
+
+func TestRetryRefusedDifferentIDSucceeds(t *testing.T) {
+	rec := &courierv1alpha1.RetryRequest{ID: "req-1", State: courierv1alpha1.RetryRequestStateRefused, Reason: courierv1alpha1.RetryRefusalActiveOwnerExists}
+	r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed, nil, rec)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-2"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Result != resultSuperseding {
+		t.Fatalf("result = %q, want superseding", got.Result)
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); v != "req-2" {
+		t.Fatalf("new request annotation = %q, want req-2", v)
+	}
+}
+
+func TestSoftStopSupersedes(t *testing.T) {
+	rec := &courierv1alpha1.ControlRequest{ID: "ss-1", Kind: courierv1alpha1.ControlRequestSoftStop}
+	r := controlRun("team-a", "r1", map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-1"}, rec)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/soft-stop", `{"requestId":"ss-2"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Result != resultSuperseding {
+		t.Fatalf("result = %q, want superseding", got.Result)
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-2" {
+		t.Fatalf("superseded soft-stop annotation = %q, want ss-2", v)
+	}
+}
+
+// --- server failure ---------------------------------------------------------
+
+func TestReadFailure500(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{
+		defNS: "team-a",
+		intercept: &interceptor.Funcs{Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey, ctrlclient.Object, ...ctrlclient.GetOption) error {
+			return errors.New("secret cluster text")
+		}},
+	})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+	if resp.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", resp.Code)
+	}
+	if strings.Contains(resp.Body.String(), "secret cluster text") {
+		t.Fatal("cluster error text leaked into the response")
+	}
+}
+
+func TestReadTimeout503(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{
+		defNS: "team-a",
+		intercept: &interceptor.Funcs{Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey, ctrlclient.Object, ...ctrlclient.GetOption) error {
+			return context.DeadlineExceeded
+		}},
+	})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+	if resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.Code)
+	}
+}
+
+func TestWriteConflict409(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{
+		defNS: "team-a",
+		intercept: &interceptor.Funcs{Patch: func(context.Context, ctrlclient.WithWatch, ctrlclient.Object, ctrlclient.Patch, ...ctrlclient.PatchOption) error {
+			return conflict()
+		}},
+	})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != "conflict" {
+		t.Fatalf("result = %+v, want refused/conflict", got)
+	}
+	if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
+		t.Fatal("conflicted write must not persist the annotation")
+	}
+}
+
+func TestWriteFailure500(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseRunning, nil)
+	srv, _, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{
+		defNS: "team-a",
+		intercept: &interceptor.Funcs{Patch: func(context.Context, ctrlclient.WithWatch, ctrlclient.Object, ctrlclient.Patch, ...ctrlclient.PatchOption) error {
+			return errors.New("internal boom")
+		}},
+	})
+	resp := post(t, srv, "/v1/runs/r1/soft-stop", `{"requestId":"ss-1"}`, testToken, "")
+	if resp.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", resp.Code)
+	}
+	if strings.Contains(resp.Body.String(), "internal boom") {
+		t.Fatal("write error text leaked into the response")
+	}
+}
+
+// --- untrusted payloads -----------------------------------------------------
+
+func TestUntrustedPayloads(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		contentType string
+		want        int
+	}{
+		{"invalid json", `not-json`, "", http.StatusBadRequest},
+		{"array", `[]`, "", http.StatusBadRequest},
+		{"trailing content", `{"requestId":"req-1"}{"requestId":"req-2"}`, "", http.StatusBadRequest},
+		{"unknown field", `{"requestId":"req-1","delete":true}`, "", http.StatusBadRequest},
+		{"missing requestId", `{"namespace":"team-a"}`, "", http.StatusBadRequest},
+		{"requestId too long", `{"requestId":"` + strings.Repeat("x", 129) + `"}`, "", http.StatusBadRequest},
+		{"reason too long", `{"requestId":"req-1","reason":"` + strings.Repeat("y", 281) + `"}`, "", http.StatusBadRequest},
+		{"wrong media type", `{"requestId":"req-1"}`, "text/plain", http.StatusUnsupportedMediaType},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			resp := post(t, srv, "/v1/runs/r1/retry", tc.body, testToken, tc.contentType)
+			if resp.Code != tc.want {
+				t.Fatalf("status = %d, want %d (body %s)", resp.Code, tc.want, resp.Body.String())
+			}
+			if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
+				t.Fatal("rejected payload wrote an annotation")
+			}
+		})
+	}
+}
+
+func TestBodyTooLarge413(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+	srv, _, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	body := `{"requestId":"req-1","reason":"` + strings.Repeat("a", 9000) + `"}`
+	resp := post(t, srv, "/v1/runs/r1/retry", body, testToken, "")
+	if resp.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", resp.Code)
+	}
+}
+
+// --- audit ------------------------------------------------------------------
+
+func TestAuditRecordsIdentityNotToken(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+	srv, lg, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1","actor":"alice","reason":"unblocked deps"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.Code)
+	}
+	entries := lg.all()
+	if len(entries) != 1 {
+		t.Fatalf("audit entries = %d, want 1", len(entries))
+	}
+	e := entries[0]
+	if e["_msg"] != "operator action" || e["action"] != "retry" || e["namespace"] != "team-a" || e["run"] != "r1" || e["requestId"] != "req-1" {
+		t.Fatalf("audit identity = %+v", e)
+	}
+	if e["actor"] != "alice" {
+		t.Fatalf("audit actor = %v, want alice", e["actor"])
+	}
+	if httpStatus, _ := e["httpStatus"].(int); httpStatus != http.StatusAccepted {
+		t.Fatalf("audit httpStatus = %v, want 202", e["httpStatus"])
+	}
+	// The bearer token must never appear in any recorded value.
+	for _, v := range e {
+		if s, ok := v.(string); ok && strings.Contains(s, testToken) {
+			t.Fatal("audit log leaked the bearer token")
+		}
+	}
+}
+
+// TestAcceptedPreservesPhaseAndRecord checks the API never resurrects a terminal
+// run: it writes only the annotation, leaving phase and any status record as
+// terminalization left them.
+func TestAcceptedPreservesPhaseAndRecord(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.Code)
+	}
+	var got courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status.Phase != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase = %s, must stay Failed", got.Status.Phase)
+	}
+	if got.Status.RetryRequest != nil {
+		t.Fatal("API must not write the controller-owned status record")
+	}
+}
