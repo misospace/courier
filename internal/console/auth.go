@@ -104,6 +104,8 @@ type loginAttemptTracker struct {
 	attempts map[string]loginWindow
 	// overflow counts the wrong attempts of client keys a full table
 	// cannot track, so overflow guesses stay bounded instead of free.
+	// The window lives for its full period even when the table frees
+	// slots: a re-fill inside it inherits the budget already spent.
 	overflow loginWindow
 	// limit and window carry the configured posture; zero resolves to the
 	// defaults.

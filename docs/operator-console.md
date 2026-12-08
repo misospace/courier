@@ -40,7 +40,10 @@ it is full, new addresses share one count instead of getting their own: once
 the limit of wrong attempts is spent, `POST /login` answers `429` for every
 address it does not track, correct token included, until that shared window
 ends. A correct token is refused only after those failures, never because
-the table is full alone. The count keys on the direct TCP peer address. If your proxy already throttles logins itself, pass
+the table is full alone. The shared count does not reset when the table
+frees room. If the table becomes full again within that window, new
+addresses share the count already spent. The count keys on the direct TCP
+peer address. If your proxy already throttles logins itself, pass
 `--login-rate-limit=false` (add the arg to
 `controllers.console.containers.console.args`).
 

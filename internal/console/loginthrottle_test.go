@@ -666,6 +666,34 @@ func sprayKey(i int) string {
 	return fmt.Sprintf("10.%d.%d.%d", (i/65536)%256, (i/256)%256, i%256)
 }
 
+// TestLoginAttemptTrackerOverflowBudgetSurvivesRefill pins the documented
+// overflow posture: the shared window is not reset when the table frees
+// slots. A table that expires and re-fills inside the window keeps the
+// budget already spent, so untracked keys are refused to the window's end.
+func TestLoginAttemptTrackerOverflowBudgetSurvivesRefill(t *testing.T) {
+	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	var tracker loginAttemptTracker
+	for i := 0; i < maxLoginTrackedClients; i++ {
+		tracker.recordFailure(sprayKey(i), start.Add(-10*time.Minute))
+	}
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
+		tracker.recordFailure("198.51.100.7", start)
+	}
+	// The first table expires five minutes later; a fresh spray refills it
+	// inside the overflow window opened above.
+	refill := start.Add(6 * time.Minute)
+	for i := 0; i < maxLoginTrackedClients; i++ {
+		tracker.recordFailure(sprayKey(5000+i), refill)
+	}
+	if got := tracker.retryAfter("198.51.100.8", refill); got != DefaultLoginFailureWindow-6*time.Minute {
+		t.Fatalf("post-refill untracked retryAfter = %v, want %v (the spent budget carries)",
+			got, DefaultLoginFailureWindow-6*time.Minute)
+	}
+	if got := tracker.retryAfter("198.51.100.8", start.Add(DefaultLoginFailureWindow+time.Second)); got != 0 {
+		t.Fatalf("post-window untracked retryAfter = %v, want 0", got)
+	}
+}
+
 // TestSprayCannotResetThrottledClientWindow is the #966 handler regression:
 // a spray that fills the bounded table keeps its guesses bounded and cannot
 // reset a throttled client's window. Synthetic addresses fill the table

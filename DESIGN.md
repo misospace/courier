@@ -3347,6 +3347,12 @@ from client keys a full table cannot track count into one shared overflow
 window, so untracked clients share a bounded guess budget instead of
 comparing for free; a correct token from an untracked address is refused
 only after that shared budget is spent, never by fullness alone. The
+shared window is not reset when the table frees slots: it lives for its
+whole fixed window whatever the table holds, so a table that empties and
+refills inside that window keeps the budget already spent, and an
+untracked address is refused until the window ends. Clearing the budget
+on freed slots would let a spray reset it by emptying the table between
+guesses. The
 dependency cache's per-IP table keeps its arbitrary eviction: it meters
 cache reads, not an auth boundary. `--login-rate-limit=false` opts out for a console
 behind a proxy that already throttles, and
