@@ -3349,12 +3349,13 @@ comparing for free; a correct token from an untracked address is refused
 only after that shared budget is spent, never by fullness alone. The
 shared window is not reset when the table frees slots: it lives for its
 whole fixed window whatever the table holds, so a table that empties and
-refills inside that window keeps the budget already spent, and an
-untracked address is refused until the window ends. Clearing the budget
-on freed slots would let a spray reset it by emptying the table between
-guesses. The
-dependency cache's per-IP table keeps its arbitrary eviction: it meters
-cache reads, not an auth boundary. `--login-rate-limit=false` opts out for a console
+refills inside that window keeps the budget already spent. An untracked
+address is refused only while both conditions hold: the table is full and
+the shared window is spent; a freed slot admits untracked failures into
+their own windows again. Clearing the budget on freed slots would let a
+spray reset it by emptying the table between guesses. The dependency
+cache's per-IP table keeps its arbitrary eviction: it meters cache reads,
+not an auth boundary. `--login-rate-limit=false` opts out for a console
 behind a proxy that already throttles, and
 `--login-rate-limit-attempts`/`--login-rate-limit-window` bound the posture
 within 1..1000 and 1s..24h. The console warns at startup when the throttle is
