@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.29](https://github.com/misospace/courier/compare/v0.1.28...v0.1.29) (2026-12-09)
+
+
+### Bug Fixes
+
+* disclose part-tally truncation in per-run telemetry ([#1035](https://github.com/misospace/courier/issues/1035)) ([5757346](https://github.com/misospace/courier/commit/575734617160fcc269d608b95bd43d6789c2799c))
+* **release:** pin image license label override ([#1037](https://github.com/misospace/courier/issues/1037)) ([ef5139b](https://github.com/misospace/courier/commit/ef5139b864435ed7907f19b9994d985b5945838d))
+
 ## [0.1.28](https://github.com/misospace/courier/compare/v0.1.27...v0.1.28) (2026-12-09)
 
 
