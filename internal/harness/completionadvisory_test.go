@@ -344,10 +344,11 @@ func TestAdvisoryEvidenceMessageRedactsCredentialShapedText(t *testing.T) {
 	}
 }
 
-// TestCompletionAdvisoryJudgeRequestCarriesNoCredentials sends sentinel
+// TestCompletionAdvisoryJudgeRequestMasksCredentialShapes sends sentinel
 // credential shapes through the assessment and inspects the request the
-// transport actually received.
-func TestCompletionAdvisoryJudgeRequestCarriesNoCredentials(t *testing.T) {
+// transport actually received. The mask is best-effort shape masking, not a
+// guarantee that arbitrary model text carries no credential.
+func TestCompletionAdvisoryJudgeRequestMasksCredentialShapes(t *testing.T) {
 	transport := &stubTransport{responses: []stubResponse{{
 		events: finalEvents(`{"verdict":"ambiguous","reason":"unclear"}`),
 	}}}
@@ -357,8 +358,10 @@ func TestCompletionAdvisoryJudgeRequestCarriesNoCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := advisoryEvidence()
-	in.Goal = "Clone https://x-access:s3cr3t-pass@internal.example/repo."
-	in.LastMessage = "The judge should see bearer abcdef0123456789ABCDEF nowhere."
+	in.Goal = "Clone https://x-access:s3cr3t-pass@internal.example/repo?api_key=t0k3n-query-value and finish."
+	in.LastMessage = "Retry with bearer abcdef0123456789ABCDEF, github_pat_11FAKE0000notARealPatValue00, " +
+		"sk-fake-provider-key-0123456789abcdef, AKIAIOSFODNN7EXAMPLE, " +
+		"and Authorization: Basic dGVzdGNyZWRlbnRpYWxzMTIz."
 	state := advisoryTriggerState{TurnFinal: true, DeclarationInvalid: true, StopSignature: "sig"}
 	if advisory.assess(context.Background(), state, in) {
 		t.Fatal("observe mode must never automate")
@@ -367,10 +370,21 @@ func TestCompletionAdvisoryJudgeRequestCarriesNoCredentials(t *testing.T) {
 		t.Fatalf("judge requests = %d, want one", got)
 	}
 	sent := transport.requests[0].Messages[0].Content + transport.requests[0].Messages[1].Content
-	for _, leaked := range []string{"s3cr3t-pass", "abcdef0123456789ABCDEF"} {
+	for _, leaked := range []string{
+		"s3cr3t-pass",
+		"t0k3n-query-value",
+		"abcdef0123456789ABCDEF",
+		"github_pat_11FAKE0000notARealPatValue00",
+		"sk-fake-provider-key-0123456789abcdef",
+		"AKIAIOSFODNN7EXAMPLE",
+		"dGVzdGNyZWRlbnRpYWxzMTIz",
+	} {
 		if strings.Contains(sent, leaked) {
 			t.Fatalf("the judge request carried %q:\n%s", leaked, sent)
 		}
+	}
+	if !strings.Contains(sent, "[REDACTED]") {
+		t.Fatalf("the judge request carries no redaction placeholder:\n%s", sent)
 	}
 }
 

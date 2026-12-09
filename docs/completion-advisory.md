@@ -22,8 +22,13 @@ The judge gets one bounded request in a conversation independent of the
 coordinator's: a fixed framing plus a sanitized evidence summary — the mode,
 the bounded goal, the bounded stopped message, the brief-ledger progress
 counts, the remaining declared budget, and the declaration-parse failure
-class. Every quoted field is framed as untrusted data. The judge receives no
-transcript, no tools, no shell, no credentials, and no forge access.
+class. Every quoted field is framed as untrusted data. Untrusted fields
+receive best-effort credential-shape masking before they are bounded:
+credential-shaped spans are replaced with a placeholder by Courier's
+last-line guard and the shared defensive pattern table, but this is not a
+guarantee that arbitrary model text carries no credential. The judge
+receives no transcript, no tools, no shell, no credentials, and no forge
+access.
 
 Its answer must be exactly one JSON object:
 

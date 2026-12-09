@@ -928,20 +928,12 @@ func (s budgetSink) BudgetNearLimit(event harness.BudgetWarningEvent) {
 	}
 }
 
-// completionAdvisorySink adapts the harness's advisory independent
-// completion check telemetry (#935) onto the run's structured event log: one
-// run.completion_advisory line per evaluation, carrying the configured mode,
-// the trigger outcome, the judge's verdict when it gave one, what the harness
-// did with it, a bounded reason, the request's elapsed milliseconds, and the
-// usage the provider reported when it did.
-//
-// The judge's reason is model-authored text: it rides only as bounded,
-// redacted detail here, never as a status claim. A degraded evaluation sets
-// Status to error — the check failing is a fact about the advisory path,
-// reported beside the run's existing behavior, never a run-status claim.
-// Detail is Verbose so the evaluations reach the log store at info level,
-// like session.budget_exhausted. Emission is best-effort: a dropped event is
-// noted on stderr and the run continues.
+// completionAdvisorySink adapts the harness's advisory completion check
+// telemetry (#935) onto the run's structured event log: one
+// run.completion_advisory line per evaluation. The judge's reason is
+// model-authored text and rides only as bounded, redacted detail, never a
+// status claim; a degraded evaluation sets Status to error, a fact about the
+// advisory path, never a run-status claim.
 type completionAdvisorySink struct {
 	emitter    *courierlog.Emitter
 	stderr     io.Writer
