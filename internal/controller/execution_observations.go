@@ -78,9 +78,16 @@ type observationRetry struct {
 // attempt per observationRetryPacing window (misospace/courier#1018). The
 // posture is cleared as soon as the source accepts a report, so recovery is not
 // held back by the pacing it only exists to bound.
+//
+// rateLimitUntil is the source's authoritative Retry-After deadline: the latest
+// retry guidance the source has sent, from the response that carried it. It
+// holds every attempt for the source — fresh attempts and cold-start
+// re-publications included — until it passes, and a successful report does not
+// erase it: a later accepted report does not lift the server's guidance.
 type observationThrottle struct {
-	failing   bool
-	notBefore time.Time
+	failing        bool
+	notBefore      time.Time
+	rateLimitUntil time.Time
 }
 
 // executionObservationState maps a run phase to the execution-observation
@@ -125,15 +132,17 @@ func executionObservationState(phase courierv1alpha1.Phase) (source.ExecutionSta
 //     bounded attempt per run per cooldown window, each attempt carrying its
 //     own executionObservationTimeout deadline, and the per-run window never
 //     holds back a state change. Across the connector, a source in a failure
-//     posture is paced to at most one bounded attempt per
-//     observationRetryPacing window, so many retained runs retrying a failing
-//     endpoint cannot recreate a retry storm. The per-run cooldown length
-//     follows the failure class: a permanent payload rejection waits out
-//     executionObservationPermanentRejectionDelay, an authoritative
-//     Retry-After hint is honored, and a transient failure waits out
-//     executionObservationRetryDelay. The source ages the last accepted state,
-//     so a delayed or skipped report is unknown coverage, never absence of
-//     execution.
+//     posture — or under an unexpired server rate-limit deadline — is paced to
+//     at most one bounded attempt per observationRetryPacing window for every
+//     attempt, fresh attempts and cold-start re-publications included, so many
+//     retained runs retrying a failing endpoint cannot recreate a retry storm
+//     and a restart cannot re-fire the whole retained set at once. The per-run
+//     cooldown length follows the failure class: a permanent payload rejection
+//     waits out executionObservationPermanentRejectionDelay, an authoritative
+//     Retry-After hint is honored per run and at the shared source gate, and a
+//     transient failure waits out executionObservationRetryDelay. The source
+//     ages the last accepted state, so a delayed or skipped report is unknown
+//     coverage, never absence of execution.
 //   - It infers no model progress beyond the run's own phases.
 //   - Observations carry no secrets, prompts, or work output.
 //   - Telemetry never claims source ownership: it carries no claim receipts,
@@ -143,7 +152,10 @@ func executionObservationState(phase courierv1alpha1.Phase) (source.ExecutionSta
 // process lifetime (a recreated run is a new UID and always re-reports), and a
 // process restart re-reconciles every run and re-publishes the current
 // observation, which converges server-side because reports are idempotent
-// current-state upserts.
+// current-state upserts. A restart's re-publication is paced by the shared
+// source gate once the source has failed, so the re-publish cannot become a
+// retry storm; the run's latest state is delivered on its next wake, since
+// every publish reads the run's current phase.
 func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, run *courierv1alpha1.CoderRun) {
 	state, ok := executionObservationState(run.Status.Phase)
 	if !ok {
@@ -179,19 +191,26 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 	isRetry := hasRetry && retry.attempt.uid == runUID && retry.attempt.state == state
 	cooldown := !deduped && isRetry && now.Before(retry.notBefore)
 	// Aggregate source gate (#1018): while the source is in a failure posture,
-	// pace retry attempts — repeats of a failed pair — to at most one per
-	// pacing window, so many retained runs retrying a failing endpoint cannot
-	// recreate a retry storm. A fresh attempt (a state change or a restart
-	// re-publish) is never held back, preserving the invariant that a state
-	// change always bypasses. A successful report clears the posture, so
-	// recovery is never paced.
+	// or under an unexpired server rate-limit deadline, EVERY attempt for that
+	// source is paced to at most one per pacing window — fresh attempts and
+	// cold-start re-publications included — so a restart cannot recreate the
+	// retry storm and a rate limit is honored across the whole connector, not
+	// merely on the run the hint arrived for. A successful report clears the
+	// failure posture (but not an unexpired rate-limit deadline), so recovery
+	// is never paced.
 	throttle := r.obsThrottle[run.Spec.Source]
-	suppressed := isRetry && throttle.failing && now.Before(throttle.notBefore)
+	holdUntil := throttle.rateLimitUntil
+	if throttle.failing && throttle.notBefore.After(holdUntil) {
+		holdUntil = throttle.notBefore
+	}
+	suppressed := now.Before(holdUntil)
 	proceed := !degraded && !deduped && !cooldown && !suppressed
-	// Reserve this retry's pacing slot only when the attempt will actually
-	// proceed, so a run held by its per-run cooldown or a dedupe does not burn
-	// a window another run's retry could have used.
-	if proceed && isRetry && throttle.failing {
+	// Reserve this attempt's pacing slot atomically before any I/O, so
+	// concurrent attempts for the same source serialize to one per window
+	// instead of all racing through when the window elapses. A run held by its
+	// per-run cooldown or a dedupe does not burn a window another run's retry
+	// could have used.
+	if proceed && throttle.failing {
 		throttle.notBefore = now.Add(observationRetryPacing)
 		if r.obsThrottle == nil {
 			r.obsThrottle = make(map[string]observationThrottle)
@@ -231,8 +250,18 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 		r.obsLast[key] = observationMarker{uid: runUID, state: state}
 		delete(r.obsRetry, key)
 		// The source accepted a report: clear its failure posture so later
-		// attempts are no longer paced by the aggregate gate.
-		delete(r.obsThrottle, run.Spec.Source)
+		// attempts are no longer paced by the aggregate gate. An unexpired
+		// server rate-limit deadline survives the clear — a later accepted
+		// report does not lift the source's retry guidance.
+		if throttle, ok := r.obsThrottle[run.Spec.Source]; ok {
+			throttle.failing = false
+			throttle.notBefore = time.Time{}
+			if throttle.rateLimitUntil.IsZero() || !throttle.rateLimitUntil.After(time.Now()) {
+				delete(r.obsThrottle, run.Spec.Source)
+			} else {
+				r.obsThrottle[run.Spec.Source] = throttle
+			}
+		}
 		r.obsMu.Unlock()
 		return
 	}
@@ -262,13 +291,20 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 	// hint — and a 401/403 auth failure or a bare 400 that is not classified
 	// permanent stays a transient class, never proof the endpoint is
 	// unsupported.
+	//
+	// Deadlines are calculated from response receipt (failedAt), not the
+	// pre-request now: the hint describes when the server will accept the next
+	// report, measured from the response that carried it.
+	failedAt := time.Now()
 	backoff := executionObservationRetryDelay
+	var rateLimit time.Duration
 	if errors.Is(err, source.ErrPermanentRefusal) {
 		backoff = executionObservationPermanentRejectionDelay
 	} else {
 		var retryAfter *source.ObservationRetryAfter
 		if errors.As(err, &retryAfter) && retryAfter.RetryAfter > 0 {
 			backoff = retryAfter.RetryAfter
+			rateLimit = retryAfter.RetryAfter
 		}
 	}
 	r.obsMu.Lock()
@@ -277,23 +313,46 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 	}
 	r.obsRetry[key] = observationRetry{
 		attempt:   observationMarker{uid: runUID, state: state},
-		notBefore: now.Add(backoff),
+		notBefore: failedAt.Add(backoff),
 	}
 	// Enter (or keep) the source's failure posture so the aggregate gate paces
-	// the next attempts across every retained run, not just this one.
+	// the next attempts across every retained run, not just this one. A
+	// rate-limit hint also sets the shared gate's deadline, so every run's
+	// next attempt — fresh or retry — waits out the server's guidance.
 	if r.obsThrottle == nil {
 		r.obsThrottle = make(map[string]observationThrottle)
 	}
 	posture := r.obsThrottle[run.Spec.Source]
 	posture.failing = true
-	if !posture.notBefore.After(now) {
-		posture.notBefore = now.Add(observationRetryPacing)
+	if !posture.notBefore.After(failedAt) {
+		posture.notBefore = failedAt.Add(observationRetryPacing)
+	}
+	if rateLimit > 0 {
+		if deadline := failedAt.Add(rateLimit); deadline.After(posture.rateLimitUntil) {
+			posture.rateLimitUntil = deadline
+		}
 	}
 	r.obsThrottle[run.Spec.Source] = posture
 	r.obsMu.Unlock()
 	log.FromContext(ctx).V(1).Info("execution observation report failed; retrying after cooldown",
 		"run", key, "state", string(state),
-		"cooldown", backoff.String(), "error", err.Error())
+		"cooldown", backoff.String(), "failure", observationFailureClass(err))
+}
+
+// observationFailureClass renders a bounded, payload-free failure class for
+// diagnostics: the class a failure falls into (permanent refusal, retry-after
+// guidance, or transient). It never carries the response body or server text.
+func observationFailureClass(err error) string {
+	switch {
+	case errors.Is(err, source.ErrPermanentRefusal):
+		return "permanent-refusal"
+	default:
+		var retryAfter *source.ObservationRetryAfter
+		if errors.As(err, &retryAfter) && retryAfter.RetryAfter > 0 {
+			return "retry-after"
+		}
+		return "transient"
+	}
 }
 
 // forgetExecutionObservation drops a run's execution-observation memory —

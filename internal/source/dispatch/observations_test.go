@@ -498,6 +498,10 @@ func TestParseRetryAfter(t *testing.T) {
 		{name: "malformed", header: http.Header{"Retry-After": []string{"soon"}}, want: 0},
 		{name: "empty", header: http.Header{"Retry-After": []string{""}}, want: 0},
 		{name: "clamped to horizon", header: http.Header{"Retry-After": []string{"99999999"}}, want: maxAPIRetryAfter},
+		// A large but parseable integer whose seconds value alone overflows
+		// time.Duration when scaled by time.Second must clamp, never wrap into
+		// a short or negative hint.
+		{name: "large seconds clamped", header: http.Header{"Retry-After": []string{"9223372037"}}, want: maxAPIRetryAfter},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

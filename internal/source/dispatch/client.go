@@ -198,6 +198,11 @@ func isPermanentRefusal(statusCode int) bool {
 // park a retry indefinitely. A hint beyond the horizon is clamped, not ignored.
 const maxAPIRetryAfter = 24 * time.Hour
 
+// maxRetryAfterSeconds is the horizon in seconds: clamping before the multiply
+// keeps a large but parseable integer (one whose seconds value alone overflows
+// time.Duration when scaled) from wrapping into a short or negative hint.
+const maxRetryAfterSeconds = int(maxAPIRetryAfter / time.Second)
+
 // parseRetryAfter reads the standard Retry-After header as either a number of
 // seconds or an HTTP date, clamped to maxAPIRetryAfter. An absent, malformed,
 // negative, or already-elapsed value yields zero: Courier never invents a
@@ -214,7 +219,10 @@ func parseRetryAfter(header http.Header) time.Duration {
 		if seconds <= 0 {
 			return 0
 		}
-		return min(time.Duration(seconds)*time.Second, maxAPIRetryAfter)
+		if seconds > maxRetryAfterSeconds {
+			seconds = maxRetryAfterSeconds
+		}
+		return time.Duration(seconds) * time.Second
 	}
 	if when, err := http.ParseTime(raw); err == nil {
 		until := time.Until(when)
