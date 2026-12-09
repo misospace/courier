@@ -213,7 +213,7 @@ func runArgs(args []string) error {
 		os.Getenv(topology.EnvCompletionAdvisoryModel),
 	)
 	if err != nil {
-		emitModelTelemetry(modelEvents, invocation, modelTally.Summary(), "")
+		emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), "")
 		return declareNeedsHuman(
 			"the deployment's completion-advisory configuration cannot be reconstructed from the run environment",
 			[]harness.Capability{{
