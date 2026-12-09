@@ -1364,6 +1364,87 @@ func TestProjectCoordinatorProviderResetAt(t *testing.T) {
 	}
 }
 
+// TestProjectRunUsageProjection pins the #960 usage block: token fields copy
+// verbatim, spend crosses only under a state that says what the sum covers, and
+// telemetry that predates spend accounting projects the explicit unknown, never
+// silence.
+func TestProjectRunUsageProjection(t *testing.T) {
+	reported := runFixture("spent", "src", "local", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
+	reported.Status.Telemetry = &courierv1alpha1.RunTelemetry{
+		ModelCalls: 7,
+		Tokens: &courierv1alpha1.TokenUsage{
+			Input: 1200, Output: 340, Reasoning: 90, CacheRead: 800, CacheWrite: 40, Total: 2470,
+		},
+		SpendState: courierv1alpha1.SpendStateReported,
+		SpendUSD:   "0.0421",
+	}
+	detail := ProjectRunDetail(&reported, testOptions())
+	if detail.Usage == nil {
+		t.Fatal("usage block absent with telemetry present")
+	}
+	if detail.Usage.ModelCalls != 7 || detail.Usage.SpendState != "reported" || detail.Usage.SpendUSD != "0.0421" {
+		t.Errorf("usage = %+v", detail.Usage)
+	}
+	if detail.Usage.Tokens == nil || *detail.Usage.Tokens != (TokenUsageView{
+		Input: 1200, Output: 340, Reasoning: 90, CacheRead: 800, CacheWrite: 40, Total: 2470,
+	}) {
+		t.Errorf("tokens = %+v, want the verbatim tally", detail.Usage.Tokens)
+	}
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, want := range []string{`"usage"`, `"spendState":"reported"`, `"spendUsd":"0.0421"`, `"modelCalls":7`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("marshaled usage block lacks %s:\n%s", want, raw)
+		}
+	}
+
+	// A partial subtotal crosses with the state that names it a subtotal, so a
+	// consumer never reads it as the run's whole spend.
+	partial := runFixture("half-priced", "src", "local", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
+	partial.Status.Telemetry = &courierv1alpha1.RunTelemetry{
+		ModelCalls: 4, SpendState: courierv1alpha1.SpendStatePartial, SpendUSD: "0.0125",
+	}
+	detail = ProjectRunDetail(&partial, testOptions())
+	if detail.Usage == nil || detail.Usage.SpendState != "partial" || detail.Usage.SpendUSD != "0.0125" {
+		t.Errorf("partial-state usage = %+v, want state partial with its subtotal", detail.Usage)
+	}
+
+	// An explicit unknown carries no spend value, even a stale one.
+	unknown := runFixture("unpriced", "src", "local", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
+	unknown.Status.Telemetry = &courierv1alpha1.RunTelemetry{
+		ModelCalls: 3, SpendState: courierv1alpha1.SpendStateUnknown, SpendUSD: "0.99",
+	}
+	detail = ProjectRunDetail(&unknown, testOptions())
+	if detail.Usage == nil || detail.Usage.SpendState != "unknown" || detail.Usage.SpendUSD != "" {
+		t.Errorf("unknown-state usage = %+v, want state unknown with no spend", detail.Usage)
+	}
+
+	// Telemetry predating spend accounting records no state; the projection
+	// states the unknown rather than echoing silence.
+	legacy := runFixture("legacy", "src", "local", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
+	legacy.Status.Telemetry = &courierv1alpha1.RunTelemetry{ModelCalls: 2}
+	detail = ProjectRunDetail(&legacy, testOptions())
+	if detail.Usage == nil || detail.Usage.SpendState != "unknown" || detail.Usage.SpendUSD != "" {
+		t.Errorf("legacy usage = %+v, want projected unknown with no spend", detail.Usage)
+	}
+
+	// No telemetry, no block: absence, never a zeroed usage.
+	bare := runFixture("teardless", "src", "local", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
+	detail = ProjectRunDetail(&bare, testOptions())
+	if detail.Usage != nil {
+		t.Errorf("usage = %+v, want nil without telemetry", detail.Usage)
+	}
+	raw, err = json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(raw), `"usage"`) {
+		t.Errorf("marshaled detail carries a usage key without telemetry:\n%s", raw)
+	}
+}
+
 // TestHostileTextBounding pins bounding and control-character stripping of
 // reason/model-adjacent text, plus clean JSON round-trip.
 func TestHostileTextBounding(t *testing.T) {

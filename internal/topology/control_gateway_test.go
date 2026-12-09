@@ -34,7 +34,7 @@ func TestControlPodCarriesRunContextAndGateway(t *testing.T) {
 	run := controlPodTestRun()
 	pod, err := ControlPod(run, ControlInputs{
 		Image:                 "harness:test",
-		Run:                   executor.Invocation{Goal: "the goal", Model: "m", Roles: map[string]string{"coordinator": "m"}, Workspace: ControlWorkspacePath},
+		Run:                   executor.Invocation{Goal: "the goal", Model: "m", Lane: "local", Roles: map[string]string{"coordinator": "m"}, Workspace: ControlWorkspacePath},
 		GatewayURL:            "http://gateway:4000/v1",
 		GatewayKeyMounted:     true,
 		ControlSAUID:          "sa",
@@ -57,6 +57,11 @@ func TestControlPodCarriesRunContextAndGateway(t *testing.T) {
 	}
 	if env["COURIER_GOAL"] != "the goal" {
 		t.Fatalf("run context goal env = %q", env["COURIER_GOAL"])
+	}
+	// The run's lane rides the run-context block for telemetry correlation
+	// (#960): a nonsecret label the gateway-visible events can be joined on.
+	if env[executor.EnvLane] != "local" {
+		t.Fatalf("%s = %q, want the invocation's lane", executor.EnvLane, env[executor.EnvLane])
 	}
 	mounted := false
 	for _, mount := range pod.Spec.Containers[0].VolumeMounts {

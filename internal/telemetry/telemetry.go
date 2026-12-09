@@ -439,7 +439,9 @@ func (t *Tracker) Compact() *courierv1alpha1.RunTelemetry {
 }
 
 // tokensToUsage flattens a part's token block into the shared TokenUsage,
-// computing the part's total.
+// computing the part's total. The executor protocol names cache counts beside
+// the input count, so these parts are already disjoint. The native harness
+// reports overlapping ones and sums its own counted-once total instead.
 func tokensToUsage(tok *partTokens) courierv1alpha1.TokenUsage {
 	var cacheRead, cacheWrite int64
 	if tok.Cache != nil {

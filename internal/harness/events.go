@@ -83,6 +83,35 @@ type Usage struct {
 	OutputTokens     int64
 	CacheReadTokens  int64
 	CacheWriteTokens int64
+	// CacheIncludedInInput records which side of the first convention above
+	// the producing transport is on: true when CacheReadTokens is already a
+	// subset of InputTokens (the OpenAI-compatible report), false when the
+	// cache counts are named beside it (the Anthropic report). A caller that
+	// needs a total with every token counted once reads it. A caller that
+	// reports the provider's own figures does not.
+	CacheIncludedInInput bool
+	// SpendUSD is the gateway-reported spend for the request when the gateway
+	// named one. The price is an optional gateway extension: a LiteLLM-style
+	// proxy names it as a number in the usage object it reports, and a gateway
+	// that prices nothing names nothing. Nil is an explicit unknown, never an
+	// invented zero (#960).
+	SpendUSD *float64
+}
+
+// TokenTotal is the request's token count with every token counted once: the
+// cache subset a transport already contains in its input total is not added
+// again. Callers reporting the provider's own figures use the parts, which may
+// overlap. Callers needing one durable total across transports use this. It
+// adds reported counts only and never invents one the provider omitted.
+func (u *Usage) TokenTotal() int64 {
+	if u == nil {
+		return 0
+	}
+	total := u.InputTokens + u.OutputTokens + u.CacheWriteTokens
+	if !u.CacheIncludedInInput {
+		total += u.CacheReadTokens
+	}
+	return total
 }
 
 // Event is one normalized stream event. Exactly the fields named by Kind are

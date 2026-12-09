@@ -1419,3 +1419,143 @@ func TestListPullRequestReviews(t *testing.T) {
 		}
 	})
 }
+
+// commentPage builds one full conversation page whose comments each carry a
+// body of the given size, keeping the page's raw JSON near body size × count.
+func commentPage(comments int, body string) []IssueComment {
+	out := make([]IssueComment, comments)
+	for i := range out {
+		out[i] = IssueComment{ID: int64(i + 1), Body: body}
+	}
+	return out
+}
+
+func TestReadByteBudgetBoundsPaging(t *testing.T) {
+	newServer := func(requests *int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*requests++
+			page := r.URL.Query().Get("page")
+			w.Header().Set("Content-Type", "application/json")
+			if page == "1" || page == "2" {
+				if err := json.NewEncoder(w).Encode(commentPage(100, strings.Repeat("x", 4<<10))); err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			_, _ = io.WriteString(w, `[]`)
+		}))
+	}
+	t.Run("crossing the bound stops the walk at the page that crosses", func(t *testing.T) {
+		requests := 0
+		server := newServer(&requests)
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Each page is ~400 KiB: the first fits a 500 KiB budget, the
+		// second crosses it, and no third page is ever requested.
+		ctx := forge.WithReadByteBudget(context.Background(), 500<<10)
+		comments, err := client.ListIssueComments(ctx, "acme", "demo", 7)
+		if !errors.Is(err, forge.ErrReadTooLarge) {
+			t.Fatalf("error = %v, want ErrReadTooLarge", err)
+		}
+		if comments != nil {
+			t.Fatalf("a bounded read returned %d comments; want no partial listing", len(comments))
+		}
+		if requests != 2 {
+			t.Fatalf("requests = %d, want 2: the walk must stop at the crossing page", requests)
+		}
+	})
+	t.Run("a listing inside the bound is delivered whole", func(t *testing.T) {
+		requests := 0
+		server := newServer(&requests)
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := forge.WithReadByteBudget(context.Background(), 1<<20)
+		comments, err := client.ListIssueComments(ctx, "acme", "demo", 7)
+		if err != nil || len(comments) != 200 {
+			t.Fatalf("comments = %d, %v; want 200 comments delivered whole", len(comments), err)
+		}
+	})
+	t.Run("an unbudgeted context reads the same listing unchanged", func(t *testing.T) {
+		requests := 0
+		server := newServer(&requests)
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments, err := client.ListIssueComments(context.Background(), "acme", "demo", 7)
+		if err != nil || len(comments) != 200 {
+			t.Fatalf("comments = %d, %v; want 200 comments", len(comments), err)
+		}
+	})
+	t.Run("the bound classifies as definite, not transient availability", func(t *testing.T) {
+		requests := 0
+		server := newServer(&requests)
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := forge.WithReadByteBudget(context.Background(), 500<<10)
+		_, err = client.ListIssueComments(ctx, "acme", "demo", 7)
+		if forge.IsTransientAvailability(err) {
+			t.Fatalf("ErrReadTooLarge classified as transient availability: %v", err)
+		}
+	})
+	t.Run("an API error is not shadowed by a spent budget", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"message":"rate limit exceeded"}`)
+		}))
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := forge.WithReadByteBudget(context.Background(), 1)
+		_, err = client.ListIssueComments(ctx, "acme", "demo", 7)
+		if errors.Is(err, forge.ErrReadTooLarge) {
+			t.Fatalf("the budget shadowed the API error: %v", err)
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("error = %v, want a 429 APIError", err)
+		}
+	})
+	t.Run("the check-runs walk with no page cap stops at the bound", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			runs := make([]CheckRun, 100)
+			for i := range runs {
+				runs[i] = CheckRun{ID: int64(i + 1), Name: "ci", Status: "completed", Conclusion: "success", Output: &CheckRunOutput{Text: strings.Repeat("x", 4<<10)}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(CheckRuns{TotalCount: 100000, CheckRuns: runs}); err != nil {
+				t.Error(err)
+			}
+		}))
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// total_count keeps this walk going as long as the forge answers full
+		// pages: the bound is the only thing that ends it, after the page
+		// that crosses and never later.
+		ctx := forge.WithReadByteBudget(context.Background(), 500<<10)
+		_, err = client.GetCheckRuns(ctx, "acme", "demo", "abc")
+		if !errors.Is(err, forge.ErrReadTooLarge) {
+			t.Fatalf("error = %v, want ErrReadTooLarge", err)
+		}
+		if requests != 2 {
+			t.Fatalf("requests = %d, want 2: the walk must stop at the crossing page", requests)
+		}
+	})
+}

@@ -222,6 +222,10 @@ the native release:
 - Source receipts and claim history (`status.sourceReceipt`), so a source does
   not retry a run that already produced work.
 - Run history and terminal audit entries, subject to the retention flags.
+- Gateway spend attribution (`status.telemetry.spendState` and
+  `status.telemetry.spendUsd`, #960) on the retained run objects. A rollback
+  only stops attributing runs that finish afterwards; it rewrites no
+  recorded spend.
 - Retry and capacity state (`courier.misospace.dev/retry`,
   `courier.misospace.dev/soft-stop` annotations, `CapacityRecovery`
   condition).
