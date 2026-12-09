@@ -4730,10 +4730,10 @@ func TestChartContributeSharedEntryGuardWithoutConsole(t *testing.T) {
 
 // TestChartManagerArgsParserExitGuardWithoutConsole closes the manager-only
 // gap on the manager-args scan's broken outcome: a bare trailing flag, a
-// malformed flag, or -h/--help makes flag.Parse (cmd/main.go) exit the
-// manager at startup, so every release must fail the render instead of
-// rendering a Deployment that crash-loops — with no live console to consume
-// the scan's broken outcome first.
+// malformed flag, -h/--help, or a flag the manager does not define makes
+// flag.Parse (cmd/main.go) exit the manager at startup, so every release must
+// fail the render instead of rendering a Deployment that crash-loops — with
+// no live console to consume the scan's broken outcome first.
 func TestChartManagerArgsParserExitGuardWithoutConsole(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -4761,6 +4761,17 @@ func TestChartManagerArgsParserExitGuardWithoutConsole(t *testing.T) {
 				"--set", "controllers.main.containers.main.args={--=malformed}"},
 		},
 		{
+			name: "unknown inline flag",
+			args: []string{"template", "courier", ".",
+				"--set-string", "controllers.main.containers.main.args[0]=--not-a-flag=x"},
+		},
+		{
+			name: "unknown bare flag",
+			args: []string{"template", "courier", ".",
+				"--set-string", "controllers.main.containers.main.args[0]=--not-a-flag",
+				"--set-string", "controllers.main.containers.main.args[1]=value"},
+		},
+		{
 			// The chart's own flag injections follow raw args, so the raw
 			// list carries its own executor image and empties every other
 			// injection for the bare flag to end the list.
@@ -4781,6 +4792,15 @@ func TestChartManagerArgsParserExitGuardWithoutConsole(t *testing.T) {
 		if err == nil || !strings.Contains(out, "the manager exits at startup") {
 			t.Fatalf("%s: manager-only render error = %v, want the parser-exit guard:\n%s", tc.name, err, out)
 		}
+	}
+
+	// A known flag the scan does not watch still renders: the guard refuses
+	// only flags the manager does not define, not flags outside the watch
+	// list.
+	knownUnwatched := runHelm(t, chartDir, "template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--metrics-bind-address=:9090")
+	if !strings.Contains(knownUnwatched, "--metrics-bind-address=:9090") {
+		t.Fatalf("known unwatched manager flag did not render:\n%s", knownUnwatched)
 	}
 
 	// A live console does not soften the guard: the manager still exits at
@@ -4850,6 +4870,14 @@ func TestChartOperatorConsoleRawEnabledContributeStatus(t *testing.T) {
 		"--set-string", "controllers.console.containers.console.args[1]=--trusted-proxy")...)
 	if err == nil || !strings.Contains(out, "courier-console exits at startup") {
 		t.Fatalf("trailing bare console flag render error = %v, want the parser-exit guard:\n%s", err, out)
+	}
+
+	// A flag courier-console does not define is one its parser exits on too,
+	// inline or bare, so the render fails for the same reason.
+	out, err = runHelmOutput(t, chartDir, append(append([]string{}, rawConsole...),
+		"--set-string", "controllers.console.containers.console.args[0]=--not-a-flag=x")...)
+	if err == nil || !strings.Contains(out, "courier-console exits at startup") {
+		t.Fatalf("unknown inline console flag render error = %v, want the parser-exit guard:\n%s", err, out)
 	}
 
 	// The same render succeeds once the manager resolves the bind, admission
