@@ -82,7 +82,17 @@ func newHTTPContributeClient(base string, token []byte, timeout time.Duration) (
 	}
 	return &httpContributeClient{
 		url: strings.TrimRight(base, "/"), token: append([]byte(nil), token...), timeout: timeout,
-		client: &http.Client{Timeout: timeout},
+		client: &http.Client{
+			Timeout: timeout,
+			// Go's default policy keeps Authorization on a redirect that stays
+			// on the same host or moves to a subdomain of it, so a rewriting
+			// proxy or a hijacked subdomain would receive the admission
+			// bearer. The admission API never redirects: a 3xx surfaces as
+			// an uncertain submission instead, never a followed request.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}, nil
 }
 

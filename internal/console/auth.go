@@ -84,8 +84,9 @@ const (
 	// client is admitted again no later than one window after the
 	// failure that opened its window, and denied attempts change nothing.
 	DefaultLoginFailureWindow = 15 * time.Minute
-	// maxLoginTrackedClients bounds the table: a spray churns it instead
-	// of growing it, mirroring ipLimiter.
+	// maxLoginTrackedClients bounds the table's live windows: a full
+	// table admits no new client key and counts its failures into one
+	// shared overflow window instead of evicting tracked ones (#966).
 	maxLoginTrackedClients = 1024
 
 	maxLoginFailureLimit  = 1000
@@ -95,11 +96,22 @@ const (
 
 // loginAttemptTracker counts wrong token attempts per client key. Like
 // sessionStore it sweeps expired entries on every write instead of running
-// a timer, and it evicts an arbitrary entry on overflow, so the map stays
-// bounded.
+// a timer, and the map stays bounded because a full table admits no new
+// client key rather than evicting live windows; the failures of keys it
+// cannot track share one overflow window instead (#966).
 type loginAttemptTracker struct {
 	mu       sync.Mutex
 	attempts map[string]loginWindow
+	// nextExpiry is the earliest instant a live window can expire as of
+	// the last sweep or admission, so a full table answers tableFull
+	// without rescanning until then. reset deletes windows, which can only
+	// move the true earliest later, so it leaves the bound valid.
+	nextExpiry time.Time
+	// overflow counts the wrong attempts of client keys a full table
+	// cannot track, so overflow guesses stay bounded instead of free.
+	// The window lives for its full period even when the table frees
+	// slots: a re-fill inside it inherits the budget already spent.
+	overflow loginWindow
 	// limit and window carry the configured posture; zero resolves to the
 	// defaults.
 	limit  int
@@ -124,24 +136,75 @@ type loginWindow struct {
 	start time.Time
 }
 
+// denies reports whether the window holds the limit of failures and has
+// not yet expired — exactly when its client must wait. The zero window
+// denies nobody.
+func (w loginWindow) denies(now time.Time, limit int, window time.Duration) bool {
+	return w.count >= limit && now.Before(w.start.Add(window))
+}
+
 // retryAfter returns how long the client key must wait before its next
-// token attempt, or zero when the attempt may proceed.
+// token attempt, or zero when the attempt may proceed. A key the full
+// table does not track answers to the shared overflow window: uncounted
+// clients must not reach unlimited token comparisons (#966).
 func (t *loginAttemptTracker) retryAfter(key string, now time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	limit, window := t.posture()
 	entry, ok := t.attempts[key]
 	if !ok {
-		return 0
+		if !t.tableFull(now, window) || !t.overflow.denies(now, limit, window) {
+			return 0
+		}
+		return t.overflow.start.Add(window).Sub(now)
 	}
-	if reset := entry.start.Add(window); now.Before(reset) && entry.count >= limit {
-		return reset.Sub(now)
+	if entry.denies(now, limit, window) {
+		return entry.start.Add(window).Sub(now)
 	}
 	return 0
 }
 
+// tableFull reports whether the table holds maxLoginTrackedClients live
+// windows. Expired entries no longer deny, so a full map must sweep before
+// it may deny an untracked client: a freed slot admits new keys again.
+// While no live window can yet have expired, nextExpiry answers this
+// without rescanning the whole map on the login path.
+func (t *loginAttemptTracker) tableFull(now time.Time, window time.Duration) bool {
+	if len(t.attempts) < maxLoginTrackedClients {
+		return false
+	}
+	if now.Before(t.nextExpiry) {
+		return true
+	}
+	t.sweep(now, window)
+	return len(t.attempts) >= maxLoginTrackedClients
+}
+
+// sweep drops windows that no longer deny — the same instant retryAfter
+// stops denying, so a swept key and its bucket reset together — and records
+// the survivors' earliest expiry in nextExpiry. Callers hold t.mu.
+func (t *loginAttemptTracker) sweep(now time.Time, window time.Duration) {
+	var earliest time.Time
+	for held, entry := range t.attempts {
+		expiry := entry.start.Add(window)
+		if !now.Before(expiry) {
+			delete(t.attempts, held)
+			continue
+		}
+		if earliest.IsZero() || expiry.Before(earliest) {
+			earliest = expiry
+		}
+	}
+	t.nextExpiry = earliest
+}
+
 // recordFailure counts one wrong token attempt for the client key, opening
-// a fresh window when the client's previous one has expired.
+// a fresh window when the client's previous one has expired. A full table
+// admits nothing new: no live window is evicted to make room, because an
+// entry's presence is what denies and evicting one hands a throttled client
+// its budget back. The failure instead counts into one shared overflow
+// window, so the untracked clients of a full table share a bounded guess
+// budget instead of comparing for free (#966).
 func (t *loginAttemptTracker) recordFailure(key string, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -149,23 +212,26 @@ func (t *loginAttemptTracker) recordFailure(key string, now time.Time) {
 	if t.attempts == nil {
 		t.attempts = make(map[string]loginWindow)
 	}
-	for held, entry := range t.attempts {
-		if now.After(entry.start.Add(window)) {
-			delete(t.attempts, held)
-		}
-	}
-	if entry, ok := t.attempts[key]; ok && now.Before(entry.start.Add(window)) {
+	// Expired means "no longer denies", the same instant retryAfter
+	// stops denying, so a swept key and its bucket reset together.
+	t.sweep(now, window)
+	if entry, ok := t.attempts[key]; ok {
 		entry.count++
 		t.attempts[key] = entry
 		return
 	}
 	if len(t.attempts) >= maxLoginTrackedClients {
-		for held := range t.attempts {
-			delete(t.attempts, held)
-			break
+		if now.Before(t.overflow.start.Add(window)) {
+			t.overflow.count++
+		} else {
+			t.overflow = loginWindow{count: 1, start: now}
 		}
+		return
 	}
 	t.attempts[key] = loginWindow{count: 1, start: now}
+	if expiry := now.Add(window); t.nextExpiry.IsZero() || expiry.Before(t.nextExpiry) {
+		t.nextExpiry = expiry
+	}
 }
 
 // reset drops the client key's counted failures. A successful login is the
@@ -291,8 +357,9 @@ type loginResult int
 
 const (
 	loginAccepted loginResult = iota
-	// loginThrottled means the client's window already holds the limit of
-	// failures; the token was never compared.
+	// loginThrottled means the token was never compared: the client's own
+	// window holds the limit, or the table is full and the shared overflow
+	// window for untracked clients holds it.
 	loginThrottled
 	// loginCSRFRejected means the request carried a session whose CSRF
 	// token did not verify; the token was never compared and no failure
@@ -323,6 +390,9 @@ func (a *Authenticator) loginLock(key string) *sync.Mutex {
 // shard: a request that finds a sub-limit count records its own outcome
 // before any other request sharing the client key can compare again, so no
 // more than the limit of wrong tokens per window can reach the comparison.
+// While the table is full, untracked keys answer to the shared overflow
+// window instead; shard locks do not serialize it globally, so its bound is
+// the limit plus at most one in-flight comparison per shard at the boundary.
 // The retry check is first, so a throttled caller is refused before the CSRF
 // gate. Rendering and unrelated requests stay outside it.
 func (a *Authenticator) loginAttempt(key, token string, verifyCSRF func() bool) (loginResult, *http.Cookie, time.Duration) {
