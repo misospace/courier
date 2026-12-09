@@ -5,8 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -531,6 +533,9 @@ func TestAuditRecordsIdentityNotToken(t *testing.T) {
 	if e["actor"] != "alice" {
 		t.Fatalf("audit actor = %v, want alice", e["actor"])
 	}
+	if e["principal"] != auditPrincipal {
+		t.Fatalf("audit principal = %v, want %s", e["principal"], auditPrincipal)
+	}
 	if httpStatus, _ := e["httpStatus"].(int); httpStatus != http.StatusAccepted {
 		t.Fatalf("audit httpStatus = %v, want 202", e["httpStatus"])
 	}
@@ -589,5 +594,132 @@ func TestAcceptedPreservesPhaseAndRecord(t *testing.T) {
 	}
 	if got.Status.RetryRequest != nil {
 		t.Fatal("API must not write the controller-owned status record")
+	}
+}
+
+// TestAuditRedactsTokenSentAsRequestID proves the audit sink never receives
+// the bearer token even when the caller sends it as the requestId: every audit
+// field rides through the redactor, while a legitimate ID is unchanged.
+func TestAuditRedactsTokenSentAsRequestID(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+	srv, lg, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"`+testToken+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.Code)
+	}
+	entries := lg.all()
+	if len(entries) != 1 {
+		t.Fatalf("audit entries = %d, want 1", len(entries))
+	}
+	e := entries[0]
+	if v, _ := e["requestId"].(string); !strings.Contains(v, courierlog.RedactedPlaceholder) {
+		t.Fatalf("audit requestId not redacted: %q", v)
+	}
+	for key, v := range e {
+		if s, ok := v.(string); ok && strings.Contains(s, testToken) {
+			t.Fatalf("audit field %q leaked the bearer token sent as requestId: %q", key, s)
+		}
+	}
+}
+
+// --- request-ID bounds -------------------------------------------------------
+
+// TestRequestIDBoundsMatchControllerStamps exercises the real multi-byte
+// boundary of each action: retry follows the code-point bound its controller
+// enforces (validRetryRequestID), soft-stop follows the byte bound
+// syncSoftStop applies before stamping. An over-bound value is a 400 shape
+// refusal with no annotation — never a write the controller silently skips.
+func TestRequestIDBoundsMatchControllerStamps(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		action string
+		id     string
+		want   int
+	}{
+		{"retry 128 ASCII", actionRetry, strings.Repeat("x", 128), http.StatusAccepted},
+		{"retry 129 ASCII", actionRetry, strings.Repeat("x", 129), http.StatusBadRequest},
+		{"retry 128 code points multibyte", actionRetry, strings.Repeat("é", 128), http.StatusAccepted},
+		{"retry 129 code points multibyte", actionRetry, strings.Repeat("é", 129), http.StatusBadRequest},
+		{"soft-stop 128 ASCII", actionSoftStop, strings.Repeat("x", 128), http.StatusAccepted},
+		{"soft-stop 129 ASCII", actionSoftStop, strings.Repeat("x", 129), http.StatusBadRequest},
+		{"soft-stop 128 bytes multibyte", actionSoftStop, strings.Repeat("é", 64), http.StatusAccepted},
+		{"soft-stop 130 bytes multibyte", actionSoftStop, strings.Repeat("é", 65), http.StatusBadRequest},
+		{"soft-stop 128 code points multibyte", actionSoftStop, strings.Repeat("é", 128), http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			phase := courierv1alpha1.PhaseFailed
+			if tc.action == actionSoftStop {
+				phase = courierv1alpha1.PhaseRunning
+			}
+			r := run("r1", "team-a", phase, nil)
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			resp := post(t, srv, "/v1/runs/r1/"+tc.action, `{"requestId":"`+tc.id+`"}`, testToken, "")
+			if resp.Code != tc.want {
+				t.Fatalf("status = %d, want %d (body %s)", resp.Code, tc.want, resp.Body.String())
+			}
+			key := courierv1alpha1.RetryAnnotation
+			if tc.action == actionSoftStop {
+				key = courierv1alpha1.SoftStopAnnotation
+			}
+			v, ok := annotationOf(t, c, "team-a", "r1", key)
+			if tc.want == http.StatusAccepted {
+				if !ok || v != tc.id {
+					t.Fatalf("accepted request did not write annotation %q (got %q, ok=%v)", key, v, ok)
+				}
+			} else if ok {
+				t.Fatal("refused request wrote an annotation")
+			}
+		})
+	}
+}
+
+// --- rate limit --------------------------------------------------------------
+
+// TestRateLimitShedsExcessActionRequests proves the per-listener temporal
+// bound: the burst capacity admits a burst, the next request is a bounded 429
+// that touches no cluster, and refilled tokens admit again. Unauthenticated
+// requests spend no quota, and /healthz is not limited.
+func TestRateLimitShedsExcessActionRequests(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+	srv, _, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	srv.limiter = newRateLimiter(actionRatePerSecond, actionRateBurst, func() time.Time { return now })
+
+	if resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, "", ""); resp.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", resp.Code)
+	}
+
+	for i := 0; i < actionRateBurst; i++ {
+		resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-`+strconv.Itoa(i)+`"}`, testToken, "")
+		if resp.Code != http.StatusAccepted {
+			t.Fatalf("burst request %d: status = %d, want 202 (body %s)", i, resp.Code, resp.Body.String())
+		}
+	}
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-overflow"}`, testToken, "")
+	if resp.Code != http.StatusTooManyRequests {
+		t.Fatalf("overflow status = %d, want 429 (body %s)", resp.Code, resp.Body.String())
+	}
+	if !strings.Contains(resp.Body.String(), rateLimitedMessage) {
+		t.Fatalf("429 body = %q, want the fixed rate-limit message", resp.Body.String())
+	}
+
+	health := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	hrec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(hrec, health)
+	if hrec.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, want 200", hrec.Code)
+	}
+
+	// One second of refill accrues actionRatePerSecond tokens, admitting that
+	// many more requests before the next shed.
+	now = now.Add(time.Second)
+	for i := 0; i < actionRatePerSecond; i++ {
+		resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-refill-`+strconv.Itoa(i)+`"}`, testToken, "")
+		if resp.Code != http.StatusAccepted {
+			t.Fatalf("refill request %d: status = %d, want 202 (body %s)", i, resp.Code, resp.Body.String())
+		}
+	}
+	if resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-drained"}`, testToken, ""); resp.Code != http.StatusTooManyRequests {
+		t.Fatalf("drained status = %d, want 429", resp.Code)
 	}
 }

@@ -46,11 +46,17 @@ const (
 	// attack, so it is rejected before any parse or cluster contact.
 	maxActionBodyBytes = 8 * 1024
 
-	// maxRequestIDRunes mirrors the CRD bound on the retry annotation value,
-	// status.retryRequest.id, and the soft-stop request ID: 128 Unicode code
-	// points. A longer value cannot become a durable record, so it is refused
-	// at the frontend rather than written and dropped by the controller.
-	maxRequestIDRunes = 128
+	// maxRetryRequestIDRunes mirrors the bound the retry controller enforces
+	// (validRetryRequestID): 128 Unicode code points. A longer value cannot
+	// become a durable record, so it is refused at the frontend rather than
+	// written and dropped by the controller.
+	maxRetryRequestIDRunes = 128
+
+	// maxSoftStopRequestIDBytes mirrors the bound syncSoftStop actually applies
+	// before stamping: it skips any soft-stop annotation value longer than 128
+	// bytes, so ingress refuses one with a 400 rather than writing a request
+	// the controller would silently skip.
+	maxSoftStopRequestIDBytes = 128
 
 	// maxReasonRunes and maxActorRunes bound the untrusted audit fields. They
 	// ride only into the audit log, never into the annotation or a response.
@@ -62,6 +68,13 @@ const (
 	// writers behind a busy API server, matching the read API's read budget.
 	maxConcurrentActions = 4
 
+	// actionRatePerSecond and actionRateBurst bound the action rate per
+	// listener: the concurrency budget caps in-flight work, but serial requests
+	// could otherwise mutate continuously. A token bucket sheds the excess with
+	// a 429 instead.
+	actionRatePerSecond = 5
+	actionRateBurst     = 10
+
 	// actionTimeout bounds one action's cluster round trips, so a stalled API
 	// server maps to a 503 instead of holding the connection open forever.
 	actionTimeout = 30 * time.Second
@@ -70,6 +83,7 @@ const (
 	contentTypeMessage  = "operator actions accept application/json only"
 	bodyTooLargeMessage = "operator action request exceeds the size cap"
 	busyMessage         = "the operator action API is at its concurrent-action budget; retry shortly"
+	rateLimitedMessage  = "the operator action API is rate limited; retry shortly"
 	timeoutMessage      = "the operator action API timed out before the cluster answered"
 	internalMessage     = "the operator action failed"
 	namespaceMessage    = "the action targets a namespace this operator does not own"
@@ -121,6 +135,7 @@ type Server struct {
 	logger           logr.Logger
 	redactor         *courierlog.Redactor
 	actionSlots      chan struct{}
+	limiter          *rateLimiter
 	disabled         bool
 }
 
@@ -161,6 +176,7 @@ func New(config Config) (*Server, error) {
 		logger:           logger,
 		redactor:         redactor,
 		actionSlots:      make(chan struct{}, maxConcurrentActions),
+		limiter:          newRateLimiter(actionRatePerSecond, actionRateBurst, time.Now),
 	}, nil
 }
 
@@ -213,8 +229,10 @@ func (s *Server) Start(ctx context.Context) error {
 
 // Handler returns the server's HTTP handler. Authentication wraps the action
 // routes and answers before any action routing, so an unauthenticated caller
-// learns nothing about which routes exist. /healthz sits outside the token: it
-// is liveness for credential-less probes and serves no data.
+// learns nothing about which routes exist; an authenticated request beyond the
+// per-listener rate budget is then shed with a 429. /healthz sits outside the
+// token and the rate budget: it is liveness for credential-less probes and
+// serves no data.
 func (s *Server) Handler() http.Handler {
 	actions := http.NewServeMux()
 	actions.HandleFunc("POST "+PathRetry, s.handleRetry)
@@ -224,6 +242,10 @@ func (s *Server) Handler() http.Handler {
 		token, ok := bearerToken(r)
 		if !ok || subtle.ConstantTimeCompare([]byte(token), []byte(s.token)) != 1 {
 			writeError(w, http.StatusUnauthorized, unauthorizedMessage)
+			return
+		}
+		if !s.limiter.allow() {
+			writeError(w, http.StatusTooManyRequests, rateLimitedMessage)
 			return
 		}
 		actions.ServeHTTP(w, r)

@@ -28,11 +28,14 @@ GET  /healthz                     # unauthenticated liveness; carries no data
 { "namespace": "team-a", "requestId": "req-2026-12-08-1", "reason": "unblocked deps", "actor": "alice" }
 ```
 
-`requestId` is required, bounded to 128 characters, and opaque. It is the value
-the server writes onto the annotation, so the same `requestId` twice is one
-request, not two. `namespace` is optional and defaults to the served namespace.
-`reason` and `actor` are optional. The server records them in its audit log as
-untrusted text. It never writes them onto the run and never echoes them back.
+`requestId` is required, opaque, and bounded to the value its controller stamp
+enforces: 128 characters for retry, 128 bytes for soft-stop. A longer value is
+a `400` shape refusal rather than a write the controller would silently skip.
+It is the value the server writes onto the annotation, so the same `requestId`
+twice is one request, not two. `namespace` is optional and defaults to the
+served namespace. `reason` and `actor` are optional. The server records them
+in its audit log as untrusted text. It never writes them onto the run and
+never echoes them back.
 
 The response reports the action and the controller-owned state as it stands. It
 never claims the retry requeued or the stop happened, because that is the
@@ -62,19 +65,22 @@ the cluster is changed:
 
 1. **Authenticate.** A valid bearer token is required. A missing, malformed, or
    wrong token gets one `401` that names nothing about what failed.
-2. **Read the body.** `application/json` only, a bounded body, and exactly one
+2. **Rate limit.** An authenticated request beyond the per-listener token
+   bucket gets a `429`; the bucket refills continuously, so steady callers are
+   never blocked and a flood is shed before any cluster contact.
+3. **Read the body.** `application/json` only, a bounded body, and exactly one
    object with the expected fields. A `delete` field or an unknown field is a
    `400`.
-3. **Authorize the namespace.** A request for a namespace outside this
+4. **Authorize the namespace.** A request for a namespace outside this
    deployment's owned namespaces gets `403`. It never reads or writes a run in
    another namespace.
-4. **Read the run.** A run that does not exist, or a name that is not a valid
+5. **Read the run.** A run that does not exist, or a name that is not a valid
    object name, gets `404` and no cluster write.
-5. **Check the phase.** A retry is accepted only for `Failed` or `NeedsHuman`.
+6. **Check the phase.** A retry is accepted only for `Failed` or `NeedsHuman`.
    `BlockedExternal` is refused as `automatic-recovery-channel`; every other
    phase is refused as `not-retryable-phase`. A soft-stop is accepted only for
    `Running`; any other phase is refused as `not-running-phase`.
-6. **Check the current request.** If the run already holds a settled `Requeued`
+7. **Check the current request.** If the run already holds a settled `Requeued`
    retry, the matching `requestId` is idempotent (`200`) and any other value is
    refused as `already-requeued`, because one predecessor launches exactly one
    replacement. A pending or settled `Refused`/`Moot` record accepts a new value
@@ -96,13 +102,19 @@ never reports progress the harness has not made.
   header. There are no cookies, so a cross-site request carries no credentials
   and cannot act as the operator. A cookie-based frontend added later must add
   its own CSRF protection.
-- **Rate limit.** A fixed budget of concurrent actions sheds excess load with an
-  immediate `503` instead of queueing writers behind a busy API server.
+- **Rate limit.** A fixed budget of concurrent actions sheds in-flight overload
+  with an immediate `503`, and a per-listener token bucket bounds the action
+  rate with a `429` — the concurrency budget alone would let serial requests
+  mutate continuously.
 - **Bounded errors.** Cluster failures answer with a fixed message. Raw cluster
   error text never reaches the caller.
-- **Audit.** Every authenticated action logs the action, namespace, run,
-  `requestId`, the optional actor, and the outcome. The bearer token is never
-  logged or echoed.
+- **Audit.** Every authenticated action logs the authenticated principal, the
+  action, namespace, run, `requestId`, the optional actor, and the outcome.
+  Every audit field rides through the redactor, so even a credential sent as
+  the `requestId` is stripped — the bearer token is never logged or echoed.
+  The principal is the shared bearer token and `actor` is caller-asserted:
+  per-person attribution is a deployment concern (token issuance and
+  rotation), not an identity this API proves.
 - **No privileged surface.** There is no run listing, no generic patch, and no
   delete. The listener can only set the two known annotations on a run it is
   authorized to act on.

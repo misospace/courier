@@ -3965,9 +3965,10 @@ projected on an allowlist that omits the source attempt identity — the same
 redaction as the read model — and never claims the retry requeued or the stop
 completed. Bearer-header-only authentication means no ambient cookie credential,
 so the surface is not CSRF-reachable; a cookie-based frontend added later must
-carry its own CSRF protection. A concurrent-action budget sheds load with `503`,
-errors are bounded fixed strings, and every action is audited with its action,
-namespace, run, `requestId`, and outcome — never the token. There is no run
+carry its own CSRF protection. A concurrent-action budget sheds in-flight overload with `503`,
+a per-listener token bucket bounds the action rate with `429`, and
+errors are bounded fixed strings, and every action is audited with its principal, its action,
+namespace, run, redacted `requestId`, and outcome — never the token. There is no run
 listing, no generic patch, and no delete, and the listener adds no new
 model-visible cluster credential: it runs in the manager under the operator's
 existing ServiceAccount, whose RBAC already covers patching CoderRun metadata.

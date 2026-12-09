@@ -105,7 +105,7 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 	if !s.checkName(w, r) {
 		return
 	}
-	req, ok := s.decode(w, r)
+	req, ok := s.decode(w, r, actionRetry)
 	if !ok {
 		return
 	}
@@ -187,7 +187,7 @@ func (s *Server) handleSoftStop(w http.ResponseWriter, r *http.Request) {
 	if !s.checkName(w, r) {
 		return
 	}
-	req, ok := s.decode(w, r)
+	req, ok := s.decode(w, r, actionSoftStop)
 	if !ok {
 		return
 	}
@@ -251,9 +251,11 @@ func (s *Server) checkName(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // decode enforces the media type, body bound, and strict single-object JSON,
-// then validates the request fields. On any failure it writes the mapped error
-// and reports false. Reason and Actor are validated for shape but never echoed.
-func (s *Server) decode(w http.ResponseWriter, r *http.Request) (actionRequest, bool) {
+// then validates the request fields. The requestId bound is per action, so
+// decode takes the action: each action must refuse a value its own controller
+// stamp would never record. On any failure it writes the mapped error and
+// reports false. Reason and Actor are validated for shape but never echoed.
+func (s *Server) decode(w http.ResponseWriter, r *http.Request, action string) (actionRequest, bool) {
 	if mediaType(r) != "application/json" {
 		writeError(w, http.StatusUnsupportedMediaType, contentTypeMessage)
 		return actionRequest{}, false
@@ -289,8 +291,8 @@ func (s *Server) decode(w http.ResponseWriter, r *http.Request) (actionRequest, 
 		}
 		return actionRequest{}, false
 	}
-	if !validRequestID(req.RequestID) {
-		writeError(w, http.StatusBadRequest, "operator action requires a non-empty requestId of at most 128 characters")
+	if ok, msg := validActionRequestID(action, req.RequestID); !ok {
+		writeError(w, http.StatusBadRequest, msg)
 		return actionRequest{}, false
 	}
 	if !withinBound(req.Reason, maxReasonRunes) || !withinBound(req.Actor, maxActorRunes) {
@@ -444,17 +446,27 @@ func actionStatusCode(result string) int {
 	}
 }
 
+// auditPrincipal identifies the authenticated principal on every audit line.
+// The API's only principal is its shared bearer token, so the caller-supplied
+// actor is unverified attribution context, not an identity the server proved;
+// per-person attribution is a deployment concern (token issuance and rotation).
+const auditPrincipal = "operator-api-bearer"
+
 // audit writes one structured line describing the action's outcome. The
-// caller-supplied Actor and reason are untrusted free text, so they ride only
-// through the redactor (which registers the server's own bearer token and
-// strips credential shapes); requestId stays verbatim as the correlation key.
-// This is the actor/action/request-identity audit the contract requires.
+// caller-supplied requestId, Actor, and reason are untrusted free text, so
+// they ride only through the redactor (which registers the server's own bearer
+// token and strips credential shapes): a credential sent as the requestId is
+// stripped like any other, while a legitimate ID passes through unchanged and
+// keeps correlating. The principal is the authenticated shared bearer, kept
+// distinct from the caller-asserted actor. This is the actor/action/request-
+// identity audit the contract requires.
 func (s *Server) audit(action, namespace, name string, req actionRequest, status int, detail string) {
 	s.logger.Info("operator action",
 		"action", action,
 		"namespace", namespace,
 		"run", name,
-		"requestId", req.RequestID,
+		"principal", auditPrincipal,
+		"requestId", s.redactor.Redact(req.RequestID),
 		"actor", s.redactor.Redact(req.Actor),
 		"reason", s.redactor.Redact(req.Reason),
 		"httpStatus", status,
@@ -508,10 +520,24 @@ func retryPhaseRefusal(run *courierv1alpha1.CoderRun) (string, bool) {
 	}
 }
 
-// validRequestID reports a usable opaque request ID: non-empty, valid UTF-8, at
-// most 128 code points — exactly the bound the controller and the CRD enforce.
-func validRequestID(id string) bool {
-	return id != "" && utf8.ValidString(id) && utf8.RuneCountInString(id) <= maxRequestIDRunes
+// validActionRequestID reports whether an action's requestId fits the bound its
+// controller stamp enforces, so ingress never writes a value the controller
+// would silently skip: retry mirrors validRetryRequestID's 128 Unicode code
+// points, and soft-stop mirrors the 128-byte length gate syncSoftStop applies
+// before stamping. Both require non-empty, valid UTF-8.
+func validActionRequestID(action, id string) (bool, string) {
+	switch action {
+	case actionRetry:
+		if id != "" && utf8.ValidString(id) && utf8.RuneCountInString(id) <= maxRetryRequestIDRunes {
+			return true, ""
+		}
+		return false, "operator action requires a non-empty requestId of at most 128 characters"
+	default:
+		if id != "" && utf8.ValidString(id) && len(id) <= maxSoftStopRequestIDBytes {
+			return true, ""
+		}
+		return false, "operator action requires a non-empty requestId of at most 128 bytes"
+	}
 }
 
 // withinBound reports whether an optional untrusted field is empty or, when set,
