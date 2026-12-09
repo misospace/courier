@@ -353,6 +353,34 @@
 {{- end }}
 {{- end }}
 {{- end }}
+{{- /* The advisory independent completion check (#935): the deployment's
+  decision-model binding renders into the manager args only when configured.
+  The mode vocabulary is the harness's: off is the disabled baseline and
+  carries no model, observe and act require the decision model and the
+  gateway the judge rides, and a contradictory or unknown block fails the
+  render rather than reaching a manager that would park runs. */}}
+{{- $advisory := $secure.completionAdvisory | default dict }}
+{{- $advisoryMode := $advisory.mode | default "" | toString | trim | lower }}
+{{- $advisoryModel := $advisory.model | default "" | toString | trim }}
+{{- if $advisoryMode }}
+{{- if not (has $advisoryMode (list "off" "observe" "act")) }}
+{{- fail (printf "secure.completionAdvisory.mode %q is not a valid completion-advisory mode (want off, observe, or act)" $advisoryMode) }}
+{{- end }}
+{{- if eq $advisoryMode "off" }}
+{{- if $advisoryModel }}
+{{- fail "secure.completionAdvisory.mode is off but secure.completionAdvisory.model is set: the disabled baseline carries no decision model" }}
+{{- end }}
+{{- else }}
+{{- if not $advisoryModel }}
+{{- fail (printf "secure.completionAdvisory.mode %q requires secure.completionAdvisory.model: the judge needs a decision model" $advisoryMode) }}
+{{- end }}
+{{- if not $secure.modelGateway.url }}
+{{- fail (printf "secure.completionAdvisory.mode %q requires secure.modelGateway.url: the judge rides the deployment's model gateway" $advisoryMode) }}
+{{- end }}
+{{- $args = append $args (printf "--completion-advisory-mode=%s" $advisoryMode) }}
+{{- $args = append $args (printf "--completion-advisory-model=%s" $advisoryModel) }}
+{{- end }}
+{{- end }}
 {{- if $secure.enabled }}
 {{- $persistence := deepCopy (.Values.persistence | default dict) }}
 {{- $_ := set $persistence "forge-providers" (dict

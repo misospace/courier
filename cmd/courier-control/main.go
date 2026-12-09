@@ -194,6 +194,28 @@ func runArgs(args []string) error {
 		invocation: invocation,
 	})
 
+	// The deployment's advisory independent completion check (#935): the
+	// mode and decision model rendered into this pod's environment. An
+	// unparseable or contradictory declaration is operator configuration
+	// that never reached the gate — a relaunch would re-read the same pod
+	// env and fail the same way — so the run declares NeedsHuman instead
+	// of crashlooping an unparseable configuration, exactly like the
+	// malformed context policy above (#636).
+	completionAdvisory, err := harness.ParseCompletionAdvisoryConfig(
+		os.Getenv(topology.EnvCompletionAdvisoryMode),
+		os.Getenv(topology.EnvCompletionAdvisoryModel),
+	)
+	if err != nil {
+		emitModelTelemetry(modelEvents, invocation, modelTally.Summary(), "")
+		return declareNeedsHuman(
+			"the deployment's completion-advisory configuration cannot be reconstructed from the run environment",
+			[]harness.Capability{{
+				Name: "completion-advisory", State: harness.StateUnavailable,
+				Detail: "COURIER_COMPLETION_ADVISORY_MODE/MODEL is not a valid advisory declaration", Required: false,
+			}},
+			reporter, identity)
+	}
+
 	// The trusted non-model startup phase (#730 review): the publication
 	// engine, the run's skill view, and the model-surface provenance digest —
 	// computed from the production assembly and durably persisted through the
@@ -315,6 +337,16 @@ func runArgs(args []string) error {
 			invocation: invocation,
 		},
 		Skills: work.skills,
+		// The deployment's advisory independent completion check (#935):
+		// nil or mode off is the disabled baseline; observe and act wire
+		// the bounded judge through the same gateway, and the check's one
+		// event per evaluation rides the structured event log.
+		CompletionAdvisory: completionAdvisory,
+		CompletionAdvisoryTelemetry: completionAdvisorySink{
+			emitter:    courierlog.NewEmitter(os.Stdout, courierlog.ParseLevel(os.Getenv("COURIER_LOG_LEVEL"))),
+			stderr:     os.Stderr,
+			invocation: invocation,
+		},
 	})
 	if err != nil {
 		// A coordinator that failed construction already made its gate's
@@ -845,6 +877,68 @@ func (s budgetSink) BudgetNearLimit(event harness.BudgetWarningEvent) {
 	})
 	if err != nil {
 		fmt.Fprintf(s.stderr, "courier-control: dropped %s event: %v\n", courierlog.EventSessionBudgetWarning, err)
+	}
+}
+
+// completionAdvisorySink adapts the harness's advisory independent
+// completion check telemetry (#935) onto the run's structured event log: one
+// run.completion_advisory line per evaluation, carrying the configured mode,
+// the trigger outcome, the judge's verdict when it gave one, what the harness
+// did with it, a bounded reason, the request's elapsed milliseconds, and the
+// usage the provider reported when it did.
+//
+// The judge's reason is model-authored text: it rides only as bounded,
+// redacted detail here, never as a status claim. A degraded evaluation sets
+// Status to error — the check failing is a fact about the advisory path,
+// reported beside the run's existing behavior, never a run-status claim.
+// Detail is Verbose so the evaluations reach the log store at info level,
+// like session.budget_exhausted. Emission is best-effort: a dropped event is
+// noted on stderr and the run continues.
+type completionAdvisorySink struct {
+	emitter    *courierlog.Emitter
+	stderr     io.Writer
+	invocation executor.Invocation
+}
+
+// CompletionAdvisoryObserved implements harness.CompletionAdvisorySink.
+func (s completionAdvisorySink) CompletionAdvisoryObserved(event harness.CompletionAdvisoryEvent) {
+	status := courierlog.StatusOK
+	if event.Outcome == harness.AdvisoryOutcomeDegraded {
+		status = courierlog.StatusError
+	}
+	detail := map[string]any{
+		"mode":     event.Mode,
+		"outcome":  event.Outcome,
+		"trigger":  event.Trigger,
+		"model":    event.Model,
+		"advisory": event.AdvisoryNumber,
+	}
+	if event.Verdict != "" {
+		detail["verdict"] = event.Verdict
+	}
+	if event.Reason != "" {
+		detail["reason"] = event.Reason
+	}
+	if event.ElapsedMillis > 0 {
+		detail["elapsed_ms"] = event.ElapsedMillis
+	}
+	detail["usage_reported"] = event.Usage != nil
+	if event.Usage != nil {
+		detail["input_tokens"] = event.Usage.InputTokens
+		detail["output_tokens"] = event.Usage.OutputTokens
+	}
+	err := s.emitter.Emit(courierlog.Event{
+		Type:    courierlog.EventCompletionAdvisory,
+		RunID:   s.invocation.RunName,
+		Repo:    s.invocation.Repo,
+		Ref:     s.invocation.Ref,
+		Mode:    string(s.invocation.Mode),
+		Status:  status,
+		Detail:  detail,
+		Verbose: true,
+	})
+	if err != nil {
+		fmt.Fprintf(s.stderr, "courier-control: dropped %s event: %v\n", courierlog.EventCompletionAdvisory, err)
 	}
 }
 

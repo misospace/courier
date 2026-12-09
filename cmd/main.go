@@ -42,6 +42,7 @@ import (
 	"github.com/misospace/courier/internal/extcap"
 	"github.com/misospace/courier/internal/forge"
 	couriergithub "github.com/misospace/courier/internal/github"
+	"github.com/misospace/courier/internal/harness"
 	"github.com/misospace/courier/internal/litellm"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/readapi"
@@ -176,6 +177,8 @@ func main() {
 	var modelGatewayKeyName string
 	var modelGatewayCIDR string
 	var modelGatewayPort int
+	var completionAdvisoryMode string
+	var completionAdvisoryModel string
 	var litellmOperatorNamespaces stringSliceValue
 	var litellmProxySelector string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
@@ -229,6 +232,8 @@ func main() {
 	flag.StringVar(&modelGatewayKeyName, "model-gateway-key-name", "key", "Secure mode: key within the model-gateway key Secret.")
 	flag.StringVar(&modelGatewayCIDR, "model-gateway-cidr", "", "Secure mode: CIDR of the model gateway for control egress policy; empty means no gateway egress slot.")
 	flag.IntVar(&modelGatewayPort, "model-gateway-port", 0, "Secure mode: model gateway port for control egress policy.")
+	flag.StringVar(&completionAdvisoryMode, "completion-advisory-mode", "off", "Secure mode: advisory independent completion check (#935) for prematurely stopped native coordinators: off (default, disabled baseline), observe (run the bounded decision-model check and record telemetry only), or act (also automate the single bounded continuation a continue verdict permits). observe and act require --completion-advisory-model and --model-gateway-url.")
+	flag.StringVar(&completionAdvisoryModel, "completion-advisory-model", "", "Secure mode: model identifier the deployment's model gateway serves the completion-advisory judge under (#935); required when --completion-advisory-mode is observe or act, and never a lane role.")
 	flag.Var(&litellmOperatorNamespaces, "litellm-operator-namespace", "Repeatable opt-in namespace holding LiteLLM operator CRDs (#958): the manager discovers LiteLLMProxy and LiteLLMModel resources there through a dynamic client and reports bounded capability diagnostics. Empty disables the subsystem: nothing is listed, no diagnostics are emitted, and no CRD is required.")
 	flag.StringVar(&litellmProxySelector, "litellm-proxy-selector", "", "Optional label selector narrowing which LiteLLMProxy resources LiteLLM discovery counts; requires --litellm-operator-namespace (#958).")
 	var rebaseModelAssist bool
@@ -499,6 +504,15 @@ func main() {
 	// publish under different rules than the deployment asked for (#732).
 	if err := validateRebaseModelAssistFlags(rebaseModelAssist, rebaseModelGatewayURL); err != nil {
 		setupLog.Error(err, "unable to configure rebase model assist")
+		os.Exit(1)
+	}
+	// Fail fast on a completion advisory configured without its decision
+	// model, its transport, or secure mode rather than at the first
+	// premature stop: the check runs only in the native harness's control
+	// pod, and a half-configured binding must never silently run or be
+	// silently ignored (#935).
+	if err := validateCompletionAdvisoryFlags(completionAdvisoryMode, completionAdvisoryModel, modelGatewayURL, secureMode); err != nil {
+		setupLog.Error(err, "unable to configure completion advisory")
 		os.Exit(1)
 	}
 	launcher := &controller.CoordinatorLauncher{
@@ -1166,6 +1180,8 @@ func main() {
 			gatewayKeyName:          modelGatewayKeyName,
 			gatewayCIDR:             modelGatewayCIDR,
 			gatewayPort:             modelGatewayPort,
+			completionAdvisoryMode:  completionAdvisoryMode,
+			completionAdvisoryModel: completionAdvisoryModel,
 			observer:                worldObserver,
 			installationTokenMinter: installationTokenMinter,
 			observerSecret:          observerCredentialSecret,
@@ -1355,6 +1371,28 @@ func (c alreadyDoneCommenter) CommentWorkItem(ctx context.Context, run *courierv
 func validateRebaseModelAssistFlags(enabled bool, gatewayURL string) error {
 	if enabled && strings.TrimSpace(gatewayURL) == "" {
 		return fmt.Errorf("--rebase-model-assist is enabled but --rebase-model-gateway-url is not set")
+	}
+	return nil
+}
+
+// validateCompletionAdvisoryFlags fails fast on an advisory independent
+// completion check configured without its decision model, its transport, or
+// secure mode (#935): the harness parses the same declaration fail-closed at
+// construction, so a contradictory pair, an unknown mode, or a mode without
+// a model stops startup instead of parking runs later.
+func validateCompletionAdvisoryFlags(mode, model, gatewayURL string, secureMode bool) error {
+	config, err := harness.ParseCompletionAdvisoryConfig(mode, model)
+	if err != nil {
+		return err
+	}
+	if config.Mode == harness.CompletionAdvisoryOff {
+		return nil
+	}
+	if !secureMode {
+		return fmt.Errorf("--completion-advisory-mode %q requires --secure-mode: the check runs in the native harness's control pod only", config.Mode)
+	}
+	if strings.TrimSpace(gatewayURL) == "" {
+		return fmt.Errorf("--completion-advisory-mode %q requires --model-gateway-url: the judge rides the deployment's model gateway", config.Mode)
 	}
 	return nil
 }
@@ -2215,19 +2253,25 @@ func loadBearerToken(ctx context.Context, reader client.Reader, namespace, secre
 
 // secureConfig carries the parsed secure-mode flags into buildSecureControl.
 type secureConfig struct {
-	providersFile           string
-	registry                *forge.Registry
-	runNamespace            string
-	harnessImage            string
-	laneRuntimeImage        string
-	probeImage              string
-	cacheService            string
-	cachePort               int
-	gatewayURL              string
-	gatewayKeySecret        string
-	gatewayKeyName          string
-	gatewayCIDR             string
-	gatewayPort             int
+	providersFile    string
+	registry         *forge.Registry
+	runNamespace     string
+	harnessImage     string
+	laneRuntimeImage string
+	probeImage       string
+	cacheService     string
+	cachePort        int
+	gatewayURL       string
+	gatewayKeySecret string
+	gatewayKeyName   string
+	gatewayCIDR      string
+	gatewayPort      int
+	// completionAdvisoryMode and completionAdvisoryModel carry the
+	// deployment's advisory independent completion check (#935): the mode
+	// and the decision model rendered into every control pod the
+	// deployment launches.
+	completionAdvisoryMode  string
+	completionAdvisoryModel string
 	observer                controller.WorldObserver
 	installationTokenMinter controller.InstallationTokenMinter
 	observerSecret          string
@@ -2381,6 +2425,8 @@ func buildSecureControl(config secureConfig) (*controller.SecureControl, error) 
 			GatewayURL:              strings.TrimSpace(config.gatewayURL),
 			GatewayKeySecret:        strings.TrimSpace(config.gatewayKeySecret),
 			GatewayKeyName:          strings.TrimSpace(config.gatewayKeyName),
+			CompletionAdvisoryMode:  strings.TrimSpace(config.completionAdvisoryMode),
+			CompletionAdvisoryModel: strings.TrimSpace(config.completionAdvisoryModel),
 			TokenReviewClusterRole:  strings.TrimSpace(config.tokenReviewRole),
 			Skills:                  config.skillRegistry,
 			ReviewerIdentity:        strings.TrimSpace(config.reviewerIdentity),
