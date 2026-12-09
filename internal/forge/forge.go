@@ -229,10 +229,15 @@ type PullRequest struct {
 
 // Review is a provider-neutral review on a pull request.
 type Review struct {
-	ID          string
-	Author      string
-	State       string
-	Body        string
+	ID     string
+	Author string
+	State  string
+	Body   string
+	// CommitSHA is the commit the forge reports the review was submitted
+	// against, empty when the forge reports none. A consumer pinning a
+	// review to a head compares this identity; an empty value proves no
+	// pinning, so a fail-closed consumer must not read it as current.
+	CommitSHA   string
 	SubmittedAt string
 }
 

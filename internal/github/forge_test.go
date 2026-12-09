@@ -470,6 +470,34 @@ func TestProviderListReviewsAndComments(t *testing.T) {
 	}
 }
 
+// The provider maps GitHub's commit_id into the forge-neutral Review.CommitSHA,
+// the commit identity a fail-closed review-feedback consumer pins (#1025).
+func TestProviderListReviewsMapsCommitID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/demo/pulls/7/reviews":
+			_, _ = io.WriteString(w, `[{"id":91,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","commit_id":"cafe1234cafe1234cafe1234cafe1234cafe1234","user":{"login":"octocat"}}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL}, client)
+	reviews, err := p.ListReviews(context.Background(), forge.PullRequestRef{Repo: "acme/demo", Number: 7})
+	if err != nil {
+		t.Fatalf("ListReviews() error = %v", err)
+	}
+	if len(reviews) != 1 || reviews[0].CommitSHA != "cafe1234cafe1234cafe1234cafe1234cafe1234" {
+		t.Fatalf("ListReviews() = %#v, want the review's commit_id mapped into CommitSHA", reviews)
+	}
+}
+
 // ReadWorkItem is the typed trusted issue read admission pins criteria from
 // (#280): the reference ID is the decimal issue number, the response's own
 // number must equal the requested one (a misrouted or number-less response

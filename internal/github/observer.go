@@ -31,6 +31,7 @@ var _ controller.WorldObserver = Observer{}
 var _ controller.ExistingPRHeadResolver = Observer{}
 var _ controller.PullRequestReader = Observer{}
 var _ controller.ReviewHandoffResolver = Observer{}
+var _ controller.PRFeedbackResolver = Observer{}
 
 // registrationFor returns the registration selected for a repository, or nil
 // when no registry is loaded and the observer's own destination is authoritative.
@@ -276,6 +277,35 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 		return "", false, fmt.Errorf("GitHub observer: reviewer handoff body failed validation: %w", err)
 	}
 	return raw, found, nil
+}
+
+// PRFeedback reads the review state of one pull request through the configured
+// forge capability of the registration serving its base repository — never a
+// forge-specific CLI — and classifies whether queued review feedback is
+// unresolved on headSHA. Only the native review listing participates; comments
+// are never read. An error — an invalid input, an unsupported capability, or a
+// failed read — means the evidence is incomplete, so the caller fails closed
+// rather than inferring a verdict.
+func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string) (controller.PRFeedbackEvidence, error) {
+	if strings.TrimSpace(repo) == "" {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty repository")
+	}
+	if number <= 0 {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: invalid pull request number %d", number)
+	}
+	if strings.TrimSpace(headSHA) == "" {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty head")
+	}
+	provider, err := o.ProviderForRepository(repo)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	reviews, err := provider.ListReviews(ctx, forge.PullRequestRef{Repo: repo, Number: number})
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	verdict, evidence := controller.ClassifyPRFeedback(reviews, headSHA)
+	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
 }
 
 func splitRepository(repository string) (string, string, error) {

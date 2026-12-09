@@ -312,7 +312,10 @@ type PullRequestReview struct {
 	HTMLURL     string `json:"html_url"`
 	State       string `json:"state"`
 	SubmittedAt string `json:"submitted_at"`
-	User        struct {
+	// CommitID is the commit the review was submitted against; GitHub
+	// reports it as commit_id, and it may be empty.
+	CommitID string `json:"commit_id"`
+	User     struct {
 		Login string `json:"login"`
 	} `json:"user"`
 }

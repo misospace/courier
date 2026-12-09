@@ -1420,6 +1420,45 @@ func TestListPullRequestReviews(t *testing.T) {
 	})
 }
 
+func TestListPullRequestReviewsParsesCommitID(t *testing.T) {
+	t.Run("commit_id parses into CommitID", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":101,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","commit_id":"cafe1234cafe1234cafe1234cafe1234cafe1234","user":{"login":"octocat"}}]`)
+		}))
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reviews, err := client.ListPullRequestReviews(context.Background(), "acme", "demo", 7)
+		if err != nil || len(reviews) != 1 {
+			t.Fatalf("reviews = %d, %v; want one review", len(reviews), err)
+		}
+		if reviews[0].CommitID != "cafe1234cafe1234cafe1234cafe1234cafe1234" {
+			t.Fatalf("CommitID = %q, want the commit the review was submitted against", reviews[0].CommitID)
+		}
+	})
+	t.Run("missing commit_id stays empty", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":101,"state":"APPROVED","body":"lgtm","submitted_at":"2026-02-03T04:05:06Z","user":{"login":"octocat"}}]`)
+		}))
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reviews, err := client.ListPullRequestReviews(context.Background(), "acme", "demo", 7)
+		if err != nil || len(reviews) != 1 {
+			t.Fatalf("reviews = %d, %v; want one review", len(reviews), err)
+		}
+		if reviews[0].CommitID != "" {
+			t.Fatalf("CommitID = %q, want empty when GitHub reports none", reviews[0].CommitID)
+		}
+	})
+}
+
 // commentPage builds one full conversation page whose comments each carry a
 // body of the given size, keeping the page's raw JSON near body size × count.
 func commentPage(comments int, body string) []IssueComment {

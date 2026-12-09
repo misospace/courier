@@ -295,6 +295,7 @@ func (p *Provider) ListReviews(ctx context.Context, ref forge.PullRequestRef) ([
 			Author:      review.User.Login,
 			State:       review.State,
 			Body:        review.Body,
+			CommitSHA:   review.CommitID,
 			SubmittedAt: review.SubmittedAt,
 		})
 	}

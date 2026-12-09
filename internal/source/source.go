@@ -150,6 +150,13 @@ const (
 	ResultFailed Result = "failed"
 	// ResultHandedOff means the PR was published but external verification did not pass; the source must not treat it as ready or blocked, and its independent PR-repair mechanism takes over using the carried PR identity.
 	ResultHandedOff Result = "handed-off"
+	// ResultAlreadyAddressed marks a fix-pr attempt whose declared no-change was
+	// verified against authoritative forge review state: no changes-requested
+	// review remains on the observed head, so the queued feedback is resolved
+	// without a push (#1025). It settles the work item through the source's
+	// already-addressed path with bounded evidence (Lifecycle.Evidence); it is
+	// never published from a bare declaration.
+	ResultAlreadyAddressed Result = "already-addressed"
 	// ResultNoChange is retained for enum compatibility, not settlement
 	// authority. A no-change assertion and green CI cannot prove queued review
 	// feedback was addressed. Dispatch rejects this result without wire effects;
@@ -193,6 +200,11 @@ type Lifecycle struct {
 	// evidence-gated close policy is the only authority — and adapters
 	// without such a path must refuse the result rather than ignore it.
 	Close *CloseProposal
+	// Evidence carries the bounded, trusted-field reading behind a
+	// ResultAlreadyAddressed settlement (#1025): what the forge review state
+	// showed at the observed head. Adapters bound it to their source's cap
+	// before publishing. Empty for every other result.
+	Evidence string
 }
 
 // CloseCriterion grounds one acceptance criterion in a repository file for a

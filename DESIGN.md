@@ -476,13 +476,19 @@ on the run branch; the declaration never substitutes for that check (#169):
    plain text. Every non-operator fragment — model evidence, criterion text
    and paths, and the source's resolution detail — passes through the
    credential redactor before it can reach the forge. A fix-pr run is settled against the world
-  through **Verifying**: a merged/already-addressed pull request reaches
-  **Done**; an open pull request with stable green checks reaches recoverable
-  **BlockedExternal** because CI cannot verify queued feedback resolution.
-  A red check reaches retryable **Failed**; an unobservable pull request reaches
-  **NeedsHuman**. The open no-change attempt reports `waiting-external`, never
-  `pr_updated` or `already_addressed`; its declaration is not settlement authority.
-  Neither mode resolves the source on the coordinator's word alone.
+   through **Verifying**: a merged/already-addressed pull request reaches
+  **Done**; an open pull request with stable green checks from a run that
+  pushed work settles **AwaitingReview**; a red check reaches retryable
+  **Failed**; an unobservable pull request reaches
+  **NeedsHuman**. An open no-change fix-pr attempt with stable green checks settles only on an
+  evidence-gated reading of the forge review state at the observed head, through the configured
+  forge capability: a resolved reading (no changes-requested review on the current head) settles
+  **AwaitingReview** and publishes the source-neutral `already-addressed` result with the bounded
+  evidence, which the source settles through its already-addressed path without a push claim;
+  every other reading — no resolver, a failed read, or unresolved feedback — keeps the recoverable
+  **BlockedExternal** wait (`waiting-external`, cooldown recheck). A bare declaration is never
+  settlement authority in either case; neither mode resolves the source on the coordinator's
+  word alone.
 - **`needs_decision`** — a real decision the coordinator cannot make. The
   executor posts the complete question as a redacted issue/PR comment and exits
   `2` to **NeedsHuman** with a blocked source report.
@@ -3660,11 +3666,17 @@ legitimate cluster-wide Node List per launch pass.
   and an ungrounded ending — including every legacy shim ending — parks
   **NeedsHuman** with the hold explained on the work item (#720). Courier does
   not resolve that source from the coordinator's declaration. A
-  `no_change_needed` **fix-pr** run instead waits in **BlockedExternal** on an
-  open green PR: neither CI nor a clean workspace proves review feedback was
-  addressed. Only a verified merge can settle that attempt successfully. A
-  retained pre-migration AwaitingReview no-change report also fails closed to
-  `waiting-external`, without claiming a push or bypassing the head guard.
+  `no_change_needed` **fix-pr** run instead settles on an open green PR only
+  through the evidence-gated review-state read: a resolved reading (no
+  changes-requested review on the current head) settles **AwaitingReview**
+  with the source's already-addressed result and bounded evidence, and every
+  other reading waits in **BlockedExternal** — neither CI nor a clean workspace
+  alone proves review feedback was addressed, and no bare declaration settles
+  the attempt. A
+  retained pre-migration AwaitingReview no-change report without an
+  evidence-verified settlement also fails closed to `waiting-external` on
+  replay, without claiming a push or bypassing the head guard; the
+  evidence-gated settlement carries its own durable report intent.
   The previous run remains auditable; its completion does not settle later feedback.
   **HandedOff** is the separate terminal phase for a published resolve-issue PR
   whose stable red checks the source will repair; it is not a success, so it is

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,7 @@ const (
 	provisioningCollisionStuckTerminatingReason             = "StuckTerminatingPod"
 	lifecycleReportSupportedCondition                       = "LifecycleReportSupported"
 	lifecycleReportPendingReason                            = "Pending"
+	lifecycleReportPendingAlreadyAddressedReason            = "PendingAlreadyAddressed"
 	lifecycleReportPendingBlockedReportParksPRFixReason     = "PendingBlockedReportParksPRFix"
 	lifecycleReportPendingWithErrorReason                   = "PendingWithError"
 	lifecycleReportPendingExternalVerificationFailureReason = "PendingExternalVerificationFailure"
@@ -86,6 +88,13 @@ type terminalLifecycleIntent struct {
 	// transition atomically with it (for example a closed-unmerged pull
 	// request settling AwaitingReview as NeedsHuman, #277).
 	conditions []metav1.Condition
+	// alreadyAddressed marks the evidence-verified no-change settlement
+	// (#1025): the run settles AwaitingReview and the source receives the
+	// already-addressed result with bounded evidence, never a push claim.
+	alreadyAddressed bool
+	// evidence is the bounded reading that supports an already-addressed
+	// settlement. Meaningful only with alreadyAddressed.
+	evidence string
 }
 
 // CoderRunReconciler reconciles a CoderRun object.
@@ -134,6 +143,14 @@ type CoderRunReconciler struct {
 	// Nil means post-review merges are never observed, so the run keeps the
 	// watch-only behavior of a deployment without a forge read path.
 	PullRequests PullRequestReader
+
+	// PRFeedback, when set, reads the authoritative review state of a pull
+	// request through the configured forge capability at a declared no-change
+	// settlement (#1025): only a positive resolved reading may settle the run
+	// as AwaitingReview with the source's already-addressed result. Nil — or
+	// any failed or unresolved reading — fails closed to the recoverable
+	// BlockedExternal wait, so the work item stays re-offerable.
+	PRFeedback PRFeedbackResolver
 
 	// WorkItemComments, when set, posts the bounded operator-authored
 	// notification to an already-done run's source work item once its
@@ -1927,17 +1944,52 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	}
 	if settled {
 		// Green CI does not prove queued review feedback was addressed. A
-		// no-change attempt on an open PR waits for authoritative resolution
-		// instead of claiming a push or authorizing already-addressed settlement.
+		// no-change attempt on an open PR settles only on an evidence-gated
+		// reading of the forge review state; everything else waits (#1025).
 		if run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR {
-			return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseBlockedExternal, pr, terminalLifecycleIntent{
-				error:      "no changes pushed; queued feedback resolution is not verified",
-				diagnostic: buildTerminalDiagnostic(r.clock(), nil, "", "", "", false, nil, ""),
-			}, nil)
+			return r.settleDeclaredNoChange(ctx, run, pr, observation.Head)
 		}
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{}, nil)
 	}
 	return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
+}
+
+// settleDeclaredNoChange settles a fix-pr run that declared no change on
+// an open, green pull request (#1025). The decision is evidence-gated:
+// the configured forge capability reads the review state of the observed
+// head, and only a positive resolved reading settles the run as
+// AwaitingReview with the source's already-addressed result carrying the
+// bounded evidence. No resolver, an unparseable PR identity, a failed
+// read, or an unresolved reading fails closed to the recoverable
+// BlockedExternal wait, which keeps the item re-offerable under the
+// queue's bounded cooldown without claiming a push.
+func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
+	wait := func() (ctrl.Result, error) {
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseBlockedExternal, pr, terminalLifecycleIntent{
+			error:      "no changes pushed; queued feedback resolution is not verified",
+			diagnostic: buildTerminalDiagnostic(r.clock(), nil, "", "", "", false, nil, ""),
+		}, nil)
+	}
+	if r.PRFeedback == nil {
+		return wait()
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(pr))
+	if err != nil || number <= 0 {
+		return wait()
+	}
+	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA)
+	if err != nil {
+		log.FromContext(ctx).V(1).Info("no-change feedback evidence unavailable; failing closed to the recoverable wait",
+			"run", run.Name, "error", err.Error())
+		return wait()
+	}
+	if evidence.Verdict != PRFeedbackResolved {
+		return wait()
+	}
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
+		alreadyAddressed: true,
+		evidence:         evidence.Evidence,
+	}, nil)
 }
 
 // enrichTerminalPR best-effort refreshes the observed PR for a run that
@@ -2014,7 +2066,7 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 		}
 		// Persist report intent with the phase so retries can reproduce the same
 		// lifecycle without extending the CRD status schema.
-		r.setLifecycleReport(run, false, pendingLifecycleReason(intent), intent.error)
+		r.setLifecycleReport(run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent))
 	}
 	// Write the terminal phase first so the run stops holding lane capacity
 	// regardless of whether the source lifecycle report below succeeds. The
@@ -2046,6 +2098,9 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 // pendingLifecycleReason stores retry intent in the standard condition reason;
 // its message preserves a coordinator explanation across report retries.
 func pendingLifecycleReason(intent terminalLifecycleIntent) string {
+	if intent.alreadyAddressed {
+		return lifecycleReportPendingAlreadyAddressedReason
+	}
 	if intent.ciFailure {
 		return lifecycleReportPendingExternalVerificationFailureReason
 	}
@@ -2058,10 +2113,23 @@ func pendingLifecycleReason(intent terminalLifecycleIntent) string {
 	return lifecycleReportPendingReason
 }
 
+// pendingLifecycleMessage is the condition message that reproduces a
+// pending report: the bounded evidence for an already-addressed
+// settlement, the report error otherwise.
+func pendingLifecycleMessage(intent terminalLifecycleIntent) string {
+	if intent.alreadyAddressed {
+		return intent.evidence
+	}
+	return intent.error
+}
+
 func pendingLifecycleIntent(run *courierv1alpha1.CoderRun) terminalLifecycleIntent {
 	cond := apimeta.FindStatusCondition(run.Status.Conditions, lifecycleReportedCondition)
 	if cond == nil || cond.Status != metav1.ConditionFalse {
 		return terminalLifecycleIntent{}
+	}
+	if cond.Reason == lifecycleReportPendingAlreadyAddressedReason {
+		return terminalLifecycleIntent{alreadyAddressed: true, evidence: cond.Message}
 	}
 	return terminalLifecycleIntent{
 		skipPRFixQueueMark: cond.Reason == lifecycleReportPendingBlockedReportParksPRFixReason,
@@ -2113,7 +2181,7 @@ func (r *CoderRunReconciler) publishTerminalLifecycle(ctx context.Context, run *
 	case errors.Is(err, source.ErrUnsupportedOutcome):
 		log.FromContext(ctx).Info("source does not support terminal lifecycle outcome; awaiting explicit retry",
 			"run", run.Name, "phase", phase, "error", err.Error())
-		return ctrl.Result{}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), intent.error, retryToken, lifecycleReportUnsupportedOutcomeReason)
+		return ctrl.Result{}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent), retryToken, lifecycleReportUnsupportedOutcomeReason)
 	case errors.Is(err, source.ErrPermanentRefusal):
 		// The source refused the report for a durable reason — a closed
 		// target or a worker identity that no longer owns the work — and
@@ -2132,13 +2200,13 @@ func (r *CoderRunReconciler) publishTerminalLifecycle(ctx context.Context, run *
 		if retryToken == "" && lifecycleReportUnsupported(run) && lifecycleReportRetryRequested(run) {
 			retryToken = run.Annotations[retryLifecycleReportAnnotation]
 		}
-		return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), intent.error, retryToken, lifecycleReportRetryableReason)
+		return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent), retryToken, lifecycleReportRetryableReason)
 	}
 }
 
 func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem, phase courierv1alpha1.Phase, intent terminalLifecycleIntent) error {
 	state := stateForTerminalPhase(phase, run.Spec.Mode, intent)
-	legacyNoChange := phase == courierv1alpha1.PhaseAwaitingReview && run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR
+	legacyNoChange := phase == courierv1alpha1.PhaseAwaitingReview && run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR && !intent.alreadyAddressed
 	if legacyNoChange {
 		state = source.StateInProgress
 	}
@@ -2162,8 +2230,13 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 		startedAt = &t
 	}
 	lifecycle := lifecycleForPhase(phase, run.Spec.Mode, state, run.Status.PR, startedAt, intent)
-	// Fail closed for retained AwaitingReview runs written before the
-	// no-change verification gate: replay must not certify unresolved feedback.
+	if intent.alreadyAddressed {
+		lifecycle.Result = source.ResultAlreadyAddressed
+		lifecycle.Evidence = intent.evidence
+	}
+	// Fail closed for retained pre-migration AwaitingReview no-change reports
+	// that carry no evidence-verified settlement: replay must not certify
+	// unresolved feedback.
 	if legacyNoChange {
 		lifecycle.Result = source.ResultBlockedExternal
 		lifecycle.Error = "no changes pushed; queued feedback resolution is not verified"
