@@ -15,10 +15,11 @@ import (
 
 // The evidence-gated no-change settlement (#1025): a declared no-change on an
 // open, green fix-pr pull request settles AwaitingReview with the source's
-// already-addressed result only on a positive resolved forge reading; every
-// other reading — no resolver, a failed read, unresolved feedback, or a
-// reading that establishes no decision — fails closed to the recoverable
-// BlockedExternal wait.
+// already-addressed result only on a positive resolved forge reading. A reading
+// that could not be taken (no resolver or a failed read) fails closed to the
+// recoverable BlockedExternal wait; a definite reading that is not a positive
+// resolution (unresolved feedback, or a reading that establishes no decision)
+// parks for an operator via NeedsHuman so unchanged evidence is never replayed.
 func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 2 review(s) observed"
 	tests := []struct {
@@ -43,22 +44,22 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 			wantEvidence: evidence,
 		},
 		{
-			name: "unresolved reading fails closed",
+			name: "unresolved reading parks for an operator",
 			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{Verdict: PRFeedbackUnresolved, Evidence: "forge list-reviews: 1 reviewer(s) hold a changes-requested decision on head abc; 1 review(s) observed"}, nil
 			}),
-			wantPhase:  courierv1alpha1.PhaseBlockedExternal,
-			wantResult: source.ResultBlockedExternal,
-			wantState:  source.StateInProgress,
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
 		},
 		{
-			name: "unknown reading fails closed",
+			name: "unknown reading parks for an operator",
 			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{Verdict: PRFeedbackUnknown, Evidence: "forge list-reviews: no review decision on head abc; 1 review(s) observed; only an approved review decision settles resolution"}, nil
 			}),
-			wantPhase:  courierv1alpha1.PhaseBlockedExternal,
-			wantResult: source.ResultBlockedExternal,
-			wantState:  source.StateInProgress,
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
 		},
 		{
 			name: "failed read fails closed",
@@ -128,12 +129,12 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 	}
 }
 
-// A re-offered attempt against unchanged feedback evidence must never drift
-// into settlement: the queue handing the same work back after the recoverable
-// wait presents the same reading, and comment-only evidence — a fresh review
-// comment or human request without a push — keeps failing closed exactly as
-// the first attempt did (#1025).
-func TestDeclaredNoChangeReofferOnUnchangedEvidenceStillWaits(t *testing.T) {
+// A re-presented attempt against unchanged feedback evidence must never drift
+// into settlement: comment-only evidence — a fresh review comment or human
+// request without a push — parks for an operator on every attempt exactly as
+// the first did, never a recoverable re-offer and never an already-addressed
+// claim (#1025).
+func TestDeclaredNoChangeReofferOnUnchangedEvidenceParksForOperator(t *testing.T) {
 	item := &admissionSource{}
 	reads := 0
 	reconciler := func(runName string) *CoderRunReconciler {
@@ -167,8 +168,8 @@ func TestDeclaredNoChangeReofferOnUnchangedEvidenceStillWaits(t *testing.T) {
 		t.Fatalf("reports = %#v, want one wait report per attempt", item.reports)
 	}
 	for _, report := range item.reports {
-		if report.Result != source.ResultBlockedExternal {
-			t.Fatalf("report result = %q, want the recoverable wait, never %q", report.Result, source.ResultAlreadyAddressed)
+		if report.Result != source.ResultBlocked {
+			t.Fatalf("report result = %q, want the operator park, never %q", report.Result, source.ResultAlreadyAddressed)
 		}
 	}
 }

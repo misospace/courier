@@ -236,6 +236,13 @@ type Review struct {
 	// SubmittedAt is when the forge reports the review was submitted; it
 	// orders one reviewer's decisions and never decides one by itself.
 	SubmittedAt string
+	// Commit is the commit identity the forge reports the review was
+	// submitted against, when it reports one. It correlates an approving
+	// decision to a specific head so a settlement can require the approval to
+	// cover the observed head; a missing value means the correlation cannot be
+	// established. It never retires a changes-requested decision: a different
+	// commit is not proof a review request was addressed.
+	Commit string
 }
 
 // Comment is a provider-neutral comment on a pull request or work item.

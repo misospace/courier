@@ -7,152 +7,209 @@ import (
 	"github.com/misospace/courier/internal/forge"
 )
 
+const testHead = "cafe1234"
+
 func TestClassifyPRFeedback(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		reviews []forge.Review
-		headSHA string
-		want    PRFeedbackVerdict
+		name           string
+		reviews        []forge.Review
+		issueComments  []forge.Comment
+		reviewComments []forge.Comment
+		headSHA        string
+		want           PRFeedbackVerdict
 	}{
 		{
 			name:    "no reviews is unknown",
 			reviews: nil,
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnknown,
 		},
 		{
 			name: "commented review is unknown",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "COMMENTED", SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "octocat", State: "COMMENTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnknown,
 		},
 		{
-			name: "human approval is resolved",
+			name: "human approval on the observed head is resolved",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackResolved,
+		},
+		{
+			name: "human approval on an older commit is unknown",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: "olderhead"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name: "human approval with no reported commit is unknown",
 			reviews: []forge.Review{
 				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z"},
 			},
-			headSHA: "cafe1234",
-			want:    PRFeedbackResolved,
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
 		},
 		{
 			name: "bot approval is unknown",
 			reviews: []forge.Review{
-				{Author: "review-bot[bot]", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "review-bot[bot]", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnknown,
 		},
 		{
 			name: "anonymous approval is unknown",
 			reviews: []forge.Review{
-				{Author: "", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnknown,
 		},
 		{
 			name: "changes requested is unresolved",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnresolved,
 		},
 		{
 			name: "changes requested among approvals is unresolved",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z"},
-				{Author: "maintainer", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-04T04:05:06Z"},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "maintainer", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-04T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnresolved,
 		},
 		{
 			name: "changes requested later than an approval is unresolved",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z"},
-				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-05T04:05:06Z"},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnresolved,
 		},
 		{
 			name: "approval later than changes requested is resolved",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z"},
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-05T04:05:06Z"},
+				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: "olderhead"},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackResolved,
+		},
+		{
+			// A fresh human comment after the approval is unaddressed feedback
+			// and never settles the head.
+			name: "human comment after approval is unknown",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+			},
+			issueComments: []forge.Comment{
+				{Author: "maintainer", CreatedAt: "2026-02-05T04:05:06Z"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name: "human inline comment after approval is unknown",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+			},
+			reviewComments: []forge.Comment{
+				{Author: "maintainer", CreatedAt: "2026-02-05T04:05:06Z"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
 		},
 		{
 			name: "comment later than changes requested keeps it unresolved",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z"},
-				{Author: "octocat", State: "COMMENTED", SubmittedAt: "2026-02-05T04:05:06Z"},
+				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "COMMENTED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnresolved,
 		},
 		{
-			name: "comment later than approval keeps it resolved",
+			name: "human comment before approval is resolved",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z"},
-				{Author: "octocat", State: "COMMENTED", SubmittedAt: "2026-02-05T04:05:06Z"},
+				{Author: "octocat", State: "COMMENTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: "olderhead"},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
+			want:    PRFeedbackResolved,
+		},
+		{
+			// A bot cannot re-open a human's accepted head; only a human change
+			// request blocks or a human comment counts as newer feedback.
+			name: "bot comment after approval is resolved",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+			},
+			issueComments: []forge.Comment{
+				{Author: "review-bot[bot]", CreatedAt: "2026-02-09T04:05:06Z"},
+			},
+			headSHA: testHead,
 			want:    PRFeedbackResolved,
 		},
 		{
 			name: "dismissed changes request is unknown",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "DISMISSED", SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "octocat", State: "DISMISSED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnknown,
 		},
 		{
 			name: "pending review is unknown",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "PENDING", SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "octocat", State: "PENDING", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnknown,
 		},
 		{
 			name: "unrecognized review state is unknown",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "REVIEW_REQUIRED", SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "octocat", State: "REVIEW_REQUIRED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnknown,
 		},
 		{
 			name: "decisions the forge does not order are unknown",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z"},
-				{Author: "octocat", State: "APPROVED", SubmittedAt: ""},
+				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnknown,
 		},
 		{
 			name: "equal timestamps resolve by listing order",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z"},
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: "olderhead"},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackResolved,
 		},
 		{
 			name: "states are matched case-insensitively",
 			reviews: []forge.Review{
-				{Author: "octocat", State: " changes_requested ", SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "octocat", State: " changes_requested ", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
-			headSHA: "cafe1234",
+			headSHA: testHead,
 			want:    PRFeedbackUnresolved,
 		},
 		{
@@ -165,7 +222,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			verdict, evidence := ClassifyPRFeedback(tc.reviews, tc.headSHA)
+			verdict, evidence := ClassifyPRFeedback(tc.reviews, tc.issueComments, tc.reviewComments, tc.headSHA)
 			if verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", verdict, tc.want)
 			}
@@ -191,21 +248,21 @@ func TestClassifyPRFeedbackBodiesNeverDecide(t *testing.T) {
 		{
 			name: "hostile body on a comment stays unknown",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "COMMENTED", Body: hostile, SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "octocat", State: "COMMENTED", Body: hostile, SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
 			want: PRFeedbackUnknown,
 		},
 		{
 			name: "hostile body cannot retire a changes request",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "CHANGES_REQUESTED", Body: hostile, SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "octocat", State: "CHANGES_REQUESTED", Body: hostile, SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 			},
 			want: PRFeedbackUnresolved,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			verdict, _ := ClassifyPRFeedback(tc.reviews, "cafe1234")
+			verdict, _ := ClassifyPRFeedback(tc.reviews, nil, nil, testHead)
 			if verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", verdict, tc.want)
 			}

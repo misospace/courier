@@ -13,12 +13,13 @@ import (
 )
 
 // The observer's PR feedback read (#1025): the review state of one pull
-// request head is classified through the registry-selected forge capability,
-// reviews only. The reading must be complete and current: a listing that hit
-// the page cap or a head that moved past the observed head is an error, and
-// every incomplete read — invalid input, unsupported capability, or failed
-// listing — surfaces as an error so the caller fails closed instead of
-// inferring a verdict.
+// request head is classified through the registry-selected forge capability
+// from the review listing plus the conversation and inline-comment listings,
+// so a fresh inline or conversation comment cannot be suppressed as resolved.
+// The reading must be complete and current: a listing that hit the page cap or
+// a head that moved past the observed head is an error, and every incomplete
+// read — invalid input, unsupported capability, or failed listing — surfaces as
+// an error so the caller fails closed instead of inferring a verdict.
 
 const feedbackHead = "cafe1234cafe1234cafe1234cafe1234cafe1234"
 
@@ -45,7 +46,18 @@ func feedbackPullResponse(headSHA string) string {
 	return `{"number":7,"state":"open","head":{"sha":"` + headSHA + `","ref":"agent/run","repo":{"full_name":"acme/widgets"}},"base":{"repo":{"full_name":"acme/widgets"},"ref":"main"}}`
 }
 
-// feedbackObserver serves one reviews body and one pull request head.
+// feedbackComment renders one conversation or inline comment from GitHub.
+func feedbackComment(id int, author, createdAt string) map[string]any {
+	return map[string]any{
+		"id":         id,
+		"body":       "feedback body",
+		"created_at": createdAt,
+		"user":       map[string]string{"login": author},
+	}
+}
+
+// feedbackObserver serves one reviews body, the pull request head, and empty
+// conversation and inline-comment listings.
 func feedbackObserver(t *testing.T, reviews string, headSHA string) (Observer, *httptest.Server) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -53,10 +65,13 @@ func feedbackObserver(t *testing.T, reviews string, headSHA string) (Observer, *
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
 			fmt.Fprint(w, reviews)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/issues/7/comments",
+			r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/comments":
+			fmt.Fprint(w, `[]`)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7":
 			fmt.Fprint(w, feedbackPullResponse(headSHA))
 		default:
-			t.Errorf("unexpected request %s %s: PRFeedback reads reviews and the pull request head only", r.Method, r.URL.Path)
+			t.Errorf("unexpected request %s %s: PRFeedback reads reviews, the pull request head, and both comment listings", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
@@ -99,6 +114,69 @@ func TestObserverPRFeedbackHumanApprovalIsResolved(t *testing.T) {
 // hands out; the reading must report unknown, never settle as resolved.
 func TestObserverPRFeedbackFreshCommentWithoutDecisionIsUnknown(t *testing.T) {
 	observer, server := feedbackObserver(t, feedbackReviews([2]string{"COMMENTED", "octocat"}), feedbackHead)
+	defer server.Close()
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+	if err != nil {
+		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+	}
+	if evidence.Verdict != controller.PRFeedbackUnknown {
+		t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackUnknown)
+	}
+}
+
+// feedbackCommentsObserver serves an approval on the observed head plus the
+// supplied conversation and inline-comment listings.
+func feedbackCommentsObserver(t *testing.T, issueComments, reviewComments string) (Observer, *httptest.Server) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
+			fmt.Fprint(w, feedbackReviews([2]string{"APPROVED", "maintainer"}))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/issues/7/comments":
+			fmt.Fprint(w, issueComments)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/comments":
+			fmt.Fprint(w, reviewComments)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7":
+			fmt.Fprint(w, feedbackPullResponse(feedbackHead))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	client, err := NewClient(server.URL, "token")
+	if err != nil {
+		server.Close()
+		t.Fatalf("build client: %v", err)
+	}
+	return Observer{Client: client}, server
+}
+
+// A human conversation comment newer than the head approval is unaddressed
+// feedback the review listing alone would miss; the reading stays unknown.
+func TestObserverPRFeedbackNewerConversationCommentIsUnknown(t *testing.T) {
+	comment, err := json.Marshal([]map[string]any{feedbackComment(1, "octocat", "2026-02-05T04:05:06Z")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer, server := feedbackCommentsObserver(t, string(comment), `[]`)
+	defer server.Close()
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+	if err != nil {
+		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+	}
+	if evidence.Verdict != controller.PRFeedbackUnknown {
+		t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackUnknown)
+	}
+}
+
+// A human inline comment newer than the head approval likewise stays unknown.
+func TestObserverPRFeedbackNewerInlineCommentIsUnknown(t *testing.T) {
+	comment, err := json.Marshal([]map[string]any{feedbackComment(1, "octocat", "2026-02-05T04:05:06Z")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer, server := feedbackCommentsObserver(t, `[]`, string(comment))
 	defer server.Close()
 	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
@@ -165,6 +243,55 @@ func TestObserverPRFeedbackCappedListingFailsClosed(t *testing.T) {
 	}
 	if evidence.Verdict != "" || evidence.Evidence != "" {
 		t.Fatalf("PRFeedback() = %#v, want no verdict on a capped listing", evidence)
+	}
+}
+
+// A capped conversation or inline-comment listing hides every comment beyond
+// the cap, so a newer human reply could be unseen; the reading must error
+// instead of certifying resolution from a partial view.
+func TestObserverPRFeedbackCappedCommentListingFailsClosed(t *testing.T) {
+	fullPage := func() string {
+		entries := make([]map[string]any, 0, 100)
+		for i := 0; i < 100; i++ {
+			entries = append(entries, feedbackComment(i, "reviewer", "2026-02-01T04:05:06Z"))
+		}
+		out, err := json.Marshal(entries)
+		if err != nil {
+			panic(err)
+		}
+		return string(out)
+	}
+	for _, path := range []string{
+		"/repos/acme/widgets/issues/7/comments",
+		"/repos/acme/widgets/pulls/7/comments",
+	} {
+		t.Run(path, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/repos/acme/widgets/pulls/7/reviews":
+					fmt.Fprint(w, feedbackReviews([2]string{"APPROVED", "maintainer"}))
+				case "/repos/acme/widgets/pulls/7":
+					fmt.Fprint(w, feedbackPullResponse(feedbackHead))
+				case path:
+					fmt.Fprint(w, fullPage())
+				default:
+					fmt.Fprint(w, `[]`)
+				}
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, "token")
+			if err != nil {
+				t.Fatalf("build client: %v", err)
+			}
+			evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+			if err == nil {
+				t.Fatal("PRFeedback() error = nil, want a capped comment listing to fail closed")
+			}
+			if evidence.Verdict != "" || evidence.Evidence != "" {
+				t.Fatalf("PRFeedback() = %#v, want no verdict on a capped comment listing", evidence)
+			}
+		})
 	}
 }
 

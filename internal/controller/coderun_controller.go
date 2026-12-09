@@ -1960,10 +1960,19 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 // the configured forge capability reads the review state of the observed
 // head, and only a positive resolved reading settles the run as
 // AwaitingReview with the source's already-addressed result carrying the
-// bounded evidence. No resolver, an unparseable PR identity, a failed
-// read, or an unresolved reading fails closed to the recoverable
-// BlockedExternal wait, which keeps the item re-offerable under the
-// queue's bounded cooldown without claiming a push.
+// bounded evidence.
+//
+// The three non-settling outcomes are kept distinct so an unchanged run
+// never silently replays:
+//   - a reading that could not be taken (no resolver, an unparseable PR
+//     identity, or a failed or incomplete read) is a recoverable
+//     BlockedExternal wait, re-offered under the queue's bounded cooldown;
+//   - a definite reading that is not a positive resolution (a standing
+//     changes-requested decision, or an unknown state such as comment-only
+//     feedback or an approval pinned to another commit) is parked for an
+//     operator via NeedsHuman, so the same evidence cannot be re-offered
+//     repeatedly and consume worker capacity without new evidence or a human
+//     decision.
 func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
 	wait := func() (ctrl.Result, error) {
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseBlockedExternal, pr, terminalLifecycleIntent{
@@ -1984,14 +1993,19 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 			"run", run.Name, "error", err.Error())
 		return wait()
 	}
-	if evidence.Verdict != PRFeedbackResolved {
-		log.FromContext(ctx).V(1).Info("no-change feedback reading is not a positive resolution; failing closed to the recoverable wait",
-			"run", run.Name, "verdict", string(evidence.Verdict))
-		return wait()
+	if evidence.Verdict == PRFeedbackResolved {
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
+			alreadyAddressed: true,
+			evidence:         evidence.Evidence,
+		}, nil)
 	}
-	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
-		alreadyAddressed: true,
-		evidence:         evidence.Evidence,
+	// A definite reading that is not a positive resolution is not a transient:
+	// re-offering the same unchanged evidence would replay the no-change attempt
+	// against worker capacity forever. Park for an explicit operator decision.
+	log.FromContext(ctx).V(1).Info("no-change feedback reading is not a positive resolution; parking for an operator decision",
+		"run", run.Name, "verdict", string(evidence.Verdict))
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+		error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
 	}, nil)
 }
 

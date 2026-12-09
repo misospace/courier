@@ -304,6 +304,7 @@ func (p *Provider) ListReviewsComplete(ctx context.Context, ref forge.PullReques
 			State:       review.State,
 			Body:        review.Body,
 			SubmittedAt: review.SubmittedAt,
+			Commit:      review.CommitID,
 		})
 	}
 	return out, complete, nil
@@ -336,6 +337,67 @@ func (p *Provider) ListComments(ctx context.Context, ref forge.PullRequestRef) (
 		})
 	}
 	return out, nil
+}
+
+// ListCommentsComplete additionally reports whether the bounded conversation
+// listing saw every page; false means the page cap was reached and comments
+// beyond it were never seen, so a consumer cannot rule out newer feedback.
+func (p *Provider) ListCommentsComplete(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, bool, error) {
+	owner, repo, err := splitRepository(ref.Repo)
+	if err != nil {
+		return nil, false, err
+	}
+	comments, complete, err := p.client.ListIssueCommentsComplete(ctx, owner, repo, ref.Number)
+	if err != nil {
+		return nil, false, boundaryError(err)
+	}
+	out := make([]forge.Comment, 0, len(comments))
+	for _, comment := range comments {
+		out = append(out, forge.Comment{
+			ID:        strconv.FormatInt(comment.ID, 10),
+			Author:    comment.User.Login,
+			Body:      comment.Body,
+			URL:       comment.HTMLURL,
+			CreatedAt: comment.CreatedAt,
+			UpdatedAt: comment.UpdatedAt,
+		})
+	}
+	return out, complete, nil
+}
+
+// ListReviewComments lists the inline diff comments on a pull request through
+// the pull-request review-comments endpoint, which is distinct from the
+// conversation and review listings. A reviewer's inline note carries no review
+// state, so a consumer that must see every reviewer signal reads this too.
+func (p *Provider) ListReviewComments(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, error) {
+	comments, _, err := p.ListReviewCommentsComplete(ctx, ref)
+	return comments, err
+}
+
+// ListReviewCommentsComplete additionally reports whether the bounded inline
+// listing saw every page; false means the page cap was reached and inline
+// comments beyond it were never seen.
+func (p *Provider) ListReviewCommentsComplete(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, bool, error) {
+	owner, repo, err := splitRepository(ref.Repo)
+	if err != nil {
+		return nil, false, err
+	}
+	comments, complete, err := p.client.ListPullRequestReviewCommentsComplete(ctx, owner, repo, ref.Number)
+	if err != nil {
+		return nil, false, boundaryError(err)
+	}
+	out := make([]forge.Comment, 0, len(comments))
+	for _, comment := range comments {
+		out = append(out, forge.Comment{
+			ID:        strconv.FormatInt(comment.ID, 10),
+			Author:    comment.User.Login,
+			Body:      comment.Body,
+			URL:       comment.HTMLURL,
+			CreatedAt: comment.CreatedAt,
+			UpdatedAt: comment.UpdatedAt,
+		})
+	}
+	return out, complete, nil
 }
 
 // ReadChecks lists the CI checks attached to the given head commit.

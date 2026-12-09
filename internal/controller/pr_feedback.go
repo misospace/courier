@@ -26,18 +26,22 @@ const (
 	// not proof a human request was addressed.
 	PRFeedbackUnresolved PRFeedbackVerdict = "unresolved"
 	// PRFeedbackResolved means the review state positively records human
-	// review acceptance on the observed head: at least one reviewer's
-	// current decision is an approval attributable to a human, and no
-	// reviewer's current decision requests changes. Absence of a
-	// changes-requested review proves nothing on its own; only an accepted
-	// decision settles.
+	// review acceptance of the observed head: at least one reviewer's
+	// current decision is an approval attributable to a human and submitted
+	// against the observed head, no reviewer's current decision requests
+	// changes, and no human review or comment is more recent than that
+	// approval. Absence of a changes-requested review proves nothing on its
+	// own; an approval against another commit does not certify this head; only
+	// an accepted, head-correlated decision with no newer human feedback
+	// settles.
 	PRFeedbackResolved PRFeedbackVerdict = "resolved"
-	// PRFeedbackUnknown means the reading carries no established review
-	// decision — comment-only reviews, no reviews, an approval that cannot
-	// be attributed to a human reviewer, a review order the forge does not
-	// report, or review vocabulary the classifier does not recognize. It
-	// fails closed to the recoverable wait: uncertainty is never recorded
-	// as resolution.
+	// PRFeedbackUnknown means the reading carries no established, current
+	// review acceptance of the observed head — comment-only or decisionless,
+	// an approval not attributable to a human or not submitted against the
+	// observed head, human review or comment activity newer than the last head
+	// approval, a review order the forge does not report, or review vocabulary
+	// the classifier does not recognize. It fails closed to the recoverable
+	// wait: uncertainty is never recorded as resolution.
 	PRFeedbackUnknown PRFeedbackVerdict = "unknown"
 )
 
@@ -61,11 +65,11 @@ type PRFeedbackEvidence struct {
 //
 // An error means the evidence is incomplete and the caller must fail closed
 // to the recoverable wait rather than infer a verdict: an unsupported
-// capability, a failed read, a listing that hit its page cap (reviews
-// beyond the cap were never seen), or a head that is no longer current at
-// decision time (the reading would certify stale evidence). A verdict of
-// Unknown is a reading, not an error: the state was seen and decides
-// nothing.
+// capability, a failed read, a listing (review, conversation, or inline
+// comment) that hit its page cap (entries beyond the cap were never seen), or
+// a head that is no longer current at decision time (the reading would certify
+// stale evidence). A verdict of Unknown is a reading, not an error: the state
+// was seen and decides nothing.
 type PRFeedbackResolver interface {
 	PRFeedback(ctx context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error)
 }
@@ -85,35 +89,45 @@ const prFeedbackEvidenceMax = 500
 var prFeedbackRedactor = courierlog.NewRedactor()
 
 // reviewerDecision is one reviewer's current review decision: the latest
-// decision-state review the listing reports for that author.
+// decision-state review the listing reports for that author, with the commit
+// identity it was submitted against.
 type reviewerDecision struct {
-	state string
-	at    string
-	seq   int
+	state  string
+	at     string
+	seq    int
+	commit string
 }
 
 // ClassifyPRFeedback is the single classification rule a PRFeedbackResolver
-// applies to one complete review listing. Each reviewer's current decision
-// is their latest changes-requested or approved review; COMMENTED,
-// DISMISSED, and PENDING reviews never change a decision, matching GitHub's
-// own review-decision semantics. A listing's review commit identity does not
-// participate: a review pinned to another commit is not proven stale, and a
-// newer commit is not proof a request was addressed.
+// applies to one complete review listing plus the complete conversation and
+// inline-comment listings. Each reviewer's current decision is their latest
+// changes-requested or approved review; COMMENTED, DISMISSED, and PENDING
+// reviews never change a decision, matching GitHub's own review-decision
+// semantics. Only the structured review state, author identity, submission
+// order, review commit, and comment timestamps decide; review and comment
+// bodies never do.
 //
-//   - any reviewer whose current decision requests changes is unresolved;
-//   - otherwise a human approval with no outstanding change request is
-//     resolved — the positive review-state record that queued feedback was
-//     accepted without a push;
-//   - anything else — no decision, an approval attributable only to a
-//     forge bot or an anonymous author, reviews the forge does not order,
-//     or a review state outside the known vocabulary — is unknown.
+//   - any reviewer whose current decision requests changes is unresolved, on
+//     any commit — a review request is never retired by a different commit;
+//   - otherwise a human approval submitted against the observed head, with no
+//     reviewer holding a changes-requested decision and no human review or
+//     comment more recent than that approval, is resolved — the positive,
+//     current review-state record that queued feedback was accepted without a
+//     push;
+//   - anything else — no decision, an approval attributable only to a forge
+//     bot or anonymous author or pinned to another commit, human feedback
+//     newer than the last head approval, reviews the forge does not order, or
+//     a review state outside the known vocabulary — is unknown.
 //
-// Only the structured review state, author identity, and submission order
-// decide; review and comment bodies never do. The returned evidence is
+// A bot can hold a changes-requested decision that blocks a settlement, but it
+// can never grant one and its later commentary can never re-open a human's
+// accepted head: only human-authored review or comment activity newer than the
+// last head approval counts as unaddressed feedback. The returned evidence is
 // bounded and rendered only from trusted fields.
-func ClassifyPRFeedback(reviews []forge.Review, headSHA string) (PRFeedbackVerdict, string) {
+func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string) (PRFeedbackVerdict, string) {
 	headSHA = strings.TrimSpace(headSHA)
 	total := len(reviews)
+	comments := len(issueComments) + len(reviewComments)
 	decisions := map[string]reviewerDecision{}
 	var unrecognized, unordered bool
 	for i, review := range reviews {
@@ -130,9 +144,10 @@ func ClassifyPRFeedback(reviews []forge.Review, headSHA string) (PRFeedbackVerdi
 		}
 		author := strings.TrimSpace(review.Author)
 		at := strings.TrimSpace(review.SubmittedAt)
+		commit := strings.TrimSpace(review.Commit)
 		current, seen := decisions[author]
 		if !seen {
-			decisions[author] = reviewerDecision{state: state, at: at, seq: i}
+			decisions[author] = reviewerDecision{state: state, at: at, seq: i, commit: commit}
 			continue
 		}
 		if current.at == "" || at == "" {
@@ -142,10 +157,12 @@ func ClassifyPRFeedback(reviews []forge.Review, headSHA string) (PRFeedbackVerdi
 			continue
 		}
 		if at > current.at || (at == current.at && i > current.seq) {
-			decisions[author] = reviewerDecision{state: state, at: at, seq: i}
+			decisions[author] = reviewerDecision{state: state, at: at, seq: i, commit: commit}
 		}
 	}
-	blocking, approving, unattributed := 0, 0, 0
+	blocking := 0
+	headApprovals, otherCommit, unattributed := 0, 0, 0
+	latestHeadApproval := ""
 	for author, decision := range decisions {
 		switch decision.state {
 		case "changes_requested":
@@ -155,8 +172,22 @@ func ClassifyPRFeedback(reviews []forge.Review, headSHA string) (PRFeedbackVerdi
 			// author never stands in for it.
 			if author == "" || strings.HasSuffix(strings.ToLower(author), "[bot]") {
 				unattributed++
-			} else {
-				approving++
+				continue
+			}
+			if decision.at == "" {
+				unordered = true
+				continue
+			}
+			// A head-correlated approval is the only one that certifies this
+			// head; an approval pinned to another commit proves nothing about
+			// the observed head.
+			if headSHA == "" || !strings.EqualFold(decision.commit, headSHA) {
+				otherCommit++
+				continue
+			}
+			headApprovals++
+			if decision.at > latestHeadApproval {
+				latestHeadApproval = decision.at
 			}
 		}
 	}
@@ -169,34 +200,99 @@ func ClassifyPRFeedback(reviews []forge.Review, headSHA string) (PRFeedbackVerdi
 		if unrecognized {
 			reason = "unrecognized review state"
 		}
-		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, reason)
+		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, reason)
 	case blocking > 0:
-		return PRFeedbackUnresolved, prFeedbackEvidenceText(PRFeedbackUnresolved, headSHA, total, blocking, approving)
-	case approving == 0:
+		return PRFeedbackUnresolved, prFeedbackEvidenceText(PRFeedbackUnresolved, headSHA, total, comments, blocking, headApprovals)
+	case headApprovals == 0:
 		reason := "no review decision"
-		if unattributed > 0 {
+		switch {
+		case otherCommit > 0:
+			reason = "approval not on the observed head"
+		case unattributed > 0:
 			reason = "approval not attributable to a human reviewer"
-		} else if total == 0 {
+		case total == 0:
 			reason = "no reviews"
 		}
-		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, reason)
+		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, reason)
+	}
+	// A head-correlated human approval is the settlement candidate. Human
+	// review or comment activity newer than the last such approval is feedback
+	// that approval did not address, so the reading establishes no accepted
+	// resolution of the current head.
+	newer, timeMissing := hasNewerHumanFeedback(reviews, issueComments, reviewComments, latestHeadApproval)
+	switch {
+	case timeMissing:
+		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, "feedback time unreported")
+	case newer:
+		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, "human feedback after the last head approval")
 	default:
-		return PRFeedbackResolved, prFeedbackEvidenceText(PRFeedbackResolved, headSHA, total, blocking, approving)
+		return PRFeedbackResolved, prFeedbackEvidenceText(PRFeedbackResolved, headSHA, total, comments, blocking, headApprovals)
 	}
 }
 
-func prFeedbackEvidenceText(verdict PRFeedbackVerdict, headSHA string, total int, blocking int, approving int) string {
+// hasNewerHumanFeedback reports whether any human-authored review (approved,
+// changes-requested, or commented) or human comment is more recent than
+// newestApproval, and whether a human feedback signal carried no timestamp the
+// forge could order. Bot-authored activity is never counted: a bot cannot
+// grant or re-open a human review acceptance.
+func hasNewerHumanFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, newestApproval string) (newer, timeMissing bool) {
+	human := func(author string) bool {
+		trimmed := strings.TrimSpace(author)
+		return trimmed != "" && !strings.HasSuffix(strings.ToLower(trimmed), "[bot]")
+	}
+	noted := func(at string) {
+		at = strings.TrimSpace(at)
+		if at == "" {
+			timeMissing = true
+			return
+		}
+		if at > newestApproval {
+			newer = true
+		}
+	}
+	for _, review := range reviews {
+		switch strings.ToLower(strings.TrimSpace(review.State)) {
+		case "approved", "changes_requested", "commented":
+		default:
+			continue
+		}
+		if human(review.Author) {
+			noted(review.SubmittedAt)
+		}
+	}
+	for _, set := range [][]forge.Comment{issueComments, reviewComments} {
+		for _, comment := range set {
+			if !human(comment.Author) {
+				continue
+			}
+			published := strings.TrimSpace(comment.CreatedAt)
+			if updated := strings.TrimSpace(comment.UpdatedAt); updated > published {
+				published = updated
+			}
+			noted(published)
+		}
+	}
+	return newer, timeMissing
+}
+
+func prFeedbackEvidenceText(verdict PRFeedbackVerdict, headSHA string, total int, comments int, blocking int, approving int) string {
 	var text string
 	if verdict == PRFeedbackUnresolved {
 		text = fmt.Sprintf("forge list-reviews: %d reviewer(s) hold a changes-requested decision on head %s; %d review(s) observed", blocking, headSHA, total)
 	} else {
 		text = fmt.Sprintf("forge list-reviews: %d human approval(s) and no outstanding changes-requested decision on head %s; %d review(s) observed", approving, headSHA, total)
 	}
+	if comments > 0 {
+		text = fmt.Sprintf("%s; %d comment(s) observed", text, comments)
+	}
 	return boundPRFeedbackEvidence(prFeedbackRedactor.Redact(strings.TrimSpace(text)))
 }
 
-func prFeedbackEvidenceUnknownText(headSHA string, total int, reason string) string {
+func prFeedbackEvidenceUnknownText(headSHA string, total int, comments int, reason string) string {
 	text := fmt.Sprintf("forge list-reviews: %s on head %s; %d review(s) observed; only an approved review decision settles resolution", reason, headSHA, total)
+	if comments > 0 {
+		text = fmt.Sprintf("%s; %d comment(s) observed", text, comments)
+	}
 	return boundPRFeedbackEvidence(prFeedbackRedactor.Redact(text))
 }
 

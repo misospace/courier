@@ -282,12 +282,15 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 // PRFeedback reads the review state of one pull request through the configured
 // forge capability of the registration serving its base repository — never a
 // forge-specific CLI — and classifies the queued review feedback for headSHA.
-// Only the native review listing participates; comments are never read. The
-// reading must be complete and current to decide: a listing that hit its page
-// cap, or a pull request head that no longer equals the observed head, is an
-// error, so the caller fails closed rather than certifying stale or partial
-// evidence. Any other error — invalid input, an unsupported capability, or a
-// failed read — likewise means the evidence is incomplete.
+// The reading draws on the review listing, the conversation comments, and the
+// inline review comments, so newly actionable feedback that carries no review
+// decision (a fresh inline or conversation comment) is seen and cannot be
+// suppressed as resolved. Every listing must be complete and the head current
+// to decide: a listing that hit its page cap, or a pull request head that no
+// longer equals the observed head, is an error, so the caller fails closed
+// rather than certifying stale or partial evidence. Any other error — invalid
+// input, an unsupported capability, or a failed read — likewise means the
+// evidence is incomplete.
 func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string) (controller.PRFeedbackEvidence, error) {
 	if strings.TrimSpace(repo) == "" {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty repository")
@@ -318,7 +321,21 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	if current == "" || !strings.EqualFold(current, headSHA) {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: pull request %s#%d head moved from %s; the review reading is not current", repo, number, headSHA)
 	}
-	verdict, evidence := controller.ClassifyPRFeedback(reviews, headSHA)
+	issueComments, issueComplete, err := provider.ListCommentsComplete(ctx, ref)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	if !issueComplete {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: conversation-comment listing for %s#%d hit the %d-page cap; comments beyond it were never seen", repo, number, conversationListPageCap)
+	}
+	reviewComments, reviewComplete, err := provider.ListReviewCommentsComplete(ctx, ref)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	if !reviewComplete {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: inline-comment listing for %s#%d hit the %d-page cap; comments beyond it were never seen", repo, number, conversationListPageCap)
+	}
+	verdict, evidence := controller.ClassifyPRFeedback(reviews, issueComments, reviewComments, headSHA)
 	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
 }
 
