@@ -89,7 +89,7 @@ func TestNoChangeActualDispatchReportDoesNotAuthorizeFeedbackSettlement(t *testi
 // Dispatch's already-addressed path with the bounded evidence, no WAITING_EXTERNAL
 // mark, and the attempt fence still echoed.
 func TestNoChangeResolvedForgeEvidenceReachesAlreadyAddressedOnTheWire(t *testing.T) {
-	const evidence = "forge list-reviews: no changes-requested review on head unchanged-head; 0 review(s) observed; 0 changes-requested on older commits are stale"
+	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head unchanged-head; 1 review(s) observed"
 	var outcomes []string
 	var marks []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

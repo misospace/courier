@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,20 +14,51 @@ import (
 
 // The observer's PR feedback read (#1025): the review state of one pull
 // request head is classified through the registry-selected forge capability,
-// reviews only, and every incomplete read — invalid input, unsupported
-// capability, or failed listing — surfaces as an error so the caller fails
-// closed instead of inferring a verdict.
+// reviews only. The reading must be complete and current: a listing that hit
+// the page cap or a head that moved past the observed head is an error, and
+// every incomplete read — invalid input, unsupported capability, or failed
+// listing — surfaces as an error so the caller fails closed instead of
+// inferring a verdict.
 
-func feedbackObserverWithReviews(t *testing.T, reviews string) (Observer, *httptest.Server) {
+const feedbackHead = "cafe1234cafe1234cafe1234cafe1234cafe1234"
+
+func feedbackReviews(states ...[2]string) string {
+	reviews := make([]map[string]any, 0, len(states))
+	for i, entry := range states {
+		reviews = append(reviews, map[string]any{
+			"id":           i + 1,
+			"state":        entry[0],
+			"body":         "feedback body",
+			"submitted_at": fmt.Sprintf("2026-02-0%dT04:05:06Z", (i%9)+1),
+			"commit_id":    feedbackHead,
+			"user":         map[string]string{"login": entry[1]},
+		})
+	}
+	out, err := json.Marshal(reviews)
+	if err != nil {
+		panic(err)
+	}
+	return string(out)
+}
+
+func feedbackPullResponse(headSHA string) string {
+	return `{"number":7,"state":"open","head":{"sha":"` + headSHA + `","ref":"agent/run","repo":{"full_name":"acme/widgets"}},"base":{"repo":{"full_name":"acme/widgets"},"ref":"main"}}`
+}
+
+// feedbackObserver serves one reviews body and one pull request head.
+func feedbackObserver(t *testing.T, reviews string, headSHA string) (Observer, *httptest.Server) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/repos/acme/widgets/pulls/7/reviews" {
-			t.Errorf("unexpected request %s %s: PRFeedback reads reviews only", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, reviews)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
+			fmt.Fprint(w, reviews)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7":
+			fmt.Fprint(w, feedbackPullResponse(headSHA))
+		default:
+			t.Errorf("unexpected request %s %s: PRFeedback reads reviews and the pull request head only", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	client, err := NewClient(server.URL, "token")
 	if err != nil {
@@ -36,12 +68,10 @@ func feedbackObserverWithReviews(t *testing.T, reviews string) (Observer, *httpt
 	return Observer{Client: client}, server
 }
 
-func TestObserverPRFeedbackChangesRequestedOnHeadIsUnresolved(t *testing.T) {
-	const head = "cafe1234cafe1234cafe1234cafe1234cafe1234"
-	reviews := `[{"id":1,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","commit_id":"` + head + `","user":{"login":"octocat"}}]`
-	observer, server := feedbackObserverWithReviews(t, reviews)
+func TestObserverPRFeedbackChangesRequestedIsUnresolved(t *testing.T) {
+	observer, server := feedbackObserver(t, feedbackReviews([2]string{"CHANGES_REQUESTED", "octocat"}), feedbackHead)
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, head)
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
 		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 	}
@@ -53,45 +83,92 @@ func TestObserverPRFeedbackChangesRequestedOnHeadIsUnresolved(t *testing.T) {
 	}
 }
 
-func TestObserverPRFeedbackChangesRequestedOnlyOnOlderCommitIsResolved(t *testing.T) {
-	const head = "cafe1234cafe1234cafe1234cafe1234cafe1234"
-	const older = "beef1234beef1234beef1234beef1234beef1234"
-	reviews := `[{"id":1,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","commit_id":"` + older + `","user":{"login":"octocat"}},{"id":2,"state":"APPROVED","body":"lgtm","submitted_at":"2026-02-04T04:05:06Z","commit_id":"` + head + `","user":{"login":"approver"}}]`
-	observer, server := feedbackObserverWithReviews(t, reviews)
+func TestObserverPRFeedbackHumanApprovalIsResolved(t *testing.T) {
+	observer, server := feedbackObserver(t, feedbackReviews([2]string{"COMMENTED", "octocat"}, [2]string{"APPROVED", "maintainer"}), feedbackHead)
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, head)
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
 		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 	}
 	if evidence.Verdict != controller.PRFeedbackResolved {
 		t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackResolved)
 	}
-	if strings.TrimSpace(evidence.Evidence) == "" {
-		t.Fatal("Evidence is empty, want bounded non-empty text")
-	}
 }
 
-func TestObserverPRFeedbackChangesRequestedWithoutCommitFailsClosed(t *testing.T) {
-	const head = "cafe1234cafe1234cafe1234cafe1234cafe1234"
-	// A changes-requested review whose commit GitHub does not report cannot
-	// be proven stale, so the reading fails closed as unresolved.
-	reviews := `[{"id":1,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","user":{"login":"octocat"}}]`
-	observer, server := feedbackObserverWithReviews(t, reviews)
+// A fresh review comment with no decision is the exact trigger shape #1025
+// hands out; the reading must report unknown, never settle as resolved.
+func TestObserverPRFeedbackFreshCommentWithoutDecisionIsUnknown(t *testing.T) {
+	observer, server := feedbackObserver(t, feedbackReviews([2]string{"COMMENTED", "octocat"}), feedbackHead)
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, head)
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
 		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 	}
-	if evidence.Verdict != controller.PRFeedbackUnresolved {
-		t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackUnresolved)
+	if evidence.Verdict != controller.PRFeedbackUnknown {
+		t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackUnknown)
 	}
-	if strings.TrimSpace(evidence.Evidence) == "" {
-		t.Fatal("Evidence is empty, want bounded non-empty text")
+}
+
+// The head must still be current at decision time: a retry whose reviews were
+// read against a since-moved head cannot certify stale evidence.
+func TestObserverPRFeedbackHeadMovedFailsClosed(t *testing.T) {
+	observer, server := feedbackObserver(t, feedbackReviews([2]string{"APPROVED", "maintainer"}), "beef1234beef1234beef1234beef1234beef1234")
+	defer server.Close()
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+	if err == nil {
+		t.Fatal("PRFeedback() error = nil, want the moved head to fail closed")
+	}
+	if evidence.Verdict != "" || evidence.Evidence != "" {
+		t.Fatalf("PRFeedback() = %#v, want no verdict on a stale reading", evidence)
+	}
+}
+
+// GitHub returns success after the capped pages: a full-cap listing hides
+// every review beyond it, so the authoritative reading must error instead of
+// classifying the partial view.
+func TestObserverPRFeedbackCappedListingFailsClosed(t *testing.T) {
+	page := func(first int) string {
+		entries := make([]map[string]any, 0, 100)
+		for i := 0; i < 100; i++ {
+			entries = append(entries, map[string]any{
+				"id":           first + i,
+				"state":        "APPROVED",
+				"body":         "lgtm",
+				"submitted_at": "2026-02-03T04:05:06Z",
+				"commit_id":    feedbackHead,
+				"user":         map[string]string{"login": fmt.Sprintf("approver-%d", first+i)},
+			})
+		}
+		out, err := json.Marshal(entries)
+		if err != nil {
+			panic(err)
+		}
+		return string(out)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/acme/widgets/pulls/7/reviews" {
+			fmt.Fprint(w, page(0))
+			return
+		}
+		t.Errorf("unexpected request %s %s: a capped listing must fail before the head read", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "token")
+	if err != nil {
+		t.Fatalf("build client: %v", err)
+	}
+	evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+	if err == nil {
+		t.Fatal("PRFeedback() error = nil, want the capped listing to fail closed")
+	}
+	if evidence.Verdict != "" || evidence.Evidence != "" {
+		t.Fatalf("PRFeedback() = %#v, want no verdict on a capped listing", evidence)
 	}
 }
 
 func TestObserverPRFeedbackReadErrorFailsClosed(t *testing.T) {
-	const head = "cafe1234cafe1234cafe1234cafe1234cafe1234"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		fmt.Fprint(w, `{"message":"boom"}`)
@@ -101,7 +178,7 @@ func TestObserverPRFeedbackReadErrorFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build client: %v", err)
 	}
-	evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, head)
+	evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err == nil {
 		t.Fatal("PRFeedback() error = nil, want the failed read to surface")
 	}
@@ -111,8 +188,7 @@ func TestObserverPRFeedbackReadErrorFailsClosed(t *testing.T) {
 }
 
 func TestObserverPRFeedbackInvalidInputsError(t *testing.T) {
-	const head = "cafe1234cafe1234cafe1234cafe1234cafe1234"
-	observer, server := feedbackObserverWithReviews(t, `[]`)
+	observer, server := feedbackObserver(t, `[]`, feedbackHead)
 	defer server.Close()
 	for _, tc := range []struct {
 		name    string
@@ -120,10 +196,10 @@ func TestObserverPRFeedbackInvalidInputsError(t *testing.T) {
 		number  int
 		headSHA string
 	}{
-		{"empty repo", "", 7, head},
-		{"whitespace repo", "   ", 7, head},
-		{"zero number", "acme/widgets", 0, head},
-		{"negative number", "acme/widgets", -1, head},
+		{"empty repo", "", 7, feedbackHead},
+		{"whitespace repo", "   ", 7, feedbackHead},
+		{"zero number", "acme/widgets", 0, feedbackHead},
+		{"negative number", "acme/widgets", -1, feedbackHead},
 		{"empty head", "acme/widgets", 7, ""},
 		{"whitespace head", "acme/widgets", 7, "   "},
 	} {

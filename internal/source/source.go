@@ -151,11 +151,13 @@ const (
 	// ResultHandedOff means the PR was published but external verification did not pass; the source must not treat it as ready or blocked, and its independent PR-repair mechanism takes over using the carried PR identity.
 	ResultHandedOff Result = "handed-off"
 	// ResultAlreadyAddressed marks a fix-pr attempt whose declared no-change was
-	// verified against authoritative forge review state: no changes-requested
-	// review remains on the observed head, so the queued feedback is resolved
-	// without a push (#1025). It settles the work item through the source's
-	// already-addressed path with bounded evidence (Lifecycle.Evidence); it is
-	// never published from a bare declaration.
+	// verified against authoritative forge review state: a complete reading of
+	// the still-current head carries a human-approved review decision with no
+	// outstanding changes-requested decision, so the queued feedback is accepted
+	// resolved without a push (#1025). Absence of a change request alone never
+	// settles. It settles the work item through the source's already-addressed
+	// path with bounded evidence (Lifecycle.Evidence); it is never published
+	// from a bare declaration.
 	ResultAlreadyAddressed Result = "already-addressed"
 	// ResultNoChange is retained for enum compatibility, not settlement
 	// authority. A no-change assertion and green CI cannot prove queued review

@@ -312,10 +312,7 @@ type PullRequestReview struct {
 	HTMLURL     string `json:"html_url"`
 	State       string `json:"state"`
 	SubmittedAt string `json:"submitted_at"`
-	// CommitID is the commit the review was submitted against; GitHub
-	// reports it as commit_id, and it may be empty.
-	CommitID string `json:"commit_id"`
-	User     struct {
+	User        struct {
 		Login string `json:"login"`
 	} `json:"user"`
 }
@@ -525,22 +522,33 @@ func (c *Client) ListIssueComments(ctx context.Context, owner, repo string, numb
 
 // ListPullRequestReviews lists the native reviews on a pull request,
 // paginating up to conversationListPageCap pages. The managed review body
-// lives in this listing.
+// lives in this listing. A capped listing is returned as-is: a consumer
+// looking for one managed body treats absence from the listed pages exactly
+// as absence. Consumers that must not read a capped listing as complete use
+// ListPullRequestReviewsComplete.
 func (c *Client) ListPullRequestReviews(ctx context.Context, owner, repo string, number int) ([]PullRequestReview, error) {
+	reviews, _, err := c.ListPullRequestReviewsComplete(ctx, owner, repo, number)
+	return reviews, err
+}
+
+// ListPullRequestReviewsComplete additionally reports whether the bounded
+// listing saw every page: false means the page cap was reached with a full
+// final page, so reviews beyond the cap were never listed.
+func (c *Client) ListPullRequestReviewsComplete(ctx context.Context, owner, repo string, number int) ([]PullRequestReview, bool, error) {
 	endpoint := repoEndpoint(owner, repo, "pulls", strconv.Itoa(number), "reviews")
 	var out []PullRequestReview
 	for page := 1; page <= conversationListPageCap; page++ {
 		var current []PullRequestReview
 		err := c.doJSONQuery(ctx, http.MethodGet, endpoint, pageQuery(page), nil, &current)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out = append(out, current...)
 		if len(current) < 100 {
-			return out, nil
+			return out, true, nil
 		}
 	}
-	return out, nil
+	return out, false, nil
 }
 
 // GetPullRequest reads the current pull request from GitHub.

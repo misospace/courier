@@ -281,11 +281,13 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 
 // PRFeedback reads the review state of one pull request through the configured
 // forge capability of the registration serving its base repository — never a
-// forge-specific CLI — and classifies whether queued review feedback is
-// unresolved on headSHA. Only the native review listing participates; comments
-// are never read. An error — an invalid input, an unsupported capability, or a
-// failed read — means the evidence is incomplete, so the caller fails closed
-// rather than inferring a verdict.
+// forge-specific CLI — and classifies the queued review feedback for headSHA.
+// Only the native review listing participates; comments are never read. The
+// reading must be complete and current to decide: a listing that hit its page
+// cap, or a pull request head that no longer equals the observed head, is an
+// error, so the caller fails closed rather than certifying stale or partial
+// evidence. Any other error — invalid input, an unsupported capability, or a
+// failed read — likewise means the evidence is incomplete.
 func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string) (controller.PRFeedbackEvidence, error) {
 	if strings.TrimSpace(repo) == "" {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty repository")
@@ -300,9 +302,21 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	if err != nil {
 		return controller.PRFeedbackEvidence{}, err
 	}
-	reviews, err := provider.ListReviews(ctx, forge.PullRequestRef{Repo: repo, Number: number})
+	ref := forge.PullRequestRef{Repo: repo, Number: number}
+	reviews, complete, err := provider.ListReviewsComplete(ctx, ref)
 	if err != nil {
 		return controller.PRFeedbackEvidence{}, err
+	}
+	if !complete {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: review listing for %s#%d hit the %d-page cap; reviews beyond it were never seen", repo, number, conversationListPageCap)
+	}
+	pull, err := provider.ReadPullRequest(ctx, ref)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	current := strings.TrimSpace(pull.HeadSHA)
+	if current == "" || !strings.EqualFold(current, headSHA) {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: pull request %s#%d head moved from %s; the review reading is not current", repo, number, headSHA)
 	}
 	verdict, evidence := controller.ClassifyPRFeedback(reviews, headSHA)
 	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil

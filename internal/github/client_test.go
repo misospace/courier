@@ -1420,41 +1420,64 @@ func TestListPullRequestReviews(t *testing.T) {
 	})
 }
 
-func TestListPullRequestReviewsParsesCommitID(t *testing.T) {
-	t.Run("commit_id parses into CommitID", func(t *testing.T) {
+func TestListPullRequestReviewsCompleteReportsCapping(t *testing.T) {
+	reviewPage := func(first int) string {
+		entries := make([]map[string]any, 0, 100)
+		for i := 0; i < 100; i++ {
+			entries = append(entries, map[string]any{
+				"id":           first + i,
+				"state":        "APPROVED",
+				"body":         "lgtm",
+				"submitted_at": "2026-02-03T04:05:06Z",
+				"user":         map[string]string{"login": fmt.Sprintf("approver-%d", first+i)},
+			})
+		}
+		out, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	t.Run("a final short page is a complete listing", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `[{"id":101,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","commit_id":"cafe1234cafe1234cafe1234cafe1234cafe1234","user":{"login":"octocat"}}]`)
+			if r.URL.Query().Get("page") == "1" {
+				_, _ = io.WriteString(w, `[{"id":101,"state":"APPROVED","body":"lgtm","submitted_at":"2026-02-03T04:05:06Z","user":{"login":"octocat"}}]`)
+				return
+			}
+			_, _ = io.WriteString(w, `[]`)
 		}))
 		defer server.Close()
 		client, err := NewClient(server.URL, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		reviews, err := client.ListPullRequestReviews(context.Background(), "acme", "demo", 7)
-		if err != nil || len(reviews) != 1 {
-			t.Fatalf("reviews = %d, %v; want one review", len(reviews), err)
-		}
-		if reviews[0].CommitID != "cafe1234cafe1234cafe1234cafe1234cafe1234" {
-			t.Fatalf("CommitID = %q, want the commit the review was submitted against", reviews[0].CommitID)
+		reviews, complete, err := client.ListPullRequestReviewsComplete(context.Background(), "acme", "demo", 7)
+		if err != nil || len(reviews) != 1 || !complete {
+			t.Fatalf("reviews = %d, complete = %v, err = %v; want one review from a complete listing", len(reviews), complete, err)
 		}
 	})
-	t.Run("missing commit_id stays empty", func(t *testing.T) {
+	t.Run("a full page at the cap is an incomplete listing", func(t *testing.T) {
+		pages := 0
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `[{"id":101,"state":"APPROVED","body":"lgtm","submitted_at":"2026-02-03T04:05:06Z","user":{"login":"octocat"}}]`)
+			pages++
+			_, _ = io.WriteString(w, reviewPage(pages*100))
 		}))
 		defer server.Close()
 		client, err := NewClient(server.URL, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		reviews, err := client.ListPullRequestReviews(context.Background(), "acme", "demo", 7)
-		if err != nil || len(reviews) != 1 {
-			t.Fatalf("reviews = %d, %v; want one review", len(reviews), err)
+		reviews, complete, err := client.ListPullRequestReviewsComplete(context.Background(), "acme", "demo", 7)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if reviews[0].CommitID != "" {
-			t.Fatalf("CommitID = %q, want empty when GitHub reports none", reviews[0].CommitID)
+		if complete {
+			t.Fatal("complete = true, want false when every capped page is full")
+		}
+		if len(reviews) != conversationListPageCap*100 {
+			t.Fatalf("reviews = %d, want the capped pages listed", len(reviews))
 		}
 	})
 }

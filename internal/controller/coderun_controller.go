@@ -1985,6 +1985,8 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 		return wait()
 	}
 	if evidence.Verdict != PRFeedbackResolved {
+		log.FromContext(ctx).V(1).Info("no-change feedback reading is not a positive resolution; failing closed to the recoverable wait",
+			"run", run.Name, "verdict", string(evidence.Verdict))
 		return wait()
 	}
 	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{

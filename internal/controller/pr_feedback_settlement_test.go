@@ -16,10 +16,11 @@ import (
 // The evidence-gated no-change settlement (#1025): a declared no-change on an
 // open, green fix-pr pull request settles AwaitingReview with the source's
 // already-addressed result only on a positive resolved forge reading; every
-// other reading — no resolver, a failed read, or unresolved feedback — fails
-// closed to the recoverable BlockedExternal wait.
+// other reading — no resolver, a failed read, unresolved feedback, or a
+// reading that establishes no decision — fails closed to the recoverable
+// BlockedExternal wait.
 func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
-	const evidence = "forge list-reviews: no changes-requested review on head abc; 1 review(s) observed; 0 changes-requested on older commits are stale"
+	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 2 review(s) observed"
 	tests := []struct {
 		name         string
 		resolver     PRFeedbackResolver
@@ -44,7 +45,16 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 		{
 			name: "unresolved reading fails closed",
 			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
-				return PRFeedbackEvidence{Verdict: PRFeedbackUnresolved, Evidence: "forge list-reviews: 1 changes-requested review(s) on head abc; 1 review(s) observed"}, nil
+				return PRFeedbackEvidence{Verdict: PRFeedbackUnresolved, Evidence: "forge list-reviews: 1 reviewer(s) hold a changes-requested decision on head abc; 1 review(s) observed"}, nil
+			}),
+			wantPhase:  courierv1alpha1.PhaseBlockedExternal,
+			wantResult: source.ResultBlockedExternal,
+			wantState:  source.StateInProgress,
+		},
+		{
+			name: "unknown reading fails closed",
+			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+				return PRFeedbackEvidence{Verdict: PRFeedbackUnknown, Evidence: "forge list-reviews: no review decision on head abc; 1 review(s) observed; only an approved review decision settles resolution"}, nil
 			}),
 			wantPhase:  courierv1alpha1.PhaseBlockedExternal,
 			wantResult: source.ResultBlockedExternal,
@@ -118,12 +128,57 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 	}
 }
 
+// A re-offered attempt against unchanged feedback evidence must never drift
+// into settlement: the queue handing the same work back after the recoverable
+// wait presents the same reading, and comment-only evidence — a fresh review
+// comment or human request without a push — keeps failing closed exactly as
+// the first attempt did (#1025).
+func TestDeclaredNoChangeReofferOnUnchangedEvidenceStillWaits(t *testing.T) {
+	item := &admissionSource{}
+	reads := 0
+	reconciler := func(runName string) *CoderRunReconciler {
+		run := admissionRun(runName, "local", courierv1alpha1.PhaseVerifying)
+		run.Spec.Mode = courierv1alpha1.ModeFixPR
+		run.Status.DeclaredNoChange = true
+		client := phaseClient(t, run)
+		return &CoderRunReconciler{
+			Client:       client,
+			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+			StatusWriter: status.KubePatchWriter{Client: client},
+			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+				reads++
+				return PRFeedbackEvidence{Verdict: PRFeedbackUnknown, Evidence: "forge list-reviews: no review decision on head abc; 1 review(s) observed; only an approved review decision settles resolution"}, nil
+			}),
+		}
+	}
+	for _, runName := range []string{"run", "run-reoffered"} {
+		rec := reconciler(runName)
+		for pass := 0; pass < 2; pass++ {
+			if _, err := rec.Reconcile(context.Background(), admissionRequest(runName)); err != nil {
+				t.Fatalf("%s Reconcile() pass %d error = %v", runName, pass, err)
+			}
+		}
+	}
+	if reads != 2 {
+		t.Fatalf("resolver reads = %d, want one fresh reading per attempt", reads)
+	}
+	if len(item.reports) != 2 {
+		t.Fatalf("reports = %#v, want one wait report per attempt", item.reports)
+	}
+	for _, report := range item.reports {
+		if report.Result != source.ResultBlockedExternal {
+			t.Fatalf("report result = %q, want the recoverable wait, never %q", report.Result, source.ResultAlreadyAddressed)
+		}
+	}
+}
+
 // A transient report failure must reproduce the already-addressed settlement
 // exactly on retry: the pending condition carries the bounded evidence, and
 // the retry republishes the same already-addressed report — never a push
 // claim and never the recoverable wait.
 func TestDeclaredNoChangeAlreadyAddressedReportRetriesWithSameEvidence(t *testing.T) {
-	const evidence = "forge list-reviews: no changes-requested review on head abc; 0 review(s) observed; 0 changes-requested on older commits are stale"
+	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
 	item := &admissionSource{reportErrors: []error{errors.New("transient report failure")}}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
 	run.Spec.Mode = courierv1alpha1.ModeFixPR

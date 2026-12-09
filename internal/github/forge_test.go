@@ -470,32 +470,54 @@ func TestProviderListReviewsAndComments(t *testing.T) {
 	}
 }
 
-// The provider maps GitHub's commit_id into the forge-neutral Review.CommitSHA,
-// the commit identity a fail-closed review-feedback consumer pins (#1025).
-func TestProviderListReviewsMapsCommitID(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/repos/acme/demo/pulls/7/reviews":
-			_, _ = io.WriteString(w, `[{"id":91,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","commit_id":"cafe1234cafe1234cafe1234cafe1234cafe1234","user":{"login":"octocat"}}]`)
-		default:
-			http.NotFound(w, r)
+// The provider reports whether the bounded review listing saw every page
+// (#1025): a capped listing must be visible to the caller as incomplete so
+// the review-feedback reading fails closed instead of classifying a partial
+// review set.
+func TestProviderListReviewsCompleteReportsCapping(t *testing.T) {
+	newTestClient := func(t *testing.T, handler http.HandlerFunc) *Client {
+		t.Helper()
+		server := httptest.NewServer(handler)
+		t.Cleanup(server.Close)
+		client, err := NewClient(server.URL, "token")
+		if err != nil {
+			t.Fatal(err)
 		}
-	}))
-	defer server.Close()
-
-	client, err := NewClient(server.URL, "token")
-	if err != nil {
-		t.Fatal(err)
+		return client
 	}
-	p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL}, client)
-	reviews, err := p.ListReviews(context.Background(), forge.PullRequestRef{Repo: "acme/demo", Number: 7})
-	if err != nil {
-		t.Fatalf("ListReviews() error = %v", err)
-	}
-	if len(reviews) != 1 || reviews[0].CommitSHA != "cafe1234cafe1234cafe1234cafe1234cafe1234" {
-		t.Fatalf("ListReviews() = %#v, want the review's commit_id mapped into CommitSHA", reviews)
-	}
+	t.Run("short final page is complete", func(t *testing.T) {
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":91,"state":"APPROVED","body":"lgtm","submitted_at":"2026-02-03T04:05:06Z","user":{"login":"octocat"}}]`)
+		})
+		p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: "unused"}, client)
+		reviews, complete, err := p.ListReviewsComplete(context.Background(), forge.PullRequestRef{Repo: "acme/demo", Number: 7})
+		if err != nil || len(reviews) != 1 || !complete {
+			t.Fatalf("reviews = %d, complete = %v, err = %v; want one review from a complete listing", len(reviews), complete, err)
+		}
+	})
+	t.Run("full page at the cap is incomplete", func(t *testing.T) {
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			entries := make([]map[string]any, 0, 100)
+			for i := 0; i < 100; i++ {
+				entries = append(entries, map[string]any{"id": i + 1, "state": "COMMENTED", "user": map[string]string{"login": "octocat"}})
+			}
+			out, err := json.Marshal(entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = w.Write(out)
+		})
+		p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: "unused"}, client)
+		_, complete, err := p.ListReviewsComplete(context.Background(), forge.PullRequestRef{Repo: "acme/demo", Number: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if complete {
+			t.Fatal("complete = true, want false when every capped page is full")
+		}
+	})
 }
 
 // ReadWorkItem is the typed trusted issue read admission pins criteria from
