@@ -386,9 +386,10 @@ func ciparkDigest(parts ...string) string {
 // execution slot right now. A repair attempt reacquires capacity; it never
 // assumes it, and it never exceeds the lane's concurrency.
 //
-// A suspended lane and a lane under an active capacity cooldown both admit
-// nothing new, so neither admits a repair: the cooldown bounds re-claim of
-// work on an exhausted capacity, and a repair is work.
+// A suspended lane, a lane under an active capacity cooldown, and a lane whose
+// external provider capacity is not available all admit nothing new, so none
+// admits a repair: the cooldown and the external gate bound re-claim of work
+// on an exhausted capacity, and a repair is work.
 //
 // The admitted count goes through the uncached reader, exactly as ordinary
 // admission does: a cached List can lag another run's just-persisted Claimed
@@ -407,6 +408,12 @@ func (r *CoderRunReconciler) ciparkCapacityAvailable(ctx context.Context, run *c
 		return false, err
 	}
 	if _, active := courierv1alpha1.CapacityCooldownActive(&lane, lanes.Items, r.clock()); active {
+		return false, nil
+	}
+	// External provider capacity (#981): a repair reacquires capacity, so a
+	// capacity identity whose observation is not available admits none —
+	// the park simply stays parked and the usual wake timer re-drives it.
+	if _, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity()); blocked {
 		return false, nil
 	}
 	var runs courierv1alpha1.CoderRunList

@@ -147,6 +147,39 @@ cron:
   # -- Cron discovery poll interval.
   pollInterval: 30s
 
+# -- External provider capacity admission (#981). Disabled by default. When
+#    enabled the checks serialize into a release ConfigMap mounted into the
+#    manager and passed through --external-capacity-checks-file; the manager
+#    blocks new discovery and admission for a capacity identity while the
+#    provider reports remaining at or below blockAtPercent, and resumes only
+#    at or above resumeAtPercent. Unknown, stale, or invalid observations
+#    fail closed; runs already admitted finish. Each check sets capacityID
+#    (the LaneProfile capacity identity it gates), provider (minimax),
+#    modelName, and credentialSecretName plus credentialSecretKey naming the
+#    Secret entry holding the provider subscription key — the file carries
+#    Secret references only, never token values. Optional per-check fields
+#    fall back to the manager defaults when omitted: blockAtPercent 50,
+#    resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and the
+#    provider's default baseURL. A values change updates the ConfigMap and
+#    the pod template's configMaps checksum, so a normal helm upgrade rolls
+#    the manager. An explicit --external-capacity-checks-file arg under
+#    controllers.main.containers.main.args takes precedence and disables
+#    this transport.
+externalCapacity:
+  enabled: false
+  checks: []
+  # - capacityID: pool-a
+  #   provider: minimax
+  #   modelName: general
+  #   credentialSecretName: courier-minimax
+  #   credentialSecretKey: token
+  #   blockAtPercent: 50        # optional; block new work at or below this remaining percent
+  #   resumeAtPercent: 60       # optional; resume only at or above this percent (hysteresis band)
+  #   pollIntervalSeconds: 60   # optional; bounded provider poll interval
+  #   timeoutSeconds: 10        # optional; bounded per-fetch timeout
+  #   maxAgeSeconds: 120        # optional; staleness bound, defaults to 2x poll interval
+  #   baseURL: ""               # optional; provider origin override (https unless loopback)
+
 # -- Secure topology (HARNESS.md). Disabled by default: the legacy
 # single-pod coordinator remains explicitly insecure. When enabled, every
 # run is provisioned as one trusted control pod, one untrusted worker pod,
@@ -312,6 +345,25 @@ evidence:
   # -- Port the intake listener binds to inside the manager container; the
   #    rendered Service routes port 80 to it.
   port: 8082
+
+litellm:
+  # -- LiteLLM operator discovery (#958). Disabled by default. When enabled
+  #    the manager discovers LiteLLMProxy and LiteLLMModel resources in the
+  #    listed namespaces, and the chart renders the matching manager flags
+  #    and the namespaced read-only RBAC they need.
+  enabled: false
+  # -- Namespaces holding LiteLLM operator CRDs (LiteLLMProxy/LiteLLMModel,
+  #    group litellm.home-operations.com). Required when enabled. Each
+  #    namespace must already exist: the chart renders a namespaced Role and
+  #    RoleBinding in every listed namespace, so a missing namespace fails
+  #    the install. Drives both the rendered flags and their RBAC; an
+  #    explicit --litellm-operator-namespace arg adds to this list instead of
+  #    replacing it, and a namespace outside the list needs operator-managed
+  #    RBAC.
+  operatorNamespaces: []
+  # -- Optional label selector narrowing discovered LiteLLMProxy resources;
+  #    requires operatorNamespaces.
+  proxySelector: ""
 
 contributeAPI:
   # -- Authenticated contribution-admission API (#708). Disabled by default.

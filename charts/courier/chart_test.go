@@ -513,6 +513,194 @@ func TestChartRendersEvidenceIntake(t *testing.T) {
 	}
 }
 
+// TestChartRendersLiteLLMDiscovery checks the #958 opt-in: the default render
+// carries no litellm argument and no discovery RBAC at all; enabling it
+// renders exactly one Role and RoleBinding pair per operatorNamespaces entry,
+// scoped to the LiteLLM operator API group and bound to the operator's main
+// ServiceAccount, plus the repeatable namespace flags and the optional proxy
+// selector, with explicit manager args winning; enabling without any
+// operator namespace fails the render, as does raw manager args the manager
+// would exit at startup on.
+func TestChartRendersLiteLLMDiscovery(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// Off by default: no discovery flags and no discovery RBAC.
+	disabled := runHelm(t, chartDir, "template", "courier", ".")
+	if strings.Contains(disabled, "--litellm") {
+		t.Fatal("default chart output unexpectedly renders litellm discovery flags")
+	}
+	for _, kind := range []string{"kind: Role", "kind: RoleBinding"} {
+		for _, doc := range missingDocuments(disabled, kind, "name: courier-litellm-discovery") {
+			t.Fatalf("default chart output rendered a document with %q and %q:\n%s", kind, "name: courier-litellm-discovery", doc)
+		}
+	}
+
+	// Enabled: the flags and one Role + RoleBinding pair per namespace.
+	enabled := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "litellm.proxySelector=app=litellm",
+	)
+	for _, want := range []string{
+		"--litellm-operator-namespace=llm-a",
+		"--litellm-operator-namespace=llm-b",
+		"--litellm-proxy-selector=app=litellm",
+	} {
+		if !strings.Contains(enabled, want) {
+			t.Fatalf("litellm-enabled chart output is missing %q", want)
+		}
+	}
+
+	// Every object named courier-litellm-discovery is counted by kind and
+	// namespace: exactly two namespaced Roles and two RoleBindings, no
+	// cluster-scoped object of that name.
+	counts := map[string]int{}
+	for _, doc := range strings.Split(enabled, "\n---") {
+		var discovery struct {
+			Kind     string `json:"kind"`
+			Metadata struct {
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+			} `json:"metadata"`
+			RoleRef struct {
+				APIGroup string `json:"apiGroup"`
+				Kind     string `json:"kind"`
+				Name     string `json:"name"`
+			} `json:"roleRef"`
+			Subjects []struct {
+				Kind      string `json:"kind"`
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+			} `json:"subjects"`
+		}
+		if err := yaml.Unmarshal([]byte(doc), &discovery); err != nil {
+			continue
+		}
+		if discovery.Metadata.Name != "courier-litellm-discovery" {
+			continue
+		}
+		counts[discovery.Kind+"/"+discovery.Metadata.Namespace]++
+		switch discovery.Kind {
+		case "Role":
+			for _, want := range []string{
+				`apiGroups: ["litellm.home-operations.com"]`,
+				`resources: ["litellmproxies", "litellmmodels"]`,
+				`verbs: ["get", "list", "watch"]`,
+			} {
+				if !strings.Contains(doc, want) {
+					t.Fatalf("litellm discovery Role is missing %q:\n%s", want, doc)
+				}
+			}
+		case "RoleBinding":
+			if discovery.RoleRef.Kind != "Role" || discovery.RoleRef.Name != "courier-litellm-discovery" {
+				t.Fatalf("litellm discovery RoleBinding roleRef = %+v, want the local Role:\n%s", discovery.RoleRef, doc)
+			}
+			// The operator's main ServiceAccount lives in the release
+			// namespace; helm template without --namespace renders "default".
+			wantSubject := []struct {
+				Kind      string `json:"kind"`
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+			}{{Kind: "ServiceAccount", Name: "courier", Namespace: "default"}}
+			if !reflect.DeepEqual(discovery.Subjects, wantSubject) {
+				t.Fatalf("litellm discovery RoleBinding subjects = %+v, want the operator ServiceAccount:\n%s", discovery.Subjects, doc)
+			}
+		}
+	}
+	wantCounts := map[string]int{
+		"Role/llm-a":        1,
+		"Role/llm-b":        1,
+		"RoleBinding/llm-a": 1,
+		"RoleBinding/llm-b": 1,
+	}
+	if !reflect.DeepEqual(counts, wantCounts) {
+		t.Fatalf("litellm discovery RBAC objects = %v, want %v", counts, wantCounts)
+	}
+
+	// Explicit manager args win, per flag occurrence.
+	overridden := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "litellm.proxySelector=app=litellm",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace=llm-a,--litellm-proxy-selector=user-chosen}",
+	)
+	if count := strings.Count(overridden, "--litellm-operator-namespace=llm-a"); count != 1 {
+		t.Fatalf("explicit --litellm-operator-namespace=llm-a produced %d flags, want exactly 1", count)
+	}
+	if !strings.Contains(overridden, "--litellm-operator-namespace=llm-b") {
+		t.Fatal("chart dropped the operator namespace that had no explicit flag")
+	}
+	if strings.Contains(overridden, "--litellm-proxy-selector=app=litellm") {
+		t.Fatal("explicit --litellm-proxy-selector arg did not win over the value")
+	}
+	if !strings.Contains(overridden, "--litellm-proxy-selector=user-chosen") {
+		t.Fatal("explicit --litellm-proxy-selector arg missing from output")
+	}
+
+	// The same holds for the two-token form the Go flag package accepts:
+	// the chart must see it and stay out of the manager's last-occurrence way.
+	twoToken := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "litellm.proxySelector=app=litellm",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace,llm-a,--litellm-proxy-selector,user-chosen}",
+	)
+	if count := strings.Count(twoToken, "litellm-proxy-selector"); count != 1 {
+		t.Fatalf("explicit two-token --litellm-proxy-selector produced %d mentions, want exactly 1:\n%s", count, twoToken)
+	}
+	if count := strings.Count(twoToken, "litellm-operator-namespace"); count != 2 {
+		t.Fatalf("explicit two-token --litellm-operator-namespace llm-a with value llm-b produced %d mentions, want exactly 2:\n%s", count, twoToken)
+	}
+	if !strings.Contains(twoToken, "--litellm-operator-namespace=llm-b") {
+		t.Fatal("chart dropped the operator namespace that had no explicit flag")
+	}
+
+	// A bare watched flag whose value is the next argument swallows the
+	// chart-injected flag that follows it; the manager rejects that value as
+	// an invalid namespace, so the render fails instead.
+	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail on a bare --litellm-operator-namespace, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "invalid namespace or selector") {
+		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+
+	// A scan the manager would exit on fails the render too.
+	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
+		"--set", "controllers.main.containers.main.args={--help}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail on --help in manager args, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "the manager exits at startup") {
+		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+
+	// Enabled without any operator namespace fails the render.
+	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "litellm.enabled=true",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail without litellm.operatorNamespaces, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "litellm.enabled requires litellm.operatorNamespaces") {
+		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+}
+
 // TestChartRendersContributeAPIStatusReads checks the #819 read token:
 // the manager flag is rendered only when contributeAPI.readKeySecret is
 // set, and never on its own — reads ride the admission listener.
@@ -4517,5 +4705,181 @@ func TestChartOperatorConsoleForgeURL(t *testing.T) {
 	}
 	if strings.Contains(overridden, "--forge-base-url=https://github.com") {
 		t.Fatalf("default --forge-base-url was injected despite a raw override:\n%s", overridden)
+	}
+}
+
+// TestChartExternalCapacity checks the #981 externalCapacity checks
+// transport: off by default renders no flag, ConfigMap, or mount; one
+// minimax check renders the checks.yaml ConfigMap the manager reads through
+// the --external-capacity-checks-file seam carrying Secret references only,
+// the read-only mount, and the flag; a half-configured check or an empty
+// list fails the render; and an explicit --external-capacity-checks-file arg
+// disables the transport.
+func TestChartExternalCapacity(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// Off by default: no flag, no ConfigMap, no mount.
+	disabled := runHelm(t, chartDir, "template", "courier", ".")
+	for _, unwanted := range []string{
+		"--external-capacity-checks-file",
+		"courier-external-capacity-checks",
+		"/etc/courier/external-capacity",
+	} {
+		if strings.Contains(disabled, unwanted) {
+			t.Fatalf("external-capacity-disabled chart output unexpectedly contains %q", unwanted)
+		}
+	}
+
+	enabled := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
+		"--set", "externalCapacity.checks[0].provider=minimax",
+		"--set", "externalCapacity.checks[0].modelName=general",
+		"--set", "externalCapacity.checks[0].credentialSecretName=courier-minimax",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "externalCapacity.checks[0].blockAtPercent=50",
+		"--set", "externalCapacity.checks[0].baseURL=https://api.minimax.io",
+	)
+	for _, want := range []string{
+		"--external-capacity-checks-file=/etc/courier/external-capacity/checks.yaml",
+		"name: courier-external-capacity-checks",
+		"mountPath: /etc/courier/external-capacity",
+		"checksum/configMaps:",
+	} {
+		if !strings.Contains(enabled, want) {
+			t.Fatalf("external-capacity chart output is missing %q", want)
+		}
+	}
+
+	configMap := findDocument(t, enabled, "kind: ConfigMap", "name: courier-external-capacity-checks")
+	var rendered struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := yaml.Unmarshal([]byte(configMap), &rendered); err != nil {
+		t.Fatalf("parse rendered external-capacity ConfigMap: %v", err)
+	}
+	config, ok := rendered.Data["checks.yaml"]
+	if !ok {
+		t.Fatalf("external-capacity ConfigMap carries no checks.yaml key:\n%s", configMap)
+	}
+	var checksFile struct {
+		Checks []map[string]any `json:"checks"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &checksFile); err != nil {
+		t.Fatalf("parse rendered checks.yaml: %v", err)
+	}
+	if len(checksFile.Checks) != 1 {
+		t.Fatalf("checks.yaml carries %d checks, want 1:\n%s", len(checksFile.Checks), config)
+	}
+	check := checksFile.Checks[0]
+	for key, want := range map[string]string{
+		"capacityID":           "minimax-pool",
+		"provider":             "minimax",
+		"modelName":            "general",
+		"credentialSecretName": "courier-minimax",
+		"credentialSecretKey":  "token",
+		"baseURL":              "https://api.minimax.io",
+	} {
+		if got := fmt.Sprintf("%v", check[key]); got != want {
+			t.Fatalf("checks.yaml %s = %q, want %q:\n%s", key, got, want, config)
+		}
+	}
+	if got := fmt.Sprintf("%v", check["blockAtPercent"]); got != "50" {
+		t.Fatalf("checks.yaml blockAtPercent = %s, want 50:\n%s", got, config)
+	}
+	// Empty optional keys are omitted, never rendered empty.
+	for _, absent := range []string{"resumeAtPercent", "pollIntervalSeconds", "timeoutSeconds"} {
+		if _, ok := check[absent]; ok {
+			t.Fatalf("checks.yaml carries unset optional key %q:\n%s", absent, config)
+		}
+	}
+	// Secret references only: the check's key set is exactly the schema's,
+	// so no field can carry a token value, and the render carries no
+	// bearer-token surface of its own.
+	wantKeys := []string{"capacityID", "provider", "modelName", "credentialSecretName", "credentialSecretKey", "blockAtPercent", "baseURL"}
+	if len(check) != len(wantKeys) {
+		t.Fatalf("checks.yaml check carries %d keys, want the %d schema keys:\n%s", len(check), len(wantKeys), config)
+	}
+	for _, key := range wantKeys {
+		if _, ok := check[key]; !ok {
+			t.Fatalf("checks.yaml check is missing key %q:\n%s", key, config)
+		}
+	}
+	for _, unwanted := range []string{"Bearer ", "Authorization:", "minimax-api-key-value"} {
+		if strings.Contains(enabled, unwanted) {
+			t.Fatalf("external-capacity chart output unexpectedly contains %q", unwanted)
+		}
+	}
+
+	// An explicit zero threshold is passed through for the manager to
+	// reject, never dropped as falsy into a silent default.
+	zeroed := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
+		"--set", "externalCapacity.checks[0].provider=minimax",
+		"--set", "externalCapacity.checks[0].modelName=general",
+		"--set", "externalCapacity.checks[0].credentialSecretName=courier-minimax",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "externalCapacity.checks[0].blockAtPercent=0",
+	)
+	zeroConfigMap := findDocument(t, zeroed, "kind: ConfigMap", "name: courier-external-capacity-checks")
+	if !strings.Contains(zeroConfigMap, "blockAtPercent: 0") {
+		t.Fatalf("explicit blockAtPercent=0 was dropped from the rendered checks:\n%s", zeroConfigMap)
+	}
+
+	// Enabled with no checks fails the render.
+	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail without externalCapacity.checks, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "externalCapacity.enabled requires at least one entry in externalCapacity.checks") {
+		t.Fatalf("helm template failed without the expected checks message:\n%s", out)
+	}
+
+	// A check missing a credential reference fails the render.
+	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
+		"--set", "externalCapacity.checks[0].provider=minimax",
+		"--set", "externalCapacity.checks[0].modelName=general",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail for a check without credentialSecretName, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "requires each check to set capacityID, provider, modelName, credentialSecretName, and credentialSecretKey") {
+		t.Fatalf("helm template failed without the expected per-check message:\n%s", out)
+	}
+
+	// An explicit --external-capacity-checks-file arg disables the chart
+	// transport: no ConfigMap, no mount, no injected flag, no checksum.
+	overridden := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
+		"--set", "externalCapacity.checks[0].provider=minimax",
+		"--set", "externalCapacity.checks[0].modelName=general",
+		"--set", "externalCapacity.checks[0].credentialSecretName=courier-minimax",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--external-capacity-checks-file=/custom/checks.yaml}",
+	)
+	if !strings.Contains(overridden, "--external-capacity-checks-file=/custom/checks.yaml") {
+		t.Fatalf("explicit --external-capacity-checks-file arg missing from output")
+	}
+	for _, unwanted := range []string{
+		"courier-external-capacity-checks",
+		"/etc/courier/external-capacity",
+		"checksum/configMaps",
+	} {
+		if strings.Contains(overridden, unwanted) {
+			t.Fatalf("explicit file arg did not disable the externalCapacity transport: output contains %q", unwanted)
+		}
 	}
 }

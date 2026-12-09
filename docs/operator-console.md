@@ -33,8 +33,17 @@ before the sign-in form's CSRF token is checked, so a throttled client that is
 already signed in also gets `429`, not `403`. Neither answer grants a session,
 and a refused CSRF token does not add to the count. A successful login
 clears the client's count, and concurrent attempts from one client cannot
-reach the token together past the limit. The count keys on the direct TCP peer
-address. If your proxy already throttles logins itself, pass
+reach the token together past the limit. The count table is bounded to 1,024
+client windows (#966). It never drops a window it already tracks, so an
+attacker who fills the table cannot reset a throttled client's window. While
+it is full, new addresses share one count instead of getting their own: once
+the limit of wrong attempts is spent, `POST /login` answers `429` for every
+address it does not track, correct token included, until that shared window
+ends. A correct token is refused only after those failures, never because
+the table is full alone. The shared count does not reset when the table
+frees room. If the table becomes full again within that window, new
+addresses share the count already spent. The count keys on the direct TCP
+peer address. If your proxy already throttles logins itself, pass
 `--login-rate-limit=false` (add the arg to
 `controllers.console.containers.console.args`).
 
@@ -284,7 +293,16 @@ The lane table shows configured concurrency, admitted runs, reserved runs, and
 the age of the oldest Pending run. Reserved includes admitted, so the page
 never adds the two. Cooldown and suspension appear as their own labels with
 the cooldown detail (capacity id, reason, exhaustion count, and next eligible
-time). The source table shows status, freshness, last run activity, the last
+time). When the operator configures external capacity checks (#981), each lane
+also carries a bounded `externalCapacity` view from the manager's live
+observation — state (`available`, `blocked`, or `unknown`), a closed-vocabulary
+reason, the folded remaining percentage, the last successful observation time,
+and the time the current hold began. A non-available posture holds the lane's
+admission and shows as a tag on the lane row with its reason and age: a
+confirmed threshold breach reads `Blocked` and an unknown observation (never
+observed, provider failure, stale, or invalid) reads `Unavailable`, so a missing
+reading never reads as capacity. The source table shows status, freshness,
+last run activity, the last
 recorded success (most recent `Done` or `AlreadyDone` run) and the last
 recorded error (most recent `Failed` run), run count, and the oldest Pending
 run, plus the notes the projection supplies, such as a forge-unavailable

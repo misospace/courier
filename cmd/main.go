@@ -17,9 +17,12 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	validation "k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -36,8 +39,10 @@ import (
 	"github.com/misospace/courier/internal/connector"
 	"github.com/misospace/courier/internal/controller"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/extcap"
 	"github.com/misospace/courier/internal/forge"
 	couriergithub "github.com/misospace/courier/internal/github"
+	"github.com/misospace/courier/internal/litellm"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/readapi"
 	"github.com/misospace/courier/internal/skills"
@@ -164,12 +169,15 @@ func main() {
 	var dependencyCachePort int
 	var probeImage string
 	var bootstrapLaneProfilesFile string
+	var externalCapacityChecksFile string
 	var skillBundlesFile string
 	var modelGatewayURL string
 	var modelGatewayKeySecret string
 	var modelGatewayKeyName string
 	var modelGatewayCIDR string
 	var modelGatewayPort int
+	var litellmOperatorNamespaces stringSliceValue
+	var litellmProxySelector string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
@@ -214,12 +222,15 @@ func main() {
 	flag.IntVar(&dependencyCachePort, "dependency-cache-port", 0, "Secure mode: cache port override; empty uses the Service's first port.")
 	flag.StringVar(&probeImage, "probe-image", defaultsProbeImage, "Secure mode: image for disposable network-probe pods.")
 	flag.StringVar(&bootstrapLaneProfilesFile, "bootstrap-lane-profiles-file", "", "Path to a YAML file of deployment-managed bootstrap LaneProfiles; empty disables bootstrap lane management.")
+	flag.StringVar(&externalCapacityChecksFile, "external-capacity-checks-file", "", "Path to a YAML file of external provider capacity checks keyed by capacity identity; each check names a provider, model, thresholds, and a credential Secret key reference. Empty disables external-capacity-aware lane admission (#981).")
 	flag.StringVar(&skillBundlesFile, "skill-bundles-file", "", "Path to YAML file of deployment-approved skill bundles registered at startup; empty disables skill bundle registration.")
 	flag.StringVar(&modelGatewayURL, "model-gateway-url", "", "Secure mode: OpenAI-compatible model gateway API root (for example http://litellm:4000/v1); empty means the native harness fails closed on the model-bindings capability.")
 	flag.StringVar(&modelGatewayKeySecret, "model-gateway-key-secret", "", "Secure mode: namespace/name of the deployment's model-gateway key Secret; copied per run into trusted control only.")
 	flag.StringVar(&modelGatewayKeyName, "model-gateway-key-name", "key", "Secure mode: key within the model-gateway key Secret.")
 	flag.StringVar(&modelGatewayCIDR, "model-gateway-cidr", "", "Secure mode: CIDR of the model gateway for control egress policy; empty means no gateway egress slot.")
 	flag.IntVar(&modelGatewayPort, "model-gateway-port", 0, "Secure mode: model gateway port for control egress policy.")
+	flag.Var(&litellmOperatorNamespaces, "litellm-operator-namespace", "Repeatable opt-in namespace holding LiteLLM operator CRDs (#958): the manager discovers LiteLLMProxy and LiteLLMModel resources there through a dynamic client and reports bounded capability diagnostics. Empty disables the subsystem: nothing is listed, no diagnostics are emitted, and no CRD is required.")
+	flag.StringVar(&litellmProxySelector, "litellm-proxy-selector", "", "Optional label selector narrowing which LiteLLMProxy resources LiteLLM discovery counts; requires --litellm-operator-namespace (#958).")
 	var rebaseModelAssist bool
 	var rebaseModelGatewayURL string
 	var rebaseModelGatewayKeySecret string
@@ -403,6 +414,56 @@ func main() {
 		for _, bundle := range registry.Bundles() {
 			setupLog.Info("skill bundle registered", "name", bundle.Name, "digest", bundle.Digest, "files", bundle.Files, "bytes", bundle.Bytes)
 		}
+	}
+
+	// External capacity observation (#981): when checks are configured, one
+	// Registry polls each provider on its interval, gates source discovery,
+	// Pending admission, and CI-repair reacquisition on a fail-closed
+	// posture, and feeds the metrics collector and read API. The credential
+	// Secret references are resolved per fetch through the direct API reader
+	// in the operator namespace, so a rotated key takes effect without a
+	// restart; the token value never enters a log line.
+	externalCapacityChecksFile = strings.TrimSpace(externalCapacityChecksFile)
+	var extcapRegistry *extcap.Registry
+	if externalCapacityChecksFile != "" {
+		data, err := os.ReadFile(externalCapacityChecksFile)
+		if err != nil {
+			setupLog.Error(err, "unable to read external capacity checks file")
+			os.Exit(1)
+		}
+		checks, err := extcap.ParseChecks(data)
+		if err != nil {
+			setupLog.Error(err, "unable to parse external capacity checks file")
+			os.Exit(1)
+		}
+		if operatorNamespace == "" {
+			setupLog.Error(fmt.Errorf("POD_NAMESPACE is empty"), "unable to configure external capacity checks")
+			os.Exit(1)
+		}
+		lookupToken := func(ctx context.Context, secretName, secretKey string) (string, error) {
+			return loadBearerToken(ctx, mgr.GetAPIReader(), operatorNamespace, secretName, secretKey, "external capacity")
+		}
+		registry, err := extcap.New(checks, extcap.Options{LookupToken: lookupToken})
+		if err != nil {
+			setupLog.Error(err, "unable to configure external capacity checks")
+			os.Exit(1)
+		}
+		if err := mgr.Add(registry); err != nil {
+			setupLog.Error(err, "unable to add external capacity registry")
+			os.Exit(1)
+		}
+		extcapRegistry = registry
+		crmetrics.Registry.MustRegister(extcap.NewCollector(registry))
+		setupLog.Info("external capacity checks configured", "checks", len(checks), "namespace", operatorNamespace)
+	}
+	// Only a non-nil registry reaches the gate interfaces: a typed-nil
+	// pointer in a non-nil interface would panic the fail-closed check
+	// instead of admitting everything.
+	var capacityGate controller.CapacityPosturer
+	var runnerCapacityGate source.CapacityPosturer
+	if extcapRegistry != nil {
+		capacityGate = extcapRegistry
+		runnerCapacityGate = extcapRegistry
 	}
 
 	podConfig := executor.DefaultPodConfig()
@@ -616,6 +677,7 @@ func main() {
 			DoneRetention:       doneRetention,
 			FailedRetention:     failedRetention,
 			NeedsHumanRetention: needsHumanRetention,
+			ExternalCapacity:    externalCapacityProjection(extcapRegistry),
 		})
 		if err != nil {
 			setupLog.Error(err, "unable to configure the read API")
@@ -740,6 +802,37 @@ func main() {
 	// their metric half. The envelope is generic: core wires it, but the
 	// signal vocabularies and capability declarations belong to each adapter.
 	diagnostics := connector.NewEmitter(crmetrics.Registry, connector.NewEventLogSink(runEvents))
+
+	// LiteLLM operator discovery (#958) is opt-in per namespace. It reads
+	// through its own dynamic client on the manager's rest config rather
+	// than the cached manager client, so the discovery set is exactly the
+	// configured namespaces and the watched-namespace informer boundary
+	// (#641, #642) never sees these kinds.
+	litellmNamespaces, litellmSelector, err := resolveLiteLLMDiscovery(litellmOperatorNamespaces, litellmProxySelector)
+	if err != nil {
+		setupLog.Error(err, "unable to configure LiteLLM operator discovery")
+		os.Exit(1)
+	}
+	if len(litellmNamespaces) > 0 {
+		litellmDynamic, err := dynamic.NewForConfig(mgr.GetConfig())
+		if err != nil {
+			setupLog.Error(err, "unable to build the LiteLLM discovery client")
+			os.Exit(1)
+		}
+		if err := mgr.Add(&litellm.Discovery{
+			Dynamic:       litellmDynamic,
+			Namespaces:    litellmNamespaces,
+			ProxySelector: litellmSelector,
+			Emitter:       diagnostics,
+			Logger:        setupLog.WithName("litellm-discovery"),
+		}); err != nil {
+			setupLog.Error(err, "unable to add LiteLLM operator discovery")
+			os.Exit(1)
+		}
+		setupLog.Info("LiteLLM operator discovery configured",
+			"operatorNamespaces", strings.Join(litellmNamespaces, ","),
+			"proxySelector", strings.TrimSpace(litellmProxySelector))
+	}
 
 	// Discovery metrics are process-wide and registered once; each source
 	// adapter emits into them nil-safely via the shared instance.
@@ -911,6 +1004,7 @@ func main() {
 				PollInterval: dispatchPollInterval,
 			})
 			runner.Metrics = discoveryMetrics
+			runner.ExternalCapacity = runnerCapacityGate
 			if err := mgr.Add(runner); err != nil {
 				setupLog.Error(err, "unable to add Dispatch discovery runner", "queueLane", binding.queueLane)
 				os.Exit(1)
@@ -975,6 +1069,7 @@ func main() {
 			PollInterval: labelSourcePollInterval,
 		})
 		runner.Metrics = discoveryMetrics
+		runner.ExternalCapacity = runnerCapacityGate
 		if err := mgr.Add(runner); err != nil {
 			setupLog.Error(err, "unable to add label source discovery runner")
 			os.Exit(1)
@@ -1024,6 +1119,7 @@ func main() {
 				PollInterval: cronPollInterval,
 			})
 			runner.Metrics = discoveryMetrics
+			runner.ExternalCapacity = runnerCapacityGate
 			if err := mgr.Add(runner); err != nil {
 				setupLog.Error(err, "unable to add Cron discovery runner", "lane", lane.lane)
 				os.Exit(1)
@@ -1053,6 +1149,7 @@ func main() {
 		ProvisioningCollisionGrace: provisioningCollisionGrace,
 		TerminalAuditKeep:          terminalAuditKeep,
 		OwnedNamespaces:            ownedRunNamespaces,
+		ExternalCapacity:           capacityGate,
 	}
 	if secureMode {
 		secure, err := buildSecureControl(secureConfig{
@@ -1260,6 +1357,42 @@ func validateRebaseModelAssistFlags(enabled bool, gatewayURL string) error {
 		return fmt.Errorf("--rebase-model-assist is enabled but --rebase-model-gateway-url is not set")
 	}
 	return nil
+}
+
+// resolveLiteLLMDiscovery settles the #958 opt-in before anything polls:
+// namespaces are trimmed and deduplicated, each must be a valid namespace
+// name, the proxy selector must parse, and a selector without a namespace
+// is a designation the manager cannot apply, so startup stops instead of
+// carrying configuration it will never use (the #796 precedent).
+func resolveLiteLLMDiscovery(namespaces stringSliceValue, proxySelector string) ([]string, labels.Selector, error) {
+	var selector labels.Selector
+	if trimmed := strings.TrimSpace(proxySelector); trimmed != "" {
+		parsed, err := labels.Parse(trimmed)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --litellm-proxy-selector %q: %w", proxySelector, err)
+		}
+		selector = parsed
+	}
+	seen := map[string]bool{}
+	var resolved []string
+	for _, raw := range namespaces {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if errs := validation.IsDNS1123Label(entry); len(errs) > 0 {
+			return nil, nil, fmt.Errorf("invalid --litellm-operator-namespace %q: %s", raw, strings.Join(errs, "; "))
+		}
+		if seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		resolved = append(resolved, entry)
+	}
+	if len(resolved) == 0 && selector != nil {
+		return nil, nil, fmt.Errorf("--litellm-proxy-selector is set but no --litellm-operator-namespace is configured, so LiteLLM discovery would never run")
+	}
+	return resolved, selector, nil
 }
 
 // parseGitGuardCIDRFlag splits the comma-separated --git-guard-forge-cidrs
@@ -2024,6 +2157,35 @@ func loadAdmissionToken(ctx context.Context, reader client.Reader, namespace, la
 // must agree with the deployment on one token, so a missing or empty key is
 // a startup error rather than an API that authenticates nothing. The token
 // value never appears in any error.
+// externalCapacityProjection projects one capacity identity's live posture
+// for the read API. A nil registry returns a nil function, so lanes project
+// as unrestricted; an identity with no check projects nil.
+func externalCapacityProjection(registry *extcap.Registry) func(string) *readapi.ExternalCapacityHealth {
+	if registry == nil {
+		return nil
+	}
+	return func(capacityID string) *readapi.ExternalCapacityHealth {
+		posture, ok := registry.Posture(capacityID)
+		if !ok {
+			return nil
+		}
+		view := &readapi.ExternalCapacityHealth{State: string(posture.State), Reason: posture.Reason}
+		if posture.State != extcap.StateUnknown {
+			percent := posture.RemainingPercent
+			view.RemainingPercent = &percent
+		}
+		if !posture.ObservedAt.IsZero() {
+			observed := metav1.NewTime(posture.ObservedAt)
+			view.ObservedAt = &observed
+		}
+		if !posture.BlockedSince.IsZero() {
+			since := metav1.NewTime(posture.BlockedSince)
+			view.BlockedSince = &since
+		}
+		return view
+	}
+}
+
 func loadBearerToken(ctx context.Context, reader client.Reader, namespace, secretName, secretKey, purpose string) (string, error) {
 	secretName = strings.TrimSpace(secretName)
 	if secretName == "" {

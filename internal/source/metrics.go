@@ -15,9 +15,10 @@ var DiscoverySkipReasons = []string{"missing-id", "unsupported-mode", "invalid-r
 
 // DiscoveryPauseReasons is the closed vocabulary of reasons a poll is skipped
 // before the source is called. capacity-cooldown was added by #327 after the
-// design text was written; the vocabulary stays closed — new reasons require
-// updating this slice, not free-form strings at emission sites.
-var DiscoveryPauseReasons = []string{"lane-waiting", "lane-suspended", "lane-at-capacity", "capacity-cooldown"}
+// design text was written, and external-capacity by #981; the vocabulary
+// stays closed — new reasons require updating this slice, not free-form
+// strings at emission sites.
+var DiscoveryPauseReasons = []string{"lane-waiting", "lane-suspended", "lane-at-capacity", "capacity-cooldown", "external-capacity"}
 
 // pausedDesc describes the paused-state gauge. The metric name, help text,
 // and label set are the ones the gauge family has always published.

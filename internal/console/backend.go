@@ -155,6 +155,50 @@ type RunsFilter struct {
 	PageSize    int
 }
 
+// queryValues renders the filter into the read API's query parameters: a set
+// field is sent, an empty field is omitted, and page carries the caller's
+// page number. The explorer's shareable URLs (runsURL) and the backend's own
+// requests must name the parameters identically — the param names mirror the
+// read API's so a filter state reads the same on either surface — so both
+// render through this one mapping and cannot drift apart.
+func (f RunsFilter) queryValues(page int) url.Values {
+	query := url.Values{}
+	if f.Lane != "" {
+		query.Set("lane", f.Lane)
+	}
+	if f.Source != "" {
+		query.Set("source", f.Source)
+	}
+	if f.Phase != "" {
+		query.Set("phase", f.Phase)
+	}
+	if f.Repo != "" {
+		query.Set("repo", f.Repo)
+	}
+	if f.Mode != "" {
+		query.Set("mode", f.Mode)
+	}
+	if f.Attempt != "" {
+		query.Set("attempt", f.Attempt)
+	}
+	if f.Ref > 0 {
+		query.Set("ref", strconv.Itoa(f.Ref))
+	}
+	if f.MinPhaseAge != nil {
+		query.Set("phaseAgeSecondsGte", strconv.FormatInt(*f.MinPhaseAge, 10))
+	}
+	if f.MaxPhaseAge != nil {
+		query.Set("phaseAgeSecondsLte", strconv.FormatInt(*f.MaxPhaseAge, 10))
+	}
+	if f.PageSize > 0 {
+		query.Set("pageSize", strconv.Itoa(f.PageSize))
+	}
+	if page > 0 {
+		query.Set("page", strconv.Itoa(page))
+	}
+	return query
+}
+
 // RunRow is one run's explorer row, decoded from the read API's RunSummary.
 // It is a decoder type, not a shared import: the console imports only the
 // standard library and never links the read API package, so the response
@@ -425,17 +469,31 @@ type SourceListResult struct {
 // them as two labeled counts and never sums them. PendingOldestSeconds is nil
 // when no Pending run exists: absence renders as an em dash, never a zero.
 type LaneRow struct {
-	Name                  string       `json:"name"`
-	Availability          string       `json:"availability"`
-	Freshness             string       `json:"freshness"`
-	Notes                 []string     `json:"notes,omitempty"`
-	ConfiguredConcurrency int          `json:"configuredConcurrency"`
-	Admitted              int          `json:"admitted"`
-	Reserved              int          `json:"reserved"`
-	Saturated             bool         `json:"saturated"`
-	Suspended             bool         `json:"suspended"`
-	Cooldown              *CooldownRow `json:"cooldown,omitempty"`
-	PendingOldestSeconds  *int64       `json:"pendingOldestSeconds,omitempty"`
+	Name                  string               `json:"name"`
+	Availability          string               `json:"availability"`
+	Freshness             string               `json:"freshness"`
+	Notes                 []string             `json:"notes,omitempty"`
+	ConfiguredConcurrency int                  `json:"configuredConcurrency"`
+	Admitted              int                  `json:"admitted"`
+	Reserved              int                  `json:"reserved"`
+	Saturated             bool                 `json:"saturated"`
+	Suspended             bool                 `json:"suspended"`
+	Cooldown              *CooldownRow         `json:"cooldown,omitempty"`
+	ExternalCapacity      *ExternalCapacityRow `json:"externalCapacity,omitempty"`
+	PendingOldestSeconds  *int64               `json:"pendingOldestSeconds,omitempty"`
+}
+
+// ExternalCapacityRow is a lane's external-provider capacity posture for its
+// capacity identity (#981). State, Reason, and the timestamps are the read
+// API's bounded projection verbatim: the console renders the reason word and
+// the raw timestamps, deriving no countdown and never surfacing a raw
+// provider payload or credential.
+type ExternalCapacityRow struct {
+	State            string   `json:"state"`
+	Reason           string   `json:"reason"`
+	RemainingPercent *float64 `json:"remainingPercent,omitempty"`
+	ObservedAt       string   `json:"observedAt,omitempty"`
+	BlockedSince     string   `json:"blockedSince,omitempty"`
 }
 
 // CooldownRow is a lane's active capacity cooldown. NextEligibleAt is the
@@ -687,7 +745,6 @@ func validRunName(name string) bool {
 	if len(name) == 0 || len(name) > maxExplorerFilterLen {
 		return false
 	}
-	var previous byte
 	for i := 0; i < len(name); i++ {
 		c := name[i]
 		switch {
@@ -703,9 +760,9 @@ func validRunName(name string) bool {
 		default:
 			return false
 		}
-		previous = c
 	}
-	return previous != '-' && previous != '.'
+	last := name[len(name)-1]
+	return last != '-' && last != '.'
 }
 
 // Runs GETs the allowlisted run-list projection with the validated filter's
@@ -713,42 +770,8 @@ func validRunName(name string) bool {
 // allowlist entry, so a filter value never steers the request to another path
 // or host.
 func (b *HTTPBackend) Runs(ctx context.Context, filter RunsFilter) (*RunListResult, error) {
-	query := url.Values{}
-	if filter.Lane != "" {
-		query.Set("lane", filter.Lane)
-	}
-	if filter.Source != "" {
-		query.Set("source", filter.Source)
-	}
-	if filter.Phase != "" {
-		query.Set("phase", filter.Phase)
-	}
-	if filter.Repo != "" {
-		query.Set("repo", filter.Repo)
-	}
-	if filter.Mode != "" {
-		query.Set("mode", filter.Mode)
-	}
-	if filter.Attempt != "" {
-		query.Set("attempt", filter.Attempt)
-	}
-	if filter.Ref > 0 {
-		query.Set("ref", strconv.Itoa(filter.Ref))
-	}
-	if filter.MinPhaseAge != nil {
-		query.Set("phaseAgeSecondsGte", strconv.FormatInt(*filter.MinPhaseAge, 10))
-	}
-	if filter.MaxPhaseAge != nil {
-		query.Set("phaseAgeSecondsLte", strconv.FormatInt(*filter.MaxPhaseAge, 10))
-	}
-	if filter.Page > 0 {
-		query.Set("page", strconv.Itoa(filter.Page))
-	}
-	if filter.PageSize > 0 {
-		query.Set("pageSize", strconv.Itoa(filter.PageSize))
-	}
 	var page runListPage
-	if err := b.projection(ctx, backendRunsPath, query.Encode(), kindRunList, &page); err != nil {
+	if err := b.projection(ctx, backendRunsPath, filter.queryValues(filter.Page).Encode(), kindRunList, &page); err != nil {
 		return nil, err
 	}
 	return &RunListResult{

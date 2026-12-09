@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 // their results in context.
 var pageFuncs = template.FuncMap{
 	"humanDuration":       humanDuration,
+	"formatPercent":       formatPercent,
 	"availabilityClass":   availabilityClass,
 	"availabilityLabel":   availabilityLabel,
 	"freshnessClass":      freshnessClass,
@@ -346,41 +348,10 @@ func runsErrorMessage(err error) string {
 // percent-encoded by url.Values, so the result carries no raw HTML; the
 // template renders it in an href attribute context, which escapes it again.
 func runsURL(page int, filter RunsFilter) string {
-	query := url.Values{}
-	if filter.Lane != "" {
-		query.Set("lane", filter.Lane)
-	}
-	if filter.Source != "" {
-		query.Set("source", filter.Source)
-	}
-	if filter.Phase != "" {
-		query.Set("phase", filter.Phase)
-	}
-	if filter.Repo != "" {
-		query.Set("repo", filter.Repo)
-	}
-	if filter.Mode != "" {
-		query.Set("mode", filter.Mode)
-	}
-	if filter.Attempt != "" {
-		query.Set("attempt", filter.Attempt)
-	}
-	if filter.Ref > 0 {
-		query.Set("ref", strconv.Itoa(filter.Ref))
-	}
-	if filter.MinPhaseAge != nil {
-		query.Set("phaseAgeSecondsGte", strconv.FormatInt(*filter.MinPhaseAge, 10))
-	}
-	if filter.MaxPhaseAge != nil {
-		query.Set("phaseAgeSecondsLte", strconv.FormatInt(*filter.MaxPhaseAge, 10))
-	}
-	if filter.PageSize > 0 {
-		query.Set("pageSize", strconv.Itoa(filter.PageSize))
-	}
-	if page > 0 {
-		query.Set("page", strconv.Itoa(page))
-	}
-	if encoded := query.Encode(); encoded != "" {
+	// The query mapping is RunsFilter.queryValues, shared with the backend's
+	// own requests so a rendered link always decodes into the filter it was
+	// built from.
+	if encoded := filter.queryValues(page).Encode(); encoded != "" {
 		return "/runs?" + encoded
 	}
 	return "/runs"
@@ -429,6 +400,16 @@ func humanDuration(seconds *int64) string {
 	default:
 		return fmt.Sprintf("%dd", int64(d.Hours())/24)
 	}
+}
+
+// formatPercent renders an external-capacity remaining percentage rounded to
+// whole percent; a nil value (no fresh reading) renders the em dash, never a
+// zero that could read as an empty pool.
+func formatPercent(percent *float64) string {
+	if percent == nil {
+		return "—"
+	}
+	return fmt.Sprintf("%.0f%%", math.Round(*percent))
 }
 
 // attemptClass maps the read API's attempt vocabulary to a badge class. The

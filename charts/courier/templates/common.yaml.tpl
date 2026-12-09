@@ -514,6 +514,51 @@
 {{- $args = append $args "--skill-bundles-file=/etc/courier/skill-bundles-config/bundles.yaml" }}
 {{- end }}
 {{- end }}
+{{- $externalCapacity := .Values.externalCapacity | default (dict) }}
+{{- if $externalCapacity.enabled }}
+{{- $hasExternalCapacityFile := false }}
+{{- range $arg := $args }}
+{{- if or (eq $arg "--external-capacity-checks-file") (hasPrefix "--external-capacity-checks-file=" $arg) }}{{- $hasExternalCapacityFile = true }}{{- end }}
+{{- end }}
+{{- if not $hasExternalCapacityFile }}
+{{- $checks := $externalCapacity.checks | default (list) }}
+{{- if not $checks }}
+{{- fail "externalCapacity.enabled requires at least one entry in externalCapacity.checks" }}
+{{- end }}
+{{- $entries := list }}
+{{- $checkIndex := 0 }}
+{{- range $check := $checks }}
+{{- $checkIndex = add1 $checkIndex }}
+{{- if not (kindIs "map" $check) }}
+{{- fail (printf "externalCapacity.checks entry %d must be a mapping of check fields" $checkIndex) }}
+{{- end }}
+{{- if or (not $check.capacityID) (not $check.provider) (not $check.modelName) (not $check.credentialSecretName) (not $check.credentialSecretKey) }}
+{{- fail (printf "externalCapacity.enabled requires each check to set capacityID, provider, modelName, credentialSecretName, and credentialSecretKey (check %d)" $checkIndex) }}
+{{- end }}
+{{- $entry := dict "capacityID" $check.capacityID "provider" $check.provider "modelName" $check.modelName "credentialSecretName" $check.credentialSecretName "credentialSecretKey" $check.credentialSecretKey }}
+{{- if hasKey $check "blockAtPercent" }}{{- $_ := set $entry "blockAtPercent" $check.blockAtPercent }}{{- end }}
+{{- if hasKey $check "resumeAtPercent" }}{{- $_ := set $entry "resumeAtPercent" $check.resumeAtPercent }}{{- end }}
+{{- if $check.pollIntervalSeconds }}{{- $_ := set $entry "pollIntervalSeconds" $check.pollIntervalSeconds }}{{- end }}
+{{- if $check.timeoutSeconds }}{{- $_ := set $entry "timeoutSeconds" $check.timeoutSeconds }}{{- end }}
+{{- if $check.maxAgeSeconds }}{{- $_ := set $entry "maxAgeSeconds" $check.maxAgeSeconds }}{{- end }}
+{{- if $check.baseURL }}{{- $_ := set $entry "baseURL" $check.baseURL }}{{- end }}
+{{- $entries = append $entries $entry }}
+{{- end }}
+{{- $checksConfig := toYaml (dict "checks" $entries) }}
+{{- $configMaps := deepCopy (.Values.configMaps | default dict) }}
+{{- $_ := set $configMaps "external-capacity-checks" (dict
+  "suffix" "external-capacity-checks"
+  "data" (dict "checks.yaml" $checksConfig)) }}
+{{- $_ := set .Values "configMaps" $configMaps }}
+{{- $persistence := deepCopy (.Values.persistence | default dict) }}
+{{- $_ := set $persistence "external-capacity-checks" (dict
+  "type" "configMap"
+  "identifier" "external-capacity-checks"
+  "globalMounts" (list (dict "path" "/etc/courier/external-capacity" "readOnly" true))) }}
+{{- $_ := set .Values "persistence" $persistence }}
+{{- $args = append $args "--external-capacity-checks-file=/etc/courier/external-capacity/checks.yaml" }}
+{{- end }}
+{{- end }}
 {{- $evidence := .Values.evidence }}
 {{- if $evidence.enabled }}
 {{- if not $evidence.keySecret }}
@@ -530,6 +575,39 @@
 {{- if not $hasEvidenceKeySecret }}{{- $args = append $args (printf "--evidence-intake-key-secret=%s" $evidence.keySecret) }}{{- end }}
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
 {{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
+{{- end }}
+{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
+  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
+  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
+  pins both lists to those sources. */}}
+{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
+{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
+{{- $litellm := .Values.litellm }}
+{{- if $litellm.enabled }}
+{{- if not $litellm.operatorNamespaces }}
+{{- fail "litellm.enabled requires litellm.operatorNamespaces" }}
+{{- end }}
+{{- /* Explicit args win, resolved with Go flag-package semantics so any
+  form (--flag, -flag, --flag value, --flag=value) counts and the manager's
+  own last-occurrence rule decides between it and the rendered value. The
+  repeatable namespace flag accumulates instead of replacing: the chart
+  renders RBAC from litellm.operatorNamespaces, so an explicit namespace
+  adds a flag whose RBAC the operator must provide. A scan the manager
+  would exit on, or a bare watched flag that swallows a following chart
+  flag as its value, fails the render instead. */}}
+{{- $litellmScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "litellm-proxy-selector" "litellm-operator-namespace") "out" $litellmScan) }}
+{{- if get $litellmScan "broken" }}
+{{- fail "controllers.main.containers.main.args end on a bare flag or carry a malformed flag or -h/--help: the manager exits at startup, so litellm discovery cannot render usable flags" }}
+{{- end }}
+{{- if or (hasPrefix "-" (default "" (get $litellmScan "litellm-operator-namespace"))) (hasPrefix "-" (default "" (get $litellmScan "litellm-proxy-selector"))) }}
+{{- fail "a bare --litellm-operator-namespace or --litellm-proxy-selector in controllers.main.containers.main.args takes the next argument as its value, and that argument is a chart-injected flag the manager validates as an invalid namespace or selector: the manager exits at startup" }}
+{{- end }}
+{{- range $ns := $litellm.operatorNamespaces }}
+{{- $flag := printf "--litellm-operator-namespace=%s" $ns }}
+{{- if and (not (has $flag $args)) (ne $ns (get $litellmScan "litellm-operator-namespace")) }}{{- $args = append $args $flag }}{{- end }}
+{{- end }}
+{{- if and $litellm.proxySelector (not (get $litellmScan "litellm-proxy-selector.seen")) }}{{- $args = append $args (printf "--litellm-proxy-selector=%s" $litellm.proxySelector) }}{{- end }}
 {{- end }}
 {{- $contributeAPI := .Values.contributeAPI }}
 {{- if $contributeAPI.enabled }}
@@ -608,12 +686,6 @@
    Secret, validateContributeReadFlags (cmd/main.go) exits the manager at
    startup, so a live console fails the render on that pairing before any
    status URL check. */}}
-{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
-  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
-  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
-  pins both lists to those sources. */}}
-{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
-{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
 {{- $managerServesStatusReads := true }}
 {{- if $consoleLive }}
 {{- $statusRead := dict }}

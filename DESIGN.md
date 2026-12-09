@@ -837,6 +837,32 @@ controller restarts. A transient rate limit never carries the hint — its
 `Retry-After` belongs to in-process retry policy. Operators may inspect the
 `CapacityRecovery` condition and LaneProfile `capacityCooldown` status.
 
+Opt-in external capacity admission (#981) gates the same capacity identity on a
+provider's *observed* remaining quota rather than a run's exhaustion report.
+`internal/extcap` runs one poller per configured check (checks file rendered by
+the chart, mounted at `--external-capacity-checks-file`; empty file disables the
+whole seam) and answers a bounded posture — available, blocked, or unknown — per
+identity. Every replica runs its own pollers: a standby's read API and metrics
+serve fresh independent readings of its own, never observations transferred
+from the leader. A reading at or below `blockAtPercent` (default 50) blocks;
+only a reading at or above `resumeAtPercent` (default 60) resumes, so a reading
+inside the band keeps the current decision (reason `below-resume-threshold`)
+and an unknown or stale one never resumes.
+Missing, malformed, duplicate-model, out-of-range, or fetch-failed observations
+fail closed. Source discovery, Pending admission, and CI-repair reacquisition
+consult the posture, while already-admitted runs finish untouched; admission
+re-checks freshness rather than reusing an allow that outlived the observation,
+so a restart cannot replay a stale decision. Provider credentials are Secret
+key references resolved per fetch through the direct API reader — never inline
+values — and MiniMax's adapter measures only the subscription-plan remains
+endpoint's `general` coding row (other rows meter separate pools), reading its
+validated percentages (the countdown field is known-broken upstream), refusing
+redirects with fixed text and honoring the business error the endpoint rides on
+HTTP 200. The MiniMax provider needs no RBAC change: the manager already reads
+Secrets. Metrics (`courier_external_capacity_*`) and the read API's
+`LaneHealth.externalCapacity` carry only the closed-vocabulary state, reason,
+age, and block duration; fetch failures log only the identity and closed reason.
+
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or
 terminating. A source may implement optional `CapacityRecoveryPreparer` and
@@ -2548,6 +2574,48 @@ design records the #286 exclusion-overflow outage as the
 motivating case while leaving the overflow *strategy* to #286 and retention to
 #287; #290 owns the source-health semantics and #292 the views this layer feeds.
 
+**Opt-in LiteLLM operator discovery (#958).**
+With `--litellm-operator-namespace` set (repeatable), the manager runs
+in-process passes over the listed namespaces, listing the LiteLLM operator's
+`LiteLLMProxy` and `LiteLLMModel` resources through a dynamic unstructured
+client: no operator types are vendored, and the reads use their own client so
+the cached-client informer boundary is untouched. Each List is paged under a
+hard item cap. Each pass classifies bounded findings — CRDs absent, Forbidden,
+ambiguous bindings, pins confirmed dangling, pins to unobservable targets,
+proxies not `Ready`, Ready proxies no discovered model can bind to, empty
+inventory — and reports them as the `litellm` connector's `discovery`
+capability state and availability in the connector diagnostics vocabulary:
+absent CRDs are unsupported; a pass that could not be completed at all — a
+transport failure, a read truncated at the item cap, or every listed namespace
+refused — is unreachable; a subset of namespaces refused, or any other
+configuration finding (ambiguous binding, dangling pin, proxy not `Ready`, empty
+inventory), is degraded, matching the connector vocabulary where `degraded`
+means reachable-but-failing-a-subset and `unreachable` means not reachable at
+all; otherwise available. Diagnostics are honest
+about their scope: only the listed namespaces and selector are observed, so a
+pin into an unobserved or selector-filtered target is an informational
+out-of-scope finding, `Dangling` fires only where the target namespace's proxy
+inventory was complete, and `Unserved` only where every listed namespace's
+model inventory was read and the proxy's own `status.observedModels` reports
+no folded model, since an unreadable or unlisted namespace could hold a
+serving pin that upstream's count already vouches for.
+Readiness means reconciled-CR evidence, not gateway inference health: a
+`Ready=True` condition stamped with an older `observedGeneration` counts as not
+ready, as the current spec is unreconciled.
+The aggregate state reaches the connector's metric half while the counts and
+capped name samples ride the redacted, debug-gated log half of the same
+diagnostic; nothing beyond them is retained, and no finding is a silent
+fallback. Unset flags build and list nothing: the chart renders neither
+flags nor RBAC, so the default deployment is identical to one without the
+feature. The chart's `litellm` values block renders the flags plus a namespaced
+read-only Role/RoleBinding pair per operator namespace for the operator
+ServiceAccount — never cluster-scoped rules — so a namespace passed directly
+to the manager flags instead of `litellm.operatorNamespaces` needs
+operator-managed RBAC. That grant reads `LiteLLMModel` specs, whose params may
+carry provider keys, so namespace selection should account for that read
+surface. Virtual-key lifecycle, secret binding, and per-run credential minting
+are out of scope; discovery is read-only observation.
+
 **Portable views and alerts (#292).**
 [docs/observability-dashboards-and-alerts.md](./docs/observability-dashboards-and-alerts.md)
 specifies the backend-neutral dashboard information architecture and alert
@@ -3292,8 +3360,21 @@ network in front of the console, in which case the rightmost non-proxy
 header is never read, and a named network makes that header trusted, so
 the knob shrinks the shared-bucket lockout rather than the peer trust.
 The attempt table is bounded: expired windows are swept on every write
-and an overflow evicts one arbitrary entry, mirroring the dependency
-cache's per-IP table. `--login-rate-limit=false` opts out for a console
+and a full table evicts nothing — an entry's presence is what denies, and
+evicting one hands a throttled client its budget back (#966). Failures
+from client keys a full table cannot track count into one shared overflow
+window, so untracked clients share a bounded guess budget instead of
+comparing for free; a correct token from an untracked address is refused
+only after that shared budget is spent, never by fullness alone. The
+shared window is not reset when the table frees slots: it lives for its
+whole fixed window whatever the table holds, so a table that empties and
+refills inside that window keeps the budget already spent. An untracked
+address is refused only while both conditions hold: the table is full and
+the shared window is spent; a freed slot admits untracked failures into
+their own windows again. Clearing the budget on freed slots would let a
+spray reset it by emptying the table between guesses. The dependency
+cache's per-IP table keeps its arbitrary eviction: it meters cache reads,
+not an auth boundary. `--login-rate-limit=false` opts out for a console
 behind a proxy that already throttles, and
 `--login-rate-limit-attempts`/`--login-rate-limit-window` bound the posture
 within 1..1000 and 1s..24h. The console warns at startup when the throttle is
