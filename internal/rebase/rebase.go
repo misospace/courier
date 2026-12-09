@@ -32,7 +32,6 @@ package rebase
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -512,12 +511,22 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 	cmd := exec.CommandContext(checkCtx, "go", "build", "./...")
 	cmd.Dir = w.Directory
 	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=readonly", "GOWORK=off")
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr cappedBuffer
+	stdout.limit = maxBuildOutputBytes
+	stderr.limit = maxToolStderrBytes
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err == nil {
 		return "", false
+	}
+	// A failed build whose output overflowed a capture bound cannot be
+	// attributed: the discarded tail may carry the PR-touched-path error
+	// that would have stopped publication. Incomplete evidence stops the
+	// attempt rather than publishing on a partial verdict.
+	if stdout.overflow || stderr.overflow {
+		return fmt.Sprintf("the bounded Go build failed and its output overflowed the %d MiB stdout / %d MiB stderr capture bound; the discarded tail may carry a PR-touched-path error, so the attempt stops rather than publish on incomplete evidence",
+			maxBuildOutputBytes>>20, maxToolStderrBytes>>20), true
 	}
 	failed := normalizePaths(buildFailurePaths(stdout.String()+stderr.String()), w.Directory)
 	prFailed := intersect(failed, touched)

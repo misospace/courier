@@ -417,6 +417,69 @@ func TestBoundedCheckFailureOutsidePRPathsPublishes(t *testing.T) {
 	}
 }
 
+// A bounded Go build that fails with output past the capture bound cannot be
+// attributed: the discarded tail may carry the PR-touched-path error that
+// would have stopped publication. The attempt stops even when the retained
+// prefix names only unrelated paths, because the evidence is incomplete.
+func TestBoundedCheckOverflowStopsPublication(t *testing.T) {
+	// overBoundPayload builds build output whose unrelated diagnostics alone
+	// exceed the given bound, with the PR-touched-path error placed past it —
+	// exactly the evidence a truncated capture would lose.
+	overBoundPayload := func(bound int) string {
+		var payload strings.Builder
+		for payload.Len() <= bound {
+			fmt.Fprintf(&payload, "unrelated/pkg%d/file.go:%d:1: undefined: filler\n", payload.Len(), payload.Len())
+		}
+		return payload.String() + "touched.go:9:9: undefined: afterTheBound\n"
+	}
+	tests := []struct {
+		name   string
+		stream string // the fake toolchain's output stream
+		bound  int
+	}{
+		{name: "stderr past the bound", stream: ">&2", bound: maxToolStderrBytes},
+		{name: "stdout past the bound", stream: "", bound: maxBuildOutputBytes},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t,
+				map[string]string{"other.txt": "main content\n"},
+				map[string]string{
+					"go.mod":     "module example.com/overflow\n\ngo 1.21\n",
+					"touched.go": "package main\n\nfunc touched() {}\n",
+				},
+			)
+			payload := filepath.Join(t.TempDir(), "build-output.txt")
+			writeFile(t, payload, overBoundPayload(tt.bound))
+			script := fmt.Sprintf("#!/bin/sh\ncat '%s' %s\nexit 1\n", payload, tt.stream)
+			t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			result := execute(t, f, f.head)
+			if result.Outcome != OutcomeSemanticConflict {
+				t.Fatalf("outcome = %q (%s), want the attempt stopped on incomplete evidence", result.Outcome, result.Reason)
+			}
+			if !strings.Contains(result.Reason, "capture bound") {
+				t.Fatalf("reason = %q, want the bounded overflow diagnostic", result.Reason)
+			}
+			if got := remoteHead(t, f); got != f.head {
+				t.Fatalf("remote head = %q, want the untouched admission head", got)
+			}
+		})
+	}
+}
+
+// writeFakeGo installs an executable stand-in for the go binary and returns
+// the directory holding it, so a test can drive the bounded build check's
+// process-level outcomes without a real toolchain.
+func writeFakeGo(t *testing.T, script string) string {
+	t.Helper()
+	directory := t.TempDir()
+	executable := filepath.Join(directory, "go")
+	if err := os.WriteFile(executable, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake go: %v", err)
+	}
+	return directory
+}
+
 // The leased push refuses an empty lease outright: an unconditional force
 // push is never an accident away.
 func TestPushForceWithLeaseRequiresLease(t *testing.T) {

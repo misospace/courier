@@ -360,6 +360,8 @@ func run(ctx context.Context, directory string, args ...string) ([]byte, error) 
 // process environment. Only trusted, fixed values pass through it — the
 // editor pin for a scripted rebase continue — never interpolated content.
 func runWithEnv(ctx context.Context, directory string, env []string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if directory != "" {
 		cmd.Dir = directory
@@ -367,7 +369,12 @@ func runWithEnv(ctx context.Context, directory string, env []string, args ...str
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr boundedBuffer
+	stdout.limit = maxStdoutBytes
+	// Overflowing stdout stops git at once; the retained bytes are never
+	// handed back as the command's answer.
+	stdout.onOverflow = cancel
+	stderr.limit = maxStderrBytes
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	// Start and Wait are separated so a start failure — the local executor
@@ -377,7 +384,13 @@ func runWithEnv(ctx context.Context, directory string, env []string, args ...str
 		return nil, &CommandError{Args: append([]string(nil), args...), Err: err, Stderr: strings.TrimSpace(stderr.String())}
 	}
 	if err := cmd.Wait(); err != nil {
+		if stdout.overflow {
+			return nil, errOutputTooLarge
+		}
 		return nil, &CommandError{Args: append([]string(nil), args...), Err: err, Stderr: strings.TrimSpace(stderr.String()), started: true}
+	}
+	if stdout.overflow {
+		return nil, errOutputTooLarge
 	}
 	return stdout.Bytes(), nil
 }

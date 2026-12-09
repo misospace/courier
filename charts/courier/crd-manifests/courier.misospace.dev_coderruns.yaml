@@ -1108,6 +1108,12 @@ spec:
                     type: integer
                   sessions:
                     type: integer
+                  sessionsTruncated:
+                    description: |-
+                      SessionsTruncated reports that the run's distinct-session tally hit
+                      its bound and later session ids were dropped, so Sessions is a lower
+                      bound, not the run's session count.
+                    type: boolean
                   spendState:
                     description: |-
                       SpendState names the model gateway's spend report for the run:

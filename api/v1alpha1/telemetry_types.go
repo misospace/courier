@@ -49,14 +49,19 @@ const (
 // termination reason, so it keeps only run-level totals and a bounded
 // per-agent subagent list.
 type RunTelemetry struct {
-	ModelCalls     int             `json:"modelCalls,omitempty"`
-	ToolCalls      int             `json:"toolCalls,omitempty"`
-	Sessions       int             `json:"sessions,omitempty"`
-	MaxContext     int64           `json:"maxContext,omitempty"`
-	Tokens         *TokenUsage     `json:"tokens,omitempty"`
-	Subagents      []SubagentTally `json:"subagents,omitempty"`
-	DurationMillis int64           `json:"durationMillis,omitempty"`
-	Continuations  int             `json:"continuations,omitempty"`
+	ModelCalls int `json:"modelCalls,omitempty"`
+	ToolCalls  int `json:"toolCalls,omitempty"`
+	Sessions   int `json:"sessions,omitempty"`
+	// SessionsTruncated reports that the run's distinct-session tally hit
+	// its bound and later session ids were dropped, so Sessions is a lower
+	// bound, not the run's session count.
+	// +optional
+	SessionsTruncated bool            `json:"sessionsTruncated,omitempty"`
+	MaxContext        int64           `json:"maxContext,omitempty"`
+	Tokens            *TokenUsage     `json:"tokens,omitempty"`
+	Subagents         []SubagentTally `json:"subagents,omitempty"`
+	DurationMillis    int64           `json:"durationMillis,omitempty"`
+	Continuations     int             `json:"continuations,omitempty"`
 	// SpendState names the model gateway's spend report for the run:
 	// "reported", "partial", or "unknown" (#960). Empty means the run recorded
 	// no gateway telemetry at all, which is not a claim that spend is unknown.
