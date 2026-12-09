@@ -352,6 +352,28 @@
 {{- end }}
 {{- end }}
 {{- end }}
+{{- $advisory := $secure.completionAdvisory | default dict }}
+{{- $advisoryMode := $advisory.mode | default "" | toString | trim | lower }}
+{{- $advisoryModel := $advisory.model | default "" | toString | trim }}
+{{- if $advisoryMode }}
+{{- if not (has $advisoryMode (list "off" "observe" "act")) }}
+{{- fail (printf "secure.completionAdvisory.mode %q is not a valid completion-advisory mode (want off, observe, or act)" $advisoryMode) }}
+{{- end }}
+{{- if eq $advisoryMode "off" }}
+{{- if $advisoryModel }}
+{{- fail "secure.completionAdvisory.mode is off but secure.completionAdvisory.model is set: the disabled baseline carries no decision model" }}
+{{- end }}
+{{- else }}
+{{- if not $advisoryModel }}
+{{- fail (printf "secure.completionAdvisory.mode %q requires secure.completionAdvisory.model: the judge needs a decision model" $advisoryMode) }}
+{{- end }}
+{{- if not $secure.modelGateway.url }}
+{{- fail (printf "secure.completionAdvisory.mode %q requires secure.modelGateway.url: the judge rides the deployment's model gateway" $advisoryMode) }}
+{{- end }}
+{{- $args = append $args (printf "--completion-advisory-mode=%s" $advisoryMode) }}
+{{- $args = append $args (printf "--completion-advisory-model=%s" $advisoryModel) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- if $secure.enabled }}
 {{- $persistence := deepCopy (.Values.persistence | default dict) }}
@@ -639,6 +661,20 @@
 {{- end }}
 {{- if not $hasReadAPITokenSecret }}{{- $args = append $args (printf "--readapi-token-secret=%s" $readAPI.keySecret) }}{{- end }}
 {{- if not $hasReadAPIBind }}{{- $args = append $args (printf "--readapi-bind=:%d" (int $readAPI.port)) }}{{- end }}
+{{- end }}
+{{- $operatorAPI := .Values.operatorAPI }}
+{{- if $operatorAPI.enabled }}
+{{- if not $operatorAPI.keySecret }}
+{{- fail "operatorAPI.enabled requires operatorAPI.keySecret" }}
+{{- end }}
+{{- $hasOperatorAPITokenSecret := false }}
+{{- $hasOperatorAPIBind := false }}
+{{- range $arg := $args }}
+{{- if hasPrefix "--operator-api-token-secret=" $arg }}{{- $hasOperatorAPITokenSecret = true }}{{- end }}
+{{- if hasPrefix "--operator-api-bind=" $arg }}{{- $hasOperatorAPIBind = true }}{{- end }}
+{{- end }}
+{{- if not $hasOperatorAPITokenSecret }}{{- $args = append $args (printf "--operator-api-token-secret=%s" $operatorAPI.keySecret) }}{{- end }}
+{{- if not $hasOperatorAPIBind }}{{- $args = append $args (printf "--operator-api-bind=:%d" (int $operatorAPI.port)) }}{{- end }}
 {{- end }}
 {{- $operatorConsole := .Values.operatorConsole }}
 {{- /* The console's contribution attempt state is per-process, so every live

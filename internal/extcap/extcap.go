@@ -77,6 +77,15 @@ type Posture struct {
 	BlockedSince time.Time
 }
 
+// CapacityPosturer is the admission seam between a Registry and its
+// consumers (#981): ok=false means no check is configured for the identity
+// and gates treat it as unrestricted. *Registry implements it, and the
+// controller's admission gate, the source runner's discovery pause, and the
+// wiring binding the registry to both share this one declaration.
+type CapacityPosturer interface {
+	Posture(capacityID string) (Posture, bool)
+}
+
 // CheckConfig is one opt-in external capacity check pinned to a durable
 // capacity identity.
 type CheckConfig struct {

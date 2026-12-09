@@ -801,6 +801,75 @@ func TestChartRendersReadAPI(t *testing.T) {
 	}
 }
 
+// TestChartRendersOperatorAPI checks the operator action API chart wiring: the
+// manager flags and the ClusterIP Service appear only when operatorAPI.enabled
+// is set, the bearer-token Secret name and bind port are passed through, and
+// enabling without a key Secret fails the render instead of serving an
+// unauthenticated API.
+func TestChartRendersOperatorAPI(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// Off by default: no operator action API flags and no Service.
+	disabled := runHelm(t, chartDir, "template", "courier", ".")
+	if strings.Contains(disabled, "--operator-api-") {
+		t.Fatal("default chart output unexpectedly renders operator action API flags")
+	}
+	if strings.Contains(disabled, "courier-operator-api") {
+		t.Fatal("default chart output unexpectedly renders the operator action API Service")
+	}
+
+	// Enabled without a key Secret fails the render.
+	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "operatorAPI.enabled=true",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail without operatorAPI.keySecret, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "operatorAPI.enabled requires operatorAPI.keySecret") {
+		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+
+	// Enabled with a key Secret: the flags and the Service are rendered.
+	enabled := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "operatorAPI.enabled=true",
+		"--set", "operatorAPI.keySecret=action-token",
+	)
+	for _, want := range []string{
+		"--operator-api-token-secret=action-token",
+		"--operator-api-bind=:8085",
+	} {
+		if !strings.Contains(enabled, want) {
+			t.Fatalf("operator action API chart output is missing %q", want)
+		}
+	}
+	service := chartDoc(t, enabled, "Service", "courier-operator-api")
+	for _, want := range []string{"type: ClusterIP", "port: 80", "targetPort: 8085"} {
+		if !strings.Contains(service, want) {
+			t.Errorf("operator action API Service is missing %q:\n%s", want, service)
+		}
+	}
+
+	// A non-default port drives both the bind arg and the Service targetPort.
+	custom := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "operatorAPI.enabled=true",
+		"--set", "operatorAPI.keySecret=action-token",
+		"--set", "operatorAPI.port=9091",
+	)
+	if !strings.Contains(custom, "--operator-api-bind=:9091") {
+		t.Fatal("operator action API chart output is missing --operator-api-bind=:9091")
+	}
+	service = chartDoc(t, custom, "Service", "courier-operator-api")
+	if !strings.Contains(service, "targetPort: 9091") {
+		t.Errorf("operator action API Service is missing targetPort: 9091:\n%s", service)
+	}
+}
+
 // TestChartRendersRetentionConfiguration checks the #287 retention block is
 // rendered as the matching manager flags, and that an explicit args override
 // wins over the value.
@@ -1463,6 +1532,109 @@ func modelGatewayPolicyArgs() []string {
 		"--set", "secure.modelGateway.networkPolicy.namespace=courier-native",
 		"--set", "secure.modelGateway.networkPolicy.podSelector.app=courier-native-model-gateway",
 		"--set", "secure.modelGateway.networkPolicy.port=4000",
+	}
+}
+
+// TestChartRendersCompletionAdvisory pins the #935 chart contract: the
+// advisory independent completion check is deployment configuration that
+// renders into the manager args only when configured, in the harness's mode
+// vocabulary, and a half-configured block fails the render instead of
+// reaching a manager that would park runs.
+func TestChartRendersCompletionAdvisory(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	for _, mode := range []string{"observe", "act"} {
+		args := secureRenderArgs(
+			"--set", "secure.modelGateway.url=http://litellm:4000/v1",
+			"--set", "secure.completionAdvisory.mode="+mode,
+			"--set", "secure.completionAdvisory.model=judge-model",
+		)
+		out := runHelm(t, chartDir, args...)
+		if !strings.Contains(out, "--completion-advisory-mode="+mode) {
+			t.Fatalf("mode %q: chart output is missing the advisory mode flag:\n%s", mode, out)
+		}
+		if !strings.Contains(out, "--completion-advisory-model=judge-model") {
+			t.Fatalf("mode %q: chart output is missing the advisory model flag:\n%s", mode, out)
+		}
+	}
+
+	// The disabled baseline renders no advisory flags at all.
+	baseline := runHelm(t, chartDir, secureRenderArgs()...)
+	for _, unwanted := range []string{"--completion-advisory-mode", "--completion-advisory-model"} {
+		if strings.Contains(baseline, unwanted) {
+			t.Fatalf("baseline chart output unexpectedly contains %q", unwanted)
+		}
+	}
+
+	// The advisory is secure-mode configuration: a configured block on a
+	// non-secure install stays inert, like every other secure.* block,
+	// instead of rendering args whose manager exits at startup without
+	// --secure-mode.
+	inert := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "secure.completionAdvisory.mode=observe",
+		"--set", "secure.completionAdvisory.model=judge-model",
+	)
+	for _, unwanted := range []string{"--completion-advisory-mode", "--completion-advisory-model"} {
+		if strings.Contains(inert, unwanted) {
+			t.Fatalf("non-secure chart output unexpectedly contains %q", unwanted)
+		}
+	}
+
+	rejects := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "observe without a decision model",
+			args: secureRenderArgs(
+				"--set", "secure.modelGateway.url=http://litellm:4000/v1",
+				"--set", "secure.completionAdvisory.mode=observe",
+			),
+			want: "requires secure.completionAdvisory.model",
+		},
+		{
+			name: "act without a gateway",
+			args: secureRenderArgs(
+				"--set", "secure.completionAdvisory.mode=act",
+				"--set", "secure.completionAdvisory.model=judge-model",
+			),
+			want: "requires secure.modelGateway.url",
+		},
+		{
+			name: "off with a decision model",
+			args: secureRenderArgs(
+				"--set", "secure.completionAdvisory.mode=off",
+				"--set", "secure.completionAdvisory.model=judge-model",
+			),
+			want: "the disabled baseline carries no decision model",
+		},
+		{
+			name: "unknown mode",
+			args: secureRenderArgs(
+				"--set", "secure.modelGateway.url=http://litellm:4000/v1",
+				"--set", "secure.completionAdvisory.mode=shadow",
+				"--set", "secure.completionAdvisory.model=judge-model",
+			),
+			want: "not a valid completion-advisory mode",
+		},
+	}
+	for _, reject := range rejects {
+		t.Run(reject.name, func(t *testing.T) {
+			out, err := runHelmOutput(t, chartDir, reject.args...)
+			if err == nil {
+				t.Fatalf("expected helm template to fail for %s, but it succeeded:\n%s", reject.name, out)
+			}
+			if !strings.Contains(out, reject.want) {
+				t.Fatalf("helm template failed without the expected message for %s:\n%s", reject.name, out)
+			}
+		})
 	}
 }
 
