@@ -38,6 +38,8 @@ func TestEmitterEmitsValidJSONWithRunMetadata(t *testing.T) {
 	err := emitter.Emit(Event{
 		Type:   EventRunExit,
 		RunID:  "coderrun-acme-7",
+		Lane:   "review-fast",
+		RunUID: "5f0c1b6e-6b3f-4a52-9b0c-1a2b3c4d5e6f",
 		Repo:   "acme/widgets",
 		Ref:    7,
 		Mode:   "resolve-issue",
@@ -55,16 +57,18 @@ func TestEmitterEmitsValidJSONWithRunMetadata(t *testing.T) {
 	}
 	event := events[0]
 	for field, want := range map[string]any{
-		"time":   "2026-09-21T12:00:00Z",
-		"event":  EventRunExit,
-		"run_id": "coderrun-acme-7",
-		"repo":   "acme/widgets",
-		"ref":    float64(7),
-		"mode":   "resolve-issue",
-		"brief":  "brief-redactor",
-		"role":   "coordinator",
-		"model":  "any-provider/any-model",
-		"status": StatusOK,
+		"time":    "2026-09-21T12:00:00Z",
+		"event":   EventRunExit,
+		"run_id":  "coderrun-acme-7",
+		"lane":    "review-fast",
+		"run_uid": "5f0c1b6e-6b3f-4a52-9b0c-1a2b3c4d5e6f",
+		"repo":    "acme/widgets",
+		"ref":     float64(7),
+		"mode":    "resolve-issue",
+		"brief":   "brief-redactor",
+		"role":    "coordinator",
+		"model":   "any-provider/any-model",
+		"status":  StatusOK,
 	} {
 		got, ok := event[field]
 		if !ok {
@@ -89,7 +93,7 @@ func TestEmitterOmitsOptionalFields(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("emitted %d events, want 1", len(events))
 	}
-	for _, optional := range []string{"repo", "ref", "mode", "brief", "role", "model", "status", "detail"} {
+	for _, optional := range []string{"lane", "run_uid", "repo", "ref", "mode", "brief", "role", "model", "status", "detail"} {
 		if _, ok := events[0][optional]; ok {
 			t.Fatalf("absent field %q must be omitted from the JSON line", optional)
 		}
@@ -261,6 +265,41 @@ func TestEmitterRedactsSecretsAtEveryLevel(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestEmitterRedactsCorrelationIdentity pins that the usage-telemetry
+// correlation fields (#960) pass through the redactor like every other string
+// field: a secret that appears inside a lane or run UID never reaches the log
+// store verbatim.
+func TestEmitterRedactsCorrelationIdentity(t *testing.T) {
+	var out bytes.Buffer
+	emitter := NewEmitter(&out, LevelInfo)
+	emitter.Redactor().Register(fakeGitToken)
+	err := emitter.Emit(Event{
+		Type:   EventModelCall,
+		RunID:  "run-correlate",
+		Lane:   "lane-" + fakeGitToken,
+		RunUID: "uid-" + fakeGitToken,
+	})
+	if err != nil {
+		t.Fatalf("Emit() error = %v", err)
+	}
+	if strings.Contains(out.String(), fakeGitToken) {
+		t.Fatal("a registered secret survived the correlation fields")
+	}
+	events := parseEventLines(t, &out)
+	if len(events) != 1 {
+		t.Fatalf("emitted %d events, want 1", len(events))
+	}
+	for _, field := range []string{"lane", "run_uid"} {
+		value, ok := events[0][field].(string)
+		if !ok {
+			t.Fatalf("field %q is missing or not a string: %v", field, events[0][field])
+		}
+		if !strings.Contains(value, RedactedPlaceholder) {
+			t.Fatalf("field %q was not redacted", field)
+		}
 	}
 }
 

@@ -197,6 +197,28 @@ console's header identity; the per-run policies fence untrusted workers.
 Secure-mode tests require the per-run policies to exist before any run pod
 is created.
 
+### Usage correlation
+
+Every native run's `model.call` and `model.telemetry` events carry run
+identity: the run name, the run UID, the lane name, the repo, and the role.
+They also carry the model id the gateway sees. The lane name rides the run's
+existing pod environment as `COURIER_LANE`, so an operator can join gateway
+usage to a run.
+
+A gateway request carries a spend report, or it carries none.
+`status.telemetry.spendState` names how much of the run `spendUsd` covers:
+`reported` when the gateway priced every model request, `partial` when it
+priced some of them, and `unknown` when it priced none. `spendUsd` sums the
+gateway's own prices and appears with `reported` and `partial`. A run with no
+price records the explicit `unknown`, never a zero. The read API run detail
+serves these facts in a nonsecret `usage` block. No credential material crosses
+that projection. A run that ends before its first model request records no
+telemetry, so a capability-gate failure keeps its probe spend in the logs.
+
+Upgrade, rollback, and RBAC guidance for these fields lives in
+[docs/observability-signals-and-health.md](docs/observability-signals-and-health.md)
+and [docs/native-graduation-runbook.md](docs/native-graduation-runbook.md).
+
 ## Design
 
 - **Inform, don't constrain.** Give the coordinator context and tools; trust its

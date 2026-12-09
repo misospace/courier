@@ -694,6 +694,161 @@ func TestAnthropicStreamCarriesUsageFromStartAndDelta(t *testing.T) {
 	}
 }
 
+// --- gateway-reported spend on the Messages stream (#960) -------------------
+
+// anthropicSpendStream runs one Messages turn with the usage objects the caller
+// names: a nil object means the event named no usage at all. It returns the
+// usage the turn's terminal carries.
+func anthropicSpendStream(t *testing.T, startUsage map[string]any, deltaUsages ...map[string]any) *Usage {
+	t.Helper()
+	payloads := []string{anthropicPayload(t, map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_1", "usage": startUsage}})}
+	for _, usage := range deltaUsages {
+		payloads = append(payloads, anthropicPayload(t, map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"}, "usage": usage}))
+	}
+	payloads = append(payloads, anthropicPayload(t, map[string]any{"type": "message_stop"}))
+	transport, _, cleanup := anthropicFor(t, anthropicSSE(payloads...))
+	defer cleanup()
+	events, err := transport.StreamChat(context.Background(), ChatRequest{Model: "MiniMax-M3.1-Flash", Messages: []Message{{Role: "user", Content: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := events[len(events)-1]
+	if last.Kind != KindFinal {
+		t.Fatalf("terminal event = %+v, want final", last)
+	}
+	return last.Usage
+}
+
+// TestAnthropicStreamCarriesGatewaySpend pins the price the Messages stream
+// reports (#960): either usage object may name it, the later value stands as
+// the cumulative count beside it does, and an object that names no price leaves
+// the unknown standing rather than pricing the turn at zero.
+func TestAnthropicStreamCarriesGatewaySpend(t *testing.T) {
+	tests := []struct {
+		name       string
+		start      map[string]any
+		deltas     []map[string]any
+		wantUsage  bool
+		wantSpend  *float64
+		wantInput  int64
+		wantOutput int64
+	}{
+		{
+			name:      "the opening envelope prices the turn",
+			start:     map[string]any{"input_tokens": 250, "cost": 0.0011},
+			deltas:    []map[string]any{{"output_tokens": 45}},
+			wantUsage: true, wantSpend: spendPtr(0.0011), wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "the last priced delta stands",
+			start:     map[string]any{"input_tokens": 250, "cost": 0.0011},
+			deltas:    []map[string]any{{"output_tokens": 30, "cost": 0.0029}, {"output_tokens": 45, "cost": 0.0042}},
+			wantUsage: true, wantSpend: spendPtr(0.0042), wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "an unpriced delta keeps the price the stream already named",
+			start:     map[string]any{"input_tokens": 250},
+			deltas:    []map[string]any{{"output_tokens": 30, "cost": 0.0029}, {"output_tokens": 45}},
+			wantUsage: true, wantSpend: spendPtr(0.0029), wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "a report naming no price is an unknown",
+			start:     map[string]any{"input_tokens": 250},
+			deltas:    []map[string]any{{"output_tokens": 45}},
+			wantUsage: true, wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "an unreadable price leaves the counts exact",
+			start:     map[string]any{"input_tokens": 250},
+			deltas:    []map[string]any{{"output_tokens": 45, "cost": -0.5}},
+			wantUsage: true, wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "a text price in the opening envelope is an unknown beside exact counts",
+			start:     map[string]any{"input_tokens": 250, "cache_read_input_tokens": 60, "cost": "unknown"},
+			deltas:    []map[string]any{{"output_tokens": 45}},
+			wantUsage: true, wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "an object price in the opening envelope is an unknown",
+			start:     map[string]any{"input_tokens": 250, "cost": map[string]any{"usd": 0.5}},
+			deltas:    []map[string]any{{"output_tokens": 45}},
+			wantUsage: true, wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "a text price in a delta is an unknown beside the exact count",
+			start:     map[string]any{"input_tokens": 250},
+			deltas:    []map[string]any{{"output_tokens": 45, "cost": "unknown"}},
+			wantUsage: true, wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "a boolean price in a delta is an unknown",
+			start:     map[string]any{"input_tokens": 250},
+			deltas:    []map[string]any{{"output_tokens": 45, "cost": true}},
+			wantUsage: true, wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "a null price in a delta keeps the price the envelope named",
+			start:     map[string]any{"input_tokens": 250, "cost": 0.0011},
+			deltas:    []map[string]any{{"output_tokens": 45, "cost": nil}},
+			wantUsage: true, wantSpend: spendPtr(0.0011), wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:   "unusable counts void the price named beside them",
+			start:  map[string]any{"input_tokens": 250.5, "cost": 0.5},
+			deltas: []map[string]any{{"output_tokens": 45}},
+		},
+		{
+			name:   "a stream naming no usage prices nothing",
+			start:  nil,
+			deltas: []map[string]any{nil},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			usage := anthropicSpendStream(t, tt.start, tt.deltas...)
+			if !tt.wantUsage {
+				if usage != nil {
+					t.Fatalf("terminal usage = %+v, want none", usage)
+				}
+				return
+			}
+			if usage == nil {
+				t.Fatal("the terminal carries no usage, but the provider reported exact counts")
+			}
+			if usage.InputTokens != tt.wantInput || usage.OutputTokens != tt.wantOutput {
+				t.Fatalf("counts = %d/%d, want %d/%d", usage.InputTokens, usage.OutputTokens, tt.wantInput, tt.wantOutput)
+			}
+			switch {
+			case tt.wantSpend == nil && usage.SpendUSD != nil:
+				t.Fatalf("terminal spend = %v, want nil", *usage.SpendUSD)
+			case tt.wantSpend != nil && usage.SpendUSD == nil:
+				t.Fatal("terminal spend = nil, want the price the gateway named")
+			case tt.wantSpend != nil && *usage.SpendUSD != *tt.wantSpend:
+				t.Fatalf("terminal spend = %v, want %v", *usage.SpendUSD, *tt.wantSpend)
+			}
+		})
+	}
+}
+
+// TestAnthropicUsageCountsCacheBesideInput pins the Messages side of the cache
+// convention (#960 review): the envelope names its cache counts beside the input
+// count, so a total built from the parts adds them.
+func TestAnthropicUsageCountsCacheBesideInput(t *testing.T) {
+	usage := anthropicSpendStream(t,
+		map[string]any{"input_tokens": 200, "cache_read_input_tokens": 60, "cache_creation_input_tokens": 20},
+		map[string]any{"output_tokens": 40})
+	if usage == nil {
+		t.Fatal("the terminal carries no usage, but the provider reported exact counts")
+	}
+	if usage.CacheIncludedInInput {
+		t.Fatal("CacheIncludedInInput = true, want the Messages report's documented containment-free counts")
+	}
+	if got := usage.TokenTotal(); got != 320 {
+		t.Fatalf("TokenTotal = %d, want 320 (200 input + 60 read + 20 write + 40 output)", got)
+	}
+}
+
 // TestAnthropicStreamWithoutUsageRecordsNil pins the explicit-absence rule for
 // the Messages stream: a stream that never reports usage carries a nil usage on
 // its terminal, never an invented zero.

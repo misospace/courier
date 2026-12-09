@@ -481,6 +481,45 @@ func TestServerRunDetailUsesConfiguredRetentionWindows(t *testing.T) {
 	}
 }
 
+// TestServerRunDetailUsageServed pins that the nonsecret usage block (#960)
+// reaches the wire: the gateway's spend state and value, the token tally, and
+// the projected unknown for telemetry that recorded no state.
+func TestServerRunDetailUsageServed(t *testing.T) {
+	spent := runFixture("spent", "github-label", "local", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
+	spent.Status.Telemetry = &courierv1alpha1.RunTelemetry{
+		ModelCalls: 4,
+		Tokens:     &courierv1alpha1.TokenUsage{Input: 10, Output: 5, Total: 15},
+		SpendState: courierv1alpha1.SpendStateReported,
+		SpendUSD:   "0.0125",
+	}
+	teardless := runFixture("teardless", "github-label", "local", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
+	_, handler := serverFixture(t, &spent, &teardless)
+
+	envelope, body := envelopeOf(t, get(handler, "/v1/runs/spent"))
+	var detail RunDetail
+	if err := json.Unmarshal(envelope.Payload, &detail); err != nil {
+		t.Fatalf("detail payload: %v", err)
+	}
+	if detail.Usage == nil {
+		t.Fatalf("served detail has no usage block:\n%s", body)
+	}
+	if detail.Usage.ModelCalls != 4 || detail.Usage.SpendState != "reported" || detail.Usage.SpendUSD != "0.0125" {
+		t.Errorf("served usage = %+v", detail.Usage)
+	}
+	if detail.Usage.Tokens == nil || detail.Usage.Tokens.Total != 15 {
+		t.Errorf("served tokens = %+v", detail.Usage.Tokens)
+	}
+
+	envelope, body = envelopeOf(t, get(handler, "/v1/runs/teardless"))
+	var teardlessDetail RunDetail
+	if err := json.Unmarshal(envelope.Payload, &teardlessDetail); err != nil {
+		t.Fatalf("teardless detail payload: %v", err)
+	}
+	if teardlessDetail.Usage != nil || strings.Contains(body, `"usage"`) {
+		t.Errorf("teardless run served usage = %+v, want no block", teardlessDetail.Usage)
+	}
+}
+
 // TestServerRedactionEndToEnd pushes a fully populated run through the HTTP
 // surface and requires every sensitive substring to be absent from the
 // response body.
@@ -533,6 +572,18 @@ func TestServerRedactionEndToEnd(t *testing.T) {
 			TerminationReason: "OOMKilled",
 		},
 	}
+	// The usage block projects nonsecret spend and token fields; subagent
+	// identities inside telemetry are names and models the read model never
+	// projects, even with the block present (#960).
+	run.Status.Telemetry = &courierv1alpha1.RunTelemetry{
+		ModelCalls: 5,
+		Tokens:     &courierv1alpha1.TokenUsage{Input: 100, Total: 100},
+		Subagents: []courierv1alpha1.SubagentTally{
+			{Agent: "SECRET-TELEMETRY-AGENT", Model: "SECRET-TELEMETRY-MODEL", Calls: 1},
+		},
+		SpendState: courierv1alpha1.SpendStateReported,
+		SpendUSD:   "0.01",
+	}
 	_, handler := serverFixture(t, &run)
 
 	detailRec := get(handler, "/v1/runs/run")
@@ -557,6 +608,8 @@ func TestServerRedactionEndToEnd(t *testing.T) {
 			// receipts are source receipts too: only the derived posture crosses.
 			"SECRET-RETRY-REQUEST-ID", "SECRET-ATTEMPT-ID",
 			"SECRET-REPAIR-LOGS", "SECRET-REPAIR-FENCE-TOKEN",
+			// Telemetry subagent identities never cross with the usage block.
+			"SECRET-TELEMETRY-AGENT", "SECRET-TELEMETRY-MODEL",
 			`"conditionReason"`,
 		} {
 			if strings.Contains(body, secret) {

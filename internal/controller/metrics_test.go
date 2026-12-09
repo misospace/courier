@@ -1116,6 +1116,76 @@ func TestTokenDeltasRecordedFromTelemetryPatch(t *testing.T) {
 	}
 }
 
+// TestSpendFieldsPatchWithoutDoubleCount checks the #960 spend fields on the
+// same delta path: a spend-only telemetry change persists but records no token
+// delta, a replacement summary never re-adds what it already counted, and an
+// unchanged re-patch (the restart re-read) records nothing.
+func TestSpendFieldsPatchWithoutDoubleCount(t *testing.T) {
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Status.PR = "7"
+	client := phaseClient(t, run)
+	r, registry := patchReconciler(t, client, timestampClock)
+	ctx := context.Background()
+
+	telemetry := &courierv1alpha1.RunTelemetry{
+		ModelCalls: 3,
+		Tokens:     &courierv1alpha1.TokenUsage{Input: 100, Output: 50},
+		SpendState: courierv1alpha1.SpendStateUnknown,
+	}
+	if _, err := r.transitionTerminal(ctx, run, courierv1alpha1.PhaseFailed, "7", terminalLifecycleIntent{}, telemetry); err != nil {
+		t.Fatalf("transitionTerminal: %v", err)
+	}
+	if got := gaugeCounterNamed(t, registry, "courier_coderun_tokens_total", map[string]string{
+		"lane": "local", "mode": "resolve-issue", "kind": "input",
+	}); got != 100 {
+		t.Fatalf("tokens input = %v, want 100", got)
+	}
+
+	// A spend-only growth (gateway spend arrived late) patches status but
+	// moves no token counter.
+	before := run.DeepCopy()
+	run.Status.Telemetry.SpendState = courierv1alpha1.SpendStateReported
+	run.Status.Telemetry.SpendUSD = "0.25"
+	if err := r.patchStatus(ctx, before, run); err != nil {
+		t.Fatalf("patchStatus: %v", err)
+	}
+	if got := gaugeCounterNamed(t, registry, "courier_coderun_tokens_total", map[string]string{
+		"lane": "local", "mode": "resolve-issue", "kind": "input",
+	}); got != 100 {
+		t.Fatalf("tokens input after spend-only patch = %v, want 100 (spend is not tokens)", got)
+	}
+
+	// A replacement summary that shrinks the token sums subtracts nothing
+	// and adds nothing beyond the delta; the counters never double-count.
+	before = run.DeepCopy()
+	run.Status.Telemetry = &courierv1alpha1.RunTelemetry{
+		ModelCalls: 1,
+		Tokens:     &courierv1alpha1.TokenUsage{Input: 40, Output: 10},
+		SpendState: courierv1alpha1.SpendStateReported,
+		SpendUSD:   "0.01",
+	}
+	if err := r.patchStatus(ctx, before, run); err != nil {
+		t.Fatalf("replacement patchStatus: %v", err)
+	}
+	if got := gaugeCounterNamed(t, registry, "courier_coderun_tokens_total", map[string]string{
+		"lane": "local", "mode": "resolve-issue", "kind": "input",
+	}); got != 100 {
+		t.Fatalf("tokens input after replacement = %v, want 100 (a smaller replacement re-adds nothing)", got)
+	}
+
+	// An identical re-patch — the shape of a re-reconcile or an operator
+	// restart re-reading the same persisted status — records nothing.
+	before = run.DeepCopy()
+	if err := r.patchStatus(ctx, before, run); err != nil {
+		t.Fatalf("identical patchStatus: %v", err)
+	}
+	if got := gaugeCounterNamed(t, registry, "courier_coderun_tokens_total", map[string]string{
+		"lane": "local", "mode": "resolve-issue", "kind": "input",
+	}); got != 100 {
+		t.Fatalf("tokens input after identical re-patch = %v, want 100", got)
+	}
+}
+
 // TestLifecycleReportOutcomesRecordedPerAttempt checks the five report
 // outcomes, counted from the source identity the report is published under,
 // and that each attempt resolves to exactly one counted outcome (a settled

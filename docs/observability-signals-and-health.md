@@ -206,7 +206,41 @@ kept separate from external disposition (§4.1).
 | `courier_coderun_terminal_diagnostics_total` | counter | runs | `lane`, `mode`, `category` | One per terminal run, by `TerminalDiagnostic.Category`; `category` is the closed enum in `api/v1alpha1/coderun_types.go:194-222`. |
 | `courier_coderun_infra_restarts_total` | counter | restarts | `lane`, `mode` | Coordinator infra relaunches (`Status.Restarts`, `internal/controller/liveness.go:593-620`). |
 | `courier_coderun_verification_outcomes_total` | counter | runs | `lane`, `mode`, `result` | External verification disposition observed by the operator: `result` ∈ `green` (stable green → `AwaitingReview`), `red` (confirmed red → `HandedOff`/`Failed`), `unobservable` (draft/no-PR/unreadable → `NeedsHuman`) (`internal/controller/coderun_controller.go:885-963`). |
-| `courier_coderun_tokens_total` | counter | tokens | `lane`, `mode`, `kind` | Aggregate token totals from `RunTelemetry`; `kind` ∈ `input`, `output`, `reasoning`, `cache-read`, `cache-write`. `total` is the sum of these parts and is derived, not a separate series. Per-run and per-session detail stays in `status.telemetry` and the `run.summary` log; only the bounded aggregate is a metric. |
+| `courier_coderun_tokens_total` | counter | tokens | `lane`, `mode`, `kind` | Aggregate token totals from `RunTelemetry`; `kind` ∈ `input`, `output`, `reasoning`, `cache-read`, `cache-write`. The series carry the parts, and their sum is not a run total: a gateway that reports its prompt cache inside its prompt count names parts that overlap. `status.telemetry.tokens.total` is the counted-once figure. Per-run and per-session detail stays in `status.telemetry` and the `run.summary` log; only the bounded aggregate is a metric. |
+
+Gateway spend rides durable telemetry and logs, not metric labels (#960).
+`status.telemetry` gained `spendState` and `spendUsd`. `spendState` names how
+much of the run the sum covers: `reported` when the gateway priced every model
+request, `partial` when it priced some of them, and `unknown` when it priced
+none. `spendUsd` sums the gateway's own prices and appears with `reported` and
+`partial`. Under `partial` it is a subtotal, never the whole spend of the run.
+A run with no gateway price records the explicit `unknown`, never a zero. No
+metric gained a label, so cardinality is unchanged. The read API run detail
+serves the same facts in a nonsecret `usage` block, and no key material crosses
+that projection.
+
+The price is an optional gateway extension, not a Courier requirement. Courier
+reads one number from the `cost` field inside the usage object the gateway
+reports, which is where a LiteLLM-style proxy writes it (BerriAI/litellm
+`main` at `d7f4e54`, `litellm/types/utils.py` `Usage.cost` and
+`litellm/litellm_core_utils/stream_cost_injection.py`). On a Messages stream
+that price arrives with the cumulative output count. Courier names no other
+location, adds no per-provider price lookup, and requires no gateway. A gateway
+that prices nothing, or that names a price Courier cannot read as a number,
+leaves the run `unknown`. The field says `spendUsd` and Courier converts
+nothing, so confirm the location, currency, and cumulative meaning in a
+response from the gateway you deploy before you treat `spendUsd` as a bill.
+
+A run that ends before its first model request persists no `status.telemetry`.
+That covers a capability-gate failure: its probe spend reaches the
+`model.telemetry` log line only, so search the logs by that run's `run_uid` to
+price a startup that never ran a turn.
+
+Migration and rollback need no steps: the fields are additive, an older
+operator ignores them, and spend already recorded on run objects survives an
+operator rollback — only runs that finish afterwards carry no attribution.
+The capability adds no RBAC rules and no manager flags, so chart values and
+RBAC are unchanged. Rollback details live in the native graduation runbook.
 
 ### 3.6 Lifecycle reporting (core)
 
@@ -296,6 +330,7 @@ lane for no diagnostic gain.
 | `courier_coderuns_reap_requests_total` | retained (§3.7) |
 | `courier_coderuns_oldest_terminal_age_seconds` | retained (§3.7) |
 | `run.exit`, `phase.transition`, `run.summary`, `capability.status`, `evidence.capture`, `outcome.*` events | retained as the log half; `phase.transition` is the source for `courier_coderun_phase_transitions_total`, `run.exit` for the terminal diagnostic category |
+| `model.call`, `model.telemetry` events | retained as the log half; the lines now carry `run_uid` and `lane` identity fields plus gateway spend fields, so usage joins to run identity (#960). The per-run summary carries `spend_reported` and `spend_usd`, and a per-request spend is reported or explicitly unknown |
 
 ## 4. State model
 
