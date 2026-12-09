@@ -408,3 +408,115 @@ func TestAdapterReportExecutionDegradation(t *testing.T) {
 		}
 	})
 }
+
+// TestObservationRetryAfterSurfaced pins that a rate-limited observation report
+// carries the server's authoritative Retry-After hint to the caller as
+// source.ObservationRetryAfter, while staying a distinct retryable class: it is
+// never "unsupported" and never a permanent refusal, and the capability stays
+// supported (a rate limit is not version skew).
+func TestObservationRetryAfterSurfaced(t *testing.T) {
+	f := newDiagnosticsFixture(t, nil, func(f *diagnosticsFixture, w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	err := f.client.ReportExecution(context.Background(), testObservation())
+	if err == nil {
+		t.Fatal("ReportExecution() error = nil, want a rate-limit failure")
+	}
+	var retryAfter *source.ObservationRetryAfter
+	if !errors.As(err, &retryAfter) {
+		t.Fatalf("ReportExecution() error = %v, want *source.ObservationRetryAfter", err)
+	}
+	if retryAfter.RetryAfter != 2*time.Minute {
+		t.Fatalf("RetryAfter = %v, want 2m", retryAfter.RetryAfter)
+	}
+	if errors.Is(err, source.ErrUnsupportedExecutionObservations) {
+		t.Fatal("a rate limit must not read as unsupported")
+	}
+	if errors.Is(err, source.ErrPermanentRefusal) {
+		t.Fatal("a rate limit must not read as a permanent refusal")
+	}
+	assertObservationCapability(t, f.reg, connector.CapabilitySupported)
+}
+
+// TestObservationRetryAfterAbsent pins that a retryable failure with no usable
+// hint is returned bare, so the controller falls back to its own transient
+// window rather than reading a fabricated retry time.
+func TestObservationRetryAfterAbsent(t *testing.T) {
+	f := newDiagnosticsFixture(t, nil, func(f *diagnosticsFixture, w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	err := f.client.ReportExecution(context.Background(), testObservation())
+	if err == nil {
+		t.Fatal("ReportExecution() error = nil, want a rate-limit failure")
+	}
+	var retryAfter *source.ObservationRetryAfter
+	if errors.As(err, &retryAfter) {
+		t.Fatalf("ReportExecution() error = %v, want no retry guidance without a hint", err)
+	}
+	if errors.Is(err, source.ErrUnsupportedExecutionObservations) {
+		t.Fatal("a rate limit must not read as unsupported")
+	}
+}
+
+// TestObservationPermanentRefusalNotRetryAfter pins that a permanent payload
+// rejection is returned bare even if the server unexpectedly attaches a
+// Retry-After hint: a validation refusal is not a retry-time hint, and the
+// controller classifies it through source.ErrPermanentRefusal.
+func TestObservationPermanentRefusalNotRetryAfter(t *testing.T) {
+	f := newDiagnosticsFixture(t, nil, func(f *diagnosticsFixture, w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	err := f.client.ReportExecution(context.Background(), testObservation())
+	if err == nil {
+		t.Fatal("ReportExecution() error = nil, want a refusal")
+	}
+	if !errors.Is(err, source.ErrPermanentRefusal) {
+		t.Fatalf("ReportExecution() error = %v, want source.ErrPermanentRefusal", err)
+	}
+	var retryAfter *source.ObservationRetryAfter
+	if errors.As(err, &retryAfter) {
+		t.Fatal("a permanent refusal must not be wrapped as retry guidance")
+	}
+}
+
+// TestParseRetryAfter pins the Retry-After header parser: seconds or HTTP date,
+// clamped to the horizon; absent, malformed, non-positive, or elapsed values
+// yield zero so Courier never invents a retry time.
+func TestParseRetryAfter(t *testing.T) {
+	tests := []struct {
+		name   string
+		header http.Header
+		want   time.Duration
+	}{
+		{name: "nil header", header: nil, want: 0},
+		{name: "absent", header: http.Header{}, want: 0},
+		{name: "seconds", header: http.Header{"Retry-After": []string{"120"}}, want: 2 * time.Minute},
+		{name: "zero seconds", header: http.Header{"Retry-After": []string{"0"}}, want: 0},
+		{name: "negative seconds", header: http.Header{"Retry-After": []string{"-30"}}, want: 0},
+		{name: "malformed", header: http.Header{"Retry-After": []string{"soon"}}, want: 0},
+		{name: "empty", header: http.Header{"Retry-After": []string{""}}, want: 0},
+		{name: "clamped to horizon", header: http.Header{"Retry-After": []string{"99999999"}}, want: maxAPIRetryAfter},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseRetryAfter(tc.header); got != tc.want {
+				t.Fatalf("parseRetryAfter(%v) = %v, want %v", tc.header, got, tc.want)
+			}
+		})
+	}
+	t.Run("http-date future", func(t *testing.T) {
+		future := time.Now().UTC().Add(10 * time.Minute).Format(http.TimeFormat)
+		got := parseRetryAfter(http.Header{"Retry-After": []string{future}})
+		if got < 9*time.Minute || got > 10*time.Minute {
+			t.Fatalf("parseRetryAfter(http-date) = %v, want about 10m", got)
+		}
+	})
+	t.Run("http-date past", func(t *testing.T) {
+		past := time.Now().UTC().Add(-time.Minute).Format(http.TimeFormat)
+		if got := parseRetryAfter(http.Header{"Retry-After": []string{past}}); got != 0 {
+			t.Fatalf("parseRetryAfter(past http-date) = %v, want 0", got)
+		}
+	})
+}

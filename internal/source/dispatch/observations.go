@@ -81,7 +81,27 @@ func (c *HTTPClient) ReportExecution(ctx context.Context, obs source.ExecutionOb
 	if reclassified, ok := c.reclassifyObservationsRoute(err); ok {
 		return reclassified
 	}
-	return err
+	return attachObservationRetryAfter(err)
+}
+
+// attachObservationRetryAfter wraps a retryable observation failure in
+// source.ObservationRetryAfter when Dispatch sent an authoritative Retry-After
+// hint, so the controller honors the server's cooldown instead of guessing one.
+// A permanent refusal is returned bare: a payload rejection is not a retry-time
+// hint, and the controller classifies it through source.ErrPermanentRefusal. A
+// failure with no usable hint is returned unchanged. The wrap never changes the
+// failure's own classification — the result still matches the underlying error
+// through errors.Is/errors.As — and never carries the response body, token, or
+// any payload beyond the parsed duration.
+func attachObservationRetryAfter(err error) error {
+	if err == nil || errors.Is(err, source.ErrPermanentRefusal) {
+		return err
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.RetryAfter <= 0 {
+		return err
+	}
+	return &source.ObservationRetryAfter{Err: err, RetryAfter: apiErr.RetryAfter}
 }
 
 // observationsWorkBody spells the body's work object: the opaque work item

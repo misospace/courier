@@ -581,6 +581,24 @@ type ExecutionObserver interface {
 // report through another endpoint.
 var ErrUnsupportedExecutionObservations = errors.New("source: execution observations are unsupported")
 
+// ObservationRetryAfter carries a source's authoritative retry guidance (a
+// parsed Retry-After hint) for a failed execution-observation report. A source
+// that receives a Retry-After hint on a retryable observations failure — a rate
+// limit (429) or an unavailable upstream (503), say — wraps the failure in this
+// type so the controller can honor the server's cooldown instead of guessing
+// one. It is retryable guidance, never proof the endpoint is unsupported: an
+// authentication failure or a payload rejection is classified elsewhere. The
+// wrapped error stays matchable with errors.Is/errors.As, so callers keep
+// seeing the underlying classification; RetryAfter is always positive, because
+// a source with no usable hint returns the bare failure rather than this type.
+type ObservationRetryAfter struct {
+	Err        error
+	RetryAfter time.Duration
+}
+
+func (e *ObservationRetryAfter) Error() string { return e.Err.Error() }
+func (e *ObservationRetryAfter) Unwrap() error { return e.Err }
+
 // WorkIdentifier optionally maps a work item ID to the identity that decides
 // whether two items are the same work. An opaque ID can carry incidental
 // metadata (a URL, say) that changes between offers of the same work; the

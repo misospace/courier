@@ -4499,13 +4499,30 @@ an operator restart, which converges because the source keys current state by
 run identity — the report is an upsert, and the wire's idempotency key only
 deduplicates byte-identical deliveries), under a per-attempt deadline and a
 per-run failure cooldown, with no queue, timer, or storage beyond a
-process-local last-reported marker bounded by the live-run set. A transient
-failure re-attempts on a later reconcile once the cooldown passes; it never
-requeues on its own, so a wedged observations endpoint can cost at most one
-bounded attempt per run per cooldown instead of one per reconcile. A terminal
-run that settles quietly may therefore miss a retry of a failed terminal
-observation — accepted under best-effort semantics; the source ages the last
-accepted state rather than treating absence as false.
+process-local last-reported marker bounded by the live-run set. A failure
+re-attempts on a later reconcile once its cooldown passes; it never requeues on
+its own. The cooldown length follows the failure class so a wedged endpoint is
+not hammered and a broken payload is not retried at the transient rate forever:
+a permanent payload rejection (a 400/403 the same payload trips again) waits
+out a long permanent window, an authoritative Retry-After hint from the source
+is honored as the cooldown, and a transient failure (5xx, transport) waits out
+the short transient window. A terminal run that settles quietly may therefore
+miss a retry of a failed terminal observation — accepted under best-effort
+semantics; the source ages the last accepted state rather than treating absence
+as false.
+
+Retry traffic is bounded across the connector, not only per run. While a source
+is in a failure posture — it has rejected a recent report — its observation
+retries (repeats of a failed run/state pair) are paced to at most one bounded
+attempt per pacing window, so many retained runs retrying a failing endpoint
+cannot recreate the retry storm that trips source rate limits, including right
+after a restart when every retained run re-publishes. The aggregate gate holds
+only retries: a fresh attempt — a state change or a restart re-publish — is
+never held back, so a corrected payload or a relevant state change always
+recovers, and the posture clears as soon as the source accepts a report, so
+recovery is not paced. The posture and the per-run marker stay process-local
+and bounded by the live-run set and the source count; nothing is queued,
+persisted, or requeued on their account.
 
 Mixed versions are negotiated, not lockstepped. A bare 404/405/501 on the
 observations route is proven version skew: the client latches the feature
