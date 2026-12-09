@@ -16,6 +16,16 @@ import (
 
 const maxForgeCallResponseBytes = 4 << 20
 
+// maxForgeCallReadBytes bounds the provider response bytes one model-facing
+// read may hold across all of its pages. Twice the answer bound: provider
+// pages carry identity and URL metadata the mapped answer drops, so a listing
+// that answers within the response bound does not cross this one on metadata
+// alone, while a listing that does not answer holds a value — and therefore an
+// encoder's copy of it — bounded by this constant instead of the listing's
+// length. Crossing it mid-read answers the same definite 413 as the response
+// bound; a cancelled read still answers 503.
+const maxForgeCallReadBytes = 2 * maxForgeCallResponseBytes
+
 // ForgeReadBudget bounds the whole model-facing forge read route: one
 // context carrying it gates authentication, the provider calls that fetch a
 // listing's pages, and the answer encoded from them, starting when the route
@@ -69,6 +79,9 @@ func (s *Server) forgeCall(w http.ResponseWriter, r *http.Request) {
 	// stalled read, so neither phase consumes the response reserve alone.
 	ctx, cancel := context.WithTimeout(r.Context(), s.forgeReadBudget)
 	defer cancel()
+	// The route bounds its provider reads in bytes as well as time, so the
+	// value a listing materializes is capped before it is ever encoded.
+	ctx = forge.WithReadByteBudget(ctx, maxForgeCallReadBytes)
 	r = r.WithContext(ctx)
 	if _, ok := s.authenticate(w, r); !ok {
 		return
@@ -203,8 +216,9 @@ func strictDecodeReader(reader io.Reader, target any) error {
 //	     observed, so retrying is legitimate.
 //	422  the read was refused, or completed and failed. A definite answer that
 //	     no retry changes.
-//	413  the answer outgrew the response bound. The same read outgrows it
-//	     again, so this never retries.
+//	413  the answer outgrew the response bound, or the read outgrew the
+//	     aggregate bound the route sets on its provider reads. The same read
+//	     outgrows it again, so this never retries.
 //	501  the provider does not implement this read. Retrying a capability the
 //	     provider never had can only loop.
 func respondForgeRead(w http.ResponseWriter, value any, err error) {
@@ -215,6 +229,13 @@ func respondForgeRead(w http.ResponseWriter, value any, err error) {
 		// "not supported here" from "you may not have it".
 		if errors.Is(err, forge.ErrUnsupported) {
 			http.Error(w, "forge read is not supported", http.StatusNotImplemented)
+			return
+		}
+		// Crossing the aggregate read bound is the same definite too-large
+		// answer the response bound gives, checked before the availability
+		// branch so a permanently oversized read never lands on the retry path.
+		if errors.Is(err, forge.ErrReadTooLarge) {
+			http.Error(w, "forge read answer is too large", http.StatusRequestEntityTooLarge)
 			return
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || forge.IsTransientAvailability(err) {
@@ -228,9 +249,10 @@ func respondForgeRead(w http.ResponseWriter, value any, err error) {
 		http.Error(w, "operation denied", http.StatusUnprocessableEntity)
 		return
 	}
-	// The encoder marshals the value once and writes it in a single call,
-	// so the bounded buffer rejects an oversize answer before a response
-	// copy is buffered; it does not bound the encoder's own marshal.
+	// The encoder marshals the value once and writes it in a single call, so
+	// this buffer bounds the delivered answer but not the encoder's copy.
+	// The read bound the route sets caps the value itself, so on that route
+	// neither the value nor its copy scales with the listing.
 	body := &forgeResponseBuffer{remaining: maxForgeCallResponseBytes}
 	if err := json.NewEncoder(body).Encode(value); err != nil {
 		if errors.Is(err, errForgeResponseOversize) {

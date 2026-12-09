@@ -771,3 +771,37 @@ func TestProviderRemoveWorkItemLabel(t *testing.T) {
 		t.Fatal("RemoveWorkItemLabel with malformed ID succeeded, want error")
 	}
 }
+
+// TestProviderCrossesReadBoundIntact pins that a list read whose aggregate
+// bytes cross the caller's budget surfaces forge.ErrReadTooLarge unchanged
+// through the boundary redactor and stays a definite verdict: no retry can
+// shrink the world that was observed.
+func TestProviderCrossesReadBoundIntact(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(commentPage(100, strings.Repeat("x", 8<<10))); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL}, client)
+	ctx := forge.WithReadByteBudget(context.Background(), 500<<10)
+	ref := forge.PullRequestRef{Repo: "acme/demo", Number: 7}
+	if _, err := p.ListComments(ctx, ref); !errors.Is(err, forge.ErrReadTooLarge) {
+		t.Fatalf("ListComments error = %v, want ErrReadTooLarge", err)
+	}
+	if _, err := p.ListReviews(ctx, ref); !errors.Is(err, forge.ErrReadTooLarge) {
+		t.Fatalf("ListReviews error = %v, want ErrReadTooLarge", err)
+	}
+	if _, err := p.ReadChecks(ctx, ref, "abc"); !errors.Is(err, forge.ErrReadTooLarge) {
+		t.Fatalf("ReadChecks error = %v, want ErrReadTooLarge", err)
+	}
+	if forge.IsTransientAvailability(err) {
+		t.Fatalf("ErrReadTooLarge classified as transient availability: %v", err)
+	}
+}
