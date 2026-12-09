@@ -625,6 +625,43 @@ func TestNewHTTPContributeClientURLValidation(t *testing.T) {
 	}
 }
 
+// TestContributeClientNeverFollowsRedirects pins the admission client's
+// redirect posture: the bearer must never ride a redirect, because Go's
+// default policy keeps Authorization for a same-host or subdomain target.
+// The landing endpoint answers like a real admission so a followed redirect
+// would look like a created run; it records whatever it receives, and
+// reaching it fails the test.
+func TestContributeClientNeverFollowsRedirects(t *testing.T) {
+	var landedAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/landed" {
+			landedAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"run":"courier-abc","namespace":"courier","workItemId":"wi-1"}`))
+			return
+		}
+		http.Redirect(w, r, "/landed", http.StatusFound)
+	}))
+	t.Cleanup(upstream.Close)
+	client, err := newHTTPContributeClient(upstream.URL, []byte("admission-secret"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := client.Submit(context.Background(), contributeSubmission{
+		Lane: "lane", BaseRepo: "o/r", BaseRef: "main", WorkRepo: "o/r", Goal: "goal",
+		IdempotencyKey: "adhoc-console-0123456789abcdef",
+	})
+	if landedAuth != "" {
+		t.Errorf("the redirect was followed and carried authorization %q", landedAuth)
+	}
+	if result.Outcome == outcomeCreated || result.Outcome == outcomeResumed {
+		t.Fatalf("redirecting admission endpoint reported %s; a redirect must never be a success", result.Outcome)
+	}
+	if result.Outcome != outcomeUncertain {
+		t.Fatalf("redirect outcome = %s, want uncertain", result.Outcome)
+	}
+}
+
 func TestContributeClassifications(t *testing.T) {
 	for _, tc := range []struct {
 		status int
