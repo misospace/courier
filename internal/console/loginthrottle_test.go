@@ -725,6 +725,61 @@ func TestLoginAttemptTrackerOverflowBudgetSurvivesRefill(t *testing.T) {
 	}
 }
 
+// TestLoginAttemptTrackerFullTableAdmitsAtEarliestExpiry pins the full
+// table's answer around staggered expiries: an untracked client is refused
+// while every window is live, admitted the instant the earliest window
+// expires, and refused again once a refill fills the table inside the
+// spent overflow window.
+func TestLoginAttemptTrackerFullTableAdmitsAtEarliestExpiry(t *testing.T) {
+	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	var tracker loginAttemptTracker
+	for i := 0; i < maxLoginTrackedClients; i++ {
+		tracker.recordFailure(sprayKey(i), start.Add(time.Duration(i)*time.Millisecond))
+	}
+	const fresh = "198.51.100.7"
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
+		tracker.recordFailure(fresh, start.Add(time.Minute))
+	}
+	near := start.Add(DefaultLoginFailureWindow - time.Second)
+	if got := tracker.retryAfter("198.51.100.8", near); got == 0 {
+		t.Fatal("untracked client admitted while every window is live")
+	}
+	// The earliest windows' expiry instant frees slots: untracked
+	// failures land in their own windows again.
+	first := start.Add(DefaultLoginFailureWindow + time.Second)
+	tracker.recordFailure("198.51.100.8", first)
+	if got := tracker.retryAfter("198.51.100.9", first); got != 0 {
+		t.Fatalf("untracked retryAfter after the earliest expiry = %v, want 0", got)
+	}
+	tracker.mu.Lock()
+	size := len(tracker.attempts)
+	tracker.mu.Unlock()
+	for i := 0; size+i < maxLoginTrackedClients; i++ {
+		tracker.recordFailure(sprayKey(5000+i), first)
+	}
+	if got := tracker.retryAfter("198.51.100.11", first); got == 0 {
+		t.Fatal("refilled table admits untracked failures inside the spent window")
+	}
+}
+
+func BenchmarkRetryAfterUntrackedFullTable(b *testing.B) {
+	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	var tracker loginAttemptTracker
+	for i := 0; i < maxLoginTrackedClients; i++ {
+		tracker.recordFailure(sprayKey(i), start)
+	}
+	keys := make([]string, 251)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("192.0.2.%d", i)
+	}
+	now := start.Add(time.Minute)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tracker.retryAfter(keys[i%len(keys)], now)
+	}
+}
+
 // TestSprayCannotResetThrottledClientWindow is the #966 handler regression:
 // a spray that fills the bounded table keeps its guesses bounded and cannot
 // reset a throttled client's window. Synthetic addresses fill the table

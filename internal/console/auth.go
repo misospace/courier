@@ -102,6 +102,11 @@ const (
 type loginAttemptTracker struct {
 	mu       sync.Mutex
 	attempts map[string]loginWindow
+	// nextExpiry is the earliest instant a live window can expire as of
+	// the last sweep or admission, so a full table answers tableFull
+	// without rescanning until then. reset deletes windows, which can only
+	// move the true earliest later, so it leaves the bound valid.
+	nextExpiry time.Time
 	// overflow counts the wrong attempts of client keys a full table
 	// cannot track, so overflow guesses stay bounded instead of free.
 	// The window lives for its full period even when the table frees
@@ -162,16 +167,35 @@ func (t *loginAttemptTracker) retryAfter(key string, now time.Time) time.Duratio
 // tableFull reports whether the table holds maxLoginTrackedClients live
 // windows. Expired entries no longer deny, so a full map must sweep before
 // it may deny an untracked client: a freed slot admits new keys again.
+// While no live window can yet have expired, nextExpiry answers this
+// without rescanning the whole map on the login path.
 func (t *loginAttemptTracker) tableFull(now time.Time, window time.Duration) bool {
 	if len(t.attempts) < maxLoginTrackedClients {
 		return false
 	}
+	if now.Before(t.nextExpiry) {
+		return true
+	}
+	t.sweep(now, window)
+	return len(t.attempts) >= maxLoginTrackedClients
+}
+
+// sweep drops windows that no longer deny — the same instant retryAfter
+// stops denying, so a swept key and its bucket reset together — and records
+// the survivors' earliest expiry in nextExpiry. Callers hold t.mu.
+func (t *loginAttemptTracker) sweep(now time.Time, window time.Duration) {
+	var earliest time.Time
 	for held, entry := range t.attempts {
-		if !now.Before(entry.start.Add(window)) {
+		expiry := entry.start.Add(window)
+		if !now.Before(expiry) {
 			delete(t.attempts, held)
+			continue
+		}
+		if earliest.IsZero() || expiry.Before(earliest) {
+			earliest = expiry
 		}
 	}
-	return len(t.attempts) >= maxLoginTrackedClients
+	t.nextExpiry = earliest
 }
 
 // recordFailure counts one wrong token attempt for the client key, opening
@@ -190,11 +214,7 @@ func (t *loginAttemptTracker) recordFailure(key string, now time.Time) {
 	}
 	// Expired means "no longer denies", the same instant retryAfter
 	// stops denying, so a swept key and its bucket reset together.
-	for held, entry := range t.attempts {
-		if !now.Before(entry.start.Add(window)) {
-			delete(t.attempts, held)
-		}
-	}
+	t.sweep(now, window)
 	if entry, ok := t.attempts[key]; ok {
 		entry.count++
 		t.attempts[key] = entry
@@ -209,6 +229,9 @@ func (t *loginAttemptTracker) recordFailure(key string, now time.Time) {
 		return
 	}
 	t.attempts[key] = loginWindow{count: 1, start: now}
+	if expiry := now.Add(window); t.nextExpiry.IsZero() || expiry.Before(t.nextExpiry) {
+		t.nextExpiry = expiry
+	}
 }
 
 // reset drops the client key's counted failures. A successful login is the
