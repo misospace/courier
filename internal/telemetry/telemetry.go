@@ -49,6 +49,10 @@ type SessionStat struct {
 // maxSubagents bounds the subagent list in the compact status form by count.
 const maxSubagents = 24
 
+// maxParts bounds the part tally: a pathological stream of unique part ids
+// (or id-less emissions) must not grow the tracker without limit.
+const maxParts = 1 << 16
+
 // maxCompactBytes is a pre-shrink bound keeping the compact summary
 // proportionate inside the termination line, not the authoritative size
 // limit: an escape-heavy reason serializes to far more than its raw bytes, so
@@ -207,6 +211,11 @@ func (t *Tracker) Observe(line []byte) {
 	}
 	pv := t.parts[key]
 	if pv == nil {
+		// The tally is bounded: a new key past maxParts is dropped while
+		// existing keys keep updating.
+		if len(t.parts) >= maxParts {
+			return
+		}
 		pv = &partView{}
 		t.parts[key] = pv
 		if p.Tokens != nil {

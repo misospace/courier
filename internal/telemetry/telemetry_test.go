@@ -376,3 +376,19 @@ func TestCompactOmitsTokensForToolOnlyRun(t *testing.T) {
 		t.Errorf("Compact.ToolCalls = %d, want 1", c.ToolCalls)
 	}
 }
+
+func TestPartsTallyBounded(t *testing.T) {
+	tr := New()
+	for i := 0; i <= maxParts; i++ {
+		tr.Observe([]byte(`{"sessionID":"ses_b","part":{"id":"` + fmt.Sprintf("prt_%06d", i) + `","type":"step-finish","tokens":{"input":1,"output":1}}}`))
+	}
+	if len(tr.parts) != maxParts {
+		t.Fatalf("len(parts) = %d, want the bound %d", len(tr.parts), maxParts)
+	}
+	tr.Observe([]byte(`{"sessionID":"ses_b","part":{"id":"prt_000000","type":"step-finish","tokens":{"input":5,"output":2}}}`))
+	pv := tr.parts["prt_000000"]
+	if pv == nil || pv.tokens.Input != 5 {
+		t.Fatalf("existing part past the bound = %+v, want it still updating", pv)
+	}
+	_ = tr.Summary()
+}
