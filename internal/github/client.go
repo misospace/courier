@@ -785,6 +785,11 @@ func (c *Client) doJSONQuery(ctx context.Context, method, relative, query string
 		}
 		return apiErr
 	}
+	// A page of answer material counts against the caller's read bound, if
+	// any; the error bodies above are diagnostics and never consume it.
+	if err := forge.ConsumeReadBytes(ctx, int64(len(data))); err != nil {
+		return err
+	}
 	if output == nil || len(data) == 0 {
 		return nil
 	}

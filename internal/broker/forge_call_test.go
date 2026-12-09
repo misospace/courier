@@ -148,6 +148,8 @@ func TestForgeCallFailureClassification(t *testing.T) {
 		{"wrapped cancelled read", fmt.Errorf("fetching page 2: %w", context.Canceled), http.StatusServiceUnavailable},
 		{"provider lacks the capability", forge.ErrUnsupported, http.StatusNotImplemented},
 		{"wrapped missing capability", fmt.Errorf("read checks: %w", forge.ErrUnsupported), http.StatusNotImplemented},
+		{"aggregate read bound crossed", forge.ErrReadTooLarge, http.StatusRequestEntityTooLarge},
+		{"wrapped aggregate bound crossed", fmt.Errorf("listing comments after 6 pages: %w", forge.ErrReadTooLarge), http.StatusRequestEntityTooLarge},
 		{"definite read failure", errors.New("boom"), http.StatusUnprocessableEntity},
 	}
 	for _, tc := range cases {
@@ -214,6 +216,57 @@ func TestForgeCallResponseBound(t *testing.T) {
 			var result map[string]any
 			if err := json.Unmarshal(rec.Body.Bytes(), &result); err == nil {
 				t.Fatalf("oversize denial unexpectedly returned JSON: %v", result)
+			}
+		})
+	}
+}
+
+type budgetProbeReader struct {
+	forgeCallReader
+	consume int64
+	err     error
+}
+
+func (r *budgetProbeReader) WorkItem(ctx context.Context, repo, id string) (forge.WorkItem, error) {
+	r.err = forge.ConsumeReadBytes(ctx, r.consume)
+	if r.err != nil {
+		return forge.WorkItem{}, r.err
+	}
+	return forge.WorkItem{ID: id, Repo: repo}, nil
+}
+
+// TestForgeCallBoundsAggregateProviderReadBytes pins the aggregate byte budget
+// the route hands its provider reads: it equals maxForgeCallReadBytes, so a
+// read accounting exactly the bound completes and one byte more crosses and
+// answers the same definite 413 as the response bound. This is what keeps a
+// listing's materialized value — and the encoder's copy of it — within a
+// small multiple of the constant instead of the listing's length.
+func TestForgeCallBoundsAggregateProviderReadBytes(t *testing.T) {
+	cases := []struct {
+		name       string
+		consume    int64
+		wantStatus int
+	}{
+		{"the whole bound fits", maxForgeCallReadBytes, http.StatusOK},
+		{"one byte over crosses", maxForgeCallReadBytes + 1, http.StatusRequestEntityTooLarge},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := serverForTest(t)
+			reader := &budgetProbeReader{consume: tc.consume}
+			s.forgeReader = reader
+			req := httptest.NewRequest(http.MethodPost, PathForgeCall, strings.NewReader(`{"operation":"read-work-item","arguments":{"repo":"org/repo","id":"1"}}`))
+			req.Header.Set("Authorization", "Bearer valid-token")
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; reader saw %v", rec.Code, tc.wantStatus, reader.err)
+			}
+			if crossing := reader.err != nil; crossing != (tc.wantStatus == http.StatusRequestEntityTooLarge) {
+				t.Fatalf("reader crossing = %v (%v), want crossing = %v", crossing, reader.err, tc.wantStatus == http.StatusRequestEntityTooLarge)
+			}
+			if reader.err != nil && !errors.Is(reader.err, forge.ErrReadTooLarge) {
+				t.Fatalf("reader error = %v, want ErrReadTooLarge", reader.err)
 			}
 		})
 	}

@@ -14,6 +14,7 @@ func TestInvocationFromEnvRoundTripsRunContext(t *testing.T) {
 	inv := Invocation{
 		RunName:   "run-1",
 		Namespace: "runs",
+		Lane:      "local",
 		Mode:      courierv1alpha1.ModeFixPR,
 		Repo:      "acme/widgets",
 		HeadRepo:  "acme/widgets-fork",

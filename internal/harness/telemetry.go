@@ -70,11 +70,26 @@ func deliverRequest(sink ModelRequestSink, observation RequestObservation) {
 	sink.ModelRequestObserved(observation)
 }
 
-// cellKey is one role/model cell of the run's request table.
+// cellKey is one role/model cell of the run's request table. The model half is
+// the gateway-visible identity (see gatewayModelID), so a bound "provider/x"
+// and a bare "x" share one cell: the identity the gateway's own usage and
+// spend logs correlate against (#960).
 type cellKey struct {
 	role  string
 	model string
 }
+
+// maxTelemetryRoleModelCells bounds the run's cell map. Role/model is bounded
+// identity in principle and not in practice — a gateway that answers for
+// whatever id a request carries would grow it without end — so one slot of the
+// cap is reserved for the synthetic overflow cell every observation past it
+// shares.
+const maxTelemetryRoleModelCells = 24
+
+// overflowCellName marks the synthetic cell every observation past the cap
+// shares. "*" is never a real role or model, so it cannot collide with a run's
+// real attribution.
+const overflowCellName = "*"
 
 // cellTally is one cell's tallies.
 type cellTally struct {
@@ -90,7 +105,8 @@ type cellTally struct {
 // deliver their observations to it, and its Summary reports the request
 // counts by class and by role/model cell, the split between requests whose
 // provider reported usage and those whose did not, the token sums the
-// provider reported, the peaks, and the compaction account.
+// provider reported, the gateway-reported spend, the peaks, and the
+// compaction account.
 //
 // It is observability only. Delivery never fails, delays, or changes the
 // request, the session, or the run; every method is safe on a nil receiver
@@ -104,10 +120,16 @@ type ModelTelemetry struct {
 	next  ModelRequestSink
 	total int
 
-	probes, work, retries      int
+	probes, work, retries int
+	// completed counts accepted work requests: the native counterpart of
+	// the legacy executor's completed model steps (#960 review).
+	completed                  int
 	reported, missing          int
 	input, output              int64
 	cacheRead, cacheWrite      int64
+	tokenTotal                 int64
+	spendReported              int
+	spendUSD                   float64
 	maxInput                   int64
 	maxEstimated               int
 	compactions, compactionNet int
@@ -189,20 +211,47 @@ type ModelTelemetrySummary struct {
 	// failed attempt. The transport-rejected request a seam turn sent
 	// shares its attempt's index but is not counted here (#738).
 	Retries int
-	// ByRoleModel splits the tallies per role and bound model, sorted by
-	// role then model.
+	// CompletedWorkRequests is the accepted work requests — the work
+	// observations whose stream terminalized without error. Probes, failed
+	// attempts, and transport-rejected requests never count. It is the
+	// native counterpart of the legacy executor's "completed model steps"
+	// and the compact status's modelCalls (#960 review).
+	CompletedWorkRequests int
+	// ByRoleModel splits the tallies per role and gateway-visible model, so a
+	// bound "provider/x" and a bare "x" share one cell (#960), sorted by role
+	// then model. Observations past the cell cap share the synthetic "*" cell.
 	ByRoleModel []RoleModelRequests
 	// UsageReported is the requests whose provider reported usage.
 	UsageReported int
 	// UsageMissing is the requests whose provider reported none: an
 	// explicit absence the summary keeps separate, never a zero.
 	UsageMissing int
+	// SpendReported is the requests whose gateway named a spend for them
+	// (#960). A gateway that prices nothing names none.
+	SpendReported int
+	// SpendUnknown is every other observed request: the requests whose
+	// provider reported no usage, and those whose reported usage the gateway
+	// did not price. It is an explicit absence the summary keeps separate,
+	// never a zero.
+	SpendUnknown int
+	// SpendUSD is the spend the gateway reported, summed over the requests
+	// whose gateway reported one only. It is the gateway's own figure, never
+	// a price derived from the token counts.
+	SpendUSD float64
 	// The token sums run over the requests whose provider reported usage
-	// only. They are provider-reported counts, never estimates.
+	// only. They are provider-reported counts, never estimates, and each is
+	// the provider's own headline figure: on an OpenAI-compatible report the
+	// cached subset is already inside InputTokens, so these parts overlap and
+	// do not add to the run's total.
 	InputTokens      int64
 	OutputTokens     int64
 	CacheReadTokens  int64
 	CacheWriteTokens int64
+	// TokenTotal is the run's token count with every token counted once: each
+	// request's cache subset is added only where its transport reports it
+	// beside the input count (#960 review). It is the only summed figure the
+	// summary derives, and it sums reported counts only.
+	TokenTotal int64
 	// MaxInputTokens is the largest input usage a single request's provider
 	// reported.
 	MaxInputTokens int64
@@ -222,10 +271,11 @@ type ModelTelemetrySummary struct {
 }
 
 // Summary returns the run's model-telemetry snapshot as a value: the request
-// counts, the usage outcomes, the token sums the provider reported, the
-// peaks, the per-role/model table sorted by role then model, and the
-// compaction account. A nil receiver returns the zero summary: a run with no
-// telemetry tallied nothing and reports nothing.
+// counts, the usage and spend outcomes, the token sums the provider reported
+// and their counted-once total, the spend the gateway reported, the peaks, the
+// per-role/model table sorted by role then model, and the compaction account.
+// A nil receiver returns the zero summary: a run with no telemetry tallied
+// nothing and reports nothing.
 func (t *ModelTelemetry) Summary() ModelTelemetrySummary {
 	if t == nil {
 		return ModelTelemetrySummary{}
@@ -236,13 +286,18 @@ func (t *ModelTelemetry) Summary() ModelTelemetrySummary {
 		ProbeRequests:            t.probes,
 		WorkRequests:             t.work,
 		Retries:                  t.retries,
+		CompletedWorkRequests:    t.completed,
 		TotalRequests:            t.total,
 		UsageReported:            t.reported,
 		UsageMissing:             t.missing,
+		SpendReported:            t.spendReported,
+		SpendUnknown:             t.total - t.spendReported,
+		SpendUSD:                 t.spendUSD,
 		InputTokens:              t.input,
 		OutputTokens:             t.output,
 		CacheReadTokens:          t.cacheRead,
 		CacheWriteTokens:         t.cacheWrite,
+		TokenTotal:               t.tokenTotal,
 		MaxInputTokens:           t.maxInput,
 		MaxEstimatedPromptTokens: t.maxEstimated,
 		Compactions:              t.compactions,
@@ -274,11 +329,19 @@ func (t *ModelTelemetry) Summary() ModelTelemetrySummary {
 // tallyRequest folds one observation into the run's tallies. The caller
 // holds t.mu.
 func (t *ModelTelemetry) tallyRequest(observation RequestObservation) {
-	key := cellKey{role: observation.Role, model: observation.Model}
+	key := cellKey{role: observation.Role, model: gatewayModelID(observation.Model)}
 	cell := t.cells[key]
 	if cell == nil {
-		cell = &cellTally{}
-		t.cells[key] = cell
+		// The cap bounds the map itself, so a new cell that would cross it
+		// folds into the reserved synthetic cell instead of growing the table.
+		if len(t.cells) >= maxTelemetryRoleModelCells-1 {
+			key = cellKey{role: overflowCellName, model: overflowCellName}
+			cell = t.cells[key]
+		}
+		if cell == nil {
+			cell = &cellTally{}
+			t.cells[key] = cell
+		}
 	}
 	t.total++
 	cell.requests++
@@ -290,10 +353,14 @@ func (t *ModelTelemetry) tallyRequest(observation RequestObservation) {
 		// The transport-rejected request a seam turn sent shares its
 		// attempt's index but is the transport's fallback, not an in-process
 		// retry of a failed attempt (#738): it counts as a request, never as
-		// a retry.
+		// a retry, and its OK is false by construction, so only accepted
+		// requests complete a model step (#960 review).
 		if observation.Attempt > 0 && !observation.Rejected {
 			t.retries++
 			cell.retries++
+		}
+		if observation.OK {
+			t.completed++
 		}
 	}
 	if observation.Usage != nil {
@@ -303,8 +370,17 @@ func (t *ModelTelemetry) tallyRequest(observation RequestObservation) {
 		t.output += observation.Usage.OutputTokens
 		t.cacheRead += observation.Usage.CacheReadTokens
 		t.cacheWrite += observation.Usage.CacheWriteTokens
+		// The durable total counts each request's cache subset once, whatever
+		// side the transport puts it on, so a mixed-transport run cannot
+		// double-count an OpenAI prompt's cached part (#960 review).
+		t.tokenTotal += observation.Usage.TokenTotal()
 		if observation.Usage.InputTokens > t.maxInput {
 			t.maxInput = observation.Usage.InputTokens
+		}
+		// An unpriced report is an unknown, not a request that cost nothing.
+		if observation.Usage.SpendUSD != nil {
+			t.spendReported++
+			t.spendUSD += *observation.Usage.SpendUSD
 		}
 	} else {
 		t.missing++
