@@ -1293,3 +1293,117 @@ func TestEmitSkillsLoadedCarriesIdentitiesAtInfoLevel(t *testing.T) {
 		t.Fatal("skill instruction bodies must never reach telemetry")
 	}
 }
+
+// TestCompletionAdvisorySinkEmitsEvaluation pins the #935 telemetry
+// contract: one run.completion_advisory line per evaluation, carrying the
+// configured mode, the trigger outcome, the verdict, what the harness did
+// with it, a bounded reason, and the usage the provider reported. The line
+// is Verbose so it reaches the log store at info level, and a degraded
+// evaluation is the one case that carries error status.
+func TestCompletionAdvisorySinkEmitsEvaluation(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	sink := completionAdvisorySink{
+		emitter: courierlog.NewEmitter(&stdout, courierlog.LevelInfo),
+		stderr:  &stderr,
+		invocation: executor.Invocation{
+			RunName: "run-1",
+			Repo:    "owner/name",
+			Ref:     7,
+			Mode:    courierv1alpha1.ModeResolveIssue,
+		},
+	}
+	usage := &harness.Usage{InputTokens: 120, OutputTokens: 18}
+	sink.CompletionAdvisoryObserved(harness.CompletionAdvisoryEvent{
+		Mode:           "act",
+		Trigger:        "",
+		Verdict:        "continue",
+		Outcome:        "continued",
+		Reason:         "the goal is not done",
+		Model:          "judge-model",
+		ElapsedMillis:  250,
+		Usage:          usage,
+		AdvisoryNumber: 1,
+	})
+	sink.CompletionAdvisoryObserved(harness.CompletionAdvisoryEvent{
+		Mode:    "observe",
+		Trigger: "cap-reached",
+		Outcome: "skipped",
+		Model:   "judge-model",
+	})
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want clean emissions", stderr.String())
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("emitted %d lines, want exactly two: %q", len(lines), stdout.String())
+	}
+	var continued, skipped map[string]any
+	for _, line := range lines {
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatalf("emitted line is not JSON: %v: %q", err, line)
+		}
+		if event["event"] != courierlog.EventCompletionAdvisory {
+			t.Fatalf("event = %v, want %q", event["event"], courierlog.EventCompletionAdvisory)
+		}
+		if event["run_id"] != "run-1" || event["repo"] != "owner/name" {
+			t.Fatalf("run identity = %v/%v, want the invocation's", event["run_id"], event["repo"])
+		}
+		detail, ok := event["detail"].(map[string]any)
+		if !ok {
+			t.Fatalf("detail = %v, want the verbose payload at info level", event["detail"])
+		}
+		if detail["mode"] == "act" {
+			continued = detail
+			if event["status"] != courierlog.StatusOK {
+				t.Fatalf("continued evaluation status = %v, want ok", event["status"])
+			}
+			if detail["outcome"] != "continued" || detail["verdict"] != "continue" || detail["reason"] != "the goal is not done" {
+				t.Fatalf("detail = %v, want the continued evaluation", detail)
+			}
+			if detail["usage_reported"] != true || detail["input_tokens"] != float64(120) || detail["output_tokens"] != float64(18) {
+				t.Fatalf("detail = %v, want the provider-reported usage", detail)
+			}
+		} else {
+			skipped = detail
+			if detail["outcome"] != "skipped" || detail["trigger"] != "cap-reached" {
+				t.Fatalf("detail = %v, want the skipped evaluation", detail)
+			}
+			if detail["usage_reported"] != false {
+				t.Fatalf("detail = %v, want an explicit usage absence, never a zero", detail)
+			}
+		}
+	}
+	if continued == nil || skipped == nil {
+		t.Fatalf("emissions = %q, want one continued and one skipped evaluation", stdout.String())
+	}
+}
+
+// TestCompletionAdvisorySinkDegradedCarriesErrorStatus pins the one status
+// case: a degraded evaluation reports the advisory path's failure beside
+// the run's existing behavior — a fact about the check, never a run-status
+// claim.
+func TestCompletionAdvisorySinkDegradedCarriesErrorStatus(t *testing.T) {
+	var stdout bytes.Buffer
+	sink := completionAdvisorySink{
+		emitter: courierlog.NewEmitter(&stdout, courierlog.LevelInfo),
+		stderr:  io.Discard,
+		invocation: executor.Invocation{
+			RunName: "run-1",
+			Mode:    courierv1alpha1.ModeResolveIssue,
+		},
+	}
+	sink.CompletionAdvisoryObserved(harness.CompletionAdvisoryEvent{
+		Mode:    "act",
+		Outcome: "degraded",
+		Reason:  "harness: completion advisory degraded (provider): gateway down",
+		Model:   "judge-model",
+	})
+	var event map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &event); err != nil {
+		t.Fatalf("emitted line is not JSON: %v", err)
+	}
+	if event["status"] != courierlog.StatusError {
+		t.Fatalf("status = %v, want error for a degraded evaluation", event["status"])
+	}
+}
