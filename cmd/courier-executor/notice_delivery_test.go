@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/forge"
+	"github.com/misospace/courier/internal/github"
 	courierlog "github.com/misospace/courier/internal/log"
 )
 
@@ -337,6 +339,7 @@ type stubNoticeForge struct {
 	comments []forge.Comment
 	complete bool
 	listErr  error
+	writeErr error
 	writes   int
 }
 
@@ -348,11 +351,17 @@ func (s *stubNoticeForge) ListCommentsComplete(context.Context, forge.PullReques
 
 func (s *stubNoticeForge) CommentPullRequest(context.Context, forge.PullRequestRef, string) (forge.Comment, error) {
 	s.writes++
+	if s.writeErr != nil {
+		return forge.Comment{}, s.writeErr
+	}
 	return forge.Comment{ID: "1"}, nil
 }
 
 func (s *stubNoticeForge) CommentWorkItem(context.Context, forge.WorkItemRef, string) (forge.Comment, error) {
 	s.writes++
+	if s.writeErr != nil {
+		return forge.Comment{}, s.writeErr
+	}
 	return forge.Comment{ID: "1"}, nil
 }
 
@@ -384,5 +393,131 @@ func TestCoverageCommentWritesWithoutListCapability(t *testing.T) {
 	delivery := deliverWithStub(t, stub, "coverage", false)
 	if delivery.State != courierv1alpha1.NoticeDeliveryPosted || stub.writes != 1 {
 		t.Fatalf("the non-reconciling handoff comment must stay best-effort: state=%v writes=%d", delivery.State, stub.writes)
+	}
+}
+
+// TestOutcomeNoticeEventCarriesForgeErrorDetail pins that the best-effort
+// outcome.comment event for a failed or unknown write carries the redacted
+// forge error, so the log keeps the diagnostic that distinguishes a
+// definitive refusal from another failure — and that a credential-shaped
+// fragment inside the forge's own error is still redacted.
+func TestOutcomeNoticeEventCarriesForgeErrorDetail(t *testing.T) {
+	secretToken := "ghp_" + strings.Repeat("a", 20)
+	for _, tc := range []struct {
+		name       string
+		writeErr   error
+		wantState  courierv1alpha1.NoticeDeliveryState
+		wantReason string
+		wantAbsent string
+	}{
+		{
+			name:       "definitive refusal keeps the forge message",
+			writeErr:   &github.APIError{StatusCode: http.StatusUnprocessableEntity, Message: "Validation Failed"},
+			wantState:  courierv1alpha1.NoticeDeliveryFailed,
+			wantReason: "Validation Failed",
+		},
+		{
+			name:       "lost response keeps the HTTP status",
+			writeErr:   &github.APIError{StatusCode: http.StatusInternalServerError},
+			wantState:  courierv1alpha1.NoticeDeliveryUnknown,
+			wantReason: "HTTP 500",
+		},
+		{
+			name:       "a credential inside the forge error stays redacted",
+			writeErr:   &github.APIError{StatusCode: http.StatusUnprocessableEntity, Message: "bad credential " + secretToken},
+			wantState:  courierv1alpha1.NoticeDeliveryFailed,
+			wantReason: courierlog.RedactedPlaceholder,
+			wantAbsent: secretToken,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			r := reporter{
+				events: courierlog.NewEmitter(&buf, courierlog.LevelDebug),
+				red:    courierlog.NewRedactor(),
+				cfg:    config{RunID: "run-1", Repo: "acme/widgets", Ref: 7},
+			}
+			stub := &stubNoticeForge{
+				caps:     forge.NewCapabilities(forge.CapabilityListComments, forge.CapabilityCommentWorkItem),
+				complete: true,
+				writeErr: tc.writeErr,
+			}
+			identity := computeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+			delivery := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
+			got := r.deliverNoticeWith(context.Background(), delivery, stub, "Which provider?", identity, outcomeNeedsDecision, true)
+			if got.State != tc.wantState {
+				t.Fatalf("state = %v, want %v", got.State, tc.wantState)
+			}
+			detail := eventDetail(t, findEvent(t, parseEvents(t, &buf), "outcome.comment"))
+			reason, _ := detail["reason"].(string)
+			if !strings.Contains(reason, tc.wantReason) {
+				t.Fatalf("event reason %q does not carry %q", reason, tc.wantReason)
+			}
+			if tc.wantAbsent != "" && strings.Contains(reason, tc.wantAbsent) {
+				t.Fatalf("event reason %q carries the unredacted credential", reason)
+			}
+		})
+	}
+}
+
+// TestOutcomeNoticeNotAttemptedWhenWriteCapabilityUnavailable pins the
+// pre-submit refusal: a forge that offers no comment capability for the run's
+// mode never attempts a write, and the receipt stays not_attempted.
+func TestOutcomeNoticeNotAttemptedWhenWriteCapabilityUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode string
+		caps forge.Capabilities
+	}{
+		{"work-item mode without comment-work-item", "", forge.NewCapabilities(forge.CapabilityListComments, forge.CapabilityComment)},
+		{"fix-pr mode without comment", "fix-pr", forge.NewCapabilities(forge.CapabilityListComments, forge.CapabilityCommentWorkItem)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &stubNoticeForge{caps: tc.caps, complete: true}
+			r := reporter{
+				events: courierlog.NewEmitter(io.Discard, courierlog.LevelInfo),
+				red:    courierlog.NewRedactor(),
+				cfg:    config{RunID: "run-1", Repo: "acme/widgets", Ref: 7, Mode: tc.mode},
+			}
+			identity := computeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+			delivery := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
+			got := r.deliverNoticeWith(context.Background(), delivery, stub, "Which provider?", identity, outcomeNeedsDecision, true)
+			if got.State != courierv1alpha1.NoticeDeliveryNotAttempted {
+				t.Fatalf("state = %v, want not_attempted on a pre-submit refusal", got.State)
+			}
+			if stub.writes != 0 {
+				t.Fatalf("a pre-submit refusal must not write, got %d writes", stub.writes)
+			}
+		})
+	}
+}
+
+// TestOutcomeNoticeNotAttemptedWhenRunStaleOrCancelled pins both cancellation
+// gates: a run cancelled before any forge interaction delivers nothing, and a
+// cancellation discovered after the reconciliation read withholds the write
+// too. Both record not_attempted.
+func TestOutcomeNoticeNotAttemptedWhenRunStaleOrCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	r := reporter{
+		events: courierlog.NewEmitter(io.Discard, courierlog.LevelInfo),
+		red:    courierlog.NewRedactor(),
+		cfg:    config{RunID: "run-1", Repo: "acme/widgets", Ref: 7},
+	}
+	delivery := r.postOutcomeNotice(ctx, "Which provider?", outcomeNeedsDecision)
+	if delivery.State != courierv1alpha1.NoticeDeliveryNotAttempted {
+		t.Fatalf("state = %v, want not_attempted for a cancelled run", delivery.State)
+	}
+
+	stub := &stubNoticeForge{caps: forge.NewCapabilities(forge.CapabilityListComments), complete: true}
+	identity := computeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+	d := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
+	got := r.deliverNoticeWith(ctx, d, stub, "Which provider?", identity, outcomeNeedsDecision, true)
+	if got.State != courierv1alpha1.NoticeDeliveryNotAttempted {
+		t.Fatalf("state = %v, want not_attempted when cancellation follows the reconciliation read", got.State)
+	}
+	if stub.writes != 0 {
+		t.Fatalf("a cancelled run must not write, got %d writes", stub.writes)
 	}
 }

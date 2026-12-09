@@ -1364,6 +1364,76 @@ func TestProjectCoordinatorProviderResetAt(t *testing.T) {
 	}
 }
 
+// TestProjectNoticeDeliveryReceipt pins the #942 read-model projection of the
+// durable notice-delivery receipt: absence stays absence on both surfaces, a
+// delivered notice is distinguishable from a missing or unknown one, and only
+// the closed state and bounded identifiers cross — never notice text.
+func TestProjectNoticeDeliveryReceipt(t *testing.T) {
+	run := runFixture("notice", "src", "local", courierv1alpha1.PhaseNeedsHuman, testNow.Add(-time.Hour))
+	run.Status.TerminalDiagnostic = &courierv1alpha1.TerminalDiagnostic{
+		Category:   courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision,
+		ObservedAt: ptrTime(metav1.NewTime(testNow.Add(-time.Hour))),
+	}
+
+	// A diagnostic without a receipt projects no notice: absence is never read
+	// as a delivered notice.
+	summary := ProjectRunSummary(&run, testOptions())
+	if summary.Diagnostic == nil || summary.Diagnostic.Notice != nil {
+		t.Fatalf("a receipt-less diagnostic must project no notice: %+v", summary.Diagnostic)
+	}
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.Coordinator == nil || detail.Coordinator.Notice != nil {
+		t.Fatalf("a receipt-less diagnostic must project no notice on the detail surface: %+v", detail.Coordinator)
+	}
+
+	states := []courierv1alpha1.NoticeDeliveryState{
+		courierv1alpha1.NoticeDeliveryPosted,
+		courierv1alpha1.NoticeDeliveryFailed,
+		courierv1alpha1.NoticeDeliveryNotAttempted,
+		courierv1alpha1.NoticeDeliveryUnknown,
+	}
+	for _, state := range states {
+		run.Status.TerminalDiagnostic.Notice = &courierv1alpha1.NoticeDelivery{
+			State:     state,
+			NoticeID:  strings.Repeat("n", 300),
+			CommentID: strings.Repeat("c", 300),
+		}
+		summary := ProjectRunSummary(&run, testOptions())
+		view := summary.Diagnostic.Notice
+		if view == nil {
+			t.Fatalf("state %v must project", state)
+		}
+		if view.State != string(state) {
+			t.Errorf("view state = %q, want %q", view.State, state)
+		}
+		if len([]rune(view.NoticeID)) != DefaultTextBound || len([]rune(view.CommentID)) != DefaultTextBound {
+			t.Errorf("state %v identifiers not bounded to %d runes: %d/%d", state, DefaultTextBound, len([]rune(view.NoticeID)), len([]rune(view.CommentID)))
+		}
+		detail := ProjectRunDetail(&run, testOptions())
+		if detail.Coordinator == nil || detail.Coordinator.Notice == nil || detail.Coordinator.Notice.State != string(state) {
+			t.Errorf("detail surface must carry the same state for %v: %+v", state, detail.Coordinator.Notice)
+		}
+	}
+
+	// The wire shape is closed: the state and the two bounded identifiers only.
+	run.Status.TerminalDiagnostic.Notice = &courierv1alpha1.NoticeDelivery{
+		State:     courierv1alpha1.NoticeDeliveryPosted,
+		NoticeID:  "notice-1",
+		CommentID: "comment-1",
+	}
+	raw, err := json.Marshal(ProjectRunSummary(&run, testOptions()).Diagnostic.Notice)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var keys map[string]any
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(keys) != 3 || keys["state"] != "posted" || keys["noticeID"] != "notice-1" || keys["commentID"] != "comment-1" {
+		t.Errorf("projected view carries unexpected fields:\n%s", raw)
+	}
+}
+
 // TestHostileTextBounding pins bounding and control-character stripping of
 // reason/model-adjacent text, plus clean JSON round-trip.
 func TestHostileTextBounding(t *testing.T) {

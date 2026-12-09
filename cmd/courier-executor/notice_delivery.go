@@ -146,10 +146,10 @@ func (r reporter) deliverNoticeWith(ctx context.Context, delivery *courierv1alph
 		return r.finishNotice(delivery, writeErr.Error())
 	case forge.IsTransientAvailability(writeErr):
 		delivery.State = courierv1alpha1.NoticeDeliveryUnknown
-		return r.finishNotice(delivery, "forge unavailable or the response was lost; the notice may have been posted")
+		return r.finishNotice(delivery, "forge unavailable or the response was lost; the notice may have been posted: "+writeErr.Error())
 	default:
 		delivery.State = courierv1alpha1.NoticeDeliveryFailed
-		return r.finishNotice(delivery, "the forge refused the notice")
+		return r.finishNotice(delivery, "the forge refused the notice: "+writeErr.Error())
 	}
 }
 
@@ -244,7 +244,7 @@ func (r reporter) finishNotice(delivery *courierv1alpha1.NoticeDelivery, reason 
 		"notice_id": delivery.NoticeID,
 	}
 	if reason != "" {
-		detail["reason"] = r.red.Redact(boundedNoticeReason(reason))
+		detail["reason"] = boundedNoticeReason(r.red.Redact(reason))
 	}
 	r.event(courierlog.EventOutcomeComment, courierlog.StatusError, detail)
 	return delivery
