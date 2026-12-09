@@ -1090,6 +1090,26 @@ content-based loop-detector — the same tool call, same args, same result, N
 times — remains a possible **V2** addition; it is orthogonal to the heartbeat
 and must be tuned not to false-kill genuinely slow, varied work.
 
+The mirror failure — a native coordinator that stops *early*, ending a turn
+with a promise for later work or an ambiguous stop and no valid outcome
+declaration — is the advisory independent completion check (#935): one
+narrow, off-by-default second opinion, not another completion authority. When
+the deployment binds a decision model, the harness consults it through the
+existing model gateway at exactly one point — a turn that ended without tool
+requests whose final message fails the outcome declaration — under a
+deterministic trigger policy that never fires on a verified completion, a
+provider outage, a latched prerequisite, the soft-stop latch, the budget-stop
+grace, in-flight work, a repeated equivalent stop, or a spent cap of two
+requests per run. The judge receives one bounded request with a sanitized,
+untrusted-framed evidence summary and no tools, shell, credentials, or
+transcript, and must answer one strict structured verdict; only the `continue`
+verdict in the deployment's `act` mode automates anything, and the automated
+continuation is the harness's own clarification turn. Every other verdict,
+failure, or malformed answer degrades to the run's existing behavior, and the
+deterministic machinery — #901 budgets, soft-stop, prerequisite latch,
+publication and no-progress checks — remains the only authority over the
+run's ending. See [docs/completion-advisory.md](./docs/completion-advisory.md).
+
 ## Operator-initiated soft-stop
 
 **Problem.** A Running coordinator has no supported way to receive an operator
@@ -3969,6 +3989,50 @@ what this object proves, and a non-terminal run with no heartbeat is `Unknown`
 rather than absent. Row and detail cannot state two values for shared state: the
 detail embeds the row, and both read one heartbeat, publication, and
 retention-expiry computation.
+
+### Semantic operator actions API
+
+A non-kubectl frontend asks for one of two operations on a single named CoderRun
+through an authenticated HTTP surface (#827): `POST /v1/runs/{name}/retry` and
+`POST /v1/runs/{name}/soft-stop`, plus the unauthenticated `GET /healthz`. It is
+the mutating sibling of the read-only API and is served by the operator's own
+in-process listener (`internal/operatorapi`), wired like the other listeners —
+every replica, no leader election, chart-rendered ClusterIP Service under the
+`operatorAPI:` values, a static bearer token loaded once from a Secret in the
+release namespace, off unless `--operator-api-bind` names one.
+
+The action API owns no lifecycle. It is ingress only: each accepted action
+records the same operator-owned annotation the `kubectl` path writes —
+`courier.misospace.dev/retry` and `courier.misospace.dev/soft-stop`, with the
+request body's `requestId` as the opaque annotation value — and the controller
+remains the sole translator into `status.retryRequest` and `status.controlRequest`
+and the sole authority on eligibility, source fencing, supersession, and the
+idempotency of a repeated `requestId`. The write is an optimistic merge patch that
+touches only that annotation and asserts the run's resource version, so a
+concurrent change is a `409` race rather than a clobber, and a same-`requestId`
+retry converges. It never changes a phase, never writes a status record, and
+never deletes a run, so a retry does not resurrect a terminal run and a soft-stop
+never reports progress the harness has not made.
+
+The server answers an authorized frontend, not a per-identity principal: the
+bearer credential is the operator authority, and finer per-identity policy is a
+future seam like the console's `IsOperator`. Before any cluster contact it
+authorizes the target namespace against the ownership boundary and refuses a
+namespace outside it; it reads the run through the direct (uncached) API reader
+and refuses an out-of-scope phase authoritatively (retry only for `Failed` or
+`NeedsHuman`, with `BlockedExternal` refused as `automatic-recovery-channel`;
+soft-stop only for `Running`). It reports the controller-owned record as observed,
+projected on an allowlist that omits the source attempt identity — the same
+redaction as the read model — and never claims the retry requeued or the stop
+completed. Bearer-header-only authentication means no ambient cookie credential,
+so the surface is not CSRF-reachable; a cookie-based frontend added later must
+carry its own CSRF protection. A concurrent-action budget sheds in-flight overload with `503`,
+a per-listener token bucket bounds the action rate with `429`, and
+errors are bounded fixed strings, and every action is audited with its principal, its action,
+namespace, run, redacted `requestId`, and outcome — never the token. There is no run
+listing, no generic patch, and no delete, and the listener adds no new
+model-visible cluster credential: it runs in the manager under the operator's
+existing ServiceAccount, whose RBAC already covers patching CoderRun metadata.
 
 ### Rebase lane
 

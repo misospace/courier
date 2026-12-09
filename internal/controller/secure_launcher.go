@@ -318,6 +318,11 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 			Resources:             spec.resources,
 			Skills:                skillMounts,
 			SkillBundlesConfigMap: skillBundlesConfigMap,
+			// The deployment's advisory independent completion check
+			// (#935): rendered only when the deployment configured it;
+			// the zero pair is the disabled baseline.
+			CompletionAdvisoryMode:  s.Config.CompletionAdvisoryMode,
+			CompletionAdvisoryModel: s.Config.CompletionAdvisoryModel,
 		})
 		if err != nil {
 			return ctrl.Result{}, err

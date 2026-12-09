@@ -190,6 +190,15 @@ type SecureConfig struct {
 	GatewayURL       string
 	GatewayKeySecret string
 	GatewayKeyName   string
+	// CompletionAdvisoryMode and CompletionAdvisoryModel carry the
+	// deployment's advisory independent completion check (#935): the mode
+	// (off, observe, act) and the decision model the deployment's gateway
+	// serves the judge under. Both empty is the disabled baseline. The
+	// pair is validated once at operator startup and rendered into every
+	// control pod the deployment launches; it is deployment configuration,
+	// never a lane role.
+	CompletionAdvisoryMode  string
+	CompletionAdvisoryModel string
 	// LiveProbes enables the multi-node live deny/allow probe phase. Tests
 	// against envtest opt out explicitly; production defaults to true.
 	LiveProbes bool

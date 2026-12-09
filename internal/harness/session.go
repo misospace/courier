@@ -244,14 +244,10 @@ type Session struct {
 	// the run's objective plus the harness's own framing, and the brief plus
 	// the sub-agent framing in a delegate session. They are the task, not
 	// the work log; a digest that lost them would describe work against a
-	// task the model can no longer read.
+	// task the model can no longer read. The pinned brief is also the sole
+	// carrier of the settled state: pinning it is what keeps the decisions
+	// and owned files across every compaction.
 	pinned int
-	// settled is the settled-state block re-injected verbatim into every
-	// digest: the brief's decisions and owned files, in the exact bytes
-	// briefText renders them, so a delegate re-reads settled state rather
-	// than a paraphrase of it. Empty for the coordinator session, which
-	// settles no brief.
-	settled string
 }
 
 // SessionOption configures a session at construction. Options keep
@@ -305,15 +301,6 @@ func (s *Session) Append(message Message) {
 func (s *Session) Pin(message Message) {
 	s.Messages = append(s.Messages, message)
 	s.pinned = len(s.Messages)
-}
-
-// Settle records the session's settled state — the brief's decisions and
-// owned files, rendered verbatim by the caller — for verbatim re-injection
-// into every digest. Settled state is not conversation: it is what the
-// delegate was told to apply exactly, and a compaction must never reduce it
-// to a summary. The coordinator session settles no brief and carries none.
-func (s *Session) Settle(text string) {
-	s.settled = text
 }
 
 // Turn performs one model turn: it sends the transcript with the given tool
@@ -495,12 +482,16 @@ func messageTokens(messages []Message) []int {
 // The pure policy lives in PlanCompaction; this is its application to a real
 // transcript. Protected is exactly what the policy refuses to digest: the
 // pinned objective or brief, and the most recent turn. Everything else is
-// ordinary transcript and is replaced, oldest first, by one digest placed
-// where the first digested message stood — so every retained message keeps
-// its position and bytes relative to the digest, and the digest never splits
-// an assistant from the tool results answering it. The digest carries the
-// settled-state block verbatim, so a compacted delegate still reads the
-// decisions it was told to apply exactly.
+// ordinary transcript and is replaced, oldest first, by the digest pair —
+// the trusted runtime note then the untrusted quote digest — placed where
+// the first digested message stood, so every retained message keeps its
+// position and bytes relative to the digest, and the digest never splits
+// an assistant from the tool results answering it. The runtime note carries
+// only the fixed compaction header — harness-authored bytes — and transcript
+// text enters only the quote digest, which no transport renders as system
+// authority. The settled state is never re-injected: brief-derived strings
+// are model-authored, and the pinned brief that carries them is never
+// digested, so the task keeps them in its own user role (#940).
 //
 // The tools argument must be the declarations the next Turn will send: the
 // boundary accounts for the full request the provider will receive —
@@ -526,7 +517,7 @@ func (s *Session) Compact(tools []ToolDef) (CompactEvent, bool, error) {
 	// the post-condition (prompt + output reservation within the effective
 	// limit) is met with room to spare, and the reclaim check (After <
 	// Before) is satisfied by more than the plan assumed.
-	digestTokens := estimateMessageTokens(compactDigest(countDigestable(protected), s.settled, messagesAt(s.Messages, digestibleIndexes(protected))))
+	digestTokens := estimateDigestTokens(compactDigest(countDigestable(protected), messagesAt(s.Messages, digestibleIndexes(protected))))
 	plan, err := PlanCompaction(CompactionInput{
 		MessageTokens: tokens,
 		Protected:     protected,
@@ -547,7 +538,7 @@ func (s *Session) Compact(tools []ToolDef) (CompactEvent, bool, error) {
 	// in. Growing the span only ever digests more, so the applied
 	// compaction reclaims at least what the plan verified.
 	span := digestedSpan(s.Messages, plan.Digested, protected)
-	digest := compactDigest(len(span), s.settled, messagesAt(s.Messages, span))
+	digest := compactDigest(len(span), messagesAt(s.Messages, span))
 	digestedTokens := 0
 	for _, i := range span {
 		digestedTokens += tokens[i]
@@ -557,7 +548,7 @@ func (s *Session) Compact(tools []ToolDef) (CompactEvent, bool, error) {
 	// planner measured its digest over the widest span it could pick, so this
 	// figure is never below the real one — and it re-checks the post-condition
 	// on it rather than trusting the planner's arithmetic through the change.
-	after := plan.Before - digestedTokens + estimateMessageTokens(digest)
+	after := plan.Before - digestedTokens + estimateDigestTokens(digest)
 	if !s.budget.FitsAfterCompaction(after) {
 		return CompactEvent{}, false, fmt.Errorf("%w: the compacted transcript is %d tokens against an effective limit of %d with a reservation of %d",
 			ErrCompactionCannotFit, after, s.budget.EffectiveLimit, s.budget.OutputReservation)
@@ -617,9 +608,9 @@ func digestedSpan(messages []Message, digested []int, protected []bool) []int {
 	return span
 }
 
-// applyCompaction replaces the digested messages with the single digest
-// message, keeping every retained message's content and relative order.
-func applyCompaction(messages []Message, digested []int, digest Message) []Message {
+// applyCompaction replaces the digested messages with the digest messages,
+// keeping every retained message's content and relative order.
+func applyCompaction(messages []Message, digested []int, digest []Message) []Message {
 	if len(digested) == 0 {
 		return messages
 	}
@@ -627,12 +618,12 @@ func applyCompaction(messages []Message, digested []int, digest Message) []Messa
 	for _, i := range digested {
 		digestedAt[i] = struct{}{}
 	}
-	out := make([]Message, 0, len(messages)-len(digested)+1)
+	out := make([]Message, 0, len(messages)-len(digested)+len(digest))
 	replaced := false
 	for i, message := range messages {
 		if _, ok := digestedAt[i]; ok {
 			if !replaced {
-				out = append(out, digest)
+				out = append(out, digest...)
 				replaced = true
 			}
 			continue
@@ -655,19 +646,26 @@ const digestLineChars = 96
 // is the degenerate plan budget.go fails closed on.
 const maxDigestLines = 20
 
-// compactDigest renders the harness-composed digest that replaces a span of
-// digested messages: a header naming how many earlier messages were
-// compacted, the settled-state block verbatim when the session has one, and
-// one bounded line per digested message. It is deterministic — the same
-// transcript and settled state always render the same digest — because the
-// planner's token accounting and the message the model actually reads must
-// describe the same bytes.
-func compactDigest(count int, settled string, digested []Message) Message {
-	var b strings.Builder
-	fmt.Fprintf(&b, noticeCompactedFmt, count)
-	if settled != "" {
-		b.WriteString("\n" + settled)
-	}
+// compactDigest renders the two digest messages that replace a span of
+// digested messages. The first is the runtime note: the fixed compaction
+// header naming how many earlier messages were compacted — harness-authored
+// bytes, so it carries the system role. The second is the quote digest: one
+// bounded line per digested message, framed by the fixed evidence notice.
+// Quoted transcript text — tool output, repository content, delegate reports
+// — is untrusted, so it rides the user role and never shares the runtime
+// note's message (#940): compaction may summarize what a model read, but it
+// may not promote that text into system-role framing. The digest never
+// carries the settled state either: those strings are model-authored brief
+// content, and the pinned brief that carries them is never digested, so the
+// task keeps them in its own user role. It is deterministic — the same
+// transcript always renders the same digest — because the planner's token
+// accounting and the messages the model actually reads must describe the
+// same bytes.
+func compactDigest(count int, digested []Message) []Message {
+	note := Message{Role: "system", Content: fmt.Sprintf(noticeCompactedFmt, count)}
+
+	var q strings.Builder
+	q.WriteString(noticeCompactedEvidence)
 	named := digested
 	elided := 0
 	if len(named) > maxDigestLines {
@@ -675,12 +673,23 @@ func compactDigest(count int, settled string, digested []Message) Message {
 		named = named[:maxDigestLines]
 	}
 	for _, message := range named {
-		b.WriteString("\n- " + digestLine(message))
+		q.WriteString("\n- " + digestLine(message))
 	}
 	if elided > 0 {
-		fmt.Fprintf(&b, noticeCompactedMoreFmt, elided)
+		fmt.Fprintf(&q, noticeCompactedMoreFmt, elided)
 	}
-	return Message{Role: "system", Content: b.String()}
+	return []Message{note, {Role: "user", Content: q.String()}}
+}
+
+// estimateDigestTokens is the deterministic prompt cost of a rendered digest:
+// the runtime note and the quote digest ride the next request together, so
+// the boundary accounts for both.
+func estimateDigestTokens(digest []Message) int {
+	total := 0
+	for _, message := range digest {
+		total += estimateMessageTokens(message)
+	}
+	return total
 }
 
 // digestLine renders one digested message as a single bounded line: its role

@@ -1708,6 +1708,50 @@ The budget never preempts the operator soft-stop latch or a tripped workspace
 prerequisite, and an in-flight brief is never aborted by the trip: its calls
 meet the ceiling, and it reaches its terminal for integration.
 
+**Advisory independent completion check (#935).** A native coordinator can
+end a turn with a promise for later work or an ambiguous stop — no valid
+outcome declaration, no active work — and a model judging its own output can
+miss it. The harness's answer is one narrow, advisory second opinion, off by
+default: the deployment may bind a decision model (`--completion-advisory-mode`
+and `--completion-advisory-model`, rendered into the control pod as
+`COURIER_COMPLETION_ADVISORY_MODE`/`COURIER_COMPLETION_ADVISORY_MODEL`), and
+the check then consults it through the existing model gateway at exactly one
+point — a turn that ended without tool requests whose final message fails the
+outcome declaration. The binding is deployment configuration, never a lane
+role, and the judge rides the lane's declared wire format like every other
+gateway call. The deterministic trigger policy decides eligibility before any
+judge request, and it never fires on a verified completion, a failed model
+stream, a tripped workspace prerequisite, the operator soft-stop latch, the
+budget-stop grace, in-flight brief work, a stop equivalent to one already
+judged, or a run that has spent its cap of two judge requests. When the check
+does run, the judge gets one bounded request in a conversation independent of
+the coordinator's: a fixed framing plus a sanitized evidence summary — the
+mode, the bounded goal, the bounded stopped message, the brief-ledger
+progress counts, the remaining declared budget, and the declaration-parse
+failure class — with every quoted field framed as untrusted data. It receives
+no transcript, no tools, no shell, and no credentials. Its answer must be one
+strict JSON object — `continue`, `suggest_human`,
+`suggest_external_wait`, or `ambiguous` with a short reason — and anything
+else (a malformed verdict, a timeout, a provider failure, an unsupported
+configuration) degrades to the run's existing behavior. The only automated
+case is the `continue` verdict in `act` mode: it injects the harness's own
+clarification turn, the same bounded continuation the existing invalid-
+declaration path uses, and the run proceeds under the same budgets and
+ending rules. Every other verdict is diagnostic: the judge's word changes no
+ending, fabricates no dependency, routes no settlement, and never rides the
+transcript. Each evaluation emits one `run.completion_advisory` telemetry
+event — trigger, verdict, outcome, bounded reason, elapsed milliseconds, and
+the usage the provider reported when it did — and the judge's request is
+tallied as a work request under the `completion-advisory` role, so the
+run's `model.telemetry` summary accounts for the check's spend. The
+`observe` mode runs the check and records its verdict without automating
+anything; `off` (the default) issues no judge request at all. The check adds
+no wall-clock deadline: the continuation it automates is bounded by the
+cap, the clarification bound, and whatever coordination budget the lane
+declared, and the deterministic machinery — #901 budgets, soft-stop, the
+prerequisite latch, publication and no-progress checks — remains the only
+authority over the run's ending.
+
 **Model-consumption telemetry (#738).** The native harness observes every
 provider request its turns send and reports the run's consumption shape as
 run telemetry. Each provider request — a capability-gate probe or a session
@@ -2436,11 +2480,20 @@ and the acceptance tests below are satisfied.
   `ErrNoContextCapacity` — no implicit default. Trigger: a step boundary
   compacts at `floor(effective × compactAtPercent)` or when the next turn plus
   the output reservation would cross the effective limit, and never mid-turn.
-  Preservation: digest selection never includes a protected turn (pinned
-  brief/objective, settled `Decision`s, `OwnedFiles`, the most recent turn),
-  the post-condition `After + outputReservation ≤ effective` holds whenever it
-  compacts and the digest actually reclaims (`After < Before`), and it fails
-  closed (`ErrCompactionCannotFit`) rather than truncating protected state.
+  Preservation: digest selection never includes a protected turn (the pinned
+  brief/objective — the sole carrier of the settled `Decision`s and
+  `OwnedFiles` — and the most recent turn), the post-condition `After +
+  outputReservation ≤ effective` holds whenever it compacts and the digest
+  actually reclaims (`After < Before`), and it fails closed
+  (`ErrCompactionCannotFit`) rather than truncating protected state.
+  Provenance: the digest is a pair — a system-role runtime note (the fixed
+  compaction header, harness-authored bytes only) and a user-role quote
+  digest (bounded per-message quotes framed as untrusted data). The settled
+  state is never re-injected into the digest: brief-derived strings are
+  model-authored, and the pinned brief that carries them is never digested,
+  so they stay in their original user-role task framing. Compaction therefore
+  never promotes transcript or brief-derived text into system/developer
+  framing on any transport (#940).
   Hysteresis: a successful compaction returns a calibrated `BudgetAfter` whose
   compact point is raised above the post-compaction `After`, so the next step
   boundary's `ShouldCompact` does not re-fire on the just-compacted state —

@@ -72,13 +72,6 @@ type RunnerConfig struct {
 	PollInterval time.Duration
 }
 
-// CapacityPosturer answers external capacity posture for a durable capacity
-// identity (#981); *extcap.Registry implements it. ok=false means the
-// identity carries no check and is unrestricted.
-type CapacityPosturer interface {
-	Posture(capacityID string) (extcap.Posture, bool)
-}
-
 // Runner polls a source and materializes source work as CoderRuns.
 type Runner struct {
 	client.Client
@@ -94,7 +87,7 @@ type Runner struct {
 	// the lane's capacity identity (#981). A configured identity passes
 	// only while its posture is available; unknown, blocked, and stale all
 	// pause discovery. Nil admits every identity.
-	ExternalCapacity CapacityPosturer
+	ExternalCapacity extcap.CapacityPosturer
 	laneExtBlocked   bool
 	// Now is the runner's time source, injectable so tests never sleep.
 	// Nil falls back to time.Now.
