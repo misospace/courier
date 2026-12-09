@@ -78,14 +78,16 @@ func (r reporter) postOutcomeComment(ctx context.Context, body string) {
 
 // deliverNotice writes one notice through the forge capability and records its
 // delivery state. When reconcile is set it first reads authoritative existing
-// comments so a notice that already landed is never duplicated, and a listing
-// read that fails withholds the write as unknown: an unread world cannot rule
-// out an earlier delivery, so submitting anyway is the blind retry the
-// reconciliation contract forbids (#942). A success is only ever claimed from a
-// forge response or an observed existing notice; a lost response or a transient
-// forge failure is unknown, never proof of failure, and never triggers a blind
-// retry. It is best-effort for the run's ending: the receipt travels on the
-// durable handoff while the ending stands on its own.
+// comments so a notice that already landed is never duplicated, and any read
+// that cannot rule out an earlier delivery withholds the write as unknown: an
+// unread, truncated, or unattributable world is never proof of absence, so
+// submitting anyway is the blind retry the reconciliation contract forbids
+// (#942). A listing capability a reconciliation-required notice cannot read
+// through withholds the write as not attempted. A success is only ever claimed
+// from a forge response or an observed existing notice; a lost response or a
+// transient forge failure is unknown, never proof of failure, and never
+// triggers a blind retry. It is best-effort for the run's ending: the receipt
+// travels on the durable handoff while the ending stands on its own.
 func (r reporter) deliverNotice(ctx context.Context, body, scope string, reconcile bool) *courierv1alpha1.NoticeDelivery {
 	identity := computeNoticeID(r.cfg.RunID, r.cfg.PodUID, scope, r.cfg.Repo, r.cfg.Ref)
 	delivery := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
@@ -103,21 +105,31 @@ func (r reporter) deliverNotice(ctx context.Context, body, scope string, reconci
 	if err != nil {
 		return r.finishNotice(delivery, err.Error())
 	}
+	return r.deliverNoticeWith(ctx, delivery, provider, body, identity, scope, reconcile)
+}
 
+// deliverNoticeWith carries out one delivery against the seam. The interface,
+// not a concrete provider, lets reconciliation's read outcomes — including a
+// capability the provider never offered — be pinned in tests without a forge.
+func (r reporter) deliverNoticeWith(ctx context.Context, delivery *courierv1alpha1.NoticeDelivery, provider noticeForge, body, identity, scope string, reconcile bool) *courierv1alpha1.NoticeDelivery {
 	// Redact the model-authored body, then carry the identity marker ahead of it
 	// so reconciliation can recognize this notice without trusting any model text.
 	notice := noticeMarkerLine(identity) + "\n\n" + r.red.Redact(body)
 
-	if reconcile && provider.Capabilities().Available(forge.CapabilityListComments).Available {
-		commentID, found, lookupErr := findNoticeComment(ctx, provider, r.cfg.Repo, r.cfg.Ref, identity)
-		if lookupErr != nil {
-			delivery.State = courierv1alpha1.NoticeDeliveryUnknown
-			return r.finishNotice(delivery, "existing notices could not be read; the notice was withheld so a possibly-landed earlier write is not duplicated")
+	if reconcile {
+		if !provider.Capabilities().Available(forge.CapabilityListComments).Available {
+			return r.finishNotice(delivery, "the forge offers no comment listing, so an earlier delivery cannot be ruled out and the notice was withheld")
 		}
-		if found {
+		commentID, result := findNoticeComment(ctx, provider, r.cfg.Repo, r.cfg.Ref, identity)
+		switch result {
+		case noticeReadInconclusive:
+			delivery.State = courierv1alpha1.NoticeDeliveryUnknown
+			return r.finishNotice(delivery, "existing notices could not be read conclusively; the notice was withheld so a possibly-landed earlier write is not duplicated")
+		case noticeObserved:
 			delivery.State = courierv1alpha1.NoticeDeliveryPosted
 			delivery.CommentID = commentID
 			return r.finishNotice(delivery, "")
+		case noticeAbsent:
 		}
 	}
 	if ctx.Err() != nil {
@@ -141,10 +153,21 @@ func (r reporter) deliverNotice(ctx context.Context, body, scope string, reconci
 	}
 }
 
+// noticeForge is the seam surface one notice delivery needs: the capability
+// report, the completeness-aware read reconciliation relies on, and the two
+// comment writes. The completeness read stays off the forge-neutral Provider
+// interface so bounded listings keep their existing semantics elsewhere.
+type noticeForge interface {
+	Capabilities() forge.Capabilities
+	ListCommentsComplete(context.Context, forge.PullRequestRef) ([]forge.Comment, bool, error)
+	CommentPullRequest(context.Context, forge.PullRequestRef, string) (forge.Comment, error)
+	CommentWorkItem(context.Context, forge.WorkItemRef, string) (forge.Comment, error)
+}
+
 // writeNotice posts one notice through the seam: a pull-request conversation for
 // a fix-pr run, a work-item conversation otherwise. A capability the provider
 // does not offer is a pre-submit refusal, never a write attempt.
-func (r reporter) writeNotice(ctx context.Context, provider *github.Provider, notice string) (forge.Comment, error) {
+func (r reporter) writeNotice(ctx context.Context, provider noticeForge, notice string) (forge.Comment, error) {
 	if strings.EqualFold(r.cfg.Mode, "fix-pr") {
 		if !provider.Capabilities().Available(forge.CapabilityComment).Available {
 			return forge.Comment{}, errNoticeCapabilityUnavailable
@@ -157,22 +180,50 @@ func (r reporter) writeNotice(ctx context.Context, provider *github.Provider, no
 	return provider.CommentWorkItem(ctx, forge.WorkItemRef{Repo: r.cfg.Repo, ID: strconv.Itoa(r.cfg.Ref)}, notice)
 }
 
+// noticeReconciliation is the outcome of one authoritative notice lookup:
+// noticeAbsent is a proved-empty exhaustive listing, noticeObserved is the
+// notice's own marker already published on this exact target by an attributed
+// author, and noticeReadInconclusive is a read that cannot rule out an
+// earlier delivery — it failed, stopped at the listing bound, or matched the
+// marker without an attributable publisher.
+type noticeReconciliation int
+
+const (
+	noticeAbsent noticeReconciliation = iota
+	noticeObserved
+	noticeReadInconclusive
+)
+
 // findNoticeComment reports the forge comment identity of the notice already
-// posted for this identity on this exact target. A listing error is returned
-// untouched: the caller must treat an unread world as inconclusive and never as
-// confirmed absence.
-func findNoticeComment(ctx context.Context, provider *github.Provider, repo string, ref int, identity string) (string, bool, error) {
-	comments, err := provider.ListComments(ctx, forge.PullRequestRef{Repo: repo, Number: ref})
-	if err != nil {
-		return "", false, err
+// posted for this identity on this exact target. A match counts only when the
+// marker sits at its defined boundary — the exact first line of the body,
+// where the producer writes it — under a publisher the forge attributes, so a
+// quoted or model-authored mention elsewhere in a body is never an
+// authoritative receipt. Anything short of that, including a failed or
+// bound-truncated read, is inconclusive and the caller must not write blind.
+func findNoticeComment(ctx context.Context, provider noticeForge, repo string, ref int, identity string) (string, noticeReconciliation) {
+	comments, complete, err := provider.ListCommentsComplete(ctx, forge.PullRequestRef{Repo: repo, Number: ref})
+	if err != nil || !complete {
+		return "", noticeReadInconclusive
 	}
-	token := noticeMarkerToken + ":" + identity
+	marker := noticeMarkerLine(identity)
 	for _, comment := range comments {
-		if strings.Contains(comment.Body, token) {
-			return comment.ID, true, nil
+		if commentFirstLine(comment.Body) != marker {
+			continue
 		}
+		if comment.Author == "" {
+			return "", noticeReadInconclusive
+		}
+		return comment.ID, noticeObserved
 	}
-	return "", false, nil
+	return "", noticeAbsent
+}
+
+// commentFirstLine returns the body's first line without its line terminator,
+// the boundary at which a managed marker is defined to live.
+func commentFirstLine(body string) string {
+	line, _, _ := strings.Cut(body, "\n")
+	return strings.TrimSuffix(line, "\r")
 }
 
 // finishNotice records the best-effort legacy outcome.comment event reflecting

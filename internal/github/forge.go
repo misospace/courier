@@ -306,15 +306,27 @@ func (p *Provider) ListReviews(ctx context.Context, ref forge.PullRequestRef) ([
 // the issue-comments endpoint; the pull-request review-comments endpoint
 // serves inline diff comments and is never read. The comment ID crosses the
 // boundary as the decimal GitHub ID, the URL as the HTML URL, and the
-// created/updated times as GitHub's own RFC3339 strings.
+// created/updated times as GitHub's own RFC3339 strings. A bounded read that
+// stopped at the page cap reports no error, so a caller that must tell
+// absence from an incomplete read uses ListCommentsComplete.
 func (p *Provider) ListComments(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, error) {
+	comments, _, err := p.ListCommentsComplete(ctx, ref)
+	return comments, err
+}
+
+// ListCommentsComplete lists the conversation comments and reports whether
+// the read is known to cover the whole conversation. A false with no error
+// means the bounded listing stopped at its page cap and more comments may
+// exist beyond it, so a consumer reconciling one managed body must treat its
+// absence as inconclusive rather than missing.
+func (p *Provider) ListCommentsComplete(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, bool, error) {
 	owner, repo, err := splitRepository(ref.Repo)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	comments, err := p.client.ListIssueComments(ctx, owner, repo, ref.Number)
+	comments, complete, err := p.client.listIssueComments(ctx, owner, repo, ref.Number)
 	if err != nil {
-		return nil, boundaryError(err)
+		return nil, false, boundaryError(err)
 	}
 	out := make([]forge.Comment, 0, len(comments))
 	for _, comment := range comments {
@@ -327,7 +339,7 @@ func (p *Provider) ListComments(ctx context.Context, ref forge.PullRequestRef) (
 			UpdatedAt: comment.UpdatedAt,
 		})
 	}
-	return out, nil
+	return out, complete, nil
 }
 
 // ReadChecks lists the CI checks attached to the given head commit.

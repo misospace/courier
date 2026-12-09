@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/forge"
+	courierlog "github.com/misospace/courier/internal/log"
 )
 
 func TestComputeNoticeIDIsDeterministic(t *testing.T) {
@@ -55,12 +57,15 @@ func TestBoundedNoticeReasonTrimsToBound(t *testing.T) {
 
 // forgeFixture answers comment listings with a test-supplied status and body,
 // answers comment writes with postStatus, and records only the comments the
-// forge actually created (status 0 means 200).
+// forge actually created (status 0 means 200). When pageFill is positive every
+// listing page answers with that many filler comments, so a read bounded at
+// the client's page cap can be pinned without 2000 hand-written entries.
 type forgeFixture struct {
 	server     *httptest.Server
 	mu         sync.Mutex
 	posted     []string
 	listStatus int
+	pageFill   int
 }
 
 func (f *forgeFixture) comments() []string {
@@ -72,6 +77,7 @@ func (f *forgeFixture) comments() []string {
 func newForgeFixture(t *testing.T, postStatus, listStatus int, listBody string) *forgeFixture {
 	t.Helper()
 	fixture := &forgeFixture{listStatus: listStatus}
+	filler := fillerComments()
 	fixture.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/comments") {
@@ -93,6 +99,10 @@ func newForgeFixture(t *testing.T, postStatus, listStatus int, listBody string) 
 				_, _ = io.WriteString(w, `{"message":"listing refused"}`)
 				return
 			}
+			if fixture.pageFill > 0 {
+				_, _ = io.WriteString(w, filler)
+				return
+			}
 			if listBody != "" {
 				_, _ = io.WriteString(w, listBody)
 				return
@@ -102,6 +112,21 @@ func newForgeFixture(t *testing.T, postStatus, listStatus int, listBody string) 
 	}))
 	t.Cleanup(fixture.server.Close)
 	return fixture
+}
+
+// fillerComments returns one full listing page of comments that carry no
+// notice marker, so a bounded read fills its cap without ever matching.
+func fillerComments() string {
+	var sb strings.Builder
+	sb.WriteByte('[')
+	for i := range 100 {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"id":%d,"user":{"login":"filler"},"body":"filler comment %d"}`, 1000+i, i)
+	}
+	sb.WriteByte(']')
+	return sb.String()
 }
 
 // needsDecisionRun drives a resolve-issue needs_decision run with the given ref
@@ -205,7 +230,7 @@ func TestOutcomeNoticeNotAttemptedWithoutRef(t *testing.T) {
 // observed comment id.
 func TestOutcomeNoticeNotDuplicatedWhenAlreadyPosted(t *testing.T) {
 	identity := computeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
-	seed := `[{"id":555,"body":"` + strings.ReplaceAll(noticeMarkerLine(identity), `"`, `\"`) + `"}]`
+	seed := `[{"id":555,"user":{"login":"courier-bot"},"body":"` + strings.ReplaceAll(noticeMarkerLine(identity), `"`, `\"`) + `"}]`
 	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, 0, seed), "7", "Which payment provider should the run use?")
 	if code != exitNeedsHuman {
 		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
@@ -219,6 +244,68 @@ func TestOutcomeNoticeNotDuplicatedWhenAlreadyPosted(t *testing.T) {
 	}
 	if notice["commentID"] != "555" {
 		t.Fatalf("notice commentID = %v, want the observed 555", notice["commentID"])
+	}
+}
+
+// TestOutcomeNoticeQuotedMarkerDoesNotSuppressDelivery seeds a comment that
+// quotes this run's marker inside someone else's prose. A mention outside the
+// marker's defined boundary is not a posted receipt: the notice must still be
+// delivered.
+func TestOutcomeNoticeQuotedMarkerDoesNotSuppressDelivery(t *testing.T) {
+	identity := computeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
+	quoted := "the executor writes `" + noticeMarkerLine(identity) + "` as the first line of every notice"
+	seed := `[{"id":555,"user":{"login":"someone-else"},"body":"` + quoted + `"}]`
+	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, 0, seed), "7", "Which payment provider should the run use?")
+	if code != exitNeedsHuman {
+		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
+	}
+	if len(comments) != 1 {
+		t.Fatalf("a quoted marker must not suppress delivery, got %d new comments", len(comments))
+	}
+	notice := noticeFromLine(t, out)
+	if notice["state"] != string(courierv1alpha1.NoticeDeliveryPosted) {
+		t.Fatalf("notice state = %v, want posted from the write", notice["state"])
+	}
+}
+
+// TestOutcomeNoticeUnattributedMarkerIsInconclusive seeds a body whose first
+// line is the marker but whose publisher the forge does not attribute. An
+// unattributable match cannot be accepted as this run's receipt, and writing
+// anyway could duplicate a delivery that landed, so the notice is withheld as
+// unknown.
+func TestOutcomeNoticeUnattributedMarkerIsInconclusive(t *testing.T) {
+	identity := computeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
+	seed := `[{"id":555,"body":"` + strings.ReplaceAll(noticeMarkerLine(identity), `"`, `\"`) + `"}]`
+	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, 0, seed), "7", "Which provider?")
+	if code != exitNeedsHuman {
+		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
+	}
+	if len(comments) != 0 {
+		t.Fatalf("an unattributed marker match must suppress the write, got %d comments", len(comments))
+	}
+	notice := noticeFromLine(t, out)
+	if notice["state"] != string(courierv1alpha1.NoticeDeliveryUnknown) {
+		t.Fatalf("an unattributed marker match must be unknown, got %v", notice["state"])
+	}
+}
+
+// TestOutcomeNoticeWithheldWhenListingIsTruncated pins the bound-aware
+// contract: a listing that stopped at the client's page cap without the marker
+// cannot rule out a notice outside the listed window, so the write is
+// suppressed and the receipt is unknown.
+func TestOutcomeNoticeWithheldWhenListingIsTruncated(t *testing.T) {
+	fixture := newForgeFixture(t, http.StatusOK, 0, "")
+	fixture.pageFill = 100
+	code, out, comments := needsDecisionRun(t, fixture, "7", "Which provider?")
+	if code != exitNeedsHuman {
+		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
+	}
+	if len(comments) != 0 {
+		t.Fatalf("a truncated listing must suppress the write, got %d comments", len(comments))
+	}
+	notice := noticeFromLine(t, out)
+	if notice["state"] != string(courierv1alpha1.NoticeDeliveryUnknown) {
+		t.Fatalf("a truncated listing must be unknown, got %v", notice["state"])
 	}
 }
 
@@ -240,5 +327,62 @@ func TestOutcomeNoticeWithheldWhenReconcileReadFails(t *testing.T) {
 		if notice["state"] != string(courierv1alpha1.NoticeDeliveryUnknown) {
 			t.Fatalf("an unread listing (%d) must be unknown, got %v", refusal, notice["state"])
 		}
+	}
+}
+
+// stubNoticeForge is a seam double pinning reconciliation's read outcomes and
+// capability sets without a forge.
+type stubNoticeForge struct {
+	caps     forge.Capabilities
+	comments []forge.Comment
+	complete bool
+	listErr  error
+	writes   int
+}
+
+func (s *stubNoticeForge) Capabilities() forge.Capabilities { return s.caps }
+
+func (s *stubNoticeForge) ListCommentsComplete(context.Context, forge.PullRequestRef) ([]forge.Comment, bool, error) {
+	return s.comments, s.complete, s.listErr
+}
+
+func (s *stubNoticeForge) CommentPullRequest(context.Context, forge.PullRequestRef, string) (forge.Comment, error) {
+	s.writes++
+	return forge.Comment{ID: "1"}, nil
+}
+
+func (s *stubNoticeForge) CommentWorkItem(context.Context, forge.WorkItemRef, string) (forge.Comment, error) {
+	s.writes++
+	return forge.Comment{ID: "1"}, nil
+}
+
+func deliverWithStub(t *testing.T, stub *stubNoticeForge, scope string, reconcile bool) *courierv1alpha1.NoticeDelivery {
+	t.Helper()
+	r := reporter{
+		events: courierlog.NewEmitter(io.Discard, courierlog.LevelInfo),
+		red:    courierlog.NewRedactor(),
+		cfg:    config{RunID: "run-1", Repo: "acme/widgets", Ref: 7},
+	}
+	identity := computeNoticeID("run-1", "", scope, "acme/widgets", 7)
+	delivery := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
+	return r.deliverNoticeWith(context.Background(), delivery, stub, "Which provider?", identity, scope, reconcile)
+}
+
+func TestOutcomeNoticeWithheldWithoutListCapability(t *testing.T) {
+	stub := &stubNoticeForge{caps: forge.NewCapabilities(forge.CapabilityComment, forge.CapabilityCommentWorkItem)}
+	delivery := deliverWithStub(t, stub, outcomeNeedsDecision, true)
+	if delivery.State != courierv1alpha1.NoticeDeliveryNotAttempted {
+		t.Fatalf("state = %v, want not_attempted when reconciliation has nothing to read", delivery.State)
+	}
+	if stub.writes != 0 {
+		t.Fatalf("a reconciliation-required notice must never write blind, got %d writes", stub.writes)
+	}
+}
+
+func TestCoverageCommentWritesWithoutListCapability(t *testing.T) {
+	stub := &stubNoticeForge{caps: forge.NewCapabilities(forge.CapabilityComment, forge.CapabilityCommentWorkItem)}
+	delivery := deliverWithStub(t, stub, "coverage", false)
+	if delivery.State != courierv1alpha1.NoticeDeliveryPosted || stub.writes != 1 {
+		t.Fatalf("the non-reconciling handoff comment must stay best-effort: state=%v writes=%d", delivery.State, stub.writes)
 	}
 }

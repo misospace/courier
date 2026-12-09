@@ -502,22 +502,34 @@ const conversationListPageCap = 20
 // request, paginating up to conversationListPageCap pages. The
 // issue-comments endpoint is where the reviewer's sticky comment lives; the
 // pull-request review-comments endpoint serves inline diff comments and must
-// never be read through this call.
+// never be read through this call. A read that stops at the cap reports no
+// error; callers that must distinguish absence from an incomplete read use
+// listIssueComments.
 func (c *Client) ListIssueComments(ctx context.Context, owner, repo string, number int) ([]IssueComment, error) {
+	comments, _, err := c.listIssueComments(ctx, owner, repo, number)
+	return comments, err
+}
+
+// listIssueComments additionally reports whether the read covered the whole
+// conversation. complete is false only when pagination stopped at the cap
+// with a full final page, so more comments may exist beyond the bound; a
+// consumer looking for one managed body must treat absence from an
+// incomplete read as inconclusive, never as confirmed absence.
+func (c *Client) listIssueComments(ctx context.Context, owner, repo string, number int) ([]IssueComment, bool, error) {
 	endpoint := repoEndpoint(owner, repo, "issues", strconv.Itoa(number), "comments")
 	var out []IssueComment
 	for page := 1; page <= conversationListPageCap; page++ {
 		var current []IssueComment
 		err := c.doJSONQuery(ctx, http.MethodGet, endpoint, pageQuery(page), nil, &current)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out = append(out, current...)
 		if len(current) < 100 {
-			return out, nil
+			return out, true, nil
 		}
 	}
-	return out, nil
+	return out, false, nil
 }
 
 // ListPullRequestReviews lists the native reviews on a pull request,
