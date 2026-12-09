@@ -4527,13 +4527,41 @@ an operator restart, which converges because the source keys current state by
 run identity — the report is an upsert, and the wire's idempotency key only
 deduplicates byte-identical deliveries), under a per-attempt deadline and a
 per-run failure cooldown, with no queue, timer, or storage beyond a
-process-local last-reported marker bounded by the live-run set. A transient
-failure re-attempts on a later reconcile once the cooldown passes; it never
-requeues on its own, so a wedged observations endpoint can cost at most one
-bounded attempt per run per cooldown instead of one per reconcile. A terminal
-run that settles quietly may therefore miss a retry of a failed terminal
-observation — accepted under best-effort semantics; the source ages the last
-accepted state rather than treating absence as false.
+process-local last-reported marker bounded by the live-run set. A failure
+re-attempts on a later reconcile once its cooldown passes; it never requeues on
+its own. The cooldown length follows the failure class so a wedged endpoint is
+not hammered and a broken payload is not retried at the transient rate forever:
+a permanent payload rejection (a 400/403 the same payload trips again) waits
+out a long permanent window, an authoritative Retry-After hint from the source
+is honored as the cooldown, and a transient failure (5xx, transport) waits out
+the short transient window. Cooldowns are measured from response receipt, not
+from the pre-request clock. A terminal run that settles quietly may therefore
+miss a retry of a failed terminal observation — accepted under best-effort
+semantics; the source ages the last accepted state rather than treating absence
+as false.
+
+Retry traffic is bounded across the connector, not only per run. While a source
+is in a failure posture — it has rejected a recent report — every observation
+attempt for that source, fresh attempts and cold-start re-publications
+included, is paced to at most one bounded attempt per pacing window, reserved
+atomically before any I/O so concurrent attempts serialize to one per window.
+A restart therefore cannot re-fire the whole retained set at once, and many
+retained runs retrying a failing endpoint cannot recreate the retry storm that
+trips source rate limits. The per-run rejection cooldown still names only the
+failed run/state pair, so a genuine state change is never held by that
+cooldown; the aggregate source bound does hold it, paced, so a corrected
+payload or a relevant state change is delivered on the next wake rather than
+skipped forever. An authoritative Retry-After hint is honored at the shared
+source gate as well as per run: while the server's guidance is unexpired, every
+attempt for the source waits it out, and a successful report clears the failure
+posture without erasing an unexpired rate-limit deadline — a later accepted
+report does not lift the server's guidance. The posture clears as soon as the
+source accepts a report, so recovery is not paced, and each publish reads the
+run's current phase, so suppressed states coalesce to the latest eligible state
+delivered on the run's next existing wake (the Verifying poll, the
+awaiting-review merge cadence, or the terminal retention cadence). The posture
+and the per-run marker stay process-local and bounded by the live-run set and
+the source count; nothing is queued, persisted, or requeued on their account.
 
 Mixed versions are negotiated, not lockstepped. A bare 404/405/501 on the
 observations route is proven version skew: the client latches the feature

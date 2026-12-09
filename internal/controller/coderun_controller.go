@@ -240,14 +240,15 @@ type CoderRunReconciler struct {
 	// backward-compatible single-controller default resolved by owns.
 	OwnedNamespaces []string
 
-	// obsMu guards obsLast, obsRetry, and obsDegraded, the process-local
-	// execution-observation memory of publishExecutionObservation (#633). All
-	// maps are lazily initialized: the reconciler is built as a struct literal,
-	// so they start nil and are created on first write.
+	// obsMu guards obsLast, obsRetry, obsDegraded, and obsThrottle, the
+	// process-local execution-observation memory of publishExecutionObservation
+	// (#633, #1018). All maps are lazily initialized: the reconciler is built as
+	// a struct literal, so they start nil and are created on first write.
 	obsMu       sync.Mutex
 	obsLast     map[string]observationMarker
 	obsRetry    map[string]observationRetry
 	obsDegraded map[string]bool
+	obsThrottle map[string]observationThrottle
 }
 
 // metrics returns the run recorder to use, defaulting to the process-wide

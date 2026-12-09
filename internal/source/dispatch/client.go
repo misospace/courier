@@ -167,6 +167,13 @@ type workDescriptor struct {
 type APIError struct {
 	StatusCode int
 	Message    string
+	// RetryAfter is the parsed Retry-After hint the response carried, zero
+	// when the header was absent, malformed, non-positive, or already
+	// elapsed. It is authoritative server retry guidance (a rate limit or
+	// unavailable upstream telling Courier when to come back), captured here
+	// so an observations report can honor it. It is never inferred from the
+	// status code.
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {
@@ -184,6 +191,57 @@ func (e *APIError) Error() string {
 // retryable.
 func isPermanentRefusal(statusCode int) bool {
 	return statusCode == http.StatusBadRequest || statusCode == http.StatusForbidden
+}
+
+// maxAPIRetryAfter bounds an honored Retry-After hint at the same 24h planning
+// horizon the rest of Courier uses, so a hostile or malformed hint can never
+// park a retry indefinitely. A hint beyond the horizon is clamped, not ignored.
+const maxAPIRetryAfter = 24 * time.Hour
+
+// maxRetryAfterSeconds is the horizon in seconds: clamping before the multiply
+// keeps a large but parseable integer (one whose seconds value alone overflows
+// time.Duration when scaled) from wrapping into a short or negative hint.
+const maxRetryAfterSeconds = int(maxAPIRetryAfter / time.Second)
+
+// parseRetryAfter reads the standard Retry-After header as either a number of
+// seconds or an HTTP date, clamped to maxAPIRetryAfter. An absent, malformed,
+// negative, or already-elapsed value yields zero: Courier never invents a
+// retry time the server did not state.
+func parseRetryAfter(header http.Header) time.Duration {
+	if header == nil {
+		return 0
+	}
+	raw := strings.TrimSpace(header.Get("Retry-After"))
+	if raw == "" {
+		return 0
+	}
+	seconds, err := strconv.Atoi(raw)
+	if errors.Is(err, strconv.ErrRange) {
+		// A magnitude beyond int64 is a hint beyond any horizon: clamp the
+		// positive side, drop the negative one, never fall through as
+		// malformed.
+		if seconds > 0 {
+			return maxAPIRetryAfter
+		}
+		return 0
+	}
+	if err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds > maxRetryAfterSeconds {
+			seconds = maxRetryAfterSeconds
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		until := time.Until(when)
+		if until <= 0 {
+			return 0
+		}
+		return min(until, maxAPIRetryAfter)
+	}
+	return 0
 }
 
 var _ source.HandoutAcker = (*HTTPClient)(nil)
@@ -1725,7 +1783,7 @@ func (c *HTTPClient) do(ctx context.Context, method, requestPath string, body an
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		message := strings.TrimSpace(string(data))
 		message = strings.ReplaceAll(message, c.token, "[redacted]")
-		apiErr := &APIError{StatusCode: resp.StatusCode, Message: message}
+		apiErr := &APIError{StatusCode: resp.StatusCode, Message: message, RetryAfter: parseRetryAfter(resp.Header)}
 		reason := httpReason(resp.StatusCode)
 		var failure error
 		if exchangeReclassified(method, requestPath, apiErr) {
