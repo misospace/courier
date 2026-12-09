@@ -1365,8 +1365,9 @@ func TestProjectCoordinatorProviderResetAt(t *testing.T) {
 }
 
 // TestProjectRunUsageProjection pins the #960 usage block: token fields copy
-// verbatim, spend crosses only under the reported state, and telemetry that
-// predates spend accounting projects the explicit unknown, never silence.
+// verbatim, spend crosses only under a state that says what the sum covers, and
+// telemetry that predates spend accounting projects the explicit unknown, never
+// silence.
 func TestProjectRunUsageProjection(t *testing.T) {
 	reported := runFixture("spent", "src", "local", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
 	reported.Status.Telemetry = &courierv1alpha1.RunTelemetry{
@@ -1397,6 +1398,17 @@ func TestProjectRunUsageProjection(t *testing.T) {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("marshaled usage block lacks %s:\n%s", want, raw)
 		}
+	}
+
+	// A partial subtotal crosses with the state that names it a subtotal, so a
+	// consumer never reads it as the run's whole spend.
+	partial := runFixture("half-priced", "src", "local", courierv1alpha1.PhaseDone, testNow.Add(-time.Hour))
+	partial.Status.Telemetry = &courierv1alpha1.RunTelemetry{
+		ModelCalls: 4, SpendState: courierv1alpha1.SpendStatePartial, SpendUSD: "0.0125",
+	}
+	detail = ProjectRunDetail(&partial, testOptions())
+	if detail.Usage == nil || detail.Usage.SpendState != "partial" || detail.Usage.SpendUSD != "0.0125" {
+		t.Errorf("partial-state usage = %+v, want state partial with its subtotal", detail.Usage)
 	}
 
 	// An explicit unknown carries no spend value, even a stale one.

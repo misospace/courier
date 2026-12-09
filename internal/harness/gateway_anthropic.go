@@ -326,10 +326,11 @@ type anthropicStreamEvent struct {
 // anthropicDeltaUsage is the output count a Messages message_delta carries,
 // decoded leniently. The count is cumulative within the message, not a
 // per-delta increment: each delta's value replaces the previous one. Cost is
-// the gateway's price for the message where it names one (#960).
+// the gateway's price for the message where it names one (#960), kept raw so
+// an unreadable price shape cannot void the exact count reported beside it.
 type anthropicDeltaUsage struct {
-	OutputTokens json.Number `json:"output_tokens"`
-	Cost         json.Number `json:"cost,omitempty"`
+	OutputTokens json.Number     `json:"output_tokens"`
+	Cost         json.RawMessage `json:"cost,omitempty"`
 }
 
 // anthropicMessageStart is the message's opening envelope. Its usage is the
@@ -353,17 +354,18 @@ type anthropicMessageStart struct {
 // all, and an absent field is never an invented zero (#738). The
 // prompt-cache counts are optional and take their documented default of
 // zero when the provider omits them, as does the gateway's spend (#960),
-// which a later message_delta may replace. The last return reports whether an
-// exact report was decoded.
+// which a later message_delta may replace. A price the harness cannot read is
+// an absence beside the exact counts, never a void report. The last return
+// reports whether an exact report was decoded.
 func decodeMessageStartUsage(raw json.RawMessage) (input, cacheRead, cacheWrite int64, spend *float64, ok bool) {
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return 0, 0, 0, nil, false
 	}
 	var wire struct {
-		InputTokens              json.Number `json:"input_tokens"`
-		CacheReadInputTokens     json.Number `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens json.Number `json:"cache_creation_input_tokens"`
-		Cost                     json.Number `json:"cost,omitempty"`
+		InputTokens              json.Number     `json:"input_tokens"`
+		CacheReadInputTokens     json.Number     `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens json.Number     `json:"cache_creation_input_tokens"`
+		Cost                     json.RawMessage `json:"cost,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return 0, 0, 0, nil, false

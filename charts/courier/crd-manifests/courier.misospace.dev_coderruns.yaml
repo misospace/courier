@@ -1111,14 +1111,15 @@ spec:
                   spendState:
                     description: |-
                       SpendState names the model gateway's spend report for the run:
-                      "reported" or "unknown" (#960). Empty means the run recorded no
-                      gateway telemetry at all, which is not a claim that spend is unknown.
+                      "reported", "partial", or "unknown" (#960). Empty means the run recorded
+                      no gateway telemetry at all, which is not a claim that spend is unknown.
                     type: string
                   spendUsd:
                     description: |-
                       SpendUSD is the summed gateway-reported spend over the requests whose
-                      gateway named one, present only when SpendState is "reported". It is
-                      the gateway's own accounting, never an estimate, carried as a plain
+                      gateway named one, present only when SpendState is "reported" or
+                      "partial". Under "partial" it is a subtotal, not the run's whole spend.
+                      It is the gateway's own accounting, never an estimate, carried as a plain
                       decimal string (no exponent) so no consumer has to parse a float.
                     pattern: ^[0-9]+(\.[0-9]+)?$
                     type: string
@@ -1166,6 +1167,10 @@ spec:
                         format: int64
                         type: integer
                       total:
+                        description: |-
+                          Total is the run's tokens with each one counted once. It is not always
+                          the sum of the fields above: a gateway that reports its prompt-cache
+                          subset inside its prompt count names overlapping parts.
                         format: int64
                         type: integer
                     type: object

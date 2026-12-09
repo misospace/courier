@@ -2666,21 +2666,30 @@ observability only and carry no credentials and no provider response text.
 Run-correlatable gateway usage (#960): both native events also carry the run
 UID and lane beside the run name, and each `model.call` names the
 gateway-visible model half of the binding so a gateway's own usage log joins
-to run identity. The gateway's spend — the `cost` a LiteLLM-style proxy names
-in a usage report — decodes leniently beside the token counts: an unreadable
-or absent price is the same explicit absence as unreported usage, never a
-zero, and the run's role/model table keys on the normalized model id with a
-hard cell cap (overflow folds into one synthetic cell) so the table cannot
-grow without bound. The native terminal handoff gained the same compact
-`summary` the legacy executor carries, so `status.telemetry` records the
-run's request counts, provider-reported tokens, and an explicit
-`spendState`/`spendUsd` pair — `reported` with the gateway's own summed
-prices, or `unknown`; the CRD keeps the decimal as a string so it stays
-float-free. The operator persists it through the existing replace-once path
-and derives token counter deltas from the persisted status diff, so restarts
-and re-reconciles cannot double-count. The read API projects the same facts
-into a nonsecret per-run `usage` block; no key material crosses that
-projection, and no metric gained a label dimension.
+to run identity. The gateway's price is an optional extension of a usage
+report: Courier reads the `cost` number inside the usage object, where a
+LiteLLM-style proxy writes it, and no other location, so no gateway is
+required and no per-provider price lookup exists. It decodes independently of
+the token counts, so a price Courier cannot read, such as a text, boolean,
+object, or null value, is the same explicit absence as an unreported usage and
+never voids the exact counts reported beside it. The run's role/model table
+keys on the normalized model id with a hard cell cap (overflow folds into one
+synthetic cell) so the table cannot grow without bound. The native terminal
+handoff gained the same compact `summary` the legacy executor carries, so
+`status.telemetry` records the run's request counts, provider-reported tokens,
+and an explicit `spendState`/`spendUsd` pair. The state names how much of the
+run the sum covers: `reported` when the gateway priced every observed request,
+`partial` when it priced some and `spendUsd` is a subtotal, or `unknown` when
+it priced none. The CRD keeps the decimal as a string so it stays float-free.
+The token parts are each provider's own headline figures and overlap where a
+gateway reports its cache subset inside its prompt count, so the durable
+`total` is the counted-once sum the transport boundary makes possible: the
+OpenAI transport declares that containment and the Messages transport does not.
+The operator persists the summary through the existing replace-once path and
+derives token counter deltas from the persisted status diff, so restarts and
+re-reconciles cannot double-count. The read API projects the same facts into a
+nonsecret per-run `usage` block. No key material crosses that projection, and
+no metric gained a label dimension.
 
 ## Custom resources
 

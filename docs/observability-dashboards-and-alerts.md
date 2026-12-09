@@ -289,7 +289,7 @@ Run execution answers: *what happened to the runs, and why?*
 | Terminal diagnostic mix | Why runs ended badly | `courier_coderun_terminal_diagnostics_total`, `TerminalDiagnostic` category (status), `run.exit` log | counts by category | absent diagnostic ⇒ "unknown", never "success" | today |
 | Per-run timeline | One run's phases | `phase.transition` log, `run_id` correlation | event sequence for a run id | run absent ⇒ "not found" | log |
 | Liveness/restarts | Runs losing their coordinator | `courier_coderun_infra_restarts_total`, `Restarts` status | restart counts per lane/mode (cause not exported) | — | partial |
-| Token/model usage | Cost and model behaviour | `courier_coderun_tokens_total`, `status.telemetry` (`spendState`, `spendUsd`), `run.summary`, `model.call`, and `model.telemetry` logs | tokens by kind, per lane/mode, plus gateway spend state and price | absent telemetry ⇒ "not reported"; spend state `unknown` ⇒ "unknown", never zero | today |
+| Token/model usage | Cost and model behaviour | `courier_coderun_tokens_total`, `status.telemetry` (`spendState`, `spendUsd`, `tokens.total`), `run.summary`, `model.call`, and `model.telemetry` logs | tokens by kind, per lane/mode, plus gateway spend state and price. `tokens.total` counts each token once; the kinds overlap where a gateway reports its prompt cache inside its prompt count | absent telemetry ⇒ "not reported"; spend state `unknown` ⇒ "unknown", never zero; spend state `partial` ⇒ a subtotal over the priced requests only | today |
 
 Outcomes are split deliberately: **executor completion** (the run reached a
 terminal phase — the run's first terminal phase, per #290 §3.4/§4.1, which

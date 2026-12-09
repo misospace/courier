@@ -764,6 +764,36 @@ func TestAnthropicStreamCarriesGatewaySpend(t *testing.T) {
 			wantUsage: true, wantInput: 250, wantOutput: 45,
 		},
 		{
+			name:      "a text price in the opening envelope is an unknown beside exact counts",
+			start:     map[string]any{"input_tokens": 250, "cache_read_input_tokens": 60, "cost": "unknown"},
+			deltas:    []map[string]any{{"output_tokens": 45}},
+			wantUsage: true, wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "an object price in the opening envelope is an unknown",
+			start:     map[string]any{"input_tokens": 250, "cost": map[string]any{"usd": 0.5}},
+			deltas:    []map[string]any{{"output_tokens": 45}},
+			wantUsage: true, wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "a text price in a delta is an unknown beside the exact count",
+			start:     map[string]any{"input_tokens": 250},
+			deltas:    []map[string]any{{"output_tokens": 45, "cost": "unknown"}},
+			wantUsage: true, wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "a boolean price in a delta is an unknown",
+			start:     map[string]any{"input_tokens": 250},
+			deltas:    []map[string]any{{"output_tokens": 45, "cost": true}},
+			wantUsage: true, wantInput: 250, wantOutput: 45,
+		},
+		{
+			name:      "a null price in a delta keeps the price the envelope named",
+			start:     map[string]any{"input_tokens": 250, "cost": 0.0011},
+			deltas:    []map[string]any{{"output_tokens": 45, "cost": nil}},
+			wantUsage: true, wantSpend: spendPtr(0.0011), wantInput: 250, wantOutput: 45,
+		},
+		{
 			name:   "unusable counts void the price named beside them",
 			start:  map[string]any{"input_tokens": 250.5, "cost": 0.5},
 			deltas: []map[string]any{{"output_tokens": 45}},
@@ -798,6 +828,24 @@ func TestAnthropicStreamCarriesGatewaySpend(t *testing.T) {
 				t.Fatalf("terminal spend = %v, want %v", *usage.SpendUSD, *tt.wantSpend)
 			}
 		})
+	}
+}
+
+// TestAnthropicUsageCountsCacheBesideInput pins the Messages side of the cache
+// convention (#960 review): the envelope names its cache counts beside the input
+// count, so a total built from the parts adds them.
+func TestAnthropicUsageCountsCacheBesideInput(t *testing.T) {
+	usage := anthropicSpendStream(t,
+		map[string]any{"input_tokens": 200, "cache_read_input_tokens": 60, "cache_creation_input_tokens": 20},
+		map[string]any{"output_tokens": 40})
+	if usage == nil {
+		t.Fatal("the terminal carries no usage, but the provider reported exact counts")
+	}
+	if usage.CacheIncludedInInput {
+		t.Fatal("CacheIncludedInInput = true, want the Messages report's documented containment-free counts")
+	}
+	if got := usage.TokenTotal(); got != 320 {
+		t.Fatalf("TokenTotal = %d, want 320 (200 input + 60 read + 20 write + 40 output)", got)
 	}
 }
 

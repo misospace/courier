@@ -9,7 +9,10 @@ type TokenUsage struct {
 	Reasoning  int64 `json:"reasoning,omitempty"`
 	CacheRead  int64 `json:"cacheRead,omitempty"`
 	CacheWrite int64 `json:"cacheWrite,omitempty"`
-	Total      int64 `json:"total,omitempty"`
+	// Total is the run's tokens with each one counted once. It is not always
+	// the sum of the fields above: a gateway that reports its prompt-cache
+	// subset inside its prompt count names overlapping parts.
+	Total int64 `json:"total,omitempty"`
 }
 
 // SubagentTally is the per (agent, model) accounting of `task` tool calls.
@@ -24,12 +27,17 @@ type SubagentTally struct {
 }
 
 // SpendState values for RunTelemetry.SpendState (#960). The vocabulary is
-// closed: a run either carries gateway-reported spend or explicitly reports
-// that spend is unknown; gateway silence is never recorded as zero.
+// closed: a run states how much of its request count the gateway priced, so a
+// sum is never read as a whole-run total it does not cover. Gateway silence is
+// never recorded as zero.
 const (
-	// SpendStateReported means the model gateway reported spend for at
-	// least one of the run's requests; SpendUSD sums those reports.
+	// SpendStateReported means the gateway priced every model request the run
+	// observed. SpendUSD is that complete sum.
 	SpendStateReported = "reported"
+	// SpendStatePartial means the gateway priced some but not all of the run's
+	// model requests. SpendUSD is the subtotal over the priced ones and is not
+	// the run's whole spend.
+	SpendStatePartial = "partial"
 	// SpendStateUnknown means the run made model requests and the gateway
 	// reported spend for none of them. It is an explicit unknown, not zero.
 	SpendStateUnknown = "unknown"
@@ -50,12 +58,13 @@ type RunTelemetry struct {
 	DurationMillis int64           `json:"durationMillis,omitempty"`
 	Continuations  int             `json:"continuations,omitempty"`
 	// SpendState names the model gateway's spend report for the run:
-	// "reported" or "unknown" (#960). Empty means the run recorded no
-	// gateway telemetry at all, which is not a claim that spend is unknown.
+	// "reported", "partial", or "unknown" (#960). Empty means the run recorded
+	// no gateway telemetry at all, which is not a claim that spend is unknown.
 	SpendState string `json:"spendState,omitempty"`
 	// SpendUSD is the summed gateway-reported spend over the requests whose
-	// gateway named one, present only when SpendState is "reported". It is
-	// the gateway's own accounting, never an estimate, carried as a plain
+	// gateway named one, present only when SpendState is "reported" or
+	// "partial". Under "partial" it is a subtotal, not the run's whole spend.
+	// It is the gateway's own accounting, never an estimate, carried as a plain
 	// decimal string (no exponent) so no consumer has to parse a float.
 	// +optional
 	// +kubebuilder:validation:Pattern=`^[0-9]+(\.[0-9]+)?$`

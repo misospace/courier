@@ -127,6 +127,7 @@ type ModelTelemetry struct {
 	reported, missing          int
 	input, output              int64
 	cacheRead, cacheWrite      int64
+	tokenTotal                 int64
 	spendReported              int
 	spendUSD                   float64
 	maxInput                   int64
@@ -238,11 +239,19 @@ type ModelTelemetrySummary struct {
 	// a price derived from the token counts.
 	SpendUSD float64
 	// The token sums run over the requests whose provider reported usage
-	// only. They are provider-reported counts, never estimates.
+	// only. They are provider-reported counts, never estimates, and each is
+	// the provider's own headline figure: on an OpenAI-compatible report the
+	// cached subset is already inside InputTokens, so these parts overlap and
+	// do not add to the run's total.
 	InputTokens      int64
 	OutputTokens     int64
 	CacheReadTokens  int64
 	CacheWriteTokens int64
+	// TokenTotal is the run's token count with every token counted once: each
+	// request's cache subset is added only where its transport reports it
+	// beside the input count (#960 review). It is the only summed figure the
+	// summary derives, and it sums reported counts only.
+	TokenTotal int64
 	// MaxInputTokens is the largest input usage a single request's provider
 	// reported.
 	MaxInputTokens int64
@@ -262,10 +271,11 @@ type ModelTelemetrySummary struct {
 }
 
 // Summary returns the run's model-telemetry snapshot as a value: the request
-// counts, the usage and spend outcomes, the token sums the provider reported,
-// the spend the gateway reported, the peaks, the per-role/model table sorted by
-// role then model, and the compaction account. A nil receiver returns the zero
-// summary: a run with no telemetry tallied nothing and reports nothing.
+// counts, the usage and spend outcomes, the token sums the provider reported
+// and their counted-once total, the spend the gateway reported, the peaks, the
+// per-role/model table sorted by role then model, and the compaction account.
+// A nil receiver returns the zero summary: a run with no telemetry tallied
+// nothing and reports nothing.
 func (t *ModelTelemetry) Summary() ModelTelemetrySummary {
 	if t == nil {
 		return ModelTelemetrySummary{}
@@ -287,6 +297,7 @@ func (t *ModelTelemetry) Summary() ModelTelemetrySummary {
 		OutputTokens:             t.output,
 		CacheReadTokens:          t.cacheRead,
 		CacheWriteTokens:         t.cacheWrite,
+		TokenTotal:               t.tokenTotal,
 		MaxInputTokens:           t.maxInput,
 		MaxEstimatedPromptTokens: t.maxEstimated,
 		Compactions:              t.compactions,
@@ -359,6 +370,10 @@ func (t *ModelTelemetry) tallyRequest(observation RequestObservation) {
 		t.output += observation.Usage.OutputTokens
 		t.cacheRead += observation.Usage.CacheReadTokens
 		t.cacheWrite += observation.Usage.CacheWriteTokens
+		// The durable total counts each request's cache subset once, whatever
+		// side the transport puts it on, so a mixed-transport run cannot
+		// double-count an OpenAI prompt's cached part (#960 review).
+		t.tokenTotal += observation.Usage.TokenTotal()
 		if observation.Usage.InputTokens > t.maxInput {
 			t.maxInput = observation.Usage.InputTokens
 		}

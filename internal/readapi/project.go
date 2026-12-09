@@ -981,9 +981,10 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 			// states the explicit unknown rather than repeating silence.
 			usage.SpendState = courierv1alpha1.SpendStateUnknown
 		}
-		// Spend is the gateway's own accounting: it crosses only under the
-		// reported state, never as a stale value beside another state.
-		if t.SpendState == courierv1alpha1.SpendStateReported {
+		// Spend is the gateway's own accounting: it crosses only under a state
+		// that says the sum covers priced requests, never as a stale value
+		// beside another state.
+		if t.SpendState == courierv1alpha1.SpendStateReported || t.SpendState == courierv1alpha1.SpendStatePartial {
 			usage.SpendUSD = t.SpendUSD
 		}
 		if t.Tokens != nil {

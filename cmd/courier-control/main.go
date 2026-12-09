@@ -713,15 +713,19 @@ func declare(result executor.HarnessResult, mode courierv1alpha1.Mode, reporter 
 
 // runTelemetryFrom folds the run's harness model-telemetry snapshot into the
 // compact status form (#960). A run that observed no model request yields nil:
-// the handoff claims nothing. ModelCalls is the run's completed model turns —
-// the same meaning the legacy executor's "completed model steps" carries —
-// so the gate's probes, failed retries, and transport-rejected requests ride
-// the model.telemetry log split, never the status count. Spend is the
-// gateway's own report summed over the requests that carried one; a gateway
-// that never named a spend leaves the run explicitly unknown, never zero.
-// Token totals follow the shared "sum of the reported parts" derivation the
-// status metrics use, and cover every observed request, as spend does: the
-// run's whole billed account, wider than the step count by design.
+// the handoff claims nothing. ModelCalls is the run's completed model turns,
+// the same meaning the legacy executor's "completed model steps" carries, so
+// the gate's probes, failed retries, and transport-rejected requests ride the
+// model.telemetry log split, never the status count.
+//
+// Spend is the gateway's own report summed over the requests that carried one.
+// SpendState says how much of the run that sum covers: "reported" when the
+// gateway priced every request, "partial" when it priced some, and the
+// explicit "unknown" when it priced none, never zero. The token parts are the
+// providers' own headline figures, and they overlap where a gateway reports its
+// cache subset inside its prompt count. Total is the counted-once sum over
+// every observed request, as spend is, so both cover the run's whole billed
+// account and both stay wider than the step count by design.
 func runTelemetryFrom(summary harness.ModelTelemetrySummary) *courierv1alpha1.RunTelemetry {
 	if summary.TotalRequests == 0 {
 		return nil
@@ -733,15 +737,20 @@ func runTelemetryFrom(summary harness.ModelTelemetrySummary) *courierv1alpha1.Ru
 			Output:     summary.OutputTokens,
 			CacheRead:  summary.CacheReadTokens,
 			CacheWrite: summary.CacheWriteTokens,
-			Total:      summary.InputTokens + summary.OutputTokens + summary.CacheReadTokens + summary.CacheWriteTokens,
+			Total:      summary.TokenTotal,
 		}
 	}
+	// SpendUnknown is every observed request the gateway did not price, so a
+	// run with any request at all lands in exactly one state.
 	switch {
-	case summary.SpendReported > 0:
+	case summary.SpendReported == 0:
+		telemetry.SpendState = courierv1alpha1.SpendStateUnknown
+	case summary.SpendUnknown == 0:
 		telemetry.SpendState = courierv1alpha1.SpendStateReported
 		telemetry.SpendUSD = strconv.FormatFloat(summary.SpendUSD, 'f', -1, 64)
-	case summary.SpendUnknown > 0:
-		telemetry.SpendState = courierv1alpha1.SpendStateUnknown
+	default:
+		telemetry.SpendState = courierv1alpha1.SpendStatePartial
+		telemetry.SpendUSD = strconv.FormatFloat(summary.SpendUSD, 'f', -1, 64)
 	}
 	return telemetry
 }

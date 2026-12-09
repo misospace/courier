@@ -138,6 +138,28 @@ func TestModelTelemetrySumsProviderTokensAndPeaks(t *testing.T) {
 	}
 }
 
+// TestModelTelemetryCountsEachTokenOnce pins the run's total across transports
+// (#960 review): an OpenAI-compatible report names its cache subset inside the
+// input count while an Anthropic report names it beside, so the provider parts
+// overlap and only the counted-once total is safe to sum into a durable figure.
+func TestModelTelemetryCountsEachTokenOnce(t *testing.T) {
+	tally := NewModelTelemetry(nil)
+	tally.ModelRequestObserved(workObservation("coordinator", "openai/m", 0,
+		&Usage{InputTokens: 120, OutputTokens: 30, CacheReadTokens: 80, CacheIncludedInInput: true}, 120))
+	tally.ModelRequestObserved(workObservation("coder", "anthropic/m", 0,
+		&Usage{InputTokens: 200, OutputTokens: 40, CacheReadTokens: 60, CacheWriteTokens: 20}, 200))
+	tally.ModelRequestObserved(workObservation("coder", "anthropic/m", 1, nil, 100))
+
+	summary := tally.Summary()
+	if summary.InputTokens != 320 || summary.CacheReadTokens != 140 {
+		t.Fatalf("parts = %d/%d, want the providers' own headline figures 320/140", summary.InputTokens, summary.CacheReadTokens)
+	}
+	if summary.TokenTotal != 470 {
+		t.Fatalf("TokenTotal = %d, want 470 (150 for the OpenAI turn plus 320 for the Anthropic turn, not the %d the overlapping parts sum to)",
+			summary.TokenTotal, summary.InputTokens+summary.OutputTokens+summary.CacheReadTokens+summary.CacheWriteTokens)
+	}
+}
+
 // TestModelTelemetryTalliesCompactions pins the compaction account: the count,
 // the total reclaimed, and the before/after of the last compaction applied.
 func TestModelTelemetryTalliesCompactions(t *testing.T) {

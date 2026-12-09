@@ -205,12 +205,15 @@ They also carry the model id the gateway sees. The lane name rides the run's
 existing pod environment as `COURIER_LANE`, so an operator can join gateway
 usage to a run.
 
-A gateway request carries a spend report, or it carries none. A run with at
-least one price records `spendState: reported` and `spendUsd` as the sum of
-the gateway's own prices. A run with no price records the explicit `unknown`,
-never a zero. `status.telemetry.spendState` and `status.telemetry.spendUsd`
-hold these facts, and the read API run detail serves them in a nonsecret
-`usage` block. No credential material crosses that projection.
+A gateway request carries a spend report, or it carries none.
+`status.telemetry.spendState` names how much of the run `spendUsd` covers:
+`reported` when the gateway priced every model request, `partial` when it
+priced some of them, and `unknown` when it priced none. `spendUsd` sums the
+gateway's own prices and appears with `reported` and `partial`. A run with no
+price records the explicit `unknown`, never a zero. The read API run detail
+serves these facts in a nonsecret `usage` block. No credential material crosses
+that projection. A run that ends before its first model request records no
+telemetry, so a capability-gate failure keeps its probe spend in the logs.
 
 Upgrade, rollback, and RBAC guidance for these fields lives in
 [docs/observability-signals-and-health.md](docs/observability-signals-and-health.md)

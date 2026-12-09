@@ -1016,26 +1016,48 @@ func TestEmitModelTelemetryWithNoReportedUsageOmitsTokenSums(t *testing.T) {
 }
 
 // TestRunTelemetryFrom pins the #960 compact status projection: a run with no
-// observed request claims nothing; reported spend sums under "reported"; a
-// gateway that never named a spend is explicitly "unknown" with no SpendUSD,
-// never a zero. ModelCalls counts completed model turns only: probes, failed
-// retries, and transport-rejected requests stay in the log split, not status.
+// observed request claims nothing. Spend states how much of the run its sum
+// covers: "reported" when the gateway priced every request, "partial" for a
+// subtotal, and the explicit "unknown" when it priced none, never a zero.
+// ModelCalls counts completed model turns only: probes, failed retries, and
+// transport-rejected requests stay in the log split, not status. Total counts
+// each token once, so an OpenAI report's cached subset is never added to the
+// input count that already contains it.
 func TestRunTelemetryFrom(t *testing.T) {
 	if got := runTelemetryFrom(harness.ModelTelemetrySummary{}); got != nil {
 		t.Fatalf("runTelemetryFrom(zero) = %+v, want nil", got)
 	}
+	// The OpenAI shape: the 40 cached tokens are inside the 100 input tokens,
+	// so the parts overlap and the counted-once total is 122.
 	reported := runTelemetryFrom(harness.ModelTelemetrySummary{
-		TotalRequests: 4, CompletedWorkRequests: 2, UsageReported: 3, InputTokens: 100, OutputTokens: 20,
-		CacheReadTokens: 40, CacheWriteTokens: 2, SpendReported: 2, SpendUnknown: 2, SpendUSD: 0.0125,
+		TotalRequests: 4, CompletedWorkRequests: 2, UsageReported: 4, InputTokens: 100, OutputTokens: 20,
+		CacheReadTokens: 40, CacheWriteTokens: 2, TokenTotal: 122, SpendReported: 4, SpendUSD: 0.0125,
 	})
 	if reported == nil || reported.ModelCalls != 2 {
 		t.Fatalf("reported = %+v, want 2 completed model calls, not the 4 observed requests", reported)
 	}
-	if reported.Tokens == nil || reported.Tokens.Total != 162 {
-		t.Fatalf("tokens = %+v, want the reported parts summed", reported.Tokens)
+	if reported.Tokens == nil || reported.Tokens.Total != 122 {
+		t.Fatalf("tokens = %+v, want each token counted once, not the 162 the overlapping parts sum to", reported.Tokens)
 	}
 	if reported.SpendState != courierv1alpha1.SpendStateReported || reported.SpendUSD != "0.0125" {
 		t.Fatalf("spend = %q/%q, want reported/0.0125", reported.SpendState, reported.SpendUSD)
+	}
+	// The same account with two requests the gateway left unpriced is a
+	// subtotal, and the state says so.
+	partial := runTelemetryFrom(harness.ModelTelemetrySummary{
+		TotalRequests: 4, CompletedWorkRequests: 2, UsageReported: 4, InputTokens: 100, OutputTokens: 20,
+		TokenTotal: 120, SpendReported: 2, SpendUnknown: 2, SpendUSD: 0.0125,
+	})
+	if partial == nil || partial.SpendState != courierv1alpha1.SpendStatePartial || partial.SpendUSD != "0.0125" {
+		t.Fatalf("partial = %+v, want the same subtotal under the partial state", partial)
+	}
+	// A stated-free request beside unpriced ones is partial: $0 is never the
+	// whole account of a run the gateway priced only in part.
+	free := runTelemetryFrom(harness.ModelTelemetrySummary{
+		TotalRequests: 2, UsageReported: 2, InputTokens: 10, TokenTotal: 10, SpendReported: 1, SpendUnknown: 1, SpendUSD: 0,
+	})
+	if free == nil || free.SpendState != courierv1alpha1.SpendStatePartial || free.SpendUSD != "0" {
+		t.Fatalf("free = %+v, want a partial $0 subtotal, never a complete reported run", free)
 	}
 	unknown := runTelemetryFrom(harness.ModelTelemetrySummary{
 		TotalRequests: 2, UsageMissing: 2, SpendUnknown: 2,
