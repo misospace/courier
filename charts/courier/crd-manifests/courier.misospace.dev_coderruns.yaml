@@ -1106,6 +1106,13 @@ spec:
                     type: integer
                   modelCalls:
                     type: integer
+                  partsTruncated:
+                    description: |-
+                      PartsTruncated reports that the run's part tally hit its bound and
+                      later new part keys were dropped, so every tally projected over the
+                      parts (ModelCalls, ToolCalls, Tokens, Subagents) is a lower bound,
+                      not the run's totals.
+                    type: boolean
                   sessions:
                     type: integer
                   sessionsTruncated:

@@ -2733,10 +2733,11 @@ derivable here — only their calls/errors/runtime; run token totals come from t
 coordinator's own steps. The compact status/report form is integers and small (a
 bounded per-agent list): it rides the pod termination-message budget alongside
 the reason, and durations are milliseconds so the CRD stays float-free. Only the
-rich form reaches the (uncapped) log. The distinct-session tally is hard-capped:
-session ids past the bound are dropped, and both reported forms disclose the
-truncation (`sessionsTruncated`), so a reported session count is never silently
-incomplete. Continuations are counted from the
+rich form reaches the (uncapped) log. The distinct-session tally and the part
+tally are each hard-capped: ids past a bound are dropped, and both reported
+forms disclose the truncation (`sessionsTruncated`, `partsTruncated`), so a
+reported session count or part-projected tally is never silently incomplete.
+Continuations are counted from the
 executor's own counter; the bounded token totals are exported as
 `courier_coderun_tokens_total`.
 
