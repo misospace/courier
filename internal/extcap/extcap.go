@@ -54,8 +54,9 @@ const (
 	// model set: a missing or duplicate configured model, or a missing or
 	// out-of-range remaining percentage.
 	ReasonInvalid = "invalid-observation"
-	// ReasonStale: the latest successful observation is older than the
-	// check's staleness TTL.
+	// ReasonStale: the latest reading is too old to trust — either the
+	// latest successful observation aged past the check's staleness TTL, or
+	// the latest fetch reported a well-formed but too-old backend reading.
 	ReasonStale = "stale"
 )
 
