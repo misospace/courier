@@ -710,7 +710,7 @@ func (c *Coordinator) advisoryAssessment(turn turnResult, inv executor.Invocatio
 	}
 	parseDetail := ""
 	if parseErr != nil {
-		parseDetail = parseErr.Error()
+		parseDetail = advisoryParseClass(parseErr)
 	}
 	evidence := advisoryEvidenceInput{
 		Mode:            inv.Mode,

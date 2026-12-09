@@ -1503,6 +1503,20 @@ func TestChartRendersCompletionAdvisory(t *testing.T) {
 		}
 	}
 
+	// The advisory is secure-mode configuration: a configured block on a
+	// non-secure install stays inert, like every other secure.* block,
+	// instead of rendering args whose manager exits at startup without
+	// --secure-mode.
+	inert := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "secure.completionAdvisory.mode=observe",
+		"--set", "secure.completionAdvisory.model=judge-model",
+	)
+	for _, unwanted := range []string{"--completion-advisory-mode", "--completion-advisory-model"} {
+		if strings.Contains(inert, unwanted) {
+			t.Fatalf("non-secure chart output unexpectedly contains %q", unwanted)
+		}
+	}
+
 	rejects := []struct {
 		name string
 		args []string

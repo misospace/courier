@@ -194,11 +194,20 @@ func TestParseAdvisoryVerdictRejectsEverythingElse(t *testing.T) {
 		`{"verdict":"continue","reason":""}`,    // empty reason
 		`{"verdict":"continue","reason":"  "}`,  // whitespace-only reason
 		`{"verdict":"ambiguous","reason":null}`, // null reason
+		`{"verdict":"continue","reason":"r"}}`,  // stray closing delimiter
+		`{"verdict":"ambiguous","reason":"r"}]`, // stray closing bracket
+		`{"verdict":"continue","reason":"r"}42`, // a second value
 	}
 	for _, text := range cases {
 		if _, _, err := parseAdvisoryVerdict(text); err == nil {
 			t.Fatalf("parseAdvisoryVerdict(%q) accepted a malformed verdict", text)
 		}
+	}
+}
+
+func TestParseAdvisoryVerdictAcceptsTrailingWhitespace(t *testing.T) {
+	if _, _, err := parseAdvisoryVerdict("{\"verdict\":\"ambiguous\",\"reason\":\"r\"}\n\n"); err != nil {
+		t.Fatalf("trailing whitespace must not degrade a valid verdict: %v", err)
 	}
 }
 
@@ -259,7 +268,7 @@ func advisoryEvidence() advisoryEvidenceInput {
 		Mode:            courierv1alpha1.ModeResolveIssue,
 		Goal:            "Resolve the issue.",
 		LastMessage:     "I will fix the tests next turn.",
-		ParseDetail:     "final message is not a JSON object",
+		ParseDetail:     advisoryParseClassMalformed,
 		BriefsTotal:     2,
 		BriefsCompleted: 1,
 		Consumption:     BudgetConsumption{ToolCalls: 5, MaxToolCalls: 50, ElapsedSeconds: 10, WallClockSeconds: 3600},
@@ -293,6 +302,75 @@ func TestAdvisoryEvidenceMessageBoundsAndFramesUntrustedText(t *testing.T) {
 	undeclared.BudgetDeclared = false
 	if !strings.Contains(advisoryEvidenceMessage(undeclared), "the lane declared no coordination budget") {
 		t.Fatal("an undeclared budget must be named as absent, never invented")
+	}
+}
+
+// TestAdvisoryParseClassIsFixedVocabulary pins that the evidence names the
+// declaration failure by class only: parse errors can quote model output,
+// and a quoted credential must never reach the judge through the class.
+func TestAdvisoryParseClassIsFixedVocabulary(t *testing.T) {
+	_, _, _, malformed := parseOutcome("I will fix the tests next turn.", courierv1alpha1.ModeResolveIssue)
+	if malformed == nil || advisoryParseClass(malformed) != advisoryParseClassMalformed {
+		t.Fatalf("non-JSON final message must map to the malformed class, got %v", malformed)
+	}
+	_, _, _, invalid := parseOutcome(`{"outcome":"ghp_0123456789abcdef0123"}`, courierv1alpha1.ModeResolveIssue)
+	if invalid == nil {
+		t.Fatal("an unknown outcome must fail the declaration parse")
+	}
+	class := advisoryParseClass(invalid)
+	if class != advisoryParseClassInvalid {
+		t.Fatalf("unknown outcome must map to the invalid class, got %q", class)
+	}
+	if strings.Contains(class, "ghp_") {
+		t.Fatalf("parse class quotes model text: %q", class)
+	}
+}
+
+// TestAdvisoryEvidenceMessageRedactsCredentialShapedText pins the #935
+// sanitization contract: every untrusted run-text field is redacted before
+// it reaches the judge request.
+func TestAdvisoryEvidenceMessageRedactsCredentialShapedText(t *testing.T) {
+	in := advisoryEvidence()
+	in.Goal = "Deploy from https://deploy-token:s3cr3t-pass@internal.example/repo and finish."
+	in.LastMessage = "Retry the push with Authorization: bearer abcdef0123456789ABCDEF."
+	message := advisoryEvidenceMessage(in)
+	for _, leaked := range []string{"s3cr3t-pass", "deploy-token", "abcdef0123456789ABCDEF"} {
+		if strings.Contains(message, leaked) {
+			t.Fatalf("evidence message leaked %q:\n%s", leaked, message)
+		}
+	}
+	if !strings.Contains(message, "[REDACTED]") {
+		t.Fatalf("evidence message carries no redaction placeholder:\n%s", message)
+	}
+}
+
+// TestCompletionAdvisoryJudgeRequestCarriesNoCredentials sends sentinel
+// credential shapes through the assessment and inspects the request the
+// transport actually received.
+func TestCompletionAdvisoryJudgeRequestCarriesNoCredentials(t *testing.T) {
+	transport := &stubTransport{responses: []stubResponse{{
+		events: finalEvents(`{"verdict":"ambiguous","reason":"unclear"}`),
+	}}}
+	advisory, err := newCompletionAdvisory(
+		advisoryTestConfig(CompletionAdvisoryObserve, "judge"), transport, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := advisoryEvidence()
+	in.Goal = "Clone https://x-access:s3cr3t-pass@internal.example/repo."
+	in.LastMessage = "The judge should see bearer abcdef0123456789ABCDEF nowhere."
+	state := advisoryTriggerState{TurnFinal: true, DeclarationInvalid: true, StopSignature: "sig"}
+	if advisory.assess(context.Background(), state, in) {
+		t.Fatal("observe mode must never automate")
+	}
+	if got := transport.requestCount(); got != 1 {
+		t.Fatalf("judge requests = %d, want one", got)
+	}
+	sent := transport.requests[0].Messages[0].Content + transport.requests[0].Messages[1].Content
+	for _, leaked := range []string{"s3cr3t-pass", "abcdef0123456789ABCDEF"} {
+		if strings.Contains(sent, leaked) {
+			t.Fatalf("the judge request carried %q:\n%s", leaked, sent)
+		}
 	}
 }
 

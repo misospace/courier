@@ -352,7 +352,6 @@
 {{- end }}
 {{- end }}
 {{- end }}
-{{- end }}
 {{- $advisory := $secure.completionAdvisory | default dict }}
 {{- $advisoryMode := $advisory.mode | default "" | toString | trim | lower }}
 {{- $advisoryModel := $advisory.model | default "" | toString | trim }}
@@ -373,6 +372,7 @@
 {{- end }}
 {{- $args = append $args (printf "--completion-advisory-mode=%s" $advisoryMode) }}
 {{- $args = append $args (printf "--completion-advisory-model=%s" $advisoryModel) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if $secure.enabled }}

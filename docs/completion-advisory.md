@@ -87,7 +87,9 @@ a model, a mode without `--model-gateway-url`, a mode without `--secure-mode`
 (the check runs only in the native harness's control pod), or `off` with a
 model set.
 
-The Helm chart renders the same flags under `secure.completionAdvisory`:
+The Helm chart renders the same flags under `secure.completionAdvisory` when
+`secure.enabled` is true; like every other `secure.*` block, the pair is
+inert for a non-secure install:
 
 ```yaml
 secure:
