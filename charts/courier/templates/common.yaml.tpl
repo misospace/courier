@@ -675,23 +675,22 @@
   read key must resolve or the console can only fail its status reads. main.go
   reads those values with strings.TrimSpace, so the scan trims every value it
   resolves: a whitespace-only secret is empty to the manager and to the guard.
-  The manager args already carry the injected values-derived flags plus raw
-  overrides, so one scan of them resolves what the manager actually runs,
-  whether or not contributeAPI.enabled settled the flags above, so a raw arg
-  cannot bypass it. It is derived for every live console, so the read-surface
-  guard below covers both the operatorConsole.enabled convenience path and a
-  console started only by raw controllers.console.enabled=true.
+   The manager args already carry the injected values-derived flags plus raw
+   overrides, so one scan of them resolves what the manager actually runs,
+   whether or not contributeAPI.enabled settled the flags above, so a raw
+   arg cannot bypass it.
    The scan also tracks the two credential entry names, which default to
    token: with the read Secret naming the same entry as the admission
    Secret, validateContributeReadFlags (cmd/main.go) exits the manager at
-   startup, so a live console fails the render on that pairing before any
-   status URL check. */}}
-{{- $managerServesStatusReads := true }}
-{{- if $consoleLive }}
+   startup, so that pairing crash-loops a manager-only release too. The
+   shared-entry guard below therefore runs on every render. The read-surface
+   guard is console-only: without a live console nothing consumes status
+   reads, and it stays derived for every live console so it covers both the
+   operatorConsole.enabled convenience path and a console started only by
+   raw controllers.console.enabled=true. */}}
 {{- $statusRead := dict }}
 {{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "contribute-read-key-secret" "contribute-admission-bind" "contribute-admission-key-secret" "contribute-read-key" "contribute-admission-key") "out" $statusRead) }}
 {{- $effectiveReadKeySecret := trim (default "" (get $statusRead "contribute-read-key-secret")) }}
-{{- $effectiveAdmissionBind := trim (default "" (get $statusRead "contribute-admission-bind")) }}
 {{- $effectiveAdmissionKeySecret := trim (default "" (get $statusRead "contribute-admission-key-secret")) }}
 {{- $effectiveAdmissionKey := "token" }}
 {{- if hasKey $statusRead "contribute-admission-key" }}{{- $effectiveAdmissionKey = trim (get $statusRead "contribute-admission-key") }}{{- end }}
@@ -700,6 +699,9 @@
 {{- if and (not (empty $effectiveReadKeySecret)) (eq $effectiveReadKeySecret $effectiveAdmissionKeySecret) (eq $effectiveReadKey $effectiveAdmissionKey) }}
 {{- fail "contributeAPI.readKeySecret (or raw --contribute-read-key-secret) must not name the same Secret entry as the admission credential (--contribute-admission-key-secret with --contribute-admission-key, both key token by default): the manager exits at startup when one entry authenticates both admissions and status reads" }}
 {{- end }}
+{{- $managerServesStatusReads := true }}
+{{- if $consoleLive }}
+{{- $effectiveAdmissionBind := trim (default "" (get $statusRead "contribute-admission-bind")) }}
 {{- $managerServesStatusReads = and (not (get $statusRead "broken")) (not (or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret))) }}
 {{- if not $operatorConsole.enabled }}
 {{- /* A raw-enabled console takes its status URL only from raw args, and

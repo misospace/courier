@@ -4502,6 +4502,59 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	}
 }
 
+// TestChartContributeSharedEntryGuardWithoutConsole closes the manager-only
+// gap on the shared-entry guard: with no live console, a release whose
+// contributeAPI.readKeySecret names the same Secret entry as
+// contributeAPI.keySecret still crash-loops validateContributeReadFlags
+// (cmd/main.go), so the render must fail with operatorConsole.enabled=false.
+func TestChartContributeSharedEntryGuardWithoutConsole(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// The values path with the default token key on both sides names one
+	// entry for both jobs, and nothing rescues it when no console is live.
+	out, err := runHelmOutput(t, chartDir,
+		"template", "courier", ".",
+		"--set", "operatorConsole.enabled=false",
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-admission-key")
+	if err == nil || !strings.Contains(out, "same Secret entry") {
+		t.Fatalf("manager-only shared read/admission entry render error = %v, want the shared-entry guard:\n%s", err, out)
+	}
+
+	// Raw manager args collide the same way with no console, and the guard
+	// keeps the Go-flag resolution model: last occurrence wins and the key
+	// defaults to token on both sides.
+	out, err = runHelmOutput(t, chartDir,
+		"template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-admission-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-key-secret=courier-admission-key",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-read-key-secret=courier-admission-key")
+	if err == nil || !strings.Contains(out, "same Secret entry") {
+		t.Fatalf("manager-only raw shared read/admission entry render error = %v, want the shared-entry guard:\n%s", err, out)
+	}
+
+	// The manager check only rejects one entry serving both jobs, so the
+	// same Secret with distinct effective entry names stays valid and the
+	// raw --contribute-read-key/--contribute-admission-key names render.
+	managerOnlySplitEntries := runHelm(t, chartDir,
+		"template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-contribute-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-key-secret=courier-contribute-key",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-read-key=status-token",
+		"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key=admission-token")
+	if !strings.Contains(managerOnlySplitEntries, "--contribute-read-key=status-token") ||
+		!strings.Contains(managerOnlySplitEntries, "--contribute-admission-key=admission-token") {
+		t.Fatalf("manager-only shared Secret with distinct entry names did not render:\n%s", managerOnlySplitEntries)
+	}
+}
+
 // TestChartOperatorConsoleRawEnabledContributeStatus closes the same
 // deployment-boundary bypass on the read-surface guard: a console started
 // only by raw controllers.console.enabled=true takes its
