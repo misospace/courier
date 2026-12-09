@@ -1,7 +1,6 @@
 package rebase
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -198,7 +197,9 @@ var runLockfileTidy = func(ctx context.Context, directory string, timeout time.D
 	// GOFLAGS=-mod=readonly governs build commands, not mod commands, and
 	// is kept only for parity with that build check's environment.
 	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=readonly", "GOWORK=off", "GOTOOLCHAIN=local")
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr cappedBuffer
+	stdout.limit = maxBuildOutputBytes
+	stderr.limit = maxToolStderrBytes
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

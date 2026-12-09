@@ -54,8 +54,9 @@ const (
 	// model set: a missing or duplicate configured model, or a missing or
 	// out-of-range remaining percentage.
 	ReasonInvalid = "invalid-observation"
-	// ReasonStale: the latest successful observation is older than the
-	// check's staleness TTL.
+	// ReasonStale: the latest reading is too old to trust — either the
+	// latest successful observation aged past the check's staleness TTL, or
+	// the latest fetch reported a well-formed but too-old backend reading.
 	ReasonStale = "stale"
 )
 
@@ -111,15 +112,30 @@ type CheckConfig struct {
 	// interval (one missed poll tolerated); a set value must be at least the
 	// poll interval, so an identity never staleness-flaps between polls.
 	MaxAgeSeconds int `json:"maxAgeSeconds,omitempty" yaml:"maxAgeSeconds,omitempty"`
+	// Query is a provider-specific observation expression. The prometheus
+	// adapter runs it as an instant query against its baseURL; providers with
+	// no query dimension reject a set value (#982).
+	Query string `json:"query,omitempty" yaml:"query,omitempty"`
+	// MaxSampleAgeSeconds bounds how old a prometheus query result may be:
+	// the adapter fails a reading closed as stale once the result's own
+	// timestamp is older than this (#982). Prometheus stamps that timestamp
+	// with the query's evaluation time, so the bound catches a cached or
+	// replayed response document, not an aged source sample: the query must
+	// drop its own output when its inputs go stale. Distinct from
+	// MaxAgeSeconds, which bounds Courier's own time since the last
+	// successful fetch. Providers without a backend sample reject a set value.
+	MaxSampleAgeSeconds int `json:"maxSampleAgeSeconds,omitempty" yaml:"maxSampleAgeSeconds,omitempty"`
 	// BaseURL overrides the provider endpoint origin. It must be https
 	// unless the host is loopback, so a subscription token never leaves the
-	// cluster in plaintext.
+	// cluster in plaintext. A provider that allows an insecure origin may
+	// use plain http only when the check carries no credential.
 	BaseURL string `json:"baseURL,omitempty" yaml:"baseURL,omitempty"`
 	// CredentialSecretRef names the Kubernetes Secret key carrying the
 	// provider subscription token. Inline token values do not exist in
-	// this configuration surface.
-	CredentialSecretName string `json:"credentialSecretName" yaml:"credentialSecretName"`
-	CredentialSecretKey  string `json:"credentialSecretKey" yaml:"credentialSecretKey"`
+	// this configuration surface. A provider that needs no credential (an
+	// unauthenticated in-cluster endpoint) may omit both.
+	CredentialSecretName string `json:"credentialSecretName,omitempty" yaml:"credentialSecretName,omitempty"`
+	CredentialSecretKey  string `json:"credentialSecretKey,omitempty" yaml:"credentialSecretKey,omitempty"`
 }
 
 // Defaults for a CheckConfig. Block at 50% or below, resume only at 60% or

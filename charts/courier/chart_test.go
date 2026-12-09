@@ -4880,13 +4880,15 @@ func TestChartOperatorConsoleForgeURL(t *testing.T) {
 	}
 }
 
-// TestChartExternalCapacity checks the #981 externalCapacity checks
-// transport: off by default renders no flag, ConfigMap, or mount; one
-// minimax check renders the checks.yaml ConfigMap the manager reads through
-// the --external-capacity-checks-file seam carrying Secret references only,
-// the read-only mount, and the flag; a half-configured check or an empty
-// list fails the render; and an explicit --external-capacity-checks-file arg
-// disables the transport.
+// TestChartExternalCapacity checks the externalCapacity checks transport
+// (#981 minimax, #982 prometheus): off by default renders no flag, ConfigMap,
+// or mount; a minimax check renders the checks.yaml ConfigMap the manager reads
+// through --external-capacity-checks-file carrying Secret references only, the
+// read-only mount, and the flag; a prometheus check renders with a query and a
+// sample-freshness bound and no model or credential; the chart forwards fields
+// faithfully and requires only capacityID and provider, since per-provider field
+// requiredness is the manager's single source of truth (internal/extcap); an
+// explicit --external-capacity-checks-file arg disables the transport.
 func TestChartExternalCapacity(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -4989,6 +4991,55 @@ func TestChartExternalCapacity(t *testing.T) {
 		}
 	}
 
+	// A prometheus check (#982) carries a query, a backend sample freshness
+	// bound, and an http in-cluster origin, with no model and no credential
+	// reference; the chart forwards it faithfully and the manager validates.
+	prom := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=local-pool",
+		"--set", "externalCapacity.checks[0].provider=prometheus",
+		"--set", "externalCapacity.checks[0].baseURL=http://prometheus-operated.monitoring.svc:9090",
+		"--set", "externalCapacity.checks[0].query=pool_remaining_percent",
+		"--set", "externalCapacity.checks[0].maxSampleAgeSeconds=90",
+		"--set", "externalCapacity.checks[0].pollIntervalSeconds=30",
+	)
+	promConfigMap := findDocument(t, prom, "kind: ConfigMap", "name: courier-external-capacity-checks")
+	var promRendered struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := yaml.Unmarshal([]byte(promConfigMap), &promRendered); err != nil {
+		t.Fatalf("parse rendered external-capacity ConfigMap: %v", err)
+	}
+	promConfig := promRendered.Data["checks.yaml"]
+	var promChecksFile struct {
+		Checks []map[string]any `json:"checks"`
+	}
+	if err := yaml.Unmarshal([]byte(promConfig), &promChecksFile); err != nil {
+		t.Fatalf("parse rendered prometheus checks.yaml: %v", err)
+	}
+	if len(promChecksFile.Checks) != 1 {
+		t.Fatalf("checks.yaml carries %d prometheus checks, want 1:\n%s", len(promChecksFile.Checks), promConfig)
+	}
+	promCheck := promChecksFile.Checks[0]
+	for key, want := range map[string]string{
+		"capacityID": "local-pool",
+		"provider":   "prometheus",
+		"query":      "pool_remaining_percent",
+		"baseURL":    "http://prometheus-operated.monitoring.svc:9090",
+	} {
+		if got := fmt.Sprintf("%v", promCheck[key]); got != want {
+			t.Fatalf("checks.yaml %s = %q, want %q:\n%s", key, got, want, promConfig)
+		}
+	}
+	if got := fmt.Sprintf("%v", promCheck["maxSampleAgeSeconds"]); got != "90" {
+		t.Fatalf("checks.yaml maxSampleAgeSeconds = %s, want 90:\n%s", got, promConfig)
+	}
+	for _, absent := range []string{"modelName", "credentialSecretName", "credentialSecretKey"} {
+		if _, ok := promCheck[absent]; ok {
+			t.Fatalf("prometheus checks.yaml carries model/credential key %q:\n%s", absent, promConfig)
+		}
+	}
+
 	// An explicit zero threshold is passed through for the manager to
 	// reject, never dropped as falsy into a silent default.
 	zeroed := runHelm(t, chartDir, "template", "courier", ".",
@@ -4999,10 +5050,17 @@ func TestChartExternalCapacity(t *testing.T) {
 		"--set", "externalCapacity.checks[0].credentialSecretName=courier-minimax",
 		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
 		"--set", "externalCapacity.checks[0].blockAtPercent=0",
+		"--set", "externalCapacity.checks[1].capacityID=local-pool",
+		"--set", "externalCapacity.checks[1].provider=prometheus",
+		"--set", "externalCapacity.checks[1].baseURL=http://prometheus-operated.monitoring.svc:9090",
+		"--set", "externalCapacity.checks[1].query=pool_remaining_percent",
+		"--set", "externalCapacity.checks[1].maxSampleAgeSeconds=0",
 	)
 	zeroConfigMap := findDocument(t, zeroed, "kind: ConfigMap", "name: courier-external-capacity-checks")
-	if !strings.Contains(zeroConfigMap, "blockAtPercent: 0") {
-		t.Fatalf("explicit blockAtPercent=0 was dropped from the rendered checks:\n%s", zeroConfigMap)
+	for _, explicitZero := range []string{"blockAtPercent: 0", "maxSampleAgeSeconds: 0"} {
+		if !strings.Contains(zeroConfigMap, explicitZero) {
+			t.Fatalf("explicit %s was dropped from the rendered checks:\n%s", explicitZero, zeroConfigMap)
+		}
 	}
 
 	// Enabled with no checks fails the render.
@@ -5016,18 +5074,17 @@ func TestChartExternalCapacity(t *testing.T) {
 		t.Fatalf("helm template failed without the expected checks message:\n%s", out)
 	}
 
-	// A check missing a credential reference fails the render.
+	// A check missing the provider always fails the render. Per-provider field
+	// requiredness (a minimax credential, a prometheus query) is validated by
+	// the manager, the single source of truth across providers (#982).
 	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
 		"--set", "externalCapacity.enabled=true",
-		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
-		"--set", "externalCapacity.checks[0].provider=minimax",
-		"--set", "externalCapacity.checks[0].modelName=general",
-		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "externalCapacity.checks[0].capacityID=pool-a",
 	)
 	if err == nil {
-		t.Fatalf("expected helm template to fail for a check without credentialSecretName, but it succeeded:\n%s", out)
+		t.Fatalf("expected helm template to fail for a check without provider, but it succeeded:\n%s", out)
 	}
-	if !strings.Contains(out, "requires each check to set capacityID, provider, modelName, credentialSecretName, and credentialSecretKey") {
+	if !strings.Contains(out, "requires each check to set capacityID and provider") {
 		t.Fatalf("helm template failed without the expected per-check message:\n%s", out)
 	}
 

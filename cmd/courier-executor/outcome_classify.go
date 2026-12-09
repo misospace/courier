@@ -13,6 +13,7 @@ import (
 	"github.com/misospace/courier/internal/git"
 	"github.com/misospace/courier/internal/github"
 	courierlog "github.com/misospace/courier/internal/log"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -44,6 +45,11 @@ const (
 	outcomeBlockedExternal = "blocked_external"
 )
 
+// maxOutcomeBytes bounds the outcome declaration the executor will buffer:
+// the file is model-written, so a declaration past the bound fails closed
+// instead of being read whole.
+const maxOutcomeBytes = 64 << 10
+
 // outcomeDeclaration is the coordinator's declared run ending, read from the
 // per-run scratch file outside the checkout. Only the field matching the
 // outcome kind is required; the executor validates that per kind.
@@ -61,12 +67,22 @@ type outcomeDeclaration struct {
 // unknown outcome kind, returns the parsed declaration with (decl, true, err)
 // describing the invalid declaration.
 func readOutcome(path string) (outcomeDeclaration, bool, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return outcomeDeclaration{}, false, nil
 	}
 	if err != nil {
 		return outcomeDeclaration{}, true, err
+	}
+	defer f.Close()
+	// Read one byte past the bound so an over-bound file is refused, never
+	// truncated into a plausible declaration.
+	data, err := io.ReadAll(io.LimitReader(f, maxOutcomeBytes+1))
+	if err != nil {
+		return outcomeDeclaration{}, true, err
+	}
+	if len(data) > maxOutcomeBytes {
+		return outcomeDeclaration{}, true, fmt.Errorf("outcome declaration exceeds the %d-byte bound", maxOutcomeBytes)
 	}
 	var decl outcomeDeclaration
 	if err := json.Unmarshal(data, &decl); err != nil {

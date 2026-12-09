@@ -49,9 +49,20 @@ const (
 // termination reason, so it keeps only run-level totals and a bounded
 // per-agent subagent list.
 type RunTelemetry struct {
-	ModelCalls     int             `json:"modelCalls,omitempty"`
-	ToolCalls      int             `json:"toolCalls,omitempty"`
-	Sessions       int             `json:"sessions,omitempty"`
+	ModelCalls int `json:"modelCalls,omitempty"`
+	ToolCalls  int `json:"toolCalls,omitempty"`
+	Sessions   int `json:"sessions,omitempty"`
+	// SessionsTruncated reports that the run's distinct-session tally hit
+	// its bound and later session ids were dropped, so Sessions is a lower
+	// bound, not the run's session count.
+	// +optional
+	SessionsTruncated bool `json:"sessionsTruncated,omitempty"`
+	// PartsTruncated reports that the run's part tally hit its bound and
+	// later new part keys were dropped, so every tally projected over the
+	// parts (ModelCalls, ToolCalls, Tokens, Subagents) is a lower bound,
+	// not the run's totals.
+	// +optional
+	PartsTruncated bool            `json:"partsTruncated,omitempty"`
 	MaxContext     int64           `json:"maxContext,omitempty"`
 	Tokens         *TokenUsage     `json:"tokens,omitempty"`
 	Subagents      []SubagentTally `json:"subagents,omitempty"`

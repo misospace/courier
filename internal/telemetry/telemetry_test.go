@@ -376,3 +376,125 @@ func TestCompactOmitsTokensForToolOnlyRun(t *testing.T) {
 		t.Errorf("Compact.ToolCalls = %d, want 1", c.ToolCalls)
 	}
 }
+
+func TestPartsTallyBounded(t *testing.T) {
+	tr := New()
+	for i := 0; i <= maxParts; i++ {
+		tr.Observe([]byte(`{"sessionID":"ses_b","part":{"id":"` + fmt.Sprintf("prt_%06d", i) + `","type":"step-finish","tokens":{"input":1,"output":1}}}`))
+	}
+	if len(tr.parts) != maxParts {
+		t.Fatalf("len(parts) = %d, want the bound %d", len(tr.parts), maxParts)
+	}
+	if !tr.partsTruncated {
+		t.Fatal("partsTruncated = false, want true after dropping a new key at the bound")
+	}
+	tr.Observe([]byte(`{"sessionID":"ses_b","part":{"id":"prt_000000","type":"step-finish","tokens":{"input":5,"output":2}}}`))
+	pv := tr.parts["prt_000000"]
+	if pv == nil || pv.tokens.Input != 5 {
+		t.Fatalf("existing part past the bound = %+v, want it still updating", pv)
+	}
+	c := tr.Compact()
+	if c == nil {
+		t.Fatal("Compact() = nil, want non-nil")
+	}
+	if !c.PartsTruncated {
+		t.Error("Compact.PartsTruncated = false, want the partial disclosure")
+	}
+	if c.ModelCalls != maxParts {
+		t.Errorf("Compact.ModelCalls = %d, want the retained bound %d", c.ModelCalls, maxParts)
+	}
+	s := tr.Summary()
+	if !s.PartsTruncated {
+		t.Error("Summary.PartsTruncated = false, want the partial disclosure")
+	}
+}
+
+// TestPartsTallyDedupDoesNotTruncate proves re-observing a retained part id
+// neither grows the tally nor marks it truncated.
+func TestPartsTallyDedupDoesNotTruncate(t *testing.T) {
+	tr := observeAll(t,
+		`{"sessionID":"ses_c","part":{"id":"p1","type":"tool","tool":"bash"}}`,
+		`{"sessionID":"ses_c","part":{"id":"p1","type":"tool","tool":"bash","state":{"status":"completed"}}}`,
+	)
+	if len(tr.parts) != 1 {
+		t.Fatalf("len(parts) = %d, want 1", len(tr.parts))
+	}
+	if tr.partsTruncated {
+		t.Error("partsTruncated = true, want false for a deduped id under the bound")
+	}
+	if s := tr.Summary(); s.PartsTruncated {
+		t.Error("Summary.PartsTruncated = true, want false under the bound")
+	}
+	if c := tr.Compact(); c == nil || c.PartsTruncated {
+		t.Error("Compact.PartsTruncated = true, want false under the bound")
+	}
+}
+
+// TestSessionIDsBoundedIndependentlyOfParts proves the session set carries
+// its own bound: top-level session ids are recorded before the part tally's
+// cap check, so the part cap alone never bounded this feed. Overflow is
+// dropped and disclosed in both reported forms, never grown into.
+func TestSessionIDsBoundedIndependentlyOfParts(t *testing.T) {
+	tr := New()
+	// One real part, so the compact form has activity to report.
+	tr.Observe([]byte(`{"sessionID":"ses_c","part":{"id":"p0","type":"tool","tool":"bash","state":{"status":"completed","time":{"start":0,"end":1}}}}`))
+	for i := 0; i <= maxSessionIDs; i++ {
+		tr.Observe([]byte(`{"sessionID":"ses_` + fmt.Sprintf("%06d", i) + `"}`))
+	}
+	if len(tr.sessionIDs) != maxSessionIDs {
+		t.Fatalf("len(sessionIDs) = %d, want the bound %d", len(tr.sessionIDs), maxSessionIDs)
+	}
+	if !tr.sessionsTruncated {
+		t.Fatal("sessionsTruncated = false, want true after dropping ids at the bound")
+	}
+	c := tr.Compact()
+	if c == nil {
+		t.Fatal("Compact() = nil, want non-nil")
+	}
+	if c.Sessions != maxSessionIDs {
+		t.Errorf("Compact.Sessions = %d, want the bound %d", c.Sessions, maxSessionIDs)
+	}
+	if !c.SessionsTruncated {
+		t.Error("Compact.SessionsTruncated = false, want the partial disclosure")
+	}
+	s := tr.Summary()
+	if !s.SessionsTruncated {
+		t.Error("Summary.SessionsTruncated = false, want the partial disclosure")
+	}
+}
+
+// TestSessionIDsBoundedOnTaskReemissions proves a single task part
+// re-emitted with a fresh metadata session id each time is bounded by the
+// session cap: the parts map holds one entry, so the part cap never bounded
+// this feed either.
+func TestSessionIDsBoundedOnTaskReemissions(t *testing.T) {
+	tr := New()
+	for i := 0; i <= maxSessionIDs; i++ {
+		tr.Observe([]byte(`{"sessionID":"ses_c","part":{"id":"t1","type":"tool","tool":"task","state":{"status":"completed","time":{"start":0,"end":1},"input":{"subagent_type":"coder"},"metadata":{"model":{"modelID":"m1"},"sessionId":"` + fmt.Sprintf("ses_sub_%06d", i) + `"}}}}`))
+	}
+	if len(tr.parts) != 1 {
+		t.Fatalf("len(parts) = %d, want 1 (the part cap did not bound this feed)", len(tr.parts))
+	}
+	if len(tr.sessionIDs) != maxSessionIDs {
+		t.Fatalf("len(sessionIDs) = %d, want the bound %d", len(tr.sessionIDs), maxSessionIDs)
+	}
+	if !tr.sessionsTruncated {
+		t.Fatal("sessionsTruncated = false, want true after dropping ids at the bound")
+	}
+}
+
+// TestSessionIDsDedupDoesNotTruncate proves re-observing a retained session
+// id neither grows the set nor marks the tally truncated.
+func TestSessionIDsDedupDoesNotTruncate(t *testing.T) {
+	tr := observeAll(t,
+		`{"sessionID":"ses_c","part":{"id":"p1","type":"tool","tool":"bash"}}`,
+		`{"sessionID":"ses_c","part":{"id":"p2","type":"tool","tool":"bash"}}`,
+		`{"sessionID":"ses_c"}`,
+	)
+	if len(tr.sessionIDs) != 1 {
+		t.Fatalf("len(sessionIDs) = %d, want 1", len(tr.sessionIDs))
+	}
+	if tr.sessionsTruncated {
+		t.Error("sessionsTruncated = true, want false for a deduped id under the bound")
+	}
+}

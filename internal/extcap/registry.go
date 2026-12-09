@@ -17,6 +17,17 @@ import (
 // transport/provider failure; Registry maps it to ReasonInvalid.
 var ErrInvalid = errors.New("extcap: invalid provider observation")
 
+// ErrStaleObservation classifies a provider failure as a well-formed but too
+// old reading — the response parsed and carried a usable single result whose
+// own timestamp is older than the check's freshness bound, the shape of a
+// cached or replayed document. Registry maps it to ReasonStale, the same
+// reason an in-band observation ages out on Courier's own clock, so an aged
+// document fails closed as stale rather than as a transport error (#982). A
+// stalled backend pipeline is not this path: a provider reports it with no
+// usable result, which Registry maps to ReasonInvalid. Any provider may
+// return it; nothing about it is engine-specific.
+var ErrStaleObservation = errors.New("extcap: stale provider observation")
+
 // runtimeCheck is one check plus its mutable observation state, guarded by
 // Registry.mu.
 type runtimeCheck struct {
@@ -152,9 +163,12 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 	now := rc.now()
 	before := r.postureLocked(rc, now)
 	if err != nil {
-		if errors.Is(err, ErrInvalid) {
+		switch {
+		case errors.Is(err, ErrInvalid):
 			rc.lastFailure = ReasonInvalid
-		} else {
+		case errors.Is(err, ErrStaleObservation):
+			rc.lastFailure = ReasonStale
+		default:
 			rc.lastFailure = ReasonProviderError
 		}
 		// Only the closed-vocabulary reason is logged: transport and
