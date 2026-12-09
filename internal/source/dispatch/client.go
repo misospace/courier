@@ -215,7 +215,17 @@ func parseRetryAfter(header http.Header) time.Duration {
 	if raw == "" {
 		return 0
 	}
-	if seconds, err := strconv.Atoi(raw); err == nil {
+	seconds, err := strconv.Atoi(raw)
+	if errors.Is(err, strconv.ErrRange) {
+		// A magnitude beyond int64 is a hint beyond any horizon: clamp the
+		// positive side, drop the negative one, never fall through as
+		// malformed.
+		if seconds > 0 {
+			return maxAPIRetryAfter
+		}
+		return 0
+	}
+	if err == nil {
 		if seconds <= 0 {
 			return 0
 		}

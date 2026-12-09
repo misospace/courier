@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -481,6 +482,65 @@ func TestObservationPermanentRefusalNotRetryAfter(t *testing.T) {
 	}
 }
 
+// TestExecutionObservationDispatchRecovery exercises recovery through the real
+// HTTP client against a recording endpoint: guidance (429 + Retry-After) and
+// refusal (400) on the first attempt surface exactly the classifications the
+// controller's cooldowns are keyed on, neither degrades the source posture, and
+// the repaired report succeeds.
+func TestExecutionObservationDispatchRecovery(t *testing.T) {
+	t.Run("retry-after-then-success", func(t *testing.T) {
+		var rateLimited atomic.Bool
+		rateLimited.Store(true)
+		f := newDiagnosticsFixture(t, nil, func(f *diagnosticsFixture, w http.ResponseWriter, r *http.Request) {
+			if rateLimited.Load() {
+				w.Header().Set("Retry-After", "120")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
+		obs := testObservation()
+		err := f.client.ReportExecution(context.Background(), obs)
+		var retryAfter *source.ObservationRetryAfter
+		if !errors.As(err, &retryAfter) || retryAfter.RetryAfter != 2*time.Minute {
+			t.Fatalf("rate-limited ReportExecution() error = %v, want retry guidance of 2m", err)
+		}
+		if errors.Is(err, source.ErrPermanentRefusal) {
+			t.Fatal("a rate limit must not read as a permanent refusal")
+		}
+		if errors.Is(err, source.ErrUnsupportedExecutionObservations) {
+			t.Fatal("a rate limit must not read as unsupported")
+		}
+		assertObservationCapability(t, f.reg, connector.CapabilitySupported)
+		rateLimited.Store(false)
+		if err := f.client.ReportExecution(context.Background(), obs); err != nil {
+			t.Fatalf("ReportExecution() after the guidance window = %v, want nil", err)
+		}
+		assertObservationCapability(t, f.reg, connector.CapabilitySupported)
+	})
+	t.Run("permanent-refusal-then-success", func(t *testing.T) {
+		var refuse atomic.Bool
+		refuse.Store(true)
+		f := newDiagnosticsFixture(t, nil, func(f *diagnosticsFixture, w http.ResponseWriter, r *http.Request) {
+			if refuse.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
+		obs := testObservation()
+		if err := f.client.ReportExecution(context.Background(), obs); !errors.Is(err, source.ErrPermanentRefusal) {
+			t.Fatalf("refused ReportExecution() error = %v, want source.ErrPermanentRefusal", err)
+		}
+		assertObservationCapability(t, f.reg, connector.CapabilitySupported)
+		refuse.Store(false)
+		if err := f.client.ReportExecution(context.Background(), obs); err != nil {
+			t.Fatalf("ReportExecution() after the payload fix = %v, want nil", err)
+		}
+		assertObservationCapability(t, f.reg, connector.CapabilitySupported)
+	})
+}
+
 // TestParseRetryAfter pins the Retry-After header parser: seconds or HTTP date,
 // clamped to the horizon; absent, malformed, non-positive, or elapsed values
 // yield zero so Courier never invents a retry time.
@@ -502,6 +562,10 @@ func TestParseRetryAfter(t *testing.T) {
 		// time.Duration when scaled by time.Second must clamp, never wrap into
 		// a short or negative hint.
 		{name: "large seconds clamped", header: http.Header{"Retry-After": []string{"9223372037"}}, want: maxAPIRetryAfter},
+
+		// Beyond int64: clamp the positive side, drop the negative, never read as malformed.
+		{name: "int64 overflow seconds clamped", header: http.Header{"Retry-After": []string{"99999999999999999999"}}, want: maxAPIRetryAfter},
+		{name: "int64 underflow seconds zero", header: http.Header{"Retry-After": []string{"-99999999999999999999"}}, want: 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
