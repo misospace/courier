@@ -6,7 +6,15 @@ kind=${2:?manager or toolchain required}
 work=$(mktemp -d)
 container=$(docker create "$image")
 trap 'docker rm "$container" >/dev/null; rm -rf "$work"' EXIT
-test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.licenses" }}' "$image")" = AGPL-3.0-only
+expected_license=AGPL-3.0-only
+licenses_label=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.licenses" }}' "$image")
+if [[ "$licenses_label" == "<no value>" ]]; then
+  licenses_label="<missing>"
+fi
+if [[ "$licenses_label" != "$expected_license" ]]; then
+  echo "$image: org.opencontainers.image.licenses=$licenses_label, expected $expected_license" >&2
+  exit 1
+fi
 docker cp "$container:/usr/share/doc/courier/." "$work"
 cmp LICENSE "$work/LICENSE"
 cmp NOTICE "$work/NOTICE"
