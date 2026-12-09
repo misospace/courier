@@ -582,3 +582,66 @@ func TestObservationBodyIsPrivateAndAttemptKeyed(t *testing.T) {
 		t.Fatal("ReportExecution must not mutate the observation's work item ID")
 	}
 }
+
+// TestObservationIdentityNeverCarriesTheRawOpaqueID fixes the wire identity
+// for the shapes whose source dedupe identity falls back to the raw opaque
+// work ID (misospace/courier#1016): a token-bearing descriptor without a
+// PR-fix ID — the WorkIdentity fallback — and issue work. Neither shape may
+// put the hand-out token or the raw encoded ID on the wire, in itemId or in
+// identity.
+func TestObservationIdentityNeverCarriesTheRawOpaqueID(t *testing.T) {
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewClient(server.URL, "worker", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	shapes := []struct {
+		name   string
+		workID string
+		want   string
+	}{
+		{
+			name: "token-bearing descriptor without a PR-fix ID",
+			workID: EncodeWorkID(Task{
+				Type:        "followup-pr",
+				PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
+				PRFixItem:   &PRFixItem{Generation: 0, HandoutToken: observationHandoutToken},
+			}),
+			want: "followup-pr/acme/widgets#42",
+		},
+		{
+			name:   "issue work",
+			workID: EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}}),
+			want:   "implement/acme/widgets#42",
+		},
+	}
+	for _, tc := range shapes {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := testObservation()
+			obs.WorkItemID = tc.workID
+			obs.WorkIdentity = WorkIdentity(tc.workID)
+			if err := client.ReportExecution(context.Background(), obs); err != nil {
+				t.Fatalf("ReportExecution() error = %v", err)
+			}
+			work, _ := body["work"].(map[string]any)
+			itemID, _ := work["itemId"].(string)
+			identity, _ := work["identity"].(string)
+			if itemID != tc.want || identity != tc.want {
+				t.Fatalf("work.itemId/identity = %q/%q, want %q for both", itemID, identity, tc.want)
+			}
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("marshal body: %v", err)
+			}
+			if leaked := string(raw); strings.Contains(leaked, observationHandoutToken) || strings.Contains(leaked, tc.workID) {
+				t.Errorf("observation body leaked the hand-out token or raw work id: %s", leaked)
+			}
+		})
+	}
+}

@@ -87,13 +87,20 @@ func (c *HTTPClient) ReportExecution(ctx context.Context, obs source.ExecutionOb
 
 // observationsWorkBody spells the body's work object: a bounded,
 // credential-free observation identifier (never the raw opaque work ID), the
-// stable dedupe identity, and the source-neutral mode. The Dispatch work type
-// is added only for a mode the route understands; a mode with no mapping keeps
-// "mode" and carries no "type".
+// stable dedupe identity — also projected when the source identity fell back
+// to the raw opaque ID, so a descriptor's embedded token never reaches the
+// wire there — and the source-neutral mode. The Dispatch work type is added
+// only for a mode the route understands; a mode with no mapping keeps "mode"
+// and carries no "type".
 func observationsWorkBody(obs source.ExecutionObservation) map[string]any {
+	identity := obs.WorkIdentity
+	if identity == obs.WorkItemID {
+		// The raw fallback could embed a hand-out token; the projection never does.
+		identity = observationWorkItemID(obs.WorkItemID)
+	}
 	body := map[string]any{
 		"itemId":   observationWorkItemID(obs.WorkItemID),
-		"identity": obs.WorkIdentity,
+		"identity": identity,
 		"mode":     obs.Mode,
 	}
 	if workType, ok := observationWorkType(obs.Mode); ok {
@@ -108,8 +115,9 @@ func observationsWorkBody(obs source.ExecutionObservation) map[string]any {
 const maxObservationWorkItemID = 200
 
 // observationWorkItemID is the bounded, credential-free identifier the
-// execution-observation route accepts as work.itemId. The opaque Dispatch work
-// ID is the base64 of the whole work descriptor: a queue-backed follow-up (and
+// execution-observation route accepts as work.itemId, and the fallback for
+// work.identity when the source identity is the raw opaque ID. The opaque
+// Dispatch work ID is the base64 of the whole work descriptor: a queue-backed follow-up (and
 // rebase) carries its hand-out token there and can exceed the route's length
 // limit, so telemetry sends a stable projection of the work's non-sensitive
 // coordinates instead — the credential-free queue-backed identity for a
