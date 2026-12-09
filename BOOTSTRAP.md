@@ -752,13 +752,33 @@ minus headroom for interactive clients. Express a minimum-available floor as
 `blockAtPercent`, a percent of usable capacity, with that headroom baked into
 the rule. This provider requires `query`, `baseURL`, and `maxSampleAgeSeconds`.
 
-`maxSampleAgeSeconds` bounds the backend sample's own age: a sample older than
-that bound fails the identity closed as stale even though the query succeeded.
-It is separate from `maxAgeSeconds`, which bounds Courier's own time since the
-last successful fetch, so a stalled metrics pipeline that keeps returning old
-samples blocks instead of looking healthy. An empty result, more than one
-result series, a non-finite, negative, or over-100 value, a malformed response,
-a Prometheus `error` status, a non-2xx HTTP status, a transport failure, or a
+`maxSampleAgeSeconds` bounds the age of the query result. Prometheus stamps
+every instant-query result with the time it evaluated the query, never with the
+time of the samples it read. The bound rejects a response document older than
+itself, which is what a cached or replayed document looks like, and a result
+stamped more than a minute ahead of the manager's clock. It cannot prove the
+underlying series is recent: a bare `pool_busy_slots` query keeps answering with
+a sample up to Prometheus's five-minute lookback window old, stamped as now.
+
+The query owns source freshness. It must answer with no series once its inputs
+are too old, and an empty result fails the identity closed like any other
+missing reading. Guard it with a comparison on the samples' own timestamps:
+
+```promql
+100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots)
+and on() (time() - min(timestamp(pool_usable_slots)) < 90)
+```
+
+`timestamp()` returns the timestamp of each sample, so `min()` over the raw
+series names the oldest input. Once that age passes the bound the comparison
+drops its series, `and` drops the reading, and Courier blocks the identity.
+Guard every series the reading depends on, and keep the guard bound equal to
+`maxSampleAgeSeconds`: Courier does not read the query.
+
+`maxSampleAgeSeconds` is separate from `maxAgeSeconds`, which bounds Courier's
+own time since the last successful fetch. An empty result, more than one result
+series, a non-finite, negative, or over-100 value, a malformed response, a
+Prometheus `error` status, a non-2xx HTTP status, a transport failure, or a
 bounded request timeout (`timeoutSeconds`) all fail closed the same way. A
 credential is optional: an unauthenticated in-cluster Prometheus needs none and
 may use plain http, but a check that sets `credentialSecretName` and
@@ -773,7 +793,7 @@ externalCapacity:
     - capacityID: local-pool
       provider: prometheus
       baseURL: http://prometheus-operated.monitoring.svc:9090
-      query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots)
+      query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots) and on() (time() - min(timestamp(pool_usable_slots)) < 90)
       maxSampleAgeSeconds: 90
       blockAtPercent: 15
       resumeAtPercent: 25

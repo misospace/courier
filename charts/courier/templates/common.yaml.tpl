@@ -540,7 +540,7 @@
 {{- if $check.credentialSecretName }}{{- $_ := set $entry "credentialSecretName" $check.credentialSecretName }}{{- end }}
 {{- if $check.credentialSecretKey }}{{- $_ := set $entry "credentialSecretKey" $check.credentialSecretKey }}{{- end }}
 {{- if $check.query }}{{- $_ := set $entry "query" $check.query }}{{- end }}
-{{- if $check.maxSampleAgeSeconds }}{{- $_ := set $entry "maxSampleAgeSeconds" $check.maxSampleAgeSeconds }}{{- end }}
+{{- if hasKey $check "maxSampleAgeSeconds" }}{{- $_ := set $entry "maxSampleAgeSeconds" $check.maxSampleAgeSeconds }}{{- end }}
 {{- if hasKey $check "blockAtPercent" }}{{- $_ := set $entry "blockAtPercent" $check.blockAtPercent }}{{- end }}
 {{- if hasKey $check "resumeAtPercent" }}{{- $_ := set $entry "resumeAtPercent" $check.resumeAtPercent }}{{- end }}
 {{- if $check.pollIntervalSeconds }}{{- $_ := set $entry "pollIntervalSeconds" $check.pollIntervalSeconds }}{{- end }}

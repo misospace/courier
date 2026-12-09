@@ -179,7 +179,7 @@ func TestPrometheusMalformedBody(t *testing.T) {
 	}
 }
 
-func TestPrometheusStaleSample(t *testing.T) {
+func TestPrometheusResultOlderThanBoundIsStale(t *testing.T) {
 	p, _ := newPrometheusTestProvider(t,
 		func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, promVectorBody(time.Now().Add(-time.Hour).Unix(), "80"))
@@ -192,17 +192,77 @@ func TestPrometheusStaleSample(t *testing.T) {
 	}
 }
 
-func TestPrometheusFutureSampleIsFresh(t *testing.T) {
-	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, promVectorBody(time.Now().Add(time.Hour).Unix(), "80"))
+func TestPrometheusResultTimestampPlausibility(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		timestamp string
+		want      error
+	}{
+		{"epoch zero", "0", ErrInvalid},
+		{"negative", "-1", ErrInvalid},
+		{"beyond int64", "1e30", ErrInvalid},
+		{"not a number", "null", ErrInvalid},
+		{"hours ahead of this clock", fmt.Sprint(time.Now().Add(4 * time.Hour).Unix()), ErrInvalid},
+		{"older than the bound", fmt.Sprint(time.Now().Add(-2 * time.Hour).Unix()), ErrStaleObservation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[%s,"80"]}]}}`, tc.timestamp)
+			}, func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 90 })
+			got, err := p.Remaining(context.Background())
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Remaining error = %v, want %v", err, tc.want)
+			}
+			if got != 0 {
+				t.Fatalf("Remaining = %v, want 0 alongside the error", got)
+			}
+		})
+	}
+	t.Run("a little ahead of this clock is accepted", func(t *testing.T) {
+		p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, promVectorBody(time.Now().Add(5*time.Second).Unix(), "80"))
+		}, func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 90 })
+		got, err := p.Remaining(context.Background())
+		if err != nil || got != 80 {
+			t.Fatalf("Remaining = %v, %v; endpoint clock skew within the bound is tolerated", got, err)
+		}
 	})
-	got, err := p.Remaining(context.Background())
-	if err != nil {
-		t.Fatalf("Remaining: %v", err)
+}
+
+// TestPrometheusResultTimestampIsEvaluationTime pins what the freshness bound
+// can and cannot prove (#982 review). Prometheus stamps an instant-query result
+// with the query's evaluation time, so a query that reads a stale source still
+// answers with a reading stamped now: the response envelope never proves source
+// freshness, and the adapter must not pretend otherwise. The query enforces
+// source freshness itself, by dropping its output once its inputs age out, so
+// the result goes empty and the single-series rule fails the identity closed.
+func TestPrometheusResultTimestampIsEvaluationTime(t *testing.T) {
+	// The source series behind the query last sampled 30 minutes ago, well past
+	// the 90-second bound each subtest configures.
+	promEvaluate := func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Query().Get("query"), "timestamp(") {
+			fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			return
+		}
+		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "80"))
 	}
-	if got != 80 {
-		t.Fatalf("Remaining = %v, want 80", got)
-	}
+	t.Run("unguarded query reports a stale source as fresh", func(t *testing.T) {
+		p, _ := newPrometheusTestProvider(t, promEvaluate, func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 90 })
+		got, err := p.Remaining(context.Background())
+		if err != nil || got != 80 {
+			t.Fatalf("Remaining = %v, %v; the envelope timestamp is the evaluation time, so this reading is accepted", got, err)
+		}
+	})
+	t.Run("query timestamp guard fails the stale source closed", func(t *testing.T) {
+		p, _ := newPrometheusTestProvider(t, promEvaluate, func(cfg *CheckConfig) {
+			cfg.MaxSampleAgeSeconds = 90
+			cfg.Query = promQuery + " and on() (time() - min(timestamp(pool_usable_slots)) < 90)"
+		})
+		_, err := p.Remaining(context.Background())
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Remaining error = %v, want ErrInvalid from the empty guarded result", err)
+		}
+	})
 }
 
 func TestPrometheusContextDeadline(t *testing.T) {
@@ -267,6 +327,39 @@ func TestPrometheusAuthorizationHeader(t *testing.T) {
 			t.Fatalf("Authorization = %q, want none", gotAuth)
 		}
 	})
+}
+
+// TestPrometheusRedirectRefused pins the credential rule on this adapter: a
+// poisoned Location never carries the bearer to a second origin, and the refusal
+// never quotes it.
+func TestPrometheusRedirectRefused(t *testing.T) {
+	var hit int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit++
+		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "80"))
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/leak?token=SENTINEL-bearer-value", http.StatusFound)
+	}))
+	defer srv.Close()
+	cfg := prometheusConfig(srv.URL)
+	cfg.CredentialSecretName = "s"
+	cfg.CredentialSecretKey = "k"
+	p, err := newPrometheusProvider(cfg, NewHTTPClient(), staticToken("tok"))
+	if err != nil {
+		t.Fatalf("newPrometheusProvider: %v", err)
+	}
+	_, err = p.Remaining(context.Background())
+	if !errors.Is(err, errRedirectRefused) {
+		t.Fatalf("Remaining error = %v, want errRedirectRefused", err)
+	}
+	if strings.Contains(err.Error(), "SENTINEL") {
+		t.Fatalf("redirect refusal echoed the Location target: %v", err)
+	}
+	if hit != 0 {
+		t.Fatalf("redirect target was fetched %d times; the bearer must never follow a redirect", hit)
+	}
 }
 
 func TestPrometheusOversizedBody(t *testing.T) {

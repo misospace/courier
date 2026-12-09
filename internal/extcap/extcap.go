@@ -106,12 +106,14 @@ type CheckConfig struct {
 	// adapter runs it as an instant query against its baseURL; providers with
 	// no query dimension reject a set value (#982).
 	Query string `json:"query,omitempty" yaml:"query,omitempty"`
-	// MaxSampleAgeSeconds bounds how stale a backend sample may be: the
-	// prometheus adapter fails a reading closed as stale when its sample
-	// timestamp is older than this, even though the query itself succeeded
-	// (#982). Distinct from MaxAgeSeconds, which bounds Courier's own time
-	// since the last successful fetch. Providers without a backend sample
-	// reject a set value.
+	// MaxSampleAgeSeconds bounds how old a prometheus query result may be:
+	// the adapter fails a reading closed as stale once the result's own
+	// timestamp is older than this (#982). Prometheus stamps that timestamp
+	// with the query's evaluation time, so the bound catches a cached or
+	// replayed response document, not an aged source sample: the query must
+	// drop its own output when its inputs go stale. Distinct from
+	// MaxAgeSeconds, which bounds Courier's own time since the last
+	// successful fetch. Providers without a backend sample reject a set value.
 	MaxSampleAgeSeconds int `json:"maxSampleAgeSeconds,omitempty" yaml:"maxSampleAgeSeconds,omitempty"`
 	// BaseURL overrides the provider endpoint origin. It must be https
 	// unless the host is loopback, so a subscription token never leaves the

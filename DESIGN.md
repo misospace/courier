@@ -879,14 +879,24 @@ interactive clients — for example
 A minimum-available floor is then `blockAtPercent`, a percent of usable
 capacity, with the headroom baked into the rule.
 
-Freshness carries two separate bounds. `maxAgeSeconds` bounds Courier's own
-time since the last successful fetch (#981); the new `maxSampleAgeSeconds`
-bounds the backend sample's own timestamp, and a sample older than that bound
-fails the reading closed as stale even though the query succeeded, so a stalled
-metrics pipeline that keeps returning old samples blocks instead of looking
-healthy. Failures fail closed like the rest of the seam: an empty result, more
-than one result series, a non-finite (NaN/Inf), negative, or over-100 value, a
-malformed response, a Prometheus `error` status, a non-2xx HTTP status, a
+Freshness carries two separate bounds that prove different things.
+`maxAgeSeconds` bounds Courier's own time since the last successful fetch
+(#981). `maxSampleAgeSeconds` bounds the age of the query result: Prometheus
+stamps an instant-query result with the time it evaluated the query, never with
+the timestamps of the samples it read, so this bound rejects a cached or
+replayed response document and a result stamped more than a minute ahead of the
+manager's clock. It cannot prove the underlying series is recent, and no
+instant-query envelope can. Source freshness is therefore part of the query
+contract: the query must return no series once its inputs age out, so a stalled
+pipeline empties the result and the single-series rule fails the identity
+closed. The documented guard is
+`(remaining percent) and on() (time() - min(timestamp(<input>)) < N)`, where
+`timestamp()` reads a sample's own timestamp and `N` equals
+`maxSampleAgeSeconds`. Courier does not interpret the query, so only the
+operator's query can hold the two bounds in step. Failures fail closed like the
+rest of the seam: an empty result, more than one result series, a non-finite
+(NaN/Inf), negative, or over-100 value, a malformed response, a Prometheus
+`error` status, a non-2xx HTTP status, a
 transport failure, or a bounded request timeout (`timeoutSeconds`) each drop
 the identity to unknown or blocked, withhold new work, and let already-admitted
 runs finish. A credential is optional — an unauthenticated in-cluster Prometheus

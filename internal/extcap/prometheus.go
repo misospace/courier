@@ -23,15 +23,38 @@ const ProviderPrometheus = "prometheus"
 const (
 	promQueryPath              = "/api/v1/query"
 	maxPrometheusResponseBytes = 1 << 20
+	// promFutureSkew tolerates clock difference between this process and the
+	// query endpoint before a result timestamp counts as implausible.
+	promFutureSkew = time.Minute
+	// Result timestamps must fall in this Unix-seconds window. The bounds
+	// reject non-finite readings, since NaN fails every comparison, and
+	// magnitudes too large for int64.
+	promMinPlausibleUnixSeconds = 946_684_800   // 2000-01-01T00:00:00Z
+	promMaxPlausibleUnixSeconds = 4_102_444_800 // 2100-01-01T00:00:00Z
 )
 
 // prometheusProvider reads a single remaining-capacity reading from a
 // Prometheus-compatible /api/v1/query endpoint. No engine labels, metric names,
 // model names, hardware topology, or endpoint address are known to Courier: the
 // check's query and baseURL carry them, so a new pool needs a check, never a
-// code change. The query must evaluate to a single finite value in [0,100] —
-// the remaining percent of usable capacity after the recording rule subtracts
-// busy slots, queue pressure, and interactive headroom.
+// code change. The query must evaluate to a single finite value in [0,100]: the
+// remaining percent of usable capacity after the recording rule subtracts busy
+// slots, queue pressure, and interactive headroom.
+//
+// Sample freshness is the query's job, not Courier's. Prometheus stamps an
+// instant-query result with the query's evaluation time, never with the
+// timestamps of the samples it read, so an old source sample inside the
+// lookback window is reported as a reading stamped now. MaxSampleAgeSeconds
+// therefore bounds the response document, which catches a cached or replayed
+// document and a far-off endpoint clock. To age out a stalled pipeline the
+// query must drop its own output once its inputs go stale, so the result goes
+// empty and the single-series rule below fails closed:
+//
+//	100 * (sum(pool_usable_slots) - sum(pool_busy_slots)) / sum(pool_usable_slots)
+//	and on() (time() - min(timestamp(pool_usable_slots)) < 90)
+//
+// The guard bound is the check's maxSampleAgeSeconds: Courier cannot read or
+// reconcile the query's own bound.
 type prometheusProvider struct {
 	cfg    CheckConfig
 	client *http.Client
@@ -78,9 +101,9 @@ type promVectorSample struct {
 	Value json.RawMessage `json:"value"`
 }
 
-// Remaining runs the configured instant query and returns the fresh sample as a
+// Remaining runs the configured instant query and returns its value as a
 // remaining percent. Anything other than exactly one finite nonnegative value
-// whose timestamp is within MaxSampleAgeSeconds fails closed.
+// with a plausible evaluation timestamp fails closed.
 func (p *prometheusProvider) Remaining(ctx context.Context) (float64, error) {
 	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + promQueryPath
 	endpoint += "?" + url.Values{"query": []string{p.cfg.Query}}.Encode()
@@ -139,17 +162,35 @@ func (p *prometheusProvider) Remaining(ctx context.Context) (float64, error) {
 	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 100 {
 		return 0, fmt.Errorf("%w: sample value %v is outside [0,100]; the query must return remaining percent of usable capacity", ErrInvalid, value)
 	}
+	evaluatedAt, ok := promSampleTime(ts)
+	if !ok {
+		return 0, fmt.Errorf("%w: result timestamp %v is not a plausible Unix time", ErrInvalid, ts)
+	}
+	if ahead := time.Until(evaluatedAt); ahead > promFutureSkew {
+		return 0, fmt.Errorf("%w: result is stamped %s ahead of this clock", ErrInvalid, ahead.Round(time.Second))
+	}
 	maxAge := time.Duration(p.cfg.MaxSampleAgeSeconds) * time.Second
-	if age := time.Since(time.Unix(int64(ts), int64((ts-math.Floor(ts))*float64(time.Second)))); age > maxAge {
-		return 0, fmt.Errorf("%w: sample timestamp is %s old, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
+	if age := time.Since(evaluatedAt); age > maxAge {
+		return 0, fmt.Errorf("%w: result was evaluated %s ago, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
 	}
 	return value, nil
 }
 
-// parsePromResult extracts the single sample value and its Unix-seconds
-// timestamp from a scalar or one-series instant-vector result. An empty vector,
-// a multi-series vector, or any other result type is a malformed observation:
-// capacity cannot be inferred from a signal that is absent or ambiguous.
+// promSampleTime converts a Prometheus Unix-seconds timestamp, which carries
+// sub-second precision.
+func promSampleTime(ts float64) (time.Time, bool) {
+	if ts < promMinPlausibleUnixSeconds || ts >= promMaxPlausibleUnixSeconds {
+		return time.Time{}, false
+	}
+	secs := int64(ts)
+	return time.Unix(secs, int64((ts-float64(secs))*float64(time.Second))), true
+}
+
+// parsePromResult extracts the single value and its timestamp from a scalar or
+// one-series instant-vector result. That timestamp is the backend's evaluation
+// time, never the time of a sample it read. An empty vector, a multi-series
+// vector, or any other result type is a malformed observation: capacity cannot
+// be inferred from a signal that is absent or ambiguous.
 func parsePromResult(data promData) (float64, float64, error) {
 	switch data.ResultType {
 	case "scalar":

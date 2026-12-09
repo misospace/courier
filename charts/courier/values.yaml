@@ -162,10 +162,14 @@ cron:
 #        carries Secret references only, never token values.
 #      prometheus: query (an instant-query expression returning remaining
 #        percent of usable capacity, 0..100) and maxSampleAgeSeconds (the
-#        freshest a backend sample may be before the identity fails closed).
-#        baseURL is required, and a credential is optional: an unauthenticated
-#        in-cluster Prometheus may use plain http, but a check that carries a
-#        credential must use https or a loopback host.
+#        oldest a query result may be before the identity fails closed).
+#        Prometheus stamps a result with the query's evaluation time, so
+#        maxSampleAgeSeconds ages out a cached or replayed response, not the
+#        samples the query read. The query enforces source freshness itself:
+#        it must return no series once its inputs are too old, as the example
+#        below does. baseURL is required, and a credential is optional: an
+#        unauthenticated in-cluster Prometheus may use plain http, but a check
+#        that carries a credential must use https or a loopback host.
 #    Optional fields fall back to manager defaults when omitted: blockAtPercent
 #    50, resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and
 #    maxAgeSeconds 2x the poll interval. The chart forwards these fields as
@@ -192,12 +196,15 @@ externalCapacity:
   #   baseURL: ""               # provider origin override (https unless loopback)
   # A prometheus contention check (in-cluster, unauthenticated, plain http).
   # The query returns usable capacity minus busy slots, queue pressure, and
-  # interactive headroom, as a percent of usable capacity:
+  # interactive headroom, as a percent of usable capacity. The guard at the end
+  # makes the query answer with no series once its inputs are older than
+  # maxSampleAgeSeconds: Prometheus stamps a result with the evaluation time,
+  # so only the query can age out a stalled pipeline.
   # - capacityID: local-pool
   #   provider: prometheus
   #   baseURL: http://prometheus-operated.monitoring.svc:9090
-  #   query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots)
-  #   maxSampleAgeSeconds: 90   # a sample older than this fails closed as stale
+  #   query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots) and on() (time() - min(timestamp(pool_usable_slots)) < 90)
+  #   maxSampleAgeSeconds: 90   # oldest accepted result; keep it equal to the guard
   #   blockAtPercent: 15        # block when usable headroom falls to or below this
   #   resumeAtPercent: 25       # resume only once this much headroom is back
   #   pollIntervalSeconds: 30
