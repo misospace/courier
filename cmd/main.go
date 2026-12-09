@@ -459,11 +459,9 @@ func main() {
 	// Only a non-nil registry reaches the gate interfaces: a typed-nil
 	// pointer in a non-nil interface would panic the fail-closed check
 	// instead of admitting everything.
-	var capacityGate controller.CapacityPosturer
-	var runnerCapacityGate source.CapacityPosturer
+	var capacityGate extcap.CapacityPosturer
 	if extcapRegistry != nil {
 		capacityGate = extcapRegistry
-		runnerCapacityGate = extcapRegistry
 	}
 
 	podConfig := executor.DefaultPodConfig()
@@ -1004,7 +1002,7 @@ func main() {
 				PollInterval: dispatchPollInterval,
 			})
 			runner.Metrics = discoveryMetrics
-			runner.ExternalCapacity = runnerCapacityGate
+			runner.ExternalCapacity = capacityGate
 			if err := mgr.Add(runner); err != nil {
 				setupLog.Error(err, "unable to add Dispatch discovery runner", "queueLane", binding.queueLane)
 				os.Exit(1)
@@ -1069,7 +1067,7 @@ func main() {
 			PollInterval: labelSourcePollInterval,
 		})
 		runner.Metrics = discoveryMetrics
-		runner.ExternalCapacity = runnerCapacityGate
+		runner.ExternalCapacity = capacityGate
 		if err := mgr.Add(runner); err != nil {
 			setupLog.Error(err, "unable to add label source discovery runner")
 			os.Exit(1)
@@ -1119,7 +1117,7 @@ func main() {
 				PollInterval: cronPollInterval,
 			})
 			runner.Metrics = discoveryMetrics
-			runner.ExternalCapacity = runnerCapacityGate
+			runner.ExternalCapacity = capacityGate
 			if err := mgr.Add(runner); err != nil {
 				setupLog.Error(err, "unable to add Cron discovery runner", "lane", lane.lane)
 				os.Exit(1)
