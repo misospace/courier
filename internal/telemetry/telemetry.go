@@ -34,10 +34,15 @@ type Summary struct {
 	// SessionsTruncated reports that the distinct-session tally hit its
 	// bound and later session ids were dropped, so a Sessions total
 	// reported beside it is a lower bound, not the run's session count.
-	SessionsTruncated bool                            `json:"sessionsTruncated,omitempty"`
-	Subagents         []courierv1alpha1.SubagentTally `json:"subagents"`
-	DurationMillis    int64                           `json:"duration_millis"`
-	Continuations     int                             `json:"continuations,omitempty"`
+	SessionsTruncated bool `json:"sessionsTruncated,omitempty"`
+	// PartsTruncated reports that the part tally hit its bound and later
+	// new part keys were dropped, so every tally projected over the parts
+	// (model calls, tool calls, tokens, subagents) is a lower bound, not
+	// the run's totals.
+	PartsTruncated bool                            `json:"partsTruncated,omitempty"`
+	Subagents      []courierv1alpha1.SubagentTally `json:"subagents"`
+	DurationMillis int64                           `json:"duration_millis"`
+	Continuations  int                             `json:"continuations,omitempty"`
 }
 
 // SessionStat is one session's contribution to a run summary.
@@ -54,7 +59,8 @@ type SessionStat struct {
 const maxSubagents = 24
 
 // maxParts bounds the part tally: a pathological stream of unique part ids
-// (or id-less emissions) must not grow the tracker without limit.
+// (or id-less emissions) must not grow the tracker without limit. A new key
+// past the bound is dropped and the truncation disclosed, never grown into.
 const maxParts = 1 << 16
 
 // maxSessionIDs bounds the deduped session set independently of maxParts:
@@ -170,6 +176,9 @@ type Tracker struct {
 	// sessionsTruncated records that a new session id was dropped at
 	// maxSessionIDs, so the Sessions total is a lower bound.
 	sessionsTruncated bool
+	// partsTruncated records that a new part key was dropped at maxParts,
+	// so every tally projected over the parts is a lower bound.
+	partsTruncated bool
 	// coordinator is the first non-empty top-level session id.
 	coordinator string
 	// idless is a monotonic counter minting unique keys for id-less
@@ -226,8 +235,9 @@ func (t *Tracker) Observe(line []byte) {
 	pv := t.parts[key]
 	if pv == nil {
 		// The tally is bounded: a new key past maxParts is dropped while
-		// existing keys keep updating.
+		// existing keys keep updating; the drop is disclosed, not silent.
 		if len(t.parts) >= maxParts {
+			t.partsTruncated = true
 			return
 		}
 		pv = &partView{}
@@ -431,6 +441,7 @@ func (t *Tracker) Summary() Summary {
 		MaxContext:        a.maxContext,
 		Sessions:          stats,
 		SessionsTruncated: t.sessionsTruncated,
+		PartsTruncated:    t.partsTruncated,
 		Subagents:         sortedSubagents(a.subagents),
 		DurationMillis:    a.coordDur,
 		Continuations:     t.continuations,
@@ -454,6 +465,7 @@ func (t *Tracker) Compact() *courierv1alpha1.RunTelemetry {
 		ToolCalls:         a.toolCalls,
 		Sessions:          len(t.sessionIDs),
 		SessionsTruncated: t.sessionsTruncated,
+		PartsTruncated:    t.partsTruncated,
 		MaxContext:        a.maxContext,
 		Subagents:         subagents,
 		DurationMillis:    a.coordDur,

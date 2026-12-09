@@ -56,12 +56,18 @@ type RunTelemetry struct {
 	// its bound and later session ids were dropped, so Sessions is a lower
 	// bound, not the run's session count.
 	// +optional
-	SessionsTruncated bool            `json:"sessionsTruncated,omitempty"`
-	MaxContext        int64           `json:"maxContext,omitempty"`
-	Tokens            *TokenUsage     `json:"tokens,omitempty"`
-	Subagents         []SubagentTally `json:"subagents,omitempty"`
-	DurationMillis    int64           `json:"durationMillis,omitempty"`
-	Continuations     int             `json:"continuations,omitempty"`
+	SessionsTruncated bool `json:"sessionsTruncated,omitempty"`
+	// PartsTruncated reports that the run's part tally hit its bound and
+	// later new part keys were dropped, so every tally projected over the
+	// parts (ModelCalls, ToolCalls, Tokens, Subagents) is a lower bound,
+	// not the run's totals.
+	// +optional
+	PartsTruncated bool            `json:"partsTruncated,omitempty"`
+	MaxContext     int64           `json:"maxContext,omitempty"`
+	Tokens         *TokenUsage     `json:"tokens,omitempty"`
+	Subagents      []SubagentTally `json:"subagents,omitempty"`
+	DurationMillis int64           `json:"durationMillis,omitempty"`
+	Continuations  int             `json:"continuations,omitempty"`
 	// SpendState names the model gateway's spend report for the run:
 	// "reported", "partial", or "unknown" (#960). Empty means the run recorded
 	// no gateway telemetry at all, which is not a claim that spend is unknown.
