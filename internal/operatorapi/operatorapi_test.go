@@ -128,8 +128,6 @@ func bodyResult(t *testing.T, rec *httptest.ResponseRecorder) ActionResult {
 	return got
 }
 
-// deRisk: the optimistic merge patch persists exactly one annotation through the
-// fake client, so the accepted-path assertions below are real.
 func TestAcceptedRetryWritesAnnotation(t *testing.T) {
 	r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
 	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{owned: []string{"team-a"}, defNS: "team-a"})

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"strings"
@@ -137,16 +138,21 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A settled Requeued record is terminal for the predecessor's whole
-	// lifetime: the exact request that produced it is idempotent, and any other
-	// value cannot launch a second replacement.
-	if rec := run.Status.RetryRequest; rec != nil && rec.State == courierv1alpha1.RetryRequestStateRequeued {
-		if rec.ID == req.RequestID {
+	// The durable record decides replay before the annotation: a settled record
+	// carrying this exact request ID is the request that already produced it,
+	// and the controller no-ops on it, so honor the record and answer
+	// idempotently without a rewrite — even when the annotation was removed
+	// externally. A settled Requeued record is terminal for the predecessor's
+	// whole lifetime: any other value cannot launch a second replacement.
+	if rec := run.Status.RetryRequest; rec != nil {
+		if rec.ID == req.RequestID && rec.State != courierv1alpha1.RetryRequestStateRequested {
 			s.respond(w, r, actionRetry, namespace, name, req, run, resultAlreadyRequested, "")
 			return
 		}
-		s.respond(w, r, actionRetry, namespace, name, req, run, resultRefused, reasonAlreadyRequeued)
-		return
+		if rec.State == courierv1alpha1.RetryRequestStateRequeued {
+			s.respond(w, r, actionRetry, namespace, name, req, run, resultRefused, reasonAlreadyRequeued)
+			return
+		}
 	}
 
 	// A pending request that already carries this exact request ID is an
@@ -269,8 +275,18 @@ func (s *Server) decode(w http.ResponseWriter, r *http.Request) (actionRequest, 
 		}
 		return actionRequest{}, false
 	}
-	if dec.More() {
-		writeError(w, http.StatusBadRequest, "operator action requires exactly one JSON object with the expected fields")
+	// Exactly one JSON object: decoding stops after the first value, and a
+	// trailing unmatched closing delimiter would make More() report false, so
+	// decode a second value and require io.EOF — any other tail is malformed
+	// and must be rejected before any mutation.
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, bodyTooLargeMessage)
+		} else {
+			writeError(w, http.StatusBadRequest, "operator action requires exactly one JSON object with the expected fields")
+		}
 		return actionRequest{}, false
 	}
 	if !validRequestID(req.RequestID) {
@@ -287,7 +303,8 @@ func (s *Server) decode(w http.ResponseWriter, r *http.Request) (actionRequest, 
 // authorizeNamespace resolves the request namespace against the default and the
 // owned-namespaces boundary. A namespace outside the owned set is refused with
 // 403 before any cluster contact, so a cross-namespace action never reads or
-// writes another namespace's run.
+// writes another namespace's run. A malformed namespace is a shape refusal
+// (400) rather than a cluster error.
 func (s *Server) authorizeNamespace(w http.ResponseWriter, requested string) (string, bool) {
 	namespace := strings.TrimSpace(requested)
 	if namespace == "" {
@@ -295,6 +312,10 @@ func (s *Server) authorizeNamespace(w http.ResponseWriter, requested string) (st
 	}
 	if namespace == "" {
 		writeError(w, http.StatusBadRequest, "operator action requires a namespace")
+		return "", false
+	}
+	if len(validation.IsDNS1123Label(namespace)) > 0 {
+		writeError(w, http.StatusBadRequest, "operator action requires a valid namespace")
 		return "", false
 	}
 	if len(s.ownedNamespaces) > 0 && !containsNamespace(s.ownedNamespaces, namespace) {
@@ -340,7 +361,9 @@ func (s *Server) writeAnnotation(ctx context.Context, run *courierv1alpha1.Coder
 
 // writeWriteError maps an annotation-write failure: a conflict is an honest race
 // the caller can retry, a deadline is a 503, and anything else is an internal
-// failure whose detail stays in the audit log rather than the response.
+// failure whose bounded classification stays in the audit log rather than the
+// response. The raw API-server error is never echoed: it can carry request
+// bodies, URLs, and internal detail.
 func (s *Server) writeWriteError(w http.ResponseWriter, r *http.Request, action, namespace, name string, req actionRequest, err error) {
 	switch {
 	case k8serrors.IsConflict(err):
@@ -352,8 +375,28 @@ func (s *Server) writeWriteError(w http.ResponseWriter, r *http.Request, action,
 		s.audit(action, namespace, name, req, http.StatusServiceUnavailable, timeoutMessage)
 		writeError(w, http.StatusServiceUnavailable, timeoutMessage)
 	default:
-		s.audit(action, namespace, name, req, http.StatusInternalServerError, err.Error())
+		s.audit(action, namespace, name, req, http.StatusInternalServerError, writeFailureDetail(err))
 		writeError(w, http.StatusInternalServerError, internalMessage)
+	}
+}
+
+// writeFailureDetail classifies an annotation-write failure into a bounded audit
+// token. Only the known Kubernetes error kinds are named; anything unrecognized
+// collapses to a generic token so no raw error text reaches the log.
+func writeFailureDetail(err error) string {
+	switch {
+	case k8serrors.IsNotFound(err):
+		return "write-failed:not-found"
+	case k8serrors.IsInvalid(err):
+		return "write-failed:invalid"
+	case k8serrors.IsBadRequest(err):
+		return "write-failed:bad-request"
+	case k8serrors.IsUnauthorized(err):
+		return "write-failed:unauthorized"
+	case k8serrors.IsForbidden(err):
+		return "write-failed:forbidden"
+	default:
+		return "write-failed"
 	}
 }
 
@@ -401,20 +444,21 @@ func actionStatusCode(result string) int {
 	}
 }
 
-// audit writes one structured line describing the action's outcome. It never
-// carries the bearer token; the untrusted Actor and the bounded reason are
-// recorded as quoted structured fields, and no free-form request content is
-// echoed. This is the actor/action/request-identity audit the contract requires.
+// audit writes one structured line describing the action's outcome. The
+// caller-supplied Actor and reason are untrusted free text, so they ride only
+// through the redactor (which registers the server's own bearer token and
+// strips credential shapes); requestId stays verbatim as the correlation key.
+// This is the actor/action/request-identity audit the contract requires.
 func (s *Server) audit(action, namespace, name string, req actionRequest, status int, detail string) {
 	s.logger.Info("operator action",
 		"action", action,
 		"namespace", namespace,
 		"run", name,
 		"requestId", req.RequestID,
-		"actor", req.Actor,
-		"reason", req.Reason,
+		"actor", s.redactor.Redact(req.Actor),
+		"reason", s.redactor.Redact(req.Reason),
 		"httpStatus", status,
-		"detail", detail,
+		"detail", s.redactor.Redact(detail),
 	)
 }
 

@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
+	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/sourceoffer"
 )
 
@@ -71,9 +72,7 @@ const (
 	busyMessage         = "the operator action API is at its concurrent-action budget; retry shortly"
 	timeoutMessage      = "the operator action API timed out before the cluster answered"
 	internalMessage     = "the operator action failed"
-	raceMessage         = "the run changed concurrently; retry the action"
 	namespaceMessage    = "the action targets a namespace this operator does not own"
-	routeNotFoundMsg    = "operator action API serves POST " + PathRetry + " and POST " + PathSoftStop + " only"
 )
 
 // Config is the construction input for a Server. Client, Token, and Bind are
@@ -120,6 +119,7 @@ type Server struct {
 	defaultNamespace string
 	ownedNamespaces  []string
 	logger           logr.Logger
+	redactor         *courierlog.Redactor
 	actionSlots      chan struct{}
 	disabled         bool
 }
@@ -146,6 +146,11 @@ func New(config Config) (*Server, error) {
 	if logger.GetSink() == nil {
 		logger = logr.Discard()
 	}
+	// The server holds the bearer token, and untrusted audit fields could echo
+	// it or other credential shapes, so the audit redactor registers the token
+	// and pattern-redacts every field it logs.
+	redactor := courierlog.NewRedactor()
+	redactor.Register(config.Token)
 	return &Server{
 		writer:           config.Client,
 		reader:           reader,
@@ -154,6 +159,7 @@ func New(config Config) (*Server, error) {
 		defaultNamespace: strings.TrimSpace(config.DefaultNamespace),
 		ownedNamespaces:  config.OwnedNamespaces,
 		logger:           logger,
+		redactor:         redactor,
 		actionSlots:      make(chan struct{}, maxConcurrentActions),
 	}, nil
 }

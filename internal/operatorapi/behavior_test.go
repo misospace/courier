@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	courierlog "github.com/misospace/courier/internal/log"
 )
 
 func conflict() error {
@@ -124,6 +125,21 @@ func TestNoNamespace400(t *testing.T) {
 	}
 }
 
+// TestInvalidNamespace400NoClusterContact proves a malformed namespace is a
+// request-shape refusal answered before any Get, never a cluster error.
+func TestInvalidNamespace400NoClusterContact(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{
+		defNS: "team-a",
+		intercept: &interceptor.Funcs{Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey, ctrlclient.Object, ...ctrlclient.GetOption) error {
+			return errors.New("cluster unreachable")
+		}},
+	})
+	rec := post(t, srv, "/v1/runs/r1/retry", `{"namespace":"BAD_NS","requestId":"req-1"}`, testToken, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 without cluster contact", rec.Code)
+	}
+}
+
 // --- lookup -----------------------------------------------------------------
 
 func TestRunNotFound404(t *testing.T) {
@@ -223,6 +239,34 @@ func TestRetryRequeuedSameIDIdempotent(t *testing.T) {
 	}
 	if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
 		t.Fatal("idempotent replay must not write an annotation")
+	}
+}
+
+// TestRetrySettledSameIDClearedAnnotation covers the review-found idempotency
+// failure: over a settled Refused/Moot record the durable record must be
+// honored even when the annotation was removed externally — the controller
+// no-ops on the settled same ID, so reporting a fresh requested write (and
+// patching the annotation back) would be untruthful.
+func TestRetrySettledSameIDClearedAnnotation(t *testing.T) {
+	for _, state := range []courierv1alpha1.RetryRequestState{
+		courierv1alpha1.RetryRequestStateRefused, courierv1alpha1.RetryRequestStateMoot,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			rec := &courierv1alpha1.RetryRequest{ID: "req-1", State: state}
+			r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed, nil, rec)
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-1"}`, testToken, "")
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body %s)", resp.Code, resp.Body.String())
+			}
+			got := bodyResult(t, resp)
+			if got.Result != resultAlreadyRequested || got.Retry == nil || got.Retry.State != string(state) {
+				t.Fatalf("result = %+v, want already-requested/%s", got, state)
+			}
+			if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
+				t.Fatal("idempotent replay over a settled record must not write an annotation")
+			}
+		})
 	}
 }
 
@@ -370,6 +414,56 @@ func TestWriteFailure500(t *testing.T) {
 	}
 }
 
+// TestWriteFailureAuditBounded proves the audit line carries a bounded
+// classification of a write failure and never the raw API-server error text.
+func TestWriteFailureAuditBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"generic", errors.New("zz-raw-cluster-detail"), "write-failed"},
+		{
+			"forbidden",
+			k8serrors.NewForbidden(schema.GroupResource{Group: "courier.misospace.dev", Resource: "coderruns"}, "r1", errors.New("zz-raw-forbidden-detail")),
+			"write-failed:forbidden",
+		},
+		{
+			"not found",
+			k8serrors.NewNotFound(schema.GroupResource{Group: "courier.misospace.dev", Resource: "coderruns"}, "r1"),
+			"write-failed:not-found",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", courierv1alpha1.PhaseRunning, nil)
+			srv, lg, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{
+				defNS: "team-a",
+				intercept: &interceptor.Funcs{Patch: func(context.Context, ctrlclient.WithWatch, ctrlclient.Object, ctrlclient.Patch, ...ctrlclient.PatchOption) error {
+					return tc.err
+				}},
+			})
+			resp := post(t, srv, "/v1/runs/r1/soft-stop", `{"requestId":"ss-1"}`, testToken, "")
+			if resp.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500", resp.Code)
+			}
+			entries := lg.all()
+			if len(entries) != 1 {
+				t.Fatalf("audit entries = %d, want 1", len(entries))
+			}
+			if detail, _ := entries[0]["detail"].(string); detail != tc.want {
+				t.Fatalf("audit detail = %q, want %q", detail, tc.want)
+			}
+			for key, v := range entries[0] {
+				s, ok := v.(string)
+				if !ok || !strings.Contains(s, "zz-raw") {
+					continue
+				}
+				t.Fatalf("raw error text leaked into audit field %q: %q", key, s)
+			}
+		})
+	}
+}
+
 // --- untrusted payloads -----------------------------------------------------
 
 func TestUntrustedPayloads(t *testing.T) {
@@ -382,6 +476,10 @@ func TestUntrustedPayloads(t *testing.T) {
 		{"invalid json", `not-json`, "", http.StatusBadRequest},
 		{"array", `[]`, "", http.StatusBadRequest},
 		{"trailing content", `{"requestId":"req-1"}{"requestId":"req-2"}`, "", http.StatusBadRequest},
+		{"trailing closing brace", `{"requestId":"req-1"} }`, "", http.StatusBadRequest},
+		{"trailing closing bracket", `{"requestId":"req-1"}]`, "", http.StatusBadRequest},
+		{"trailing scalar", `{"requestId":"req-1"} 5`, "", http.StatusBadRequest},
+		{"trailing null", `{"requestId":"req-1"} null`, "", http.StatusBadRequest},
 		{"unknown field", `{"requestId":"req-1","delete":true}`, "", http.StatusBadRequest},
 		{"missing requestId", `{"namespace":"team-a"}`, "", http.StatusBadRequest},
 		{"requestId too long", `{"requestId":"` + strings.Repeat("x", 129) + `"}`, "", http.StatusBadRequest},
@@ -440,6 +538,34 @@ func TestAuditRecordsIdentityNotToken(t *testing.T) {
 	for _, v := range e {
 		if s, ok := v.(string); ok && strings.Contains(s, testToken) {
 			t.Fatal("audit log leaked the bearer token")
+		}
+	}
+}
+
+// TestAuditRedactsUntrustedSecrets proves the audit log strips credential
+// shapes and the server's own bearer token out of the caller-supplied fields,
+// so a confused caller echoing a secret into reason or actor cannot persist it.
+func TestAuditRedactsUntrustedSecrets(t *testing.T) {
+	r := run("r1", "team-a", courierv1alpha1.PhaseFailed, nil)
+	srv, lg, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	patternSecret := "sk-" + strings.Repeat("a", 24)
+	body := `{"requestId":"req-1","actor":"` + testToken + `","reason":"use ` + patternSecret + ` and ` + testToken + ` here"}`
+	resp := post(t, srv, "/v1/runs/r1/retry", body, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.Code)
+	}
+	entries := lg.all()
+	if len(entries) != 1 {
+		t.Fatalf("audit entries = %d, want 1", len(entries))
+	}
+	e := entries[0]
+	for _, field := range []string{"actor", "reason"} {
+		v, _ := e[field].(string)
+		if !strings.Contains(v, courierlog.RedactedPlaceholder) {
+			t.Fatalf("audit %s not redacted: %q", field, v)
+		}
+		if strings.Contains(v, testToken) || strings.Contains(v, patternSecret) {
+			t.Fatalf("audit %s leaked a secret: %q", field, v)
 		}
 	}
 }
