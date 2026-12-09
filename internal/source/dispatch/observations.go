@@ -87,16 +87,20 @@ func (c *HTTPClient) ReportExecution(ctx context.Context, obs source.ExecutionOb
 
 // observationsWorkBody spells the body's work object: a bounded,
 // credential-free observation identifier (never the raw opaque work ID), the
-// stable dedupe identity — also projected when the source identity fell back
-// to the raw opaque ID, so a descriptor's embedded token never reaches the
-// wire there — and the source-neutral mode. The Dispatch work type is added
-// only for a mode the route understands; a mode with no mapping keeps "mode"
-// and carries no "type".
+// stable dedupe identity — projected when the source identity fell back to the
+// raw opaque ID, and again when it outgrows the route's identity limit — and
+// the source-neutral mode. The Dispatch work type is added only for a mode the
+// route understands; a mode with no mapping keeps "mode" and carries no
+// "type".
 func observationsWorkBody(obs source.ExecutionObservation) map[string]any {
 	identity := obs.WorkIdentity
-	if identity == obs.WorkItemID {
+	switch {
+	case identity == obs.WorkItemID:
 		// The raw fallback could embed a hand-out token; the projection never does.
 		identity = observationWorkItemID(obs.WorkItemID)
+	case len(identity) > maxObservationWorkIdentity:
+		// A long PR-fix ID can outgrow the route's identity limit; the digest stays bounded and credential-free.
+		identity = observationWorkItemDigest(obs.WorkItemID)
 	}
 	body := map[string]any{
 		"itemId":   observationWorkItemID(obs.WorkItemID),
@@ -113,6 +117,12 @@ func observationsWorkBody(obs source.ExecutionObservation) map[string]any {
 // limit (src/lib/agent-executions.ts MAX_WORK_ITEM_ID); a longer value is
 // refused with HTTP 400, so the observation must never send one.
 const maxObservationWorkItemID = 200
+
+// maxObservationWorkIdentity mirrors the deployed Dispatch route's
+// work.identity limit (src/lib/agent-executions.ts MAX_WORK_IDENTITY); a
+// longer value is refused with HTTP 400, so the observation must never send
+// one.
+const maxObservationWorkIdentity = 300
 
 // observationWorkItemID is the bounded, credential-free identifier the
 // execution-observation route accepts as work.itemId, and the fallback for

@@ -645,3 +645,95 @@ func TestObservationIdentityNeverCarriesTheRawOpaqueID(t *testing.T) {
 		})
 	}
 }
+
+// TestObservationLongNormalizedIdentityStaysWithinWireBounds fixes the
+// identity bound for the shape the source identity normalizes but never bounds:
+// a queue-backed follow-up whose PR-fix ID is long enough that its normalized
+// identity outgrows the route's work.identity limit (Dispatch
+// MAX_WORK_IDENTITY, src/lib/agent-executions.ts). decodeWorkID validates
+// presence, not length, so such a descriptor is accepted; the wire body must
+// still project the identity inside both limits, carry neither the token nor
+// the raw ID, and stay stable and generation-distinct. The internal
+// WorkIdentity normalization is untouched.
+func TestObservationLongNormalizedIdentityStaysWithinWireBounds(t *testing.T) {
+	var bodies []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode observations body: %v", err)
+		}
+		bodies = append(bodies, body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewClient(server.URL, "worker", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	longPRFixID := strings.Repeat("x", 400)
+	workID := EncodeWorkID(Task{
+		Type:        "followup-pr",
+		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
+		PRFixItem:   &PRFixItem{ID: longPRFixID, Generation: 1, HandoutToken: observationHandoutToken},
+	})
+	normalized := WorkIdentity(workID)
+	if len(normalized) <= maxObservationWorkIdentity {
+		t.Fatalf("fixture normalized identity length = %d, want over %d", len(normalized), maxObservationWorkIdentity)
+	}
+
+	obs := testObservation()
+	obs.WorkItemID = workID
+	obs.WorkIdentity = normalized
+	if err := client.ReportExecution(context.Background(), obs); err != nil {
+		t.Fatalf("ReportExecution() error = %v", err)
+	}
+	if err := client.ReportExecution(context.Background(), obs); err != nil {
+		t.Fatalf("second ReportExecution() error = %v", err)
+	}
+
+	for i, body := range bodies {
+		work, _ := body["work"].(map[string]any)
+		itemID, _ := work["itemId"].(string)
+		identity, _ := work["identity"].(string)
+		if len(itemID) > maxObservationWorkItemID {
+			t.Errorf("body %d work.itemId length = %d, want within %d", i, len(itemID), maxObservationWorkItemID)
+		}
+		if len(identity) > maxObservationWorkIdentity {
+			t.Errorf("body %d work.identity length = %d, want within %d", i, len(identity), maxObservationWorkIdentity)
+		}
+		if identity == normalized || itemID == normalized {
+			t.Errorf("body %d sent the over-long normalized identity: %q", i, identity)
+		}
+		if !strings.HasPrefix(identity, "dispatch:") {
+			t.Errorf("body %d work.identity = %q, want the bounded digest projection", i, identity)
+		}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body %d: %v", i, err)
+		}
+		if leaked := string(raw); strings.Contains(leaked, observationHandoutToken) || strings.Contains(leaked, workID) {
+			t.Errorf("body %d leaked the hand-out token or raw work id: %s", i, leaked)
+		}
+	}
+	work0, _ := bodies[0]["work"].(map[string]any)
+	work1, _ := bodies[1]["work"].(map[string]any)
+	if work0["identity"] != work1["identity"] {
+		t.Errorf("identity across re-reports = %v vs %v, want equal", work0["identity"], work1["identity"])
+	}
+
+	nextGen := EncodeWorkID(Task{
+		Type:        "followup-pr",
+		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
+		PRFixItem:   &PRFixItem{ID: longPRFixID, Generation: 2, HandoutToken: observationHandoutToken},
+	})
+	obs.WorkItemID = nextGen
+	obs.WorkIdentity = WorkIdentity(nextGen)
+	if err := client.ReportExecution(context.Background(), obs); err != nil {
+		t.Fatalf("ReportExecution() for the next generation error = %v", err)
+	}
+	work2, _ := bodies[2]["work"].(map[string]any)
+	if work2["identity"] == work0["identity"] {
+		t.Error("distinct PR-fix generations must project to distinct identities")
+	}
+}
