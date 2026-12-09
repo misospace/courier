@@ -318,14 +318,16 @@ func hardenedLines(ctx context.Context, directory string, extra []string, args [
 	return nil
 }
 
-// The capture bounds of the hardened command boundary. They bound what one
-// git command can make the operator hold.
+// The capture bounds of the git command boundaries, hardened and trusted.
+// They bound what one git command can make the operator hold.
 const (
-	// maxStdoutBytes caps the stdout a hardened command may produce. Past
-	// the cap the command fails instead of being buffered without limit.
+	// maxStdoutBytes caps the stdout one git command may produce at
+	// either capture boundary. Past the cap the output fails closed
+	// instead of being buffered without limit.
 	maxStdoutBytes = 32 << 20
-	// maxStderrBytes caps the stderr that is retained. Git's stderr is
-	// never propagated to callers, so the excess is discarded.
+	// maxStderrBytes caps the stderr retained at either capture
+	// boundary; only the retained part is used and the excess is
+	// discarded.
 	maxStderrBytes = 1 << 20
 	// maxScanLineBytes caps one line of streamed command output.
 	maxScanLineBytes = 1 << 20

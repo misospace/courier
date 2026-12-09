@@ -258,3 +258,109 @@ func TestParseChecksPinsProviderModel(t *testing.T) {
 		t.Fatalf("ParseChecks(video) error = %v, want not supported", err)
 	}
 }
+
+func prometheusCheck() CheckConfig {
+	return CheckConfig{
+		CapacityID:          "prom-pool",
+		ProviderName:        ProviderPrometheus,
+		Query:               `sum(rate(x{job="p"}[5m]))`,
+		MaxSampleAgeSeconds: 60,
+		BaseURL:             "http://prometheus.monitoring.svc:9090",
+	}
+}
+
+// TestValidateCheckPrometheus pins the prometheus check's validation contract:
+// a query and a sample-age bound are mandatory, a model dimension is refused,
+// the sample-age bound is bounded to [5,86400], and a plain http origin is
+// reachable only while the check carries no credential (#982).
+func TestValidateCheckPrometheus(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     CheckConfig
+		wantErr string
+	}{
+		{"valid http without credential", prometheusCheck(), ""},
+		{"valid sample age floor", func() CheckConfig { c := prometheusCheck(); c.MaxSampleAgeSeconds = 5; return c }(), ""},
+		{"valid sample age cap", func() CheckConfig { c := prometheusCheck(); c.MaxSampleAgeSeconds = 86400; return c }(), ""},
+		{"missing query", func() CheckConfig { c := prometheusCheck(); c.Query = ""; return c }(), "query is required"},
+		{"modelName rejected", func() CheckConfig { c := prometheusCheck(); c.ModelName = "llama"; return c }(), "no model dimension"},
+		{"maxSampleAgeSeconds unset", func() CheckConfig { c := prometheusCheck(); c.MaxSampleAgeSeconds = 0; return c }(), "maxSampleAgeSeconds is required"},
+		{"maxSampleAgeSeconds above cap", func() CheckConfig { c := prometheusCheck(); c.MaxSampleAgeSeconds = 100000; return c }(), "maxSampleAgeSeconds"},
+		{"maxSampleAgeSeconds below floor", func() CheckConfig { c := prometheusCheck(); c.MaxSampleAgeSeconds = 4; return c }(), "maxSampleAgeSeconds"},
+		{
+			"http with credential rejected",
+			func() CheckConfig {
+				c := prometheusCheck()
+				c.CredentialSecretName, c.CredentialSecretKey = "prom-token", "token"
+				return c
+			}(),
+			"https",
+		},
+		{
+			"https with credential accepted",
+			func() CheckConfig {
+				c := prometheusCheck()
+				c.BaseURL = "https://prom.example:9090"
+				c.CredentialSecretName, c.CredentialSecretKey = "prom-token", "token"
+				return c
+			}(),
+			"",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			err := ValidateCheck(&cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateCheck: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateCheck error = %v, want containing %q", err, tc.wantErr)
+			}
+			if !strings.HasPrefix(err.Error(), "check ") {
+				t.Fatalf("error %q lacks check prefix", err)
+			}
+		})
+	}
+}
+
+// TestValidateCheckMinimaxForbidsQueryAndSampleAge pins that a provider with no
+// query or backend-sample dimension rejects both fields, and that minimax still
+// requires its credential Secret reference (#982).
+func TestValidateCheckMinimaxForbidsQueryAndSampleAge(t *testing.T) {
+	t.Run("query rejected", func(t *testing.T) {
+		cfg := testCheck("pool")
+		cfg.Query = "up"
+		err := ValidateCheck(&cfg)
+		if err == nil || !strings.Contains(err.Error(), "does not read a query expression") {
+			t.Fatalf("ValidateCheck error = %v, want query rejection", err)
+		}
+	})
+	t.Run("maxSampleAgeSeconds rejected", func(t *testing.T) {
+		cfg := testCheck("pool")
+		cfg.MaxSampleAgeSeconds = 60
+		err := ValidateCheck(&cfg)
+		if err == nil || !strings.Contains(err.Error(), "maxSampleAgeSeconds is not supported") {
+			t.Fatalf("ValidateCheck error = %v, want sample-age rejection", err)
+		}
+	})
+	t.Run("credentialSecretName still required", func(t *testing.T) {
+		cfg := testCheck("pool")
+		cfg.CredentialSecretName = ""
+		err := ValidateCheck(&cfg)
+		if err == nil || !strings.Contains(err.Error(), "credentialSecretName is required") {
+			t.Fatalf("ValidateCheck error = %v, want credentialSecretName required", err)
+		}
+	})
+	t.Run("credentialSecretKey still required", func(t *testing.T) {
+		cfg := testCheck("pool")
+		cfg.CredentialSecretKey = ""
+		err := ValidateCheck(&cfg)
+		if err == nil || !strings.Contains(err.Error(), "credentialSecretKey is required") {
+			t.Fatalf("ValidateCheck error = %v, want credentialSecretKey required", err)
+		}
+	})
+}

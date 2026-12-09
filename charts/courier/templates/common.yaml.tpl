@@ -554,10 +554,15 @@
 {{- if not (kindIs "map" $check) }}
 {{- fail (printf "externalCapacity.checks entry %d must be a mapping of check fields" $checkIndex) }}
 {{- end }}
-{{- if or (not $check.capacityID) (not $check.provider) (not $check.modelName) (not $check.credentialSecretName) (not $check.credentialSecretKey) }}
-{{- fail (printf "externalCapacity.enabled requires each check to set capacityID, provider, modelName, credentialSecretName, and credentialSecretKey (check %d)" $checkIndex) }}
+{{- if or (not $check.capacityID) (not $check.provider) }}
+{{- fail (printf "externalCapacity.enabled requires each check to set capacityID and provider (check %d)" $checkIndex) }}
 {{- end }}
-{{- $entry := dict "capacityID" $check.capacityID "provider" $check.provider "modelName" $check.modelName "credentialSecretName" $check.credentialSecretName "credentialSecretKey" $check.credentialSecretKey }}
+{{- $entry := dict "capacityID" $check.capacityID "provider" $check.provider }}
+{{- if $check.modelName }}{{- $_ := set $entry "modelName" $check.modelName }}{{- end }}
+{{- if $check.credentialSecretName }}{{- $_ := set $entry "credentialSecretName" $check.credentialSecretName }}{{- end }}
+{{- if $check.credentialSecretKey }}{{- $_ := set $entry "credentialSecretKey" $check.credentialSecretKey }}{{- end }}
+{{- if $check.query }}{{- $_ := set $entry "query" $check.query }}{{- end }}
+{{- if hasKey $check "maxSampleAgeSeconds" }}{{- $_ := set $entry "maxSampleAgeSeconds" $check.maxSampleAgeSeconds }}{{- end }}
 {{- if hasKey $check "blockAtPercent" }}{{- $_ := set $entry "blockAtPercent" $check.blockAtPercent }}{{- end }}
 {{- if hasKey $check "resumeAtPercent" }}{{- $_ := set $entry "resumeAtPercent" $check.resumeAtPercent }}{{- end }}
 {{- if $check.pollIntervalSeconds }}{{- $_ := set $entry "pollIntervalSeconds" $check.pollIntervalSeconds }}{{- end }}
