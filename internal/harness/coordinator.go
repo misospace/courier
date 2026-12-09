@@ -665,6 +665,7 @@ func (c *Coordinator) Run(ctx context.Context, inv executor.Invocation) executor
 			if c.completionAdvisory != nil {
 				state, evidence := c.advisoryAssessment(turn, inv, parseErr, budgetNoteInjected)
 				if c.completionAdvisory.assess(ctx, state, evidence) {
+					clarifications++
 					session.Append(Message{Role: "user", Content: outcomeClarification(inv.Mode)})
 					continue
 				}

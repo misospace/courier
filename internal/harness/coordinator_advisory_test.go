@@ -227,9 +227,10 @@ func TestProviderOutageNeverTriggersTheCheck(t *testing.T) {
 
 // TestRepeatedContinueVerdictsHitTheCap pins the bounded-loop criterion:
 // repeated continue suggestions earn at most maxCompletionAdvisories judge
-// requests per run, after which every further stop skips without a request
-// and the run ends through its existing path — never an infinite retry and
-// never a budget reset.
+// requests per run, each automated continuation consumes the clarification
+// budget, and after the cap every further stop skips without a request and
+// the run ends through the existing undeclared-ending failure — never an
+// infinite retry and never a budget reset.
 func TestRepeatedContinueVerdictsHitTheCap(t *testing.T) {
 	sink := &recordingAdvisorySink{}
 	gateway, mocker, cleanup := gatewayFor(
@@ -237,8 +238,7 @@ func TestRepeatedContinueVerdictsHitTheCap(t *testing.T) {
 		budgetFinalTurn(`{"verdict":"continue","reason":"not done"}`),       // judge 1
 		budgetFinalTurn("I will handle the remaining work after this."),     // stop 2
 		budgetFinalTurn(`{"verdict":"continue","reason":"still not done"}`), // judge 2
-		budgetFinalTurn("I will finish soon."),                              // stop 3: cap reached
-		budgetFinalTurn("Still not a declaration."),                         // stop 4: clarify spent
+		budgetFinalTurn("I will finish soon."),                              // stop 3: cap reached, budget spent
 	)
 	defer cleanup()
 	coordinator, err := NewCoordinator(advisoryCoordinatorConfig(gateway, sink, CompletionAdvisoryAct, advisoryJudgeModel))
@@ -262,8 +262,45 @@ func TestRepeatedContinueVerdictsHitTheCap(t *testing.T) {
 			skippedCap++
 		}
 	}
-	if continued != maxCompletionAdvisories || skippedCap != 2 {
+	if continued != maxCompletionAdvisories || skippedCap != 1 {
 		t.Fatalf("events = %+v, want %d continued and %d cap-reached skips", events, continued, skippedCap)
+	}
+}
+
+// TestAdvisoryContinuationConsumesTheClarificationBudget pins the budget
+// contract: the automated continuation is the harness's own clarification
+// turn and consumes the clarification budget, so once the check has
+// automated one, the existing invalid-declaration path cannot fire another
+// — the run ends through the undeclared-ending failure.
+func TestAdvisoryContinuationConsumesTheClarificationBudget(t *testing.T) {
+	sink := &recordingAdvisorySink{}
+	gateway, mocker, cleanup := gatewayFor(
+		budgetFinalTurn(advisoryPromiseStop),                              // stop 1: promise-only
+		budgetFinalTurn(`{"verdict":"continue","reason":"not done"}`),     // judge 1: continue
+		budgetFinalTurn("I will wrap up the remaining work shortly."),     // stop 2: a different promise-only stop
+		budgetFinalTurn(`{"verdict":"ambiguous","reason":"cannot tell"}`), // judge 2: ambiguous
+	)
+	defer cleanup()
+	coordinator, err := NewCoordinator(advisoryCoordinatorConfig(gateway, sink, CompletionAdvisoryAct, advisoryJudgeModel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := coordinator.Run(context.Background(), testInvocation())
+	if result.Kind != courierv1alpha1.NativeResultWorkloadFailed {
+		t.Fatalf("result = %+v, want the undeclared-ending failure: the clarification budget is spent", result)
+	}
+	if got := countCallsByModel(t, mocker, advisoryJudgeModel); got != 2 {
+		t.Fatalf("judge requests = %d, want the two bounded requests", got)
+	}
+	bodies := rawBodiesByModel(t, mocker, "coordinator")
+	var clarifications int
+	for _, body := range bodies {
+		if strings.Contains(body, advisoryClarificationFragment) {
+			clarifications++
+		}
+	}
+	if clarifications != 1 {
+		t.Fatalf("clarification turns = %d, want exactly the one automated continuation", clarifications)
 	}
 }
 

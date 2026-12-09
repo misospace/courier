@@ -35,7 +35,7 @@ The verdict is one of:
 
 | Verdict | Meaning | What the harness does |
 | --- | --- | --- |
-| `continue` | The goal is not yet done; the run should continue its work. | In `act` mode: injects the harness's own clarification turn — the same bounded continuation the existing invalid-declaration path uses — and the run proceeds. In `observe` mode: recorded only. |
+| `continue` | The goal is not yet done; the run should continue its work. | In `act` mode: injects the harness's own clarification turn — the same bounded continuation the existing invalid-declaration path uses, consuming the same clarification budget — and the run proceeds. In `observe` mode: recorded only. |
 | `suggest_human` | A human decision is needed. | Diagnostic only. |
 | `suggest_external_wait` | An external prerequisite is missing. | Diagnostic only. |
 | `ambiguous` | The judge cannot tell from the evidence. | Diagnostic only. |
@@ -66,9 +66,9 @@ The check fires only when all of these hold:
   digested, and a repeated identical stop never earns a second request.
 
 After the cap, every further stop skips without a request and the run ends
-through its existing path — the clarification bound, then the undeclared-
-ending workload failure. There is no loop, no budget reset, and no infinite
-retry.
+through its existing path — the baseline clarification while the
+clarification budget remains, then the undeclared-ending workload failure.
+There is no loop, no budget reset, and no infinite retry.
 
 ## Configuration
 
@@ -117,9 +117,12 @@ with a `completion-advisory` capability entry instead of crashlooping.
   verdict, but automates nothing: the run takes exactly the existing path
   (the clarification still fires). Use this stage to see what the judge
   would say on real runs before enabling automation.
-- **`act`** — the `continue` verdict automates exactly one bounded
-  continuation: the harness's own clarification turn. Every other verdict is
-  diagnostic.
+- **`act`** — the `continue` verdict automates one bounded continuation:
+  the harness's own clarification turn, which consumes the clarification
+  budget. The check's per-run request cap (two) and duplicate-stop guard
+  bound how many continuations it can automate; the clarification bound
+  still governs the existing invalid-declaration path. Every other verdict
+  is diagnostic.
 
 ### Rollback
 
