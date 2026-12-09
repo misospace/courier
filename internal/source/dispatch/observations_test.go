@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,16 +18,31 @@ import (
 	"github.com/misospace/courier/internal/source"
 )
 
+// observationHandoutToken is a stand-in hand-out token embedded in the opaque
+// work ID the shared fixture carries, so every contract test proves the wire
+// body never leaks it (misospace/courier#1016).
+const observationHandoutToken = "handout-secret-never-send"
+
+// observationWorkRef is the credential-free projection the route must receive
+// as work.itemId for testObservation's queue-backed follow-up.
+const observationWorkRef = "followup-pr/acme/widgets#7/item-7@1"
+
 // testObservation is one fully-populated execution observation: a run in a
 // non-UTC location, a mapped work mode, and a pull request URL, so the
-// contract tests exercise every shape the body can carry.
+// contract tests exercise every shape the body can carry. Its opaque work ID
+// is a real queue-backed follow-up descriptor that embeds a hand-out token, so
+// the guard also fixes that the token never reaches the wire.
 func testObservation() source.ExecutionObservation {
 	return source.ExecutionObservation{
 		RunUID:       "run-uid-1",
 		RunNamespace: "team-a",
 		RunName:      "coder-run-1",
-		WorkItemID:   "opaque-work-1",
-		WorkIdentity: "followup-pr/acme/widgets#7/item-7@1",
+		WorkItemID: EncodeWorkID(Task{
+			Type:        "followup-pr",
+			PullRequest: &PullRequest{Repo: "acme/widgets", Number: 7},
+			PRFixItem:   &PRFixItem{ID: "item-7", Generation: 1, HandoutToken: observationHandoutToken},
+		}),
+		WorkIdentity: observationWorkRef,
 		Mode:         "resolve-issue",
 		Source:       "dispatch",
 		State:        source.ExecutionSucceeded,
@@ -99,7 +115,7 @@ func TestObservationContractGuard(t *testing.T) {
 		"agent":             "worker",
 		"source":            "dispatch",
 		"run":               map[string]any{"uid": "run-uid-1", "namespace": "team-a", "name": "coder-run-1"},
-		"work":              map[string]any{"itemId": "opaque-work-1", "identity": "followup-pr/acme/widgets#7/item-7@1", "mode": "resolve-issue", "type": "implement"},
+		"work":              map[string]any{"itemId": observationWorkRef, "identity": observationWorkRef, "mode": "resolve-issue", "type": "implement"},
 		"state":             "succeeded",
 		"observedAt":        "2026-10-29T12:30:45Z",
 		"pullRequestNumber": float64(7),
@@ -117,6 +133,13 @@ func TestObservationContractGuard(t *testing.T) {
 	if !reflect.DeepEqual(got.body, want) {
 		t.Errorf("body = %#v, want %#v", got.body, want)
 	}
+	// The opaque work ID embeds a hand-out token. Neither the token nor the
+	// raw encoded ID may reach the wire (#1016).
+	if raw, err := json.Marshal(got.body); err != nil {
+		t.Fatalf("marshal captured body: %v", err)
+	} else if leaked := string(raw); strings.Contains(leaked, observationHandoutToken) || strings.Contains(leaked, obs.WorkItemID) {
+		t.Errorf("observation body leaked the opaque work ID or its hand-out token: %s", leaked)
+	}
 
 	workShapes := []struct {
 		name     string
@@ -126,17 +149,17 @@ func TestObservationContractGuard(t *testing.T) {
 		{
 			name:     "resolve-issue maps to implement",
 			mode:     "resolve-issue",
-			wantWork: map[string]any{"itemId": "opaque-work-1", "identity": "followup-pr/acme/widgets#7/item-7@1", "mode": "resolve-issue", "type": "implement"},
+			wantWork: map[string]any{"itemId": observationWorkRef, "identity": observationWorkRef, "mode": "resolve-issue", "type": "implement"},
 		},
 		{
 			name:     "fix-pr maps to followup-pr",
 			mode:     "fix-pr",
-			wantWork: map[string]any{"itemId": "opaque-work-1", "identity": "followup-pr/acme/widgets#7/item-7@1", "mode": "fix-pr", "type": "followup-pr"},
+			wantWork: map[string]any{"itemId": observationWorkRef, "identity": observationWorkRef, "mode": "fix-pr", "type": "followup-pr"},
 		},
 		{
 			name:     "unknown mode carries no type",
 			mode:     "rebase",
-			wantWork: map[string]any{"itemId": "opaque-work-1", "identity": "followup-pr/acme/widgets#7/item-7@1", "mode": "rebase"},
+			wantWork: map[string]any{"itemId": observationWorkRef, "identity": observationWorkRef, "mode": "rebase"},
 		},
 	}
 	for _, tc := range workShapes {
@@ -407,4 +430,155 @@ func TestAdapterReportExecutionDegradation(t *testing.T) {
 			t.Fatalf("forwarded observations = %+v, want none for an unaddressable observation", observing.observations)
 		}
 	})
+}
+
+// TestObservationWorkItemIDProjection fixes the bounded, credential-free
+// spelling the route receives as work.itemId (misospace/courier#1016): a
+// queue-backed follow-up and rebase drop the embedded hand-out token and any
+// over-length, issue work references the issue coordinates, an unaddressable
+// or pathologically long id falls back to a bounded digest, the value is
+// stable across re-encodes of one attempt, and it is distinct across PR-fix
+// generations.
+func TestObservationWorkItemIDProjection(t *testing.T) {
+	longToken := strings.Repeat("t", 400)
+	longRepo := strings.Repeat("o", 300) + "/r"
+
+	issueID := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}})
+	fix := func(gen int, token string) string {
+		return EncodeWorkID(Task{
+			Type:        "followup-pr",
+			PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
+			PRFixItem:   &PRFixItem{ID: "fix-a", Generation: gen, HandoutToken: token},
+		})
+	}
+
+	t.Run("queue-backed follow-up strips the token and bounds the id", func(t *testing.T) {
+		id := fix(3, longToken)
+		got := observationWorkItemID(id)
+		if want := "followup-pr/acme/widgets#42/fix-a@3"; got != want {
+			t.Fatalf("itemId = %q, want %q", got, want)
+		}
+		if got == "" || len(got) > maxObservationWorkItemID {
+			t.Fatalf("itemId length = %d, want 1..%d", len(got), maxObservationWorkItemID)
+		}
+		if strings.Contains(got, longToken) || strings.Contains(got, id) {
+			t.Fatalf("itemId %q leaked the token or the raw encoded id", got)
+		}
+	})
+
+	t.Run("rebase strips the token", func(t *testing.T) {
+		id := EncodeWorkID(Task{
+			Type:        "followup-pr",
+			PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
+			PRFixItem:   &PRFixItem{ID: "fix-1", Generation: 3, HandoutToken: longToken, FixType: "REBASE"},
+		})
+		got := observationWorkItemID(id)
+		if want := "followup-pr/acme/widgets#42/fix-1@3"; got != want {
+			t.Fatalf("itemId = %q, want %q", got, want)
+		}
+		if strings.Contains(got, longToken) || strings.Contains(got, id) {
+			t.Fatalf("itemId %q leaked the rebase token or the raw encoded id", got)
+		}
+	})
+
+	t.Run("issue work references the issue", func(t *testing.T) {
+		got := observationWorkItemID(issueID)
+		if want := "implement/acme/widgets#42"; got != want {
+			t.Fatalf("itemId = %q, want %q", got, want)
+		}
+		if len(got) > maxObservationWorkItemID {
+			t.Fatalf("itemId length = %d, want within %d", len(got), maxObservationWorkItemID)
+		}
+	})
+
+	t.Run("unaddressable id falls back to a bounded digest", func(t *testing.T) {
+		got := observationWorkItemID("opaque-work-1")
+		if !strings.HasPrefix(got, "dispatch:") {
+			t.Fatalf("itemId = %q, want a bounded digest reference", got)
+		}
+		if got == "" || len(got) > maxObservationWorkItemID {
+			t.Fatalf("itemId length = %d, want 1..%d", len(got), maxObservationWorkItemID)
+		}
+		if second := observationWorkItemID("opaque-work-1"); second != got {
+			t.Fatalf("digest not stable across restarts: %q vs %q", got, second)
+		}
+	})
+
+	t.Run("pathological repo length forces the digest", func(t *testing.T) {
+		id := EncodeWorkID(Task{
+			Type:        "followup-pr",
+			PullRequest: &PullRequest{Repo: longRepo, Number: 42},
+			PRFixItem:   &PRFixItem{ID: "fix-a", Generation: 1, HandoutToken: "tok"},
+		})
+		got := observationWorkItemID(id)
+		if !strings.HasPrefix(got, "dispatch:") {
+			t.Fatalf("itemId = %q, want a bounded digest for an over-long coordinate", got)
+		}
+		if len(got) > maxObservationWorkItemID {
+			t.Fatalf("itemId length = %d, want within %d", len(got), maxObservationWorkItemID)
+		}
+		if strings.Contains(got, "tok") {
+			t.Fatalf("itemId %q leaked the token", got)
+		}
+	})
+
+	t.Run("stable per attempt and distinct across generations", func(t *testing.T) {
+		id := fix(1, longToken)
+		if observationWorkItemID(id) != observationWorkItemID(fix(1, longToken)) {
+			t.Fatal("the same attempt must project to a stable itemId across re-encodes")
+		}
+		if observationWorkItemID(fix(1, longToken)) == observationWorkItemID(fix(2, longToken)) {
+			t.Fatal("distinct PR-fix generations must project to distinct itemIds")
+		}
+	})
+}
+
+// TestObservationBodyIsPrivateAndAttemptKeyed drives ReportExecution against a
+// capturing endpoint with a token-bearing queue-backed work ID. It fixes that
+// the wire body carries only the bounded projection (no token, no raw encoded
+// id) while the delivery identity stays keyed by the durable run UID, the
+// attempt identity settlement relies on, and not by the work id (#1016).
+func TestObservationBodyIsPrivateAndAttemptKeyed(t *testing.T) {
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewClient(server.URL, "worker", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	obs := testObservation()
+	obs.State = source.ExecutionRunning
+	rawWorkItemID := obs.WorkItemID
+	if err := client.ReportExecution(context.Background(), obs); err != nil {
+		t.Fatalf("ReportExecution() error = %v", err)
+	}
+
+	work, _ := body["work"].(map[string]any)
+	itemID, _ := work["itemId"].(string)
+	if itemID != observationWorkRef {
+		t.Fatalf("work.itemId = %q, want the bounded projection %q", itemID, observationWorkRef)
+	}
+	if len(itemID) > maxObservationWorkItemID {
+		t.Fatalf("work.itemId length = %d, want within %d", len(itemID), maxObservationWorkItemID)
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal body: %v", err)
+	}
+	if leaked := string(raw); strings.Contains(leaked, observationHandoutToken) || strings.Contains(leaked, rawWorkItemID) {
+		t.Errorf("observation body leaked the hand-out token or raw work id: %s", leaked)
+	}
+	// The delivery idempotency key stays keyed by the durable run UID and the
+	// state, the attempt identity. It is never keyed by the work id.
+	key, _ := body["idempotencyKey"].(string)
+	if want := "execution/run-uid-1/running/"; !strings.HasPrefix(key, want) {
+		t.Fatalf("idempotencyKey = %q, want prefix %q", key, want)
+	}
+	if obs.WorkItemID != rawWorkItemID {
+		t.Fatal("ReportExecution must not mutate the observation's work item ID")
+	}
 }
