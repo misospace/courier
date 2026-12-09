@@ -44,6 +44,7 @@ import (
 	couriergithub "github.com/misospace/courier/internal/github"
 	"github.com/misospace/courier/internal/litellm"
 	courierlog "github.com/misospace/courier/internal/log"
+	"github.com/misospace/courier/internal/operatorapi"
 	"github.com/misospace/courier/internal/readapi"
 	"github.com/misospace/courier/internal/skills"
 	"github.com/misospace/courier/internal/source"
@@ -149,6 +150,9 @@ func main() {
 	var readAPIBind string
 	var readAPITokenSecret string
 	var readAPITokenKey string
+	var operatorAPIBind string
+	var operatorAPITokenSecret string
+	var operatorAPITokenKey string
 	var contributeReadKeySecret string
 	var contributeReadKey string
 	var doneRetention time.Duration
@@ -274,6 +278,9 @@ func main() {
 	flag.StringVar(&readAPIBind, "readapi-bind", "", "Address the operator's own read-only HTTP API binds to in-process (for example :8084); it serves namespace-scoped projections of CoderRun and LaneProfile state behind a bearer token. Empty leaves the API off, and a non-empty value requires --readapi-token-secret.")
 	flag.StringVar(&readAPITokenSecret, "readapi-token-secret", "", "Name of the Secret in the operator namespace holding the read API bearer token; required with --readapi-bind.")
 	flag.StringVar(&readAPITokenKey, "readapi-token-key", "token", "Key within the read API token Secret.")
+	flag.StringVar(&operatorAPIBind, "operator-api-bind", "", "Address the operator's own semantic-action API binds to in-process (for example :8085); it serves authenticated POST /v1/runs/{name}/retry and POST /v1/runs/{name}/soft-stop that record the existing retry and soft-stop annotation ingress for one named CoderRun (#827). Empty leaves the API off, and a non-empty value requires --operator-api-token-secret.")
+	flag.StringVar(&operatorAPITokenSecret, "operator-api-token-secret", "", "Name of the Secret in the operator namespace holding the operator action API bearer token; required with --operator-api-bind.")
+	flag.StringVar(&operatorAPITokenKey, "operator-api-token-key", "token", "Key within the operator action API token Secret.")
 	flag.StringVar(&contributeReadKeySecret, "contribute-read-key-secret", "", "Name of the Secret in the operator namespace holding the contribution status-read bearer token (#819). The same admission listener answers GET /v1/contributions/<run> with it; the admission token never authenticates a read. Empty leaves status reads off.")
 	flag.StringVar(&contributeReadKey, "contribute-read-key", "token", "Key within the contribution read key Secret.")
 	flag.DurationVar(&doneRetention, "done-retention", 5*time.Minute, "How long a resolved Done CoderRun is kept before the retention reaper deletes it.")
@@ -688,6 +695,53 @@ func main() {
 			os.Exit(1)
 		}
 		setupLog.Info("read API enabled", "bind", readBind, "namespace", servedNamespace)
+	}
+
+	// Semantic operator actions (#827): authenticated POST endpoints that record
+	// the existing retry and soft-stop annotation ingress for one named CoderRun.
+	// Like the read API this is an in-process listener on the manager, so it runs
+	// under the operator's own ServiceAccount and writes only the annotation the
+	// kubectl path would set — never a generic patch/delete surface, and no new
+	// model-visible cluster credential. The controller stays the sole translator.
+	if bind := strings.TrimSpace(operatorAPIBind); bind != "" {
+		if operatorNamespace == "" {
+			setupLog.Error(fmt.Errorf("POD_NAMESPACE is empty"), "unable to configure the operator action API")
+			os.Exit(1)
+		}
+		servedNamespace, err := readAPINamespace(ownedRunNamespaces, operatorNamespace)
+		if err != nil {
+			setupLog.Error(err, "unable to configure the operator action API")
+			os.Exit(1)
+		}
+		if strings.TrimSpace(operatorAPITokenSecret) == "" {
+			setupLog.Error(fmt.Errorf("--operator-api-token-secret is required with --operator-api-bind"), "unable to configure the operator action API")
+			os.Exit(1)
+		}
+		token, err := loadBearerToken(startupCtx, mgr.GetAPIReader(), operatorNamespace, operatorAPITokenSecret, operatorAPITokenKey, "operator action API")
+		if err != nil {
+			setupLog.Error(err, "unable to configure the operator action API")
+			os.Exit(1)
+		}
+		server, err := operatorapi.New(operatorapi.Config{
+			Client:           mgr.GetClient(),
+			Reader:           mgr.GetAPIReader(),
+			Token:            token,
+			Bind:             bind,
+			DefaultNamespace: servedNamespace,
+			OwnedNamespaces:  ownedRunNamespaces,
+			Logger:           mgr.GetLogger(),
+		})
+		if err != nil {
+			setupLog.Error(err, "unable to configure the operator action API")
+			os.Exit(1)
+		}
+		if err := mgr.Add(server); err != nil {
+			setupLog.Error(err, "unable to add the operator action API server")
+			os.Exit(1)
+		}
+		setupLog.Info("operator action API enabled", "bind", bind, "namespace", servedNamespace)
+	} else if strings.TrimSpace(operatorAPITokenSecret) != "" {
+		setupLog.Info("operator action API disabled: --operator-api-bind is empty, action POSTs will be refused", "secret", strings.TrimSpace(operatorAPITokenSecret))
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
