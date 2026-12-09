@@ -322,6 +322,18 @@ secure:
       namespace: ""
       podSelector: {}
       port: 0
+  # -- Advisory independent completion check (#935) for prematurely stopped
+  # native coordinators. `mode` is off (the disabled baseline), observe (run
+  # the bounded decision-model check and record telemetry only), or act (also
+  # automate the single bounded continuation a continue verdict permits);
+  # observe and act require `model`, the identifier the deployment's model
+  # gateway serves the judge under, and a configured secure.modelGateway.url.
+  # The check is deployment configuration, never a lane role: it rides the
+  # same gateway as every other model call, and a half-configured block fails
+  # the render.
+  completionAdvisory:
+    mode: ""
+    model: ""
 
 # -- Optional Prometheus Operator ServiceMonitor for the controller's
 # metrics endpoint (port 8080). When enabled, renders a `<release>-metrics`
@@ -402,6 +414,26 @@ readAPI:
   # -- Port the read API listener binds to inside the manager container;
   #    the rendered Service routes port 80 to it.
   port: 8084
+
+operatorAPI:
+  # -- Authenticated semantic operator actions (issue #827). Disabled by
+  #    default. When enabled the manager serves POST /v1/runs/{name}/retry and
+  #    POST /v1/runs/{name}/soft-stop on its bind port and the chart renders the
+  #    ClusterIP Service frontends POST to. Each action records the existing
+  #    operator-owned retry / soft-stop annotation ingress for one named CoderRun
+  #    and returns the controller-owned state; there is no generic
+  #    patch/delete endpoint and no direct model-visible cluster credential —
+  #    the listener runs under the operator's own ServiceAccount. The bearer
+  #    token lives in a Secret you create in the release namespace; it is never
+  #    rendered into the pod spec or logged. Namespaces acted on follow the
+  #    ownership boundary; a request for a namespace outside it is refused.
+  enabled: false
+  # -- Name of the Secret (in the release namespace) whose "token" entry holds
+  #    the bearer token the operator action API requires. Required when enabled.
+  keySecret: ""
+  # -- Port the operator action API listener binds to inside the manager
+  #    container; the rendered Service routes port 80 to it.
+  port: 8085
 
 # -- Operator console (#821). Disabled by default: enabling it
 #    renders a second controller running the standalone courier-console

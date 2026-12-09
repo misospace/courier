@@ -25,6 +25,7 @@ import (
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/broker"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/extcap"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/skills"
 	"github.com/misospace/courier/internal/source"
@@ -207,7 +208,7 @@ type CoderRunReconciler struct {
 	// identity admits only while its posture is available; blocked and
 	// unknown fail closed, and already-admitted runs are never touched.
 	// Nil (the default) admits every identity.
-	ExternalCapacity CapacityPosturer
+	ExternalCapacity extcap.CapacityPosturer
 
 	// Now is the reconciler's time source, injectable so tests never sleep.
 	// Nil falls back to time.Now.
