@@ -23,10 +23,11 @@ import (
 //   - ShouldCompact fires only at a step boundary, before the next turn, when
 //     the transcript has reached the compact point or the next turn plus the
 //     output reservation would cross the effective limit.
-//   - PlanCompaction replaces the oldest non-protected turns with one digest
-//     and never digests the pinned brief, settled Decisions, OwnedFiles, or
-//     the most recent turn; when protected state cannot fit it fails closed
-//     rather than truncating mid-task.
+//   - PlanCompaction replaces the oldest non-protected turns with the digest
+//     and never digests the pinned brief or objective — which carries the
+//     settled Decisions and OwnedFiles — or the most recent turn; when
+//     protected state cannot fit it fails closed rather than truncating
+//     mid-task.
 //
 // The shared truth table in budget_test.go is the source of truth for those
 // choices. Wiring — the CRD field, the gateway probe, the session loop, and
@@ -168,14 +169,14 @@ func (b ContextBudget) FitsAfterCompaction(promptTokens int) bool {
 
 // CompactionInput is one step-boundary compaction decision over a transcript.
 // MessageTokens is the per-message prompt cost, oldest first; Protected marks
-// messages that must never be digested (the pinned brief/objective, settled
-// Decisions, OwnedFiles, and the most recent turn); DigestTokens is the
-// estimated cost of the single digest message that replaces the selected
-// span. FixedTokens is the cost of the request that accompanies every turn
-// but is never part of the transcript and never digestible — the serialized
-// tool declarations the gateway sends with each request — so Before, After,
-// and both acceptance conditions are measured against the full prompt the
-// provider will actually receive.
+// messages that must never be digested (the pinned brief/objective — which
+// carries the settled Decisions and OwnedFiles — and the most recent turn);
+// DigestTokens is the estimated cost of the digest messages that replace the
+// selected span. FixedTokens is the cost of the request that accompanies every
+// turn but is never part of the transcript and never digestible — the
+// serialized tool declarations the gateway sends with each request — so
+// Before, After, and both acceptance conditions are measured against the full
+// prompt the provider will actually receive.
 type CompactionInput struct {
 	MessageTokens []int
 	Protected     []bool
@@ -217,7 +218,7 @@ type CompactionPlan struct {
 	BudgetAfter    ContextBudget
 }
 
-// PlanCompaction selects the oldest non-protected turns to replace with one
+// PlanCompaction selects the oldest non-protected turns to replace with the
 // digest until the post-condition holds, and never digests a protected
 // message. A plan is accepted only when it both fits and actually reclaims
 // tokens (After < Before): a digest that costs as much as it replaces would
