@@ -132,6 +132,37 @@ func TestLoginAttemptTrackerSuccessResets(t *testing.T) {
 	}
 }
 
+// TestLoginAttemptTrackerExpiredWindowResetsOnNextFailure pins that a
+// window past its expiry is swept and reset, never incremented in place.
+// A window incremented past expiry would keep its old start, so denies
+// would never hold again: retryAfter would stay zero for every later
+// failure and the client could compare tokens without bound.
+func TestLoginAttemptTrackerExpiredWindowResetsOnNextFailure(t *testing.T) {
+	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	var tracker loginAttemptTracker
+	for i := 0; i < DefaultLoginFailureLimit; i++ {
+		tracker.recordFailure("10.0.0.1", start)
+	}
+	if tracker.retryAfter("10.0.0.1", start) == 0 {
+		t.Fatal("limit not reached")
+	}
+	at := start.Add(DefaultLoginFailureWindow)
+	if got := tracker.retryAfter("10.0.0.1", at); got != 0 {
+		t.Fatalf("at-expiry retryAfter = %v, want 0", got)
+	}
+	tracker.recordFailure("10.0.0.1", at)
+	if got := tracker.retryAfter("10.0.0.1", at); got != 0 {
+		t.Fatalf("post-expiry retryAfter = %v, want 0 (fresh window holds 1)", got)
+	}
+	for i := 0; i < DefaultLoginFailureLimit-1; i++ {
+		tracker.recordFailure("10.0.0.1", at)
+	}
+	if got := tracker.retryAfter("10.0.0.1", at); got != DefaultLoginFailureWindow {
+		t.Fatalf("fresh-limit retryAfter = %v, want %v (expired window reset, not inherited)",
+			got, DefaultLoginFailureWindow)
+	}
+}
+
 func TestFailedLoginBurstReturns429(t *testing.T) {
 	secrets := newTestSecrets(t)
 	server, _ := newThrottleTestServer(t, secrets, false)
