@@ -19,10 +19,12 @@ var ErrInvalid = errors.New("extcap: invalid provider observation")
 
 // ErrStaleObservation classifies a provider failure as a well-formed but too
 // old reading — the response parsed and carried a usable single result whose
-// backend sample timestamp exceeds the check's freshness bound. Registry maps
-// it to ReasonStale, the same reason an in-band observation ages out on
-// Courier's own clock, so a fresh sample from a stalled metrics pipeline fails
-// closed as stale rather than as a transport error (#982). Any provider may
+// own timestamp is older than the check's freshness bound, the shape of a
+// cached or replayed document. Registry maps it to ReasonStale, the same
+// reason an in-band observation ages out on Courier's own clock, so an aged
+// document fails closed as stale rather than as a transport error (#982). A
+// stalled backend pipeline is not this path: a provider reports it with no
+// usable result, which Registry maps to ReasonInvalid. Any provider may
 // return it; nothing about it is engine-specific.
 var ErrStaleObservation = errors.New("extcap: stale provider observation")
 
