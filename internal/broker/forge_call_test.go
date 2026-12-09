@@ -239,8 +239,8 @@ func (r *budgetProbeReader) WorkItem(ctx context.Context, repo, id string) (forg
 // the route hands its provider reads: it equals maxForgeCallReadBytes, so a
 // read accounting exactly the bound completes and one byte more crosses and
 // answers the same definite 413 as the response bound. This is what keeps a
-// listing's materialized value — and the encoder's copy of it — bounded by
-// the constant instead of the listing's length.
+// listing's materialized value — and the encoder's copy of it — within a
+// small multiple of the constant instead of the listing's length.
 func TestForgeCallBoundsAggregateProviderReadBytes(t *testing.T) {
 	cases := []struct {
 		name       string

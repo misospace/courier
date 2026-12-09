@@ -12,7 +12,7 @@ import (
 // same read outgrows the bound again, so the answer is definite and a caller
 // must never retry it. The budget carries no transient-availability marker,
 // so classification sees a verdict, not an unobserved world.
-var ErrReadTooLarge = errors.New("forge: read outgrew the response bound")
+var ErrReadTooLarge = errors.New("forge: read outgrew the aggregate read bound")
 
 // readBudget accumulates the response bytes of one logical read against the
 // bound its caller set. A budget is created per read, so one read's pages

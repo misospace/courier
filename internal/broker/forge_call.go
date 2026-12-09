@@ -20,10 +20,11 @@ const maxForgeCallResponseBytes = 4 << 20
 // read may hold across all of its pages. Twice the answer bound: provider
 // pages carry identity and URL metadata the mapped answer drops, so a listing
 // that answers within the response bound does not cross this one on metadata
-// alone, while a listing that does not answer holds a value — and therefore an
-// encoder's copy of it — bounded by this constant instead of the listing's
-// length. Crossing it mid-read answers the same definite 413 as the response
-// bound; a cancelled read still answers 503.
+// alone. The bound counts wire bytes, so a listing that does not answer holds
+// a value — and an encoder's copy of it — within a small multiple of this
+// constant rather than literally inside it, but never one that grows with the
+// listing's length. Crossing it mid-read answers the same definite 413 as the
+// response bound; a cancelled read still answers 503.
 const maxForgeCallReadBytes = 2 * maxForgeCallResponseBytes
 
 // ForgeReadBudget bounds the whole model-facing forge read route: one
@@ -251,8 +252,8 @@ func respondForgeRead(w http.ResponseWriter, value any, err error) {
 	}
 	// The encoder marshals the value once and writes it in a single call, so
 	// this buffer bounds the delivered answer but not the encoder's copy.
-	// The read bound the route sets caps the value itself, so on that route
-	// neither the value nor its copy scales with the listing.
+	// The read bound caps the wire bytes the value is decoded from, so on
+	// that route neither the value nor its copy scales with the listing.
 	body := &forgeResponseBuffer{remaining: maxForgeCallResponseBytes}
 	if err := json.NewEncoder(body).Encode(value); err != nil {
 		if errors.Is(err, errForgeResponseOversize) {
