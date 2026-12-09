@@ -3985,6 +3985,157 @@ func TestChartRendersConsoleContributeForm(t *testing.T) {
 	}
 }
 
+// TestChartRendersConsoleActionsControls covers the guarded retry/soft-stop
+// wiring (#828): operatorConsole.actions.url and tokenSecret inject
+// --actions-url and --actions-token-file and mount the Secret in token mode,
+// the actions URL additionally requires the manager to serve the operator
+// actions API (operatorAPI.enabled or raw --operator-api-bind/
+// --operator-api-token-secret), half a pair fails the render, header mode
+// fails because the controls need the session CSRF token, a raw arg wins over
+// the values-derived flag and counts toward the pair guard, and a values
+// override that omits the actions block renders an actions-free console.
+func TestChartRendersConsoleActionsControls(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	disabled := runHelm(t, chartDir, "template", "courier", ".")
+	for _, unwanted := range []string{"--actions-url", "--actions-token-file"} {
+		if strings.Contains(disabled, unwanted) {
+			t.Fatalf("default chart output unexpectedly contains %q", unwanted)
+		}
+	}
+
+	// The actions URL only makes sense when the manager serves the operator
+	// actions API, so every valid render enables operatorAPI in full.
+	operatorAPI := []string{
+		"--set", "operatorAPI.enabled=true",
+		"--set", "operatorAPI.keySecret=courier-operator-api-token",
+	}
+	configured := append([]string{
+		"--set", "operatorConsole.actions.url=http://courier-operator-api",
+		"--set", "operatorConsole.actions.tokenSecret=actions-token",
+	}, operatorAPI...)
+	enabled := runHelm(t, chartDir, operatorConsoleRenderArgs(configured...)...)
+	for _, want := range []string{
+		"--actions-url=http://courier-operator-api",
+		"--actions-token-file=/etc/courier/console/actions-token",
+		"mountPath: /etc/courier/console/actions-token",
+		"secretName: actions-token",
+	} {
+		if !strings.Contains(enabled, want) {
+			t.Fatalf("actions controls chart output is missing %q:\n%s", want, enabled)
+		}
+	}
+	if strings.Contains(enabled, "--contribute-url") {
+		t.Fatal("actions-only console unexpectedly rendered contribution configuration")
+	}
+
+	overridden := runHelm(t, chartDir, operatorConsoleRenderArgs(append(configured,
+		"--set-string", "controllers.console.containers.console.args[0]=--actions-url=http://operator-override")...)...)
+	if !strings.Contains(overridden, "--actions-url=http://operator-override") {
+		t.Fatal("console output is missing the operator-supplied actions URL")
+	}
+	if strings.Contains(overridden, "--actions-url=http://courier-operator-api") {
+		t.Fatal("operator-supplied actions URL did not override the values-derived flag")
+	}
+	if !strings.Contains(overridden, "--actions-token-file=/etc/courier/console/actions-token") {
+		t.Fatal("raw actions URL override dropped the values-derived token-file flag")
+	}
+
+	// A bare --actions-url whose value is the next argument is the spelling
+	// the binary's parser accepts, and it must count toward the pair guard.
+	bareWithValue := runHelm(t, chartDir, operatorConsoleRenderArgs(append(operatorAPI,
+		"--set", "operatorConsole.actions.tokenSecret=actions-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--actions-url",
+		"--set-string", "controllers.console.containers.console.args[1]=http://operator-override",
+	)...)...)
+	if !strings.Contains(bareWithValue, "--actions-token-file=/etc/courier/console/actions-token") {
+		t.Fatal("bare raw actions URL with a values token did not render the canonical token-file flag")
+	}
+
+	// A bare --actions-url consumes the next argument however it looks, exactly
+	// as courier-console's parser does: here the value is "-x". The pair must be
+	// seen as half-configured (URL with no token) and fail the render, rather
+	// than render a console that crash-loops on its own flag pair.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(operatorAPI,
+		"--set-string", "controllers.console.containers.console.args[0]=--actions-url",
+		"--set-string", "controllers.console.containers.console.args[1]=-x",
+	)...)...)
+	if err == nil || !strings.Contains(out, "must be set together") {
+		t.Fatalf("bare actions-url consuming a dash value error = %v, want effective-pair message:\n%s", err, out)
+	}
+
+	// A trailing bare --actions-url is a flag courier-console exits on at
+	// startup, so the render fails with the parser-exit guard.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(operatorAPI,
+		"--set-string", "controllers.console.containers.console.args[0]=--actions-url",
+	)...)...)
+	if err == nil || !strings.Contains(out, "end on a bare flag") {
+		t.Fatalf("trailing bare actions-url render error = %v, want parser-exit guard:\n%s", err, out)
+	}
+
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(operatorAPI,
+		"--set", "operatorConsole.actions.url=http://courier-operator-api",
+	)...)...)
+	if err == nil {
+		t.Fatalf("expected helm template to fail without operatorConsole.actions.tokenSecret, but it succeeded:\n%s", out)
+	}
+	for _, want := range []string{"operatorConsole.actions.url", "operatorConsole.actions.tokenSecret", "raw --actions-url"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("actions pair guard message is missing %q:\n%s", want, out)
+		}
+	}
+
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(operatorAPI,
+		"--set", "operatorConsole.actions.tokenSecret=actions-token",
+	)...)...)
+	if err == nil || !strings.Contains(out, "must be set together") {
+		t.Fatalf("tokenSecret-without-url render error = %v, want the effective-pair message:\n%s", err, out)
+	}
+
+	// Half a pair with only a raw URL is refused the same way.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(operatorAPI,
+		"--set-string", "controllers.console.containers.console.args[0]=--actions-url=http://operator-override",
+	)...)...)
+	if err == nil || !strings.Contains(out, "must be set together") || !strings.Contains(out, "raw --actions-url") {
+		t.Fatalf("raw URL without effective token error = %v, want effective-pair message:\n%s", err, out)
+	}
+
+	// Header mode has no session CSRF token, so the controls are refused.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(operatorAPI,
+		"--set", "operatorConsole.actions.url=http://courier-operator-api",
+		"--set", "operatorConsole.actions.tokenSecret=actions-token",
+		"--set", "operatorConsole.auth.mode=header",
+		"--set", "operatorConsole.auth.trustedHeader=X-Operator",
+		"--set-json", `operatorConsole.auth.headerAllowedPeers=[{"podSelector":{"app":"proxy"}}]`,
+	)...)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.actions requires token mode") {
+		t.Fatalf("header-mode actions render error = %v, want token-mode message:\n%s", err, out)
+	}
+
+	// A actions URL with no manager serving the operator actions API is a
+	// dangling reference and fails the render.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.actions.url=http://courier-operator-api",
+		"--set", "operatorConsole.actions.tokenSecret=actions-token",
+	)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.actions.url requires the manager to serve the operator actions API") {
+		t.Fatalf("actions-url-without-operatorAPI render error = %v, want manager-serves message:\n%s", err, out)
+	}
+
+	// A values override that omits the actions block entirely must render an
+	// actions-free console, not an opaque template error.
+	plain := runHelm(t, chartDir, operatorConsoleRenderArgs()...)
+	if strings.Contains(plain, "--actions-url") || strings.Contains(plain, "actions-token") {
+		t.Fatal("console without the actions block unexpectedly rendered actions configuration")
+	}
+}
+
 // TestChartOperatorConsoleContributeStatus covers the contribution status
 // wiring: operatorConsole.contributeStatus.url and tokenSecret inject
 // --contribute-status-url and --contribute-status-token-file and mount the

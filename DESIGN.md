@@ -3424,10 +3424,41 @@ session key: rotating that key discards an unsettled attempt. The console
 claims "nothing was admitted" only for failures proven to precede sending the
 request (DNS or dial phase); timeouts and server errors stay "may have been
 admitted".
+The console also carries guarded retry and soft-stop controls for one named run
+(#828), a second mutating, credentialed outbound-HTTP surface. It posts to the
+operator's semantic action API (`operatorConsole.actions.url`, a file-mounted
+`--actions-token-file` bearer token that is a credential separate from the read
+API token) over two constant paths composed only from a validated run name:
+`/v1/runs/{name}/retry` and `/v1/runs/{name}/soft-stop`. The console reimplements
+no retry or stop lifecycle: the operator action API stays the sole authority on
+eligibility, idempotency, source fencing, and supersession, and returns the
+controller-owned record. The controls are offered only in token mode, where a
+session CSRF token exists, and every submit verifies it. Each control is a
+two-step flow: a GET confirmation page re-reads the run and shows its namespace,
+phase, and identity, and only then presents a POST that records the request. The
+namespace reaches the action API only from a fresh server-side read of the run,
+never from the browser, so a crafted form cannot aim at another namespace. Each
+confirmation mints one opaque request id and embeds it in the form; a double
+submit replays it (an idempotent `already-requested`) and a fresh confirmation
+mints a new one, while the action API's own request-id keying is what keeps the
+durable intent. The console never pre-rejects a submitted action on its local
+phase gate — it surfaces whatever the action API answers: `requested`,
+`already-requested`, `superseding`, or `refused` with a bounded reason — and never
+claims the retry requeued a run or the stop happened. A reply the console cannot
+read as one of those (a refused credential, a namespace outside the operator, a
+missing run, a rate limit, an unreachable or failed action API) renders its own
+message, and an action API that does not answer reads as unknown with an
+idempotent-retry note. The actions pair is validated fail-closed at startup (half
+a pair is a construction error), and the chart refuses the pair in header mode and
+when the manager serves no operator action API. The console never edits a run
+object or offers a generic write: a control records a request through the same
+operator-owned annotation ingress the kubectl path uses.
 
 The console decodes each projection into its own view types rather than
 importing `internal/readapi` — production code never imports that package;
-only tests pin the mirrored path and kind constants against it — so the
+only tests pin the mirrored path and kind constants against it, and the action
+client likewise pins its composed paths and result words against
+`internal/operatorapi` only in tests — so the
 no-external-dependencies boundary holds and a projected field reaches a browser
 only through that decode. The read API
 bearer token (`operatorConsole.readAPITokenSecret`, mounted as a file and
@@ -3437,9 +3468,9 @@ that it is not configured rather than sending an unauthenticated projection
 request. The list paths are constant allowlist entries and only the run-list
 query string varies; the run-detail path is composed only after the requested
 name passes DNS-subdomain validation, so no browser-controlled value can
-redirect a request to another path or host. Secrets, including the contribution
-and read API tokens, travel as file paths read from mounted Secrets, never
-environment values.
+redirect a request to another path or host. Secrets, including the contribution,
+actions, and read API tokens, travel as file paths read from mounted Secrets,
+never environment values.
 
 One authorization model: every authenticated identity is an operator, and
 `IsOperator` in `internal/console/auth.go` is the single seam where a

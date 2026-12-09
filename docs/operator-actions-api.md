@@ -100,8 +100,9 @@ never reports progress the harness has not made.
 
 - **Bearer only.** The API authenticates with an `Authorization: bearer`
   header. There are no cookies, so a cross-site request carries no credentials
-  and cannot act as the operator. A cookie-based frontend added later must add
-  its own CSRF protection.
+  and cannot act as the operator. A cookie-based frontend adds its own CSRF
+  protection: the [operator console](./operator-console.md) does, as the
+  guarded retry and soft-stop controls.
 - **Rate limit.** A fixed budget of concurrent actions sheds in-flight overload
   with an immediate `503`, and a per-listener token bucket bounds the action
   rate with a `429` — the concurrency budget alone would let serial requests

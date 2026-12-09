@@ -20,6 +20,13 @@
     <div><dt>Restarts</dt><dd>{{.Run.Restarts}}</dd></div>
   </dl>
 </header>
+{{if .ActionsEnabled}}
+<section class="actions"><h2>Run actions</h2>
+  <p class="actions-buttons">{{if .CanRetry}}<a class="action-button" href="/runs/{{.Run.Name}}/retry">Request retry</a>{{end}}{{if .CanSoftStop}}<a class="action-button" href="/runs/{{.Run.Name}}/soft-stop">Request soft-stop</a>{{end}}</p>
+  {{if not (or .CanRetry .CanSoftStop)}}<p class="state-note">No guarded action applies to a run in phase {{if .Run.Phase}}{{.Run.Phase}}{{else}}an unreported phase{{end}}.</p>{{end}}
+  <p class="state-note">Each control records a request through the operator's semantic action API. The console never edits a run directly; the operator decides whether a request is honored and returns the authoritative answer.</p>
+</section>
+{{end}}
 <section><h2>Heartbeat</h2><dl class="detail-grid"><div><dt>Recorded</dt><dd>{{if .Run.Heartbeat.HasHeartbeat}}yes{{else}}no{{end}}</dd></div><div><dt>At</dt><dd>{{if .Run.Heartbeat.LastHeartbeatAt}}{{.Run.Heartbeat.LastHeartbeatAt}}{{else}}<span class="muted">—</span>{{end}}</dd></div><div><dt>Freshness</dt><dd>{{.Run.Heartbeat.Freshness}}</dd></div></dl></section>
 <section><h2>Admission</h2><dl class="detail-grid"><div><dt>Admitted at</dt><dd>{{if .Run.Admission.AdmittedAt}}{{.Run.Admission.AdmittedAt}}{{else}}<span class="muted">—</span>{{end}}</dd></div><div><dt>Disagreement</dt><dd>{{if .Run.Admission.Disagreement}}yes{{else}}no{{end}}</dd></div></dl>{{if .Run.Admission.Disagreement}}<p class="state state-warn">{{.Run.Admission.Note}}</p>{{end}}</section>
 <section><h2>Checkpoint</h2>{{if .Run.Checkpoint.Present}}<p>Recorded; {{.Run.Checkpoint.BriefCount}} completed briefs.</p>{{else}}<p class="muted">Not recorded.</p>{{end}}</section>

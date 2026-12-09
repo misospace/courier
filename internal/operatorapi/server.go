@@ -63,6 +63,11 @@ const (
 	maxReasonRunes = 280
 	maxActorRunes  = 128
 
+	// MaxReasonRunes is the exported form of the reason bound, so a cookie
+	// frontend (the operator console) can refuse an over-long note locally
+	// rather than send a request this server answers with a 400.
+	MaxReasonRunes = maxReasonRunes
+
 	// maxConcurrentActions caps in-flight cluster round trips. A saturated
 	// budget sheds work with an immediate 503 rather than queueing unbounded
 	// writers behind a busy API server, matching the read API's read budget.

@@ -813,6 +813,14 @@ the pair guard below rather than an opaque template error. */}}
 {{- $effectiveContributeStatusTokenFilePath := "" }}
 {{- $effectiveContributeStatusToken := not (empty $consoleContributeStatusValues.tokenSecret) }}
 {{- $hasConsoleReadAPITokenFile := false }}
+{{- /* default dict keeps a values override that omits the actions block an
+empty map instead of nil, so field access fails closed through the pair guards
+below rather than an opaque template error. */}}
+{{- $consoleActionsValues := $operatorConsole.actions | default (dict) }}
+{{- $effectiveActionsURL := $consoleActionsValues.url }}
+{{- $hasConsoleActionsURL := false }}
+{{- $hasConsoleActionsTokenFile := false }}
+{{- $effectiveActionsToken := not (empty $consoleActionsValues.tokenSecret) }}
 {{- $hasConsoleBind := false }}
 {{- $hasConsoleCookieSecure := false }}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
@@ -882,6 +890,18 @@ own parser also accepts, so the pair guard below sees what it will run. */}}
 {{- if hasPrefix "--bind=" $arg }}{{- $hasConsoleBind = true }}{{- end }}
 {{- if hasPrefix "--cookie-secure=" $arg }}{{- $hasConsoleCookieSecure = true }}{{- end }}
 {{- end }}
+{{- /* The actions pair is detected with courier.scanGoFlags, like the status
+pair: a bare --actions-url or --actions-token-file takes the next argument
+whatever it looks late, exactly as courier-console's parser does, so the pair
+and surface guards below see what the binary runs and a scan it would exit on
+fails the render instead of crash-looping a console. */}}
+{{- $actionsArgScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $consoleArgs "boolFlags" $consoleBoolFlags "watch" (list "actions-url" "actions-token-file") "out" $actionsArgScan) }}
+{{- if get $actionsArgScan "broken" }}
+{{- fail "controllers.console.containers.console.args end on a bare flag or carry a malformed flag or -h/--help: courier-console exits at startup" }}
+{{- end }}
+{{- if hasKey $actionsArgScan "actions-url" }}{{- $hasConsoleActionsURL = true }}{{- $effectiveActionsURL = get $actionsArgScan "actions-url" }}{{- end }}
+{{- if hasKey $actionsArgScan "actions-token-file" }}{{- $hasConsoleActionsTokenFile = true }}{{- $effectiveActionsToken = true }}{{- end }}
 {{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") }}
 {{- fail (printf "operator console auth mode %q must be token or header (operatorConsole.auth.mode or a raw --auth-mode override)" $effectiveMode) }}
 {{- end }}
@@ -932,6 +952,34 @@ instead of crash-looping the console. */}}
 {{- end }}
 {{- if and $consoleContributeValues.url (not $hasConsoleContributeURL) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-url=%s" $consoleContributeValues.url) }}{{- end }}
 {{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $consoleArgs = append $consoleArgs "--contribute-token-file=/etc/courier/console/contribute-token" }}{{- end }}
+{{- /* The effective actions pair mirrors the binary's own startup rule: values
+and raw args both count, and half a pair fails the render instead of
+crash-looping the console. The controls need token mode like the contribution
+form, because only a token-mode session carries the CSRF token a guarded action
+verifies. And a actions URL only makes sense when the manager serves the
+operator actions API: operatorAPI.enabled (with its keySecret) or raw
+--operator-api-bind and --operator-api-token-secret manager args, read from the
+manager args the flags would actually run. */}}
+{{- if ne (empty $effectiveActionsURL) (empty $effectiveActionsToken) }}
+{{- fail "operatorConsole.actions.url and operatorConsole.actions.tokenSecret must be set together (a raw --actions-url or --actions-token-file arg counts)" }}
+{{- end }}
+{{- $effectiveActions := and (not (empty $effectiveActionsURL)) $effectiveActionsToken }}
+{{- if and $effectiveActions (eq $effectiveMode "header") }}
+{{- fail "operatorConsole.actions requires token mode (operatorConsole.auth.mode)" }}
+{{- end }}
+{{- $managerServesOperatorActions := false }}
+{{- $hasOperatorAPIBindArg := false }}
+{{- $hasOperatorAPITokenSecretArg := false }}
+{{- range $arg := $args }}
+{{- if hasPrefix "--operator-api-bind=" $arg }}{{- $hasOperatorAPIBindArg = true }}{{- end }}
+{{- if hasPrefix "--operator-api-token-secret=" $arg }}{{- $hasOperatorAPITokenSecretArg = true }}{{- end }}
+{{- end }}
+{{- $managerServesOperatorActions = and $hasOperatorAPIBindArg $hasOperatorAPITokenSecretArg }}
+{{- if and (not (empty $effectiveActionsURL)) (not $managerServesOperatorActions) }}
+{{- fail "operatorConsole.actions.url requires the manager to serve the operator actions API (operatorAPI.enabled with operatorAPI.keySecret, or raw --operator-api-bind and --operator-api-token-secret manager args): the semantic retry and soft-stop actions are served only by an operator action API started with a bind and its token Secret" }}
+{{- end }}
+{{- if and $consoleActionsValues.url (not $hasConsoleActionsURL) }}{{- $consoleArgs = append $consoleArgs (printf "--actions-url=%s" $consoleActionsValues.url) }}{{- end }}
+{{- if and $consoleActionsValues.tokenSecret (not $hasConsoleActionsTokenFile) }}{{- $consoleArgs = append $consoleArgs "--actions-token-file=/etc/courier/console/actions-token" }}{{- end }}
 {{- /* The effective contribution-status pair mirrors the binary's own startup
 rule: values and raw args both count, and half a pair fails the render
 instead of crash-looping the console. */}}
@@ -980,6 +1028,7 @@ Secure-cookie setting without reading defaults. */}}
 {{- if eq $effectiveMode "token" }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if $operatorConsole.readAPITokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if and $effectiveContribute (eq $effectiveMode "token") $consoleContributeValues.tokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
+{{- if and $effectiveActions (eq $effectiveMode "token") $consoleActionsValues.tokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if $consoleContributeStatusValues.tokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if $needsConsolePersistence }}
 {{- $persistence := deepCopy (.Values.persistence | default dict) }}
@@ -988,7 +1037,14 @@ Secure-cookie setting without reading defaults. */}}
   "type" "secret"
   "name" $consoleContributeValues.tokenSecret
   "items" (list (dict "key" $consoleContributeValues.tokenSecretKey "path" "contribute-token"))
-  "advancedMounts" (dict "console" (dict "console" (list (dict "path" "/etc/courier/console/contribute-token" "subPath" "contribute-token" "readOnly" true))))) }}
+   "advancedMounts" (dict "console" (dict "console" (list (dict "path" "/etc/courier/console/contribute-token" "subPath" "contribute-token" "readOnly" true))))) }}
+{{- end }}
+{{- if and $effectiveActions (eq $effectiveMode "token") $consoleActionsValues.tokenSecret }}
+{{- $_ := set $persistence "console-actions-token" (dict
+  "type" "secret"
+  "name" $consoleActionsValues.tokenSecret
+  "items" (list (dict "key" ($consoleActionsValues.tokenSecretKey | default "token") "path" "actions-token"))
+  "advancedMounts" (dict "console" (dict "console" (list (dict "path" "/etc/courier/console/actions-token" "subPath" "actions-token" "readOnly" true))))) }}
 {{- end }}
 {{- if eq $effectiveMode "token" }}
 {{- $_ := set $persistence "console-session-key" (dict

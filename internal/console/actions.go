@@ -1,0 +1,274 @@
+package console
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// The operator actions client talks to the operator's semantic-action API
+// (#827): POST /v1/runs/{name}/retry and POST /v1/runs/{name}/soft-stop. The
+// console is a thin, authenticated frontend for those two operations — it
+// records the request through the same operator-owned annotation ingress the
+// kubectl path uses and reports the controller-owned state the API returns. It
+// reimplements no retry or stop lifecycle and exposes no generic write.
+//
+// These path and result constants are the wire contract the console and the
+// operator action API agree on. The console imports only the standard library,
+// so it never links the operatorapi package; a test pins these against that
+// package's constants so a rename cannot silently mis-route a console action.
+const (
+	actionRetryPathPrefix    = "/v1/runs/"
+	actionRetryPathSuffix    = "/retry"
+	actionSoftStopPathSuffix = "/soft-stop"
+
+	resultRequested        = "requested"
+	resultAlreadyRequested = "already-requested"
+	resultSuperseding      = "superseding"
+	resultRefused          = "refused"
+
+	// maxActionResponse bounds how much of an action response the console
+	// decodes. The action API answers with one small object; the cap is a
+	// defensive ceiling so a confused or hostile upstream never makes the
+	// console buffer an unbounded body.
+	maxActionResponse = 64 * 1024
+
+	// actionReasonRunes mirrors the action API's reason bound (maxReasonRunes):
+	// the console refuses an over-long note locally rather than send a request
+	// the API answers with a 400.
+	actionReasonRunes = 280
+
+	defaultActionsTimeout = 10 * time.Second
+)
+
+// actionKind is the console's classification of one action round trip. The
+// handler maps each kind to one operator-facing state; callers branch on the
+// kind, never on prose.
+type actionKind int
+
+const (
+	actionRequested        actionKind = iota // 202 requested
+	actionAlreadyRequested                   // 200 already-requested (idempotent replay)
+	actionSuperseding                        // 202 superseding an outstanding request
+	actionRefused                            // 409 authoritative refusal (eligibility or race)
+	actionUnauthorized                       // 401 the console's actions credential was refused
+	actionNamespaceDenied                    // 403 the run's namespace is outside this operator
+	actionNotFound                           // 404 no such run
+	actionRateLimited                        // 429 shed before any cluster contact; nothing recorded
+	actionAPIMismatch                        // unexpected 4xx: URL is not the expected actions API
+	actionUnavailable                        // provably not reached, or shed/busy: nothing recorded
+	actionUncertain                          // mid-flight failure: may or may not have been recorded
+)
+
+// actionOutcome is one decoded action round trip, shaped for the handler. It
+// carries the controller-owned state the action API reported — never a claim
+// the retry requeued or the stop happened.
+type actionOutcome struct {
+	kind    actionKind
+	result  string // raw result word when the API named one
+	phase   string // phase the action API observed
+	reason  string // authoritative refusal reason word
+	Retry   *retryStateView
+	Control *controlStateView
+}
+
+type retryStateView struct {
+	State  string
+	Reason string
+}
+
+type controlStateView struct {
+	Requested    bool
+	Acknowledged bool
+}
+
+// actionRequestBody is the JSON body the console sends. It mirrors the action
+// API's actionRequest; only requestId, namespace, reason, and actor exist there.
+type actionRequestBody struct {
+	Namespace string `json:"namespace,omitempty"`
+	RequestID string `json:"requestId"`
+	Reason    string `json:"reason,omitempty"`
+	Actor     string `json:"actor,omitempty"`
+}
+
+// actionResponse mirrors the action API's ActionResult. Unknown fields are
+// ignored so the API can grow a field without breaking the console; a decoded
+// field must match the wire name exactly.
+type actionResponse struct {
+	Action    string `json:"action"`
+	Namespace string `json:"namespace"`
+	Run       string `json:"run"`
+	RequestID string `json:"requestId"`
+	Phase     string `json:"phase"`
+	Result    string `json:"result"`
+	Reason    string `json:"reason,omitempty"`
+	Retry     *struct {
+		State  string `json:"state"`
+		Reason string `json:"reason,omitempty"`
+	} `json:"retry,omitempty"`
+	Control *struct {
+		Requested    bool `json:"requested"`
+		Acknowledged bool `json:"acknowledged"`
+	} `json:"control,omitempty"`
+}
+
+// httpActionsClient posts semantic actions to the operator actions API.
+type httpActionsClient struct {
+	baseURL string
+	token   []byte
+	client  *http.Client
+}
+
+func newHTTPActionsClient(base string, token []byte, timeout time.Duration) (*httpActionsClient, error) {
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(base, "#") {
+		return nil, errors.New("console: invalid operator actions API URL")
+	}
+	if timeout <= 0 {
+		timeout = defaultActionsTimeout
+	}
+	return &httpActionsClient{
+		baseURL: strings.TrimRight(base, "/"),
+		token:   append([]byte(nil), token...),
+		client: &http.Client{
+			Timeout: timeout,
+			// The actions API never redirects: a 3xx is a misconfiguration,
+			// so none is followed and the actions bearer never rides to a
+			// rewriting proxy or hijacked subdomain.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}, nil
+}
+
+// post records one action and returns the authoritative outcome. The path is
+// composed only from a validated run name and a constant suffix, so a hostile
+// name can never steer the request to another path or host.
+func (c *httpActionsClient) post(ctx context.Context, suffix, name string, body actionRequestBody) actionOutcome {
+	// Defense in depth: compose the path only from a validated run name, so no
+	// caller can steer the request to another path or host even if an upstream
+	// gate is ever relaxed.
+	if !validRunName(name) {
+		return actionOutcome{kind: actionNotFound}
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return actionOutcome{kind: actionUncertain}
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, c.client.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, c.baseURL+actionRetryPathPrefix+name+suffix, bytes.NewReader(payload))
+	if err != nil {
+		return actionOutcome{kind: actionUncertain}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+string(c.token))
+	resp, err := c.client.Do(req)
+	if err != nil {
+		if provablyUnreached(err) {
+			return actionOutcome{kind: actionUnavailable}
+		}
+		return actionOutcome{kind: actionUncertain}
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxActionResponse))
+	return classifyActionResponse(resp.StatusCode, data)
+}
+
+// classifyActionResponse maps an action API reply to an outcome. A 2xx or 409
+// decodes the ActionResult to report the controller-owned state; a 409 always
+// carries result=refused with a bounded reason. A raw cluster error body never
+// reaches the browser: non-ActionResult replies are classified by status alone.
+func classifyActionResponse(status int, body []byte) actionOutcome {
+	var resp actionResponse
+	// The body is decoded best-effort: a 2xx or 409 carries an ActionResult the
+	// console reports; a body that does not decode leaves the fields zero,
+	// which the switches below still classify honestly by status.
+	_ = json.Unmarshal(body, &resp)
+	switch {
+	case status == http.StatusAccepted, status == http.StatusOK:
+		switch resp.Result {
+		case resultAlreadyRequested:
+			return projectActionOutcome(actionAlreadyRequested, &resp)
+		case resultSuperseding:
+			return projectActionOutcome(actionSuperseding, &resp)
+		case resultRequested:
+			return projectActionOutcome(actionRequested, &resp)
+		default:
+			// A 2xx whose result the console does not recognize is an
+			// unexpected answer, not a success it can name.
+			return actionOutcome{kind: actionAPIMismatch}
+		}
+	case status == http.StatusConflict:
+		// Every 409 from the action API is an authoritative refusal: an
+		// eligibility refusal or a lost optimistic-concurrency race, both
+		// result=refused with a bounded reason.
+		return projectActionOutcome(actionRefused, &resp)
+	case status == http.StatusUnauthorized:
+		return actionOutcome{kind: actionUnauthorized}
+	case status == http.StatusForbidden:
+		return actionOutcome{kind: actionNamespaceDenied}
+	case status == http.StatusNotFound:
+		return actionOutcome{kind: actionNotFound}
+	case status == http.StatusTooManyRequests:
+		return actionOutcome{kind: actionRateLimited}
+	case status == http.StatusServiceUnavailable:
+		// A 503 sheds at the concurrency budget (before any cluster contact)
+		// or reports a cluster round-trip deadline. The console cannot tell
+		// which, and an idempotent retry of the same request id is safe either
+		// way, so it stays honest about the uncertainty.
+		return actionOutcome{kind: actionUncertain}
+	case status >= 400 && status < 500:
+		// A 400/415/413 to the console's own well-formed request means the
+		// configured URL is not the operator actions API it expects.
+		return actionOutcome{kind: actionAPIMismatch}
+	default:
+		// 5xx and anything else: the request may or may not have been recorded.
+		return actionOutcome{kind: actionUncertain}
+	}
+}
+
+func projectActionOutcome(kind actionKind, resp *actionResponse) actionOutcome {
+	out := actionOutcome{kind: kind, result: resp.Result, phase: resp.Phase, reason: resp.Reason}
+	if resp.Retry != nil {
+		out.Retry = &retryStateView{State: resp.Retry.State, Reason: resp.Retry.Reason}
+	}
+	if resp.Control != nil {
+		out.Control = &controlStateView{Requested: resp.Control.Requested, Acknowledged: resp.Control.Acknowledged}
+	}
+	return out
+}
+
+// mintActionRequestID mints a fresh, opaque request id. The action API keys
+// idempotency on this value, so one rendered confirm form carries one id that
+// a double-submit replays (idempotent) while a fresh page render mints a new
+// one (a genuine re-request).
+func mintActionRequestID() (string, error) {
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	return "console-" + hex.EncodeToString(nonce), nil
+}
+
+// validActionRequestID reports whether a request id is one the console minted.
+// The console mints the id and embeds it in the form; a tampered value is
+// replaced with a fresh one rather than forwarded, so the action API never
+// sees an oversized or hostile id from a browser.
+func validActionRequestID(id string) bool {
+	const prefix = "console-"
+	if len(id) != len(prefix)+16 || !strings.HasPrefix(id, prefix) {
+		return false
+	}
+	_, err := hex.DecodeString(id[len(prefix):])
+	return err == nil
+}

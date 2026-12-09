@@ -28,6 +28,9 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data.Run = result
+	data.ActionsEnabled = s.actionsConfigured()
+	data.CanRetry = data.ActionsEnabled && actionEligible(actionRetry, result.Phase)
+	data.CanSoftStop = data.ActionsEnabled && actionEligible(actionSoftStop, result.Phase)
 	s.render(w, http.StatusOK, "run", data)
 }
 

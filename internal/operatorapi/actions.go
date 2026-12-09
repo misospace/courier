@@ -28,6 +28,17 @@ const (
 	resultRefused          = "refused"
 )
 
+// Exported aliases for the closed `result` vocabulary. A frontend that
+// branches on the result in another package (the operator console) imports
+// none of this package's logic but pins these exact wire words against its own,
+// so a rename here cannot silently turn a consumed result into an unknown.
+const (
+	ResultRequested        = resultRequested
+	ResultAlreadyRequested = resultAlreadyRequested
+	ResultSuperseding      = resultSuperseding
+	ResultRefused          = resultRefused
+)
+
 // The action verbs, reported in the response's `action` field and the audit log.
 const (
 	actionRetry    = "retry"
