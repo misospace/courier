@@ -2,8 +2,12 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +17,7 @@ import (
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/source"
+	"github.com/misospace/courier/internal/source/dispatch"
 )
 
 // observationBase is a plain source adapter with no optional capabilities.
@@ -359,6 +364,96 @@ func TestRestartExecutionObservationRepublishes(t *testing.T) {
 	}
 	if adapter.observations[1].State != source.ExecutionRunning {
 		t.Fatalf("re-published state = %q, want running", adapter.observations[1].State)
+	}
+}
+
+// TestRetainedRunReObservationRepublishesBoundedCredentialFreeWorkRef pins that
+// a retained run whose spec holds the raw token-bearing work ID is re-observed
+// after a process restart and every wire body carries the same bounded,
+// credential-free work reference — never the hand-out token or the raw ID.
+func TestRetainedRunReObservationRepublishesBoundedCredentialFreeWorkRef(t *testing.T) {
+	var captured []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/agent-work/observations" {
+			t.Errorf("unexpected Dispatch request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode observation body: %v", err)
+		}
+		captured = append(captured, body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client, err := dispatch.NewClient(server.URL, "courier-test", "dispatch-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := dispatch.NewAdapter(client)
+
+	rawWorkID := dispatch.EncodeWorkID(dispatch.Task{
+		Type:        "followup-pr",
+		PullRequest: &dispatch.PullRequest{Repo: "acme/widgets", Number: 42},
+		PRFixItem:   &dispatch.PRFixItem{ID: "item-7", Generation: 1, HandoutToken: "handout-secret-never-send"},
+	})
+	run := observationRun("run1", "default", courierv1alpha1.PhaseRunning)
+	run.Spec.Source = "dispatch"
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Spec.WorkItemID = rawWorkID
+
+	ctx := context.Background()
+	first := observationReconciler(map[string]source.Adapter{"dispatch": adapter})
+	first.publishExecutionObservation(ctx, run)
+
+	restarted := observationReconciler(map[string]source.Adapter{"dispatch": adapter})
+	restarted.publishExecutionObservation(ctx, run)
+
+	if len(captured) != 2 {
+		t.Fatalf("captured observation bodies = %d, want 2", len(captured))
+	}
+
+	const wantRef = "followup-pr/acme/widgets#42/item-7@1"
+	for i, body := range captured {
+		work, _ := body["work"].(map[string]any)
+		if work == nil {
+			t.Fatalf("body %d has no work object: %#v", i, body)
+		}
+		if got := work["itemId"]; got != wantRef {
+			t.Errorf("body %d work.itemId = %v, want %q", i, got, wantRef)
+		}
+		if got := work["identity"]; got != wantRef {
+			t.Errorf("body %d work.identity = %v, want %q", i, got, wantRef)
+		}
+		if got := work["type"]; got != "followup-pr" {
+			t.Errorf("body %d work.type = %v, want followup-pr", i, got)
+		}
+		key, _ := body["idempotencyKey"].(string)
+		if !strings.HasPrefix(key, "execution/uid-run1/running/") {
+			t.Errorf("body %d idempotencyKey = %q, want prefix execution/uid-run1/running/", i, key)
+		}
+		wire, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body %d: %v", i, err)
+		}
+		if strings.Contains(string(wire), "handout-secret-never-send") {
+			t.Errorf("body %d leaked the hand-out token", i)
+		}
+		if strings.Contains(string(wire), rawWorkID) {
+			t.Errorf("body %d leaked the raw encoded work ID", i)
+		}
+	}
+
+	firstWork, _ := captured[0]["work"].(map[string]any)
+	secondWork, _ := captured[1]["work"].(map[string]any)
+	if firstWork == nil || secondWork == nil {
+		t.Fatal("captured bodies missing their work objects")
+	}
+	if firstWork["itemId"] != secondWork["itemId"] {
+		t.Errorf("itemId across the restart = %v vs %v, want equal",
+			firstWork["itemId"], secondWork["itemId"])
 	}
 }
 
