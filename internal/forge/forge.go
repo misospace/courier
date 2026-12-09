@@ -243,6 +243,14 @@ type Review struct {
 	// established. It never retires a changes-requested decision: a different
 	// commit is not proof a review request was addressed.
 	Commit string
+	// AuthorAssociation is the forge-reported relationship of the review
+	// author to the repository (GitHub's author_association: OWNER, MEMBER,
+	// COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER,
+	// MANNEQUIN, NONE). It is provenance for review authority, never a verdict
+	// input on its own; an empty value means the forge reported no attribution
+	// and a consumer that grants authority on association must treat it as
+	// unattributed.
+	AuthorAssociation string
 }
 
 // Comment is a provider-neutral comment on a pull request or work item.

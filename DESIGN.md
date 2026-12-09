@@ -480,24 +480,30 @@ on the run branch; the declaration never substitutes for that check (#169):
   **Done**; an open pull request with stable green checks from a run that
   pushed work settles **AwaitingReview**; a red check reaches retryable
   **Failed**; an unobservable pull request reaches
-   **NeedsHuman**. An open no-change fix-pr attempt with stable green checks settles only on an
-    evidence-gated reading of the forge review state at the observed head, through the configured
-    forge capability. The reading is the complete review listing plus the complete conversation-
-    and inline-comment listings, the pull request head still current at decision time: a resolved
-    reading — a human-approved review decision submitted against the observed head, no reviewer
-    holding a changes-requested decision, and no human review or comment more recent than that
-    approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
-    result with the bounded evidence, which the source settles through its already-addressed path
-    without a push claim. A changes-requested decision is never retired by a different commit, and
-    an approval pinned to another commit is not proof for the observed head. The two non-settling
-    outcomes stay distinct so an unchanged run never silently replays: a read that could not be
-    taken (absent resolver, or a failed listing, page-cap hit, or moved head) fails closed to the
-    recoverable **BlockedExternal** wait (`waiting-external`, cooldown recheck); a definite reading
-    that is not a positive resolution — unresolved feedback, or an unknown state such as
-    comment-only, decisionless, bot-only approval, an approval on a stale commit, or human feedback
-    newer than the last head approval — parks for an operator via **NeedsHuman** so the same
-    evidence is not re-offered repeatedly. A bare declaration is never settlement authority;
-    neither mode resolves the source on the coordinator's word alone.
+    **NeedsHuman**. An open no-change fix-pr attempt with stable green checks settles only on an
+     evidence-gated reading of the forge review state at the observed head, through the configured
+     forge capability. The reading is the complete review listing plus the complete conversation-
+     and inline-comment listings, the pull request head still current at decision time: a resolved
+     reading — a review approval the forge attributes to a repository relationship (a non-bot
+     account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER
+     association) submitted against the observed head, no reviewer
+     holding a changes-requested decision, and no human review or comment more recent than that
+     approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
+     result with the bounded evidence, which the source settles through its already-addressed path
+     without a push claim. A pending already-addressed report is never republished against stored
+     evidence: the retry re-reads the forge first, and the fresh reading decides — resolved
+     republishes with the fresh evidence, a definite non-resolution parks, an unreadable state
+     fails closed. A changes-requested decision is never retired by a different commit, and
+     an approval pinned to another commit is not proof for the observed head. The two non-settling
+     outcomes stay distinct so an unchanged run never silently replays: a read that could not be
+     taken (absent resolver, or a failed listing, page-cap hit, or moved head) fails closed to the
+     recoverable **BlockedExternal** wait (`waiting-external`, cooldown recheck); a definite reading
+     that is not a positive resolution — unresolved feedback, or an unknown state such as
+     comment-only, decisionless, bot-only approval, an approval on a stale commit, an approval the
+     forge does not attribute to a repository relationship, or human feedback
+     newer than the last head approval — parks for an operator via **NeedsHuman** so the same
+     evidence is not re-offered repeatedly. A bare declaration is never settlement authority;
+     neither mode resolves the source on the coordinator's word alone.
 - **`needs_decision`** — a real decision the coordinator cannot make. The
   executor posts the complete question as a redacted issue/PR comment and exits
   `2` to **NeedsHuman** with a blocked source report.
@@ -3768,18 +3774,24 @@ legitimate cluster-wide Node List per launch pass.
   **NeedsHuman** with the hold explained on the work item (#720). Courier does
   not resolve that source from the coordinator's declaration. A
    `no_change_needed` **fix-pr** run instead settles on an open green PR only
-   through the evidence-gated review-state read over the complete review, conversation,
-   and inline-comment listings: a resolved reading — a human-approved review decision
-   submitted against the observed head, no reviewer holding a changes-requested decision,
-   no human review or comment newer than that approval, and a head still current at
-   decision time — settles **AwaitingReview** with the source's already-addressed result
-   and bounded evidence. A read that could not be taken (absent resolver, failed listing,
-   page-cap hit, or moved head) waits recoverably in **BlockedExternal**; a definite
-   reading that is not a positive resolution parks for an operator via **NeedsHuman** so
-   the unchanged evidence is never re-offered. Neither CI nor a clean workspace alone
-   proves review feedback was addressed, absence of a change request is not proof of
-   resolution, a change request is never retired by a new commit, an approval on another
-   commit does not certify the observed head, and no bare declaration settles the attempt. A
+    through the evidence-gated review-state read over the complete review, conversation,
+    and inline-comment listings: a resolved reading — a review approval the forge attributes to a
+    repository relationship (a non-bot account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR,
+    FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER association)
+    submitted against the observed head, no reviewer holding a changes-requested decision,
+    no human review or comment newer than that approval, and a head still current at
+    decision time — settles **AwaitingReview** with the source's already-addressed result
+    and bounded evidence. A pending already-addressed report is never republished against stored
+    evidence: the retry re-reads the forge first, and the fresh reading decides — resolved
+    republishes with the fresh evidence, a definite non-resolution parks for the operator, and an
+    unreadable state waits recoverably. A read that could not be taken (absent resolver, failed listing,
+    page-cap hit, or moved head) waits recoverably in **BlockedExternal**; a definite
+    reading that is not a positive resolution parks for an operator via **NeedsHuman** so
+    the unchanged evidence is never re-offered. Neither CI nor a clean workspace alone
+    proves review feedback was addressed, absence of a change request is not proof of
+    resolution, a change request is never retired by a new commit, an approval on another
+    commit does not certify the observed head, an approval without a repository attribution does
+    not stand in for human review authority, and no bare declaration settles the attempt. A
   retained pre-migration AwaitingReview no-change report without an
   evidence-verified settlement also fails closed to `waiting-external` on
   replay, without claiming a push or bypassing the head guard; the

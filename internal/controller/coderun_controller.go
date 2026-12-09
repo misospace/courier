@@ -2030,24 +2030,9 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 //     repeatedly and consume worker capacity without new evidence or a human
 //     decision.
 func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
-	wait := func() (ctrl.Result, error) {
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseBlockedExternal, pr, terminalLifecycleIntent{
-			error:      "no changes pushed; queued feedback resolution is not verified",
-			diagnostic: buildTerminalDiagnostic(r.clock(), nil, "", "", "", false, nil, ""),
-		}, nil)
-	}
-	if r.PRFeedback == nil {
-		return wait()
-	}
-	number, err := strconv.Atoi(strings.TrimSpace(pr))
-	if err != nil || number <= 0 {
-		return wait()
-	}
-	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA)
-	if err != nil {
-		log.FromContext(ctx).V(1).Info("no-change feedback evidence unavailable; failing closed to the recoverable wait",
-			"run", run.Name, "error", err.Error())
-		return wait()
+	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
+	if !ok {
+		return r.waitBlockedExternalNoChange(ctx, run, pr)
 	}
 	if evidence.Verdict == PRFeedbackResolved {
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
@@ -2062,6 +2047,37 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 		"run", run.Name, "verdict", string(evidence.Verdict))
 	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
 		error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
+	}, nil)
+}
+
+// readNoChangeEvidence reads the forge review state for a declared no-change
+// attempt. It reports false when the reading could not be taken at all — no
+// resolver, an unparseable PR identity, or a failed read — so the caller fails
+// closed rather than infer a verdict.
+func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, bool) {
+	if r.PRFeedback == nil {
+		return PRFeedbackEvidence{}, false
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(pr))
+	if err != nil || number <= 0 {
+		return PRFeedbackEvidence{}, false
+	}
+	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA)
+	if err != nil {
+		log.FromContext(ctx).V(1).Info("no-change feedback evidence unavailable; failing closed to the recoverable wait",
+			"run", run.Name, "error", err.Error())
+		return PRFeedbackEvidence{}, false
+	}
+	return evidence, true
+}
+
+// waitBlockedExternalNoChange terminalizes a declared no-change run whose
+// review evidence could not be read as a recoverable BlockedExternal wait,
+// re-offered under the queue's bounded cooldown.
+func (r *CoderRunReconciler) waitBlockedExternalNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string) (ctrl.Result, error) {
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseBlockedExternal, pr, terminalLifecycleIntent{
+		error:      "no changes pushed; queued feedback resolution is not verified",
+		diagnostic: buildTerminalDiagnostic(r.clock(), nil, "", "", "", false, nil, ""),
 	}, nil)
 }
 
@@ -2555,14 +2571,47 @@ func (r *CoderRunReconciler) setEvidenceCaptured(run *courierv1alpha1.CoderRun) 
 }
 
 // retryTerminalLifecycle re-attempts a terminal run's pending source report on
-// a later reconcile. The phase is already durable, so this only ever touches the
-// report and its condition.
+// a later reconcile. The phase is already durable, so this only ever touches
+// the report and its condition — except a pending already-addressed no-change
+// settlement, which must re-read the forge before it may republish
+// (retryAlreadyAddressedNoChange).
 func (r *CoderRunReconciler) retryTerminalLifecycle(ctx context.Context, run *courierv1alpha1.CoderRun) (ctrl.Result, error) {
 	adapter, item, err := r.adapterAndWorkItem(run)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, pendingLifecycleIntent(run))
+	intent := pendingLifecycleIntent(run)
+	if intent.alreadyAddressed && run.Status.Phase == courierv1alpha1.PhaseAwaitingReview {
+		return r.retryAlreadyAddressedNoChange(ctx, run, adapter, item)
+	}
+	return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, intent)
+}
+
+// retryAlreadyAddressedNoChange re-reads the forge review state before a
+// pending already-addressed no-change report is republished: replaying the
+// evidence stored at settle time would suppress a change request or comment
+// that arrived after the settle. A fresh resolved reading republishes with
+// the fresh bounded evidence; a definite reading that is not a positive
+// resolution parks for an operator; a reading that could not be taken fails
+// closed to the recoverable wait — the same three outcomes the original
+// settlement keeps distinct.
+func (r *CoderRunReconciler) retryAlreadyAddressedNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem) (ctrl.Result, error) {
+	pr := run.Status.PR
+	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, run.Status.HeadSHA)
+	if !ok {
+		return r.waitBlockedExternalNoChange(ctx, run, pr)
+	}
+	if evidence.Verdict == PRFeedbackResolved {
+		return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, terminalLifecycleIntent{
+			alreadyAddressed: true,
+			evidence:         evidence.Evidence,
+		})
+	}
+	log.FromContext(ctx).V(1).Info("pending already-addressed report re-read is not a positive resolution; parking for an operator decision",
+		"run", run.Name, "verdict", string(evidence.Verdict))
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+		error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
+	}, nil)
 }
 
 // lifecycleIdempotencyKey derives the publication identity from the run's

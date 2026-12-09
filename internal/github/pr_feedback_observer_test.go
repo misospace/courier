@@ -27,12 +27,13 @@ func feedbackReviews(states ...[2]string) string {
 	reviews := make([]map[string]any, 0, len(states))
 	for i, entry := range states {
 		reviews = append(reviews, map[string]any{
-			"id":           i + 1,
-			"state":        entry[0],
-			"body":         "feedback body",
-			"submitted_at": fmt.Sprintf("2026-02-0%dT04:05:06Z", (i%9)+1),
-			"commit_id":    feedbackHead,
-			"user":         map[string]string{"login": entry[1]},
+			"id":                 i + 1,
+			"state":              entry[0],
+			"body":               "feedback body",
+			"submitted_at":       fmt.Sprintf("2026-02-0%dT04:05:06Z", (i%9)+1),
+			"commit_id":          feedbackHead,
+			"author_association": "MEMBER",
+			"user":               map[string]string{"login": entry[1]},
 		})
 	}
 	out, err := json.Marshal(reviews)
@@ -107,6 +108,22 @@ func TestObserverPRFeedbackHumanApprovalIsResolved(t *testing.T) {
 	}
 	if evidence.Verdict != controller.PRFeedbackResolved {
 		t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackResolved)
+	}
+}
+
+// Review authority rides on the attribution the forge reports: an approval
+// whose author_association carries no repository relationship fails closed,
+// even when the login looks human and the head is current.
+func TestObserverPRFeedbackUnattributedApprovalIsUnknown(t *testing.T) {
+	reviews := `[{"id":1,"state":"APPROVED","body":"feedback body","submitted_at":"2026-02-01T04:05:06Z","commit_id":"` + feedbackHead + `","author_association":"NONE","user":{"login":"maintainer"}}]`
+	observer, server := feedbackObserver(t, reviews, feedbackHead)
+	defer server.Close()
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+	if err != nil {
+		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+	}
+	if evidence.Verdict != controller.PRFeedbackUnknown {
+		t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackUnknown)
 	}
 }
 

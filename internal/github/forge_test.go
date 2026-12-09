@@ -433,7 +433,7 @@ func TestProviderListReviewsAndComments(t *testing.T) {
 		case "/repos/acme/demo/issues/7/comments":
 			_, _ = io.WriteString(w, `[{"id":81,"body":"handoff body","html_url":"https://github.com/acme/demo/pull/7#issuecomment-81","created_at":"2026-02-01T02:03:04Z","updated_at":"2026-02-03T04:05:06Z","user":{"login":"courier-reviewer"}}]`)
 		case "/repos/acme/demo/pulls/7/reviews":
-			_, _ = io.WriteString(w, `[{"id":91,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","user":{"login":"octocat"}}]`)
+			_, _ = io.WriteString(w, `[{"id":91,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","commit_id":"cafe1234","author_association":"MEMBER","user":{"login":"octocat"}}]`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -452,7 +452,7 @@ func TestProviderListReviewsAndComments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListReviews() error = %v", err)
 	}
-	if len(reviews) != 1 || reviews[0].ID != "91" || reviews[0].Author != "octocat" || reviews[0].State != "CHANGES_REQUESTED" || reviews[0].Body != "manage the lane" || reviews[0].SubmittedAt != "2026-02-03T04:05:06Z" {
+	if len(reviews) != 1 || reviews[0].ID != "91" || reviews[0].Author != "octocat" || reviews[0].State != "CHANGES_REQUESTED" || reviews[0].Body != "manage the lane" || reviews[0].SubmittedAt != "2026-02-03T04:05:06Z" || reviews[0].Commit != "cafe1234" || reviews[0].AuthorAssociation != "MEMBER" {
 		t.Fatalf("ListReviews() = %#v, want the mapped review record", reviews)
 	}
 

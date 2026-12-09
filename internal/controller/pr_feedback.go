@@ -27,10 +27,11 @@ const (
 	PRFeedbackUnresolved PRFeedbackVerdict = "unresolved"
 	// PRFeedbackResolved means the review state positively records human
 	// review acceptance of the observed head: at least one reviewer's
-	// current decision is an approval attributable to a human and submitted
-	// against the observed head, no reviewer's current decision requests
-	// changes, and no human review or comment is more recent than that
-	// approval. Absence of a changes-requested review proves nothing on its
+	// current decision is an approval attributable to a human reviewer — a
+	// non-bot account the forge attributes to a repository relationship — and
+	// submitted against the observed head, no reviewer's current decision
+	// requests changes, and no human review or comment is more recent than
+	// that approval. Absence of a changes-requested review proves nothing on its
 	// own; an approval against another commit does not certify this head; only
 	// an accepted, head-correlated decision with no newer human feedback
 	// settles.
@@ -90,12 +91,14 @@ var prFeedbackRedactor = courierlog.NewRedactor()
 
 // reviewerDecision is one reviewer's current review decision: the latest
 // decision-state review the listing reports for that author, with the commit
-// identity it was submitted against.
+// identity it was submitted against and the author association the forge
+// reported.
 type reviewerDecision struct {
-	state  string
-	at     string
-	seq    int
-	commit string
+	state       string
+	at          string
+	seq         int
+	commit      string
+	association string
 }
 
 // ClassifyPRFeedback is the single classification rule a PRFeedbackResolver
@@ -103,19 +106,20 @@ type reviewerDecision struct {
 // inline-comment listings. Each reviewer's current decision is their latest
 // changes-requested or approved review; COMMENTED, DISMISSED, and PENDING
 // reviews never change a decision, matching GitHub's own review-decision
-// semantics. Only the structured review state, author identity, submission
-// order, review commit, and comment timestamps decide; review and comment
-// bodies never do.
+// semantics. Only the structured review state, author identity and its forge
+// attribution, submission order, review commit, and comment timestamps decide;
+// review and comment bodies never do.
 //
 //   - any reviewer whose current decision requests changes is unresolved, on
 //     any commit — a review request is never retired by a different commit;
-//   - otherwise a human approval submitted against the observed head, with no
-//     reviewer holding a changes-requested decision and no human review or
-//     comment more recent than that approval, is resolved — the positive,
-//     current review-state record that queued feedback was accepted without a
-//     push;
+//   - otherwise an approval submitted against the observed head by a reviewer
+//     the forge attributes to a repository relationship, with no reviewer
+//     holding a changes-requested decision and no human review or comment more
+//     recent than that approval, is resolved — the positive, current
+//     review-state record that queued feedback was accepted without a push;
 //   - anything else — no decision, an approval attributable only to a forge
-//     bot or anonymous author or pinned to another commit, human feedback
+//     bot, an anonymous author, or an account with no attributed repository
+//     relationship, an approval pinned to another commit, human feedback
 //     newer than the last head approval, reviews the forge does not order, or
 //     a review state outside the known vocabulary — is unknown.
 //
@@ -145,9 +149,10 @@ func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []
 		author := strings.TrimSpace(review.Author)
 		at := strings.TrimSpace(review.SubmittedAt)
 		commit := strings.TrimSpace(review.Commit)
+		association := strings.TrimSpace(review.AuthorAssociation)
 		current, seen := decisions[author]
 		if !seen {
-			decisions[author] = reviewerDecision{state: state, at: at, seq: i, commit: commit}
+			decisions[author] = reviewerDecision{state: state, at: at, seq: i, commit: commit, association: association}
 			continue
 		}
 		if current.at == "" || at == "" {
@@ -157,7 +162,7 @@ func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []
 			continue
 		}
 		if at > current.at || (at == current.at && i > current.seq) {
-			decisions[author] = reviewerDecision{state: state, at: at, seq: i, commit: commit}
+			decisions[author] = reviewerDecision{state: state, at: at, seq: i, commit: commit, association: association}
 		}
 	}
 	blocking := 0
@@ -168,9 +173,10 @@ func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []
 		case "changes_requested":
 			blocking++
 		case "approved":
-			// Human review authority settles: a forge bot or an anonymous
-			// author never stands in for it.
-			if author == "" || strings.HasSuffix(strings.ToLower(author), "[bot]") {
+			// Human review authority settles: a forge bot, an anonymous
+			// author, or an account the forge does not attribute to a
+			// repository relationship never stands in for it.
+			if author == "" || strings.HasSuffix(strings.ToLower(author), "[bot]") || !humanReviewAssociation(decision.association) {
 				unattributed++
 				continue
 			}
@@ -227,6 +233,19 @@ func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []
 		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, "human feedback after the last head approval")
 	default:
 		return PRFeedbackResolved, prFeedbackEvidenceText(PRFeedbackResolved, headSHA, total, comments, blocking, headApprovals)
+	}
+}
+
+// humanReviewAssociation reports whether a forge-reported author association
+// identifies an account with a standing relationship to the repository. Only
+// these associations stand in for human review authority; NONE, MANNEQUIN, an
+// empty value, or anything the vocabulary does not recognize fails closed.
+func humanReviewAssociation(association string) bool {
+	switch strings.ToUpper(strings.TrimSpace(association)) {
+	case "OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER":
+		return true
+	default:
+		return false
 	}
 }
 

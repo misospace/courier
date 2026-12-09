@@ -299,12 +299,13 @@ func (p *Provider) ListReviewsComplete(ctx context.Context, ref forge.PullReques
 	out := make([]forge.Review, 0, len(reviews))
 	for _, review := range reviews {
 		out = append(out, forge.Review{
-			ID:          strconv.FormatInt(review.ID, 10),
-			Author:      review.User.Login,
-			State:       review.State,
-			Body:        review.Body,
-			SubmittedAt: review.SubmittedAt,
-			Commit:      review.CommitID,
+			ID:                strconv.FormatInt(review.ID, 10),
+			Author:            review.User.Login,
+			State:             review.State,
+			Body:              review.Body,
+			SubmittedAt:       review.SubmittedAt,
+			Commit:            review.CommitID,
+			AuthorAssociation: review.AuthorAssociation,
 		})
 	}
 	return out, complete, nil

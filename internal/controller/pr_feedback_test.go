@@ -35,15 +35,65 @@ func TestClassifyPRFeedback(t *testing.T) {
 		{
 			name: "human approval on the observed head is resolved",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
 			},
 			headSHA: testHead,
 			want:    PRFeedbackResolved,
 		},
 		{
+			name: "owner approval on the observed head is resolved",
+			reviews: []forge.Review{
+				{Author: "root", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "OWNER"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackResolved,
+		},
+		{
+			name: "approval association is matched case-insensitively",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: " member "},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackResolved,
+		},
+		{
+			// The forge reported no attribution: an approval whose author
+			// association is unknown fails closed, never settles.
+			name: "approval with no reported association is unknown",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name: "approval from an account with no repository relationship is unknown",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "NONE"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name: "approval from a mannequin account is unknown",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MANNEQUIN"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name: "approval with an unrecognized association is unknown",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "GHOST"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
+		},
+		{
 			name: "human approval on an older commit is unknown",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: "olderhead"},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: "olderhead", AuthorAssociation: "MEMBER"},
 			},
 			headSHA: testHead,
 			want:    PRFeedbackUnknown,
@@ -51,7 +101,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 		{
 			name: "human approval with no reported commit is unknown",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z"},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", AuthorAssociation: "MEMBER"},
 			},
 			headSHA: testHead,
 			want:    PRFeedbackUnknown,
@@ -59,7 +109,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 		{
 			name: "bot approval is unknown",
 			reviews: []forge.Review{
-				{Author: "review-bot[bot]", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "review-bot[bot]", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
 			},
 			headSHA: testHead,
 			want:    PRFeedbackUnknown,
@@ -67,7 +117,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 		{
 			name: "anonymous approval is unknown",
 			reviews: []forge.Review{
-				{Author: "", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
 			},
 			headSHA: testHead,
 			want:    PRFeedbackUnknown,
@@ -102,7 +152,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 			name: "approval later than changes requested is resolved",
 			reviews: []forge.Review{
 				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: "olderhead"},
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
 			},
 			headSHA: testHead,
 			want:    PRFeedbackResolved,
@@ -112,7 +162,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 			// and never settles the head.
 			name: "human comment after approval is unknown",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
 			},
 			issueComments: []forge.Comment{
 				{Author: "maintainer", CreatedAt: "2026-02-05T04:05:06Z"},
@@ -123,7 +173,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 		{
 			name: "human inline comment after approval is unknown",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
 			},
 			reviewComments: []forge.Comment{
 				{Author: "maintainer", CreatedAt: "2026-02-05T04:05:06Z"},
@@ -144,7 +194,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 			name: "human comment before approval is resolved",
 			reviews: []forge.Review{
 				{Author: "octocat", State: "COMMENTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: "olderhead"},
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
 			},
 			headSHA: testHead,
 			want:    PRFeedbackResolved,
@@ -154,7 +204,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 			// request blocks or a human comment counts as newer feedback.
 			name: "bot comment after approval is resolved",
 			reviews: []forge.Review{
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
 			},
 			issueComments: []forge.Comment{
 				{Author: "review-bot[bot]", CreatedAt: "2026-02-09T04:05:06Z"},
@@ -199,7 +249,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 			name: "equal timestamps resolve by listing order",
 			reviews: []forge.Review{
 				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: "olderhead"},
-				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
 			},
 			headSHA: testHead,
 			want:    PRFeedbackResolved,

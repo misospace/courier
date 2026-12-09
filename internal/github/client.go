@@ -313,7 +313,10 @@ type PullRequestReview struct {
 	State       string `json:"state"`
 	SubmittedAt string `json:"submitted_at"`
 	CommitID    string `json:"commit_id"`
-	User        struct {
+	// AuthorAssociation is GitHub's reported relationship of the review
+	// author to the repository.
+	AuthorAssociation string `json:"author_association"`
+	User              struct {
 		Login string `json:"login"`
 	} `json:"user"`
 }
