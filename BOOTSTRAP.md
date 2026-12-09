@@ -698,7 +698,7 @@ The cluster canary proves the kubelet's projection and the worker pod's read
 of an asset. The checkout canary proves the chain and the model's use of the
 instruction. Neither one replaces the other.
 
-## External capacity admission (#981)
+## External capacity admission (#981, #982)
 
 External capacity admission gates new work on a provider's reported
 remaining quota instead of cluster resources. When enabled, the manager
@@ -740,6 +740,85 @@ externalCapacity:
       blockAtPercent: 50
       resumeAtPercent: 60
 ```
+
+A second provider, `prometheus`, gates a capacity identity on a serving pool
+that other agents also draw from. You supply an instant `query` and point the
+check at an operator-configured `baseURL`; Courier hardcodes no metric name,
+engine label, model name, hardware topology, or Prometheus address, so a new
+pool is a new check, never a code change. The query must return a single finite
+value in [0,100] — the remaining percent of usable capacity, a recording rule
+of healthy usable capacity minus busy slots, minus queue/deferred pressure,
+minus headroom for interactive clients. Express a minimum-available floor as
+`blockAtPercent`, a percent of usable capacity, with that headroom baked into
+the rule. This provider requires `query`, `baseURL`, and `maxSampleAgeSeconds`.
+
+`maxSampleAgeSeconds` bounds the age of the query result. Prometheus stamps
+every instant-query result with the time it evaluated the query, never with the
+time of the samples it read. The bound rejects a response document older than
+itself, which is what a cached or replayed document looks like, and a result
+stamped more than a minute ahead of the manager's clock. It cannot prove the
+underlying series is recent: a bare `pool_busy_slots` query keeps answering with
+a sample up to Prometheus's five-minute lookback window old, stamped as now.
+
+The query owns source freshness. It must answer with no series once its inputs
+are too old, and an empty result fails the identity closed like any other
+missing reading. Guard it with a comparison on the samples' own timestamps:
+
+```promql
+100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots)
+and on() (time() - min(timestamp(pool_usable_slots)) < 90)
+and on() (time() - min(timestamp(pool_busy_slots)) < 90)
+and on() (time() - min(timestamp(pool_waiting_requests)) < 90)
+```
+
+`timestamp()` returns the timestamp of each sample, so `min()` over the raw
+series names the oldest input. Once any guarded input ages past the bound the
+comparison drops its series, `and` drops the reading, and Courier blocks the
+identity. Guard every series the reading depends on, and keep the guard bound
+equal to `maxSampleAgeSeconds`: Courier does not read the query.
+
+If any required input series is absent (no samples in Prometheus's lookback
+window), `sum(...)` and `min(timestamp(...))` evaluate to an empty vector and
+the query returns no series, failing closed as `invalid-observation`. Do not
+mask a missing input with `or vector(0)`. Because `min(timestamp(...))` only
+inspects samples that exist, export zero-valued series for every expected
+target (including zero waiting requests) and, if partial-pool disappearance
+past lookback should block admission, add an explicit target-count guard such
+as `and on() (count(pool_usable_slots) >= <expected_targets>)`.
+
+`maxSampleAgeSeconds` is separate from `maxAgeSeconds`, which bounds Courier's
+own time since the last successful fetch. An empty result, more than one result
+series, a non-finite, negative, or over-100 value, a malformed response, a
+Prometheus `error` status, a non-2xx HTTP status, a transport failure, or a
+bounded request timeout (`timeoutSeconds`) all fail closed the same way. A
+credential is optional: an unauthenticated in-cluster Prometheus needs none and
+may use plain http, but a check that sets `credentialSecretName` and
+`credentialSecretKey` sends `Authorization: Bearer <token>` and its `baseURL`
+must be https or a loopback host.
+
+```yaml
+# charts/courier values — a prometheus contention check
+externalCapacity:
+  enabled: true
+  checks:
+    - capacityID: local-pool
+      provider: prometheus
+      baseURL: http://prometheus-operated.monitoring.svc:9090
+      query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots) and on() (time() - min(timestamp(pool_usable_slots)) < 90) and on() (time() - min(timestamp(pool_busy_slots)) < 90) and on() (time() - min(timestamp(pool_waiting_requests)) < 90)
+      maxSampleAgeSeconds: 90
+      blockAtPercent: 15
+      resumeAtPercent: 25
+      pollIntervalSeconds: 30
+```
+
+This admission is best-effort, not an atomic reservation shared with other
+clients: it does not coordinate with other agents, Dispatch, the router, or the
+inference server, and a residual race remains between an observation and a
+launch. Courier's own already-admitted runs are still reserved by the
+lane/group concurrency count — a run holds its entitlement even while it is
+idle between tool calls. Each capacity identity has its own check and posture,
+so a blocked local pool never gates an unrelated cloud lane, and lanes sharing
+one `capacityGroup` share a single posture.
 
 You never hand-write the checks file: the chart serializes `checks` into the
 `<release>-external-capacity-checks` ConfigMap, mounts it read-only at
