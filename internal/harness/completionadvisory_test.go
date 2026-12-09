@@ -190,6 +190,10 @@ func TestParseAdvisoryVerdictRejectsEverythingElse(t *testing.T) {
 		`{"verdict":42}`,
 		`{"continue":true}`,
 		`{"verdict":"continue"} trailing text`,
+		`{"verdict":"continue"}`,                // every verdict carries its reason
+		`{"verdict":"continue","reason":""}`,    // empty reason
+		`{"verdict":"continue","reason":"  "}`,  // whitespace-only reason
+		`{"verdict":"ambiguous","reason":null}`, // null reason
 	}
 	for _, text := range cases {
 		if _, _, err := parseAdvisoryVerdict(text); err == nil {
@@ -406,6 +410,28 @@ func TestCompletionAdvisoryAssessDegradesOnMalformedVerdict(t *testing.T) {
 	events := sink.all()
 	if len(events) != 1 || events[0].Outcome != AdvisoryOutcomeDegraded {
 		t.Fatalf("events = %+v, want one degraded evaluation", events)
+	}
+}
+
+// A reasonless continue is a malformed verdict: act mode degrades instead of
+// automating a continuation.
+func TestCompletionAdvisoryAssessDegradesOnReasonlessContinue(t *testing.T) {
+	sink := &recordingAdvisorySink{}
+	transport := &stubTransport{responses: []stubResponse{{
+		events: finalEvents(`{"verdict":"continue"}`),
+	}}}
+	advisory, err := newCompletionAdvisory(
+		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := advisoryTriggerState{TurnFinal: true, DeclarationInvalid: true, StopSignature: "sig"}
+	if advisory.assess(context.Background(), state, advisoryEvidence()) {
+		t.Fatal("a continue without its reason must never automate a continuation")
+	}
+	events := sink.all()
+	if len(events) != 1 || events[0].Outcome != AdvisoryOutcomeDegraded || events[0].Verdict != "" {
+		t.Fatalf("events = %+v, want one degraded evaluation with no verdict recorded", events)
 	}
 }
 

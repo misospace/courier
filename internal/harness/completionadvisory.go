@@ -478,11 +478,12 @@ func advisoryEvidenceMessage(in advisoryEvidenceInput) string {
 }
 
 // parseAdvisoryVerdict parses the judge's strict structured verdict: exactly
-// one JSON object with a verdict from the fixed vocabulary and an optional
-// short reason. Unknown fields, an unknown verdict, or malformed JSON are
-// errors — the check degrades to the run's existing behavior rather than
-// acting on a shape it cannot verify. The reason is bounded for telemetry;
-// an over-long reason is truncated, never a degradation.
+// one JSON object with a verdict from the fixed vocabulary and a non-empty
+// short reason. Unknown fields, an unknown verdict, a missing or empty
+// reason, or malformed JSON are errors — the check degrades to the run's
+// existing behavior rather than acting on a shape it cannot verify. The
+// reason is bounded for telemetry; an over-long reason is truncated, never a
+// degradation.
 func parseAdvisoryVerdict(text string) (verdict, reason string, err error) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -505,7 +506,11 @@ func parseAdvisoryVerdict(text string) (verdict, reason string, err error) {
 	default:
 		return "", "", fmt.Errorf("harness: completion advisory: malformed verdict: unknown verdict %q", shape.Verdict)
 	}
-	return shape.Verdict, truncateBounded(strings.TrimSpace(shape.Reason), advisoryReasonLimitBytes), nil
+	reason = strings.TrimSpace(shape.Reason)
+	if reason == "" {
+		return "", "", errors.New("harness: completion advisory: malformed verdict: missing reason")
+	}
+	return shape.Verdict, truncateBounded(reason, advisoryReasonLimitBytes), nil
 }
 
 // truncateBounded bounds a string to limit bytes on a rune boundary, marking

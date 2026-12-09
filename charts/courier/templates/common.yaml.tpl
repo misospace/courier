@@ -353,12 +353,6 @@
 {{- end }}
 {{- end }}
 {{- end }}
-{{- /* The advisory independent completion check (#935): the deployment's
-  decision-model binding renders into the manager args only when configured.
-  The mode vocabulary is the harness's: off is the disabled baseline and
-  carries no model, observe and act require the decision model and the
-  gateway the judge rides, and a contradictory or unknown block fails the
-  render rather than reaching a manager that would park runs. */}}
 {{- $advisory := $secure.completionAdvisory | default dict }}
 {{- $advisoryMode := $advisory.mode | default "" | toString | trim | lower }}
 {{- $advisoryModel := $advisory.model | default "" | toString | trim }}
