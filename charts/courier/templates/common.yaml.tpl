@@ -719,13 +719,19 @@
    token: with the read Secret naming the same entry as the admission
    Secret, validateContributeReadFlags (cmd/main.go) exits the manager at
    startup, so that pairing crash-loops a manager-only release too. The
-   shared-entry guard below therefore runs on every render. The read-surface
+   shared-entry guard below therefore runs on every render. The scan's
+   broken outcome — a bare trailing flag, a malformed flag, or -h/--help —
+   makes flag.Parse (cmd/main.go) exit the manager at startup the same way,
+   so the parser-exit guard below runs on every render too. The read-surface
    guard is console-only: without a live console nothing consumes status
    reads, and it stays derived for every live console so it covers both the
    operatorConsole.enabled convenience path and a console started only by
    raw controllers.console.enabled=true. */}}
 {{- $statusRead := dict }}
 {{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "contribute-read-key-secret" "contribute-admission-bind" "contribute-admission-key-secret" "contribute-read-key" "contribute-admission-key") "out" $statusRead) }}
+{{- if get $statusRead "broken" }}
+{{- fail "controllers.main.containers.main.args end on a bare flag or carry a malformed flag or -h/--help: the manager exits at startup, so the release cannot render a manager that runs" }}
+{{- end }}
 {{- $effectiveReadKeySecret := trim (default "" (get $statusRead "contribute-read-key-secret")) }}
 {{- $effectiveAdmissionKeySecret := trim (default "" (get $statusRead "contribute-admission-key-secret")) }}
 {{- $effectiveAdmissionKey := "token" }}
@@ -738,7 +744,7 @@
 {{- $managerServesStatusReads := true }}
 {{- if $consoleLive }}
 {{- $effectiveAdmissionBind := trim (default "" (get $statusRead "contribute-admission-bind")) }}
-{{- $managerServesStatusReads = and (not (get $statusRead "broken")) (not (or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret))) }}
+{{- $managerServesStatusReads = not (or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret)) }}
 {{- if not $operatorConsole.enabled }}
 {{- /* A raw-enabled console takes its status URL only from raw args, and
   courier-console parses them the same way, so the effective URL is the last

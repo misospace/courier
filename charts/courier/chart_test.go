@@ -4473,8 +4473,9 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("read key swallowed as --git-author-name's value render error = %v, want the read-surface guard:\n%s", err, out)
 	}
 
-	// -h/--help makes the manager print usage and exit, so even a complete
-	// raw credential trio behind it never serves reads.
+	// -h/--help makes the manager print usage and exit: the parser-exit
+	// guard fails the render on every release, before the console's status
+	// checks, even with a complete raw credential trio behind it.
 	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
@@ -4483,8 +4484,8 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:8083",
 		"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key-secret=courier-admission-key",
 	)...)
-	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
-		t.Fatalf("--help before the raw credential trio render error = %v, want the read-surface guard:\n%s", err, out)
+	if err == nil || !strings.Contains(out, "the manager exits at startup") {
+		t.Fatalf("--help before the raw credential trio render error = %v, want the parser-exit guard:\n%s", err, out)
 	}
 
 	// The console's own boolean flag consumes nothing, so a positional
@@ -4724,6 +4725,78 @@ func TestChartContributeSharedEntryGuardWithoutConsole(t *testing.T) {
 	if !strings.Contains(managerOnlySplitEntries, "--contribute-read-key=status-token") ||
 		!strings.Contains(managerOnlySplitEntries, "--contribute-admission-key=admission-token") {
 		t.Fatalf("manager-only shared Secret with distinct entry names did not render:\n%s", managerOnlySplitEntries)
+	}
+}
+
+// TestChartManagerArgsParserExitGuardWithoutConsole closes the manager-only
+// gap on the manager-args scan's broken outcome: a bare trailing flag, a
+// malformed flag, or -h/--help makes flag.Parse (cmd/main.go) exit the
+// manager at startup, so every release must fail the render instead of
+// rendering a Deployment that crash-loops — with no live console to consume
+// the scan's broken outcome first.
+func TestChartManagerArgsParserExitGuardWithoutConsole(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// operatorConsole.enabled is false by default and litellm is off, so
+	// nothing else consumes the scan's broken outcome: each manager args
+	// list the manager would exit on must fail the render.
+	brokenLists := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "help flag",
+			args: []string{"template", "courier", ".",
+				"--set-string", "controllers.main.containers.main.args[0]=--help"},
+		},
+		{
+			name: "malformed flag",
+			args: []string{"template", "courier", ".",
+				"--set", "controllers.main.containers.main.args={--=malformed}"},
+		},
+		{
+			// The chart's own flag injections follow raw args, so the raw
+			// list carries its own executor image and empties every other
+			// injection for the bare flag to end the list.
+			name: "bare trailing flag",
+			args: []string{
+				"template", "courier", ".",
+				"--set", "controllers.main.containers.main.args={--executor-image=ghcr.io/misospace/courier-opencode:v0.0.0,--done-retention}",
+				"--set", "executor.openCode.agent=",
+				"--set", "retention.done=",
+				"--set", "retention.failed=",
+				"--set", "retention.needsHuman=",
+				"--set", "retention.auditKeep=",
+			},
+		},
+	}
+	for _, tc := range brokenLists {
+		out, err := runHelmOutput(t, chartDir, tc.args...)
+		if err == nil || !strings.Contains(out, "the manager exits at startup") {
+			t.Fatalf("%s: manager-only render error = %v, want the parser-exit guard:\n%s", tc.name, err, out)
+		}
+	}
+
+	// A live console does not soften the guard: the manager still exits at
+	// startup, and the render fails before the console's status checks run.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.main.containers.main.args[0]=--help")...)
+	if err == nil || !strings.Contains(out, "the manager exits at startup") {
+		t.Fatalf("live console with broken manager args render error = %v, want the parser-exit guard:\n%s", err, out)
+	}
+
+	// A bare flag that consumes the next argument is not broken: the
+	// two-token form the manager parses still renders.
+	twoToken := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "controllers.main.containers.main.args={--done-retention,5m}")
+	if !strings.Contains(twoToken, "--done-retention") {
+		t.Fatalf("two-token manager args did not render:\n%s", twoToken)
 	}
 }
 
