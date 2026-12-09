@@ -52,6 +52,7 @@ const (
 //
 //	100 * (sum(pool_usable_slots) - sum(pool_busy_slots)) / sum(pool_usable_slots)
 //	and on() (time() - min(timestamp(pool_usable_slots)) < 90)
+//	and on() (time() - min(timestamp(pool_busy_slots)) < 90)
 //
 // The guard bound is the check's maxSampleAgeSeconds: Courier cannot read or
 // reconcile the query's own bound.

@@ -4,8 +4,14 @@ import (
 	"context"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/extcap"
+	"github.com/misospace/courier/internal/source"
 )
 
 // TestExternalContentionSharesOnePosturePerCapacityGroup pins the #982
@@ -138,5 +144,173 @@ func TestExternalContentionLeavesOtherCapacityGroupsEligible(t *testing.T) {
 	}
 	if cloudRun.Status.Phase != courierv1alpha1.PhaseClaimed {
 		t.Fatalf("cloud-run phase = %q, want Claimed: an unrelated group must stay eligible", cloudRun.Status.Phase)
+	}
+}
+
+// TestResumeClaimedWithholdsFreshTopologyLaunchUnderBlockedCapacity pins the
+// #982 resume/relaunch recheck: a Claimed run with no live coordinator pod
+// stays Claimed (preserving source claim and lane reservation) while external
+// capacity is blocked or unknown, and launches once capacity recovers.
+func TestResumeClaimedWithholdsFreshTopologyLaunchUnderBlockedCapacity(t *testing.T) {
+	ctx := context.Background()
+	lane := admissionLane("local", 1)
+	lane.Spec.CapacityGroup = "pool-a"
+	run := admissionRun("claimed", "local", courierv1alpha1.PhaseClaimed)
+	run.Status.Branch = "courier/test"
+	run.Status.SourceReceipt = "receipt-1"
+	client := launcherClientForAdmission(t, lane, run, admissionRun("waiting", "local", courierv1alpha1.PhasePending))
+
+	postures := map[string]extcap.Posture{"pool-a": {State: extcap.StateBlocked, Reason: extcap.ReasonBelowBlock}}
+	src := &admissionSource{}
+	reconciler := admissionReconciler(client)
+	reconciler.Sources = NewSourceRegistry(map[string]source.Adapter{"test": src})
+	reconciler.ExternalCapacity = admissionPosturer{postures: postures}
+	launches := 0
+	reconciler.Launch = func(context.Context, *courierv1alpha1.CoderRun) error {
+		launches++
+		return nil
+	}
+
+	result, err := reconciler.Reconcile(ctx, admissionRequest("claimed"))
+	if err != nil {
+		t.Fatalf("Reconcile(claimed) error = %v", err)
+	}
+	if result.RequeueAfter != capacityRequeueDelay {
+		t.Fatalf("RequeueAfter = %v, want %v while external capacity is blocked", result.RequeueAfter, capacityRequeueDelay)
+	}
+	if launches != 0 || len(src.released) != 0 {
+		t.Fatalf("launches=%d released=%v, want 0 launches and 0 releases", launches, src.released)
+	}
+
+	var stored courierv1alpha1.CoderRun
+	if err := client.Get(ctx, admissionKey("claimed"), &stored); err != nil {
+		t.Fatalf("get claimed: %v", err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseClaimed || stored.Status.SourceReceipt != "receipt-1" {
+		t.Fatalf("stored phase/receipt = %q/%q, want Claimed/receipt-1", stored.Status.Phase, stored.Status.SourceReceipt)
+	}
+
+	postures["pool-a"] = extcap.Posture{State: extcap.StateAvailable, Reason: extcap.ReasonWithinThreshold}
+	if _, err := reconciler.Reconcile(ctx, admissionRequest("claimed")); err != nil {
+		t.Fatalf("Reconcile(claimed) after recovery error = %v", err)
+	}
+	if launches != 1 {
+		t.Fatalf("launches = %d, want 1 after capacity recovers", launches)
+	}
+	if err := client.Get(ctx, admissionKey("claimed"), &stored); err != nil {
+		t.Fatalf("get claimed after recovery: %v", err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseRunning {
+		t.Fatalf("stored phase = %q, want Running after recovery", stored.Status.Phase)
+	}
+}
+
+// TestResumeClaimedAfterInfraLossWithholdsRelaunchUnderBlockedCapacity pins
+// the #982 infra-loss relaunch path: when a Running run loses its pod and
+// transitions to Claimed, resumeClaimed does not launch a replacement pod while
+// external capacity is blocked, preserving Claimed ownership and Restarts.
+func TestResumeClaimedAfterInfraLossWithholdsRelaunchUnderBlockedCapacity(t *testing.T) {
+	ctx := context.Background()
+	lane := admissionLane("local", 1)
+	lane.Spec.CapacityGroup = "pool-a"
+	run := admissionRun("lost", "local", courierv1alpha1.PhaseRunning)
+	run.UID = types.UID("run-uid")
+	run.Status.Branch = "courier/test"
+	run.Status.SourceReceipt = "receipt-lost"
+	client := launcherClientForAdmission(t, lane, run)
+
+	postures := map[string]extcap.Posture{"pool-a": {State: extcap.StateBlocked, Reason: extcap.ReasonBelowBlock}}
+	reconciler := admissionReconciler(client)
+	reconciler.ExternalCapacity = admissionPosturer{postures: postures}
+	launches := 0
+	reconciler.Launch = func(context.Context, *courierv1alpha1.CoderRun) error {
+		launches++
+		return nil
+	}
+
+	// First reconcile detects missing pod in Running and returns the run to Claimed.
+	if _, err := reconciler.Reconcile(ctx, admissionRequest("lost")); err != nil {
+		t.Fatalf("Reconcile(running, missing pod) error = %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := client.Get(ctx, admissionKey("lost"), &stored); err != nil {
+		t.Fatalf("get lost: %v", err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseClaimed || stored.Status.Restarts != 1 {
+		t.Fatalf("after pod loss phase/restarts = %q/%d, want Claimed/1", stored.Status.Phase, stored.Status.Restarts)
+	}
+
+	// Second reconcile enters resumeClaimed and must withhold relaunch while blocked.
+	result, err := reconciler.Reconcile(ctx, admissionRequest("lost"))
+	if err != nil {
+		t.Fatalf("Reconcile(claimed) error = %v", err)
+	}
+	if result.RequeueAfter != capacityRequeueDelay || launches != 0 {
+		t.Fatalf("requeue=%v launches=%d, want %v/0 while blocked", result.RequeueAfter, launches, capacityRequeueDelay)
+	}
+
+	postures["pool-a"] = extcap.Posture{State: extcap.StateAvailable, Reason: extcap.ReasonWithinThreshold}
+	if _, err := reconciler.Reconcile(ctx, admissionRequest("lost")); err != nil {
+		t.Fatalf("Reconcile(claimed) after recovery error = %v", err)
+	}
+	if launches != 1 {
+		t.Fatalf("launches = %d, want 1 after capacity recovers", launches)
+	}
+}
+
+// TestResumeClaimedAllowsAlreadyLiveRecoveryUnderBlockedCapacity pins the #982
+// idempotent-recovery path: when a live run-owned coordinator pod already
+// exists, resumeClaimed advances Claimed to Running even if external capacity
+// became blocked.
+func TestResumeClaimedAllowsAlreadyLiveRecoveryUnderBlockedCapacity(t *testing.T) {
+	ctx := context.Background()
+	lane := admissionLane("local", 1)
+	lane.Spec.CapacityGroup = "pool-a"
+	run := admissionRun("live", "local", courierv1alpha1.PhaseClaimed)
+	run.UID = types.UID("live-run-uid")
+	run.Status.Branch = "courier/test"
+	controller := true
+	livePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "live-coordinator",
+			Namespace: admissionNamespace,
+			Labels:    map[string]string{executor.LabelRun: executor.RunLabelValue("live")},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: courierv1alpha1.GroupVersion.String(),
+				Kind:       "CoderRun",
+				Name:       "live",
+				UID:        run.UID,
+				Controller: &controller,
+			}},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: coordinatorContainerName}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	client := launcherClientForAdmission(t, lane, run, livePod)
+
+	reconciler := admissionReconciler(client)
+	reconciler.ExternalCapacity = admissionPosturer{postures: map[string]extcap.Posture{
+		"pool-a": {State: extcap.StateBlocked, Reason: extcap.ReasonBelowBlock},
+	}}
+	launches := 0
+	reconciler.Launch = func(context.Context, *courierv1alpha1.CoderRun) error {
+		launches++
+		return nil
+	}
+
+	if _, err := reconciler.Reconcile(ctx, admissionRequest("live")); err != nil {
+		t.Fatalf("Reconcile(live) error = %v", err)
+	}
+	if launches != 1 {
+		t.Fatalf("launches = %d, want 1 for already-live recovery", launches)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := client.Get(ctx, admissionKey("live"), &stored); err != nil {
+		t.Fatalf("get live: %v", err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseRunning {
+		t.Fatalf("stored phase = %q, want Running", stored.Status.Phase)
 	}
 }

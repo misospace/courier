@@ -909,6 +909,28 @@ func (r *CoderRunReconciler) resumeClaimed(ctx context.Context, run *courierv1al
 			return ctrl.Result{}, r.releaseClaim(ctx, run, adapter, item, err)
 		}
 	}
+	if r.ExternalCapacity != nil {
+		var lane courierv1alpha1.LaneProfile
+		if err := r.Get(ctx, client.ObjectKey{Namespace: run.Namespace, Name: run.Spec.Lane}, &lane); err != nil {
+			return ctrl.Result{}, err
+		}
+		if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity()); blocked {
+			live, err := r.hasLiveCoordinatorPod(ctx, run)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			// Only an already-live run-owned coordinator bypasses the recheck so
+			// idempotent recovery still advances to Running; launching a fresh
+			// topology holds in Claimed to preserve ownership and reservations.
+			if !live {
+				l.V(1).Info("external capacity unavailable, claimed run waits before launching topology",
+					"lane", run.Spec.Lane,
+					"capacityID", lane.CapacityIdentity(),
+					"state", posture.State, "reason", posture.Reason)
+				return ctrl.Result{RequeueAfter: capacityRequeueDelay}, nil
+			}
+		}
+	}
 	if err := preLaunch(ctx, adapter, item); err != nil {
 		return ctrl.Result{}, r.rejectClaim(ctx, run, adapter, item, err)
 	}
@@ -957,6 +979,40 @@ func (r *CoderRunReconciler) resumeClaimed(ctx context.Context, run *courierv1al
 	}
 	r.emitPhaseTransition(run, courierv1alpha1.PhaseRunning, map[string]any{"branch": run.Status.Branch, "lane": run.Spec.Lane})
 	return ctrl.Result{}, nil
+}
+
+// hasLiveCoordinatorPod reports whether a non-terminating, recoverable
+// run-owned coordinator (or secure control) pod already exists on the API
+// server.
+func (r *CoderRunReconciler) hasLiveCoordinatorPod(ctx context.Context, run *courierv1alpha1.CoderRun) (bool, error) {
+	if r.Secure != nil {
+		controlPod, err := r.Secure.podLive(ctx, run, topology.ComponentCoordinator)
+		if err != nil {
+			return false, err
+		}
+		return controlPod != nil && podOwnedByRunUID(controlPod, run.UID) &&
+			controlPod.DeletionTimestamp == nil && !coordinatorPodUnrecoverable(controlPod), nil
+	}
+	var pods corev1.PodList
+	if err := r.reader().List(ctx, &pods,
+		client.InNamespace(run.Namespace),
+		client.MatchingLabels{executor.LabelRun: executor.RunLabelValue(run.Name)},
+	); err != nil {
+		return false, err
+	}
+	if err := appendOtherRunLabelSchemePods(ctx, r.reader(), run, &pods); err != nil {
+		return false, err
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !podBelongsToRun(pod, run) || !podOwnedByRunUID(pod, run.UID) || !hasCoordinatorContainer(pod) {
+			continue
+		}
+		if pod.DeletionTimestamp == nil && !coordinatorPodUnrecoverable(pod) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // resolvePersistSecurePolicy resolves the run's immutable publication policy

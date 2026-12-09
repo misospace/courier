@@ -203,7 +203,7 @@ externalCapacity:
   # - capacityID: local-pool
   #   provider: prometheus
   #   baseURL: http://prometheus-operated.monitoring.svc:9090
-  #   query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots) and on() (time() - min(timestamp(pool_usable_slots)) < 90)
+  #   query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots) and on() (time() - min(timestamp(pool_usable_slots)) < 90) and on() (time() - min(timestamp(pool_busy_slots)) < 90) and on() (time() - min(timestamp(pool_waiting_requests)) < 90)
   #   maxSampleAgeSeconds: 90   # oldest accepted result; keep it equal to the guard
   #   blockAtPercent: 15        # block when usable headroom falls to or below this
   #   resumeAtPercent: 25       # resume only once this much headroom is back

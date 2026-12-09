@@ -889,11 +889,14 @@ manager's clock. It cannot prove the underlying series is recent, and no
 instant-query envelope can. Source freshness is therefore part of the query
 contract: the query must return no series once its inputs age out, so a stalled
 pipeline empties the result and the single-series rule fails the identity
-closed. The documented guard is
-`(remaining percent) and on() (time() - min(timestamp(<input>)) < N)`, where
-`timestamp()` reads a sample's own timestamp and `N` equals
-`maxSampleAgeSeconds`. Courier does not interpret the query, so only the
-operator's query can hold the two bounds in step. Failures fail closed like the
+closed. The documented pattern chains
+`and on() (time() - min(timestamp(<input>)) < N)` for every input series the
+expression consumes, where `timestamp()` reads a sample's own timestamp and
+`N` equals `maxSampleAgeSeconds`. Missing input series evaluate to an empty
+vector and fail closed; multi-target pools that must block when a target
+disappears past lookback should also assert expected target coverage (for
+example `and on() (count(<input>) >= <expected>)`). Courier does not interpret
+the query, so only the operator's query can hold the two bounds in step. Failures fail closed like the
 rest of the seam: an empty result, more than one result series, a non-finite
 (NaN/Inf), negative, or over-100 value, a malformed response, a Prometheus
 `error` status, a non-2xx HTTP status, a
@@ -963,7 +966,12 @@ local serving pool shared with other agents looks free when Courier
 under-observes it. Courier's own already-admitted runs stay reserved by the
 lane/group count above: a `Claimed` or `Running` run holds its lane entitlement
 even while it does shell or tool work and generates no tokens, so a run idle
-between tool calls does not release its slot. The query and threshold contract
+between tool calls does not release its slot. Before launching a fresh
+topology from `Claimed` (including an infra-loss relaunch or CI-park repair),
+`resumeClaimed` rechecks the external posture and holds in `Claimed` while
+blocked/unknown — preserving the source claim and lane reservation — while
+allowing an already-live coordinator/control pod to finish idempotent
+recovery to `Running`. The query and threshold contract
 is defined so the recording rule's busy-slot signal, Courier's lane concurrency,
 and the configured headroom together leave the identity above `blockAtPercent`.
 This is best-effort admission, not an atomic reservation shared with unrelated

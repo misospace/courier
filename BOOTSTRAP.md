@@ -767,13 +767,24 @@ missing reading. Guard it with a comparison on the samples' own timestamps:
 ```promql
 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots)
 and on() (time() - min(timestamp(pool_usable_slots)) < 90)
+and on() (time() - min(timestamp(pool_busy_slots)) < 90)
+and on() (time() - min(timestamp(pool_waiting_requests)) < 90)
 ```
 
 `timestamp()` returns the timestamp of each sample, so `min()` over the raw
-series names the oldest input. Once that age passes the bound the comparison
-drops its series, `and` drops the reading, and Courier blocks the identity.
-Guard every series the reading depends on, and keep the guard bound equal to
-`maxSampleAgeSeconds`: Courier does not read the query.
+series names the oldest input. Once any guarded input ages past the bound the
+comparison drops its series, `and` drops the reading, and Courier blocks the
+identity. Guard every series the reading depends on, and keep the guard bound
+equal to `maxSampleAgeSeconds`: Courier does not read the query.
+
+If any required input series is absent (no samples in Prometheus's lookback
+window), `sum(...)` and `min(timestamp(...))` evaluate to an empty vector and
+the query returns no series, failing closed as `invalid-observation`. Do not
+mask a missing input with `or vector(0)`. Because `min(timestamp(...))` only
+inspects samples that exist, export zero-valued series for every expected
+target (including zero waiting requests) and, if partial-pool disappearance
+past lookback should block admission, add an explicit target-count guard such
+as `and on() (count(pool_usable_slots) >= <expected_targets>)`.
 
 `maxSampleAgeSeconds` is separate from `maxAgeSeconds`, which bounds Courier's
 own time since the last successful fetch. An empty result, more than one result
@@ -793,7 +804,7 @@ externalCapacity:
     - capacityID: local-pool
       provider: prometheus
       baseURL: http://prometheus-operated.monitoring.svc:9090
-      query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots) and on() (time() - min(timestamp(pool_usable_slots)) < 90)
+      query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots) and on() (time() - min(timestamp(pool_usable_slots)) < 90) and on() (time() - min(timestamp(pool_busy_slots)) < 90) and on() (time() - min(timestamp(pool_waiting_requests)) < 90)
       maxSampleAgeSeconds: 90
       blockAtPercent: 15
       resumeAtPercent: 25
