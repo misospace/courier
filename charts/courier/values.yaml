@@ -322,6 +322,18 @@ secure:
       namespace: ""
       podSelector: {}
       port: 0
+  # -- Advisory independent completion check (#935) for prematurely stopped
+  # native coordinators. `mode` is off (the disabled baseline), observe (run
+  # the bounded decision-model check and record telemetry only), or act (also
+  # automate the single bounded continuation a continue verdict permits);
+  # observe and act require `model`, the identifier the deployment's model
+  # gateway serves the judge under, and a configured secure.modelGateway.url.
+  # The check is deployment configuration, never a lane role: it rides the
+  # same gateway as every other model call, and a half-configured block fails
+  # the render.
+  completionAdvisory:
+    mode: ""
+    model: ""
 
 # -- Optional Prometheus Operator ServiceMonitor for the controller's
 # metrics endpoint (port 8080). When enabled, renders a `<release>-metrics`

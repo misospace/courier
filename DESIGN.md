@@ -1090,6 +1090,26 @@ content-based loop-detector — the same tool call, same args, same result, N
 times — remains a possible **V2** addition; it is orthogonal to the heartbeat
 and must be tuned not to false-kill genuinely slow, varied work.
 
+The mirror failure — a native coordinator that stops *early*, ending a turn
+with a promise for later work or an ambiguous stop and no valid outcome
+declaration — is the advisory independent completion check (#935): one
+narrow, off-by-default second opinion, not another completion authority. When
+the deployment binds a decision model, the harness consults it through the
+existing model gateway at exactly one point — a turn that ended without tool
+requests whose final message fails the outcome declaration — under a
+deterministic trigger policy that never fires on a verified completion, a
+provider outage, a latched prerequisite, the soft-stop latch, the budget-stop
+grace, in-flight work, a repeated equivalent stop, or a spent cap of two
+requests per run. The judge receives one bounded request with a sanitized,
+untrusted-framed evidence summary and no tools, shell, credentials, or
+transcript, and must answer one strict structured verdict; only the `continue`
+verdict in the deployment's `act` mode automates anything, and the automated
+continuation is the harness's own clarification turn. Every other verdict,
+failure, or malformed answer degrades to the run's existing behavior, and the
+deterministic machinery — #901 budgets, soft-stop, prerequisite latch,
+publication and no-progress checks — remains the only authority over the
+run's ending. See [docs/completion-advisory.md](./docs/completion-advisory.md).
+
 ## Operator-initiated soft-stop
 
 **Problem.** A Running coordinator has no supported way to receive an operator

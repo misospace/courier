@@ -308,6 +308,15 @@ const (
 	EnvGatewayURL     = "COURIER_GATEWAY_URL"
 	EnvGatewayKeyFile = "COURIER_GATEWAY_KEY_FILE"
 
+	// EnvCompletionAdvisoryMode and EnvCompletionAdvisoryModel carry the
+	// deployment-level advisory independent completion check (#935) into
+	// trusted control: the mode (off, observe, act) and the decision model
+	// the deployment's gateway serves the judge under. Both are deployment
+	// configuration; neither is a lane role, and the check rides the same
+	// gateway endpoint and key as every other model call.
+	EnvCompletionAdvisoryMode  = "COURIER_COMPLETION_ADVISORY_MODE"
+	EnvCompletionAdvisoryModel = "COURIER_COMPLETION_ADVISORY_MODEL"
+
 	EnvControlSA    = "COURIER_CONTROL_SA"
 	EnvControlSAUID = "COURIER_CONTROL_SA_UID"
 
