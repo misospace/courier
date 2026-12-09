@@ -2431,16 +2431,20 @@ and the acceptance tests below are satisfied.
   `ErrNoContextCapacity` — no implicit default. Trigger: a step boundary
   compacts at `floor(effective × compactAtPercent)` or when the next turn plus
   the output reservation would cross the effective limit, and never mid-turn.
-  Preservation: digest selection never includes a protected turn (pinned
-  brief/objective, settled `Decision`s, `OwnedFiles`, the most recent turn),
-  the post-condition `After + outputReservation ≤ effective` holds whenever it
-  compacts and the digest actually reclaims (`After < Before`), and it fails
-  closed (`ErrCompactionCannotFit`) rather than truncating protected state.
+  Preservation: digest selection never includes a protected turn (the pinned
+  brief/objective — the sole carrier of the settled `Decision`s and
+  `OwnedFiles` — and the most recent turn), the post-condition `After +
+  outputReservation ≤ effective` holds whenever it compacts and the digest
+  actually reclaims (`After < Before`), and it fails closed
+  (`ErrCompactionCannotFit`) rather than truncating protected state.
   Provenance: the digest is a pair — a system-role runtime note (the fixed
-  compaction header plus the settled state verbatim, harness-authored bytes
-  only) and a user-role quote digest (bounded per-message quotes framed as
-  untrusted data) — so compaction never promotes transcript text into
-  system/developer framing on any transport (#940).
+  compaction header, harness-authored bytes only) and a user-role quote
+  digest (bounded per-message quotes framed as untrusted data). The settled
+  state is never re-injected into the digest: brief-derived strings are
+  model-authored, and the pinned brief that carries them is never digested,
+  so they stay in their original user-role task framing. Compaction therefore
+  never promotes transcript or brief-derived text into system/developer
+  framing on any transport (#940).
   Hysteresis: a successful compaction returns a calibrated `BudgetAfter` whose
   compact point is raised above the post-compaction `After`, so the next step
   boundary's `ShouldCompact` does not re-fire on the just-compacted state —

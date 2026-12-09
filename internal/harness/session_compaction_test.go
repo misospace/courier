@@ -239,9 +239,10 @@ func TestCompactAtCompactPointPreservesOrderAndEmits(t *testing.T) {
 }
 
 // TestCompactPreservesSettledStateVerbatim pins the settled-state rule: the
-// pinned brief survives, and the digest re-injects the brief's decisions and
-// owned files byte-for-byte. A delegate that loses its settled decisions
-// re-derives them, which is how compacted work contradicts the plan.
+// pinned brief is the settled state's only carrier, and it survives
+// compaction byte-for-byte — decisions and owned files included. The digest
+// never re-injects them: brief-derived strings are model-authored and must
+// not ride system-role framing (#940).
 func TestCompactPreservesSettledStateVerbatim(t *testing.T) {
 	budget := compactBudget(t, 4000)
 	brief := Brief{
@@ -253,10 +254,10 @@ func TestCompactPreservesSettledStateVerbatim(t *testing.T) {
 		OwnedFiles:   []string{"internal/harness/session.go", "internal/harness/brief.go"},
 	}
 	session := &Session{budget: budget, role: brief.Role}
-	session.Pin(Message{Role: "system", Content: briefText(brief) + "\n\n" + subagentFraming})
-	session.Settle(settledStateBlock(brief))
+	session.Pin(Message{Role: "system", Content: subagentFraming})
+	session.Pin(Message{Role: "user", Content: briefText(brief)})
 	appendTurns(session, 15)
-	pinned := session.Messages[:1]
+	pinned := session.Messages[:2]
 
 	_, compacted, err := session.Compact(nil)
 	if err != nil {
@@ -265,22 +266,22 @@ func TestCompactPreservesSettledStateVerbatim(t *testing.T) {
 	if !compacted {
 		t.Fatal("compaction did not fire over a grown brief transcript")
 	}
-	if !sameMessages(session.Messages[:1], pinned) {
-		t.Fatal("the pinned brief message was changed or digested")
+	if !sameMessages(session.Messages[:2], pinned) {
+		t.Fatal("the pinned brief messages were changed or digested")
 	}
-	digest := session.Messages[1]
+	note := session.Messages[2]
+	if note.Role != "system" {
+		t.Fatalf("digest note = %+v, want a system message", note)
+	}
 	for _, fragment := range []string{
 		"Settled decisions (apply exactly, do not re-derive):",
 		"- storage: git, no PVC",
 		"- merge: never, human gate",
 		"Owned files: internal/harness/session.go, internal/harness/brief.go",
 	} {
-		if !strings.Contains(digest.Content, fragment) {
-			t.Fatalf("digest dropped settled state %q:\n%s", fragment, digest.Content)
+		if strings.Contains(note.Content, fragment) {
+			t.Fatalf("digest re-injects settled state %q into system framing:\n%s", fragment, note.Content)
 		}
-	}
-	if !strings.Contains(digest.Content, settledStateBlock(brief)) {
-		t.Fatal("the digest does not carry the settled-state block verbatim")
 	}
 	// The most recent turn survives verbatim: the model must still be able to
 	// read what it last said and the tool result that answered it.
@@ -637,8 +638,9 @@ func TestRunBriefFailsClosedOnUnfittableCompaction(t *testing.T) {
 
 // TestRunBriefCompactsAndCarriesSettledState drives a real delegate session to
 // a step-boundary compaction. The coder's brief is pinned, its settled
-// decisions and owned files are re-injected verbatim into the digest, and the
-// delegate still reaches its final result.
+// decisions and owned files survive in the pinned brief across the
+// compaction — never re-injected into system framing — and the delegate still
+// reaches its final result.
 func TestRunBriefCompactsAndCarriesSettledState(t *testing.T) {
 	turn := strings.Repeat("reading the repository. ", 40)
 	gateway, mock, cleanup := gatewayFor(
@@ -693,11 +695,11 @@ func TestRunBriefCompactsAndCarriesSettledState(t *testing.T) {
 			t.Fatalf("event model = %q, want the coder's bound model", event.Model)
 		}
 	}
-	// The digest the delegate actually reads carries the settled state
-	// verbatim, so a compacted brief still applies the decisions it was
-	// given instead of re-deriving them. The assertion reads the digest
-	// message itself: the pinned brief repeats the same text on every
-	// request, so searching the whole body would pass with an empty digest.
+	// The settled state survives in the pinned brief, which rides every
+	// request; the digest never re-injects it into system framing. The
+	// assertion reads the digest message itself: the pinned brief repeats the
+	// same text on every request, so a whole-body search would pass even with
+	// settled text inside the note.
 	last := mock.calls[len(mock.calls)-1].rawBody
 	digest := digestFromRequest(t, last)
 	if digest == "" {
@@ -708,8 +710,16 @@ func TestRunBriefCompactsAndCarriesSettledState(t *testing.T) {
 		"storage: git, no PVC",
 		"Owned files: internal/harness/session.go",
 	} {
-		if !strings.Contains(digest, fragment) {
-			t.Fatalf("the compaction digest dropped settled state %q:\n%s", fragment, digest)
+		if strings.Contains(digest, fragment) {
+			t.Fatalf("the compaction digest re-injects settled state %q into system framing:\n%s", fragment, digest)
+		}
+		if !strings.Contains(last, fragment) {
+			t.Fatalf("the delegate's final request lost the settled state %q entirely:\n%s", fragment, last)
+		}
+	}
+	for _, message := range decodeRequest(t, last).Messages {
+		if message.Role == "system" && strings.Contains(message.Content, "Settled decisions") {
+			t.Fatalf("a system-role wire entry carries the settled state:\n%s", last)
 		}
 	}
 }

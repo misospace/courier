@@ -1761,10 +1761,10 @@ func (c *Coordinator) runBrief(ctx context.Context, brief Brief) (summary string
 	if c.skills != nil {
 		session.Pin(Message{Role: "system", Content: c.skills.Section()})
 	}
+	// The brief is the delegate's task turn and its settled state's only
+	// carrier: compaction never digests pinned messages, so the pinned brief
+	// keeps the decisions the delegate must apply exactly, in task authority.
 	session.Pin(Message{Role: "user", Content: briefText(brief)})
-	// The brief's settled state is re-injected verbatim into every digest:
-	// a delegate that loses its decisions mid-brief must not re-derive them.
-	session.Settle(settledStateBlock(brief))
 	for {
 		// Trusted control's own conditions gate the brief at every model
 		// boundary (#737): before the request, so a latch already tripped
