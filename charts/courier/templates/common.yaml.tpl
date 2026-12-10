@@ -835,7 +835,6 @@ the pair guard below rather than an opaque template error. */}}
 {{- $hasConsoleCookieSecure := false }}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
 {{- $effectiveTrustedHeader := $operatorConsole.auth.trustedHeader }}
-{{- $consoleArgCount := len $consoleArgs }}
 {{- /* Every raw flag whose guards, injections, and Secret mounts follow the
   console binary is resolved with the same courier.scanGoFlags model as the
   manager and raw-console scans: both -flag and --flag spellings, a bare flag
@@ -844,7 +843,7 @@ the pair guard below rather than an opaque template error. */}}
   the flags counting. A scan courier-console would exit on fails the render
   rather than booting a console that exits. */}}
 {{- $consoleArgScan := dict }}
-{{- $_ := include "courier.scanConsoleArgs" (dict "args" $consoleArgs "watch" (list "auth-mode" "trusted-header" "session-key-file" "operator-tokens-file" "backend-url" "forge-base-url" "readapi-token-file" "bind" "cookie-secure" "contribute-status-url" "contribute-status-token-file") "out" $consoleArgScan) }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" $consoleArgs "watch" (list "auth-mode" "trusted-header" "session-key-file" "operator-tokens-file" "backend-url" "forge-base-url" "readapi-token-file" "bind" "cookie-secure" "contribute-status-url" "contribute-status-token-file" "contribute-url" "contribute-token-file") "out" $consoleArgScan) }}
 {{- if get $consoleArgScan "broken" }}
 {{- fail "controllers.console.containers.console.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag courier-console does not define: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
 {{- end }}
@@ -863,6 +862,13 @@ the pair guard below rather than an opaque template error. */}}
 {{- if hasKey $consoleArgScan "readapi-token-file" }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
 {{- if hasKey $consoleArgScan "bind" }}{{- $hasConsoleBind = true }}{{- end }}
 {{- if hasKey $consoleArgScan "cookie-secure" }}{{- $hasConsoleCookieSecure = true }}{{- end }}
+{{- if hasKey $consoleArgScan "contribute-url" }}{{- $hasConsoleContributeURL = true }}{{- $effectiveContributeURL = get $consoleArgScan "contribute-url" }}{{- end }}
+{{- if hasKey $consoleArgScan "contribute-token-file" }}
+{{- $hasConsoleContributeTokenFile = true }}
+{{- /* a raw token-file flag suppresses the values-derived append, so its
+last-wins parsed value — empty included — is the effective one */}}
+{{- $effectiveContributeToken = not (empty (get $consoleArgScan "contribute-token-file")) }}
+{{- end }}
 {{- $contributeStatusTokenPath := "/etc/courier/console/contribute-status-token" }}
 {{- /* The values-derived status flags are appended after the raw args, so
   resolve them against the final argv with the same scan: a positional or --
@@ -885,19 +891,20 @@ the pair guard below rather than an opaque template error. */}}
 {{- fail "operatorConsole.contributeStatus.tokenSecret cannot reach courier-console: the injected --contribute-status-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
 {{- end }}
-{{- range $i, $arg := $consoleArgs }}
-{{- /* the contribute flags count in both spellings: --flag=value and a
-bare --flag whose value is the next argument, the spelling the binary's
-own parser also accepts, so the pair guard below sees what it will run. */}}
-{{- if hasPrefix "--contribute-url=" $arg }}{{- $hasConsoleContributeURL = true }}{{- $effectiveContributeURL = trimPrefix "--contribute-url=" $arg }}{{- end }}
-{{- if and (eq $arg "--contribute-url") (lt (add1 $i) $consoleArgCount) (not (hasPrefix "-" (index $consoleArgs (add1 $i)))) }}
-{{- $hasConsoleContributeURL = true }}
-{{- $effectiveContributeURL = index $consoleArgs (add1 $i) }}
+{{- /* The values-derived POST pair flags take the same appended-after-raw-args
+  path, so the same final-argv reachability scan guards them: a positional
+  argument or -- leaves them where Go stops parsing. */}}
+{{- $pendingContributeArgs := list }}
+{{- if and $consoleContributeValues.url (not $hasConsoleContributeURL) }}{{- $pendingContributeArgs = append $pendingContributeArgs (printf "--contribute-url=%s" $consoleContributeValues.url) }}{{- end }}
+{{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $pendingContributeArgs = append $pendingContributeArgs "--contribute-token-file=/etc/courier/console/contribute-token" }}{{- end }}
+{{- if $pendingContributeArgs }}
+{{- $renderedContributeScan := dict }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" (concat $consoleArgs $pendingContributeArgs) "watch" (list "contribute-url" "contribute-token-file") "out" $renderedContributeScan) }}
+{{- if and $consoleContributeValues.url (not (hasKey $renderedContributeScan "contribute-url")) }}
+{{- fail "operatorConsole.contribute.url cannot reach courier-console: the injected --contribute-url rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
-{{- if hasPrefix "--contribute-token-file=" $arg }}{{- $hasConsoleContributeTokenFile = true }}{{- $effectiveContributeToken = true }}{{- end }}
-{{- if and (eq $arg "--contribute-token-file") (lt (add1 $i) $consoleArgCount) (not (hasPrefix "-" (index $consoleArgs (add1 $i)))) }}
-{{- $hasConsoleContributeTokenFile = true }}
-{{- $effectiveContributeToken = true }}
+{{- if and $consoleContributeValues.tokenSecret (not (hasKey $renderedContributeScan "contribute-token-file")) }}
+{{- fail "operatorConsole.contribute.tokenSecret cannot reach courier-console: the injected --contribute-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
 {{- end }}
 {{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") }}
