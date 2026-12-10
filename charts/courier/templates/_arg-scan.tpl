@@ -38,7 +38,7 @@
 {{- if or (eq $name "") (hasPrefix "-" $name) (has $name $helpFlags) }}
 {{- $stop = true }}{{- $_ := set $out "broken" true }}
 {{- else if has $name $watch }}
-{{- if not $inline }}
+{{- if and (not $inline) (not (has $name $bools)) }}
 {{- if lt (add1 $i) $count }}{{- $value = index $args (add1 $i) }}{{- $skip = true }}
 {{- else }}{{- $stop = true }}{{- $_ := set $out "broken" true }}{{- end }}
 {{- end }}

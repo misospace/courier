@@ -149,6 +149,21 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 		t.Fatalf("$consoleBoolFlags = %v, want the boolean flags registered by cmd/courier-console/main.go %v", got, sortedKeys(console.bools))
 	}
 
+	// console-networkpolicy.yaml.tpl keeps its own copy of the console boolean
+	// list to resolve the effective mode through the same scan as
+	// common.yaml.tpl, so the two templates cannot disagree on the mode a raw
+	// override selects. Pin that copy to the same binary and require the
+	// effective mode to come from courier.scanGoFlags, not a hasPrefix scan.
+	policy := mustReadChartFile(t, "templates/console-networkpolicy.yaml.tpl")
+	if got := templateStringList(t, policy, "consoleBoolFlags"); !sameStringSet(got, console.bools) {
+		t.Fatalf("console-networkpolicy.yaml.tpl $consoleBoolFlags = %v, want the same console booleans registered by cmd/courier-console/main.go %v", got, sortedKeys(console.bools))
+	}
+	for _, name := range []string{"auth-mode", "trusted-header"} {
+		if !strings.Contains(policy, `"`+name+`"`) || !strings.Contains(policy, `include "courier.scanGoFlags"`) {
+			t.Fatalf("console-networkpolicy.yaml.tpl no longer resolves --%s through courier.scanGoFlags", name)
+		}
+	}
+
 	// Every flag courier.scanGoFlags watches must exist as a value-taking
 	// flag in the binary that resolves it.
 	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace"}
