@@ -643,6 +643,28 @@ jobs:
           for file in LICENSE NOTICE LICENSES/Apache-2.0.txt; do
             tar -xOzf "$chart" "courier/$file" | cmp - "$file"
           done
+          # The packaged OCI chart must carry the canonical observability assets
+          # verbatim (#1010), not merely the source checkout.
+          for file in observability/dashboards/courier-overview.json observability/rules/courier-alerts.yml; do
+            tar -xOzf "$chart" "courier/$file" | cmp - "$file"
+          done
+          # Render from the packaged chart, not the checkout: flags off stay clean,
+          # flags on render both resources with A8 scoped to the release Service.
+          if helm template courier "$chart" --namespace courier-system \
+            | grep -q -E '^kind: PrometheusRule|^kind: ConfigMap'; then
+            echo "packaged chart renders observability resources with the flags off"
+            exit 1
+          fi
+          helm template courier "$chart" --namespace courier-system \
+            --set grafanaDashboards.enabled=true --set prometheusRule.enabled=true \
+            > rendered-observability.yaml
+          test "$(grep -c '^kind: ConfigMap' rendered-observability.yaml)" -eq 1
+          test "$(grep -c '^kind: PrometheusRule' rendered-observability.yaml)" -eq 1
+          grep -q 'up{service="courier-metrics",namespace="courier-system"}' rendered-observability.yaml
+          if grep -qF '.*courier.*' rendered-observability.yaml; then
+            echo "rendered PrometheusRule kept the un-scoped .*courier.* job matcher"
+            exit 1
+          fi
           test "$(grep -c '^kind: CustomResourceDefinition' rendered.yaml)" -eq 2
           app_version=$(awk '$1 == "appVersion:" { print $2; exit }' charts/courier/Chart.yaml)
           test "$(grep -c -F "image: ghcr.io/misospace/courier:${app_version}" rendered.yaml)" -eq 1
