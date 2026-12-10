@@ -626,7 +626,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			// start from the base delay again rather than inherit this
 			// failure's place in the schedule.
 			r.clearPreflightBackoffAfterLaunch(ctx, &run)
-			if result.Requeue || result.RequeueAfter > 0 {
+			if result.RequeueAfter > 0 {
 				// Provisioning is in flight; the run stays Claimed and the
 				// next reconcile resumes it.
 				return result, nil
@@ -970,7 +970,7 @@ func (r *CoderRunReconciler) resumeClaimed(ctx context.Context, run *courierv1al
 		// The launch succeeded, so the gate the previous failure recorded is
 		// spent: a later failure must start from the base delay again.
 		r.clearPreflightBackoffAfterLaunch(ctx, run)
-		if result.Requeue || result.RequeueAfter > 0 {
+		if result.RequeueAfter > 0 {
 			return result, nil
 		}
 	} else if err := r.Launch(ctx, run); err != nil {
@@ -1647,7 +1647,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 				return ctrl.Result{}, err
 			}
 			r.emitPhaseTransition(run, courierv1alpha1.PhaseVerifying, map[string]any{"exit_code": exitCode})
-			return ctrl.Result{Requeue: true}, nil
+			return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 		}
 		// An external-dependency block carries the coordinator's bounded
 		// reason into the source report, exactly like a declared question.
@@ -1752,7 +1752,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 	// heartbeat's state — legacy pods never write one. The backstop covers
 	// both a missing coordinator and one the cache can only see as an
 	// unobservable dead object.
-	if result.RequeueAfter > 0 || result.Requeue {
+	if result.RequeueAfter > 0 {
 		return result, nil
 	}
 	if coordinator := coordinatorPodOf(pods.Items, run); coordinator == nil || coordinatorPodUnrecoverable(coordinator) {

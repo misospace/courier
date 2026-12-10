@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 the scan is build-tag agnostic by design; go/packages is not needed here.
 package courier
 
 import (

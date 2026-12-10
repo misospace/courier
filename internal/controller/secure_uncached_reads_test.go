@@ -100,7 +100,7 @@ func TestSecureProvisionReadsRestrictedKindsUncached(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LaunchSecure: %v", err)
 	}
-	if result.Requeue || result.RequeueAfter > 0 {
+	if result.RequeueAfter > 0 {
 		t.Fatalf("provisioning returned a requeue: %#v", result)
 	}
 	if !topologyPodsExistCached(ctx, t, c, run) {
@@ -125,7 +125,7 @@ func TestSecureProvisioningPassesStayUncached(t *testing.T) {
 		if err != nil {
 			t.Fatalf("provisioning pass %d: %v", pass, err)
 		}
-		if result.Requeue || result.RequeueAfter > 0 {
+		if result.RequeueAfter > 0 {
 			t.Fatalf("provisioning pass %d returned a requeue: %#v", pass, result)
 		}
 	}

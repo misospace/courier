@@ -61,12 +61,10 @@ govulncheck: $(LOCALBIN) ## Run the Go vulnerability scanner.
 	GOBIN=$(LOCALBIN) go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 	$(GOVULNCHECK) ./...
 
-# Scoped to the package set with zero findings; other packages still report
-# pre-existing ones and need their own cleanup before being added here.
 .PHONY: staticcheck
-staticcheck: $(LOCALBIN) ## Run the Go static analyzer over the clean package set.
+staticcheck: $(LOCALBIN) ## Run the Go static analyzer over all packages.
 	GOBIN=$(LOCALBIN) go install honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION)
-	$(STATICCHECK) -checks "SA*,U1000" ./internal/console/... ./cmd/...
+	$(STATICCHECK) -checks "SA*,U1000" ./...
 
 .PHONY: ci-gating-test
 ci-gating-test: ## Run the image-gating truth table and the Docker build-context guard.

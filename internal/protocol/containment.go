@@ -516,8 +516,3 @@ func ArmAdoptedChildReaper() error {
 	})
 	return armErr
 }
-
-// errSubreaperUnsupported is returned on platforms without the prctl call.
-// The worker runs on Linux only; the stub exists so the package builds
-// wherever the rest of it builds.
-var errSubreaperUnsupported = errors.New("protocol: child-subreaper adoption is unavailable on this platform")

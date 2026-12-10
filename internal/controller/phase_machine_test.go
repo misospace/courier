@@ -1479,7 +1479,7 @@ func TestUnsupportedLifecycleReportWaitsForExplicitTokenAndRetriesPendingIntent(
 
 	for i := 0; i < 2; i++ {
 		result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
-		if err != nil || result.Requeue || result.RequeueAfter != 0 {
+		if err != nil || result.RequeueAfter != 0 {
 			t.Fatalf("unsupported reconcile %d = (%#v, %v), want no error or retry", i, result, err)
 		}
 	}
@@ -1510,7 +1510,7 @@ func TestUnsupportedLifecycleReportWaitsForExplicitTokenAndRetriesPendingIntent(
 		Client: client, Sources: NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 	}
-	if result, err := restarted.Reconcile(context.Background(), admissionRequest("run")); err != nil || result.Requeue || result.RequeueAfter != 0 {
+	if result, err := restarted.Reconcile(context.Background(), admissionRequest("run")); err != nil || result.RequeueAfter != 0 {
 		t.Fatalf("unsupported explicit retry = (%#v, %v), want no automatic retry", result, err)
 	}
 	if len(item.reports) != 2 {
@@ -1536,7 +1536,7 @@ func TestUnsupportedLifecycleReportWaitsForExplicitTokenAndRetriesPendingIntent(
 		t.Fatal(err)
 	}
 	item.reportErr = nil
-	if result, err := restarted.Reconcile(context.Background(), admissionRequest("run")); err != nil || result.Requeue || result.RequeueAfter != 0 {
+	if result, err := restarted.Reconcile(context.Background(), admissionRequest("run")); err != nil || result.RequeueAfter != 0 {
 		t.Fatalf("accepted retry = (%#v, %v), want published without retry", result, err)
 	}
 	if len(item.reports) != 3 || item.reports[2].Result != source.ResultHandedOff || item.reports[2].PR != "42" || item.reports[2].Error != externalVerificationFailureReason || item.reports[2].IdempotencyKey != item.reports[0].IdempotencyKey {
@@ -1653,7 +1653,7 @@ func TestUnsupportedRetryTransientSequenceRetainsTokenAndIntent(t *testing.T) {
 		if i == 0 && result.RequeueAfter <= 0 {
 			t.Fatalf("transient retry result = %#v, want bounded automatic retry", result)
 		}
-		if i == 1 && (result.Requeue || result.RequeueAfter != 0) {
+		if i == 1 && (result.RequeueAfter != 0) {
 			t.Fatalf("unsupported retry result = %#v, want no automatic retry", result)
 		}
 		if i == 0 {
@@ -1723,7 +1723,7 @@ func TestUnsupportedRetryTransientThenSuccessConsumesToken(t *testing.T) {
 	}
 	item.reportErr = nil
 	result, err = reconciler.Reconcile(context.Background(), admissionRequest("run"))
-	if err != nil || result.Requeue || result.RequeueAfter != 0 {
+	if err != nil || result.RequeueAfter != 0 {
 		t.Fatalf("successful retry = (%#v, %v), want published", result, err)
 	}
 	var published courierv1alpha1.CoderRun
@@ -1769,7 +1769,7 @@ func TestUnsupportedRetryTransientThenUnsupportedKeepsNewerAnnotationEligible(t 
 		t.Fatal(err)
 	}
 	item.reportErr = fmt.Errorf("%w: still unsupported", source.ErrUnsupportedOutcome)
-	if result, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil || result.Requeue || result.RequeueAfter != 0 {
+	if result, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil || result.RequeueAfter != 0 {
 		t.Fatalf("unsupported in-flight retry = (%#v, %v), want settled without automatic retry", result, err)
 	}
 	var settled courierv1alpha1.CoderRun
@@ -2423,7 +2423,7 @@ func TestTransientReportKeepsRunTerminalAndRetriesSeparately(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Reconcile() error = %v", err)
 	}
-	if result.RequeueAfter != 0 || result.Requeue {
+	if result.RequeueAfter != 0 {
 		t.Fatalf("second Reconcile() result = %#v, want no requeue once the report is published", result)
 	}
 	if len(item.reports) != 2 {
@@ -2529,7 +2529,7 @@ func TestTransientTransitionKeepsRunTerminalAndRetriesReport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Reconcile() error = %v", err)
 	}
-	if result.RequeueAfter != 0 || result.Requeue {
+	if result.RequeueAfter != 0 {
 		t.Fatalf("second Reconcile() result = %#v, want no requeue once the report is published", result)
 	}
 	if len(item.reports) != 1 {
