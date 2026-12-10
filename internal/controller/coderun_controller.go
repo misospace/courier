@@ -2017,23 +2017,11 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 }
 
-// settleDeclaredNoChange settles a fix-pr run that declared no change on
-// an open, green pull request (#1025). The decision is evidence-gated:
-// the configured forge capability reads the review state of the observed
-// head, and only a positive resolved reading settles the run as
-// AwaitingReview with the source's already-addressed result carrying the
-// bounded evidence.
-//
-// Every non-settling outcome parks for an operator via NeedsHuman so an
-// unchanged run never silently replays: a definite reading that is not a
-// positive resolution (a standing changes-requested decision, or an unknown
-// state such as comment-only feedback or an approval pinned to another
-// commit), and a reading that could not be taken at all (no resolver, an
-// unparseable PR identity, or a failed or incomplete read), park alike. The
-// source's cooldown re-offer is never used: a wait reactivation re-offers
-// the item to a full worker run — uncapped for consecutive waits on the
-// PR-fix queue — replaying the unchanged declaration against worker capacity
-// without new evidence or a human decision.
+// settleDeclaredNoChange settles a declared no-change fix-pr run only on a
+// positive, evidence-gated reading of the forge review state at the observed
+// head (#1025); any other reading parks for an operator via NeedsHuman rather
+// than replaying, since the source's cooldown re-offer would return the
+// unchanged declaration to a full, uncapped worker run.
 func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
 	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
 	if ok && evidence.Verdict == PRFeedbackResolved {
@@ -2593,21 +2581,11 @@ func (r *CoderRunReconciler) retryTerminalLifecycle(ctx context.Context, run *co
 	return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, intent)
 }
 
-// retryAlreadyAddressedNoChange re-reads the forge review state and
-// re-verifies the settled head's CI before a pending already-addressed
-// no-change report is republished: replaying the evidence stored at settle
-// time would suppress a change request, comment, or red check that arrived
-// after the settle. The review re-read targets the head the settlement
-// observed — recorded at settle — not the claim-time head, so a head that
-// advanced between claim and settle does not strand the settled claim behind
-// the observer's currency check. A fresh resolved reading with CI still green
-// on that head — or the pull request merged, the work shipped — republishes
-// with the fresh bounded evidence; a definite reading that is not a positive
-// resolution, a reading that could not be taken, or CI no longer verified
-// green on the settled head parks for an operator, the same fail-closed
-// landing the original settlement uses; a transiently pending check set or a
-// failed observation keeps the report pending under the ordinary report-retry
-// cadence.
+// retryAlreadyAddressedNoChange republishes a pending already-addressed
+// no-change report only after re-reading the forge review state and
+// re-verifying CI on the head the settlement observed (#1025). Replaying the
+// evidence stored at settle time would suppress a change request, comment, or
+// red check that arrived after the settle, so a fresh reading decides.
 func (r *CoderRunReconciler) retryAlreadyAddressedNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem) (ctrl.Result, error) {
 	pr := run.Status.PR
 	settleHead := run.Status.NoChangeSettleHeadSHA
