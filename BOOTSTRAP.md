@@ -442,8 +442,11 @@ review feedback was addressed: an open no-change attempt settles
 `already_addressed` only on the controller's resolved forge-evidence reading
 of the review state at the observed head, and every other reading —
 unresolved, unknown, or unreadable — parks for an operator via `NeedsHuman`,
-so the source's cooldown re-offer never consumes worker capacity without new
-evidence. A delayed already-addressed report is republished only after a
+so no reading's cooldown re-offer consumes worker capacity without new
+evidence. A retained pre-migration no-change report without an
+evidence-verified settlement keeps its pre-upgrade `waiting-external` replay
+instead of a park, and the attempt that replay re-offers is settled by this
+same rule. A delayed already-addressed report is republished only after a
 fresh resolved reading and a re-verified green CI observation on the settled
 head. Neither claims a push. Recovery requires a fresh source attempt
 identity; prior runs and evidence remain retained.

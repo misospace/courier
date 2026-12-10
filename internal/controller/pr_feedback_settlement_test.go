@@ -580,6 +580,41 @@ func TestDeclaredNoChangeAlreadyAddressedRetryWithoutObserverParks(t *testing.T)
 	}
 }
 
+// The already-addressed result is a settlement claim, so it rides only the
+// awaiting-review phase that settled it: a run parked for an operator that
+// still carries a pending already-addressed report intent publishes its own
+// blocked result, never a resolution claim.
+func TestAlreadyAddressedResultRidesOnlyTheSettlingPhase(t *testing.T) {
+	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseNeedsHuman)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	run.Status.PR = "42"
+	apimeta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               lifecycleReportedCondition,
+		Status:             metav1.ConditionFalse,
+		Reason:             lifecycleReportPendingAlreadyAddressedReason,
+		Message:            evidence,
+		LastTransitionTime: metav1.NewTime(time.Now()),
+	})
+	client := phaseClient(t, run)
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if len(item.reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one", item.reports)
+	}
+	if item.reports[0].Result != source.ResultBlocked {
+		t.Fatalf("report result = %q, want %q — a parked run never publishes a resolution claim", item.reports[0].Result, source.ResultBlocked)
+	}
+}
+
 // switchingWorldObserver serves the two settle observations and then flips to
 // the retry-time world each case under test exercises.
 type switchingWorldObserver struct {

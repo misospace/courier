@@ -2323,7 +2323,9 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 		startedAt = &t
 	}
 	lifecycle := lifecycleForPhase(phase, run.Spec.Mode, state, run.Status.PR, startedAt, intent)
-	if intent.alreadyAddressed {
+	// The already-addressed result is a settlement claim, so it rides only the
+	// phase that settled it; a parked or failed phase keeps its own result.
+	if intent.alreadyAddressed && phase == courierv1alpha1.PhaseAwaitingReview {
 		lifecycle.Result = source.ResultAlreadyAddressed
 		lifecycle.Evidence = intent.evidence
 	}

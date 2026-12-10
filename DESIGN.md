@@ -504,9 +504,12 @@ on the run branch; the declaration never substitutes for that check (#169):
       forge does not attribute to a repository relationship, or feedback
       newer than the last head approval — and a read that could not be
       taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
-      source's cooldown re-offer is never used for these: a wait reactivation re-offers the item to a
+      source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
       full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
-      declaration against worker capacity without new evidence or a human decision. A bare declaration is never settlement authority;
+      declaration against worker capacity without new evidence or a human decision. A retained pre-migration
+      no-change report without an evidence-verified settlement is the exception on Courier's side: its replay
+      keeps the pre-upgrade `waiting-external` wait, and the attempt that wait re-offers is settled by this
+      same evidence-gated rule. A bare declaration is never settlement authority;
       neither mode resolves the source on the coordinator's word alone.
 - **`needs_decision`** — a real decision the coordinator cannot make. The
   executor posts the complete question as a redacted issue/PR comment and exits
@@ -3788,7 +3791,9 @@ legitimate cluster-wide Node List per launch pass.
     submitted against the observed head, no reviewer holding a changes-requested decision,
     no review or comment newer than that approval, and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
-    and bounded evidence. A pending already-addressed report is never republished against stored
+    and bounded evidence. That result rides the settling phase alone: a run parked or failed for
+    another reason keeps its own result even when it carries a pending already-addressed intent.
+    A pending already-addressed report is never republished against stored
     evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
     that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
     pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
@@ -3804,7 +3809,10 @@ legitimate cluster-wide Node List per launch pass.
   retained pre-migration AwaitingReview no-change report without an
   evidence-verified settlement also fails closed to `waiting-external` on
   replay, without claiming a push or bypassing the head guard; the
-  evidence-gated settlement carries its own durable report intent.
+  evidence-gated settlement carries its own durable report intent. That replay
+  keeps the pre-upgrade wait rather than a park, so the attempt it re-offers
+  is settled by the same evidence-gated rule: it either settles on a positive
+  reading or parks for an operator, and the wait does not repeat.
   The previous run remains auditable; its completion does not settle later feedback.
   **HandedOff** is the separate terminal phase for a published resolve-issue PR
   whose stable red checks the source will repair; it is not a success, so it is

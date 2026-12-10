@@ -234,7 +234,7 @@ func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []
 	case timeMissing:
 		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, "feedback time unreported")
 	case newer:
-		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, "human feedback after the last head approval")
+		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, "feedback after the last head approval")
 	default:
 		return PRFeedbackResolved, prFeedbackEvidenceText(PRFeedbackResolved, headSHA, total, comments, blocking, headApprovals)
 	}
