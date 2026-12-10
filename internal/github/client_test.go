@@ -467,6 +467,60 @@ func TestCommitStatusesRejectPrematureEmptyPage(t *testing.T) {
 	}
 }
 
+func TestGetCheckRunsStopsAtPageCap(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		runs := make([]CheckRun, 100)
+		for i := range runs {
+			runs[i] = CheckRun{ID: int64(i + 1)}
+		}
+		// total_count sits one page beyond the cap, so full pages alone can
+		// never reach it and the cap is the only thing that ends the walk.
+		_ = json.NewEncoder(w).Encode(CheckRuns{TotalCount: maxCheckPages*100 + 100, CheckRuns: runs})
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.GetCheckRuns(context.Background(), "acme", "demo", "abc")
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("exceeded %d pages", maxCheckPages)) {
+		t.Fatalf("error = %v, want page-ceiling error", err)
+	}
+	if requests != maxCheckPages {
+		t.Fatalf("requests = %d, want %d", requests, maxCheckPages)
+	}
+}
+
+func TestGetCommitStatusesStopsAtPageCap(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		statuses := make([]CommitStatus, 100)
+		for i := range statuses {
+			statuses[i] = CommitStatus{State: "success"}
+		}
+		// total_count sits one page beyond the cap, so full pages alone can
+		// never reach it and the cap is the only thing that ends the walk.
+		_ = json.NewEncoder(w).Encode(CommitStatuses{TotalCount: maxCheckPages*100 + 100, Statuses: statuses})
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.GetCommitStatuses(context.Background(), "acme", "demo", "abc")
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("exceeded %d pages", maxCheckPages)) {
+		t.Fatalf("error = %v, want page-ceiling error", err)
+	}
+	if requests != maxCheckPages {
+		t.Fatalf("requests = %d, want %d", requests, maxCheckPages)
+	}
+}
+
 func TestCommitStatusStateMapsGitHubState(t *testing.T) {
 	for state, want := range map[string]controller.CheckState{
 		"pending":      controller.CheckStatePending,
