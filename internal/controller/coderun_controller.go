@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +60,7 @@ const (
 	provisioningCollisionStuckTerminatingReason             = "StuckTerminatingPod"
 	lifecycleReportSupportedCondition                       = "LifecycleReportSupported"
 	lifecycleReportPendingReason                            = "Pending"
+	lifecycleReportPendingAlreadyAddressedReason            = "PendingAlreadyAddressed"
 	lifecycleReportPendingBlockedReportParksPRFixReason     = "PendingBlockedReportParksPRFix"
 	lifecycleReportPendingWithErrorReason                   = "PendingWithError"
 	lifecycleReportPendingExternalVerificationFailureReason = "PendingExternalVerificationFailure"
@@ -87,6 +89,19 @@ type terminalLifecycleIntent struct {
 	// transition atomically with it (for example a closed-unmerged pull
 	// request settling AwaitingReview as NeedsHuman, #277).
 	conditions []metav1.Condition
+	// alreadyAddressed marks the evidence-verified no-change settlement
+	// (#1025): the run settles AwaitingReview and the source receives the
+	// already-addressed result with bounded evidence, never a push claim.
+	alreadyAddressed bool
+	// evidence is the bounded reading that supports an already-addressed
+	// settlement. Meaningful only with alreadyAddressed.
+	evidence string
+	// noChangeSettleHead is the PR head the resolved evidence reading
+	// observed at an already-addressed settlement. The transition records it
+	// on the run so a delayed report retry re-reads the forge against the
+	// certified head, not the claim-time head. Meaningful only with
+	// alreadyAddressed.
+	noChangeSettleHead string
 }
 
 // CoderRunReconciler reconciles a CoderRun object.
@@ -135,6 +150,14 @@ type CoderRunReconciler struct {
 	// Nil means post-review merges are never observed, so the run keeps the
 	// watch-only behavior of a deployment without a forge read path.
 	PullRequests PullRequestReader
+
+	// PRFeedback, when set, reads the authoritative review state of a pull
+	// request through the configured forge capability at a declared no-change
+	// settlement (#1025): only a positive resolved reading may settle the run
+	// as AwaitingReview with the source's already-addressed result. Nil — or
+	// any failed or unresolved reading — fails closed to an operator park, so
+	// unchanged work is never re-offered through the queue's cooldown.
+	PRFeedback PRFeedbackResolver
 
 	// WorkItemComments, when set, posts the bounded operator-authored
 	// notification to an already-done run's source work item once its
@@ -1984,17 +2007,64 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	}
 	if settled {
 		// Green CI does not prove queued review feedback was addressed. A
-		// no-change attempt on an open PR waits for authoritative resolution
-		// instead of claiming a push or authorizing already-addressed settlement.
+		// no-change attempt on an open PR settles only on an evidence-gated
+		// reading of the forge review state; everything else waits (#1025).
 		if run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR {
-			return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseBlockedExternal, pr, terminalLifecycleIntent{
-				error:      "no changes pushed; queued feedback resolution is not verified",
-				diagnostic: buildTerminalDiagnostic(r.clock(), nil, "", "", "", false, nil, ""),
-			}, nil)
+			return r.settleDeclaredNoChange(ctx, run, pr, observation.Head)
 		}
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{}, nil)
 	}
 	return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
+}
+
+// settleDeclaredNoChange settles a declared no-change fix-pr run only on a
+// positive, evidence-gated reading of the forge review state at the observed
+// head (#1025); any other reading parks for an operator via NeedsHuman rather
+// than replaying, since the source's cooldown re-offer would return the
+// unchanged declaration to a full, uncapped worker run.
+func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
+	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
+	if ok && evidence.Verdict == PRFeedbackResolved {
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
+			alreadyAddressed:   true,
+			evidence:           evidence.Evidence,
+			noChangeSettleHead: headSHA,
+		}, nil)
+	}
+	// Neither a definite non-resolution nor an unreadable reading is a
+	// transient: re-offering the same unchanged evidence would replay the
+	// no-change attempt against worker capacity forever. Park for an explicit
+	// operator decision.
+	reason := "no changes pushed; forge review evidence does not confirm the queued feedback is resolved"
+	if !ok {
+		reason = "no changes pushed; the forge review evidence could not be read, so resolution is not verified"
+	}
+	log.FromContext(ctx).V(1).Info("no-change settlement lacks a positive resolution; parking for an operator decision",
+		"run", run.Name, "readable", ok, "verdict", string(evidence.Verdict))
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+		error: reason,
+	}, nil)
+}
+
+// readNoChangeEvidence reads the forge review state for a declared no-change
+// attempt. It reports false when the reading could not be taken at all — no
+// resolver, an unparseable PR identity, or a failed read — so the caller fails
+// closed rather than infer a verdict.
+func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, bool) {
+	if r.PRFeedback == nil {
+		return PRFeedbackEvidence{}, false
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(pr))
+	if err != nil || number <= 0 {
+		return PRFeedbackEvidence{}, false
+	}
+	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA)
+	if err != nil {
+		log.FromContext(ctx).V(1).Info("no-change feedback evidence unavailable; failing closed",
+			"run", run.Name, "error", err.Error())
+		return PRFeedbackEvidence{}, false
+	}
+	return evidence, true
 }
 
 // enrichTerminalPR best-effort refreshes the observed PR for a run that
@@ -2035,6 +2105,12 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	// absence marks this reconcile as the one that records the run's metrics.
 	firstTerminal := run.Status.FinishedAt == nil
 	before := run.DeepCopy()
+	// Record the head the settlement's evidence reading observed so a delayed
+	// report retry re-reads the forge against the certified head, not the
+	// claim-time head. Set after the before-copy so the status patch carries it.
+	if intent.noChangeSettleHead != "" {
+		run.Status.NoChangeSettleHeadSHA = intent.noChangeSettleHead
+	}
 	// The run's control request is void once it is torn down: clear it and its
 	// acknowledgement so the terminal state carries no live request (#238).
 	run.Status.ControlRequest = nil
@@ -2071,12 +2147,12 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 		}
 		// Persist report intent with the phase so retries can reproduce the same
 		// lifecycle without extending the CRD status schema.
-		r.setLifecycleReport(run, false, pendingLifecycleReason(intent), intent.error)
+		r.setLifecycleReport(run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent))
 	}
 	// Write the terminal phase first so the run stops holding lane capacity
 	// regardless of whether the source lifecycle report below succeeds. The
 	// run's own terminalization must never depend on the source.
-	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
+	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || run.Status.NoChangeSettleHeadSHA != before.Status.NoChangeSettleHeadSHA || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
 		if err := r.patchStatus(ctx, before, run); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -2103,6 +2179,9 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 // pendingLifecycleReason stores retry intent in the standard condition reason;
 // its message preserves a coordinator explanation across report retries.
 func pendingLifecycleReason(intent terminalLifecycleIntent) string {
+	if intent.alreadyAddressed {
+		return lifecycleReportPendingAlreadyAddressedReason
+	}
 	if intent.ciFailure {
 		return lifecycleReportPendingExternalVerificationFailureReason
 	}
@@ -2115,10 +2194,23 @@ func pendingLifecycleReason(intent terminalLifecycleIntent) string {
 	return lifecycleReportPendingReason
 }
 
+// pendingLifecycleMessage is the condition message that reproduces a
+// pending report: the bounded evidence for an already-addressed
+// settlement, the report error otherwise.
+func pendingLifecycleMessage(intent terminalLifecycleIntent) string {
+	if intent.alreadyAddressed {
+		return intent.evidence
+	}
+	return intent.error
+}
+
 func pendingLifecycleIntent(run *courierv1alpha1.CoderRun) terminalLifecycleIntent {
 	cond := apimeta.FindStatusCondition(run.Status.Conditions, lifecycleReportedCondition)
 	if cond == nil || cond.Status != metav1.ConditionFalse {
 		return terminalLifecycleIntent{}
+	}
+	if cond.Reason == lifecycleReportPendingAlreadyAddressedReason {
+		return terminalLifecycleIntent{alreadyAddressed: true, evidence: cond.Message}
 	}
 	return terminalLifecycleIntent{
 		skipPRFixQueueMark: cond.Reason == lifecycleReportPendingBlockedReportParksPRFixReason,
@@ -2170,7 +2262,7 @@ func (r *CoderRunReconciler) publishTerminalLifecycle(ctx context.Context, run *
 	case errors.Is(err, source.ErrUnsupportedOutcome):
 		log.FromContext(ctx).Info("source does not support terminal lifecycle outcome; awaiting explicit retry",
 			"run", run.Name, "phase", phase, "error", err.Error())
-		return ctrl.Result{}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), intent.error, retryToken, lifecycleReportUnsupportedOutcomeReason)
+		return ctrl.Result{}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent), retryToken, lifecycleReportUnsupportedOutcomeReason)
 	case errors.Is(err, source.ErrPermanentRefusal):
 		// The source refused the report for a durable reason — a closed
 		// target or a worker identity that no longer owns the work — and
@@ -2189,13 +2281,13 @@ func (r *CoderRunReconciler) publishTerminalLifecycle(ctx context.Context, run *
 		if retryToken == "" && lifecycleReportUnsupported(run) && lifecycleReportRetryRequested(run) {
 			retryToken = run.Annotations[retryLifecycleReportAnnotation]
 		}
-		return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), intent.error, retryToken, lifecycleReportRetryableReason)
+		return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent), retryToken, lifecycleReportRetryableReason)
 	}
 }
 
 func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem, phase courierv1alpha1.Phase, intent terminalLifecycleIntent) error {
 	state := stateForTerminalPhase(phase, run.Spec.Mode, intent)
-	legacyNoChange := phase == courierv1alpha1.PhaseAwaitingReview && run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR
+	legacyNoChange := phase == courierv1alpha1.PhaseAwaitingReview && run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR && !intent.alreadyAddressed
 	if legacyNoChange {
 		state = source.StateInProgress
 	}
@@ -2219,8 +2311,15 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 		startedAt = &t
 	}
 	lifecycle := lifecycleForPhase(phase, run.Spec.Mode, state, run.Status.PR, startedAt, intent)
-	// Fail closed for retained AwaitingReview runs written before the
-	// no-change verification gate: replay must not certify unresolved feedback.
+	// The already-addressed result is a settlement claim, so it rides only the
+	// phase that settled it; a parked or failed phase keeps its own result.
+	if intent.alreadyAddressed && phase == courierv1alpha1.PhaseAwaitingReview {
+		lifecycle.Result = source.ResultAlreadyAddressed
+		lifecycle.Evidence = intent.evidence
+	}
+	// Fail closed for retained pre-migration AwaitingReview no-change reports
+	// that carry no evidence-verified settlement: replay must not certify
+	// unresolved feedback.
 	if legacyNoChange {
 		lifecycle.Result = source.ResultBlockedExternal
 		lifecycle.Error = "no changes pushed; queued feedback resolution is not verified"
@@ -2466,14 +2565,85 @@ func (r *CoderRunReconciler) setEvidenceCaptured(run *courierv1alpha1.CoderRun) 
 }
 
 // retryTerminalLifecycle re-attempts a terminal run's pending source report on
-// a later reconcile. The phase is already durable, so this only ever touches the
-// report and its condition.
+// a later reconcile. The phase is already durable, so this only ever touches
+// the report and its condition — except a pending already-addressed no-change
+// settlement, which must re-read the forge and re-verify the settled head's CI
+// before it may republish (retryAlreadyAddressedNoChange).
 func (r *CoderRunReconciler) retryTerminalLifecycle(ctx context.Context, run *courierv1alpha1.CoderRun) (ctrl.Result, error) {
 	adapter, item, err := r.adapterAndWorkItem(run)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, pendingLifecycleIntent(run))
+	intent := pendingLifecycleIntent(run)
+	if intent.alreadyAddressed && run.Status.Phase == courierv1alpha1.PhaseAwaitingReview {
+		return r.retryAlreadyAddressedNoChange(ctx, run, adapter, item)
+	}
+	return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, intent)
+}
+
+// retryAlreadyAddressedNoChange republishes a pending already-addressed
+// no-change report only after re-reading the forge review state and
+// re-verifying CI on the head the settlement observed (#1025). Replaying the
+// evidence stored at settle time would suppress a change request, comment, or
+// red check that arrived after the settle, so a fresh reading decides.
+func (r *CoderRunReconciler) retryAlreadyAddressedNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem) (ctrl.Result, error) {
+	pr := run.Status.PR
+	settleHead := run.Status.NoChangeSettleHeadSHA
+	if settleHead == "" {
+		// A run settled before the field existed carries no recorded settle
+		// head; the claim-time head is the best available reading target.
+		settleHead = run.Status.HeadSHA
+	}
+	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, settleHead)
+	if !ok {
+		log.FromContext(ctx).V(1).Info("pending already-addressed report re-read could not be taken; parking for an operator decision",
+			"run", run.Name)
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the forge review evidence could not be re-read, so the claim cannot be republished",
+		}, nil)
+	}
+	if evidence.Verdict != PRFeedbackResolved {
+		log.FromContext(ctx).V(1).Info("pending already-addressed report re-read is not a positive resolution; parking for an operator decision",
+			"run", run.Name, "verdict", string(evidence.Verdict))
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
+		}, nil)
+	}
+	// The settlement was certified on a green head: re-verify the CI premise
+	// before republishing, so a check that turned red on that head is not
+	// suppressed by the stale claim.
+	if r.Observer == nil {
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; CI re-verification is unavailable, so the claim cannot be republished",
+		}, nil)
+	}
+	observation, err := r.Observer.Observe(ctx, run.Spec.Repo, controllerHeadRef(run))
+	if err != nil {
+		// Transient read failure: keep the report pending under the
+		// report-retry cadence; never publish the claim unverified.
+		return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, nil
+	}
+	switch state := observeState(observation); {
+	case state == observationMerged:
+		// The pull request shipped: the claim stands, and the merge observation
+		// settles the run Done once the report is published.
+	case state == observationPending:
+		// Checks are still resolving on the head: keep the report pending and
+		// retry; never publish the claim unverified.
+		return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, nil
+	case state == observationPassed && settleHead != "" && strings.EqualFold(observation.Head, settleHead):
+		// Still green on the head the settlement observed.
+	default:
+		log.FromContext(ctx).V(1).Info("pending already-addressed report CI re-verification is not green on the settled head; parking for an operator decision",
+			"run", run.Name, "state", string(state))
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; CI is no longer verified green on the settled head, so the claim cannot be republished",
+		}, nil)
+	}
+	return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, terminalLifecycleIntent{
+		alreadyAddressed: true,
+		evidence:         evidence.Evidence,
+	})
 }
 
 // lifecycleIdempotencyKey derives the publication identity from the run's
@@ -2596,6 +2766,10 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 	if before.Status.HeadSHA != after.Status.HeadSHA {
 		headSHA := after.Status.HeadSHA
 		fields.HeadSHA = &headSHA
+	}
+	if before.Status.NoChangeSettleHeadSHA != after.Status.NoChangeSettleHeadSHA {
+		settleHead := after.Status.NoChangeSettleHeadSHA
+		fields.NoChangeSettleHeadSHA = &settleHead
 	}
 	if before.Status.PR != after.Status.PR {
 		fields.PR = after.Status.PR

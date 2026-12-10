@@ -1204,6 +1204,7 @@ func main() {
 		StatusWriter:               status.KubePatchWriter{Client: mgr.GetClient()},
 		Observer:                   worldObserver,
 		PullRequests:               pullRequestReader(worldObserver),
+		PRFeedback:                 prFeedbackResolver(worldObserver),
 		WorkItemComments:           workItemCommenter(commentObserver),
 		WorkItemLinks:              workItemLinker(commentObserver),
 		Events:                     runEvents,
@@ -1344,6 +1345,20 @@ func existingPRHeadResolver(observer controller.WorldObserver) controller.Existi
 // through the endpoint of the registration serving the pull request's
 // repository (#377), so the reader is the observer itself.
 func pullRequestReader(observer controller.WorldObserver) controller.PullRequestReader {
+	githubObserver, ok := observer.(couriergithub.Observer)
+	if !ok || githubObserver.Client == nil {
+		return nil
+	}
+	return githubObserver
+}
+
+// prFeedbackResolver gives the reconciler the forge capability its
+// no-change settlement reads through (#1025): the registry-selected
+// provider's review listing for the pull request's repository, built on
+// the operator's own read credential. The core never receives a
+// forge-specific client or CLI — only the resolver seam and the
+// capability it drives.
+func prFeedbackResolver(observer controller.WorldObserver) controller.PRFeedbackResolver {
 	githubObserver, ok := observer.(couriergithub.Observer)
 	if !ok || githubObserver.Client == nil {
 		return nil
