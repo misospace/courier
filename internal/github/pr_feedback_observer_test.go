@@ -218,6 +218,45 @@ func TestObserverPRFeedbackHeadMovedFailsClosed(t *testing.T) {
 	}
 }
 
+// A commit arriving while the conversation or inline-comment listings are
+// being read moves the head after the reviews were read. The head currency
+// check runs after those listings, so the stale reading fails closed instead
+// of settling on the earlier approval.
+func TestObserverPRFeedbackHeadMovedDuringCommentListingsFailsClosed(t *testing.T) {
+	var commentReads int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/widgets/pulls/7/reviews":
+			fmt.Fprint(w, feedbackReviews([2]string{"APPROVED", "maintainer"}))
+		case "/repos/acme/widgets/issues/7/comments", "/repos/acme/widgets/pulls/7/comments":
+			commentReads++
+			fmt.Fprint(w, `[]`)
+		case "/repos/acme/widgets/pulls/7":
+			if commentReads >= 2 {
+				fmt.Fprint(w, feedbackPullResponse("beef1234beef1234beef1234beef1234beef1234"))
+			} else {
+				fmt.Fprint(w, feedbackPullResponse(feedbackHead))
+			}
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "token")
+	if err != nil {
+		t.Fatalf("build client: %v", err)
+	}
+	evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+	if err == nil {
+		t.Fatal("PRFeedback() error = nil, want the head that moved during the listings to fail closed")
+	}
+	if evidence.Verdict != "" || evidence.Evidence != "" {
+		t.Fatalf("PRFeedback() = %#v, want no verdict on a stale reading", evidence)
+	}
+}
+
 // GitHub returns success after the capped pages: a full-cap listing hides
 // every review beyond it, so the authoritative reading must error instead of
 // classifying the partial view.

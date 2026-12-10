@@ -313,14 +313,6 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	if !complete {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: review listing for %s#%d hit the %d-page cap; reviews beyond it were never seen", repo, number, conversationListPageCap)
 	}
-	pull, err := provider.ReadPullRequest(ctx, ref)
-	if err != nil {
-		return controller.PRFeedbackEvidence{}, err
-	}
-	current := strings.TrimSpace(pull.HeadSHA)
-	if current == "" || !strings.EqualFold(current, headSHA) {
-		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: pull request %s#%d head moved from %s; the review reading is not current", repo, number, headSHA)
-	}
 	issueComments, issueComplete, err := provider.ListCommentsComplete(ctx, ref)
 	if err != nil {
 		return controller.PRFeedbackEvidence{}, err
@@ -334,6 +326,15 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	}
 	if !reviewComplete {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: inline-comment listing for %s#%d hit the %d-page cap; comments beyond it were never seen", repo, number, conversationListPageCap)
+	}
+	// Head currency is read last so a commit arriving during any listing above moves the head and fails this check closed.
+	pull, err := provider.ReadPullRequest(ctx, ref)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	current := strings.TrimSpace(pull.HeadSHA)
+	if current == "" || !strings.EqualFold(current, headSHA) {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: pull request %s#%d head moved from %s; the review reading is not current", repo, number, headSHA)
 	}
 	verdict, evidence := controller.ClassifyPRFeedback(reviews, issueComments, reviewComments, headSHA)
 	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil

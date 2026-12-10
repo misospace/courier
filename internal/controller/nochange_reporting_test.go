@@ -153,3 +153,69 @@ func TestNoChangeResolvedForgeEvidenceReachesAlreadyAddressedOnTheWire(t *testin
 		t.Fatalf("queue marks=%v, want none: the report itself settles the item", marks)
 	}
 }
+
+// An unchanged unknown review — the exact trigger shape #1025 hands out —
+// parks the run for an operator through the production Dispatch adapter: a
+// blocked report plus a BLOCKED queue mark, never already_addressed and never
+// a recoverable re-offer.
+func TestNoChangeUnknownReviewParksForOperatorOnTheWire(t *testing.T) {
+	var outcomes []string
+	var marks []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		switch req.URL.Path {
+		case "/api/agents/worker/tasks/report":
+			outcome, _ := body["outcome"].(string)
+			outcomes = append(outcomes, outcome)
+			token, _ := body["prFixItem"].(map[string]any)
+			if token["generation"] != float64(7) {
+				t.Errorf("lost generation fence: %#v", body)
+			}
+		case "/api/pr-fix-queue/mark":
+			marks = append(marks, body)
+		default:
+			t.Errorf("unexpected endpoint %s", req.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	wire, err := dispatch.NewClientWithLane(server.URL, "worker", "normal", "token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := dispatch.New(wire)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Spec.Source = "dispatch"
+	run.Spec.WorkItemID = dispatch.EncodeWorkID(dispatch.Task{Type: "followup-pr", PullRequest: &dispatch.PullRequest{Repo: run.Spec.Repo, Number: run.Spec.Ref}, PRFixItem: &dispatch.PRFixItem{ID: "queued-review", Generation: 7}})
+	run.Status.HeadSHA = "unchanged-head"
+	kube := phaseClient(t, run, coordinatorPodWithOutcome(run, 3, "no_change_needed", "clean workspace"))
+	r := &CoderRunReconciler{
+		Client:       kube,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"dispatch": adapter}),
+		StatusWriter: fakeStatusWriter{client: kube},
+		Observer:     fakeWorldObserver{observation: greenObservation("unchanged-head", "test")},
+		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+			if headSHA != "unchanged-head" {
+				t.Errorf("resolver head = %q, want unchanged-head", headSHA)
+			}
+			return PRFeedbackEvidence{Verdict: PRFeedbackUnknown, Evidence: "forge list-reviews: no review decision on head unchanged-head; 1 review(s) observed"}, nil
+		}),
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := r.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(outcomes) != 1 || outcomes[0] != "blocked" {
+		t.Fatalf("outcomes=%v, want exactly one blocked park report, never already_addressed", outcomes)
+	}
+	if len(marks) != 1 || marks[0]["status"] != "BLOCKED" {
+		t.Fatalf("marks=%#v, want one BLOCKED operator park, never a re-offer", marks)
+	}
+}
