@@ -606,20 +606,17 @@
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
 {{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
 {{- end }}
-{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
-  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
-  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
-  pins both lists to those sources. */}}
+{{- /* The boolean flag names courier.scanGoFlags needs from the manager:
+  cmd/main.go's plus zap-devel from zap.Options.BindFlags.
+  TestGoFlagRegistriesMatchBinaries pins this list to that source; the
+  console's registries live in courier.scanConsoleArgs. */}}
 {{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
-{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
-{{- /* Every flag each binary registers, so courier.scanGoFlags can refuse a
-  flag the binary does not define the way flag.Parse does: the manager list is
-  cmd/main.go's registrations plus the five zap.Options.BindFlags flags and
-  the kubeconfig flag controller-runtime's client/config init registers, the
-  console list is parseFlags in cmd/courier-console/main.go.
-  TestGoFlagRegistriesMatchBinaries pins both lists to those sources. */}}
+{{- /* Every flag the manager registers, so courier.scanGoFlags can refuse a
+  flag the binary does not define the way flag.Parse does: cmd/main.go's
+  registrations plus the five zap.Options.BindFlags flags and the kubeconfig
+  flag controller-runtime's client/config init registers.
+  TestGoFlagRegistriesMatchBinaries pins this list to that source. */}}
 {{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "litellm-operator-namespace" "litellm-proxy-selector" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
-{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
 {{- $litellm := .Values.litellm }}
 {{- if $litellm.enabled }}
 {{- if not $litellm.operatorNamespaces }}
@@ -771,7 +768,7 @@
 {{- $rawConsoleContainers := dig "containers" "console" (dict) $consoleController }}
 {{- $rawConsoleArgs := default (list) (get $rawConsoleContainers "args") }}
 {{- $rawStatusRead := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $rawConsoleArgs "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" (list "contribute-status-url") "out" $rawStatusRead) }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" $rawConsoleArgs "watch" (list "contribute-status-url") "out" $rawStatusRead) }}
 {{- if get $rawStatusRead "broken" }}
 {{- fail "controllers.console.containers.console.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag courier-console does not define: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
 {{- end }}
@@ -802,13 +799,14 @@
 {{- $consoleArgs := concat (list) ($consoleContainer.args | default (list)) }}
 {{- /* The mode-dependent guards, flag injection, and Secret mounts follow
 the mode the binary will actually run, not only operatorConsole.auth.mode: a
-raw --auth-mode/--trusted-header override in controllers.console args wins,
-exactly as console-networkpolicy.yaml.tpl derives the effective mode for the
-peers guards. Settling it before those mode-dependent steps keeps the chart
-from rendering an unstartable console: values header mode overridden to
-token requires and mounts the token Secrets, and a token-to-header override
-without a trusted header fails the render instead of booting a binary that
-exits on its missing --trusted-header. */}}
+raw -auth-mode/--auth-mode override in controllers.console args wins through
+courier.scanConsoleArgs, and console-networkpolicy.yaml.tpl derives the
+effective mode for its peers guards with the same scan. Settling it before
+those mode-dependent steps keeps the chart from rendering an unstartable
+console: values header mode overridden to token requires and mounts the
+token Secrets, and a token-to-header override without a trusted header fails
+the render instead of booting a binary that exits on its missing
+--trusted-header. */}}
 {{- $hasConsoleAuthMode := false }}
 {{- $hasConsoleSessionKeyFile := false }}
 {{- $hasConsoleTokensFile := false }}
@@ -838,24 +836,33 @@ the pair guard below rather than an opaque template error. */}}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
 {{- $effectiveTrustedHeader := $operatorConsole.auth.trustedHeader }}
 {{- $consoleArgCount := len $consoleArgs }}
-{{- /* The contribution-status pair is detected with the same courier.scanGoFlags
-  model as the manager and raw-console scans, so the pair and read-surface
-  guards below see the URL and token file the console binary actually runs:
-  both -flag and --flag spellings, a bare flag consuming the following
-  argument whatever it looks like, last occurrence winning, and nothing past
-  the end of the flags counting. A scan courier-console would exit on fails
-  the render rather than booting a console that exits. */}}
-{{- $statusArgScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $consoleArgs "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" (list "contribute-status-url" "contribute-status-token-file") "out" $statusArgScan) }}
-{{- if get $statusArgScan "broken" }}
+{{- /* Every raw flag whose guards, injections, and Secret mounts follow the
+  console binary is resolved with the same courier.scanGoFlags model as the
+  manager and raw-console scans: both -flag and --flag spellings, a bare flag
+  consuming the following argument whatever it looks like (a registered
+  boolean never does), last occurrence winning, and nothing past the end of
+  the flags counting. A scan courier-console would exit on fails the render
+  rather than booting a console that exits. */}}
+{{- $consoleArgScan := dict }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" $consoleArgs "watch" (list "auth-mode" "trusted-header" "session-key-file" "operator-tokens-file" "backend-url" "forge-base-url" "readapi-token-file" "bind" "cookie-secure" "contribute-status-url" "contribute-status-token-file") "out" $consoleArgScan) }}
+{{- if get $consoleArgScan "broken" }}
 {{- fail "controllers.console.containers.console.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag courier-console does not define: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
 {{- end }}
-{{- if hasKey $statusArgScan "contribute-status-url" }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = get $statusArgScan "contribute-status-url" }}{{- end }}
-{{- if hasKey $statusArgScan "contribute-status-token-file" }}
+{{- if hasKey $consoleArgScan "contribute-status-url" }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = get $consoleArgScan "contribute-status-url" }}{{- end }}
+{{- if hasKey $consoleArgScan "contribute-status-token-file" }}
 {{- $hasConsoleContributeStatusTokenFile = true }}
 {{- $effectiveContributeStatusToken = true }}
-{{- $effectiveContributeStatusTokenFilePath = get $statusArgScan "contribute-status-token-file" }}
+{{- $effectiveContributeStatusTokenFilePath = get $consoleArgScan "contribute-status-token-file" }}
 {{- end }}
+{{- if hasKey $consoleArgScan "auth-mode" }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = get $consoleArgScan "auth-mode" }}{{- end }}
+{{- if hasKey $consoleArgScan "trusted-header" }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = get $consoleArgScan "trusted-header" }}{{- end }}
+{{- if hasKey $consoleArgScan "session-key-file" }}{{- $hasConsoleSessionKeyFile = true }}{{- end }}
+{{- if hasKey $consoleArgScan "operator-tokens-file" }}{{- $hasConsoleTokensFile = true }}{{- end }}
+{{- if hasKey $consoleArgScan "backend-url" }}{{- $hasConsoleBackendURL = true }}{{- end }}
+{{- if hasKey $consoleArgScan "forge-base-url" }}{{- $hasConsoleForgeURL = true }}{{- end }}
+{{- if hasKey $consoleArgScan "readapi-token-file" }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
+{{- if hasKey $consoleArgScan "bind" }}{{- $hasConsoleBind = true }}{{- end }}
+{{- if hasKey $consoleArgScan "cookie-secure" }}{{- $hasConsoleCookieSecure = true }}{{- end }}
 {{- $contributeStatusTokenPath := "/etc/courier/console/contribute-status-token" }}
 {{- /* The values-derived status flags are appended after the raw args, so
   resolve them against the final argv with the same scan: a positional or --
@@ -870,7 +877,7 @@ the pair guard below rather than an opaque template error. */}}
 {{- if and $consoleContributeStatusValues.tokenSecret (not $hasConsoleContributeStatusTokenFile) }}{{- $pendingStatusArgs = append $pendingStatusArgs (printf "--contribute-status-token-file=%s" $contributeStatusTokenPath) }}{{- end }}
 {{- if $pendingStatusArgs }}
 {{- $renderedStatusScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" (concat $consoleArgs $pendingStatusArgs) "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" (list "contribute-status-url" "contribute-status-token-file") "out" $renderedStatusScan) }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" (concat $consoleArgs $pendingStatusArgs) "watch" (list "contribute-status-url" "contribute-status-token-file") "out" $renderedStatusScan) }}
 {{- if and $consoleContributeStatusValues.url (not (hasKey $renderedStatusScan "contribute-status-url")) }}
 {{- fail "operatorConsole.contributeStatus.url cannot reach courier-console: the injected --contribute-status-url rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
@@ -879,12 +886,6 @@ the pair guard below rather than an opaque template error. */}}
 {{- end }}
 {{- end }}
 {{- range $i, $arg := $consoleArgs }}
-{{- if hasPrefix "--auth-mode=" $arg }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = trimPrefix "--auth-mode=" $arg }}{{- end }}
-{{- if hasPrefix "--trusted-header=" $arg }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = trimPrefix "--trusted-header=" $arg }}{{- end }}
-{{- if hasPrefix "--session-key-file=" $arg }}{{- $hasConsoleSessionKeyFile = true }}{{- end }}
-{{- if hasPrefix "--operator-tokens-file=" $arg }}{{- $hasConsoleTokensFile = true }}{{- end }}
-{{- if hasPrefix "--backend-url=" $arg }}{{- $hasConsoleBackendURL = true }}{{- end }}
-{{- if hasPrefix "--forge-base-url=" $arg }}{{- $hasConsoleForgeURL = true }}{{- end }}
 {{- /* the contribute flags count in both spellings: --flag=value and a
 bare --flag whose value is the next argument, the spelling the binary's
 own parser also accepts, so the pair guard below sees what it will run. */}}
@@ -898,9 +899,6 @@ own parser also accepts, so the pair guard below sees what it will run. */}}
 {{- $hasConsoleContributeTokenFile = true }}
 {{- $effectiveContributeToken = true }}
 {{- end }}
-{{- if hasPrefix "--readapi-token-file=" $arg }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
-{{- if hasPrefix "--bind=" $arg }}{{- $hasConsoleBind = true }}{{- end }}
-{{- if hasPrefix "--cookie-secure=" $arg }}{{- $hasConsoleCookieSecure = true }}{{- end }}
 {{- end }}
 {{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") }}
 {{- fail (printf "operator console auth mode %q must be token or header (operatorConsole.auth.mode or a raw --auth-mode override)" $effectiveMode) }}
