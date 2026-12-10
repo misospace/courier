@@ -1474,6 +1474,68 @@ func TestListPullRequestReviews(t *testing.T) {
 	})
 }
 
+func TestListPullRequestReviewsCompleteReportsCapping(t *testing.T) {
+	reviewPage := func(first int) string {
+		entries := make([]map[string]any, 0, 100)
+		for i := 0; i < 100; i++ {
+			entries = append(entries, map[string]any{
+				"id":           first + i,
+				"state":        "APPROVED",
+				"body":         "lgtm",
+				"submitted_at": "2026-02-03T04:05:06Z",
+				"user":         map[string]string{"login": fmt.Sprintf("approver-%d", first+i)},
+			})
+		}
+		out, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	t.Run("a final short page is a complete listing", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("page") == "1" {
+				_, _ = io.WriteString(w, `[{"id":101,"state":"APPROVED","body":"lgtm","submitted_at":"2026-02-03T04:05:06Z","user":{"login":"octocat"}}]`)
+				return
+			}
+			_, _ = io.WriteString(w, `[]`)
+		}))
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reviews, complete, err := client.ListPullRequestReviewsComplete(context.Background(), "acme", "demo", 7)
+		if err != nil || len(reviews) != 1 || !complete {
+			t.Fatalf("reviews = %d, complete = %v, err = %v; want one review from a complete listing", len(reviews), complete, err)
+		}
+	})
+	t.Run("a full page at the cap is an incomplete listing", func(t *testing.T) {
+		pages := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			pages++
+			_, _ = io.WriteString(w, reviewPage(pages*100))
+		}))
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reviews, complete, err := client.ListPullRequestReviewsComplete(context.Background(), "acme", "demo", 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if complete {
+			t.Fatal("complete = true, want false when every capped page is full")
+		}
+		if len(reviews) != conversationListPageCap*100 {
+			t.Fatalf("reviews = %d, want the capped pages listed", len(reviews))
+		}
+	})
+}
+
 // commentPage builds one full conversation page whose comments each carry a
 // body of the given size, keeping the page's raw JSON near body size × count.
 func commentPage(comments int, body string) []IssueComment {

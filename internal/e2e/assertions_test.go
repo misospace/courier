@@ -128,6 +128,7 @@ var allowedSourceResults = map[source.Result]bool{
 	source.ResultHandedOff:         true,
 	source.ResultNoChange:          true,
 	source.ResultAlreadyDone:       true,
+	source.ResultAlreadyAddressed:  true,
 }
 
 // assertNoForbiddenSourceMutations proves the source adapter only received

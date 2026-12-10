@@ -476,13 +476,41 @@ on the run branch; the declaration never substitutes for that check (#169):
    plain text. Every non-operator fragment — model evidence, criterion text
    and paths, and the source's resolution detail — passes through the
    credential redactor before it can reach the forge. A fix-pr run is settled against the world
-  through **Verifying**: a merged/already-addressed pull request reaches
-  **Done**; an open pull request with stable green checks reaches recoverable
-  **BlockedExternal** because CI cannot verify queued feedback resolution.
-  A red check reaches retryable **Failed**; an unobservable pull request reaches
-  **NeedsHuman**. The open no-change attempt reports `waiting-external`, never
-  `pr_updated` or `already_addressed`; its declaration is not settlement authority.
-  Neither mode resolves the source on the coordinator's word alone.
+   through **Verifying**: a merged/already-addressed pull request reaches
+  **Done**; an open pull request with stable green checks from a run that
+  pushed work settles **AwaitingReview**; a red check reaches retryable
+  **Failed**; an unobservable pull request reaches
+    **NeedsHuman**. An open no-change fix-pr attempt with stable green checks settles only on an
+     evidence-gated reading of the forge review state at the observed head, through the configured
+     forge capability. The reading is the complete review listing plus the complete conversation-
+     and inline-comment listings, the pull request head still current at decision time: a resolved
+     reading — a review approval the forge attributes to a repository relationship (a non-bot
+     account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER
+     association) submitted against the observed head, no reviewer
+     holding a changes-requested decision, and no review or comment more recent than that
+     approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
+     result with the bounded evidence, which the source settles through its already-addressed path
+      without a push claim. A pending already-addressed report is never republished against stored
+      evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
+      that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
+      pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
+      state, or CI no longer verified green on the settled head parks; a transiently pending check set
+      or a failed observation keeps the report pending under the ordinary report-retry cadence. A
+      changes-requested decision is never retired by a different commit, and
+      an approval pinned to another commit is not proof for the observed head. Every non-settling
+      outcome parks for an operator via **NeedsHuman** so an unchanged run never silently replays:
+      a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
+      comment-only, decisionless, bot-only approval, an approval on a stale commit, an approval the
+      forge does not attribute to a repository relationship, or feedback
+      newer than the last head approval — and a read that could not be
+      taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
+      source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
+      full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
+      declaration against worker capacity without new evidence or a human decision. A retained pre-migration
+      no-change report without an evidence-verified settlement is the exception on Courier's side: its replay
+      keeps the pre-upgrade `waiting-external` wait, and the attempt that wait re-offers is settled by this
+      same evidence-gated rule. A bare declaration is never settlement authority;
+      neither mode resolves the source on the coordinator's word alone.
 - **`needs_decision`** — a real decision the coordinator cannot make. The
   executor posts the complete question as a redacted issue/PR comment and exits
   `2` to **NeedsHuman** with a blocked source report.
@@ -3775,11 +3803,36 @@ legitimate cluster-wide Node List per launch pass.
   and an ungrounded ending — including every legacy shim ending — parks
   **NeedsHuman** with the hold explained on the work item (#720). Courier does
   not resolve that source from the coordinator's declaration. A
-  `no_change_needed` **fix-pr** run instead waits in **BlockedExternal** on an
-  open green PR: neither CI nor a clean workspace proves review feedback was
-  addressed. Only a verified merge can settle that attempt successfully. A
-  retained pre-migration AwaitingReview no-change report also fails closed to
-  `waiting-external`, without claiming a push or bypassing the head guard.
+   `no_change_needed` **fix-pr** run instead settles on an open green PR only
+    through the evidence-gated review-state read over the complete review, conversation,
+    and inline-comment listings: a resolved reading — a review approval the forge attributes to a
+    repository relationship (a non-bot account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR,
+    FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER association)
+    submitted against the observed head, no reviewer holding a changes-requested decision,
+    no review or comment newer than that approval, and a head still current at
+    decision time — settles **AwaitingReview** with the source's already-addressed result
+    and bounded evidence. That result rides the settling phase alone: a run parked or failed for
+    another reason keeps its own result even when it carries a pending already-addressed intent.
+    A pending already-addressed report is never republished against stored
+    evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
+    that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
+    pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
+    state, or CI no longer verified green on the settled head parks
+    for the operator via **NeedsHuman** so the unchanged evidence is never re-offered. Every
+    non-settling outcome parks, including a read that could not be taken (absent resolver, failed
+    listing, page-cap hit, or moved head): the source's cooldown re-offer is never used, because a
+    wait reactivation re-offers the item to a full worker run without new evidence. Neither CI nor a clean workspace alone
+    proves review feedback was addressed, absence of a change request is not proof of
+    resolution, a change request is never retired by a new commit, an approval on another
+    commit does not certify the observed head, an approval without a repository attribution does
+    not stand in for human review authority, and no bare declaration settles the attempt. A
+  retained pre-migration AwaitingReview no-change report without an
+  evidence-verified settlement also fails closed to `waiting-external` on
+  replay, without claiming a push or bypassing the head guard; the
+  evidence-gated settlement carries its own durable report intent. That replay
+  keeps the pre-upgrade wait rather than a park, so the attempt it re-offers
+  is settled by the same evidence-gated rule: it either settles on a positive
+  reading or parks for an operator, and the wait does not repeat.
   The previous run remains auditable; its completion does not settle later feedback.
   **HandedOff** is the separate terminal phase for a published resolve-issue PR
   whose stable red checks the source will repair; it is not a success, so it is

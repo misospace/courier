@@ -1936,10 +1936,10 @@ func TestExit3NoChangeNeededFixPRSettlesAgainstWorld(t *testing.T) {
 		{
 			name:            "open green cannot verify queued feedback",
 			observer:        fakeWorldObserver{observation: PRObservation{PR: "42", Head: "abc", Checks: []CheckObservation{{Name: "test", State: CheckStatePassed}}}},
-			wantPhase:       courierv1alpha1.PhaseBlockedExternal,
-			wantSource:      source.StateInProgress,
+			wantPhase:       courierv1alpha1.PhaseNeedsHuman,
+			wantSource:      source.StateNeedsHuman,
 			wantReport:      true,
-			wantResult:      source.ResultBlockedExternal,
+			wantResult:      source.ResultBlocked,
 			wantTransitions: 1,
 			secondObserve:   true,
 		},
@@ -2620,10 +2620,12 @@ func TestFixPRDeclaredNoChangeRecordedOnTerminatingExit(t *testing.T) {
 	}
 }
 
-// TestFixPRDeclaredNoChangeTerminalizesNoChangeInReview covers issue #267: a
-// Green CI alone cannot verify queued feedback resolution. A no-change
-// attempt stays recoverable without authorizing FIXED or claiming a push.
-func TestFixPRDeclaredNoChangeTerminalizesNoChangeInReview(t *testing.T) {
+// TestFixPRDeclaredNoChangeWithoutResolverParksForOperator covers issue #267
+// and #1025: a green CI alone cannot verify queued feedback resolution. With
+// no evidence resolver the reading could not be taken, so the no-change
+// attempt parks for an operator without authorizing FIXED, claiming a push,
+// or re-offering the unchanged work through the queue's cooldown.
+func TestFixPRDeclaredNoChangeWithoutResolverParksForOperator(t *testing.T) {
 	item := &admissionSource{}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
 	run.Spec.Mode = courierv1alpha1.ModeFixPR
@@ -2645,17 +2647,17 @@ func TestFixPRDeclaredNoChangeTerminalizesNoChangeInReview(t *testing.T) {
 	if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
 		t.Fatalf("get run: %v", err)
 	}
-	if updated.Status.Phase != courierv1alpha1.PhaseBlockedExternal {
-		t.Fatalf("phase = %q, want BlockedExternal", updated.Status.Phase)
+	if updated.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", updated.Status.Phase)
 	}
 	if len(item.reports) != 1 {
 		t.Fatalf("reports = %#v, want exactly one", item.reports)
 	}
-	if item.reports[0].Result != source.ResultBlockedExternal {
-		t.Fatalf("report result = %q, want blocked-external (feedback resolution is unverified)", item.reports[0].Result)
+	if item.reports[0].Result != source.ResultBlocked {
+		t.Fatalf("report result = %q, want blocked (feedback resolution is unverified)", item.reports[0].Result)
 	}
-	if item.reports[0].State != source.StateInProgress {
-		t.Fatalf("report state = %q, want in-progress", item.reports[0].State)
+	if item.reports[0].State != source.StateNeedsHuman {
+		t.Fatalf("report state = %q, want needs-human", item.reports[0].State)
 	}
 	if item.reports[0].PR != "42" {
 		t.Fatalf("report PR = %q, want the carried PR 42", item.reports[0].PR)
