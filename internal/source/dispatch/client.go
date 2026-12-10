@@ -60,6 +60,18 @@ const (
 	// implement task together with a non-empty close criteria set and an
 	// idempotency key, and answers with its own close resolution.
 	outcomeAlreadyDone = "already_done"
+
+	// outcomeEscalated is the Dispatch task-report outcome Courier sends for
+	// a lane transfer (source.ResultEscalated, #930): the run handed an
+	// unresolved design question to the lane's escalation target with a
+	// bounded brief. Dispatch is expected to treat it as a no-op for
+	// fix-attempt accounting exactly like waiting-external — do not advance
+	// the generation, do not increment fixAttempts, do not park the item for
+	// a human — and to route the brief to the escalation target. A Dispatch
+	// that does not yet recognise this outcome rejects the report; Courier
+	// parks that report pending an explicit operator retry and never treats
+	// the run as failed.
+	outcomeEscalated = "escalated"
 )
 
 var (
@@ -1263,7 +1275,7 @@ func (c *HTTPClient) markPRFixStale(ctx context.Context, pullRequest *PullReques
 	}, nil))
 }
 
-func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, outcome, failure, observedPR, idempotencyKey string, telemetry json.RawMessage, startedAt *time.Time) error {
+func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, outcome, failure string, lifecycle source.Lifecycle) error {
 	body := map[string]any{
 		"taskType":     d.Type,
 		"outcome":      outcome,
@@ -1271,11 +1283,11 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 	}
 	// The merged Dispatch tasks/report route does not consume idempotencyKey;
 	// only send it when an explicitly configured deployment supports it.
-	if idempotencyKey != "" && c.reportIdempotencyEnabled {
-		body["idempotencyKey"] = idempotencyKey
+	if lifecycle.IdempotencyKey != "" && c.reportIdempotencyEnabled {
+		body["idempotencyKey"] = lifecycle.IdempotencyKey
 	}
-	if startedAt != nil {
-		body["startedAt"] = *startedAt
+	if lifecycle.StartedAt != nil {
+		body["startedAt"] = *lifecycle.StartedAt
 	}
 	if d.Type == "followup-pr" {
 		body["pullRequestNumber"] = d.Number
@@ -1306,7 +1318,7 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 			body["externalWait"] = cooldownExternalWait(d, failure)
 		}
 	}
-	if number, rawURL := parsePullRequest(observedPR); number > 0 {
+	if number, rawURL := parsePullRequest(lifecycle.PR); number > 0 {
 		body["pullRequestNumber"] = number
 		if rawURL != "" {
 			body["pullRequestUrl"] = rawURL
@@ -1315,8 +1327,16 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 	if failure != "" {
 		body["error"] = failure
 	}
-	if len(telemetry) > 0 {
-		body["telemetry"] = telemetry
+	// An escalated report carries the brief the escalation target judges
+	// (#930). It rides only the escalated outcome: every other outcome's
+	// report shape is unchanged.
+	if outcome == outcomeEscalated {
+		if escalation := escalationBody(lifecycle.Escalation); escalation != nil {
+			body["escalation"] = escalation
+		}
+	}
+	if len(lifecycle.Telemetry) > 0 {
+		body["telemetry"] = lifecycle.Telemetry
 	}
 	err := c.do(ctx, http.MethodPost, "/api/agents/"+url.PathEscape(c.agentName)+"/tasks/report", body, nil)
 	var apiErr *APIError
@@ -1339,6 +1359,30 @@ func isInvalidOutcomeResponse(message string) bool {
 		return false
 	}
 	return strings.HasPrefix(strings.TrimSpace(response.Error), "Invalid outcome. Must be one of:")
+}
+
+// escalationBody renders the escalation block an escalated task report
+// carries (#930): the target the work was routed to and the coordinator's
+// bounded brief. The brief is model-authored text and a proposal only; the
+// escalation target applies its own policy to it.
+func escalationBody(report *source.EscalationReport) map[string]any {
+	if report == nil {
+		return nil
+	}
+	body := map[string]any{
+		"target":         report.Target,
+		"decisionNeeded": report.DecisionNeeded,
+	}
+	if len(report.AlternativesConsidered) > 0 {
+		body["alternativesConsidered"] = report.AlternativesConsidered
+	}
+	if report.Evidence != "" {
+		body["evidence"] = report.Evidence
+	}
+	if report.WorkCompleted != "" {
+		body["workCompleted"] = report.WorkCompleted
+	}
+	return body
 }
 
 // reportAlreadyAddressed settles the issued attempt through Dispatch's
@@ -1557,9 +1601,9 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 		if d.Type == "implement" {
 			outcome = "pr_opened"
 		}
-		final = c.reportTaskWithPR(ctx, d, outcome, "", lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt)
+		final = c.reportTaskWithPR(ctx, d, outcome, "", lifecycle)
 	case source.ResultBlocked:
-		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt)
+		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle)
 		if lifecycle.BlockedReportParksPRFix {
 			final = reportErr
 		} else {
@@ -1578,18 +1622,26 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 		// advancement, no human park). See DESIGN.md §267 for the cross-repo
 		// contract this depends on and the failure modes each signal rules
 		// out.
-		reportErr := c.reportTaskWithPR(ctx, d, outcomeWaitingExternal, lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt)
+		reportErr := c.reportTaskWithPR(ctx, d, outcomeWaitingExternal, lifecycle.Error, lifecycle)
 		final = errors.Join(reportErr, c.markPRFixWaitingExternal(ctx, d, lifecycle.Error))
+	case source.ResultEscalated:
+		// A lane transfer, not a failed attempt: the report carries the
+		// escalated outcome and the brief, never the failed outcome, so
+		// Dispatch's failed-attempt accounting does not fire. No queue mark
+		// rides it either — every mark in the vocabulary either parks the
+		// item for a human or advances the attempt — so the work stays live
+		// for the escalation target.
+		final = c.reportTaskWithPR(ctx, d, outcomeEscalated, lifecycle.Error, lifecycle)
 	case source.ResultFailed:
 		// Dispatch's failed report requeues eligible PR-fix work under its
 		// existing attempt cap. A separate BLOCKED mark can target a stale
 		// generation after the report advances the queue item.
-		final = c.reportTaskWithPR(ctx, d, "failed", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt)
+		final = c.reportTaskWithPR(ctx, d, "failed", lifecycle.Error, lifecycle)
 	case source.ResultHandedOff:
 		// This is truthful, non-parking evidence; Dispatch discovers red checks
 		// through its own PR-followup sync. It must not be Ready (green) or
 		// BLOCKED (which parks the issue).
-		final = c.reportTaskWithPR(ctx, d, "handed-off", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt)
+		final = c.reportTaskWithPR(ctx, d, "handed-off", lifecycle.Error, lifecycle)
 	case source.ResultNoChange:
 		// Retain enum compatibility, but a bare no-change assertion carries
 		// no source-verified feedback evidence and cannot authorize FIXED.

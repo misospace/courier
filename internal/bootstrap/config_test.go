@@ -864,3 +864,64 @@ func TestParseRejectsNonBooleanSuspended(t *testing.T) {
 		})
 	}
 }
+
+// TestParseAcceptsEscalationTarget pins the bootstrap half of the #930
+// escalation contract: a lane may name the target its unresolved design
+// questions are routed to, and the name is stored trimmed.
+func TestParseAcceptsEscalationTarget(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+    escalation:
+      target: "  design-queue  "
+`)
+	profiles, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Escalation == nil {
+		t.Fatal("escalation = nil, want the declared policy")
+	}
+	if profiles[0].Escalation.Target != "design-queue" {
+		t.Fatalf("escalation.target = %q, want %q", profiles[0].Escalation.Target, "design-queue")
+	}
+}
+
+// TestParseEscalationAbsentStaysNil pins that a lane that declares no
+// escalation grants none: the policy stays absent, so a run on that lane
+// parks an escalated declaration as a human decision exactly as before.
+func TestParseEscalationAbsentStaysNil(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+`)
+	profiles, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Escalation != nil {
+		t.Fatalf("escalation = %#v, want nil", profiles[0].Escalation)
+	}
+}
+
+// TestParseRejectsUnusableEscalationTarget pins that a lane cannot declare
+// an escalation that routes nowhere: an empty or over-long target is a
+// configuration error, not a lane that grants no escalation.
+func TestParseRejectsUnusableEscalationTarget(t *testing.T) {
+	long := strings.Repeat("t", maxEscalationTarget+1)
+	for _, tc := range []struct {
+		name string
+		doc  string
+	}{
+		{"empty", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    escalation:\n      target: \"   \"\n"},
+		{"too long", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    escalation:\n      target: " + long + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.doc)); err == nil {
+				t.Fatalf("Parse accepted an unusable escalation target:\n%s", tc.doc)
+			}
+		})
+	}
+}

@@ -309,11 +309,11 @@ func TestAdvisoryEvidenceMessageBoundsAndFramesUntrustedText(t *testing.T) {
 // declaration failure by class only: parse errors can quote model output,
 // and a quoted credential must never reach the judge through the class.
 func TestAdvisoryParseClassIsFixedVocabulary(t *testing.T) {
-	_, _, _, malformed := parseOutcome("I will fix the tests next turn.", courierv1alpha1.ModeResolveIssue)
+	_, _, _, _, malformed := parseOutcome("I will fix the tests next turn.", courierv1alpha1.ModeResolveIssue)
 	if malformed == nil || advisoryParseClass(malformed) != advisoryParseClassMalformed {
 		t.Fatalf("non-JSON final message must map to the malformed class, got %v", malformed)
 	}
-	_, _, _, invalid := parseOutcome(`{"outcome":"ghp_0123456789abcdef0123"}`, courierv1alpha1.ModeResolveIssue)
+	_, _, _, _, invalid := parseOutcome(`{"outcome":"ghp_0123456789abcdef0123"}`, courierv1alpha1.ModeResolveIssue)
 	if invalid == nil {
 		t.Fatal("an unknown outcome must fail the declaration parse")
 	}

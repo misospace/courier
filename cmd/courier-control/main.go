@@ -65,6 +65,11 @@ type termination struct {
 	// state, persisted to status.telemetry by the operator. Absent when the
 	// run observed no model request.
 	Summary *courierv1alpha1.RunTelemetry `json:"summary,omitempty"`
+	// Escalation carries the escalation record of an escalated ending
+	// (#930): the lane's declared target and the coordinator's bounded
+	// brief. The operator stamps the incarnation fence and the instant; the
+	// control never claims them.
+	Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
 }
 
 // Probe retry rounds are bounded infrastructure retries covering a
@@ -373,7 +378,7 @@ func runArgs(args []string) error {
 	if consumption, declared := coordinator.BudgetConsumption(); declared {
 		emitRunBudget(modelEvents, invocation, consumption)
 	}
-	return declare(result, invocation.Mode, reporter, identity, modelTally.Summary())
+	return declare(result, invocation, reporter, identity, modelTally.Summary())
 }
 
 // modelWorkDeps carries what the pre-model startup phase needs: the run's
@@ -736,10 +741,10 @@ func emitRunSurface(emitter *courierlog.Emitter, invocation executor.Invocation,
 // the persisted result is the durable intent the operator classifies from —
 // the termination handoff below is the fallback channel for a write that
 // never landed.
-func declare(result executor.HarnessResult, mode courierv1alpha1.Mode, reporter *harness.StatusReporter, identity *controlIdentity, summary harness.ModelTelemetrySummary) error {
-	payload := terminationFor(result)
+func declare(result executor.HarnessResult, invocation executor.Invocation, reporter *harness.StatusReporter, identity *controlIdentity, summary harness.ModelTelemetrySummary) error {
+	payload := terminationFor(result, executor.EscalationTarget(invocation.Escalation))
 	payload.Summary = runTelemetryFrom(summary)
-	persistTerminalResult(payload, noChangeProposalFor(mode, result), reporter, identity)
+	persistTerminalResult(payload, noChangeProposalFor(invocation.Mode, result), reporter, identity)
 	return handoff(payload)
 }
 
@@ -1215,8 +1220,10 @@ func emitSkillsLoaded(invocation executor.Invocation, loaded skills.LoadedSkills
 // must satisfy validTerminationPhaseResult for the exit code — the operator
 // discards the trusted reason and outcome otherwise — and the coordinator's
 // own declared outcome travels in Outcome. The trusted native terminal
-// result kind (#127) travels in ResultKind.
-func terminationFor(result executor.HarnessResult) termination {
+// result kind (#127) travels in ResultKind. escalationTarget is the lane's
+// declared escalation target (#930): the target the operator routes an
+// escalated ending to, never anything the model chose.
+func terminationFor(result executor.HarnessResult, escalationTarget string) termination {
 	reason := result.Reason
 	exit := int32(1)
 	phase := "Failed"
@@ -1224,6 +1231,7 @@ func terminationFor(result executor.HarnessResult) termination {
 	outcome := ""
 	resultKind := string(result.Kind)
 	category := ""
+	var escalation *courierv1alpha1.Escalation
 	switch {
 	case result.Err != nil && result.Outcome == executor.OutcomeChanges:
 		// Declared changes, publication failed: infrastructure failure that
@@ -1238,6 +1246,15 @@ func terminationFor(result executor.HarnessResult) termination {
 		exit, phase, handoffResult, outcome = 3, "NoChangeNeeded", "success", string(result.Outcome)
 	case result.Outcome == executor.OutcomeNeedsDecision, result.Outcome == executor.OutcomeBlockedExternal:
 		exit, phase, handoffResult, outcome = 2, "NeedsHuman", "needs-human", string(result.Outcome)
+	case result.Outcome == executor.OutcomeEscalated:
+		// An escalated run parks for a human like any other decision, and
+		// carries the escalation record the operator routes to the lane's
+		// declared target: the target and the coordinator's bounded brief.
+		exit, phase, handoffResult, outcome = 2, "NeedsHuman", "needs-human", string(result.Outcome)
+		category = string(courierv1alpha1.TerminalDiagnosticCategoryEscalated)
+		if result.Escalation != nil {
+			escalation = &courierv1alpha1.Escalation{Target: escalationTarget, Brief: *result.Escalation}
+		}
 	case result.Outcome == executor.OutcomeCapacityExhausted:
 		// Confirmed execution-capacity exhaustion travels as its own
 		// structured signal: exit 2 keeps the handoff vocabulary valid, the
@@ -1257,6 +1274,7 @@ func terminationFor(result executor.HarnessResult) termination {
 		Category:                  category,
 		WorkspaceSafety:           result.WorkspaceSafety,
 		ProviderResetAfterSeconds: providerResetSeconds(result),
+		Escalation:                escalation,
 	}
 }
 
@@ -1283,6 +1301,14 @@ func providerResetSeconds(result executor.HarnessResult) int64 {
 // uses so the wire prefix, the budget, and the truncation marker cannot
 // drift between them (#210).
 func handoff(payload termination) error {
+	// The escalation brief is bounded by the API's own limits, but JSON
+	// escaping can still push a pathological brief past the 4 KiB budget:
+	// the escalation record gives ground before the handoff does, because
+	// the ending's outcome and category survive without it and the run
+	// still parks for a human.
+	if payload.Escalation != nil && len(executor.MarshalTerminationLine(payload)) > executor.MaxTerminationLineBytes {
+		payload.Escalation = nil
+	}
 	line := executor.FitTerminationLine(&payload)
 	if line == "" {
 		// A marshal failure leaves no handoff line; write nothing rather
@@ -1312,7 +1338,7 @@ func declareBlockedExternal(reason string, caps []harness.Capability, reporter *
 		Outcome: executor.OutcomeBlockedExternal,
 		Kind:    courierv1alpha1.NativeResultBlockedExternal,
 		Reason:  reason,
-	})
+	}, "")
 	persistTerminalResult(payload, nil, reporter, identity)
 	return handoff(payload)
 }

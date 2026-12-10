@@ -112,6 +112,7 @@ func knownTerminalDiagnosticCategory(category courierv1alpha1.TerminalDiagnostic
 		courierv1alpha1.TerminalDiagnosticCategoryVerifierRejection,
 		courierv1alpha1.TerminalDiagnosticCategoryKubernetesFailure,
 		courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision,
+		courierv1alpha1.TerminalDiagnosticCategoryEscalated,
 		courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal,
 		courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion,
 		courierv1alpha1.TerminalDiagnosticCategoryProviderUnavailable,
@@ -134,6 +135,8 @@ func categoryForNativeResultKind(kind courierv1alpha1.NativeResultKind) courierv
 	switch kind {
 	case courierv1alpha1.NativeResultNeedsHuman:
 		return courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision
+	case courierv1alpha1.NativeResultEscalated:
+		return courierv1alpha1.TerminalDiagnosticCategoryEscalated
 	case courierv1alpha1.NativeResultBlockedExternal:
 		return courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal
 	case courierv1alpha1.NativeResultCapacityExhausted:
@@ -168,6 +171,11 @@ func classifyTerminalDiagnostic(handoffCategory string, exitCode *int32, outcome
 	switch strings.TrimSpace(outcome) {
 	case "needs_decision":
 		return courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision
+	case outcomeEscalated:
+		// An escalated ending is a lane transfer, not a human decision: the
+		// category keeps it distinguishable from the ordinary needs-decision
+		// park even when the handoff carried no category of its own.
+		return courierv1alpha1.TerminalDiagnosticCategoryEscalated
 	case "blocked_external":
 		return courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal
 	case outcomeCapacityExhausted:
@@ -218,6 +226,8 @@ func categoryDiagnosticReason(category courierv1alpha1.TerminalDiagnosticCategor
 	switch category {
 	case courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision:
 		return "coordinator declared it needed a decision"
+	case courierv1alpha1.TerminalDiagnosticCategoryEscalated:
+		return "coordinator escalated an unresolved design question to the lane's escalation target"
 	case courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal:
 		return "coordinator declared it was blocked on an external prerequisite"
 	case courierv1alpha1.TerminalDiagnosticCategoryVerifierRejection:
