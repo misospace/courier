@@ -2618,8 +2618,18 @@ The portable rendering of that specification ships in-repo under
 alert-rule file (`observability/rules/courier-alerts.yml`, catalogue A1–A8) and
 a standalone Grafana dashboard (`observability/dashboards/courier-overview.json`,
 sections 3.1–3.5), both strictly optional — Courier never depends on Grafana,
-Alertmanager, or Dispatch, and no chart or manifest wires them in. The OTel
-path stays transport-plus-named-evaluator (Prometheus server, `vmalert`, or a
+Alertmanager, or Dispatch. The chart packages these same canonical files as
+opt-in resources, off by default (#1010): `grafanaDashboards.enabled` renders the
+dashboard as a ConfigMap for a Grafana sidecar or an operator's `GrafanaDashboard`
+`configMapRef` (no Grafana CRD required), and `prometheusRule.enabled` renders a
+namespaced `PrometheusRule`. That rule keeps every expression, threshold, and
+severity and rewrites only the A8 controller-down matcher, scoping it to the
+release's metrics Service instead of the file's release-agnostic `job` regex. The
+build copies both files from `observability/` into the chart and the chart reads
+them back verbatim, so Helm never interpolates their own `${DS_PROMETHEUS}` or
+`{{ $labels.* }}` tokens, and drift between the packaged copy and the source fails
+`go test ./charts/courier`. The OTel path stays transport-plus-named-evaluator
+(Prometheus server, `vmalert`, or a
 Mimir ruler); OTLP with no evaluator cannot evaluate the alert catalogue. The
 connector panels and alert A9 remain unimplemented until #291's connector
 diagnostic signals exist. `go test ./observability/` exercises the shipped

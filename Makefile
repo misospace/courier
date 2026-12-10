@@ -23,7 +23,7 @@ all: build
 ##@ Development
 
 .PHONY: manifests
-manifests: controller-gen ## Generate CRDs into the Helm chart and the RBAC reference into config/.
+manifests: controller-gen sync-observability-assets ## Generate CRDs into the Helm chart and the RBAC reference into config/.
 	$(CONTROLLER_GEN) rbac:roleName=manager-role crd \
 		paths="./..." \
 		output:crd:artifacts:config=charts/courier/crd-manifests \
@@ -32,6 +32,10 @@ manifests: controller-gen ## Generate CRDs into the Helm chart and the RBAC refe
 .PHONY: generate
 generate: controller-gen ## Generate deepcopy code.
 	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./..."
+
+.PHONY: sync-observability-assets
+sync-observability-assets: ## Copy canonical observability assets into the chart.
+	sh hack/sync-observability-assets.sh
 
 .PHONY: fmt
 fmt: ## Run go fmt.
