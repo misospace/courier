@@ -5204,6 +5204,8 @@ func TestChartExternalCapacity(t *testing.T) {
 		"--set", "externalCapacity.checks[0].credentialSecretName=courier-minimax",
 		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
 		"--set", "externalCapacity.checks[0].blockAtPercent=0",
+		"--set", "externalCapacity.checks[0].pollIntervalSeconds=0",
+		"--set", "externalCapacity.checks[0].timeoutSeconds=0",
 		"--set", "externalCapacity.checks[1].capacityID=local-pool",
 		"--set", "externalCapacity.checks[1].provider=prometheus",
 		"--set", "externalCapacity.checks[1].baseURL=http://prometheus-operated.monitoring.svc:9090",
@@ -5211,7 +5213,7 @@ func TestChartExternalCapacity(t *testing.T) {
 		"--set", "externalCapacity.checks[1].maxSampleAgeSeconds=0",
 	)
 	zeroConfigMap := findDocument(t, zeroed, "kind: ConfigMap", "name: courier-external-capacity-checks")
-	for _, explicitZero := range []string{"blockAtPercent: 0", "maxSampleAgeSeconds: 0"} {
+	for _, explicitZero := range []string{"blockAtPercent: 0", "maxSampleAgeSeconds: 0", "pollIntervalSeconds: 0", "timeoutSeconds: 0"} {
 		if !strings.Contains(zeroConfigMap, explicitZero) {
 			t.Fatalf("explicit %s was dropped from the rendered checks:\n%s", explicitZero, zeroConfigMap)
 		}
