@@ -286,7 +286,11 @@ def parse_dsc(path, name, version, label):
             require(bool(SHA256_RE.match(digest)), line, "malformed sha256 in .dsc", "check the pin")
             require(size.isdigit(), line, "malformed size in .dsc", "check the pin")
             require(
-                filename and "/" not in filename and "\\" not in filename and filename not in (".", ".."),
+                filename
+                and "\0" not in filename
+                and "/" not in filename
+                and "\\" not in filename
+                and filename not in (".", ".."),
                 line,
                 f"referenced file {filename!r} is not a plain name",
                 "check the pin",

@@ -339,6 +339,39 @@ class AssemblerTest(unittest.TestCase):
         entry["name"] = "../evil"
         self.assert_failure([entry], "not path-safe")
 
+    def test_dsc_referenced_null_byte_filename_fails(self):
+        entry = make_debian(self.work)
+        dsc = self.work / f"bash_{entry['version']}.dsc"
+        tampered = dsc.read_text(encoding="utf-8").replace(
+            "Checksums-Sha256:",
+            f"Checksums-Sha256:\n {'0' * 64} 1 evil\x00orig.tar.gz",
+        )
+        dsc.write_text(tampered, encoding="utf-8")
+        entry["artifacts"][0]["sha256"] = sha256_file(dsc)
+        manifest = write_manifest(self.work, [entry])
+        result = run_assembler(manifest, self.out)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("is not a plain name", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_license_symlink_not_followed(self):
+        path = self.work / "evilpkg-1.0.0.tgz"
+        with tarfile.open(path, "w:gz") as tar:
+            add_bytes(tar, "package/index.js", b"module.exports = 1;\n")
+            link = tarfile.TarInfo("package/LICENSE")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/etc/shadow"
+            tar.addfile(link)
+        entry = {
+            "name": "evilpkg",
+            "version": "1.0.0",
+            "kind": "npm",
+            "license": "MIT",
+            "artifacts": [{"url": file_url(path), "sha256": sha256_file(path)}],
+        }
+        self.assert_failure([entry], "no license text")
+        self.assertFalse(self.out.exists())
+
     def test_unsupported_url_scheme_fails(self):
         entry = make_npm(self.work)
         entry["artifacts"][0]["url"] = "ftp://example.invalid/package.tgz"
