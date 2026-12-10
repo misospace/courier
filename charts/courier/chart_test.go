@@ -2254,6 +2254,81 @@ func TestChartRendersBootstrapLaneProfiles(t *testing.T) {
 	}
 }
 
+// TestChartValidatesBootstrapLaneSuspension pins the #987 chart contract:
+// an explicit suspended boolean survives serialization into the rendered
+// bootstrap ConfigMap and through the manager's own parser — including
+// false, which must not be dropped — and a non-boolean value fails rendering
+// instead of silently managing or ignoring the suspend annotation.
+func TestChartValidatesBootstrapLaneSuspension(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	valuesFile := filepath.Join(chartDir, "values-suspend.yaml")
+	values := `laneProfiles:
+   paused:
+     concurrency: 1
+     suspended: true
+     roles:
+       coordinator: litellm/qwen3.8-27b
+     framing: paused lane
+   live:
+     concurrency: 1
+     suspended: false
+     roles:
+       coordinator: litellm/qwen3.8-27b
+     framing: live lane
+`
+	if err := os.WriteFile(valuesFile, []byte(values), 0o600); err != nil {
+		t.Fatalf("write suspend lane values: %v", err)
+	}
+
+	out := runHelm(t, chartDir, "template", "courier", ".", "--values", "values-suspend.yaml")
+	configMap := findDocument(t, out, "kind: ConfigMap", "name: courier-bootstrap-lane-profiles")
+	var rendered struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := yaml.Unmarshal([]byte(configMap), &rendered); err != nil {
+		t.Fatalf("parse rendered bootstrap ConfigMap: %v", err)
+	}
+	config, ok := rendered.Data["profiles.yaml"]
+	if !ok {
+		t.Fatalf("bootstrap ConfigMap carries no profiles.yaml key:\n%s", configMap)
+	}
+	if !strings.Contains(config, "suspended: false") {
+		t.Fatalf("explicit suspended: false did not survive serialization:\n%s", config)
+	}
+	profiles, err := bootstrap.Parse([]byte(config))
+	if err != nil {
+		t.Fatalf("manager parser rejected the rendered bootstrap config: %v", err)
+	}
+	managed := map[string]*bool{}
+	for _, profile := range profiles {
+		managed[profile.Name] = profile.Suspended
+	}
+	if managed["paused"] == nil || *managed["paused"] != true {
+		t.Fatalf("lane paused lost suspended: true through the round-trip: %#v", managed)
+	}
+	if managed["live"] == nil || *managed["live"] != false {
+		t.Fatalf("lane live lost suspended: false through the round-trip: %#v", managed)
+	}
+
+	invalidOut, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "laneProfiles.local.roles.coordinator=litellm/qwen3.8-27b",
+		"--set", `laneProfiles.local.suspended="no"`,
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail on a non-boolean suspended value, but it succeeded:\n%s", invalidOut)
+	}
+	if !strings.Contains(invalidOut, "suspended must be a boolean") {
+		t.Fatalf("helm template failed without the expected message:\n%s", invalidOut)
+	}
+}
+
 // TestChartRollsManagerOnBootstrapLaneChanges pins the #74 upgrade contract:
 // changing the laneProfiles values changes the manager pod template (via the
 // library's configMaps checksum), identical values render a stable checksum,
