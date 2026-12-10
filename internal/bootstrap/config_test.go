@@ -842,3 +842,25 @@ func TestParseSuspendedFieldFalse(t *testing.T) {
 		t.Fatal("suspended = true, want false")
 	}
 }
+
+// TestParseRejectsNonBooleanSuspended pins the bootstrap half of the #987
+// strict-boolean contract: only true/false are accepted, so a typo or a
+// templated string never becomes an accidental suspension or a silently
+// ignored field. The chart enforces the same rule at render time.
+func TestParseRejectsNonBooleanSuspended(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		doc  string
+	}{
+		{"string", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    suspended: affirmative\n"},
+		{"quoted-true", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    suspended: \"true\"\n"},
+		{"integer", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    suspended: 3\n"},
+		{"list", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    suspended: [true]\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.doc)); err == nil {
+				t.Fatalf("Parse accepted a non-boolean suspended:\n%s", tc.doc)
+			}
+		})
+	}
+}

@@ -193,11 +193,10 @@ func (r *Reconciler) ensure(ctx context.Context, profile *Profile) error {
 
 	desired := desiredSpec(profile)
 	desiredAnn := desiredAnnotations(profile)
-	// A declared Suspended is authoritative: conflicting manual annotation
-	// edits are reverted on the next pass (#987). An undeclared one leaves the
+	// A declared Suspended is authoritative: it reverts conflicting manual
+	// annotation edits on the next pass (#987). An undeclared one leaves the
 	// annotation operator-owned.
-	annotationsNeedUpdate := desiredAnn != nil &&
-		existing.Annotations[courierv1alpha1.SuspendAnnotation] != desiredAnn[courierv1alpha1.SuspendAnnotation]
+	annotationsNeedUpdate := suspendAnnotationDiffers(existing.Annotations, desiredAnn)
 
 	if !apiequality.Semantic.DeepEqual(existing.Spec, desired) || annotationsNeedUpdate {
 		existing.Spec = desired
@@ -272,6 +271,21 @@ func desiredAnnotations(profile *Profile) map[string]string {
 		return map[string]string{courierv1alpha1.SuspendAnnotation: "true"}
 	}
 	return map[string]string{}
+}
+
+// suspendAnnotationDiffers reports whether the managed suspend annotation is
+// out of its desired state. A nil desired map means Suspended is undeclared:
+// the annotation is operator-owned and never triggers an update. A present
+// desired map owns the key. An empty one wants the key absent, so a present
+// annotation counts as drift whether its value is "true" or empty; a one-entry
+// one wants the key set to "true".
+func suspendAnnotationDiffers(existing, desired map[string]string) bool {
+	if desired == nil {
+		return false
+	}
+	desiredVal, wantSet := desired[courierv1alpha1.SuspendAnnotation]
+	existingVal, isSet := existing[courierv1alpha1.SuspendAnnotation]
+	return wantSet != isSet || (wantSet && existingVal != desiredVal)
 }
 
 // logCollision records that name is in the unmanaged-collision state. The

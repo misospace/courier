@@ -691,11 +691,15 @@ func TestReconcileAllCreatesProfileWithSuspendedOmitted(t *testing.T) {
 }
 
 func TestReconcileAllUpdatesSuspendedFromFalseToTrue(t *testing.T) {
+	// The profile spec matches the existing lane exactly, so only the suspend
+	// declaration can move the lane: dropping annotationsNeedUpdate from the
+	// update condition would leave the annotation unset and fail here.
 	existing := &courierv1alpha1.LaneProfile{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "courier",
-			Name:      "local",
-			Labels:    map[string]string{OwnerLabelKey: OwnerLabelValue},
+			Namespace:   "courier",
+			Name:        "local",
+			Labels:      map[string]string{OwnerLabelKey: OwnerLabelValue},
+			Annotations: map[string]string{"example.com/note": "keep"},
 		},
 		Spec: courierv1alpha1.LaneProfileSpec{
 			Concurrency: 1,
@@ -705,9 +709,10 @@ func TestReconcileAllUpdatesSuspendedFromFalseToTrue(t *testing.T) {
 	kubeClient := newBootstrapClient(t, existing)
 	suspended := true
 	provider := &staticProvider{profiles: []Profile{{
-		Name:      "local",
-		Roles:     map[string]string{"coordinator": "claude-sonnet-4-5"},
-		Suspended: &suspended,
+		Name:        "local",
+		Concurrency: 1,
+		Roles:       map[string]string{"coordinator": "claude-sonnet-4-5"},
+		Suspended:   &suspended,
 	}}}
 	r := &Reconciler{Client: kubeClient, Namespace: "courier", Provider: provider}
 	if err := r.ReconcileAll(context.Background()); err != nil {
@@ -720,9 +725,15 @@ func TestReconcileAllUpdatesSuspendedFromFalseToTrue(t *testing.T) {
 	if got.Annotations[courierv1alpha1.SuspendAnnotation] != "true" {
 		t.Fatalf("suspend annotation = %q, want %q after update", got.Annotations[courierv1alpha1.SuspendAnnotation], "true")
 	}
+	if got.Annotations["example.com/note"] != "keep" {
+		t.Fatalf("unrelated annotation = %q, want it preserved through an annotation-only update", got.Annotations["example.com/note"])
+	}
 }
 
 func TestReconcileAllUpdatesSuspendedFromTrueToFalse(t *testing.T) {
+	// Same isolation as the false->true test: matching spec means only the
+	// suspend declaration triggers the update, so the annotation-only removal
+	// path is exercised rather than a coincidental spec change.
 	existing := &courierv1alpha1.LaneProfile{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "courier",
@@ -730,6 +741,7 @@ func TestReconcileAllUpdatesSuspendedFromTrueToFalse(t *testing.T) {
 			Labels:    map[string]string{OwnerLabelKey: OwnerLabelValue},
 			Annotations: map[string]string{
 				courierv1alpha1.SuspendAnnotation: "true",
+				"example.com/note":                "keep",
 			},
 		},
 		Spec: courierv1alpha1.LaneProfileSpec{
@@ -740,9 +752,10 @@ func TestReconcileAllUpdatesSuspendedFromTrueToFalse(t *testing.T) {
 	kubeClient := newBootstrapClient(t, existing)
 	notSuspended := false
 	provider := &staticProvider{profiles: []Profile{{
-		Name:      "local",
-		Roles:     map[string]string{"coordinator": "claude-sonnet-4-5"},
-		Suspended: &notSuspended,
+		Name:        "local",
+		Concurrency: 1,
+		Roles:       map[string]string{"coordinator": "claude-sonnet-4-5"},
+		Suspended:   &notSuspended,
 	}}}
 	r := &Reconciler{Client: kubeClient, Namespace: "courier", Provider: provider}
 	if err := r.ReconcileAll(context.Background()); err != nil {
@@ -754,6 +767,110 @@ func TestReconcileAllUpdatesSuspendedFromTrueToFalse(t *testing.T) {
 	}
 	if _, exists := got.Annotations[courierv1alpha1.SuspendAnnotation]; exists {
 		t.Fatalf("suspend annotation should be removed when suspended=false, got %q", got.Annotations[courierv1alpha1.SuspendAnnotation])
+	}
+	if got.Annotations["example.com/note"] != "keep" {
+		t.Fatalf("unrelated annotation = %q, want it preserved through an annotation-only removal", got.Annotations["example.com/note"])
+	}
+}
+
+// TestReconcileAllSuspendAuthoritativeOnManagedLane drives one managed lane
+// through the ownership cases #987 calls out, keeping the profile spec
+// identical to the lane on every pass so the suspend declaration — never a
+// spec change — is what the reconciler acts on.
+func TestReconcileAllSuspendAuthoritativeOnManagedLane(t *testing.T) {
+	yes, no := true, false
+	const unrelatedKey = "example.com/note"
+	profileFor := func(suspended *bool) Profile {
+		return Profile{
+			Name:        "local",
+			Concurrency: 1,
+			Roles:       map[string]string{"coordinator": "claude-sonnet-4-5"},
+			Suspended:   suspended,
+		}
+	}
+	existing := &courierv1alpha1.LaneProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "courier",
+			Name:        "local",
+			Labels:      map[string]string{OwnerLabelKey: OwnerLabelValue},
+			Annotations: map[string]string{unrelatedKey: "keep"},
+		},
+		Spec: courierv1alpha1.LaneProfileSpec{
+			Concurrency: 1,
+			Roles:       map[string]string{"coordinator": "claude-sonnet-4-5"},
+		},
+	}
+	kubeClient := newBootstrapClient(t, existing)
+	provider := &staticProvider{profiles: []Profile{profileFor(&no)}}
+	r := &Reconciler{Client: kubeClient, Namespace: "courier", Provider: provider}
+	ctx := context.Background()
+	get := func() courierv1alpha1.LaneProfile {
+		var got courierv1alpha1.LaneProfile
+		if err := kubeClient.Get(ctx, client.ObjectKey{Namespace: "courier", Name: "local"}, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	// drift edits the live object the way an operator would, between passes.
+	drift := func(value string, del bool) {
+		obj := get()
+		if obj.Annotations == nil {
+			obj.Annotations = map[string]string{}
+		}
+		if del {
+			delete(obj.Annotations, courierv1alpha1.SuspendAnnotation)
+		} else {
+			obj.Annotations[courierv1alpha1.SuspendAnnotation] = value
+		}
+		if err := kubeClient.Update(ctx, &obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Manual drift to "true" while declared false is reverted.
+	drift("true", false)
+	if err := r.ReconcileAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(); got.Annotations[courierv1alpha1.SuspendAnnotation] != "" || got.Annotations[unrelatedKey] != "keep" {
+		t.Fatalf("manual drift to true not reverted: annotations = %#v", got.Annotations)
+	}
+
+	// A manual present-but-empty annotation is deleted, not left in place.
+	drift("", false)
+	if err := r.ReconcileAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(); got.Annotations[unrelatedKey] != "keep" {
+		t.Fatalf("unrelated annotation lost: annotations = %#v", got.Annotations)
+	}
+	if _, present := get().Annotations[courierv1alpha1.SuspendAnnotation]; present {
+		t.Fatalf("present-empty suspend annotation not deleted: %#v", get().Annotations)
+	}
+
+	// A manual removal while declared false is steady state: no re-add.
+	drift("", true)
+	if err := r.ReconcileAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := get().Annotations[courierv1alpha1.SuspendAnnotation]; present {
+		t.Fatalf("reconciler re-added a suspend annotation it does not declare: %#v", get().Annotations)
+	}
+
+	// Declaration sets it; dropping the declaration afterward leaves it.
+	provider.profiles = []Profile{profileFor(&yes)}
+	if err := r.ReconcileAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(); got.Annotations[courierv1alpha1.SuspendAnnotation] != "true" {
+		t.Fatalf("declare true: suspend = %q, want %q", got.Annotations[courierv1alpha1.SuspendAnnotation], "true")
+	}
+	provider.profiles = []Profile{profileFor(nil)}
+	if err := r.ReconcileAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(); got.Annotations[courierv1alpha1.SuspendAnnotation] != "true" || got.Annotations[unrelatedKey] != "keep" {
+		t.Fatalf("omission after declaration changed the annotation: %#v", got.Annotations)
 	}
 }
 
