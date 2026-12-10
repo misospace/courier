@@ -2,10 +2,13 @@ package executor
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 )
 
 // testPayload mirrors the shape of every COURIER_TERMINATION producer's
@@ -184,6 +187,128 @@ func TestFitTerminationLineFailsClosedOnMissingReason(t *testing.T) {
 	line := FitTerminationLine(&noReason{Phase: "Verifying"})
 	if !strings.Contains(line, `"phase":"Verifying"`) {
 		t.Fatalf("missing-reason payload was mangled: %q", line)
+	}
+}
+
+// escalationTestPayload mirrors a COURIER_TERMINATION producer that carries
+// the escalation record of an escalated ending (#930).
+type escalationTestPayload struct {
+	Phase      string                      `json:"phase"`
+	Result     string                      `json:"result"`
+	ExitCode   int                         `json:"exit_code"`
+	Reason     string                      `json:"reason"`
+	Outcome    string                      `json:"outcome,omitempty"`
+	Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
+}
+
+// TestFitTerminationLineTruncatesEscapeHeavyEscalationBrief pins the budget
+// defense for #930: a brief inside the API's own raw-byte bounds can still
+// push the marshaled line past the budget through JSON escaping ("<"
+// becomes a six-byte \u003c escape). The fit must deliver the record with a
+// truncated brief — the operator only records an escalation that passes
+// ValidateEscalationBrief whole — instead of dropping it.
+func TestFitTerminationLineTruncatesEscapeHeavyEscalationBrief(t *testing.T) {
+	brief := courierv1alpha1.EscalationBrief{
+		DecisionNeeded: strings.Repeat("<", courierv1alpha1.MaxEscalationDecisionBytes),
+		AlternativesConsidered: []string{
+			strings.Repeat("<", courierv1alpha1.MaxEscalationAlternativeBytes),
+			strings.Repeat("<", courierv1alpha1.MaxEscalationAlternativeBytes),
+			strings.Repeat("<", courierv1alpha1.MaxEscalationAlternativeBytes),
+			strings.Repeat("<", courierv1alpha1.MaxEscalationAlternativeBytes),
+		},
+		Evidence:      strings.Repeat("<", courierv1alpha1.MaxEscalationEvidenceBytes),
+		WorkCompleted: strings.Repeat("<", courierv1alpha1.MaxEscalationWorkCompletedBytes),
+	}
+	payload := &escalationTestPayload{
+		Phase: "NeedsHuman", Result: "needs-human", ExitCode: 2,
+		Reason:  "coordinator escalated an unresolved design question",
+		Outcome: "escalated",
+		Escalation: &courierv1alpha1.Escalation{
+			Target: "design-queue",
+			Brief:  brief,
+		},
+	}
+	if len(MarshalTerminationLine(payload)) <= MaxTerminationLineBytes {
+		t.Fatal("fixture brief must overrun the termination budget before the fit")
+	}
+	line := FitTerminationLine(payload)
+	if len(line) > MaxTerminationLineBytes {
+		t.Fatalf("termination line is %d bytes, want <= %d", len(line), MaxTerminationLineBytes)
+	}
+	if payload.Escalation == nil {
+		t.Fatal("the fit dropped the escalation record instead of truncating the brief")
+	}
+	if payload.Escalation.Target != "design-queue" {
+		t.Fatalf("escalation target = %q, want the declared target", payload.Escalation.Target)
+	}
+	if err := ValidateEscalationBrief(&payload.Escalation.Brief); err != nil {
+		t.Fatalf("truncated brief fails the whole-record validation the operator applies: %v", err)
+	}
+	if payload.Escalation.Brief.DecisionNeeded != brief.DecisionNeeded {
+		t.Fatalf("decisionNeeded was cut even though the cheaper fields could carry the overrun")
+	}
+	if len(payload.Escalation.Brief.AlternativesConsidered) == len(brief.AlternativesConsidered) &&
+		payload.Escalation.Brief.WorkCompleted == brief.WorkCompleted &&
+		payload.Escalation.Brief.Evidence == brief.Evidence {
+		t.Fatal("the line was budgeted without any brief concession")
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(line, TerminationLinePrefix), "\n")
+	var parsed escalationTestPayload
+	if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+		t.Fatalf("termination line is not valid JSON: %v", err)
+	}
+	if parsed.Escalation == nil || strings.TrimSpace(parsed.Escalation.Brief.DecisionNeeded) == "" {
+		t.Fatalf("parsed line lost the escalation record or its decision: %q", body)
+	}
+}
+
+// TestFitTerminationLineDropsEscalationRecordOnlyAsLastResort pins the
+// fallback: when the overrun belongs to the record's fixed fields (an
+// out-of-contract oversized target) and no brief concession can close it,
+// the record gives ground to the handoff, as before.
+func TestFitTerminationLineDropsEscalationRecordOnlyAsLastResort(t *testing.T) {
+	payload := &escalationTestPayload{
+		Phase: "NeedsHuman", Result: "needs-human", ExitCode: 2,
+		Reason:  "coordinator escalated an unresolved design question",
+		Outcome: "escalated",
+		Escalation: &courierv1alpha1.Escalation{
+			Target: strings.Repeat("t", 5000),
+			Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "which queue should the worker consume?"},
+		},
+	}
+	line := FitTerminationLine(payload)
+	if payload.Escalation != nil {
+		t.Fatal("an unfittable record survived the fit")
+	}
+	if len(line) > MaxTerminationLineBytes {
+		t.Fatalf("termination line is %d bytes after dropping the record, want <= %d", len(line), MaxTerminationLineBytes)
+	}
+	if !strings.Contains(line, `"outcome":"escalated"`) {
+		t.Fatalf("dropping the record cost the ending its outcome: %q", line)
+	}
+}
+
+// TestFitTerminationLineLeavesFittingEscalationRecordUntouched pins that the
+// escalation fit is a no-op for a handoff already inside the budget.
+func TestFitTerminationLineLeavesFittingEscalationRecordUntouched(t *testing.T) {
+	brief := courierv1alpha1.EscalationBrief{
+		DecisionNeeded:         "which payment provider should the run use?",
+		AlternativesConsidered: []string{"stripe", "adyen"},
+		Evidence:               "the repository names both providers",
+		WorkCompleted:          "the retry helper is implemented",
+	}
+	payload := &escalationTestPayload{
+		Phase: "NeedsHuman", Result: "needs-human", ExitCode: 2,
+		Reason:     "coordinator escalated an unresolved design question",
+		Outcome:    "escalated",
+		Escalation: &courierv1alpha1.Escalation{Target: "design-queue", Brief: brief},
+	}
+	line := FitTerminationLine(payload)
+	if !strings.Contains(line, `"decisionNeeded":"which payment provider should the run use?"`) {
+		t.Fatalf("a fitting brief was mangled: %q", line)
+	}
+	if !reflect.DeepEqual(payload.Escalation.Brief, brief) {
+		t.Fatalf("payload brief was mutated: %+v", payload.Escalation.Brief)
 	}
 }
 

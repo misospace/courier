@@ -31,13 +31,14 @@ func emitTermination(stdout io.Writer, cfg config, result termination) {
 
 // fitTerminationLine renders the handoff line, shrinking the telemetry summary
 // until the line fits the termination-message budget, and — only once the
-// summary is fully gone — delegating the reason-shrink step to the shared
-// executor.FitTerminationLine so the two COURIER_TERMINATION producers
-// (here and courier-control) cannot drift on the wire prefix, the budget,
-// or the truncation marker (#210). The summary always gives ground first;
-// the reason is cut last and only as much as needed to fit, and it is kept
-// non-empty. phase/result/exit_code/outcome are never touched. It may shrink
-// result.Summary in place: a caller must not reuse the passed Summary
+// summary is fully gone — delegating the reason and escalation-brief fit to
+// the shared executor.FitTerminationLine so the two COURIER_TERMINATION
+// producers (here and courier-control) cannot drift on the wire prefix, the
+// budget, or the truncation marker (#210). The summary always gives ground
+// first; then the reason, and then the escalation brief's model text, each
+// only as much as needed to fit and kept non-empty where the contract
+// requires it. phase/result/exit_code/outcome are never touched. It may
+// shrink result.Summary in place: a caller must not reuse the passed Summary
 // pointer expecting the untouched payload.
 func fitTerminationLine(result termination) string {
 	line := marshalTerminationLine(result)

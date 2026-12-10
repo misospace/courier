@@ -479,14 +479,9 @@ func (r reporter) terminate(result termination) {
 		}
 	}
 	result.Reason = truncateTerminationReason(r.red.Redact(result.Reason))
-	// The escalation brief is bounded by the API's own limits, but JSON
-	// escaping can still push a pathological brief past the 4 KiB handoff
-	// budget. The summary and the reason give ground first; the escalation
-	// record gives ground only when they cannot — the ending's outcome and
-	// category survive without it, and the run still parks for a human.
-	if result.Escalation != nil && len(marshalTerminationLine(result)) > executor.MaxTerminationLineBytes {
-		result.Escalation = nil
-	}
+	// emitTermination's shared line fit lets the summary, the reason, and
+	// the escalation brief give ground in that order, so an escape-heavy
+	// brief is delivered truncated rather than silently dropped (#930).
 	emitTermination(r.stdout, r.cfg, result)
 	status := courierlog.StatusOK
 	switch result.Phase {

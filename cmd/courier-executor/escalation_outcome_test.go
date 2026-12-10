@@ -197,6 +197,37 @@ func TestRunOverBoundEscalationBriefBecomesFailed(t *testing.T) {
 	}
 }
 
+// TestRunEscapeHeavyEscalationBriefReachesHandoffTruncated pins the budget
+// defense on the legacy producer: a brief inside the API's own bounds whose
+// JSON escaping overruns the 4 KiB handoff budget must reach the operator
+// as a truncated record, never as a NeedsHuman park with no escalation and
+// no brief for the source.
+func TestRunEscapeHeavyEscalationBriefReachesHandoffTruncated(t *testing.T) {
+	esc := "<"
+	brief := map[string]any{
+		"decisionNeeded": strings.Repeat(esc, 512),
+		"evidence":       strings.Repeat(esc, 512),
+	}
+	code, handoff, _ := escalationRun(t, brief, `{"target":"design-queue"}`)
+	if code != exitNeedsHuman {
+		t.Fatalf("run exit code = %d, want %d", code, exitNeedsHuman)
+	}
+	record, ok := handoff["escalation"].(map[string]any)
+	if !ok {
+		t.Fatalf("handoff carries no escalation record: %#v", handoff)
+	}
+	if record["target"] != "design-queue" {
+		t.Fatalf("escalation target = %v, want the lane's declared target", record["target"])
+	}
+	declared, ok := record["brief"].(map[string]any)
+	if !ok {
+		t.Fatalf("escalation record carries no brief: %#v", record)
+	}
+	if decision, _ := declared["decisionNeeded"].(string); strings.TrimSpace(decision) == "" {
+		t.Fatalf("escalation brief lost its decision: %#v", declared)
+	}
+}
+
 // TestRunMalformedEscalationPolicyFailsClosed pins the configuration gate: a
 // malformed declared policy fails the run closed instead of silently granting
 // no escalation and parking an escalated declaration as a human decision.

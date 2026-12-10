@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 )
 
 // The COURIER_TERMINATION handoff travels through the kubelet's pod
@@ -79,12 +81,13 @@ func MarshalTerminationLine(payload any) string {
 // until the marshaled line fits MaxTerminationLineBytes. Phase / result /
 // exit_code / outcome are never touched; reason always stays non-empty
 // (it falls back to the marker floor when it cannot give more ground,
-// and the loop stops at that floor so a fixed-fields overrun never
-// spins). payload must be a non-nil pointer to a struct with a settable
-// Reason string field. A non-pointer payload, a missing or non-string
-// Reason field, or a marshal failure returns the unmangled
-// MarshalTerminationLine so the worst case is "no fit," not "no
-// handoff."
+// and the loop stops at that floor). When a payload carries an
+// escalation record, the brief gives ground next and the record itself
+// last (see fitEscalationBrief). payload must be a non-nil pointer to a
+// struct with a settable Reason string field. A non-pointer payload, a
+// missing or non-string Reason field, or a marshal failure returns the
+// unmangled MarshalTerminationLine so the worst case is "no fit," not
+// "no handoff."
 func FitTerminationLine(payload any) string {
 	pv := reflect.ValueOf(payload)
 	if pv.Kind() != reflect.Ptr || pv.IsNil() {
@@ -101,14 +104,69 @@ func FitTerminationLine(payload any) string {
 		shrunk := ShrinkTerminationReason(reason, len(line)-MaxTerminationLineBytes)
 		if shrunk == reason {
 			// The reason is at its floor and cannot give more ground; the
-			// remaining overrun (if any) belongs to the fixed fields, which
-			// FitTerminationLine never touches. Stop rather than spin.
+			// remaining overrun (if any) belongs to the escalation brief
+			// and the fixed fields. Stop rather than spin.
 			break
 		}
 		rf.SetString(shrunk)
 		line = MarshalTerminationLine(payload)
 	}
+	return fitEscalationBrief(pv, payload, line)
+}
+
+// fitEscalationBrief gives an escalation record (#930) ground after the
+// reason has reached its floor: a brief inside the API's own bounds can
+// still push the marshaled line past the budget through JSON escaping.
+// The brief's model text yields in priority order — listed alternatives
+// from the tail, then workCompleted, evidence, and decisionNeeded last,
+// each UTF-8-safe and marker-suffixed — so the record keeps passing
+// ValidateEscalationBrief and the escalation target still sees the
+// decision. Dropping decisionNeeded is never an option: a blank decision
+// fails the whole-record validation the operator applies, so it shrinks
+// to the marker floor instead. Only when the brief has nothing left to
+// give and the line still overruns does the record itself yield to the
+// handoff; the ending's outcome and category survive without it. A
+// payload without a settable *courierv1alpha1.Escalation field is
+// returned untouched.
+func fitEscalationBrief(pv reflect.Value, payload any, line string) string {
+	ef := pv.FieldByName("Escalation")
+	if !ef.IsValid() || !ef.CanSet() || ef.Kind() != reflect.Ptr {
+		return line
+	}
+	escalation, ok := ef.Interface().(*courierv1alpha1.Escalation)
+	if !ok || escalation == nil {
+		return line
+	}
+	brief := &escalation.Brief
+	for len(line) > MaxTerminationLineBytes {
+		overflow := len(line) - MaxTerminationLineBytes
+		switch {
+		case len(brief.AlternativesConsidered) > 0:
+			brief.AlternativesConsidered = brief.AlternativesConsidered[:len(brief.AlternativesConsidered)-1]
+		case shrinkBriefField(&brief.WorkCompleted, overflow),
+			shrinkBriefField(&brief.Evidence, overflow),
+			shrinkBriefField(&brief.DecisionNeeded, overflow):
+		default:
+			ef.Set(reflect.Zero(ef.Type()))
+			return MarshalTerminationLine(payload)
+		}
+		line = MarshalTerminationLine(payload)
+	}
 	return line
+}
+
+// shrinkBriefField cuts one escalation brief field with the same
+// UTF-8-safe, marker-suffixed rule as the handoff reason and reports
+// whether it gave ground; a field already at the marker floor gives
+// none. The cut never lengthens a field, so the API's own bounds keep
+// holding on the truncated brief.
+func shrinkBriefField(field *string, overflow int) bool {
+	shrunk := ShrinkTerminationReason(*field, overflow)
+	if shrunk == *field {
+		return false
+	}
+	*field = shrunk
+	return true
 }
 
 // ShrinkTerminationReason cuts raw reason bytes so a re-marshaled

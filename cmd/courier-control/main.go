@@ -1301,14 +1301,10 @@ func providerResetSeconds(result executor.HarnessResult) int64 {
 // uses so the wire prefix, the budget, and the truncation marker cannot
 // drift between them (#210).
 func handoff(payload termination) error {
-	// The escalation brief is bounded by the API's own limits, but JSON
-	// escaping can still push a pathological brief past the 4 KiB budget:
-	// the escalation record gives ground before the handoff does, because
-	// the ending's outcome and category survive without it and the run
-	// still parks for a human.
-	if payload.Escalation != nil && len(executor.MarshalTerminationLine(payload)) > executor.MaxTerminationLineBytes {
-		payload.Escalation = nil
-	}
+	// The shared line fit bounds the line, letting the escalation brief's
+	// model text — then the record itself — give ground only as far as the
+	// budget demands, so an escape-heavy brief reaches the source truncated
+	// rather than silently dropped (#930).
 	line := executor.FitTerminationLine(&payload)
 	if line == "" {
 		// A marshal failure leaves no handoff line; write nothing rather
