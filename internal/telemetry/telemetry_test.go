@@ -385,12 +385,49 @@ func TestPartsTallyBounded(t *testing.T) {
 	if len(tr.parts) != maxParts {
 		t.Fatalf("len(parts) = %d, want the bound %d", len(tr.parts), maxParts)
 	}
+	if !tr.partsTruncated {
+		t.Fatal("partsTruncated = false, want true after dropping a new key at the bound")
+	}
 	tr.Observe([]byte(`{"sessionID":"ses_b","part":{"id":"prt_000000","type":"step-finish","tokens":{"input":5,"output":2}}}`))
 	pv := tr.parts["prt_000000"]
 	if pv == nil || pv.tokens.Input != 5 {
 		t.Fatalf("existing part past the bound = %+v, want it still updating", pv)
 	}
-	_ = tr.Summary()
+	c := tr.Compact()
+	if c == nil {
+		t.Fatal("Compact() = nil, want non-nil")
+	}
+	if !c.PartsTruncated {
+		t.Error("Compact.PartsTruncated = false, want the partial disclosure")
+	}
+	if c.ModelCalls != maxParts {
+		t.Errorf("Compact.ModelCalls = %d, want the retained bound %d", c.ModelCalls, maxParts)
+	}
+	s := tr.Summary()
+	if !s.PartsTruncated {
+		t.Error("Summary.PartsTruncated = false, want the partial disclosure")
+	}
+}
+
+// TestPartsTallyDedupDoesNotTruncate proves re-observing a retained part id
+// neither grows the tally nor marks it truncated.
+func TestPartsTallyDedupDoesNotTruncate(t *testing.T) {
+	tr := observeAll(t,
+		`{"sessionID":"ses_c","part":{"id":"p1","type":"tool","tool":"bash"}}`,
+		`{"sessionID":"ses_c","part":{"id":"p1","type":"tool","tool":"bash","state":{"status":"completed"}}}`,
+	)
+	if len(tr.parts) != 1 {
+		t.Fatalf("len(parts) = %d, want 1", len(tr.parts))
+	}
+	if tr.partsTruncated {
+		t.Error("partsTruncated = true, want false for a deduped id under the bound")
+	}
+	if s := tr.Summary(); s.PartsTruncated {
+		t.Error("Summary.PartsTruncated = true, want false under the bound")
+	}
+	if c := tr.Compact(); c == nil || c.PartsTruncated {
+		t.Error("Compact.PartsTruncated = true, want false under the bound")
+	}
 }
 
 // TestSessionIDsBoundedIndependentlyOfParts proves the session set carries

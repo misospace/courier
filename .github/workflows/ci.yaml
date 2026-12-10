@@ -52,6 +52,9 @@ jobs:
       - name: Build
         run: go build ./...
 
+      - name: Verify release metadata license pins
+        run: bash hack/verify-release-metadata-labels.sh
+
   test-shard:
     name: test / ${{ matrix.name }}
     runs-on: ubuntu-latest
