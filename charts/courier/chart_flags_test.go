@@ -185,7 +185,19 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 
 	// Every flag courier.scanGoFlags watches must exist as a value-taking
 	// flag in the binary that resolves it.
-	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace"}
+	managerWatch := []string{
+		"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key",
+		"litellm-proxy-selector", "litellm-operator-namespace",
+		"executor-image", "opencode-agent", "github-mcp-url", "context7-mcp-url", "metrics-mcp-url",
+		"dispatch-base-url", "dispatch-agent-name", "dispatch-queue-lane", "dispatch-lane", "dispatch-lane-binding",
+		"dispatch-rebase-executor", "dispatch-rebase-capable", "dispatch-rebase-lane", "dispatch-poll-interval", "dispatch-http-timeout",
+		"label-source-repos", "label-source-trigger-label", "label-source-fix-label", "label-source-lane", "label-source-poll-interval",
+		"git-credential-secret", "github-credential-secret", "observer-credential-secret",
+		"forge-providers-file", "run-namespace", "harness-image", "lane-runtime-image", "probe-image", "dependency-cache-service", "dependency-cache-port",
+		"evidence-intake-key-secret", "evidence-intake-bind", "evidence-intake-service",
+		"readapi-token-secret", "readapi-bind",
+		"operator-api-token-secret", "operator-api-bind",
+	}
 	consoleWatch := []string{"contribute-status-url", "contribute-status-token-file"}
 	for _, name := range managerWatch {
 		if !manager.value[name] {

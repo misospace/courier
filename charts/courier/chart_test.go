@@ -701,6 +701,134 @@ func TestChartRendersLiteLLMDiscovery(t *testing.T) {
 	}
 }
 
+// TestChartTwoTokenManagerArgsWinOverValues pins #1006 on the per-lane
+// manager args: a two-token value the old hasPrefix scan could not see must
+// win over the values-derived flag instead of being overridden by it, while
+// the inline form, valueless boolean flags, and repeated flags keep
+// rendering as they do today.
+func TestChartTwoTokenManagerArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	dispatchValues := []string{
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://values-dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.queueLane=queue-x",
+		"--set", "dispatch.laneProfile=lane-y",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+	}
+
+	twoTokenArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	twoTokenArgs = append(twoTokenArgs, "--set-string", "controllers.main.containers.main.args={--dispatch-base-url,https://user-dispatch.example.test}")
+	twoToken := runHelm(t, chartDir, twoTokenArgs...)
+	if count := strings.Count(twoToken, "--dispatch-base-url"); count != 1 {
+		t.Fatalf("two-token --dispatch-base-url produced %d flags, want exactly 1:\n%s", count, twoToken)
+	}
+	if count := strings.Count(twoToken, "https://user-dispatch.example.test"); count != 1 {
+		t.Fatalf("the user's --dispatch-base-url value rendered %d times, want exactly 1:\n%s", count, twoToken)
+	}
+	if strings.Contains(twoToken, "--dispatch-base-url=https://values-dispatch.example.test") {
+		t.Fatal("the values-derived --dispatch-base-url rode behind the user's explicit two-token arg")
+	}
+
+	repeatedArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	repeatedArgs = append(repeatedArgs, "--set-string", "controllers.main.containers.main.args={--dispatch-base-url,https://a.example,--dispatch-base-url,https://b.example}")
+	repeated := runHelm(t, chartDir, repeatedArgs...)
+	if count := strings.Count(repeated, "--dispatch-base-url"); count != 2 {
+		t.Fatalf("repeated --dispatch-base-url produced %d flags, want the user's two:\n%s", count, repeated)
+	}
+	if strings.Contains(repeated, "--dispatch-base-url=https://values-dispatch.example.test") {
+		t.Fatal("the values-derived --dispatch-base-url rode behind repeated explicit args")
+	}
+
+	bareBoolArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	bareBoolArgs = append(bareBoolArgs, "--set-string", "controllers.main.containers.main.args[0]=--dispatch-enabled")
+	bareBool := runHelm(t, chartDir, bareBoolArgs...)
+	if count := strings.Count(bareBool, "--dispatch-enabled"); count != 1 {
+		t.Fatalf("bare --dispatch-enabled produced %d mentions, want exactly the user's flag:\n%s", count, bareBool)
+	}
+}
+
+// TestChartTwoTokenSecureArgsWinOverValues pins #1006 on the credential and
+// image scans: a two-token --run-namespace wins over the values-derived
+// flag, and the label-source credential guard sees a two-token
+// --observer-credential-secret exactly as it sees the inline form.
+func TestChartTwoTokenSecureArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out := runHelm(t, chartDir, secureRenderArgs(
+		"--set-string", "controllers.main.containers.main.args={--run-namespace,user-runs-explicit}",
+	)...)
+	if count := strings.Count(out, "--run-namespace"); count != 1 {
+		t.Fatalf("two-token --run-namespace produced %d flags, want exactly 1:\n%s", count, out)
+	}
+	if count := strings.Count(out, "user-runs-explicit"); count != 1 {
+		t.Fatalf("the user's --run-namespace value rendered %d times, want exactly 1:\n%s", count, out)
+	}
+	if strings.Contains(out, "--run-namespace=courier-runs") {
+		t.Fatal("the values-derived --run-namespace rode behind the user's explicit two-token arg")
+	}
+
+	seam := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={--leader-elect,--observer-credential-secret,forge-creds}",
+	)
+	if count := strings.Count(seam, "--observer-credential-secret"); count != 1 {
+		t.Fatalf("two-token --observer-credential-secret produced %d mentions, want exactly 1:\n%s", count, seam)
+	}
+}
+
+// TestChartTwoTokenServiceArgsWinOverValues pins #1006 on the service
+// blocks: a two-token --evidence-intake-bind or --operator-api-bind wins
+// over the values-derived flag instead of being overridden by it.
+func TestChartTwoTokenServiceArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	evidence := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "evidence.enabled=true",
+		"--set", "evidence.keySecret=evidence-key",
+		"--set-string", "controllers.main.containers.main.args={--evidence-intake-bind,:9091}",
+	)
+	if count := strings.Count(evidence, "--evidence-intake-bind"); count != 1 {
+		t.Fatalf("two-token --evidence-intake-bind produced %d flags, want exactly 1:\n%s", count, evidence)
+	}
+	if strings.Contains(evidence, "--evidence-intake-bind=:8082") {
+		t.Fatal("the values-derived --evidence-intake-bind rode behind the user's explicit two-token arg")
+	}
+
+	operatorAPI := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "operatorAPI.enabled=true",
+		"--set", "operatorAPI.keySecret=action-token",
+		"--set-string", "controllers.main.containers.main.args={--operator-api-bind,:9095}",
+	)
+	if count := strings.Count(operatorAPI, "--operator-api-bind"); count != 1 {
+		t.Fatalf("two-token --operator-api-bind produced %d flags, want exactly 1:\n%s", count, operatorAPI)
+	}
+	if strings.Contains(operatorAPI, "--operator-api-bind=:8085") {
+		t.Fatal("the values-derived --operator-api-bind rode behind the user's explicit two-token arg")
+	}
+}
+
 // TestChartRendersContributeAPIStatusReads checks the #819 read token:
 // the manager flag is rendered only when contributeAPI.readKeySecret is
 // set, and never on its own — reads ride the admission listener.
