@@ -208,6 +208,40 @@ func TestRunnerPollReOfferLogsOncePerPassAndReappearance(t *testing.T) {
 	}
 }
 
+// TestRunnerPollReOfferByVerifyingRunIsVisibleWithReason pins the #1017
+// discoverability fix: a re-offer absorbed by a retained Verifying run is not
+// quiet in-flight traffic — the run has published and its coordinator exited,
+// so it holds no workspace. The line surfaces at default verbosity with an
+// operator action that names the recovery and warns against requeueing or
+// resetting the acknowledged generation.
+func TestRunnerPollReOfferByVerifyingRunIsVisibleWithReason(t *testing.T) {
+	sink := &recordingSink{verbosity: 0}
+	_, runner, _ := dedupeFixture(t, courierv1alpha1.PhaseVerifying)
+	ctx := crlog.IntoContext(context.Background(), logr.New(sink))
+	for i := 0; i < 3; i++ {
+		if err := runner.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lines := sink.lines()
+	if len(lines) != 1 {
+		t.Fatalf("recorded lines = %d, want exactly 1 at default verbosity: %#v", len(lines), lines)
+	}
+	if got, _ := lines[0].field("retainedPhase"); got != "Verifying" {
+		t.Fatalf("retainedPhase = %v, want Verifying", got)
+	}
+	got, present := lines[0].field("operatorAction")
+	if !present || got == nil || got == "" {
+		t.Fatalf("operatorAction = (%v, %v), want the Verifying recovery reason on the line", got, present)
+	}
+	action, _ := got.(string)
+	for _, want := range []string{"published", "generation", "workspace"} {
+		if !strings.Contains(action, want) {
+			t.Fatalf("operatorAction %q, want it to mention %q", action, want)
+		}
+	}
+}
+
 // TestRunnerPollInFlightReOfferStaysQuietAtDefaultVerbosity pins the other
 // side of the verbosity split (#665): a re-offer absorbed by a run still in
 // flight is normal claim traffic, so it logs at V(1) and stays invisible at
