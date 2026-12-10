@@ -14,15 +14,16 @@ import (
 // The verdict decides whether a declared no-change fix-pr attempt may settle
 // (#1025): only a positive "resolved" reading of authoritative forge state
 // may settle, and every other answer — unresolved feedback, an unknown
-// state, a failed read, or no resolver at all — fails closed to the
-// recoverable wait.
+// state, a failed read, or no resolver at all — fails closed to an operator
+// park: uncertainty is never recorded as resolution, and unchanged evidence
+// is never re-offered.
 type PRFeedbackVerdict string
 
 const (
 	// PRFeedbackUnresolved means a reviewer's current decision still
 	// requests changes: the queued feedback stands, so the attempt must not
-	// settle and the work item stays re-offerable. The commit a review was
-	// submitted against never retires its request — a different commit is
+	// settle and the run parks for an operator decision. The commit a review
+	// was submitted against never retires its request — a different commit is
 	// not proof a human request was addressed.
 	PRFeedbackUnresolved PRFeedbackVerdict = "unresolved"
 	// PRFeedbackResolved means the review state positively records human
@@ -41,8 +42,8 @@ const (
 	// an approval not attributable to a human or not submitted against the
 	// observed head, human review or comment activity newer than the last head
 	// approval, a review order the forge does not report, or review vocabulary
-	// the classifier does not recognize. It fails closed to the recoverable
-	// wait: uncertainty is never recorded as resolution.
+	// the classifier does not recognize. It fails closed to an operator park:
+	// uncertainty is never recorded as resolution.
 	PRFeedbackUnknown PRFeedbackVerdict = "unknown"
 )
 
@@ -65,7 +66,7 @@ type PRFeedbackEvidence struct {
 // destination.
 //
 // An error means the evidence is incomplete and the caller must fail closed
-// to the recoverable wait rather than infer a verdict: an unsupported
+// rather than infer a verdict: an unsupported
 // capability, a failed read, a listing (review, conversation, or inline
 // comment) that hit its page cap (entries beyond the cap were never seen), or
 // a head that is no longer current at decision time (the reading would certify

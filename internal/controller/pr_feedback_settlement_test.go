@@ -16,11 +16,11 @@ import (
 
 // The evidence-gated no-change settlement (#1025): a declared no-change on an
 // open, green fix-pr pull request settles AwaitingReview with the source's
-// already-addressed result only on a positive resolved forge reading. A reading
-// that could not be taken (no resolver or a failed read) fails closed to the
-// recoverable BlockedExternal wait; a definite reading that is not a positive
-// resolution (unresolved feedback, or a reading that establishes no decision)
-// parks for an operator via NeedsHuman so unchanged evidence is never replayed.
+// already-addressed result only on a positive resolved forge reading. Every
+// non-settling reading parks for an operator via NeedsHuman — a definite
+// non-resolution (unresolved feedback or a reading that establishes no decision)
+// and a reading that could not be taken (no resolver or a failed read) alike —
+// so unchanged evidence is never re-offered through the queue's cooldown.
 func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 2 review(s) observed"
 	tests := []struct {
@@ -63,20 +63,20 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 			wantState:  source.StateNeedsHuman,
 		},
 		{
-			name: "failed read fails closed",
+			name: "failed read parks for an operator",
 			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{}, errors.New("forge list-reviews unavailable")
 			}),
-			wantPhase:  courierv1alpha1.PhaseBlockedExternal,
-			wantResult: source.ResultBlockedExternal,
-			wantState:  source.StateInProgress,
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
 		},
 		{
-			name:       "no resolver fails closed",
+			name:       "no resolver parks for an operator",
 			resolver:   nil,
-			wantPhase:  courierv1alpha1.PhaseBlockedExternal,
-			wantResult: source.ResultBlockedExternal,
-			wantState:  source.StateInProgress,
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
 		},
 	}
 	for _, tt := range tests {
@@ -178,9 +178,9 @@ func TestDeclaredNoChangeReofferOnUnchangedEvidenceParksForOperator(t *testing.T
 // A transient report failure must reproduce the already-addressed settlement
 // exactly on retry: the pending condition carries the bounded evidence, and
 // the retry re-reads the forge — against the head the settlement observed,
-// recorded even when it differs from the claim-time head — then republishes
-// the same already-addressed report, never a push claim and never the
-// recoverable wait.
+// recorded even when it differs from the claim-time head — and re-verifies
+// that head's CI, then republishes the same already-addressed report, never a
+// push claim and never an unverified claim.
 func TestDeclaredNoChangeAlreadyAddressedReportRetriesWithSameEvidence(t *testing.T) {
 	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
 	item := &admissionSource{reportErrors: []error{errors.New("transient report failure")}}
@@ -250,7 +250,7 @@ func TestDeclaredNoChangeAlreadyAddressedReportRetriesWithSameEvidence(t *testin
 // already-addressed retry: the retry re-reads the forge instead of republishing
 // the stored evidence, and the fresh reading decides — a changes-requested
 // reading parks the run for an operator, and a reading that could not be taken
-// fails closed to the recoverable wait (#1025).
+// parks as well, never a recoverable re-offer (#1025).
 func TestDeclaredNoChangeAlreadyAddressedRetryReReadsForge(t *testing.T) {
 	const resolvedEvidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
 	tests := []struct {
@@ -276,11 +276,11 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsForge(t *testing.T) {
 			wantState:  source.StateNeedsHuman,
 		},
 		{
-			name:       "fresh read failure waits recoverably",
+			name:       "fresh read failure parks for an operator",
 			rereadErr:  errors.New("forge list-reviews unavailable"),
-			wantPhase:  courierv1alpha1.PhaseBlockedExternal,
-			wantResult: source.ResultBlockedExternal,
-			wantState:  source.StateInProgress,
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
 		},
 	}
 	for _, tt := range tests {
@@ -382,6 +382,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryFallsBackToClaimHead(t *testing.T)
 		Client:       client,
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
+		Observer:     fakeWorldObserver{observation: greenObservation("legacy-head", "check-a")},
 		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
 			if repo != "acme/widgets" || number != 42 || headSHA != "legacy-head" {
 				t.Errorf("resolver read %q #%d head %q, want acme/widgets #42 head legacy-head", repo, number, headSHA)
@@ -407,4 +408,191 @@ func TestDeclaredNoChangeAlreadyAddressedRetryFallsBackToClaimHead(t *testing.T)
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != lifecycleReportPublishedReason {
 		t.Fatalf("LifecycleReported = %#v, want True/Published after the retry", cond)
 	}
+}
+
+// The delayed already-addressed retry must re-verify the CI premise, not just
+// the review reading: the settlement was certified on a green head, so a check
+// that turned red on that head, a head that moved past it, or an unobservable
+// pull request parks the claim for an operator instead of republishing it; a
+// transiently pending check set or a failed observation keeps the report
+// pending under the ordinary report-retry cadence; a merged pull request
+// republishes, because the work shipped (#1025).
+func TestDeclaredNoChangeAlreadyAddressedRetryRevalidatesCI(t *testing.T) {
+	const resolvedEvidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
+	pendingChecks := PRObservation{PR: "42", Head: "abc", Checks: []CheckObservation{{Name: "test", State: CheckStatePending}}}
+	tests := []struct {
+		name        string
+		retryWorld  PRObservation
+		retryErr    error
+		wantRequeue bool
+		wantPhase   courierv1alpha1.Phase
+	}{
+		{
+			name:       "red check on the settled head parks instead of republishing",
+			retryWorld: redObservation("abc", "test"),
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+		},
+		{
+			name:       "head moved past the settled head parks",
+			retryWorld: greenObservation("newer-head", "test"),
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+		},
+		{
+			name:       "unobservable pull request parks",
+			retryWorld: PRObservation{},
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+		},
+		{
+			name:        "pending checks keep the report pending",
+			retryWorld:  pendingChecks,
+			wantRequeue: true,
+			wantPhase:   courierv1alpha1.PhaseAwaitingReview,
+		},
+		{
+			name:        "failed observation keeps the report pending",
+			retryErr:    errors.New("forge unreachable"),
+			wantRequeue: true,
+			wantPhase:   courierv1alpha1.PhaseAwaitingReview,
+		},
+		{
+			name:       "merged pull request republishes the claim",
+			retryWorld: PRObservation{PR: "42", Merged: true},
+			wantPhase:  courierv1alpha1.PhaseAwaitingReview,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			item := &admissionSource{reportErrors: []error{errors.New("transient report failure")}}
+			run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+			run.Spec.Mode = courierv1alpha1.ModeFixPR
+			run.Status.DeclaredNoChange = true
+			run.Status.HeadSHA = "abc"
+			client := phaseClient(t, run)
+			reconciler := &CoderRunReconciler{
+				Client:       client,
+				Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+				StatusWriter: status.KubePatchWriter{Client: client},
+				Observer:     &switchingWorldObserver{settle: greenObservation("abc", "test"), retry: tt.retryWorld, retryErr: tt.retryErr},
+				PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+					return PRFeedbackEvidence{Verdict: PRFeedbackResolved, Evidence: resolvedEvidence}, nil
+				}),
+			}
+			// The first pass records the green candidate; the second settles
+			// and fails to report, leaving the pending already-addressed
+			// condition; the third exercises the retry's CI re-verification.
+			if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+				t.Fatalf("first Reconcile() error = %v", err)
+			}
+			if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+				t.Fatalf("second Reconcile() error = %v", err)
+			}
+			var pending courierv1alpha1.CoderRun
+			if err := client.Get(context.Background(), admissionKey("run"), &pending); err != nil {
+				t.Fatalf("get run after failed report: %v", err)
+			}
+			if pending.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
+				t.Fatalf("phase = %q, want AwaitingReview", pending.Status.Phase)
+			}
+			result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
+			if err != nil {
+				t.Fatalf("retry Reconcile() error = %v", err)
+			}
+			var updated courierv1alpha1.CoderRun
+			if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+				t.Fatalf("get run after retry: %v", err)
+			}
+			if updated.Status.Phase != tt.wantPhase {
+				t.Fatalf("phase = %q, want %q", updated.Status.Phase, tt.wantPhase)
+			}
+			cond := apimeta.FindStatusCondition(updated.Status.Conditions, lifecycleReportedCondition)
+			if tt.wantRequeue {
+				if result.RequeueAfter != lifecycleReportRequeueDelay {
+					t.Fatalf("RequeueAfter = %v, want %v", result.RequeueAfter, lifecycleReportRequeueDelay)
+				}
+				if len(item.reports) != 1 {
+					t.Fatalf("reports = %#v, want the failed settle report only", item.reports)
+				}
+				if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != lifecycleReportPendingAlreadyAddressedReason {
+					t.Fatalf("LifecycleReported = %#v, want the pending already-addressed condition kept", cond)
+				}
+				return
+			}
+			if len(item.reports) != 2 {
+				t.Fatalf("reports = %#v, want the failed settle report and exactly one retry report", item.reports)
+			}
+			retry := item.reports[1]
+			if tt.wantPhase == courierv1alpha1.PhaseNeedsHuman {
+				if retry.Result == source.ResultAlreadyAddressed {
+					t.Fatalf("retry report = %#v, want the stale already-addressed claim never republished", retry)
+				}
+				if retry.Result != source.ResultBlocked || retry.State != source.StateNeedsHuman {
+					t.Fatalf("retry report = %#v, want the operator park", retry)
+				}
+			} else if retry.Result != source.ResultAlreadyAddressed || retry.Evidence != resolvedEvidence || retry.State != source.StateInReview {
+				t.Fatalf("retry report = %#v, want the republished already-addressed claim", retry)
+			}
+			if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != lifecycleReportPublishedReason {
+				t.Fatalf("LifecycleReported = %#v, want True/Published after the retry", cond)
+			}
+		})
+	}
+}
+
+// A pending already-addressed claim whose controller carries no observer
+// cannot re-verify the settled head's CI: the claim parks for an operator
+// instead of republishing unverified.
+func TestDeclaredNoChangeAlreadyAddressedRetryWithoutObserverParks(t *testing.T) {
+	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head legacy-head; 1 review(s) observed"
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseAwaitingReview)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	run.Status.PR = "42"
+	run.Status.HeadSHA = "legacy-head"
+	apimeta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               lifecycleReportedCondition,
+		Status:             metav1.ConditionFalse,
+		Reason:             lifecycleReportPendingAlreadyAddressedReason,
+		Message:            evidence,
+		LastTransitionTime: metav1.NewTime(time.Now()),
+	})
+	client := phaseClient(t, run)
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			return PRFeedbackEvidence{Verdict: PRFeedbackResolved, Evidence: evidence}, nil
+		}),
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("retry Reconcile() error = %v", err)
+	}
+	var updated courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+		t.Fatalf("get run after retry: %v", err)
+	}
+	if updated.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", updated.Status.Phase)
+	}
+	if len(item.reports) != 1 || item.reports[0].Result != source.ResultBlocked || item.reports[0].State != source.StateNeedsHuman {
+		t.Fatalf("reports = %#v, want the operator park, never a republished claim", item.reports)
+	}
+}
+
+// switchingWorldObserver serves the two settle observations and then flips to
+// the retry-time world each case under test exercises.
+type switchingWorldObserver struct {
+	settle   PRObservation
+	retry    PRObservation
+	retryErr error
+	calls    int
+}
+
+func (o *switchingWorldObserver) Observe(context.Context, string, HeadRef) (PRObservation, error) {
+	o.calls++
+	if o.calls <= 2 {
+		return o.settle, nil
+	}
+	return o.retry, o.retryErr
 }

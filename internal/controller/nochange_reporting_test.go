@@ -16,16 +16,18 @@ import (
 // A bare no-change without an evidence resolver must never reach Dispatch's
 // already_addressed head-guard bypass: the observer exposes CI, not review
 // resolution, so without the controller's forge-evidence reading the actual
-// wire outcome remains a wait. Only that resolved reading may settle
+// wire outcome is an operator park — a blocked report plus a BLOCKED queue
+// mark, never a recoverable re-offer. Only a resolved reading may settle
 // already_addressed (the companion test below).
 func TestNoChangeActualDispatchReportDoesNotAuthorizeFeedbackSettlement(t *testing.T) {
 	for _, scenario := range []struct {
-		name string
-		exit int32
-		want string
+		name     string
+		exit     int32
+		want     string
+		wantMark string
 	}{
-		{"unresolved review on unchanged green head", 3, "waiting-external"},
-		{"pushed work keeps ordinary head guard", 0, "pr_updated"},
+		{"unreadable review evidence on unchanged green head", 3, "blocked", "BLOCKED"},
+		{"pushed work keeps ordinary head guard", 0, "pr_updated", ""},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			var outcomes []string
@@ -51,7 +53,9 @@ func TestNoChangeActualDispatchReportDoesNotAuthorizeFeedbackSettlement(t *testi
 						t.Errorf("lost generation fence: %#v", body)
 					}
 				case "/api/pr-fix-queue/mark":
-					if body["status"] != "WAITING_EXTERNAL" || body["generation"] != float64(7) {
+					if scenario.wantMark == "" {
+						t.Errorf("unexpected queue mark: %#v", body)
+					} else if body["status"] != scenario.wantMark || body["generation"] != float64(7) {
 						t.Errorf("unsafe queue mark: %#v", body)
 					}
 				default:
