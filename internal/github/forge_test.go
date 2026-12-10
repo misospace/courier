@@ -433,7 +433,7 @@ func TestProviderListReviewsAndComments(t *testing.T) {
 		case "/repos/acme/demo/issues/7/comments":
 			_, _ = io.WriteString(w, `[{"id":81,"body":"handoff body","html_url":"https://github.com/acme/demo/pull/7#issuecomment-81","created_at":"2026-02-01T02:03:04Z","updated_at":"2026-02-03T04:05:06Z","user":{"login":"courier-reviewer"}}]`)
 		case "/repos/acme/demo/pulls/7/reviews":
-			_, _ = io.WriteString(w, `[{"id":91,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","user":{"login":"octocat"}}]`)
+			_, _ = io.WriteString(w, `[{"id":91,"state":"CHANGES_REQUESTED","body":"manage the lane","submitted_at":"2026-02-03T04:05:06Z","commit_id":"cafe1234","author_association":"MEMBER","user":{"login":"octocat"}}]`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -452,7 +452,7 @@ func TestProviderListReviewsAndComments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListReviews() error = %v", err)
 	}
-	if len(reviews) != 1 || reviews[0].ID != "91" || reviews[0].Author != "octocat" || reviews[0].State != "CHANGES_REQUESTED" || reviews[0].Body != "manage the lane" || reviews[0].SubmittedAt != "2026-02-03T04:05:06Z" {
+	if len(reviews) != 1 || reviews[0].ID != "91" || reviews[0].Author != "octocat" || reviews[0].State != "CHANGES_REQUESTED" || reviews[0].Body != "manage the lane" || reviews[0].SubmittedAt != "2026-02-03T04:05:06Z" || reviews[0].Commit != "cafe1234" || reviews[0].AuthorAssociation != "MEMBER" {
 		t.Fatalf("ListReviews() = %#v, want the mapped review record", reviews)
 	}
 
@@ -468,6 +468,56 @@ func TestProviderListReviewsAndComments(t *testing.T) {
 	if got := strings.Join(paths, ","); got != want {
 		t.Fatalf("request paths = %q, want %q", got, want)
 	}
+}
+
+// The provider reports whether the bounded review listing saw every page
+// (#1025): a capped listing must be visible to the caller as incomplete so
+// the review-feedback reading fails closed instead of classifying a partial
+// review set.
+func TestProviderListReviewsCompleteReportsCapping(t *testing.T) {
+	newTestClient := func(t *testing.T, handler http.HandlerFunc) *Client {
+		t.Helper()
+		server := httptest.NewServer(handler)
+		t.Cleanup(server.Close)
+		client, err := NewClient(server.URL, "token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client
+	}
+	t.Run("short final page is complete", func(t *testing.T) {
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":91,"state":"APPROVED","body":"lgtm","submitted_at":"2026-02-03T04:05:06Z","user":{"login":"octocat"}}]`)
+		})
+		p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: "unused"}, client)
+		reviews, complete, err := p.ListReviewsComplete(context.Background(), forge.PullRequestRef{Repo: "acme/demo", Number: 7})
+		if err != nil || len(reviews) != 1 || !complete {
+			t.Fatalf("reviews = %d, complete = %v, err = %v; want one review from a complete listing", len(reviews), complete, err)
+		}
+	})
+	t.Run("full page at the cap is incomplete", func(t *testing.T) {
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			entries := make([]map[string]any, 0, 100)
+			for i := 0; i < 100; i++ {
+				entries = append(entries, map[string]any{"id": i + 1, "state": "COMMENTED", "user": map[string]string{"login": "octocat"}})
+			}
+			out, err := json.Marshal(entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = w.Write(out)
+		})
+		p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: "unused"}, client)
+		_, complete, err := p.ListReviewsComplete(context.Background(), forge.PullRequestRef{Repo: "acme/demo", Number: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if complete {
+			t.Fatal("complete = true, want false when every capped page is full")
+		}
+	})
 }
 
 // ReadWorkItem is the typed trusted issue read admission pins criteria from

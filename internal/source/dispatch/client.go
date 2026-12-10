@@ -44,6 +44,16 @@ const (
 	// report; that is a known cross-repo gap tracked alongside #267.
 	outcomeWaitingExternal = "waiting-external"
 
+	// outcomeAlreadyAddressed is the Dispatch task-report outcome Courier
+	// sends for an evidence-verified no-change settlement
+	// (source.ResultAlreadyAddressed, #1025). Dispatch re-verifies the PR
+	// merge state and fails closed itself; the report settles the issued
+	// attempt without a push claim.
+	outcomeAlreadyAddressed = "already_addressed"
+	// outcomeAlreadyAddressedEvidenceMax is the Courier-side bound on the
+	// already-addressed evidence, well under Dispatch's 2000-char cap.
+	outcomeAlreadyAddressedEvidenceMax = 500
+
 	// outcomeAlreadyDone is the Dispatch task-report outcome Courier sends
 	// for a grounded already-done close proposal
 	// (source.ResultAlreadyDone, #720). Dispatch requires the outcome on an
@@ -1331,6 +1341,63 @@ func isInvalidOutcomeResponse(message string) bool {
 	return strings.HasPrefix(strings.TrimSpace(response.Error), "Invalid outcome. Must be one of:")
 }
 
+// reportAlreadyAddressed settles the issued attempt through Dispatch's
+// already-addressed path with the bounded evidence; version-skew refusals
+// classify as unsupported outcomes like every other task report.
+func (c *HTTPClient) reportAlreadyAddressed(ctx context.Context, d workDescriptor, lifecycle source.Lifecycle) error {
+	body := map[string]any{
+		"taskType":     d.Type,
+		"outcome":      outcomeAlreadyAddressed,
+		"repoFullName": d.Repo,
+	}
+	if lifecycle.IdempotencyKey != "" && c.reportIdempotencyEnabled {
+		body["idempotencyKey"] = lifecycle.IdempotencyKey
+	}
+	if lifecycle.StartedAt != nil {
+		body["startedAt"] = *lifecycle.StartedAt
+	}
+	if d.Type == "followup-pr" {
+		body["pullRequestNumber"] = d.Number
+		if d.PRURL != "" {
+			body["pullRequestUrl"] = d.PRURL
+		}
+	} else if d.Number > 0 {
+		body["issueNumber"] = d.Number
+	}
+	if d.Type == "followup-pr" && d.IssueNumber > 0 {
+		body["issueNumber"] = d.IssueNumber
+	}
+	if d.Type == "followup-pr" && d.PRFixID != "" {
+		body["prFixItem"] = map[string]any{"id": d.PRFixID, "generation": d.Generation}
+		if d.HandoutToken != "" {
+			body["prFixItem"].(map[string]any)["handoutToken"] = d.HandoutToken
+		}
+	}
+	// The observed pull request carries the settlement's identity: when the
+	// run observed a canonical number or URL, it overrides the descriptor's,
+	// exactly as every other task report does.
+	if number, rawURL := parsePullRequest(lifecycle.PR); number > 0 {
+		body["pullRequestNumber"] = number
+		if rawURL != "" {
+			body["pullRequestUrl"] = rawURL
+		}
+	}
+	if evidence := boundString(strings.TrimSpace(lifecycle.Evidence), outcomeAlreadyAddressedEvidenceMax); evidence != "" {
+		body["evidence"] = evidence
+	}
+	if len(lifecycle.Telemetry) > 0 {
+		body["telemetry"] = lifecycle.Telemetry
+	}
+	err := c.do(ctx, http.MethodPost, "/api/agents/"+url.PathEscape(c.agentName)+"/tasks/report", body, nil)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && isInvalidOutcomeResponse(apiErr.Message) {
+		c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonUnsupportedTaskType)
+		absorbExchange(err)
+		return fmt.Errorf("%w: %w", source.ErrUnsupportedOutcome, apiErr)
+	}
+	return err
+}
+
 // reportClose is the already_done sibling of reportTaskWithPR: valid only
 // for implement tasks, always idempotency-keyed (Dispatch requires the key
 // for this outcome regardless of reportIdempotencyEnabled), and never
@@ -1527,6 +1594,12 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 		// Retain enum compatibility, but a bare no-change assertion carries
 		// no source-verified feedback evidence and cannot authorize FIXED.
 		final = source.ErrUnsupportedOutcome
+	case source.ResultAlreadyAddressed:
+		// Evidence-verified no-change settlement (#1025): the dedicated
+		// already-addressed outcome settles the queue item without the
+		// head-moved guard; Dispatch re-verifies the PR merge state and
+		// fails closed itself. The attempt fence rides with the report.
+		final = c.reportAlreadyAddressed(ctx, d, lifecycle)
 	default:
 		return nil
 	}

@@ -130,7 +130,7 @@ func (r *Registry) Start(ctx context.Context) error {
 		wg.Add(1)
 		go func(rc *runtimeCheck) {
 			defer wg.Done()
-			interval := time.Duration(rc.cfg.PollIntervalSeconds) * time.Second
+			interval := time.Duration(*rc.cfg.PollIntervalSeconds) * time.Second
 			for {
 				_ = r.fetchOne(ctx, rc)
 				timer := time.NewTimer(interval)
@@ -153,7 +153,7 @@ func (r *Registry) Start(ctx context.Context) error {
 func (r *Registry) NeedLeaderElection() bool { return false }
 
 func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
-	callCtx, cancel := context.WithTimeout(ctx, time.Duration(rc.cfg.TimeoutSeconds)*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(*rc.cfg.TimeoutSeconds)*time.Second)
 	defer cancel()
 	remaining, err := rc.provider.Remaining(callCtx)
 
@@ -286,5 +286,5 @@ func stalenessTTL(cfg CheckConfig) time.Duration {
 	if cfg.MaxAgeSeconds != 0 {
 		return time.Duration(cfg.MaxAgeSeconds) * time.Second
 	}
-	return StalenessTTLMultiplier * time.Duration(cfg.PollIntervalSeconds) * time.Second
+	return StalenessTTLMultiplier * time.Duration(*cfg.PollIntervalSeconds) * time.Second
 }

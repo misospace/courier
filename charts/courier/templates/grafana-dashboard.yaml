@@ -1,0 +1,33 @@
+{{- /*
+  Optional Grafana dashboard ConfigMap. Off by default. When enabled it renders
+  the canonical observability/dashboards/courier-overview.json verbatim from the
+  packaged chart file via .Files.Get, so Helm never interpolates the dashboard's
+  own ${DS_PROMETHEUS} datasource variable or {{ legend }} tokens. The ConfigMap
+  is a stable object a Grafana sidecar discovers by label or a Grafana Operator
+  GrafanaDashboard references with configMapRef; neither is required here.
+*/}}
+{{- if .Values.grafanaDashboards.enabled }}
+{{- include "bjw-s.common.loader.init" . }}
+{{- $name := printf "%s-grafana-dashboards" .Release.Name }}
+{{- $dashboard := required (printf "packaged dashboard file %s is missing from the chart" "observability/dashboards/courier-overview.json") (.Files.Get "observability/dashboards/courier-overview.json") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: grafana-dashboard
+    {{- include "bjw-s.common.lib.metadata.allLabels" . | trim | nindent 4 }}
+    {{- range $key, $value := .Values.grafanaDashboards.labels | default (dict) }}
+    {{ $key }}: {{ $value | quote }}
+    {{- end }}
+  {{- with .Values.grafanaDashboards.annotations }}
+  annotations:
+    {{- range $key, $value := . }}
+    {{ $key }}: {{ $value | quote }}
+    {{- end }}
+  {{- end }}
+data:
+  courier-overview.json: |-
+{{ $dashboard | nindent 4 }}
+{{- end }}

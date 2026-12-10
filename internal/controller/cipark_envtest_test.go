@@ -2636,9 +2636,10 @@ func TestEnvtestCIParkGreenLookupFailureKeepsTheConversionAtomic(t *testing.T) {
 
 // TestEnvtestCIParkNoChangeGreenStillReleasesDeferral pins the green
 // ending's other terminal branch: a fix-PR run whose checks settle green on
-// a declared no-change blocks on authoritative feedback resolution instead
-// of claiming a push — and that ending, too, is a park that ended without a
-// reservation, so the deferral is released before the run blocks.
+// a declared no-change parks for an operator on authoritative feedback
+// resolution instead of claiming a push — and that ending, too, is a park
+// that ended without a reservation, so the deferral is released before the
+// run blocks.
 func TestEnvtestCIParkNoChangeGreenStillReleasesDeferral(t *testing.T) {
 	if envtestClient == nil {
 		t.Skip("KUBEBUILDER_ASSETS is not set")
@@ -2657,12 +2658,12 @@ func TestEnvtestCIParkNoChangeGreenStillReleasesDeferral(t *testing.T) {
 	h.world.set(greenObservation("sha-1", "build"))
 	h.reconcile()
 	h.reconcile()
-	if got := h.phase(); got != courierv1alpha1.PhaseBlockedExternal {
-		t.Fatalf("phase after the settled green no-change observation = %q, want BlockedExternal", got)
+	if got := h.phase(); got != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase after the settled green no-change observation = %q, want NeedsHuman", got)
 	}
 	ended := h.run()
 	if ended.Status.CIParkDeferral != nil {
-		t.Fatalf("status.ciparkDeferral = %#v at the blocked ending, want nil", ended.Status.CIParkDeferral)
+		t.Fatalf("status.ciparkDeferral = %#v at the parked ending, want nil", ended.Status.CIParkDeferral)
 	}
 	if len(adapter.releases) != 1 {
 		t.Fatalf("releases = %#v, want exactly one close", adapter.releases)
@@ -2671,7 +2672,7 @@ func TestEnvtestCIParkNoChangeGreenStillReleasesDeferral(t *testing.T) {
 		t.Fatalf("release key = %q, want the parking notice's own key %q", adapter.releases[0].IdempotencyKey, adapter.parks[0].IdempotencyKey)
 	}
 	if ended.Status.CIParkRelease != nil {
-		t.Fatalf("status.ciparkRelease = %#v at the blocked ending, want nil (the delivery cleared it)", ended.Status.CIParkRelease)
+		t.Fatalf("status.ciparkRelease = %#v at the parked ending, want nil (the delivery cleared it)", ended.Status.CIParkRelease)
 	}
 }
 

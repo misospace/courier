@@ -280,25 +280,35 @@ func (p *Provider) listPullRequestsByHead(ctx context.Context, base forge.PullRe
 // from the pull-request reviews endpoint, where the managed review body
 // lives; the review ID crosses the boundary as the decimal GitHub ID.
 func (p *Provider) ListReviews(ctx context.Context, ref forge.PullRequestRef) ([]forge.Review, error) {
+	reviews, _, err := p.ListReviewsComplete(ctx, ref)
+	return reviews, err
+}
+
+// ListReviewsComplete additionally reports whether the bounded listing saw
+// every page; consumers that cannot read a capped listing as complete must
+// check the flag before classifying the review state.
+func (p *Provider) ListReviewsComplete(ctx context.Context, ref forge.PullRequestRef) ([]forge.Review, bool, error) {
 	owner, repo, err := splitRepository(ref.Repo)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	reviews, err := p.client.ListPullRequestReviews(ctx, owner, repo, ref.Number)
+	reviews, complete, err := p.client.ListPullRequestReviewsComplete(ctx, owner, repo, ref.Number)
 	if err != nil {
-		return nil, boundaryError(err)
+		return nil, false, boundaryError(err)
 	}
 	out := make([]forge.Review, 0, len(reviews))
 	for _, review := range reviews {
 		out = append(out, forge.Review{
-			ID:          strconv.FormatInt(review.ID, 10),
-			Author:      review.User.Login,
-			State:       review.State,
-			Body:        review.Body,
-			SubmittedAt: review.SubmittedAt,
+			ID:                strconv.FormatInt(review.ID, 10),
+			Author:            review.User.Login,
+			State:             review.State,
+			Body:              review.Body,
+			SubmittedAt:       review.SubmittedAt,
+			Commit:            review.CommitID,
+			AuthorAssociation: review.AuthorAssociation,
 		})
 	}
-	return out, nil
+	return out, complete, nil
 }
 
 // ListComments lists the conversation comments on a pull request. GitHub
@@ -328,6 +338,67 @@ func (p *Provider) ListComments(ctx context.Context, ref forge.PullRequestRef) (
 		})
 	}
 	return out, nil
+}
+
+// ListCommentsComplete additionally reports whether the bounded conversation
+// listing saw every page; false means the page cap was reached and comments
+// beyond it were never seen, so a consumer cannot rule out newer feedback.
+func (p *Provider) ListCommentsComplete(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, bool, error) {
+	owner, repo, err := splitRepository(ref.Repo)
+	if err != nil {
+		return nil, false, err
+	}
+	comments, complete, err := p.client.ListIssueCommentsComplete(ctx, owner, repo, ref.Number)
+	if err != nil {
+		return nil, false, boundaryError(err)
+	}
+	out := make([]forge.Comment, 0, len(comments))
+	for _, comment := range comments {
+		out = append(out, forge.Comment{
+			ID:        strconv.FormatInt(comment.ID, 10),
+			Author:    comment.User.Login,
+			Body:      comment.Body,
+			URL:       comment.HTMLURL,
+			CreatedAt: comment.CreatedAt,
+			UpdatedAt: comment.UpdatedAt,
+		})
+	}
+	return out, complete, nil
+}
+
+// ListReviewComments lists the inline diff comments on a pull request through
+// the pull-request review-comments endpoint, which is distinct from the
+// conversation and review listings. A reviewer's inline note carries no review
+// state, so a consumer that must see every reviewer signal reads this too.
+func (p *Provider) ListReviewComments(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, error) {
+	comments, _, err := p.ListReviewCommentsComplete(ctx, ref)
+	return comments, err
+}
+
+// ListReviewCommentsComplete additionally reports whether the bounded inline
+// listing saw every page; false means the page cap was reached and inline
+// comments beyond it were never seen.
+func (p *Provider) ListReviewCommentsComplete(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, bool, error) {
+	owner, repo, err := splitRepository(ref.Repo)
+	if err != nil {
+		return nil, false, err
+	}
+	comments, complete, err := p.client.ListPullRequestReviewCommentsComplete(ctx, owner, repo, ref.Number)
+	if err != nil {
+		return nil, false, boundaryError(err)
+	}
+	out := make([]forge.Comment, 0, len(comments))
+	for _, comment := range comments {
+		out = append(out, forge.Comment{
+			ID:        strconv.FormatInt(comment.ID, 10),
+			Author:    comment.User.Login,
+			Body:      comment.Body,
+			URL:       comment.HTMLURL,
+			CreatedAt: comment.CreatedAt,
+			UpdatedAt: comment.UpdatedAt,
+		})
+	}
+	return out, complete, nil
 }
 
 // ReadChecks lists the CI checks attached to the given head commit.
