@@ -31,16 +31,15 @@ const (
 	// current decision is an approval attributable to a human reviewer — a
 	// non-bot account the forge attributes to a repository relationship — and
 	// submitted against the observed head, no reviewer's current decision
-	// requests changes, and no human review or comment is more recent than
+	// requests changes, and no review or comment is more recent than
 	// that approval. Absence of a changes-requested review proves nothing on its
 	// own; an approval against another commit does not certify this head; only
-	// an accepted, head-correlated decision with no newer human feedback
-	// settles.
+	// an accepted, head-correlated decision with no newer feedback settles.
 	PRFeedbackResolved PRFeedbackVerdict = "resolved"
 	// PRFeedbackUnknown means the reading carries no established, current
 	// review acceptance of the observed head — comment-only or decisionless,
 	// an approval not attributable to a human or not submitted against the
-	// observed head, human review or comment activity newer than the last head
+	// observed head, review or comment activity newer than the last head
 	// approval, a review order the forge does not report, or review vocabulary
 	// the classifier does not recognize. It fails closed to an operator park:
 	// uncertainty is never recorded as resolution.
@@ -118,20 +117,21 @@ type reviewerDecision struct {
 //     any commit — a review request is never retired by a different commit;
 //   - otherwise an approval submitted against the observed head by a reviewer
 //     the forge attributes to a repository relationship, with no reviewer
-//     holding a changes-requested decision and no human review or comment more
+//     holding a changes-requested decision and no review or comment more
 //     recent than that approval, is resolved — the positive, current
 //     review-state record that queued feedback was accepted without a push;
 //   - anything else — no decision, an approval attributable only to a forge
 //     bot, an anonymous author, or an account with no attributed repository
-//     relationship, an approval pinned to another commit, human feedback
-//     newer than the last head approval, reviews the forge does not order, or
+//     relationship, an approval pinned to another commit, feedback newer
+//     than the last head approval, reviews the forge does not order, or
 //     a review state outside the known vocabulary — is unknown.
 //
 // A bot can hold a changes-requested decision that blocks a settlement, but it
-// can never grant one and its later commentary can never re-open a human's
-// accepted head: only human-authored review or comment activity newer than the
-// last head approval counts as unaddressed feedback. The returned evidence is
-// bounded and rendered only from trusted fields.
+// can never grant one. Any review or comment newer than the last head approval
+// — bot-authored or human — is unaddressed feedback that fails closed: an
+// actionable automated review or comment may itself be the trigger for the
+// handed-out item, so authorship never certifies it as addressed. The returned
+// evidence is bounded and rendered only from trusted fields.
 func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string) (PRFeedbackVerdict, string) {
 	headSHA = strings.TrimSpace(headSHA)
 	total := len(reviews)
@@ -225,11 +225,11 @@ func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []
 		}
 		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, reason)
 	}
-	// A head-correlated human approval is the settlement candidate. Human
-	// review or comment activity newer than the last such approval is feedback
-	// that approval did not address, so the reading establishes no accepted
+	// A head-correlated human approval is the settlement candidate. Any review
+	// or comment activity newer than the last such approval is feedback that
+	// approval did not address, so the reading establishes no accepted
 	// resolution of the current head.
-	newer, timeMissing := hasNewerHumanFeedback(reviews, issueComments, reviewComments, latestHeadApproval)
+	newer, timeMissing := hasNewerFeedback(reviews, issueComments, reviewComments, latestHeadApproval)
 	switch {
 	case timeMissing:
 		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, "feedback time unreported")
@@ -253,16 +253,13 @@ func humanReviewAssociation(association string) bool {
 	}
 }
 
-// hasNewerHumanFeedback reports whether any human-authored review (approved,
-// changes-requested, or commented) or human comment is more recent than
-// newestApproval, and whether a human feedback signal carried no timestamp the
-// forge could order. Bot-authored activity is never counted: a bot cannot
-// grant or re-open a human review acceptance.
-func hasNewerHumanFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, newestApproval string) (newer, timeMissing bool) {
-	human := func(author string) bool {
-		trimmed := strings.TrimSpace(author)
-		return trimmed != "" && !strings.HasSuffix(strings.ToLower(trimmed), "[bot]")
-	}
+// hasNewerFeedback reports whether any review (approved, changes-requested, or
+// commented) or any comment is more recent than newestApproval, and whether a
+// feedback signal carried no timestamp the forge could order. Authorship does
+// not gate this fence: a newer automated review or comment may itself be the
+// actionable trigger for the handed-out item, so any newer feedback — bot or
+// human — fails closed rather than being certified as addressed.
+func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, newestApproval string) (newer, timeMissing bool) {
 	noted := func(at string) {
 		at = strings.TrimSpace(at)
 		if at == "" {
@@ -279,15 +276,10 @@ func hasNewerHumanFeedback(reviews []forge.Review, issueComments, reviewComments
 		default:
 			continue
 		}
-		if human(review.Author) {
-			noted(review.SubmittedAt)
-		}
+		noted(review.SubmittedAt)
 	}
 	for _, set := range [][]forge.Comment{issueComments, reviewComments} {
 		for _, comment := range set {
-			if !human(comment.Author) {
-				continue
-			}
 			published := strings.TrimSpace(comment.CreatedAt)
 			if updated := strings.TrimSpace(comment.UpdatedAt); updated > published {
 				published = updated

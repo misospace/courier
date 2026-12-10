@@ -487,7 +487,7 @@ on the run branch; the declaration never substitutes for that check (#169):
      reading — a review approval the forge attributes to a repository relationship (a non-bot
      account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER
      association) submitted against the observed head, no reviewer
-     holding a changes-requested decision, and no human review or comment more recent than that
+     holding a changes-requested decision, and no review or comment more recent than that
      approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
      result with the bounded evidence, which the source settles through its already-addressed path
       without a push claim. A pending already-addressed report is never republished against stored
@@ -501,7 +501,7 @@ on the run branch; the declaration never substitutes for that check (#169):
       outcome parks for an operator via **NeedsHuman** so an unchanged run never silently replays:
       a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
       comment-only, decisionless, bot-only approval, an approval on a stale commit, an approval the
-      forge does not attribute to a repository relationship, or human feedback
+      forge does not attribute to a repository relationship, or feedback
       newer than the last head approval — and a read that could not be
       taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
       source's cooldown re-offer is never used for these: a wait reactivation re-offers the item to a
@@ -3786,7 +3786,7 @@ legitimate cluster-wide Node List per launch pass.
     repository relationship (a non-bot account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR,
     FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER association)
     submitted against the observed head, no reviewer holding a changes-requested decision,
-    no human review or comment newer than that approval, and a head still current at
+    no review or comment newer than that approval, and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
     and bounded evidence. A pending already-addressed report is never republished against stored
     evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies

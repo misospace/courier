@@ -436,12 +436,17 @@ incarnation-fenced grounded proposal upgrades the ending to `AlreadyDone`,
 while an ungrounded ending, including every legacy shim ending, holds for a
 human with the hold explained on the work item, never a PR-less `in-review`
 state (#720) — and settles a fix-pr run against the world through
-`Verifying`: a verified merge reaches `Done`, an open green no-change PR
-waits recoverably in `BlockedExternal`, red CI reaches retryable `Failed`, and
-an unobservable PR reaches `NeedsHuman`. Green CI cannot certify queued review
-feedback was addressed, so open no-change attempts report `waiting-external`
-rather than authorizing `already_addressed` or claiming a push. Recovery requires
-a fresh source attempt identity; prior runs and evidence remain retained.
+`Verifying`: a verified merge reaches `Done`, red CI reaches retryable `Failed`,
+and an unobservable PR reaches `NeedsHuman`. Green CI cannot certify queued
+review feedback was addressed: an open no-change attempt settles
+`already_addressed` only on the controller's resolved forge-evidence reading
+of the review state at the observed head, and every other reading —
+unresolved, unknown, or unreadable — parks for an operator via `NeedsHuman`,
+so the source's cooldown re-offer never consumes worker capacity without new
+evidence. A delayed already-addressed report is republished only after a
+fresh resolved reading and a re-verified green CI observation on the settled
+head. Neither claims a push. Recovery requires a fresh source attempt
+identity; prior runs and evidence remain retained.
 Outcome comments are limited to human-attention requests: `needs_decision` and
 `blocked_external` post the question or missing explanation in full after
 redaction. A `no_change_needed` run posts no executor comment — the executor cannot

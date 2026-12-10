@@ -204,6 +204,24 @@ func TestObserverPRFeedbackNewerInlineCommentIsUnknown(t *testing.T) {
 	}
 }
 
+// A newer bot comment may itself be the actionable trigger for the handed-out
+// item, so it fails closed rather than being certified as addressed.
+func TestObserverPRFeedbackNewerBotCommentIsUnknown(t *testing.T) {
+	comment, err := json.Marshal([]map[string]any{feedbackComment(1, "review-bot[bot]", "2026-02-05T04:05:06Z")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer, server := feedbackCommentsObserver(t, string(comment), `[]`)
+	defer server.Close()
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+	if err != nil {
+		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+	}
+	if evidence.Verdict != controller.PRFeedbackUnknown {
+		t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackUnknown)
+	}
+}
+
 // The head must still be current at decision time: a retry whose reviews were
 // read against a since-moved head cannot certify stale evidence.
 func TestObserverPRFeedbackHeadMovedFailsClosed(t *testing.T) {

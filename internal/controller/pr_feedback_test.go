@@ -200,14 +200,49 @@ func TestClassifyPRFeedback(t *testing.T) {
 			want:    PRFeedbackResolved,
 		},
 		{
-			// A bot cannot re-open a human's accepted head; only a human change
-			// request blocks or a human comment counts as newer feedback.
-			name: "bot comment after approval is resolved",
+			// A newer bot comment may itself be the actionable trigger for the
+			// handed-out item, so it fails closed rather than settling.
+			name: "bot comment after approval is unknown",
 			reviews: []forge.Review{
 				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
 			},
 			issueComments: []forge.Comment{
 				{Author: "review-bot[bot]", CreatedAt: "2026-02-09T04:05:06Z"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
+		},
+		{
+			// A newer automated review may be the actionable trigger even with
+			// an earlier human approval, so it fails closed.
+			name: "bot commented review after approval is unknown",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
+				{Author: "review-bot[bot]", State: "COMMENTED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name: "bot inline comment after approval is unknown",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
+			},
+			reviewComments: []forge.Comment{
+				{Author: "review-bot[bot]", CreatedAt: "2026-02-05T04:05:06Z"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
+		},
+		{
+			// A bot comment older than the head approval is not newer feedback;
+			// the human approval still settles.
+			name: "bot comment before approval is resolved",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
+			},
+			issueComments: []forge.Comment{
+				{Author: "review-bot[bot]", CreatedAt: "2026-02-03T04:05:06Z"},
 			},
 			headSHA: testHead,
 			want:    PRFeedbackResolved,
