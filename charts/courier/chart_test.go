@@ -170,6 +170,47 @@ func TestChartLabelSourceAcceptsOperatorCredentialSeam(t *testing.T) {
 	}
 }
 
+// TestChartLabelSourceCredentialGuardFollowsManagerParsing pins the
+// credential guard's scan semantics against the manager's flag parser: a
+// later empty occurrence wins over an earlier non-empty one, and a
+// credential behind a positional argument stays invisible to the scan.
+// Both renders fail like the startup exit the manager's parser would cause
+// instead of shipping a manifest the manager would exit on.
+func TestChartLabelSourceCredentialGuardFollowsManagerParsing(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	emptyLast, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={--leader-elect,--observer-credential-secret,forge-creds,--observer-credential-secret=}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail when a trailing empty --observer-credential-secret= resolves last, but it succeeded:\n%s", emptyLast)
+	}
+	if !strings.Contains(emptyLast, "labelSource.enabled requires a non-empty") {
+		t.Fatalf("trailing empty credential did not reach the credential guard:\n%s", emptyLast)
+	}
+
+	behindPositional, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={run-positional,--observer-credential-secret=forge-creds}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail when the credential sits behind a positional argument, but it succeeded:\n%s", behindPositional)
+	}
+	if !strings.Contains(behindPositional, "labelSource.enabled requires a non-empty") {
+		t.Fatalf("credential behind a positional argument did not reach the credential guard:\n%s", behindPositional)
+	}
+}
+
 func TestRBACResourceNamesMatchCoderunCRD(t *testing.T) {
 	crd := mustReadChartFile(t, "crd-manifests/courier.misospace.dev_coderruns.yaml")
 	generated := mustReadRepositoryFile(t, "config/rbac/role.yaml")
