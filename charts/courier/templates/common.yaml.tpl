@@ -198,6 +198,8 @@
 {{- if and (not $hasLabelSourcePollInterval) $labelSource.pollInterval }}{{- $args = append $args (printf "--label-source-poll-interval=%s" $labelSource.pollInterval) }}{{- end }}
 {{- end }}
 {{- $secure := .Values.secure }}
+{{- $hasExplicitRunNamespace := false }}
+{{- $explicitRunNamespace := "" }}
 {{- if $secure.enabled }}
 {{- if not $secure.runNamespace }}
 {{- fail "secure.enabled requires secure.runNamespace" }}
@@ -230,6 +232,7 @@
 {{- $hasSecureMode := false }}
 {{- $hasProvidersFile := hasKey $secureScan "forge-providers-file.seen" }}
 {{- $hasRunNamespace := hasKey $secureScan "run-namespace.seen" }}
+{{- if $hasRunNamespace }}{{- $hasExplicitRunNamespace = true }}{{- $explicitRunNamespace = get $secureScan "run-namespace" }}{{- end }}
 {{- $hasHarnessImage := hasKey $secureScan "harness-image.seen" }}
 {{- $hasLaneRuntimeImage := hasKey $secureScan "lane-runtime-image.seen" }}
 {{- $hasProbeImage := hasKey $secureScan "probe-image.seen" }}
@@ -1046,23 +1049,31 @@ Secure-cookie setting without reading defaults. */}}
 {{- end }}
 {{- /* Mirror the operator's startup coupling (resolveOwnership) at render
   time so the boundary fails at upgrade instead of CrashLoopBackOff: secure
-  mode's runs live in secure.runNamespace, and discovery materializes runs
-  in the operator namespace (the release namespace). */}}
+  mode's runs live in the run namespace the manager actually parses — an
+  explicit --run-namespace arg wins over secure.runNamespace under the flag
+  package's parsing — and discovery materializes runs in the operator
+  namespace (the release namespace). */}}
 {{- $ownershipList := $explicitOwned }}
 {{- if not $hasExplicitOwned }}{{- $ownershipList = $valueOwned }}{{- end }}
 {{- $ownershipSource := "explicit --owned-namespace args" }}
 {{- if not $hasExplicitOwned }}{{- $ownershipSource = "ownership.namespaces" }}{{- end }}
+{{- $runNamespace := $secure.runNamespace }}
+{{- $runNamespaceSource := "secure.runNamespace" }}
+{{- if $hasExplicitRunNamespace }}{{- $runNamespace = $explicitRunNamespace }}{{- $runNamespaceSource = "the explicit --run-namespace arg" }}{{- end }}
 {{- $discoveryEnabled := or $dispatch.enabled $labelSource.enabled (ne (len ($cronSchedules | default (dict))) 0) }}
+{{- if and $secure.enabled (eq $runNamespace "") }}
+{{- fail "the effective run namespace is empty: secure mode requires a non-empty --run-namespace and the manager exits at startup without one" }}
+{{- end }}
 {{- if $ownershipList }}
-{{- if and $secure.enabled (not (has $secure.runNamespace $ownershipList)) }}
-{{- fail (printf "secure.runNamespace %q must appear in %s; a secure controller never reconciles runs outside its run namespace" $secure.runNamespace $ownershipSource) }}
+{{- if and $secure.enabled (not (has $runNamespace $ownershipList)) }}
+{{- fail (printf "%s %q must appear in %s; a secure controller never reconciles runs outside its run namespace" $runNamespaceSource $runNamespace $ownershipSource) }}
 {{- end }}
 {{- if and $discoveryEnabled (not (has .Release.Namespace $ownershipList)) }}
 {{- fail (printf "discovery sources materialize CoderRuns in the release namespace %q, which %s %v do not own; deploy this release inside an owned namespace or drop the boundary" .Release.Namespace $ownershipSource $ownershipList) }}
 {{- end }}
 {{- else }}
-{{- if and $secure.enabled $discoveryEnabled (ne .Release.Namespace $secure.runNamespace) }}
-{{- fail (printf "a secure release with discovery enabled derives an ownership boundary of just secure.runNamespace %q, so it must be deployed there (release namespace %q); list ownership.namespaces explicitly to choose otherwise" $secure.runNamespace .Release.Namespace) }}
+{{- if and $secure.enabled $discoveryEnabled (ne .Release.Namespace $runNamespace) }}
+{{- fail (printf "a secure release with discovery enabled derives an ownership boundary of just the run namespace %q, so it must be deployed there (release namespace %q); list ownership.namespaces explicitly to choose otherwise" $runNamespace .Release.Namespace) }}
 {{- end }}
 {{- end }}
 {{- $_ := set $container "args" $args }}

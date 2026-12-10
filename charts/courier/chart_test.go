@@ -3239,6 +3239,44 @@ func TestChartRejectsOwnershipBoundaryThatStrandsRuns(t *testing.T) {
 		t.Fatalf("expected secure discovery outside secure.runNamespace to fail, err = %v:\n%s", err, out)
 	}
 
+	// An explicit --run-namespace arg is the run namespace the manager
+	// parses, inline or two-token, and the boundary must carry it.
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args[0]=--run-namespace=elsewhere",
+			"--set-string", "controllers.main.containers.main.args[1]=--owned-namespace=courier-runs")...)
+	if err == nil || !strings.Contains(out, "the explicit --run-namespace arg \"elsewhere\" must appear in explicit --owned-namespace args") {
+		t.Fatalf("expected an inline run namespace outside the boundary to fail, err = %v:\n%s", err, out)
+	}
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args={--run-namespace,elsewhere,--owned-namespace,courier-runs}")...)
+	if err == nil || !strings.Contains(out, "must appear in explicit --owned-namespace args") {
+		t.Fatalf("expected a two-token run namespace outside the boundary to fail, err = %v:\n%s", err, out)
+	}
+
+	// A boundary that carries the user's run namespace renders: the
+	// values-derived secure.runNamespace neither misfires the check nor
+	// rides behind the explicit arg.
+	alignedRun := runHelm(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args={--run-namespace,elsewhere,--owned-namespace,elsewhere}")...)
+	if count := strings.Count(alignedRun, "--run-namespace"); count != 1 {
+		t.Fatalf("aligned explicit run namespace produced %d run-namespace flags, want exactly 1:\n%s", count, alignedRun)
+	}
+	if strings.Contains(alignedRun, "--run-namespace=courier-runs") {
+		t.Fatal("the values-derived --run-namespace rode behind the aligned explicit arg")
+	}
+
+	// An explicit empty value leaves the manager without a run namespace,
+	// so the render fails instead of CrashLoopBackOff.
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args[0]=--run-namespace=")...)
+	if err == nil || !strings.Contains(out, "effective run namespace is empty") {
+		t.Fatalf("expected an explicit empty run namespace to fail, err = %v:\n%s", err, out)
+	}
+
 	// An owned namespace name that is not a DNS-1123 label fails at render.
 	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
 		"--set", "ownership.namespaces[0]=Bad_Name")
