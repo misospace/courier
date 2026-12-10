@@ -25,6 +25,9 @@ const (
 	defaultBaseURL      = "https://api.github.com/"
 	apiVersion          = "2022-11-28"
 	maxPullRequestPages = 1000
+	// maxCheckPages bounds the check-runs and commit-status walks so a
+	// misreporting forge cannot make the operator accumulate pages forever.
+	maxCheckPages = 1000
 )
 
 // defaultRequestTimeout bounds one GitHub request end to end: the connection
@@ -652,6 +655,9 @@ func (c *Client) GetCheckRuns(ctx context.Context, owner, repo, ref string) (Che
 		if len(out.CheckRuns) == out.TotalCount {
 			return out, nil
 		}
+		if page == maxCheckPages {
+			return CheckRuns{}, fmt.Errorf("GitHub check-runs response exceeded %d pages", maxCheckPages)
+		}
 	}
 }
 
@@ -679,6 +685,9 @@ func (c *Client) GetCommitStatuses(ctx context.Context, owner, repo, ref string)
 		}
 		if len(out.Statuses) == out.TotalCount {
 			return out, nil
+		}
+		if page == maxCheckPages {
+			return CommitStatuses{}, fmt.Errorf("GitHub commit-status response exceeded %d pages", maxCheckPages)
 		}
 	}
 }
