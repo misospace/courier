@@ -1,0 +1,51 @@
+{{define "content"}}
+<header class="run-header">
+  <h1>{{if eq .Action "soft-stop"}}Request soft-stop{{else}}Request retry{{end}}: {{.RunName}}</h1>
+</header>
+
+{{if .HasTarget}}
+<dl class="identity">
+  <div><dt>Namespace</dt><dd>{{if .Namespace}}{{.Namespace}}{{else}}<span class="muted">—</span>{{end}}</dd></div>
+  <div><dt>Source</dt><dd>{{if .Source}}{{.Source}}{{else}}<span class="muted">—</span>{{end}}</dd></div>
+  <div><dt>Lane</dt><dd>{{if .Lane}}{{.Lane}}{{else}}<span class="muted">—</span>{{end}}</dd></div>
+  <div><dt>Phase</dt><dd>{{if .Phase}}{{.Phase}}{{else}}<span class="muted">—</span>{{end}}</dd></div>
+  <div><dt>Terminal</dt><dd>{{if .Terminal}}yes{{else}}no{{end}}</dd></div>
+  <div><dt>Restarts</dt><dd>{{.Restarts}}</dd></div>
+  <div><dt>Pull request</dt><dd>{{if .PRNumber}}#{{.PRNumber}}{{else}}<span class="muted">—</span>{{end}}</dd></div>
+</dl>
+{{end}}
+
+{{if eq .State "disabled"}}
+<p class="state {{.StateClass}}">{{.Message}}</p>
+{{else if eq .State "read-error"}}
+<p class="state state-error">{{.Message}}</p>
+{{else if eq .State "confirm"}}
+{{if eq .Action "soft-stop"}}
+<p class="state-note">This records a cooperative soft-stop request on run <strong>{{.RunName}}</strong>. It asks the live coordinator to stop at a safe point. It does not delete the run, fabricate progress, or release another claimant's reservation. The console will show the operator's control record, never a completed stop.</p>
+{{else}}
+<p class="state-note">This records an explicit retry request on run <strong>{{.RunName}}</strong>. The operator launches a replacement only if the source's fences allow. It does not merge a pull request, bypass source fencing, or resurrect a settled attempt. One request is one request; repeating the same one does nothing new.</p>
+{{end}}
+<form method="post" action="/runs/{{.RunName}}/{{.Action}}" class="action-form">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="requestId" value="{{.RequestID}}">
+  <label for="note">Note for the operator audit log (optional, up to 280 characters)</label>
+  <textarea id="note" name="note" rows="3" maxlength="280">{{.Note}}</textarea>
+  {{if .Message}}<p class="state {{.StateClass}}">{{.Message}}</p>{{end}}
+  <p class="actions-buttons">
+    <button type="submit">Confirm {{if eq .Action "soft-stop"}}soft-stop{{else}}retry{{end}}</button>
+    <a class="action-button" href="/runs/{{.RunName}}">Cancel</a>
+  </p>
+</form>
+{{else if eq .State "result"}}
+{{if .Message}}<p class="state {{.StateClass}}">{{.Message}}</p>{{end}}
+{{if .ReasonNote}}<p class="state state-error">{{.ReasonNote}}</p>{{end}}
+<dl class="detail-grid">
+  <div><dt>Result</dt><dd>{{if .Result}}{{.Result}}{{else}}<span class="muted">—</span>{{end}}</dd></div>
+  {{if .Phase}}<div><dt>Phase reported</dt><dd>{{.Phase}}</dd></div>{{end}}
+  {{if .RetryState}}<div><dt>Retry record</dt><dd>{{.RetryState}}</dd></div>{{end}}
+  {{if eq .Action "soft-stop"}}<div><dt>Control</dt><dd>{{if .ControlReported}}{{if .ControlRequested}}requested{{if .ControlAcknowledged}}, acknowledged{{end}}{{else}}none recorded{{end}}{{else}}not reported{{end}}</dd></div>{{end}}
+</dl>
+{{end}}
+
+<p><a href="/runs/{{.RunName}}">Back to run {{.RunName}}</a></p>
+{{end}}

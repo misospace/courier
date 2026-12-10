@@ -1,0 +1,590 @@
+package console
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// capturedAction records the last request the fake operator actions API saw.
+type capturedAction struct {
+	path string
+	auth string
+	ct   string
+	body actionRequestBody
+}
+
+type actionsStub struct {
+	mu       sync.Mutex
+	status   int
+	respBody string
+	captured *capturedAction
+	count    int
+}
+
+func (s *actionsStub) handler(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
+	c := &capturedAction{path: r.URL.Path, auth: r.Header.Get("Authorization"), ct: r.Header.Get("Content-Type")}
+	_ = json.Unmarshal(raw, &c.body)
+	s.mu.Lock()
+	s.count++
+	s.captured = c
+	status, body := s.status, s.respBody
+	s.mu.Unlock()
+	if status == 0 {
+		status = http.StatusAccepted
+		body = `{"result":"requested","phase":"Failed","retry":{"state":"Requested"}}`
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, body)
+}
+
+func (s *actionsStub) set(status int, body string) {
+	s.mu.Lock()
+	s.status, s.respBody = status, body
+	s.mu.Unlock()
+}
+
+func (s *actionsStub) last() *capturedAction {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.captured
+}
+
+// startReadAPI serves a single run detail over the read API envelope, reporting
+// the given phase and namespace, so the console's controls and confirm/perform
+// reads see a known target.
+func startReadAPI(t *testing.T, phase, namespace string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/v1/runs/")
+		terminal := phase == "Failed" || phase == "Done" || phase == "AlreadyDone" || phase == "NeedsHuman"
+		payload := map[string]any{
+			"name": name, "namespace": namespace, "phase": phase, "terminal": terminal,
+			"source": "src", "lane": "lane-1", "restarts": 2, "prNumber": 7,
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "RunDetail", "payload": payload})
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// actionFixture wires a token-mode console to a fake read API and a fake
+// operator actions API and logs one operator in.
+type actionFixture struct {
+	client  *http.Client
+	baseURL string
+	stub    *actionsStub
+}
+
+func newActionFixture(t *testing.T, phase, namespace string) *actionFixture {
+	t.Helper()
+	stub := &actionsStub{}
+	f := newActionFixtureWithActionsHandler(t, phase, namespace, http.HandlerFunc(stub.handler))
+	f.stub = stub
+	return f
+}
+
+// newActionFixtureWithActionsHandler wires the console to an arbitrary actions
+// handler, so a test can fail the round trip itself.
+func newActionFixtureWithActionsHandler(t *testing.T, phase, namespace string, actions http.Handler) *actionFixture {
+	t.Helper()
+	secrets := newTestSecrets(t)
+	readURL := startReadAPI(t, phase, namespace)
+	actionsSrv := httptest.NewServer(actions)
+	t.Cleanup(actionsSrv.Close)
+	server, err := NewServer(Config{
+		Mode:           AuthModeToken,
+		SessionKey:     []byte(secrets.sessionKey),
+		OperatorTokens: [][]byte{[]byte(secrets.token)},
+		BackendURL:     readURL,
+		BackendToken:   []byte("read-token"),
+		BackendTimeout: 2 * 1e9,
+		ActionsURL:     actionsSrv.URL,
+		ActionsToken:   []byte("actions-bearer"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	return &actionFixture{client: login(t, httpServer.URL, secrets.token), baseURL: httpServer.URL}
+}
+
+// newActionFixtureWithoutActions builds a console with the read API but no
+// operator actions API, to assert the controls render as not configured.
+func newActionFixtureWithoutActions(t *testing.T, phase, namespace string) *actionFixture {
+	t.Helper()
+	secrets := newTestSecrets(t)
+	readURL := startReadAPI(t, phase, namespace)
+	server, err := NewServer(Config{
+		Mode:           AuthModeToken,
+		SessionKey:     []byte(secrets.sessionKey),
+		OperatorTokens: [][]byte{[]byte(secrets.token)},
+		BackendURL:     readURL,
+		BackendToken:   []byte("read-token"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	return &actionFixture{client: login(t, httpServer.URL, secrets.token), baseURL: httpServer.URL}
+}
+
+var (
+	csrfRe      = regexp.MustCompile(`name="csrf" value="([^"]*)"`)
+	requestIDRe = regexp.MustCompile(`name="requestId" value="([^"]*)"`)
+)
+
+func hiddenValue(t *testing.T, body, pattern string, re *regexp.Regexp) string {
+	t.Helper()
+	m := re.FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("%s not found in body:\n%s", pattern, body)
+	}
+	return m[1]
+}
+
+func (f *actionFixture) get(t *testing.T, path string) (int, string) {
+	t.Helper()
+	resp, body := get(t, f.client, f.baseURL+path)
+	return resp.StatusCode, body
+}
+
+func (f *actionFixture) postForm(t *testing.T, path string, values url.Values) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, f.baseURL+path, strings.NewReader(values.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := f.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func TestRunDetailRendersRetryControlForFailedRun(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	code, body := f.get(t, "/runs/r1")
+	if code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if !strings.Contains(body, "Run actions") || !strings.Contains(body, `href="/runs/r1/retry"`) || !strings.Contains(body, "Request retry") {
+		t.Fatalf("Failed run detail missing retry control:\n%s", body)
+	}
+	if strings.Contains(body, `/runs/r1/soft-stop`) {
+		t.Fatalf("Failed run detail unexpectedly offers soft-stop")
+	}
+}
+
+func TestRunDetailRendersSoftStopControlForRunningRun(t *testing.T) {
+	f := newActionFixture(t, "Running", "team-a")
+	_, body := f.get(t, "/runs/r1")
+	if !strings.Contains(body, `href="/runs/r1/soft-stop"`) || !strings.Contains(body, "Request soft-stop") {
+		t.Fatalf("Running run detail missing soft-stop control:\n%s", body)
+	}
+	if strings.Contains(body, `/runs/r1/retry`) {
+		t.Fatalf("Running run detail unexpectedly offers retry")
+	}
+}
+
+func TestRunDetailNoActionWhenNotEligible(t *testing.T) {
+	f := newActionFixture(t, "Pending", "team-a")
+	_, body := f.get(t, "/runs/r1")
+	if !strings.Contains(body, "No guarded action applies") {
+		t.Fatalf("Pending run detail should say no action applies:\n%s", body)
+	}
+	if strings.Contains(body, `/runs/r1/retry`) || strings.Contains(body, `/runs/r1/soft-stop`) {
+		t.Fatalf("Pending run detail offered an action control")
+	}
+}
+
+func TestRunDetailNoActionsSectionWhenUnconfigured(t *testing.T) {
+	f := newActionFixtureWithoutActions(t, "Failed", "team-a")
+	_, body := f.get(t, "/runs/r1")
+	if strings.Contains(body, "Run actions") {
+		t.Fatalf("console without an actions API rendered an actions section")
+	}
+}
+
+func TestActionConfirmRequiresAuth(t *testing.T) {
+	secrets := newTestSecrets(t)
+	readURL := startReadAPI(t, "Failed", "team-a")
+	server, err := NewServer(Config{Mode: AuthModeToken, SessionKey: []byte(secrets.sessionKey), OperatorTokens: [][]byte{[]byte(secrets.token)}, BackendURL: readURL, BackendToken: []byte("read-token")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Get(httpServer.URL + "/runs/r1/retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/login" {
+		t.Fatalf("unauthenticated confirm = %d %q, want 303 to /login", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
+func TestRetryConfirmRendersForm(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	code, body := f.get(t, "/runs/r1/retry")
+	if code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if !strings.Contains(body, `action="/runs/r1/retry"`) {
+		t.Fatalf("confirm form missing action target:\n%s", body)
+	}
+	if hiddenValue(t, body, "requestId", requestIDRe)[:8] != "console-" {
+		t.Fatalf("confirm form requestId is not a console-minted id")
+	}
+	if !strings.Contains(body, `name="note"`) || !strings.Contains(body, "Confirm retry") {
+		t.Fatalf("confirm form missing note/confirm:\n%s", body)
+	}
+}
+
+func TestRetryConfirmNotEligibleHasNoForm(t *testing.T) {
+	f := newActionFixture(t, "Pending", "team-a")
+	code, body := f.get(t, "/runs/r1/retry")
+	if code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if !strings.Contains(body, "does not apply") {
+		t.Fatalf("non-eligible confirm should explain:\n%s", body)
+	}
+	if strings.Contains(body, `name="requestId"`) {
+		t.Fatalf("non-eligible confirm must not present a state-changing form")
+	}
+}
+
+func TestRetrySubmitRejectsBadCSRF(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	code, _ := f.postForm(t, "/runs/r1/retry", url.Values{"requestId": {"console-0123456789abcdef"}, "csrf": {"wrong"}})
+	if code != http.StatusForbidden {
+		t.Fatalf("bad CSRF status = %d, want 403", code)
+	}
+	if f.stub.last() != nil {
+		t.Fatalf("actions API was contacted despite a failed CSRF check")
+	}
+}
+
+func TestRetrySubmitRequestedOutcome(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusAccepted, `{"action":"retry","result":"requested","phase":"Failed","retry":{"state":"Requested"}}`)
+	code, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "note": {"deps unblocked"}})
+	if code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if !strings.Contains(body, "Recorded") || !strings.Contains(body, ">requested<") || !strings.Contains(body, "Retry record") {
+		t.Fatalf("result page missing requested outcome:\n%s", body)
+	}
+	c := f.stub.last()
+	if c == nil {
+		t.Fatal("actions API never called")
+	}
+	if c.path != "/v1/runs/r1/retry" || c.auth != "Bearer actions-bearer" || !strings.HasPrefix(c.ct, "application/json") {
+		t.Fatalf("actions request = %+v", c)
+	}
+	if c.body.RequestID != reqID || c.body.Namespace != "team-a" || c.body.Actor != "courier-console" || c.body.Reason != "deps unblocked" {
+		t.Fatalf("actions body = %+v", c.body)
+	}
+}
+
+func TestRetrySubmitTakesNamespaceFromReadModel(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	// A hostile namespace in the form must never reach the actions API; the
+	// console takes it from the server-side read.
+	_, _ = f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "namespace": {"evil-ns"}})
+	if c := f.stub.last(); c == nil || c.body.Namespace != "team-a" {
+		t.Fatalf("namespace reached the actions API from the browser: %+v", c)
+	}
+}
+
+func TestRetrySubmitIdempotentReplayUsesSameRequestID(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusOK, `{"result":"already-requested","phase":"Failed"}`)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	if !strings.Contains(body, "already recorded") {
+		t.Fatalf("already-requested not surfaced:\n%s", body)
+	}
+	if c := f.stub.last(); c == nil || c.body.RequestID != reqID {
+		t.Fatalf("replayed request id not preserved: %+v", c)
+	}
+}
+
+func TestRetrySubmitRefusedSurfacesReason(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusConflict, `{"result":"refused","phase":"Failed","reason":"already-requeued"}`)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	if !strings.Contains(body, "already launched its one replacement") {
+		t.Fatalf("refusal reason not surfaced:\n%s", body)
+	}
+}
+
+func TestRetrySubmitUnauthorized(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusUnauthorized, `{"error":"unauthorized"}`)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	if !strings.Contains(body, "refused this console") || !strings.Contains(body, "actions token against") {
+		t.Fatalf("credential-denied not surfaced:\n%s", body)
+	}
+}
+
+func TestRetrySubmitRateLimited(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusTooManyRequests, `{"error":"rate limited"}`)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	if !strings.Contains(body, "Nothing was recorded") || !strings.Contains(body, "rate limited") {
+		t.Fatalf("rate-limit not surfaced:\n%s", body)
+	}
+}
+
+func TestRetrySubmitUncertainOn5xx(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusInternalServerError, `{"error":"internal"}`)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	if !strings.Contains(body, "may or may not have been recorded") {
+		t.Fatalf("uncertain outcome not surfaced:\n%s", body)
+	}
+}
+
+func TestSoftStopSubmitControlOutcome(t *testing.T) {
+	f := newActionFixture(t, "Running", "team-a")
+	_, confirm := f.get(t, "/runs/r1/soft-stop")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusAccepted, `{"action":"soft-stop","result":"requested","phase":"Running","control":{"requested":true,"acknowledged":false}}`)
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	if !strings.Contains(body, "Control") || !strings.Contains(body, "requested") {
+		t.Fatalf("soft-stop control state not surfaced:\n%s", body)
+	}
+	if strings.Contains(body, "not reported") || strings.Contains(body, "none recorded") {
+		t.Fatalf("reported control record rendered as unknown or absent:\n%s", body)
+	}
+	if c := f.stub.last(); c == nil || c.path != "/v1/runs/r1/soft-stop" {
+		t.Fatalf("soft-stop request path = %+v", c)
+	}
+}
+
+func assertSoftStopControlUnknown(t *testing.T, body string) {
+	t.Helper()
+	if !strings.Contains(body, "may or may not have been recorded") {
+		t.Fatalf("uncertain outcome not surfaced:\n%s", body)
+	}
+	if strings.Contains(body, "none recorded") {
+		t.Fatalf("soft-stop claimed no control record despite an unknown outcome:\n%s", body)
+	}
+	if !strings.Contains(body, "not reported") {
+		t.Fatalf("soft-stop control row missing the not-reported state:\n%s", body)
+	}
+}
+
+func TestSoftStopSubmit503DoesNotClaimNoControlRecord(t *testing.T) {
+	f := newActionFixture(t, "Running", "team-a")
+	_, confirm := f.get(t, "/runs/r1/soft-stop")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusServiceUnavailable, `{"error":"busy"}`)
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	assertSoftStopControlUnknown(t, body)
+}
+
+func TestSoftStopSubmitTransportLossDoesNotClaimNoControlRecord(t *testing.T) {
+	lost := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		conn.Close()
+	})
+	f := newActionFixtureWithActionsHandler(t, "Running", "team-a", lost)
+	_, confirm := f.get(t, "/runs/r1/soft-stop")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	assertSoftStopControlUnknown(t, body)
+}
+
+func TestSoftStopSubmitRequestedWithoutControlObjectIsNotClaimed(t *testing.T) {
+	// The action API answers requested before the controller projects the
+	// status record, so a 2xx may omit control: that is unknown, not none.
+	f := newActionFixture(t, "Running", "team-a")
+	_, confirm := f.get(t, "/runs/r1/soft-stop")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusAccepted, `{"action":"soft-stop","result":"requested","phase":"Running"}`)
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	if !strings.Contains(body, "Recorded") {
+		t.Fatalf("requested outcome not surfaced:\n%s", body)
+	}
+	if strings.Contains(body, "none recorded") {
+		t.Fatalf("omitted control record rendered as none recorded:\n%s", body)
+	}
+	if !strings.Contains(body, "not reported") {
+		t.Fatalf("omitted control record missing the not-reported state:\n%s", body)
+	}
+}
+
+func TestActionDisabledWhenNoActionsConfigured(t *testing.T) {
+	f := newActionFixtureWithoutActions(t, "Failed", "team-a")
+	code, body := f.get(t, "/runs/r1/retry")
+	if code != http.StatusOK || !strings.Contains(body, "not configured") || strings.Contains(body, `name="requestId"`) {
+		t.Fatalf("confirm without actions API should say not configured, no form:\n%s", body)
+	}
+	_, body = f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {"x"}, "requestId": {"console-0123456789abcdef"}})
+	if !strings.Contains(body, "not configured") {
+		t.Fatalf("submit without actions API should say not configured:\n%s", body)
+	}
+}
+
+func TestActionInvalidRunNameHasNoForm(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	// An invalid run name is rejected by the read client without a backend
+	// call, so the confirm page shows a read error and no state-changing form.
+	code, body := f.get(t, "/runs/BAD_NAME/retry")
+	if code != http.StatusOK || strings.Contains(body, `name="requestId"`) {
+		t.Fatalf("invalid name confirm must not present a form (status %d)", code)
+	}
+}
+
+func TestRetrySubmitRefusesOverlongNoteLocally(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	long := strings.Repeat("x", actionReasonRunes+1)
+	code, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "note": {long}})
+	if code != http.StatusOK || !strings.Contains(body, "invalid or too long") {
+		t.Fatalf("over-long note not refused locally (status %d):\n%s", code, body)
+	}
+	if f.stub.last() != nil {
+		t.Fatal("actions API was contacted for a note the console should refuse locally")
+	}
+}
+
+func TestRetrySubmitRefusesInvalidUTF8NoteLocally(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "note": {"\xff\xfe"}})
+	if !strings.Contains(body, "invalid or too long") {
+		t.Fatalf("invalid UTF-8 note not refused locally:\n%s", body)
+	}
+	if f.stub.last() != nil {
+		t.Fatal("actions API was contacted for an invalid note the console should refuse locally")
+	}
+}
+
+func TestRetrySubmitNotFoundOutcome(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusNotFound, `{"error":"not found"}`)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	if !strings.Contains(body, "No such run") {
+		t.Fatalf("404 not surfaced as not-found:\n%s", body)
+	}
+}
+
+func TestRetrySubmitUnreachableOutcome(t *testing.T) {
+	secrets := newTestSecrets(t)
+	readURL := startReadAPI(t, "Failed", "team-a")
+	actionsSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	deadURL := actionsSrv.URL
+	actionsSrv.Close()
+	server, err := NewServer(Config{
+		Mode:           AuthModeToken,
+		SessionKey:     []byte(secrets.sessionKey),
+		OperatorTokens: [][]byte{[]byte(secrets.token)},
+		BackendURL:     readURL,
+		BackendToken:   []byte("read-token"),
+		ActionsURL:     deadURL,
+		ActionsToken:   []byte("actions-bearer"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	f := &actionFixture{client: login(t, httpServer.URL, secrets.token), baseURL: httpServer.URL}
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	if !strings.Contains(body, "could not be reached") {
+		t.Fatalf("unreachable actions API not surfaced:\n%s", body)
+	}
+}
+
+func TestRunActionHeaderModeRendersDisabled(t *testing.T) {
+	readURL := startReadAPI(t, "Failed", "team-a")
+	actionsSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(actionsSrv.Close)
+	server, err := NewServer(Config{
+		Mode:          AuthModeHeader,
+		TrustedHeader: "X-Operator",
+		BackendURL:    readURL,
+		BackendToken:  []byte("read-token"),
+		ActionsURL:    actionsSrv.URL,
+		ActionsToken:  []byte("actions-bearer"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	req, err := http.NewRequest(http.MethodGet, httpServer.URL+"/runs/r1/retry", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Operator", "operator")
+	resp, err := httpServer.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "token-mode sign-in") {
+		t.Fatalf("header-mode confirm = %d, want disabled token-mode message:\n%s", resp.StatusCode, body)
+	}
+	if strings.Contains(string(body), `name="requestId"`) {
+		t.Fatal("header-mode confirm must not present a state-changing form")
+	}
+}

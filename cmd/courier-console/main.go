@@ -51,6 +51,7 @@ const (
 // against this same constant.
 const defaultBackendTimeout = 5 * time.Second
 const defaultContributeTimeout = 20 * time.Second
+const defaultActionsTimeout = 10 * time.Second
 
 func runArgs(args []string) error {
 	bind, cfg, err := parseFlags(args)
@@ -118,8 +119,9 @@ func parseFlags(args []string) (string, console.Config, error) {
 	flags := flag.NewFlagSet("courier-console", flag.ContinueOnError)
 	var bind, authMode, sessionKeyFile, operatorTokensFile, trustedHeader, backendURL string
 	var contributeURL, contributeStatusURL, contributeTokenFile, contributeStatusTokenFile, readAPITokenFile string
+	var actionsURL, actionsTokenFile string
 	var forgeBaseURL string
-	var backendTimeout, contributeTimeout time.Duration
+	var backendTimeout, contributeTimeout, actionsTimeout time.Duration
 	var cookieSecure, loginRateLimit bool
 	var loginFailureLimit int
 	var loginFailureWindow time.Duration
@@ -138,6 +140,9 @@ func parseFlags(args []string) (string, console.Config, error) {
 	flags.StringVar(&contributeURL, "contribute-url", "", "base URL of the contribution admission API")
 	flags.StringVar(&contributeTokenFile, "contribute-token-file", "", "file holding the contribution admission bearer token")
 	flags.DurationVar(&contributeTimeout, "contribute-timeout", defaultContributeTimeout, "contribution admission timeout")
+	flags.StringVar(&actionsURL, "actions-url", "", "base URL of the operator actions API (POST /v1/runs/<run>/retry and /soft-stop on the operator-api listener); empty leaves the guarded run controls off")
+	flags.StringVar(&actionsTokenFile, "actions-token-file", "", "file holding the operator actions API bearer token; required with --actions-url, and it authenticates actions only")
+	flags.DurationVar(&actionsTimeout, "actions-timeout", defaultActionsTimeout, "operator actions API request timeout")
 	flags.BoolVar(&cookieSecure, "cookie-secure", true, "set the Secure attribute on session cookies; false is an explicit opt-out for a console reachable only over plaintext the operator controls")
 	flags.BoolVar(&loginRateLimit, "login-rate-limit", true, "throttle failed operator-token login attempts per client; false is an explicit opt-out for a console whose trusted proxy already throttles them")
 	flags.IntVar(&loginFailureLimit, "login-rate-limit-attempts", console.DefaultLoginFailureLimit, "wrong token attempts one client may make per window before POST /login is refused; 1..1000")
@@ -159,6 +164,12 @@ func parseFlags(args []string) (string, console.Config, error) {
 	if contributeTimeout <= 0 || contributeTimeout >= writeTimeout {
 		return "", console.Config{}, fmt.Errorf("courier-console --contribute-timeout must be greater than zero and less than %s so the console write deadline can return the admission result", writeTimeout)
 	}
+	if (actionsURL == "") != (actionsTokenFile == "") {
+		return "", console.Config{}, errors.New("courier-console operator actions require both --actions-url and --actions-token-file")
+	}
+	if actionsTimeout <= 0 || actionsTimeout >= writeTimeout {
+		return "", console.Config{}, fmt.Errorf("courier-console --actions-timeout must be greater than zero and less than %s so the console write deadline can return the action result", writeTimeout)
+	}
 	cfg := console.Config{
 		Mode:                  console.AuthMode(authMode),
 		TrustedHeader:         trustedHeader,
@@ -168,6 +179,8 @@ func parseFlags(args []string) (string, console.Config, error) {
 		ContributeURL:         contributeURL,
 		ContributeTimeout:     contributeTimeout,
 		ContributeStatusURL:   contributeStatusURL,
+		ActionsURL:            actionsURL,
+		ActionsTimeout:        actionsTimeout,
 		InsecureCookies:       !cookieSecure,
 		DisableLoginRateLimit: !loginRateLimit,
 		LoginFailureLimit:     loginFailureLimit,
@@ -219,6 +232,13 @@ func parseFlags(args []string) (string, console.Config, error) {
 			return "", console.Config{}, err
 		}
 		cfg.ContributeStatusToken = token
+	}
+	if actionsTokenFile != "" {
+		token, err := readTrimmedFile(actionsTokenFile)
+		if err != nil {
+			return "", console.Config{}, err
+		}
+		cfg.ActionsToken = token
 	}
 	return bind, cfg, nil
 }

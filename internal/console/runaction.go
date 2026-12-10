@@ -1,0 +1,352 @@
+package console
+
+import (
+	"net/http"
+	"strings"
+	"unicode/utf8"
+)
+
+// The two guarded actions the console exposes. These name the operator action
+// API's verbs and the console's own routes for one named run.
+const (
+	actionRetry    = "retry"
+	actionSoftStop = "soft-stop"
+)
+
+// Phases the console gates the affordances on, mirroring the action API's
+// authoritative eligibility: a retry addresses a terminal Failed or NeedsHuman
+// run; a soft-stop addresses a Running one. A test pins these against the
+// CRD's phase constants so the display gate cannot drift from the authority it
+// previews. The action API is still the sole authority — the console never
+// blocks a submitted action on this local view, it only decides what to offer.
+const (
+	phaseFailed     = "Failed"
+	phaseNeedsHuman = "NeedsHuman"
+	phaseRunning    = "Running"
+)
+
+func actionEligible(action, phase string) bool {
+	switch action {
+	case actionRetry:
+		return phase == phaseFailed || phase == phaseNeedsHuman
+	case actionSoftStop:
+		return phase == phaseRunning
+	}
+	return false
+}
+
+func actionSuffix(action string) string {
+	if action == actionSoftStop {
+		return actionSoftStopPathSuffix
+	}
+	return actionRetryPathSuffix
+}
+
+// runActionData is the view for the run-action confirm and result pages. It
+// carries the shared layout fields (title, active nav, auth, csrf) plus the
+// authoritative run identity and, on a result, the controller-owned state the
+// action API reported.
+type runActionData struct {
+	Title          string
+	Active         string
+	Authenticated  bool
+	CSRF           string
+	RefreshSeconds int
+
+	Action  string // "retry" | "soft-stop"
+	RunName string
+
+	// Run identity shown to the operator to confirm the target before an
+	// action. Populated from a fresh read of the run detail; never from the
+	// browser.
+	Namespace string
+	Phase     string
+	Terminal  bool
+	Source    string
+	Lane      string
+	Restarts  int
+	PRNumber  *int
+
+	State      string // "disabled" | "confirm" | "result" | "read-error"
+	StateClass string
+	Message    string
+
+	// HasTarget marks that the run was read and its identity fields are
+	// populated, so the page shows the target before a confirm or result. It
+	// stays false for the not-configured and read-error states, where there
+	// is no run to confirm.
+	HasTarget bool
+
+	Eligible  bool
+	RequestID string
+	Note      string
+
+	// Authoritative result fields, shown on a result.
+	Result              string
+	ReasonNote          string
+	RetryState          string
+	ControlReported     bool
+	ControlRequested    bool
+	ControlAcknowledged bool
+}
+
+// actionsConfigured reports that guarded controls can be offered: the actions
+// API is configured and the request is in token mode, the only mode with the
+// session-bound CSRF material a state-changing control needs.
+func (s *Server) actionsConfigured() bool {
+	return s.actions != nil && s.auth.mode == AuthModeToken
+}
+
+func (s *Server) newRunActionData(r *http.Request, action, name string) runActionData {
+	common := s.pageData(r, actionTitle(action)+" "+name, "runs")
+	return runActionData{
+		Title:         common.Title,
+		Active:        common.Active,
+		Authenticated: common.Authenticated,
+		CSRF:          common.CSRF,
+		Action:        action,
+		RunName:       name,
+	}
+}
+
+func actionTitle(action string) string {
+	if action == actionSoftStop {
+		return "Soft-stop run"
+	}
+	return "Retry run"
+}
+
+// handleRetryConfirm and handleSoftStopConfirm render a guarded confirmation
+// step. They show the target's current state and the action's blast radius and
+// only present the state-changing form for a phase-local affordance; the action
+// API remains the authority that decides eligibility when the form is
+// submitted.
+func (s *Server) handleRetryConfirm(w http.ResponseWriter, r *http.Request) {
+	s.renderActionConfirm(w, r, actionRetry)
+}
+
+func (s *Server) handleSoftStopConfirm(w http.ResponseWriter, r *http.Request) {
+	s.renderActionConfirm(w, r, actionSoftStop)
+}
+
+func (s *Server) renderActionConfirm(w http.ResponseWriter, r *http.Request, action string) {
+	name := r.PathValue("name")
+	data := s.newRunActionData(r, action, name)
+	if !s.actionsConfigured() {
+		data.State, data.StateClass, data.Message = "disabled", "state-warn", actionsDisabledMessage(s.actions)
+		s.render(w, http.StatusOK, "run-action", data)
+		return
+	}
+	detail, err := s.backend.Run(r.Context(), name)
+	if err != nil {
+		data.State, data.StateClass, data.Message = "read-error", "state-error", runErrorMessage(err)
+		s.render(w, http.StatusOK, "run-action", data)
+		return
+	}
+	fillRunIdentity(&data, detail)
+	data.Eligible = actionEligible(action, detail.Phase)
+	if !data.Eligible {
+		data.State, data.StateClass, data.Message = "disabled", "state-warn", notEligibleMessage(action, detail.Phase)
+		s.render(w, http.StatusOK, "run-action", data)
+		return
+	}
+	requestID, err := mintActionRequestID()
+	if err != nil {
+		http.Error(w, "could not prepare action", http.StatusInternalServerError)
+		return
+	}
+	data.RequestID = requestID
+	data.State = "confirm"
+	s.render(w, http.StatusOK, "run-action", data)
+}
+
+// handleRetrySubmit and handleSoftStopSubmit record one action through the
+// operator actions API and render the authoritative outcome. They authenticate
+// the operator and verify the session's CSRF token before any call, take the
+// namespace only from a fresh server-side read (never the browser), and never
+// block on the local phase gate — the action API answers authoritatively.
+func (s *Server) handleRetrySubmit(w http.ResponseWriter, r *http.Request) {
+	s.performAction(w, r, actionRetry)
+}
+
+func (s *Server) handleSoftStopSubmit(w http.ResponseWriter, r *http.Request) {
+	s.performAction(w, r, actionSoftStop)
+}
+
+func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action string) {
+	name := r.PathValue("name")
+	sessionID, _ := s.auth.sessionAndIdentity(r)
+	data := s.newRunActionData(r, action, name)
+	if !s.actionsConfigured() {
+		data.State, data.StateClass, data.Message = "disabled", "state-warn", actionsDisabledMessage(s.actions)
+		s.render(w, http.StatusOK, "run-action", data)
+		return
+	}
+	if !csrfVerify(s.auth.key, sessionID, r.PostFormValue("csrf")) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	detail, err := s.backend.Run(r.Context(), name)
+	if err != nil {
+		data.State, data.StateClass, data.Message = "read-error", "state-error", runErrorMessage(err)
+		s.render(w, http.StatusOK, "run-action", data)
+		return
+	}
+	fillRunIdentity(&data, detail)
+	note := strings.TrimSpace(r.PostForm.Get("note"))
+	// Refuse an invalid or over-long note locally rather than send a body the
+	// action API answers with a 400 it would report as a URL mismatch. The
+	// action API requires valid UTF-8 within the rune bound, so match that here.
+	if !utf8.ValidString(note) || utf8.RuneCountInString(note) > actionReasonRunes {
+		requestID, err := mintActionRequestID()
+		if err != nil {
+			http.Error(w, "could not prepare action", http.StatusInternalServerError)
+			return
+		}
+		data.RequestID = requestID
+		data.Eligible = actionEligible(action, detail.Phase)
+		data.State, data.StateClass, data.Message = "confirm", "state-warn", "The note is invalid or too long; keep it within 280 characters."
+		data.Note = note
+		s.render(w, http.StatusOK, "run-action", data)
+		return
+	}
+	requestID := actionRequestIDOrMint(r)
+	if requestID == "" {
+		http.Error(w, "could not prepare action", http.StatusInternalServerError)
+		return
+	}
+	body := actionRequestBody{
+		Namespace: detail.Namespace,
+		RequestID: requestID,
+		Reason:    note,
+		Actor:     "courier-console",
+	}
+	outcome := s.actions.post(r.Context(), actionSuffix(action), name, body)
+	data.State = "result"
+	applyActionOutcome(&data, action, outcome)
+	s.render(w, http.StatusOK, "run-action", data)
+}
+
+// actionRequestIDOrMint returns the submitted request id when it is one the
+// console minted, so a double-submit replays it idempotently, and a fresh one
+// otherwise, so a hostile or missing value never reaches the action API.
+func actionRequestIDOrMint(r *http.Request) string {
+	if id := r.PostFormValue("requestId"); validActionRequestID(id) {
+		return id
+	}
+	id, err := mintActionRequestID()
+	if err != nil {
+		return ""
+	}
+	return id
+}
+
+func fillRunIdentity(data *runActionData, detail *RunDetailResult) {
+	data.HasTarget = true
+	data.Namespace = detail.Namespace
+	data.Phase = detail.Phase
+	data.Terminal = detail.Terminal
+	data.Source = detail.Source
+	data.Lane = detail.Lane
+	data.Restarts = detail.Restarts
+	data.PRNumber = detail.PRNumber
+}
+
+// applyActionOutcome maps one round trip to an operator-facing state. The
+// wording never claims the retry requeued or the stop happened; only the
+// controller decides that. It surfaces the controller-owned record the action
+// API reported.
+func applyActionOutcome(data *runActionData, action string, outcome actionOutcome) {
+	data.Result = outcome.result
+	data.Phase = outcome.phase
+	if outcome.Retry != nil {
+		data.RetryState = outcome.Retry.State
+	}
+	// ControlReported tracks whether the API answered with an authoritative
+	// control record. A nil Control means the record is unknown (an omitted
+	// answer on the post-write path, a 503, or transport loss), not proof
+	// that no stop was recorded.
+	if outcome.Control != nil {
+		data.ControlReported = true
+		data.ControlRequested = outcome.Control.Requested
+		data.ControlAcknowledged = outcome.Control.Acknowledged
+	}
+	switch outcome.kind {
+	case actionRequested:
+		data.StateClass, data.Message = "state-ok", requestedMessage(action)
+	case actionAlreadyRequested:
+		data.StateClass, data.Message = "state-ok", "This request was already recorded. Re-sending the same request does nothing new."
+	case actionSuperseding:
+		data.StateClass, data.Message = "state-warn", "This replaces an earlier request that had not yet settled."
+	case actionRefused:
+		data.StateClass, data.ReasonNote = "state-error", refusalReasonNote(outcome.reason)
+	case actionUnauthorized:
+		data.StateClass, data.Message = "state-error", "The actions API refused this console's credential. Check the console's actions token against the operator action API's token."
+	case actionNamespaceDenied:
+		data.StateClass, data.Message = "state-error", "This run's namespace is outside the namespaces this operator acts on."
+	case actionNotFound:
+		data.StateClass, data.Message = "state-error", "No such run in this namespace."
+	case actionRateLimited:
+		data.StateClass, data.Message = "state-warn", "Nothing was recorded: the actions API is rate limited. Try again shortly."
+	case actionUnavailable:
+		data.StateClass, data.Message = "state-error", "Nothing was recorded: the actions API could not be reached. Try again."
+	case actionAPIMismatch:
+		data.StateClass, data.Message = "state-error", "The configured URL did not answer as the operator actions API. Check the console's actions URL."
+	default: // actionUncertain
+		data.StateClass, data.Message = "state-warn", "The actions API did not return a result. The request may or may not have been recorded. Reload the run to check its state before you try again."
+	}
+}
+
+func actionsDisabledMessage(actions *httpActionsClient) string {
+	if actions == nil {
+		return "Guarded run controls are not configured for this console. The operator actions API is not set."
+	}
+	return "Guarded run controls need token-mode sign-in. This console runs in header mode, which has no session CSRF token."
+}
+
+func notEligibleMessage(action, phase string) string {
+	if action == actionSoftStop {
+		return "A soft-stop addresses a Running run. This run is in phase " + phaseWord(phase) + ", so there is nothing to stop."
+	}
+	return "A retry addresses a terminal Failed or NeedsHuman run. This run is in phase " + phaseWord(phase) + ", so a retry does not apply."
+}
+
+func requestedMessage(action string) string {
+	if action == actionSoftStop {
+		return "Recorded. The operator has been asked to stop this run's coordinator at a safe point. It reports the control record, not a completed stop."
+	}
+	return "Recorded. The operator has been asked to retry this run. It launches a replacement only if the source's fences allow."
+}
+
+// refusalReasonNote maps the action API's bounded refusal reason to a plain
+// sentence. The reason vocabulary is closed on the API side; an unrecognized
+// value shows the word rather than a guess.
+func refusalReasonNote(reason string) string {
+	switch reason {
+	case "not-retryable-phase":
+		return "The actions API refused: this run is not in a retryable terminal phase."
+	case "automatic-recovery-channel":
+		return "The actions API refused: this run is blocked externally and recovers on its own; an explicit retry does not apply."
+	case "already-requeued":
+		return "The actions API refused: this run already launched its one replacement. A predecessor cannot launch a second."
+	case "not-running-phase":
+		return "The actions API refused: this run is not Running, so there is no live coordinator to stop."
+	case "conflict":
+		return "The run changed while the request was being recorded. Try again."
+	}
+	if reason != "" {
+		return "The actions API refused this request (" + reason + ")."
+	}
+	return "The actions API refused this request."
+}
+
+func phaseWord(phase string) string {
+	if strings.TrimSpace(phase) == "" {
+		return "unknown"
+	}
+	return phase
+}

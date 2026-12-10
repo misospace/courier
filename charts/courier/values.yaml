@@ -588,6 +588,25 @@ operatorConsole:
     tokenSecret: ""
     tokenSecretKey: token
 
+  actions:
+    # -- Guarded retry and soft-stop controls (#828). Disabled by default. When
+    #    url and tokenSecret are both set the console offers, on a run whose
+    #    phase allows it, a confirm step that records an explicit retry or a
+    #    cooperative soft-stop through the operator's semantic action API
+    #    (operatorAPI); the browser never sees the credential, the namespace,
+    #    or a generic write. It records a request and shows the operator's
+    #    authoritative answer — it never merges, deletes, or resurrects a run.
+    #    Requires operatorAPI.enabled on the manager. Header-auth consoles
+    #    render the controls off because only token mode has a session-bound
+    #    CSRF token.
+    url: ""
+    # -- Name of a Secret in the release namespace whose tokenSecretKey entry
+    #    holds the operator actions API bearer token. Required with
+    #    actions.url; both must be set or rendering fails (the binary also
+    #    fails startup on a half-configured actions pair).
+    tokenSecret: ""
+    tokenSecretKey: token
+
   contributeStatus:
     # -- Points the console at the contribution status API — the same
     #    listener as the contribution admission API, GET

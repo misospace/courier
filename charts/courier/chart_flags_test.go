@@ -188,8 +188,8 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 	// resolves it: a bare watched value flag takes the next argument and a
 	// bare watched boolean records true, and the pinned bool lists decide
 	// which model each watched flag follows.
-	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace"}
-	consoleWatch := []string{"auth-mode", "backend-url", "bind", "contribute-status-token-file", "contribute-status-url", "cookie-secure", "forge-base-url", "operator-tokens-file", "readapi-token-file", "session-key-file", "trusted-header"}
+	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace", "operator-api-bind", "operator-api-token-secret"}
+	consoleWatch := []string{"actions-token-file", "actions-url", "auth-mode", "backend-url", "bind", "contribute-status-token-file", "contribute-status-url", "contribute-token-file", "contribute-url", "cookie-secure", "forge-base-url", "operator-tokens-file", "readapi-token-file", "session-key-file", "trusted-header"}
 	for _, name := range managerWatch {
 		if !manager.value[name] {
 			t.Fatalf("watched manager flag --%s is not registered as a value flag in cmd/main.go", name)
