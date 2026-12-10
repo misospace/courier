@@ -296,13 +296,38 @@ func TestClassifyPRFeedback(t *testing.T) {
 			want:    PRFeedbackUnknown,
 		},
 		{
-			name: "decisions the forge does not order are unknown",
+			// A standing changes-requested outranks an indeterminate
+			// reading: the untimed approval cannot be ordered against the
+			// request, so the request stands and the reason names it.
+			name: "standing changes request outranks an unordered later decision",
 			reviews: []forge.Review{
 				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
 				{Author: "octocat", State: "APPROVED", SubmittedAt: "", Commit: testHead},
 			},
 			headSHA: testHead,
+			want:    PRFeedbackUnresolved,
+		},
+		{
+			// An unorderable decision with no changes-requested standing
+			// still cannot settle: the reading is indeterminate.
+			name: "decisions the forge does not order are unknown",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
+				{Author: "octocat", State: "APPROVED", SubmittedAt: "", Commit: testHead},
+			},
+			headSHA: testHead,
 			want:    PRFeedbackUnknown,
+		},
+		{
+			// A standing changes-requested outranks a review state the
+			// classifier does not recognize: the request is definite.
+			name: "standing changes request outranks an unrecognized state",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "maintainer", State: "REVIEW_REQUIRED", SubmittedAt: "2026-02-04T04:05:06Z", Commit: testHead},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnresolved,
 		},
 		{
 			name: "equal timestamps resolve by listing order",

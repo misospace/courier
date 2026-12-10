@@ -114,7 +114,10 @@ type reviewerDecision struct {
 // timestamps decide; review and comment bodies never do.
 //
 //   - any reviewer whose current decision requests changes is unresolved, on
-//     any commit — a review request is never retired by a different commit;
+//     any commit — a review request is never retired by a different commit,
+//     and a standing request outranks an indeterminate reading: a review
+//     state outside the known vocabulary or a decision the forge does not
+//     order never masks it;
 //   - otherwise an approval submitted against the observed head by a reviewer
 //     the forge attributes to a repository relationship, with no reviewer
 //     holding a changes-requested decision and no review or comment more
@@ -202,17 +205,22 @@ func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []
 		}
 	}
 	switch {
+	case blocking > 0:
+		// A standing changes-requested is a definite reading: it reports
+		// unresolved even when the listing also carries an indeterminate
+		// state or an unorderable decision, so the operator-facing reason
+		// names the request that stands.
+		return PRFeedbackUnresolved, prFeedbackEvidenceText(PRFeedbackUnresolved, headSHA, total, comments, blocking, headApprovals)
 	case unordered || unrecognized:
-		// The reading itself is indeterminate: an order the forge does not
-		// report or a state outside the known vocabulary can neither settle
-		// nor block, and uncertainty is never recorded as resolution.
+		// With no changes-requested standing, the reading itself is
+		// indeterminate: an order the forge does not report or a state
+		// outside the known vocabulary can neither settle nor block, and
+		// uncertainty is never recorded as resolution.
 		reason := "review decision order unreported"
 		if unrecognized {
 			reason = "unrecognized review state"
 		}
 		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, reason)
-	case blocking > 0:
-		return PRFeedbackUnresolved, prFeedbackEvidenceText(PRFeedbackUnresolved, headSHA, total, comments, blocking, headApprovals)
 	case headApprovals == 0:
 		reason := "no review decision"
 		switch {
