@@ -4368,10 +4368,13 @@ func TestChartRendersConsoleContributeForm(t *testing.T) {
 // --actions-url and --actions-token-file and mount the Secret in token mode,
 // the actions URL additionally requires the manager to serve the operator
 // actions API (operatorAPI.enabled or raw --operator-api-bind/
-// --operator-api-token-secret), half a pair fails the render, header mode
-// fails because the controls need the session CSRF token, a raw arg wins over
-// the values-derived flag and counts toward the pair guard, and a values
-// override that omits the actions block renders an actions-free console.
+// --operator-api-token-secret in either flag spelling), half a pair fails the
+// render, a raw token-file arg must come with the Secret and name the
+// canonical mount path, a values pair behind a positional or -- fails the
+// render, header mode fails because the controls need the session CSRF token,
+// a raw arg wins over the values-derived flag and counts toward the pair
+// guard, and a values override that omits the actions block renders an
+// actions-free console.
 func TestChartRendersConsoleActionsControls(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -4482,6 +4485,96 @@ func TestChartRendersConsoleActionsControls(t *testing.T) {
 	)...)...)
 	if err == nil || !strings.Contains(out, "must be set together") || !strings.Contains(out, "raw --actions-url") {
 		t.Fatalf("raw URL without effective token error = %v, want effective-pair message:\n%s", err, out)
+	}
+
+	// A raw token-file arg completes the flag pair, but the chart mounts the
+	// token content only from the Secret, so without it the binary would
+	// start paired and exit reading a file that was never mounted.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(operatorAPI,
+		"--set", "operatorConsole.actions.url=http://courier-operator-api",
+		"--set-string", "controllers.console.containers.console.args[0]=--actions-token-file=/etc/courier/console/actions-token",
+	)...)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.actions.tokenSecret must be set with a raw --actions-token-file") {
+		t.Fatalf("raw token file without Secret render error = %v, want raw-token-file message:\n%s", err, out)
+	}
+
+	// The chart mounts the actions token Secret at exactly one path, so a raw
+	// token-file arg naming any other path completes the pair but points the
+	// binary at a file that is never mounted, and the render fails.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(configured,
+		"--set-string", "controllers.console.containers.console.args[0]=--actions-token-file=/tmp/not-mounted",
+	)...)...)
+	if err == nil || !strings.Contains(out, "must name the canonical path") {
+		t.Fatalf("raw token file with wrong path render error = %v, want canonical-path message:\n%s", err, out)
+	}
+
+	// A raw token-file arg naming the canonical path with the values pair is
+	// a valid pairing and renders without a second token-file flag.
+	rawToken := runHelm(t, chartDir, operatorConsoleRenderArgs(append(operatorAPI,
+		"--set", "operatorConsole.actions.url=http://courier-operator-api",
+		"--set", "operatorConsole.actions.tokenSecret=actions-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--actions-token-file=/etc/courier/console/actions-token",
+	)...)...)
+	if !strings.Contains(rawToken, "--actions-url=http://courier-operator-api") {
+		t.Fatalf("raw canonical token file with values pair dropped the actions URL:\n%s", rawToken)
+	}
+	if n := strings.Count(rawToken, "--actions-token-file=/etc/courier/console/actions-token"); n != 1 {
+		t.Fatalf("raw canonical token file rendered %d token-file flags, want 1:\n%s", n, rawToken)
+	}
+
+	// An explicit empty tokenSecretKey is refused rather than silently
+	// remounting the default entry.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(configured,
+		"--set", "operatorConsole.actions.tokenSecretKey=",
+	)...)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.actions.tokenSecretKey must name a Secret entry") {
+		t.Fatalf("empty actions tokenSecretKey render error = %v, want tokenSecretKey message:\n%s", err, out)
+	}
+
+	// The values-derived actions flags ride behind the raw args, so a
+	// positional argument or -- leaves them past where courier-console stops
+	// parsing; the render fails rather than claim a pair the binary never
+	// parses.
+	for _, boundary := range []string{"operator-positional", "--"} {
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(operatorAPI,
+			"--set", "operatorConsole.actions.url=http://courier-operator-api",
+			"--set", "operatorConsole.actions.tokenSecret=actions-token",
+			"--set-string", "controllers.console.containers.console.args[0]="+boundary,
+		)...)...)
+		if err == nil || !strings.Contains(out, "cannot reach courier-console") || !strings.Contains(out, "operatorConsole.actions.url") {
+			t.Fatalf("actions pair behind boundary %q render error = %v, want reachability message:\n%s", boundary, err, out)
+		}
+	}
+
+	// The manager-serves check reads the operator-api args the way the
+	// manager's flag parser does: an inline or a bare raw spelling both
+	// serve the API without operatorAPI.enabled, and an empty bind leaves
+	// it off.
+	rawManager := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.actions.url=http://courier-operator-api",
+		"--set", "operatorConsole.actions.tokenSecret=actions-token",
+		"--set", "controllers.main.containers.main.args={--operator-api-bind=:8085,--operator-api-token-secret=courier-operator-api-token}",
+	)...)
+	if !strings.Contains(rawManager, "--actions-url=http://courier-operator-api") {
+		t.Fatalf("inline raw operator-api manager args did not enable the actions console:\n%s", rawManager)
+	}
+
+	bareManager := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.actions.url=http://courier-operator-api",
+		"--set", "operatorConsole.actions.tokenSecret=actions-token",
+		"--set", "controllers.main.containers.main.args={--operator-api-bind,:8085,--operator-api-token-secret,courier-operator-api-token}",
+	)...)
+	if !strings.Contains(bareManager, "--actions-url=http://courier-operator-api") {
+		t.Fatalf("bare raw operator-api manager args did not enable the actions console:\n%s", bareManager)
+	}
+
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.actions.url=http://courier-operator-api",
+		"--set", "operatorConsole.actions.tokenSecret=actions-token",
+		"--set", "controllers.main.containers.main.args={--operator-api-bind=,--operator-api-token-secret=courier-operator-api-token}",
+	)...)
+	if err == nil || !strings.Contains(out, "requires the manager to serve the operator actions API") {
+		t.Fatalf("empty raw operator-api-bind render error = %v, want manager-serves message:\n%s", err, out)
 	}
 
 	// Header mode has no session CSRF token, so the controls are refused.
