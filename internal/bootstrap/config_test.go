@@ -789,3 +789,56 @@ func TestParseRejectsOutOfBoundsCIRepairPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSuspendedFieldOmitted(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+`)
+	profiles, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Suspended != nil {
+		t.Fatalf("suspended = %v, want nil when omitted", *profiles[0].Suspended)
+	}
+}
+
+func TestParseSuspendedFieldTrue(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+    suspended: true
+`)
+	profiles, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Suspended == nil {
+		t.Fatal("suspended = nil, want true")
+	}
+	if !*profiles[0].Suspended {
+		t.Fatal("suspended = false, want true")
+	}
+}
+
+func TestParseSuspendedFieldFalse(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+    suspended: false
+`)
+	profiles, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Suspended == nil {
+		t.Fatal("suspended = nil, want false")
+	}
+	if *profiles[0].Suspended {
+		t.Fatal("suspended = true, want false")
+	}
+}

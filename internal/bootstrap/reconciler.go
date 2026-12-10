@@ -169,6 +169,10 @@ func (r *Reconciler) ensure(ctx context.Context, profile *Profile) error {
 			},
 			Spec: desiredSpec(profile),
 		}
+		// Add suspend annotation if the profile declares one (#987).
+		if annotations := desiredAnnotations(profile); annotations != nil {
+			desired.Annotations = annotations
+		}
 		if err := r.Create(ctx, desired); err != nil {
 			if apierrors.IsAlreadyExists(err) {
 				log.FromContext(ctx).Info("LaneProfile appeared between get and create; applying next pass", "name", profile.Name, "namespace", r.Namespace)
@@ -187,9 +191,44 @@ func (r *Reconciler) ensure(ctx context.Context, profile *Profile) error {
 		r.logCollision(ctx, profile.Name, err)
 		return err
 	}
+	
+	// Check if spec needs update.
 	desired := desiredSpec(profile)
-	if !apiequality.Semantic.DeepEqual(existing.Spec, desired) {
+	specNeedsUpdate := !apiequality.Semantic.DeepEqual(existing.Spec, desired)
+	
+	// Check if annotations need update (#987).
+	annotationsNeedUpdate := false
+	if desiredAnn := desiredAnnotations(profile); desiredAnn != nil {
+		// Profile declares suspend intent: reconcile the annotation.
+		currentSuspend := existing.Annotations[courierv1alpha1.SuspendAnnotation]
+		desiredSuspend := desiredAnn[courierv1alpha1.SuspendAnnotation]
+		if currentSuspend != desiredSuspend {
+			annotationsNeedUpdate = true
+		}
+	}
+	// If desiredAnn is nil (Suspended not declared), preserve operator's annotation.
+	
+	if specNeedsUpdate || annotationsNeedUpdate {
 		existing.Spec = desired
+		// Update annotations if needed.
+		if desiredAnn := desiredAnnotations(profile); desiredAnn != nil {
+			if existing.Annotations == nil {
+				existing.Annotations = make(map[string]string)
+			}
+			if len(desiredAnn) == 0 {
+				// Suspended=false: remove the annotation.
+				delete(existing.Annotations, courierv1alpha1.SuspendAnnotation)
+			} else {
+				// Suspended=true: set the annotation.
+				for k, v := range desiredAnn {
+					existing.Annotations[k] = v
+				}
+			}
+			// Remove empty annotations map to avoid storing an empty map.
+			if len(existing.Annotations) == 0 {
+				existing.Annotations = nil
+			}
+		}
 		if err := r.Update(ctx, existing); err != nil {
 			if apierrors.IsConflict(err) {
 				log.FromContext(ctx).Info("LaneProfile update conflict; retrying next pass", "name", existing.Name, "namespace", r.Namespace)
@@ -226,6 +265,24 @@ func desiredSpec(profile *Profile) courierv1alpha1.LaneProfileSpec {
 		// and the reconciler never churns on absence.
 		Skills: profile.Skills,
 	}
+}
+
+// desiredAnnotations returns the annotations the bootstrap reconciler should
+// manage for this profile (#987). When Suspended is nil, the returned map is
+// empty and the reconciler leaves the annotation to operators. When Suspended
+// is true, the suspend annotation is set to "true". When Suspended is false,
+// the annotation is removed (not set to "false") to match the Suspended()
+// method's semantics.
+func desiredAnnotations(profile *Profile) map[string]string {
+	if profile.Suspended == nil {
+		return nil
+	}
+	if *profile.Suspended {
+		return map[string]string{courierv1alpha1.SuspendAnnotation: "true"}
+	}
+	// false means "remove the annotation", represented by an empty map;
+	// the caller merges this by deleting the key if present.
+	return map[string]string{}
 }
 
 // logCollision records that name is in the unmanaged-collision state. The

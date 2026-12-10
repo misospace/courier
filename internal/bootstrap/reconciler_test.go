@@ -623,6 +623,173 @@ func TestReconcileAllCarriesSkillsOntoSpec(t *testing.T) {
 	}
 }
 
+func TestReconcileAllCreatesProfileWithSuspendedTrue(t *testing.T) {
+	kubeClient := newBootstrapClient(t)
+	suspended := true
+	provider := &staticProvider{profiles: []Profile{{
+		Name:      "local",
+		Roles:     map[string]string{"coordinator": "claude-sonnet-4-5"},
+		Suspended: &suspended,
+	}}}
+	r := &Reconciler{Client: kubeClient, Namespace: "courier", Provider: provider}
+	if err := r.ReconcileAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got courierv1alpha1.LaneProfile
+	if err := kubeClient.Get(context.Background(), client.ObjectKey{Namespace: "courier", Name: "local"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Annotations[courierv1alpha1.SuspendAnnotation] != "true" {
+		t.Fatalf("suspend annotation = %q, want %q", got.Annotations[courierv1alpha1.SuspendAnnotation], "true")
+	}
+	if !got.Suspended() {
+		t.Fatal("Suspended() = false, want true")
+	}
+}
+
+func TestReconcileAllCreatesProfileWithSuspendedFalse(t *testing.T) {
+	kubeClient := newBootstrapClient(t)
+	notSuspended := false
+	provider := &staticProvider{profiles: []Profile{{
+		Name:      "local",
+		Roles:     map[string]string{"coordinator": "claude-sonnet-4-5"},
+		Suspended: &notSuspended,
+	}}}
+	r := &Reconciler{Client: kubeClient, Namespace: "courier", Provider: provider}
+	if err := r.ReconcileAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got courierv1alpha1.LaneProfile
+	if err := kubeClient.Get(context.Background(), client.ObjectKey{Namespace: "courier", Name: "local"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := got.Annotations[courierv1alpha1.SuspendAnnotation]; exists {
+		t.Fatalf("suspend annotation should not exist when suspended=false, got %q", got.Annotations[courierv1alpha1.SuspendAnnotation])
+	}
+	if got.Suspended() {
+		t.Fatal("Suspended() = true, want false")
+	}
+}
+
+func TestReconcileAllCreatesProfileWithSuspendedOmitted(t *testing.T) {
+	kubeClient := newBootstrapClient(t)
+	provider := &staticProvider{profiles: []Profile{{
+		Name:  "local",
+		Roles: map[string]string{"coordinator": "claude-sonnet-4-5"},
+	}}}
+	r := &Reconciler{Client: kubeClient, Namespace: "courier", Provider: provider}
+	if err := r.ReconcileAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got courierv1alpha1.LaneProfile
+	if err := kubeClient.Get(context.Background(), client.ObjectKey{Namespace: "courier", Name: "local"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := got.Annotations[courierv1alpha1.SuspendAnnotation]; exists {
+		t.Fatalf("suspend annotation should not exist when suspended is omitted, got %q", got.Annotations[courierv1alpha1.SuspendAnnotation])
+	}
+}
+
+func TestReconcileAllUpdatesSuspendedFromFalseToTrue(t *testing.T) {
+	existing := &courierv1alpha1.LaneProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "courier",
+			Name:      "local",
+			Labels:    map[string]string{OwnerLabelKey: OwnerLabelValue},
+		},
+		Spec: courierv1alpha1.LaneProfileSpec{
+			Concurrency: 1,
+			Roles:       map[string]string{"coordinator": "claude-sonnet-4-5"},
+		},
+	}
+	kubeClient := newBootstrapClient(t, existing)
+	suspended := true
+	provider := &staticProvider{profiles: []Profile{{
+		Name:      "local",
+		Roles:     map[string]string{"coordinator": "claude-sonnet-4-5"},
+		Suspended: &suspended,
+	}}}
+	r := &Reconciler{Client: kubeClient, Namespace: "courier", Provider: provider}
+	if err := r.ReconcileAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got courierv1alpha1.LaneProfile
+	if err := kubeClient.Get(context.Background(), client.ObjectKey{Namespace: "courier", Name: "local"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Annotations[courierv1alpha1.SuspendAnnotation] != "true" {
+		t.Fatalf("suspend annotation = %q, want %q after update", got.Annotations[courierv1alpha1.SuspendAnnotation], "true")
+	}
+}
+
+func TestReconcileAllUpdatesSuspendedFromTrueToFalse(t *testing.T) {
+	existing := &courierv1alpha1.LaneProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "courier",
+			Name:      "local",
+			Labels:    map[string]string{OwnerLabelKey: OwnerLabelValue},
+			Annotations: map[string]string{
+				courierv1alpha1.SuspendAnnotation: "true",
+			},
+		},
+		Spec: courierv1alpha1.LaneProfileSpec{
+			Concurrency: 1,
+			Roles:       map[string]string{"coordinator": "claude-sonnet-4-5"},
+		},
+	}
+	kubeClient := newBootstrapClient(t, existing)
+	notSuspended := false
+	provider := &staticProvider{profiles: []Profile{{
+		Name:      "local",
+		Roles:     map[string]string{"coordinator": "claude-sonnet-4-5"},
+		Suspended: &notSuspended,
+	}}}
+	r := &Reconciler{Client: kubeClient, Namespace: "courier", Provider: provider}
+	if err := r.ReconcileAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got courierv1alpha1.LaneProfile
+	if err := kubeClient.Get(context.Background(), client.ObjectKey{Namespace: "courier", Name: "local"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := got.Annotations[courierv1alpha1.SuspendAnnotation]; exists {
+		t.Fatalf("suspend annotation should be removed when suspended=false, got %q", got.Annotations[courierv1alpha1.SuspendAnnotation])
+	}
+}
+
+func TestReconcileAllPreservesOperatorAnnotationWhenSuspendedOmitted(t *testing.T) {
+	existing := &courierv1alpha1.LaneProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "courier",
+			Name:      "local",
+			Labels:    map[string]string{OwnerLabelKey: OwnerLabelValue},
+			Annotations: map[string]string{
+				courierv1alpha1.SuspendAnnotation: "true",
+			},
+		},
+		Spec: courierv1alpha1.LaneProfileSpec{
+			Concurrency: 1,
+			Roles:       map[string]string{"coordinator": "claude-sonnet-4-5"},
+		},
+	}
+	kubeClient := newBootstrapClient(t, existing)
+	provider := &staticProvider{profiles: []Profile{{
+		Name:  "local",
+		Roles: map[string]string{"coordinator": "claude-sonnet-4-5"},
+	}}}
+	r := &Reconciler{Client: kubeClient, Namespace: "courier", Provider: provider}
+	if err := r.ReconcileAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got courierv1alpha1.LaneProfile
+	if err := kubeClient.Get(context.Background(), client.ObjectKey{Namespace: "courier", Name: "local"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Annotations[courierv1alpha1.SuspendAnnotation] != "true" {
+		t.Fatalf("suspend annotation = %q, want %q preserved from operator", got.Annotations[courierv1alpha1.SuspendAnnotation], "true")
+	}
+}
+
 type staticProvider struct {
 	profiles []Profile
 	err      error
