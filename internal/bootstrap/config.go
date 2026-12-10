@@ -72,6 +72,11 @@ type Profile struct {
 	// deployment's skill registry at admission and pinned per run; a
 	// registered bundle shadows a repository-local skill sharing its name.
 	Skills []string `json:"skills,omitempty"`
+	// Suspended declares whether the bootstrap reconciler manages the lane's
+	// suspend annotation (#987). nil means "not declared": the reconciler
+	// leaves the annotation to operators. true/false explicitly manage the
+	// annotation: true sets it to "true", false removes it.
+	Suspended *bool `json:"suspended,omitempty"`
 }
 
 // Parse reads a bootstrap config document: a top-level profiles list of

@@ -88,11 +88,11 @@ labelSource:
 #    resources, so lanes can never race the CRD during install. Entries carry
 #    the full portable spec: optional runtimeImage, concurrency, required
 #    roles (role name -> model), multi-line framing, and the optional
-#    capacityGroup, context, resources, and ciRepair fields documented in
-#    BOOTSTRAP.md. No secrets belong on this surface. A values change updates
-#    the ConfigMap and the pod template's configMaps checksum, so a normal
-#    helm upgrade rolls the manager without an external reloader. An explicit
-#    --bootstrap-lane-profiles-file arg under
+#    capacityGroup, context, resources, ciRepair, and suspended fields
+#    documented in BOOTSTRAP.md. No secrets belong on this surface. A values
+#    change updates the ConfigMap and the pod template's configMaps checksum,
+#    so a normal helm upgrade rolls the manager without an external reloader.
+#    An explicit --bootstrap-lane-profiles-file arg under
 #    controllers.main.containers.main.args takes precedence and disables this
 #    transport. Separately applied (user-managed) LaneProfile CRs remain
 #    supported and are never touched by either mechanism.
@@ -107,6 +107,10 @@ laneProfiles: {}
   #   # reasoning only survives their own protocol (#716). The choice is
   #   # explicit per lane and never inferred from a model name.
   #   transport: openai
+  #   # Declarative lane suspension (#987). true sets the suspend annotation
+  #   # and pauses new work; false removes it; omitting the field leaves the
+  #   # annotation to operators. Runs already admitted finish normally.
+  #   suspended: false
   #   framing: |
   #     keep parallelism modest and leave the pull request ready for review
   # -- Deployment-approved skill bundles registered at manager startup.
@@ -374,6 +378,44 @@ serviceMonitor:
   interval: 30s
   scrapeTimeout: 10s
   labels: []
+
+# -- Optional Grafana dashboard ConfigMap (#1010). Disabled by default: nothing
+#    renders and no Grafana CRD is required. When enabled the chart renders the
+#    canonical observability/dashboards/courier-overview.json verbatim from the
+#    packaged chart file into a release-named ConfigMap (`<release>-grafana-
+#    dashboards`, key `courier-overview.json`). The dashboard binds its data
+#    source through its own `${DS_PROMETHEUS}` template variable, so no
+#    datasource name is hardcoded here. A Grafana sidecar discovers the ConfigMap
+#    with a label (add `labels: {grafana_dashboard: "1"}`); a Grafana Operator
+#    GrafanaDashboard references the same ConfigMap with `configMapRef` and owns
+#    its own selector/datasource. Neither is required for the ConfigMap to
+#    install. `labels` and `annotations` are plain key/value maps merged onto the
+#    common-library labels. See observability/README.md.
+grafanaDashboards:
+  enabled: false
+  labels: {}
+  annotations: {}
+
+# -- Optional namespaced PrometheusRule (#1010). Disabled by default: nothing
+#    renders. When enabled the chart renders the canonical
+#    observability/rules/courier-alerts.yml verbatim from the packaged chart
+#    file into a release-named PrometheusRule (`<release>-prometheus-rules`),
+#    preserving every expression, threshold and severity. The only rewrite is
+#    CourierControllerDown (A8): its canonical `up{job=~".*courier.*"}` matches
+#    by job label, which is not release-unique, so the chart scopes it to this
+#    release's metrics Service (`service: <release>-metrics`, `namespace:` the
+#    release namespace — the labels Prometheus stamps on every scrape target).
+#    `scrapeService` overrides that Service name when you scrape Courier
+#    through your own Service; `controllerDownMatcher` replaces the whole
+#    `up{...}` matcher. Enable serviceMonitor to have the chart render the
+#    scraped Service, or point scrapeService at an existing one. Independent of
+#    serviceMonitor: each installs on its own. See observability/README.md.
+prometheusRule:
+  enabled: false
+  scrapeService: ""
+  controllerDownMatcher: ""
+  labels: {}
+  annotations: {}
 
 evidence:
   # -- Failure-evidence intake (#115). Disabled by default. When enabled the

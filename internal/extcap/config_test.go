@@ -3,6 +3,7 @@ package extcap
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const minimalChecks = `
@@ -26,8 +27,8 @@ func TestParseChecksAppliesDefaults(t *testing.T) {
 	if *got.BlockAtPercent != DefaultBlockAtPercent || *got.ResumeAtPercent != DefaultResumeAtPercent {
 		t.Fatalf("thresholds = %v/%v, want %v/%v", got.BlockAtPercent, got.ResumeAtPercent, DefaultBlockAtPercent, DefaultResumeAtPercent)
 	}
-	if got.PollIntervalSeconds != 60 || got.TimeoutSeconds != 10 {
-		t.Fatalf("interval/timeout = %d/%d, want 60/10", got.PollIntervalSeconds, got.TimeoutSeconds)
+	if *got.PollIntervalSeconds != 60 || *got.TimeoutSeconds != 10 {
+		t.Fatalf("interval/timeout = %d/%d, want 60/10", *got.PollIntervalSeconds, *got.TimeoutSeconds)
 	}
 	if got.BaseURL != miniMaxDefaultBaseURL {
 		t.Fatalf("BaseURL = %q, want %q", got.BaseURL, miniMaxDefaultBaseURL)
@@ -64,6 +65,43 @@ func TestParseChecksPercentExplicitValues(t *testing.T) {
 			}
 			if *checks[0].BlockAtPercent != DefaultBlockAtPercent || *checks[0].ResumeAtPercent != DefaultResumeAtPercent {
 				t.Fatalf("thresholds = %v/%v, want defaults", *checks[0].BlockAtPercent, *checks[0].ResumeAtPercent)
+			}
+		})
+	}
+}
+
+func TestParseChecksSecondsExplicitValues(t *testing.T) {
+	const base = `checks:
+  - capacityID: minimax-pool
+    provider: minimax
+    modelName: general
+    credentialSecretName: courier-minimax
+    credentialSecretKey: token
+`
+	for _, tc := range []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"interval zero rejected", "    pollIntervalSeconds: 0\n", "pollIntervalSeconds"},
+		{"interval negative rejected", "    pollIntervalSeconds: -5\n", "pollIntervalSeconds"},
+		{"timeout zero rejected", "    timeoutSeconds: 0\n", "timeoutSeconds"},
+		{"timeout negative rejected", "    timeoutSeconds: -5\n", "timeoutSeconds"},
+		{"explicit null takes default", "    pollIntervalSeconds: null\n    timeoutSeconds: null\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checks, err := ParseChecks([]byte(base + tc.extra))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseChecks error = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseChecks: %v", err)
+			}
+			if *checks[0].PollIntervalSeconds != int(DefaultPollInterval/time.Second) || *checks[0].TimeoutSeconds != int(DefaultTimeout/time.Second) {
+				t.Fatalf("interval/timeout = %v/%v, want defaults", *checks[0].PollIntervalSeconds, *checks[0].TimeoutSeconds)
 			}
 		})
 	}
@@ -162,13 +200,16 @@ func TestValidateCheck(t *testing.T) {
 		{"percent negative", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(-1), percent(60) }), "blockAtPercent"},
 		{"block explicit zero rejected", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(0), percent(60) }), "blockAtPercent"},
 		{"resume explicit zero rejected", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(30), percent(0) }), "resumeAtPercent"},
-		{"interval too small", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = 4 }), "pollIntervalSeconds"},
-		{"interval too large", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = 3601 }), "pollIntervalSeconds"},
-		{"timeout too small", mutate(func(c *CheckConfig) { c.TimeoutSeconds = -1 }), "timeoutSeconds"},
-		{"timeout too large", mutate(func(c *CheckConfig) { c.TimeoutSeconds = 121 }), "timeoutSeconds"},
+		{"interval too small", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(4) }), "pollIntervalSeconds"},
+		{"interval too large", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(3601) }), "pollIntervalSeconds"},
+		{"interval explicit zero rejected", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(0) }), "pollIntervalSeconds"},
+		{"interval negative rejected", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(-1) }), "pollIntervalSeconds"},
+		{"timeout too small", mutate(func(c *CheckConfig) { c.TimeoutSeconds = seconds(-1) }), "timeoutSeconds"},
+		{"timeout too large", mutate(func(c *CheckConfig) { c.TimeoutSeconds = seconds(121) }), "timeoutSeconds"},
+		{"timeout explicit zero rejected", mutate(func(c *CheckConfig) { c.TimeoutSeconds = seconds(0) }), "timeoutSeconds"},
 		{"freshness below floor", mutate(func(c *CheckConfig) { c.MaxAgeSeconds = 4 }), "maxAgeSeconds"},
 		{"freshness above cap", mutate(func(c *CheckConfig) { c.MaxAgeSeconds = 86401 }), "maxAgeSeconds"},
-		{"freshness below poll interval", mutate(func(c *CheckConfig) { c.PollIntervalSeconds, c.MaxAgeSeconds = 120, 60 }), "must cover at least one poll interval"},
+		{"freshness below poll interval", mutate(func(c *CheckConfig) { c.PollIntervalSeconds, c.MaxAgeSeconds = seconds(120), 60 }), "must cover at least one poll interval"},
 		{"missing secret name", mutate(func(c *CheckConfig) { c.CredentialSecretName = "" }), "credentialSecretName is required"},
 		{"invalid secret name", mutate(func(c *CheckConfig) { c.CredentialSecretName = "Bad Name" }), "DNS-1123 subdomain"},
 		{"missing secret key", mutate(func(c *CheckConfig) { c.CredentialSecretKey = "" }), "credentialSecretKey is required"},

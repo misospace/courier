@@ -31,6 +31,7 @@ var _ controller.WorldObserver = Observer{}
 var _ controller.ExistingPRHeadResolver = Observer{}
 var _ controller.PullRequestReader = Observer{}
 var _ controller.ReviewHandoffResolver = Observer{}
+var _ controller.PRFeedbackResolver = Observer{}
 
 // registrationFor returns the registration selected for a repository, or nil
 // when no registry is loaded and the observer's own destination is authoritative.
@@ -276,6 +277,67 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 		return "", false, fmt.Errorf("GitHub observer: reviewer handoff body failed validation: %w", err)
 	}
 	return raw, found, nil
+}
+
+// PRFeedback reads the review state of one pull request through the configured
+// forge capability of the registration serving its base repository — never a
+// forge-specific CLI — and classifies the queued review feedback for headSHA.
+// The reading draws on the review listing, the conversation comments, and the
+// inline review comments, so newly actionable feedback that carries no review
+// decision (a fresh inline or conversation comment) is seen and cannot be
+// suppressed as resolved. Every listing must be complete and the head current
+// to decide: a listing that hit its page cap, or a pull request head that no
+// longer equals the observed head, is an error, so the caller fails closed
+// rather than certifying stale or partial evidence. Any other error — invalid
+// input, an unsupported capability, or a failed read — likewise means the
+// evidence is incomplete.
+func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string) (controller.PRFeedbackEvidence, error) {
+	if strings.TrimSpace(repo) == "" {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty repository")
+	}
+	if number <= 0 {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: invalid pull request number %d", number)
+	}
+	if strings.TrimSpace(headSHA) == "" {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty head")
+	}
+	provider, err := o.ProviderForRepository(repo)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	ref := forge.PullRequestRef{Repo: repo, Number: number}
+	reviews, complete, err := provider.ListReviewsComplete(ctx, ref)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	if !complete {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: review listing for %s#%d hit the %d-page cap; reviews beyond it were never seen", repo, number, conversationListPageCap)
+	}
+	issueComments, issueComplete, err := provider.ListCommentsComplete(ctx, ref)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	if !issueComplete {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: conversation-comment listing for %s#%d hit the %d-page cap; comments beyond it were never seen", repo, number, conversationListPageCap)
+	}
+	reviewComments, reviewComplete, err := provider.ListReviewCommentsComplete(ctx, ref)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	if !reviewComplete {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: inline-comment listing for %s#%d hit the %d-page cap; comments beyond it were never seen", repo, number, conversationListPageCap)
+	}
+	// Head currency is read last so a commit arriving during any listing above moves the head and fails this check closed.
+	pull, err := provider.ReadPullRequest(ctx, ref)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	current := strings.TrimSpace(pull.HeadSHA)
+	if current == "" || !strings.EqualFold(current, headSHA) {
+		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: pull request %s#%d head moved from %s; the review reading is not current", repo, number, headSHA)
+	}
+	verdict, evidence := controller.ClassifyPRFeedback(reviews, issueComments, reviewComments, headSHA)
+	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
 }
 
 func splitRepository(repository string) (string, string, error) {
