@@ -4306,6 +4306,55 @@ func TestChartRendersConsoleContributeForm(t *testing.T) {
 		t.Fatal("bare single-dash contribution URL with a values token did not render the canonical token-file flag")
 	}
 
+	// The half pair fails in both directions: a raw token-file with no URL
+	// anywhere fails the pair guard exactly as a URL without a token does.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file=/etc/courier/console/contribute-token",
+	)...)
+	if err == nil || !strings.Contains(out, "must be set together") {
+		t.Fatalf("raw token-file without URL render error = %v, want effective-pair message:\n%s", err, out)
+	}
+
+	// Go's last-wins parser leaves the final occurrence as the effective value,
+	// so a trailing empty token-file is what courier-console parses: it does not
+	// count as a token, the pair stays half, and the render fails — a values
+	// tokenSecret does not mask the explicit empty final value.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-url=http://operator-override",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-token-file=/etc/courier/console/contribute-token",
+		"--set-string", "controllers.console.containers.console.args[2]=--contribute-token-file=",
+	)...)
+	if err == nil || !strings.Contains(out, "must be set together") {
+		t.Fatalf("last-wins empty token-file render error = %v, want effective-pair message:\n%s", err, out)
+	}
+
+	// The values-derived flags ride behind the raw args, so a positional
+	// argument or -- in the raw args leaves an injected flag past where Go
+	// stops parsing: the render fails instead of shipping a console the binary
+	// would run as a half pair.
+	for _, boundary := range []string{"operator-positional", "--"} {
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+			"--set-string", "controllers.console.containers.console.args[0]=-contribute-url=http://example",
+			"--set-string", "controllers.console.containers.console.args[1]="+boundary,
+		)...)
+		if err == nil || !strings.Contains(out, "cannot reach courier-console") || !strings.Contains(out, "operatorConsole.contribute.tokenSecret") {
+			t.Fatalf("raw URL before %q with values token render error = %v, want reachability message:\n%s", boundary, err, out)
+		}
+	}
+
+	// The same boundary guards the values-derived URL itself: behind a
+	// positional argument neither injected flag is reachable.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contribute.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+		"--set-string", "controllers.console.containers.console.args[0]=operator-positional",
+	)...)
+	if err == nil || !strings.Contains(out, "cannot reach courier-console") || !strings.Contains(out, "operatorConsole.contribute.url") {
+		t.Fatalf("values pair behind a positional argument render error = %v, want reachability message:\n%s", err, out)
+	}
+
 	// A values override that omits the contribute block entirely must render
 	// a contribution-free console, not an opaque template error.
 	plain := runHelm(t, chartDir, operatorConsoleRenderArgs()...)

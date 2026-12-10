@@ -865,7 +865,9 @@ the pair guard below rather than an opaque template error. */}}
 {{- if hasKey $consoleArgScan "contribute-url" }}{{- $hasConsoleContributeURL = true }}{{- $effectiveContributeURL = get $consoleArgScan "contribute-url" }}{{- end }}
 {{- if hasKey $consoleArgScan "contribute-token-file" }}
 {{- $hasConsoleContributeTokenFile = true }}
-{{- $effectiveContributeToken = true }}
+{{- /* a raw token-file flag suppresses the values-derived append, so its
+last-wins parsed value — empty included — is the effective one */}}
+{{- $effectiveContributeToken = not (empty (get $consoleArgScan "contribute-token-file")) }}
 {{- end }}
 {{- $contributeStatusTokenPath := "/etc/courier/console/contribute-status-token" }}
 {{- /* The values-derived status flags are appended after the raw args, so
@@ -887,6 +889,22 @@ the pair guard below rather than an opaque template error. */}}
 {{- end }}
 {{- if and $consoleContributeStatusValues.tokenSecret (not (hasKey $renderedStatusScan "contribute-status-token-file")) }}
 {{- fail "operatorConsole.contributeStatus.tokenSecret cannot reach courier-console: the injected --contribute-status-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
+{{- end }}
+{{- end }}
+{{- /* The values-derived POST pair flags take the same appended-after-raw-args
+  path, so the same final-argv reachability scan guards them: a positional
+  argument or -- leaves them where Go stops parsing. */}}
+{{- $pendingContributeArgs := list }}
+{{- if and $consoleContributeValues.url (not $hasConsoleContributeURL) }}{{- $pendingContributeArgs = append $pendingContributeArgs (printf "--contribute-url=%s" $consoleContributeValues.url) }}{{- end }}
+{{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $pendingContributeArgs = append $pendingContributeArgs "--contribute-token-file=/etc/courier/console/contribute-token" }}{{- end }}
+{{- if $pendingContributeArgs }}
+{{- $renderedContributeScan := dict }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" (concat $consoleArgs $pendingContributeArgs) "watch" (list "contribute-url" "contribute-token-file") "out" $renderedContributeScan) }}
+{{- if and $consoleContributeValues.url (not (hasKey $renderedContributeScan "contribute-url")) }}
+{{- fail "operatorConsole.contribute.url cannot reach courier-console: the injected --contribute-url rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
+{{- end }}
+{{- if and $consoleContributeValues.tokenSecret (not (hasKey $renderedContributeScan "contribute-token-file")) }}
+{{- fail "operatorConsole.contribute.tokenSecret cannot reach courier-console: the injected --contribute-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
 {{- end }}
 {{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") }}
