@@ -3707,6 +3707,205 @@ func TestChartOperatorConsoleHeaderToTokenArgsOverride(t *testing.T) {
 	}
 }
 
+// TestChartOperatorConsoleSingleDashRawArgOverrides covers the single-dash
+// spellings Go's flag parser accepts for every raw console flag the enabled
+// path resolves: auth-mode, trusted-header, session-key-file,
+// operator-tokens-file, backend-url, forge-base-url, readapi-token-file,
+// bind, and cookie-secure. A -flag, -flag=value, or bare -flag that consumes
+// the next argument must drive the mode guards, injection suppression, and
+// Secret mounts exactly as the --flag spellings do, mirroring the single-dash
+// cases the contribute pairs earned in #968 and #969.
+func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	peers := []string{"--set-json", `operatorConsole.auth.headerAllowedPeers=[{"podSelector":{"app.kubernetes.io/name":"oauth2-proxy"}}]`}
+
+	// A single-dash -auth-mode=header override on a values token-mode console
+	// renders the header console: no session-key or operator-tokens flags or
+	// Secret mounts, no injected --auth-mode= or --trusted-header= because
+	// the raw args already carry both, and the header-ingress NetworkPolicy
+	// the effective mode requires.
+	headerForced := runHelm(t, chartDir, operatorConsoleRenderArgs(append([]string{
+		"--set-string", "controllers.console.containers.console.args[0]=-auth-mode=header",
+		"--set-string", "controllers.console.containers.console.args[1]=-trusted-header=X-Lab-User",
+	}, peers...)...)...)
+	for _, unwanted := range []string{
+		"--auth-mode=",
+		"--trusted-header=",
+		"--session-key-file",
+		"--operator-tokens-file",
+		"secretName: courier-console-session",
+		"secretName: courier-console-tokens",
+	} {
+		if strings.Contains(headerForced, unwanted) {
+			t.Fatalf("single-dash header-override console unexpectedly contains %q:\n%s", unwanted, headerForced)
+		}
+	}
+	if !strings.Contains(headerForced, "name: courier-console-header-ingress") {
+		t.Fatalf("single-dash header-override console rendered no header-ingress boundary:\n%s", headerForced)
+	}
+
+	// The boundary follows the single-dash mode: without peers the same
+	// override fails the render, even though operatorConsole.auth.mode in
+	// values still says token.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=-auth-mode=header",
+		"--set-string", "controllers.console.containers.console.args[1]=-trusted-header=X-Lab-User",
+	)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.auth.headerAllowedPeers") {
+		t.Fatalf("single-dash header override without peers render error = %v, want the headerAllowedPeers guard:\n%s", err, out)
+	}
+
+	// A bare -auth-mode consumes the next argument as its value, so the two
+	// argument spelling runs the same header console the = spelling does.
+	bareHeader := runHelm(t, chartDir, operatorConsoleRenderArgs(append([]string{
+		"--set-string", "controllers.console.containers.console.args[0]=-auth-mode",
+		"--set-string", "controllers.console.containers.console.args[1]=header",
+		"--set-string", "controllers.console.containers.console.args[2]=-trusted-header=X-Lab-User",
+	}, peers...)...)...)
+	if strings.Contains(bareHeader, "--session-key-file") || !strings.Contains(bareHeader, "name: courier-console-header-ingress") {
+		t.Fatalf("bare single-dash -auth-mode did not render the header console:\n%s", bareHeader)
+	}
+
+	// Last occurrence wins across spellings: a single-dash -auth-mode=token
+	// behind a double-dash --auth-mode=header override runs the token
+	// console, so the chart mounts the token Secrets and renders no policy.
+	lastWins := runHelm(t, chartDir, operatorConsoleHeaderRenderArgs(
+		"--set", "operatorConsole.auth.sessionKeySecret=courier-console-session",
+		"--set", "operatorConsole.auth.operatorTokensSecret=courier-console-tokens",
+		"--set-string", "controllers.console.containers.console.args[0]=--auth-mode=header",
+		"--set-string", "controllers.console.containers.console.args[1]=-auth-mode=token",
+	)...)
+	for _, want := range []string{
+		"--session-key-file=/etc/courier/console/session-key",
+		"--operator-tokens-file=/etc/courier/console/tokens",
+		"secretName: courier-console-session",
+	} {
+		if !strings.Contains(lastWins, want) {
+			t.Fatalf("single-dash last-wins token override is missing %q:\n%s", want, lastWins)
+		}
+	}
+	if strings.Contains(lastWins, "kind: NetworkPolicy") {
+		t.Fatalf("single-dash last-wins token override still rendered the header boundary:\n%s", lastWins)
+	}
+
+	// A bare -auth-mode consumes the next argument whatever it looks like,
+	// so a following dash-prefixed flag becomes its value and the mode is
+	// the invalid string the binary would exit on: fail the render.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=-auth-mode",
+		"--set-string", "controllers.console.containers.console.args[1]=-trusted-header=X-Lab-User",
+	)...)
+	if err == nil || !strings.Contains(out, "must be token or header") {
+		t.Fatalf("bare -auth-mode swallowing a dash-prefixed flag render error = %v, want the mode guard:\n%s", err, out)
+	}
+
+	// The blocking configuration: values header mode without a
+	// trustedHeader, the header supplied only by a single-dash raw arg. The
+	// binary runs this configuration, so the render must succeed and let the
+	// raw arg carry the header instead of injecting one.
+	rawHeaderOnly := runHelm(t, chartDir, append([]string{
+		"template", "courier", ".",
+		"--set", "operatorConsole.enabled=true",
+		"--set", "operatorConsole.auth.mode=header",
+		"--set-string", "controllers.console.containers.console.args[0]=-trusted-header=X-Proxy-User",
+	}, peers...)...)
+	if strings.Contains(rawHeaderOnly, "--trusted-header=") || strings.Contains(rawHeaderOnly, "--session-key-file") {
+		t.Fatalf("single-dash trusted-header override did not clear the header-mode guard:\n%s", rawHeaderOnly)
+	}
+	if !strings.Contains(rawHeaderOnly, "-trusted-header=X-Proxy-User") || !strings.Contains(rawHeaderOnly, "name: courier-console-header-ingress") {
+		t.Fatalf("single-dash trusted-header override dropped the raw arg or the boundary:\n%s", rawHeaderOnly)
+	}
+
+	// A single-dash session-key-file or operator-tokens-file suppresses the
+	// values-derived flag while the mode's Secret mounts stay: the binary
+	// reads the operator's paths, and the chart no longer appends a flag
+	// that would win over them.
+	customFiles := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=-session-key-file=/custom/session-key",
+		"--set-string", "controllers.console.containers.console.args[1]=-operator-tokens-file=/custom/tokens",
+	)...)
+	customDeployment := findDocument(t, customFiles, "kind: Deployment", "name: courier-console")
+	for _, unwanted := range []string{
+		"--session-key-file=/etc/courier/console/session-key",
+		"--operator-tokens-file=/etc/courier/console/tokens",
+	} {
+		if strings.Contains(customDeployment, unwanted) {
+			t.Fatalf("single-dash file override did not suppress %q:\n%s", unwanted, customDeployment)
+		}
+	}
+	for _, want := range []string{
+		"-session-key-file=/custom/session-key",
+		"-operator-tokens-file=/custom/tokens",
+		"secretName: courier-console-session",
+	} {
+		if !strings.Contains(customDeployment, want) {
+			t.Fatalf("single-dash file override is missing %q:\n%s", want, customDeployment)
+		}
+	}
+
+	// Single-dash backend and forge URL overrides beat the values-derived
+	// flags instead of being shadowed by appended chart flags.
+	urlsOverridden := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.backendURL=http://courier-main.ns.svc",
+		"--set", "operatorConsole.forgeURL=http://forge.internal",
+		"--set-string", "controllers.console.containers.console.args[0]=-backend-url=http://raw-backend",
+		"--set-string", "controllers.console.containers.console.args[1]=-forge-base-url=http://raw-forge",
+	)...)
+	urlsDeployment := findDocument(t, urlsOverridden, "kind: Deployment", "name: courier-console")
+	if strings.Contains(urlsDeployment, "--backend-url=http://courier-main.ns.svc") || strings.Contains(urlsDeployment, "--forge-base-url=http://forge.internal") {
+		t.Fatalf("single-dash URL overrides did not suppress the values-derived flags:\n%s", urlsDeployment)
+	}
+	if !strings.Contains(urlsDeployment, "-backend-url=http://raw-backend") || !strings.Contains(urlsDeployment, "-forge-base-url=http://raw-forge") {
+		t.Fatalf("single-dash URL overrides are missing from the console args:\n%s", urlsDeployment)
+	}
+
+	// A single-dash readapi token file suppresses the values-derived flag
+	// the readAPITokenSecret injection would have added.
+	readAPI := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
+		"--set-string", "controllers.console.containers.console.args[0]=-readapi-token-file=/custom/readapi-token",
+	)...)
+	readAPIDeployment := findDocument(t, readAPI, "kind: Deployment", "name: courier-console")
+	if strings.Contains(readAPIDeployment, "--readapi-token-file=/etc/courier/console/readapi-token") {
+		t.Fatalf("single-dash readapi token file did not suppress the values-derived flag:\n%s", readAPIDeployment)
+	}
+	if !strings.Contains(readAPIDeployment, "-readapi-token-file=/custom/readapi-token") {
+		t.Fatalf("single-dash readapi token file is missing from the console args:\n%s", readAPIDeployment)
+	}
+
+	// A single-dash bind suppresses the port-derived flag: the binary binds
+	// the operator's address, not the appended default.
+	bindOverride := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=-bind=:9999",
+	)...)
+	if strings.Contains(bindOverride, "--bind=:8084") || !strings.Contains(bindOverride, "-bind=:9999") {
+		t.Fatalf("single-dash bind override did not suppress the port-derived flag:\n%s", bindOverride)
+	}
+
+	// cookie-secure is a boolean: a bare -cookie-secure records a value and
+	// consumes nothing, so it suppresses the derived --cookie-secure= flag
+	// without swallowing the next flag, and the = spelling suppresses too.
+	for _, cookieArg := range []string{"-cookie-secure", "-cookie-secure=false"} {
+		cookieSet := runHelm(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+cookieArg,
+			"--set-string", "controllers.console.containers.console.args[1]=-bind=:9999",
+		)...)
+		if strings.Contains(cookieSet, "--cookie-secure") {
+			t.Fatalf("raw %q did not suppress the derived --cookie-secure flag:\n%s", cookieArg, cookieSet)
+		}
+		if strings.Contains(cookieSet, "--bind=:8084") {
+			t.Fatalf("bare boolean %q swallowed the next flag:\n%s", cookieArg, cookieSet)
+		}
+	}
+}
+
 // TestChartOperatorConsoleRejectsIncompleteConfiguration covers the
 // render-time guards: an enabled console without the required secret
 // references for its chosen auth mode fails the render naming the missing
