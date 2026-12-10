@@ -26,7 +26,7 @@ wire, not the network position.
 {{- $operatorConsole := .Values.operatorConsole }}
 {{- /* The boundary follows the mode the binary will actually run, not only
 operatorConsole.auth.mode: a raw --auth-mode/--trusted-header override in
-controllers.console args wins (the hasPrefix guards in common.yaml.tpl skip
+controllers.console args wins (the courier.scanGoFlags scan in common.yaml.tpl skips
 the matching injected flag), and controllers.console.enabled without an
 operatorConsole block still starts console pods. The effective mode drives
 the guards and the policy. cookieSecure is type-checked here with the same
@@ -46,10 +46,17 @@ without the check whichever template fails first. */}}
 {{- $namedContainer := index $containers "console" }}
 {{- if $namedContainer }}{{- $rawArgs = default (list) (index $namedContainer "args") }}{{- end }}
 {{- end }}
-{{- range $arg := $rawArgs }}
-{{- if hasPrefix "--auth-mode=" $arg }}{{- $effectiveMode = trimPrefix "--auth-mode=" $arg }}{{- end }}
-{{- if hasPrefix "--trusted-header=" $arg }}{{- $effectiveTrustedHeader = trimPrefix "--trusted-header=" $arg }}{{- end }}
-{{- end }}
+{{- /* Resolve the raw overrides with courier.scanGoFlags, the model
+  common.yaml.tpl uses, so a two-token --auth-mode header override reaches the
+  peers guards below: a header-mode console must never render without its
+  proxy-only boundary. These registries mirror common.yaml.tpl's and are pinned
+  to the binary by TestGoFlagRegistriesMatchBinaries. */ -}}
+{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
+{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
+{{- $modeScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $rawArgs "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" (list "auth-mode" "trusted-header") "out" $modeScan) }}
+{{- if hasKey $modeScan "auth-mode" }}{{- $effectiveMode = get $modeScan "auth-mode" }}{{- end }}
+{{- if hasKey $modeScan "trusted-header" }}{{- $effectiveTrustedHeader = get $modeScan "trusted-header" }}{{- end }}
 {{- $consoleControllerEnabled := false }}
 {{- $enabledRaw := index $consoleController "enabled" }}
 {{- if eq (toString $enabledRaw) "true" }}{{- $consoleControllerEnabled = true }}{{- end }}

@@ -182,6 +182,16 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 	if got := templateStringList(t, template, "consoleKnownFlags"); !sameStringSet(got, consoleKnown) {
 		t.Fatalf("$consoleKnownFlags = %v, want every flag cmd/courier-console/main.go registers %v", got, sortedKeys(consoleKnown))
 	}
+	// console-networkpolicy.yaml.tpl carries its own copy of the console
+	// registries (Helm variables are file-scoped); pin that copy to the binary
+	// too so a header-mode override can never drift past the boundary policy.
+	consoleNetPol := mustReadChartFile(t, "templates/console-networkpolicy.yaml.tpl")
+	if got := templateStringList(t, consoleNetPol, "consoleBoolFlags"); !sameStringSet(got, console.bools) {
+		t.Fatalf("console-networkpolicy.yaml.tpl $consoleBoolFlags = %v, want %v", got, sortedKeys(console.bools))
+	}
+	if got := templateStringList(t, consoleNetPol, "consoleKnownFlags"); !sameStringSet(got, consoleKnown) {
+		t.Fatalf("console-networkpolicy.yaml.tpl $consoleKnownFlags = %v, want %v", got, sortedKeys(consoleKnown))
+	}
 
 	// Every flag courier.scanGoFlags watches must exist as a value-taking
 	// flag in the binary that resolves it.
