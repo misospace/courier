@@ -212,8 +212,9 @@ func TestRunnerPollReOfferLogsOncePerPassAndReappearance(t *testing.T) {
 // discoverability fix: a re-offer absorbed by a retained Verifying run is not
 // quiet in-flight traffic — the run has published and its coordinator exited,
 // so it holds no workspace. The line surfaces at default verbosity with an
-// operator action that names the recovery and warns against requeueing or
-// resetting the acknowledged generation.
+// operator action that warns against requeueing or resetting the acknowledged
+// generation itself, while naming a fresh generation — a new source offer or an
+// operator requeue — as the supported recovery for new actionable feedback.
 func TestRunnerPollReOfferByVerifyingRunIsVisibleWithReason(t *testing.T) {
 	sink := &recordingSink{verbosity: 0}
 	_, runner, _ := dedupeFixture(t, courierv1alpha1.PhaseVerifying)
@@ -238,6 +239,15 @@ func TestRunnerPollReOfferByVerifyingRunIsVisibleWithReason(t *testing.T) {
 	for _, want := range []string{"published", "generation", "workspace"} {
 		if !strings.Contains(action, want) {
 			t.Fatalf("operatorAction %q, want it to mention %q", action, want)
+		}
+	}
+	// The warning must target the acknowledged generation itself, and the
+	// recovery must name a fresh generation (a new offer or an operator
+	// requeue) — not forbid every requeue, which would contradict the
+	// runbook's operator-requeue recovery.
+	for _, want := range []string{"acknowledged generation itself", "fresh generation", "operator requeue"} {
+		if !strings.Contains(action, want) {
+			t.Fatalf("operatorAction %q, want it to distinguish the acknowledged generation from a fresh requeue by mentioning %q", action, want)
 		}
 	}
 }

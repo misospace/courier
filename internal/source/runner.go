@@ -577,7 +577,7 @@ func (r *Runner) observeDedupe(ctx context.Context, key, itemID string, owner de
 	// shapes; it never rides the quiet in-flight line.
 	switch {
 	case verifying:
-		fields = append(fields, "operatorAction", "the retained run published and is reconciling the pull request with the world, not holding a workspace; a new generation the source issues reaches a fresh worker, and this run settles and reports once its observation settles — do not requeue or reset the acknowledged generation")
+		fields = append(fields, "operatorAction", "the retained run published and is reconciling the pull request with the world, not holding a workspace; a new generation the source issues reaches a fresh worker, and this run settles and reports once its observation settles — do not requeue or reset the acknowledged generation itself. The recovery for new actionable feedback is a fresh generation, whether a new source offer or an operator requeue")
 	case !unsettled:
 		fields = append(fields, "operatorAction", "an operator retry request on the retained run requeues the work; settling or closing the source item ends the repeats")
 	}
