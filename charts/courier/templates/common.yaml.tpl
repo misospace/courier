@@ -383,6 +383,20 @@
   "globalMounts" (list (dict "path" "/etc/courier" "readOnly" true))) }}
 {{- $_ := set .Values "persistence" $persistence }}
 {{- end }}
+{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
+  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
+  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
+  pins both lists to those sources. */}}
+{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
+{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
+{{- /* Every flag each binary registers, so courier.scanGoFlags can refuse a
+  flag the binary does not define the way flag.Parse does: the manager list is
+  cmd/main.go's registrations plus the five zap.Options.BindFlags flags and
+  the kubeconfig flag controller-runtime's client/config init registers, the
+  console list is parseFlags in cmd/courier-console/main.go.
+  TestGoFlagRegistriesMatchBinaries pins both lists to those sources. */}}
+{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "litellm-operator-namespace" "litellm-proxy-selector" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
+{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
 {{- /* Bootstrap laneProfiles serialize into a chart ConfigMap mounted into
   the manager and passed through the source-neutral
   --bootstrap-lane-profiles-file seam. The library's built-in configMaps
@@ -391,10 +405,9 @@
   CRD-ordering race stays structurally closed. */}}
 {{- $laneProfiles := .Values.laneProfiles | default (dict) }}
 {{- if $laneProfiles }}
-{{- $hasBootstrapLaneFile := false }}
-{{- range $arg := $args }}
-{{- if or (eq $arg "--bootstrap-lane-profiles-file") (hasPrefix "--bootstrap-lane-profiles-file=" $arg) }}{{- $hasBootstrapLaneFile = true }}{{- end }}
-{{- end }}
+{{- $bootstrapLaneFileScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "bootstrap-lane-profiles-file") "out" $bootstrapLaneFileScan) }}
+{{- $hasBootstrapLaneFile := hasKey $bootstrapLaneFileScan "bootstrap-lane-profiles-file.seen" }}
 {{- if not $hasBootstrapLaneFile }}
 {{- $profiles := list }}
 {{- range $name, $spec := $laneProfiles }}
@@ -433,10 +446,9 @@
   --cron-schedules-file arg takes precedence. */}}
 {{- $cronSchedules := dig "cron" "schedules" (dict) .Values }}
 {{- if $cronSchedules }}
-{{- $hasCronFile := false }}
-{{- range $arg := $args }}
-{{- if or (eq $arg "--cron-schedules-file") (hasPrefix "--cron-schedules-file=" $arg) }}{{- $hasCronFile = true }}{{- end }}
-{{- end }}
+{{- $cronFileScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "cron-schedules-file") "out" $cronFileScan) }}
+{{- $hasCronFile := hasKey $cronFileScan "cron-schedules-file.seen" }}
 {{- if not $hasCronFile }}
 {{- $entries := list }}
 {{- range $name, $spec := $cronSchedules }}
@@ -497,10 +509,9 @@
   not contain symlinks. */}}
 {{- $skillBundles := .Values.skillBundles | default (dict) }}
 {{- if $skillBundles }}
-{{- $hasSkillBundlesFile := false }}
-{{- range $arg := $args }}
-{{- if or (eq $arg "--skill-bundles-file") (hasPrefix "--skill-bundles-file=" $arg) }}{{- $hasSkillBundlesFile = true }}{{- end }}
-{{- end }}
+{{- $skillBundlesFileScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "skill-bundles-file") "out" $skillBundlesFileScan) }}
+{{- $hasSkillBundlesFile := hasKey $skillBundlesFileScan "skill-bundles-file.seen" }}
 {{- if not $hasSkillBundlesFile }}
 {{- $bundles := list }}
 {{- range $name, $spec := $skillBundles }}
@@ -538,10 +549,9 @@
 {{- end }}
 {{- $externalCapacity := .Values.externalCapacity | default (dict) }}
 {{- if $externalCapacity.enabled }}
-{{- $hasExternalCapacityFile := false }}
-{{- range $arg := $args }}
-{{- if or (eq $arg "--external-capacity-checks-file") (hasPrefix "--external-capacity-checks-file=" $arg) }}{{- $hasExternalCapacityFile = true }}{{- end }}
-{{- end }}
+{{- $externalCapacityFileScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "external-capacity-checks-file") "out" $externalCapacityFileScan) }}
+{{- $hasExternalCapacityFile := hasKey $externalCapacityFileScan "external-capacity-checks-file.seen" }}
 {{- if not $hasExternalCapacityFile }}
 {{- $checks := $externalCapacity.checks | default (list) }}
 {{- if not $checks }}
@@ -603,20 +613,6 @@
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
 {{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
 {{- end }}
-{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
-  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
-  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
-  pins both lists to those sources. */}}
-{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
-{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
-{{- /* Every flag each binary registers, so courier.scanGoFlags can refuse a
-  flag the binary does not define the way flag.Parse does: the manager list is
-  cmd/main.go's registrations plus the five zap.Options.BindFlags flags and
-  the kubeconfig flag controller-runtime's client/config init registers, the
-  console list is parseFlags in cmd/courier-console/main.go.
-  TestGoFlagRegistriesMatchBinaries pins both lists to those sources. */}}
-{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "litellm-operator-namespace" "litellm-proxy-selector" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
-{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
 {{- $litellm := .Values.litellm }}
 {{- if $litellm.enabled }}
 {{- if not $litellm.operatorNamespaces }}
@@ -806,19 +802,26 @@ from rendering an unstartable console: values header mode overridden to
 token requires and mounts the token Secrets, and a token-to-header override
 without a trusted header fails the render instead of booting a binary that
 exits on its missing --trusted-header. */}}
-{{- $hasConsoleAuthMode := false }}
-{{- $hasConsoleSessionKeyFile := false }}
-{{- $hasConsoleTokensFile := false }}
-{{- $hasConsoleTrustedHeader := false }}
-{{- $hasConsoleBackendURL := false }}
-{{- $hasConsoleForgeURL := false }}
+{{- /* The console's explicit-arg scans resolve through courier.scanGoFlags,
+  so every spelling the Go flag package accepts counts — -flag and --flag,
+  --flag=value and a bare flag consuming the next argument — and the
+  console's own last-occurrence rule decides between an operator override
+  and the values-derived flag the chart would otherwise append. */}}
+{{- $consoleFlagScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $consoleArgs "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" (list "auth-mode" "trusted-header" "session-key-file" "operator-tokens-file" "backend-url" "forge-base-url" "contribute-token-file" "readapi-token-file" "bind") "out" $consoleFlagScan) }}
+{{- $hasConsoleAuthMode := hasKey $consoleFlagScan "auth-mode.seen" }}
+{{- $hasConsoleSessionKeyFile := hasKey $consoleFlagScan "session-key-file.seen" }}
+{{- $hasConsoleTokensFile := hasKey $consoleFlagScan "operator-tokens-file.seen" }}
+{{- $hasConsoleTrustedHeader := hasKey $consoleFlagScan "trusted-header.seen" }}
+{{- $hasConsoleBackendURL := hasKey $consoleFlagScan "backend-url.seen" }}
+{{- $hasConsoleForgeURL := hasKey $consoleFlagScan "forge-base-url.seen" }}
 {{- $hasConsoleContributeURL := false }}
 {{- /* default dict keeps a values override that omits the contribute
 block an empty map instead of nil, so field access fails closed through
 the pair guards below rather than an opaque template error. */}}
 {{- $consoleContributeValues := $operatorConsole.contribute | default (dict) }}
 {{- $effectiveContributeURL := $consoleContributeValues.url }}
-{{- $hasConsoleContributeTokenFile := false }}
+{{- $hasConsoleContributeTokenFile := hasKey $consoleFlagScan "contribute-token-file.seen" }}
 {{- $effectiveContributeToken := not (empty $consoleContributeValues.tokenSecret) }}
 {{- $hasConsoleContributeStatusURL := false }}
 {{- /* default dict keeps a values override that omits the contributeStatus
@@ -829,11 +832,14 @@ the pair guard below rather than an opaque template error. */}}
 {{- $hasConsoleContributeStatusTokenFile := false }}
 {{- $effectiveContributeStatusTokenFilePath := "" }}
 {{- $effectiveContributeStatusToken := not (empty $consoleContributeStatusValues.tokenSecret) }}
-{{- $hasConsoleReadAPITokenFile := false }}
-{{- $hasConsoleBind := false }}
+{{- $hasConsoleReadAPITokenFile := hasKey $consoleFlagScan "readapi-token-file.seen" }}
+{{- $hasConsoleBind := hasKey $consoleFlagScan "bind.seen" }}
 {{- $hasConsoleCookieSecure := false }}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
 {{- $effectiveTrustedHeader := $operatorConsole.auth.trustedHeader }}
+{{- if hasKey $consoleFlagScan "auth-mode" }}{{- $effectiveMode = get $consoleFlagScan "auth-mode" }}{{- end }}
+{{- if hasKey $consoleFlagScan "trusted-header" }}{{- $effectiveTrustedHeader = get $consoleFlagScan "trusted-header" }}{{- end }}
+{{- if $hasConsoleContributeTokenFile }}{{- $effectiveContributeToken = true }}{{- end }}
 {{- $consoleArgCount := len $consoleArgs }}
 {{- /* The contribution-status pair is detected with the same courier.scanGoFlags
   model as the manager and raw-console scans, so the pair and read-surface
@@ -876,13 +882,7 @@ the pair guard below rather than an opaque template error. */}}
 {{- end }}
 {{- end }}
 {{- range $i, $arg := $consoleArgs }}
-{{- if hasPrefix "--auth-mode=" $arg }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = trimPrefix "--auth-mode=" $arg }}{{- end }}
-{{- if hasPrefix "--trusted-header=" $arg }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = trimPrefix "--trusted-header=" $arg }}{{- end }}
-{{- if hasPrefix "--session-key-file=" $arg }}{{- $hasConsoleSessionKeyFile = true }}{{- end }}
-{{- if hasPrefix "--operator-tokens-file=" $arg }}{{- $hasConsoleTokensFile = true }}{{- end }}
-{{- if hasPrefix "--backend-url=" $arg }}{{- $hasConsoleBackendURL = true }}{{- end }}
-{{- if hasPrefix "--forge-base-url=" $arg }}{{- $hasConsoleForgeURL = true }}{{- end }}
-{{- /* the contribute flags count in both spellings: --flag=value and a
+{{- /* the contribute-url flag counts in both spellings: --flag=value and a
 bare --flag whose value is the next argument, the spelling the binary's
 own parser also accepts, so the pair guard below sees what it will run. */}}
 {{- if hasPrefix "--contribute-url=" $arg }}{{- $hasConsoleContributeURL = true }}{{- $effectiveContributeURL = trimPrefix "--contribute-url=" $arg }}{{- end }}
@@ -890,13 +890,8 @@ own parser also accepts, so the pair guard below sees what it will run. */}}
 {{- $hasConsoleContributeURL = true }}
 {{- $effectiveContributeURL = index $consoleArgs (add1 $i) }}
 {{- end }}
-{{- if hasPrefix "--contribute-token-file=" $arg }}{{- $hasConsoleContributeTokenFile = true }}{{- $effectiveContributeToken = true }}{{- end }}
-{{- if and (eq $arg "--contribute-token-file") (lt (add1 $i) $consoleArgCount) (not (hasPrefix "-" (index $consoleArgs (add1 $i)))) }}
-{{- $hasConsoleContributeTokenFile = true }}
-{{- $effectiveContributeToken = true }}
-{{- end }}
-{{- if hasPrefix "--readapi-token-file=" $arg }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
-{{- if hasPrefix "--bind=" $arg }}{{- $hasConsoleBind = true }}{{- end }}
+{{- /* cookie-secure is boolean, so it stays out of the scanGoFlags watch list:
+a watched bare flag consumes the next argument, swallowing the flag after it. */}}
 {{- if hasPrefix "--cookie-secure=" $arg }}{{- $hasConsoleCookieSecure = true }}{{- end }}
 {{- end }}
 {{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") }}
@@ -1046,16 +1041,12 @@ Secure-cookie setting without reading defaults. */}}
 {{- end }}
 {{- $retention := .Values.retention }}
 {{- if $retention }}
-{{- $hasDoneRetention := false }}
-{{- $hasFailedRetention := false }}
-{{- $hasNeedsHumanRetention := false }}
-{{- $hasAuditKeep := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--done-retention=" $arg }}{{- $hasDoneRetention = true }}{{- end }}
-{{- if hasPrefix "--failed-retention=" $arg }}{{- $hasFailedRetention = true }}{{- end }}
-{{- if hasPrefix "--needs-human-retention=" $arg }}{{- $hasNeedsHumanRetention = true }}{{- end }}
-{{- if hasPrefix "--terminal-audit-keep=" $arg }}{{- $hasAuditKeep = true }}{{- end }}
-{{- end }}
+{{- $retentionScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "done-retention" "failed-retention" "needs-human-retention" "terminal-audit-keep") "out" $retentionScan) }}
+{{- $hasDoneRetention := hasKey $retentionScan "done-retention.seen" }}
+{{- $hasFailedRetention := hasKey $retentionScan "failed-retention.seen" }}
+{{- $hasNeedsHumanRetention := hasKey $retentionScan "needs-human-retention.seen" }}
+{{- $hasAuditKeep := hasKey $retentionScan "terminal-audit-keep.seen" }}
 {{- if and $retention.done (not $hasDoneRetention) }}{{- $args = append $args (printf "--done-retention=%s" $retention.done) }}{{- end }}
 {{- if and $retention.failed (not $hasFailedRetention) }}{{- $args = append $args (printf "--failed-retention=%s" $retention.failed) }}{{- end }}
 {{- if and $retention.needsHuman (not $hasNeedsHumanRetention) }}{{- $args = append $args (printf "--needs-human-retention=%s" $retention.needsHuman) }}{{- end }}
@@ -1063,12 +1054,13 @@ Secure-cookie setting without reading defaults. */}}
 {{- end }}
 {{- $ownership := .Values.ownership | default (dict) }}
 {{- $valueOwned := $ownership.namespaces | default (list) }}
-{{- $hasLeaderElectionID := false }}
+{{- $leaderElectionIDScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "leader-election-id") "out" $leaderElectionIDScan) }}
+{{- $hasLeaderElectionID := hasKey $leaderElectionIDScan "leader-election-id.seen" }}
 {{- $explicitOwned := list }}
 {{- $hasExplicitOwned := false }}
 {{- $argCount := len $args }}
 {{- range $i, $arg := $args }}
-{{- if hasPrefix "--leader-election-id=" $arg }}{{- $hasLeaderElectionID = true }}{{- end }}
 {{- if hasPrefix "--owned-namespace=" $arg }}
 {{- $hasExplicitOwned = true }}
 {{- $explicitOwned = append $explicitOwned (trimPrefix "--owned-namespace=" $arg) }}

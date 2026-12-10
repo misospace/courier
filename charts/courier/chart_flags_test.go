@@ -185,8 +185,8 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 
 	// Every flag courier.scanGoFlags watches must exist as a value-taking
 	// flag in the binary that resolves it.
-	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace"}
-	consoleWatch := []string{"contribute-status-url", "contribute-status-token-file"}
+	managerWatch := []string{"bootstrap-lane-profiles-file", "contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "cron-schedules-file", "done-retention", "external-capacity-checks-file", "failed-retention", "leader-election-id", "litellm-proxy-selector", "litellm-operator-namespace", "needs-human-retention", "skill-bundles-file", "terminal-audit-keep"}
+	consoleWatch := []string{"auth-mode", "backend-url", "bind", "contribute-status-url", "contribute-status-token-file", "contribute-token-file", "forge-base-url", "operator-tokens-file", "readapi-token-file", "session-key-file", "trusted-header"}
 	for _, name := range managerWatch {
 		if !manager.value[name] {
 			t.Fatalf("watched manager flag --%s is not registered as a value flag in cmd/main.go", name)

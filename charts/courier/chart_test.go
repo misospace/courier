@@ -912,6 +912,94 @@ func TestChartRendersRetentionConfiguration(t *testing.T) {
 	}
 }
 
+// TestChartTwoTokenExplicitArgsWin pins #1054: the chart's arg scans resolve
+// explicit operator args with Go flag-package semantics, so the two-token
+// spelling (--flag value, including its -flag single-dash form) suppresses
+// the values-derived flag the same way the inline spelling does — the binary
+// runs the operator's value and the chart never appends its own past it.
+func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// Retention flags: the values-derived --done-retention must not ride
+	// behind the operator's two-token override.
+	retention := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "retention.done=15m",
+		"--set", "controllers.main.containers.main.args={--done-retention,5m}",
+	)
+	if strings.Contains(retention, "--done-retention=15m") {
+		t.Fatal("two-token --done-retention arg did not win over the retention.done value")
+	}
+	if count := strings.Count(retention, "--done-retention"); count != 1 {
+		t.Fatalf("two-token --done-retention produced %d mentions, want exactly 1:\n%s", count, retention)
+	}
+	if count := strings.Count(retention, "5m"); count != 1 {
+		t.Fatalf("two-token --done-retention value produced %d mentions, want exactly 1:\n%s", count, retention)
+	}
+
+	// leader-election-id: same rule for the ownership value.
+	leaderElection := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "ownership.leaderElectionID=chart-id",
+		"--set", "controllers.main.containers.main.args={--leader-election-id,user-id}",
+	)
+	if strings.Contains(leaderElection, "chart-id") {
+		t.Fatal("two-token --leader-election-id arg did not win over the ownership.leaderElectionID value")
+	}
+	if !strings.Contains(leaderElection, "user-id") {
+		t.Fatal("two-token --leader-election-id value missing from output")
+	}
+
+	// Manager file flags: an explicit --bootstrap-lane-profiles-file arg
+	// suppresses the whole ConfigMap + mount + flag injection.
+	valuesFile := filepath.Join(chartDir, "values-lanes.yaml")
+	values := `laneProfiles:
+  bootstrap:
+    runtimeImage: ghcr.io/misospace/courier-go:0.1.0
+    concurrency: 2
+    roles:
+      coordinator: litellm/qwen3.8-27b
+`
+	if err := os.WriteFile(valuesFile, []byte(values), 0o600); err != nil {
+		t.Fatalf("write lane values: %v", err)
+	}
+	lanes := runHelm(t, chartDir, "template", "courier", ".",
+		"--values", "values-lanes.yaml",
+		"--set", "controllers.main.containers.main.args={--bootstrap-lane-profiles-file,/custom/profiles.yaml}",
+	)
+	if !strings.Contains(lanes, "/custom/profiles.yaml") {
+		t.Fatal("two-token --bootstrap-lane-profiles-file arg missing from output")
+	}
+	if strings.Contains(lanes, "/etc/courier/lane-profiles/profiles.yaml") {
+		t.Fatal("two-token --bootstrap-lane-profiles-file arg did not win over the chart-injected path")
+	}
+	if strings.Contains(lanes, "courier-bootstrap-lane-profiles") {
+		t.Fatal("explicit --bootstrap-lane-profiles-file arg still rendered the chart ConfigMap")
+	}
+
+	// Console scans: the same rule for controllers.console args.
+	console := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "operatorConsole.enabled=true",
+		"--set", "operatorConsole.auth.sessionKeySecret=courier-console-session",
+		"--set", "operatorConsole.auth.operatorTokensSecret=courier-console-tokens",
+		"--set", "operatorConsole.backendURL=http://chart-backend.svc",
+		"--set", "controllers.console.containers.console.args={--backend-url,http://operator-backend.svc}",
+	)
+	if strings.Contains(console, "http://chart-backend.svc") {
+		t.Fatal("two-token --backend-url console arg did not win over the operatorConsole.backendURL value")
+	}
+	if count := strings.Count(console, "--backend-url"); count != 1 {
+		t.Fatalf("two-token --backend-url produced %d mentions, want exactly 1:\n%s", count, console)
+	}
+	if !strings.Contains(console, "http://operator-backend.svc") {
+		t.Fatal("two-token --backend-url console value missing from output")
+	}
+}
+
 // findDocument returns the YAML document (a block of the multi-doc helm
 // output separated by ---) that contains a line equal to kindLine and a
 // line equal to nameLine.
