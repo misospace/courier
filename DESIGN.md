@@ -491,9 +491,9 @@ on the run branch; the declaration never substitutes for that check (#169):
      approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
      result with the bounded evidence, which the source settles through its already-addressed path
      without a push claim. A pending already-addressed report is never republished against stored
-     evidence: the retry re-reads the forge first, and the fresh reading decides — resolved
-     republishes with the fresh evidence, a definite non-resolution parks, an unreadable state
-     fails closed. A changes-requested decision is never retired by a different commit, and
+     evidence: the retry re-reads the forge first at the head the settlement observed, and the fresh
+     reading decides — resolved republishes with the fresh evidence, a definite non-resolution parks,
+     an unreadable state fails closed. A changes-requested decision is never retired by a different commit, and
      an approval pinned to another commit is not proof for the observed head. The two non-settling
      outcomes stay distinct so an unchanged run never silently replays: a read that could not be
      taken (absent resolver, or a failed listing, page-cap hit, or moved head) fails closed to the
@@ -3782,9 +3782,9 @@ legitimate cluster-wide Node List per launch pass.
     no human review or comment newer than that approval, and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
     and bounded evidence. A pending already-addressed report is never republished against stored
-    evidence: the retry re-reads the forge first, and the fresh reading decides — resolved
-    republishes with the fresh evidence, a definite non-resolution parks for the operator, and an
-    unreadable state waits recoverably. A read that could not be taken (absent resolver, failed listing,
+    evidence: the retry re-reads the forge first at the head the settlement observed, and the fresh
+    reading decides — resolved republishes with the fresh evidence, a definite non-resolution parks
+    for the operator, and an unreadable state waits recoverably. A read that could not be taken (absent resolver, failed listing,
     page-cap hit, or moved head) waits recoverably in **BlockedExternal**; a definite
     reading that is not a positive resolution parks for an operator via **NeedsHuman** so
     the unchanged evidence is never re-offered. Neither CI nor a clean workspace alone

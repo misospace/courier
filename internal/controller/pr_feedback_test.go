@@ -221,6 +221,30 @@ func TestClassifyPRFeedback(t *testing.T) {
 			want:    PRFeedbackUnknown,
 		},
 		{
+			// A dismissed request holds no decision, so it never parks the
+			// item: a head-correlated human approval still settles.
+			name: "dismissed changes request with a head approval is resolved",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "DISMISSED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "maintainer", State: "APPROVED", SubmittedAt: "2026-02-04T04:05:06Z", Commit: testHead, AuthorAssociation: "MEMBER"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackResolved,
+		},
+		{
+			// The forge dismisses a review's own state in place: a later
+			// dismissal never retires a separate standing request from the
+			// same author, so retiring on a dismissal's strength would hide
+			// a request the dismissal never touched.
+			name: "dismissed approval does not retire an earlier standing changes request",
+			reviews: []forge.Review{
+				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},
+				{Author: "octocat", State: "DISMISSED", SubmittedAt: "2026-02-04T04:05:06Z", Commit: testHead},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnresolved,
+		},
+		{
 			name: "pending review is unknown",
 			reviews: []forge.Review{
 				{Author: "octocat", State: "PENDING", SubmittedAt: "2026-02-03T04:05:06Z", Commit: testHead},

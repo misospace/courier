@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -176,15 +177,19 @@ func TestDeclaredNoChangeReofferOnUnchangedEvidenceParksForOperator(t *testing.T
 
 // A transient report failure must reproduce the already-addressed settlement
 // exactly on retry: the pending condition carries the bounded evidence, and
-// the retry re-reads the forge, then republishes the same already-addressed
-// report — never a push claim and never the recoverable wait.
+// the retry re-reads the forge — against the head the settlement observed,
+// recorded even when it differs from the claim-time head — then republishes
+// the same already-addressed report, never a push claim and never the
+// recoverable wait.
 func TestDeclaredNoChangeAlreadyAddressedReportRetriesWithSameEvidence(t *testing.T) {
 	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
 	item := &admissionSource{reportErrors: []error{errors.New("transient report failure")}}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
 	run.Spec.Mode = courierv1alpha1.ModeFixPR
 	run.Status.DeclaredNoChange = true
-	run.Status.HeadSHA = "abc"
+	// The claim-time head differs from the head the observation settles on:
+	// the retry must re-read at the recorded settle head, not this one.
+	run.Status.HeadSHA = "claim-head"
 	client := phaseClient(t, run)
 	reconciler := &CoderRunReconciler{
 		Client:       client,
@@ -210,6 +215,9 @@ func TestDeclaredNoChangeAlreadyAddressedReportRetriesWithSameEvidence(t *testin
 	}
 	if pending.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
 		t.Fatalf("phase = %q, want AwaitingReview", pending.Status.Phase)
+	}
+	if pending.Status.NoChangeSettleHeadSHA != "abc" {
+		t.Fatalf("NoChangeSettleHeadSHA = %q, want the settle-observed head abc (not the claim-time head)", pending.Status.NoChangeSettleHeadSHA)
 	}
 	cond := apimeta.FindStatusCondition(pending.Status.Conditions, lifecycleReportedCondition)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != lifecycleReportPendingAlreadyAddressedReason || cond.Message != evidence {
@@ -348,5 +356,55 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsForge(t *testing.T) {
 				t.Fatalf("LifecycleReported = %#v, want True/Published after the retry", cond)
 			}
 		})
+	}
+}
+
+// A run settled before the settle-head field existed carries no recorded head;
+// its delayed retry falls back to the claim-time head rather than failing the
+// read outright, so the upgrade never strands an in-flight pending report.
+func TestDeclaredNoChangeAlreadyAddressedRetryFallsBackToClaimHead(t *testing.T) {
+	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head legacy-head; 1 review(s) observed"
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseAwaitingReview)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	run.Status.PR = "42"
+	run.Status.HeadSHA = "legacy-head"
+	apimeta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               lifecycleReportedCondition,
+		Status:             metav1.ConditionFalse,
+		Reason:             lifecycleReportPendingAlreadyAddressedReason,
+		Message:            evidence,
+		LastTransitionTime: metav1.NewTime(time.Now()),
+	})
+	client := phaseClient(t, run)
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+			if repo != "acme/widgets" || number != 42 || headSHA != "legacy-head" {
+				t.Errorf("resolver read %q #%d head %q, want acme/widgets #42 head legacy-head", repo, number, headSHA)
+			}
+			return PRFeedbackEvidence{Verdict: PRFeedbackResolved, Evidence: evidence}, nil
+		}),
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("retry Reconcile() error = %v", err)
+	}
+	if len(item.reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one republished report", item.reports)
+	}
+	report := item.reports[0]
+	if report.Result != source.ResultAlreadyAddressed || report.Evidence != evidence || report.State != source.StateInReview {
+		t.Fatalf("report = %#v, want the already-addressed report with the stored evidence", report)
+	}
+	var updated courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+		t.Fatalf("get run after retry: %v", err)
+	}
+	cond := apimeta.FindStatusCondition(updated.Status.Conditions, lifecycleReportedCondition)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != lifecycleReportPublishedReason {
+		t.Fatalf("LifecycleReported = %#v, want True/Published after the retry", cond)
 	}
 }

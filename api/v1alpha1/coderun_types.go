@@ -1081,6 +1081,14 @@ type CoderRunStatus struct {
 	// +optional
 	HeadSHA string `json:"headSHA,omitempty"`
 
+	// NoChangeSettleHeadSHA is the PR head commit the already-addressed
+	// no-change settlement's resolved evidence reading observed. It is
+	// recorded at settlement so a delayed report retry re-reads the forge
+	// against the head the settlement certified, not the head resolved at
+	// claim time.
+	// +optional
+	NoChangeSettleHeadSHA string `json:"noChangeSettleHeadSHA,omitempty"`
+
 	// PR is the pull request opened by this run (number or URL).
 	// +optional
 	PR string `json:"pr,omitempty"`

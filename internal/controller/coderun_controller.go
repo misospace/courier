@@ -96,6 +96,12 @@ type terminalLifecycleIntent struct {
 	// evidence is the bounded reading that supports an already-addressed
 	// settlement. Meaningful only with alreadyAddressed.
 	evidence string
+	// noChangeSettleHead is the PR head the resolved evidence reading
+	// observed at an already-addressed settlement. The transition records it
+	// on the run so a delayed report retry re-reads the forge against the
+	// certified head, not the claim-time head. Meaningful only with
+	// alreadyAddressed.
+	noChangeSettleHead string
 }
 
 // CoderRunReconciler reconciles a CoderRun object.
@@ -2036,8 +2042,9 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 	}
 	if evidence.Verdict == PRFeedbackResolved {
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
-			alreadyAddressed: true,
-			evidence:         evidence.Evidence,
+			alreadyAddressed:   true,
+			evidence:           evidence.Evidence,
+			noChangeSettleHead: headSHA,
 		}, nil)
 	}
 	// A definite reading that is not a positive resolution is not a transient:
@@ -2119,6 +2126,12 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	// absence marks this reconcile as the one that records the run's metrics.
 	firstTerminal := run.Status.FinishedAt == nil
 	before := run.DeepCopy()
+	// Record the head the settlement's evidence reading observed so a delayed
+	// report retry re-reads the forge against the certified head, not the
+	// claim-time head. Set after the before-copy so the status patch carries it.
+	if intent.noChangeSettleHead != "" {
+		run.Status.NoChangeSettleHeadSHA = intent.noChangeSettleHead
+	}
 	// The run's control request is void once it is torn down: clear it and its
 	// acknowledgement so the terminal state carries no live request (#238).
 	run.Status.ControlRequest = nil
@@ -2160,7 +2173,7 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	// Write the terminal phase first so the run stops holding lane capacity
 	// regardless of whether the source lifecycle report below succeeds. The
 	// run's own terminalization must never depend on the source.
-	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
+	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || run.Status.NoChangeSettleHeadSHA != before.Status.NoChangeSettleHeadSHA || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
 		if err := r.patchStatus(ctx, before, run); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -2590,14 +2603,23 @@ func (r *CoderRunReconciler) retryTerminalLifecycle(ctx context.Context, run *co
 // retryAlreadyAddressedNoChange re-reads the forge review state before a
 // pending already-addressed no-change report is republished: replaying the
 // evidence stored at settle time would suppress a change request or comment
-// that arrived after the settle. A fresh resolved reading republishes with
+// that arrived after the settle. The re-read targets the head the settlement
+// observed — recorded at settle — not the claim-time head, so a head that
+// advanced between claim and settle does not strand the settled claim behind
+// the observer's currency check. A fresh resolved reading republishes with
 // the fresh bounded evidence; a definite reading that is not a positive
 // resolution parks for an operator; a reading that could not be taken fails
 // closed to the recoverable wait — the same three outcomes the original
 // settlement keeps distinct.
 func (r *CoderRunReconciler) retryAlreadyAddressedNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem) (ctrl.Result, error) {
 	pr := run.Status.PR
-	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, run.Status.HeadSHA)
+	settleHead := run.Status.NoChangeSettleHeadSHA
+	if settleHead == "" {
+		// A run settled before the field existed carries no recorded settle
+		// head; the claim-time head is the best available reading target.
+		settleHead = run.Status.HeadSHA
+	}
+	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, settleHead)
 	if !ok {
 		return r.waitBlockedExternalNoChange(ctx, run, pr)
 	}
@@ -2734,6 +2756,10 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 	if before.Status.HeadSHA != after.Status.HeadSHA {
 		headSHA := after.Status.HeadSHA
 		fields.HeadSHA = &headSHA
+	}
+	if before.Status.NoChangeSettleHeadSHA != after.Status.NoChangeSettleHeadSHA {
+		settleHead := after.Status.NoChangeSettleHeadSHA
+		fields.NoChangeSettleHeadSHA = &settleHead
 	}
 	if before.Status.PR != after.Status.PR {
 		fields.PR = after.Status.PR

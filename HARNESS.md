@@ -2155,8 +2155,9 @@ waits recoverably in `BlockedExternal`, red CI reaches retryable `Failed`, and
 an unobservable PR reaches `NeedsHuman`. Green CI cannot certify queued review
 feedback was addressed: open no-change attempts settle `already_addressed`
 only on the controller's resolved forge-evidence reading of the review state
-at the observed head; every other reading reports `waiting-external`. Neither
-claims a push. Recovery requires
+at the observed head; a reading that could not be taken reports the recoverable
+`waiting-external` wait, and a definite reading that is not a positive
+resolution parks for an operator. Neither claims a push. Recovery requires
 a fresh source attempt identity; prior runs and evidence remain retained.
 An externally observed failed check reaches `Failed` and follows the source's
 failure policy, while other nonzero exits also reach `Failed`; where the lane

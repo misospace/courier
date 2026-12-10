@@ -104,11 +104,14 @@ type reviewerDecision struct {
 // ClassifyPRFeedback is the single classification rule a PRFeedbackResolver
 // applies to one complete review listing plus the complete conversation and
 // inline-comment listings. Each reviewer's current decision is their latest
-// changes-requested or approved review; COMMENTED, DISMISSED, and PENDING
-// reviews never change a decision, matching GitHub's own review-decision
-// semantics. Only the structured review state, author identity and its forge
-// attribution, submission order, review commit, and comment timestamps decide;
-// review and comment bodies never do.
+// changes-requested or approved review; COMMENTED and PENDING reviews never
+// change a decision. A DISMISSED review holds none: the forge rewrites a
+// dismissed review's own state in place, so a dismissed request is already
+// absent from the listing's decisions, and retiring an author's earlier
+// decision on a dismissal's strength would hide a standing request the
+// dismissal never touched. Only the structured review state, author identity
+// and its forge attribution, submission order, review commit, and comment
+// timestamps decide; review and comment bodies never do.
 //
 //   - any reviewer whose current decision requests changes is unresolved, on
 //     any commit — a review request is never retired by a different commit;
