@@ -368,7 +368,13 @@ CRD — so a `claims` key is rejected at parse time rather than silently
 ignored (#403). A lane's `skills` lists approved skill bundles from the
 deployment's skill registry by logical name (e.g. `- simple-english`); names
 must match registered bundles, and the selection is pinned per run at
-admission so a later registry edit never silently alters a live run.
+admission so a later registry edit never silently alters a live run. The
+optional `suspended` field declares whether the bootstrap reconciler manages
+the lane's suspend annotation (#987): `true` sets the annotation and pauses
+new work, `false` removes it, and omitting the field leaves the annotation to
+operators. A declared value is authoritative: a conflicting manual edit to
+the annotation is reverted on the next reconcile pass. Runs already admitted
+finish normally in either case.
 
 ```yaml
 # charts/courier values
@@ -380,6 +386,7 @@ laneProfiles:
       coordinator: litellm/your-model
     skills:
       - simple-english
+    suspended: false
     framing: |
       keep parallelism modest and leave the pull request ready for review
 ```

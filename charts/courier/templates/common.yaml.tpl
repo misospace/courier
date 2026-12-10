@@ -407,6 +407,9 @@
 {{- if not (index $spec "roles") }}
 {{- fail (printf "laneProfiles entry %q requires at least one entry under roles" $name) }}
 {{- end }}
+{{- if hasKey $spec "suspended" }}{{- if not (kindIs "bool" (index $spec "suspended")) }}
+{{- fail (printf "laneProfiles entry %q suspended must be a boolean" $name) }}
+{{- end }}{{- end }}
 {{- $entry := deepCopy $spec }}
 {{- $_ := set $entry "name" $name }}
 {{- $profiles = append $profiles $entry }}

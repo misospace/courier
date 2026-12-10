@@ -3155,6 +3155,16 @@ the label is never adopted or overwritten — the name collision surfaces as an
 actionable error. Removal from the config intentionally leaves the CR in place;
 there is no delete verb because active runs reference lanes. (#73)
 
+An optional `suspended` field in the same config extends that ownership to the
+`courier.misospace.dev/suspend` annotation. A declared value is authoritative:
+`true` sets the annotation and pauses new work, `false` removes it, and a
+conflicting manual edit to the annotation is reverted on the next pass.
+Omitting the field leaves the annotation entirely operator-owned, so existing
+manual suspensions and later manual toggles keep working; the reconciler
+distinguishes an undeclared field from an explicit `false` and only removes an
+annotation it was told to own. Suspension gates new work admission alone — runs
+already admitted finish normally and capacity accounting is unaffected. (#987)
+
 The Helm chart exposes the same seam natively: a `laneProfiles` value map
 serializes into a release ConfigMap mounted into the manager and passed through
 the same file flag, and the chart library's config-map checksum annotates the
