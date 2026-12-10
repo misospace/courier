@@ -86,10 +86,19 @@ type actionFixture struct {
 
 func newActionFixture(t *testing.T, phase, namespace string) *actionFixture {
 	t.Helper()
+	stub := &actionsStub{}
+	f := newActionFixtureWithActionsHandler(t, phase, namespace, http.HandlerFunc(stub.handler))
+	f.stub = stub
+	return f
+}
+
+// newActionFixtureWithActionsHandler wires the console to an arbitrary actions
+// handler, so a test can fail the round trip itself.
+func newActionFixtureWithActionsHandler(t *testing.T, phase, namespace string, actions http.Handler) *actionFixture {
+	t.Helper()
 	secrets := newTestSecrets(t)
 	readURL := startReadAPI(t, phase, namespace)
-	stub := &actionsStub{}
-	actionsSrv := httptest.NewServer(http.HandlerFunc(stub.handler))
+	actionsSrv := httptest.NewServer(actions)
 	t.Cleanup(actionsSrv.Close)
 	server, err := NewServer(Config{
 		Mode:           AuthModeToken,
@@ -106,7 +115,7 @@ func newActionFixture(t *testing.T, phase, namespace string) *actionFixture {
 	}
 	httpServer := httptest.NewServer(server.Handler())
 	t.Cleanup(httpServer.Close)
-	return &actionFixture{client: login(t, httpServer.URL, secrets.token), baseURL: httpServer.URL, stub: stub}
+	return &actionFixture{client: login(t, httpServer.URL, secrets.token), baseURL: httpServer.URL}
 }
 
 // newActionFixtureWithoutActions builds a console with the read API but no
@@ -383,8 +392,71 @@ func TestSoftStopSubmitControlOutcome(t *testing.T) {
 	if !strings.Contains(body, "Control") || !strings.Contains(body, "requested") {
 		t.Fatalf("soft-stop control state not surfaced:\n%s", body)
 	}
+	if strings.Contains(body, "not reported") || strings.Contains(body, "none recorded") {
+		t.Fatalf("reported control record rendered as unknown or absent:\n%s", body)
+	}
 	if c := f.stub.last(); c == nil || c.path != "/v1/runs/r1/soft-stop" {
 		t.Fatalf("soft-stop request path = %+v", c)
+	}
+}
+
+func assertSoftStopControlUnknown(t *testing.T, body string) {
+	t.Helper()
+	if !strings.Contains(body, "may or may not have been recorded") {
+		t.Fatalf("uncertain outcome not surfaced:\n%s", body)
+	}
+	if strings.Contains(body, "none recorded") {
+		t.Fatalf("soft-stop claimed no control record despite an unknown outcome:\n%s", body)
+	}
+	if !strings.Contains(body, "not reported") {
+		t.Fatalf("soft-stop control row missing the not-reported state:\n%s", body)
+	}
+}
+
+func TestSoftStopSubmit503DoesNotClaimNoControlRecord(t *testing.T) {
+	f := newActionFixture(t, "Running", "team-a")
+	_, confirm := f.get(t, "/runs/r1/soft-stop")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusServiceUnavailable, `{"error":"busy"}`)
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	assertSoftStopControlUnknown(t, body)
+}
+
+func TestSoftStopSubmitTransportLossDoesNotClaimNoControlRecord(t *testing.T) {
+	lost := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		conn.Close()
+	})
+	f := newActionFixtureWithActionsHandler(t, "Running", "team-a", lost)
+	_, confirm := f.get(t, "/runs/r1/soft-stop")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	assertSoftStopControlUnknown(t, body)
+}
+
+func TestSoftStopSubmitRequestedWithoutControlObjectIsNotClaimed(t *testing.T) {
+	// The action API answers requested before the controller projects the
+	// status record, so a 2xx may omit control: that is unknown, not none.
+	f := newActionFixture(t, "Running", "team-a")
+	_, confirm := f.get(t, "/runs/r1/soft-stop")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	f.stub.set(http.StatusAccepted, `{"action":"soft-stop","result":"requested","phase":"Running"}`)
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	if !strings.Contains(body, "Recorded") {
+		t.Fatalf("requested outcome not surfaced:\n%s", body)
+	}
+	if strings.Contains(body, "none recorded") {
+		t.Fatalf("omitted control record rendered as none recorded:\n%s", body)
+	}
+	if !strings.Contains(body, "not reported") {
+		t.Fatalf("omitted control record missing the not-reported state:\n%s", body)
 	}
 }
 

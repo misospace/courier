@@ -43,7 +43,7 @@
   <div><dt>Result</dt><dd>{{if .Result}}{{.Result}}{{else}}<span class="muted">—</span>{{end}}</dd></div>
   {{if .Phase}}<div><dt>Phase reported</dt><dd>{{.Phase}}</dd></div>{{end}}
   {{if .RetryState}}<div><dt>Retry record</dt><dd>{{.RetryState}}</dd></div>{{end}}
-  {{if eq .Action "soft-stop"}}<div><dt>Control</dt><dd>{{if .ControlRequested}}requested{{if .ControlAcknowledged}}, acknowledged{{end}}{{else}}none recorded{{end}}</dd></div>{{end}}
+  {{if eq .Action "soft-stop"}}<div><dt>Control</dt><dd>{{if .ControlReported}}{{if .ControlRequested}}requested{{if .ControlAcknowledged}}, acknowledged{{end}}{{else}}none recorded{{end}}{{else}}not reported{{end}}</dd></div>{{end}}
 </dl>
 {{end}}
 

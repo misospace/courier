@@ -85,6 +85,7 @@ type runActionData struct {
 	Result              string
 	ReasonNote          string
 	RetryState          string
+	ControlReported     bool
 	ControlRequested    bool
 	ControlAcknowledged bool
 }
@@ -265,7 +266,12 @@ func applyActionOutcome(data *runActionData, action string, outcome actionOutcom
 	if outcome.Retry != nil {
 		data.RetryState = outcome.Retry.State
 	}
+	// ControlReported tracks whether the API answered with an authoritative
+	// control record. A nil Control means the record is unknown (an omitted
+	// answer on the post-write path, a 503, or transport loss), not proof
+	// that no stop was recorded.
 	if outcome.Control != nil {
+		data.ControlReported = true
 		data.ControlRequested = outcome.Control.Requested
 		data.ControlAcknowledged = outcome.Control.Acknowledged
 	}
