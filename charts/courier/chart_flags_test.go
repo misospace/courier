@@ -149,6 +149,40 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 		t.Fatalf("$consoleBoolFlags = %v, want the boolean flags registered by cmd/courier-console/main.go %v", got, sortedKeys(console.bools))
 	}
 
+	// $managerKnownFlags and $consoleKnownFlags pin every flag each binary
+	// registers, so courier.scanGoFlags can refuse a flag the binary does
+	// not define. The manager registry also carries the five
+	// zap.Options.BindFlags flags and the kubeconfig flag
+	// controller-runtime's pkg/client/config init registers on
+	// flag.CommandLine; the console parses its own FlagSet, so its registry
+	// is exactly parseFlags.
+	managerKnown := map[string]bool{}
+	for name := range manager.value {
+		managerKnown[name] = true
+	}
+	for name := range manager.bools {
+		managerKnown[name] = true
+	}
+	managerKnown["zap-devel"] = true
+	managerKnown["zap-encoder"] = true
+	managerKnown["zap-log-level"] = true
+	managerKnown["zap-stacktrace-level"] = true
+	managerKnown["zap-time-encoding"] = true
+	managerKnown["kubeconfig"] = true
+	if got := templateStringList(t, template, "managerKnownFlags"); !sameStringSet(got, managerKnown) {
+		t.Fatalf("$managerKnownFlags = %v, want every flag cmd/main.go and its dependency flag registrations accept %v", got, sortedKeys(managerKnown))
+	}
+	consoleKnown := map[string]bool{}
+	for name := range console.value {
+		consoleKnown[name] = true
+	}
+	for name := range console.bools {
+		consoleKnown[name] = true
+	}
+	if got := templateStringList(t, template, "consoleKnownFlags"); !sameStringSet(got, consoleKnown) {
+		t.Fatalf("$consoleKnownFlags = %v, want every flag cmd/courier-console/main.go registers %v", got, sortedKeys(consoleKnown))
+	}
+
 	// Every flag courier.scanGoFlags watches must exist as a value-taking
 	// flag in the binary that resolves it.
 	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace"}

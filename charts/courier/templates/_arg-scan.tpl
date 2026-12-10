@@ -4,21 +4,21 @@
   value (a bare flag takes the next argument whatever it looks like), and the
   last occurrence wins. Parsing ends at the first positional argument or at
   --, and a boolean flag never takes a separate value. boolFlags must list
-  the binary's boolean flag names; TestGoFlagRegistriesMatchBinaries pins it
-  to cmd/main.go and cmd/courier-console/main.go.
+  the binary's boolean flag names and knownFlags every flag the binary
+  registers; TestGoFlagRegistriesMatchBinaries pins both lists to the flag
+  registries of cmd/main.go and cmd/courier-console/main.go.
 
-  Args: args, boolFlags, watch (names to resolve), out (dict mutated here).
+  Args: args, boolFlags, knownFlags, watch (names to resolve), out (dict
+  mutated here).
   out gets each watched flag's raw value, "<name>.seen" once the flag
   parses, and broken=true when the binary would exit instead of running: a
-  trailing bare flag, a malformed flag, or -h/--help. A bare flag neither
-  watched nor boolean consumes the next argument, unknown names included:
-  the binary refuses unknown flags, so consuming one only covers a chart
-  older than the image, never a flag the binary would parse.
-*/ -}}
+  trailing bare flag, a malformed flag, -h/--help, or a flag the binary does
+  not define. */ -}}
 {{- define "courier.scanGoFlags" -}}
 {{- $out := .out }}
 {{- $args := .args }}
 {{- $bools := .boolFlags }}
+{{- $knownFlags := .knownFlags }}
 {{- $watch := .watch }}
 {{- $count := len $args }}
 {{- $helpFlags := (list "h" "help") }}
@@ -45,6 +45,8 @@
 {{- $_ := set $out $name $value }}
 {{- $_ := set $out (printf "%s.seen" $name) true }}
 {{- else if has $name $bools }}{{- /* a boolean flag takes no separate value: the next argument still parses */ -}}
+{{- else if not (has $name $knownFlags) }}{{- /* flag.Parse refuses a flag the binary does not define and exits at startup */ -}}
+{{- $stop = true }}{{- $_ := set $out "broken" true }}
 {{- else if not $inline }}{{- /* a bare value-taking flag consumes the next argument whatever it looks like */ -}}
 {{- if lt (add1 $i) $count }}{{- $skip = true }}{{- else }}{{- $stop = true }}{{- $_ := set $out "broken" true }}{{- end }}
 {{- end }}

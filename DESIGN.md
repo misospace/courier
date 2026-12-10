@@ -3546,9 +3546,12 @@ admission token. A status-read token cannot
 admit a contribution, and an admission token cannot read status. The chart sets a status URL only when the
 manager can answer it: the render fails unless the manager starts its listener
 with a bind, an admission key, and a read key, so the console is never pointed
-at a listener that serves no reads, and the render also fails when the read
-credential names the same Secret entry as the admission credential, because
-one entry authenticating both jobs exits the manager at startup. The check
+at a listener that serves no reads. The render also fails on every release,
+console live or not, when the read credential names the same Secret entry as
+the admission credential, because one entry authenticating both jobs exits the
+manager at startup. Manager args the flag parser refuses — a bare trailing
+flag, a malformed flag, or `-h`/`--help` — fail the render on every release
+too, for the same reason. The check
 reads the manager args this release renders: a status URL reaches that manager
 directly or through a proxy in front of it. The page
 renders recorded state only: each phase maps to one honest word, `unknown`
