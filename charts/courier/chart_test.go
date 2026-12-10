@@ -511,6 +511,31 @@ func TestChartRendersEvidenceIntake(t *testing.T) {
 	if !strings.Contains(out, "requires evidence.keySecret") {
 		t.Fatalf("helm template failed without the expected message:\n%s", out)
 	}
+
+	// A raw evidence-intake flag written behind Go's first-non-flag boundary
+	// (a positional argument, --, or a bare -) is one the manager's flag
+	// parser never reaches, so it must not suppress the values-derived intake
+	// flags: each is still injected after the boundary, in the region the
+	// manager parses.
+	for _, boundaryArg := range []string{"positional", "--", "-"} {
+		boundary := runHelm(t, chartDir, "template", "courier", ".",
+			"--set", "evidence.enabled=true",
+			"--set", "evidence.keySecret=evidence-key",
+			"--set-string", "controllers.main.containers.main.args[0]="+boundaryArg,
+			"--set-string", "controllers.main.containers.main.args[1]=--evidence-intake-key-secret=dropped",
+			"--set-string", "controllers.main.containers.main.args[2]=--evidence-intake-bind=:9",
+			"--set-string", "controllers.main.containers.main.args[3]=--evidence-intake-service=http://dropped",
+		)
+		for _, want := range []string{
+			"--evidence-intake-key-secret=evidence-key",
+			"--evidence-intake-bind=:8082",
+			"--evidence-intake-service=http://courier-evidence.default.svc",
+		} {
+			if !strings.Contains(boundary, want) {
+				t.Fatalf("raw evidence flag behind boundary %q suppressed the values-derived flag %q:\n%s", boundaryArg, want, boundary)
+			}
+		}
+	}
 }
 
 // TestChartRendersLiteLLMDiscovery checks the #958 opt-in: the default render
@@ -745,6 +770,31 @@ func TestChartRendersContributeAPIStatusReads(t *testing.T) {
 	if !strings.Contains(enabled, "--contribute-read-key-secret=read-key") {
 		t.Fatal("chart output is missing --contribute-read-key-secret=read-key")
 	}
+
+	// A raw admission/read arg written behind Go's first-non-flag boundary is
+	// one the manager never parses, so it must not suppress the values-derived
+	// listener flags: bind, admission key, and read key are each still
+	// injected after the boundary.
+	for _, boundaryArg := range []string{"positional", "--", "-"} {
+		boundary := runHelm(t, chartDir, "template", "courier", ".",
+			"--set", "contributeAPI.enabled=true",
+			"--set", "contributeAPI.keySecret=admission-key",
+			"--set", "contributeAPI.readKeySecret=read-key",
+			"--set-string", "controllers.main.containers.main.args[0]="+boundaryArg,
+			"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-key-secret=dropped",
+			"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:9",
+			"--set-string", "controllers.main.containers.main.args[3]=--contribute-read-key-secret=dropped",
+		)
+		for _, want := range []string{
+			"--contribute-admission-key-secret=admission-key",
+			"--contribute-admission-bind=:8083",
+			"--contribute-read-key-secret=read-key",
+		} {
+			if !strings.Contains(boundary, want) {
+				t.Fatalf("raw contribute arg behind boundary %q suppressed the values-derived flag %q:\n%s", boundaryArg, want, boundary)
+			}
+		}
+	}
 }
 
 // TestChartRendersReadAPI checks the read API chart wiring: the manager
@@ -797,6 +847,27 @@ func TestChartRendersReadAPI(t *testing.T) {
 	for _, want := range []string{"type: ClusterIP", "port: 80", "targetPort: 8084"} {
 		if !strings.Contains(service, want) {
 			t.Errorf("read API Service is missing %q:\n%s", want, service)
+		}
+	}
+
+	// A raw readapi arg written behind Go's first-non-flag boundary is one the
+	// manager never parses, so it must not suppress the values-derived token
+	// secret and bind the read API the Service routes to.
+	for _, boundaryArg := range []string{"positional", "--", "-"} {
+		boundary := runHelm(t, chartDir, "template", "courier", ".",
+			"--set", "readAPI.enabled=true",
+			"--set", "readAPI.keySecret=read-token",
+			"--set-string", "controllers.main.containers.main.args[0]="+boundaryArg,
+			"--set-string", "controllers.main.containers.main.args[1]=--readapi-token-secret=dropped",
+			"--set-string", "controllers.main.containers.main.args[2]=--readapi-bind=:9",
+		)
+		for _, want := range []string{
+			"--readapi-token-secret=read-token",
+			"--readapi-bind=:8084",
+		} {
+			if !strings.Contains(boundary, want) {
+				t.Fatalf("raw readapi arg behind boundary %q suppressed the values-derived flag %q:\n%s", boundaryArg, want, boundary)
+			}
 		}
 	}
 }
@@ -3703,6 +3774,73 @@ func TestChartOperatorConsoleHeaderToTokenArgsOverride(t *testing.T) {
 	for _, unwanted := range []string{"--trusted-header", "kind: NetworkPolicy"} {
 		if strings.Contains(tokenized, unwanted) {
 			t.Fatalf("header-to-token args-override console unexpectedly contains %q:\n%s", unwanted, tokenized)
+		}
+	}
+}
+
+// TestChartOperatorConsoleArgBoundaryInjection covers the console's legacy arg
+// scan honoring Go's first-non-flag boundary: a raw console flag behind a
+// positional argument or -- is one courier-console never parses, so it must not
+// suppress the values-derived flag injected after the boundary. It also proves
+// common.yaml.tpl and the NetworkPolicy template settle the same effective mode
+// behind the boundary — a raw --auth-mode=header hidden there leaves the token
+// console and renders no header policy.
+func TestChartOperatorConsoleArgBoundaryInjection(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	for _, boundaryArg := range []string{"positional", "--"} {
+		boundary := runHelm(t, chartDir, operatorConsoleRenderArgs(
+			"--set", "operatorConsole.backendURL=http://read-api.default.svc",
+			"--set", "operatorConsole.forgeURL=https://github.com",
+			"--set", "operatorConsole.readAPITokenSecret=console-read-token",
+			"--set-string", "controllers.console.containers.console.args[0]="+boundaryArg,
+			"--set-string", "controllers.console.containers.console.args[1]=--bind=:9",
+			"--set-string", "controllers.console.containers.console.args[2]=--backend-url=http://dropped",
+			"--set-string", "controllers.console.containers.console.args[3]=--forge-base-url=http://dropped",
+			"--set-string", "controllers.console.containers.console.args[4]=--cookie-secure=false",
+			"--set-string", "controllers.console.containers.console.args[5]=--readapi-token-file=/dropped",
+		)...)
+		for _, want := range []string{
+			"--bind=:8084",
+			"--backend-url=http://read-api.default.svc",
+			"--forge-base-url=https://github.com",
+			"--cookie-secure=true",
+			"--readapi-token-file=/etc/courier/console/readapi-token",
+		} {
+			if !strings.Contains(boundary, want) {
+				t.Fatalf("console flag behind boundary %q suppressed the values-derived flag %q:\n%s", boundaryArg, want, boundary)
+			}
+		}
+		for _, kept := range []string{"--bind=:9", "--backend-url=http://dropped"} {
+			if !strings.Contains(boundary, kept) {
+				t.Fatalf("console raw arg behind boundary %q was not preserved:\n%s", boundaryArg, boundary)
+			}
+		}
+	}
+
+	// A raw --auth-mode=header behind the boundary is invisible to the binary,
+	// so the effective mode stays the values token mode: token mounts render,
+	// the injected --auth-mode is token, and no header NetworkPolicy appears.
+	headerBehindBoundary := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-json", `operatorConsole.auth.headerAllowedPeers=[{"podSelector":{"app.kubernetes.io/name":"proxy"}}]`,
+		"--set-string", "controllers.console.containers.console.args[0]=positional",
+		"--set-string", "controllers.console.containers.console.args[1]=--auth-mode=header",
+	)...)
+	if !strings.Contains(headerBehindBoundary, "--auth-mode=token") {
+		t.Fatalf("raw --auth-mode=header behind the boundary flipped the effective mode:\n%s", headerBehindBoundary)
+	}
+	if strings.Contains(headerBehindBoundary, "kind: NetworkPolicy") {
+		t.Fatalf("raw --auth-mode=header behind the boundary rendered a header policy for a token console:\n%s", headerBehindBoundary)
+	}
+	for _, want := range []string{"secretName: courier-console-session", "secretName: courier-console-tokens"} {
+		if !strings.Contains(headerBehindBoundary, want) {
+			t.Fatalf("token-mode console behind the boundary is missing %q:\n%s", want, headerBehindBoundary)
 		}
 	}
 }

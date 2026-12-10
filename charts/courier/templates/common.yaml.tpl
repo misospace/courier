@@ -13,6 +13,13 @@
 {{- $_ := set $img "tag" .Chart.AppVersion }}
 {{- end }}
 {{- $args := concat (list) ($container.args | default (list)) }}
+{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
+  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
+  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
+  pins both lists to those sources. They are declared before the first arg scan
+  so every injection scan and guard resolves flags through the same model. */}}
+{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
+{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
 {{- $hasExecutorImage := false }}
 {{- $hasOpenCodeAgent := false }}
 {{- $hasGithubMCPURL := false }}
@@ -591,24 +598,15 @@
 {{- if not $evidence.keySecret }}
 {{- fail "evidence.enabled requires evidence.keySecret" }}
 {{- end }}
-{{- $hasEvidenceKeySecret := false }}
-{{- $hasEvidenceBind := false }}
-{{- $hasEvidenceService := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--evidence-intake-key-secret=" $arg }}{{- $hasEvidenceKeySecret = true }}{{- end }}
-{{- if hasPrefix "--evidence-intake-bind=" $arg }}{{- $hasEvidenceBind = true }}{{- end }}
-{{- if hasPrefix "--evidence-intake-service=" $arg }}{{- $hasEvidenceService = true }}{{- end }}
+{{- /* Resolve the raw evidence-intake flags the way the manager parses them,
+  so one behind Go's first-non-flag boundary neither counts as set nor
+  suppresses the values-derived flag the manager will actually receive. */}}
+{{- $evidenceScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "evidence-intake-key-secret" "evidence-intake-bind" "evidence-intake-service") "out" $evidenceScan) }}
+{{- if not (get $evidenceScan "evidence-intake-key-secret.seen") }}{{- $args = append $args (printf "--evidence-intake-key-secret=%s" $evidence.keySecret) }}{{- end }}
+{{- if not (get $evidenceScan "evidence-intake-bind.seen") }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
+{{- if not (get $evidenceScan "evidence-intake-service.seen") }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
 {{- end }}
-{{- if not $hasEvidenceKeySecret }}{{- $args = append $args (printf "--evidence-intake-key-secret=%s" $evidence.keySecret) }}{{- end }}
-{{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
-{{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
-{{- end }}
-{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
-  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
-  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
-  pins both lists to those sources. */}}
-{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
-{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
 {{- $litellm := .Values.litellm }}
 {{- if $litellm.enabled }}
 {{- if not $litellm.operatorNamespaces }}
@@ -641,31 +639,28 @@
 {{- if not $contributeAPI.keySecret }}
 {{- fail "contributeAPI.enabled requires contributeAPI.keySecret" }}
 {{- end }}
-{{- $hasAdmissionKeySecret := false }}
-{{- $hasAdmissionBind := false }}
-{{- $hasReadKeySecret := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--contribute-admission-key-secret=" $arg }}{{- $hasAdmissionKeySecret = true }}{{- end }}
-{{- if hasPrefix "--contribute-admission-bind=" $arg }}{{- $hasAdmissionBind = true }}{{- end }}
-{{- if hasPrefix "--contribute-read-key-secret=" $arg }}{{- $hasReadKeySecret = true }}{{- end }}
-{{- end }}
-{{- if not $hasAdmissionKeySecret }}{{- $args = append $args (printf "--contribute-admission-key-secret=%s" $contributeAPI.keySecret) }}{{- end }}
-{{- if not $hasAdmissionBind }}{{- $args = append $args (printf "--contribute-admission-bind=:%d" (int $contributeAPI.port)) }}{{- end }}
-{{- if and $contributeAPI.readKeySecret (not $hasReadKeySecret) }}{{- $args = append $args (printf "--contribute-read-key-secret=%s" $contributeAPI.readKeySecret) }}{{- end }}
+{{- /* Resolve raw contribute-admission/read args through the manager's parser,
+  the same model the read-surface guard below uses, so a raw flag behind Go's
+  first-non-flag boundary no longer suppresses the listener flags the manager
+  needs to start serving admissions and status reads. */}}
+{{- $contributeScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "contribute-admission-key-secret" "contribute-admission-bind" "contribute-read-key-secret") "out" $contributeScan) }}
+{{- if not (get $contributeScan "contribute-admission-key-secret.seen") }}{{- $args = append $args (printf "--contribute-admission-key-secret=%s" $contributeAPI.keySecret) }}{{- end }}
+{{- if not (get $contributeScan "contribute-admission-bind.seen") }}{{- $args = append $args (printf "--contribute-admission-bind=:%d" (int $contributeAPI.port)) }}{{- end }}
+{{- if and $contributeAPI.readKeySecret (not (get $contributeScan "contribute-read-key-secret.seen")) }}{{- $args = append $args (printf "--contribute-read-key-secret=%s" $contributeAPI.readKeySecret) }}{{- end }}
 {{- end }}
 {{- $readAPI := .Values.readAPI }}
 {{- if $readAPI.enabled }}
 {{- if not $readAPI.keySecret }}
 {{- fail "readAPI.enabled requires readAPI.keySecret" }}
 {{- end }}
-{{- $hasReadAPITokenSecret := false }}
-{{- $hasReadAPIBind := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--readapi-token-secret=" $arg }}{{- $hasReadAPITokenSecret = true }}{{- end }}
-{{- if hasPrefix "--readapi-bind=" $arg }}{{- $hasReadAPIBind = true }}{{- end }}
-{{- end }}
-{{- if not $hasReadAPITokenSecret }}{{- $args = append $args (printf "--readapi-token-secret=%s" $readAPI.keySecret) }}{{- end }}
-{{- if not $hasReadAPIBind }}{{- $args = append $args (printf "--readapi-bind=:%d" (int $readAPI.port)) }}{{- end }}
+{{- /* Resolve raw readapi args through the manager's parser so one behind Go's
+  first-non-flag boundary no longer suppresses the values-derived token secret
+  and bind the manager needs to start the read API the Service routes to. */}}
+{{- $readAPIScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "readapi-token-secret" "readapi-bind") "out" $readAPIScan) }}
+{{- if not (get $readAPIScan "readapi-token-secret.seen") }}{{- $args = append $args (printf "--readapi-token-secret=%s" $readAPI.keySecret) }}{{- end }}
+{{- if not (get $readAPIScan "readapi-bind.seen") }}{{- $args = append $args (printf "--readapi-bind=:%d" (int $readAPI.port)) }}{{- end }}
 {{- end }}
 {{- $operatorAPI := .Values.operatorAPI }}
 {{- if $operatorAPI.enabled }}
@@ -817,7 +812,6 @@ the pair guard below rather than an opaque template error. */}}
 {{- $hasConsoleCookieSecure := false }}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
 {{- $effectiveTrustedHeader := $operatorConsole.auth.trustedHeader }}
-{{- $consoleArgCount := len $consoleArgs }}
 {{- /* The contribution-status pair is detected with the same courier.scanGoFlags
   model as the manager and raw-console scans, so the pair and read-surface
   guards below see the URL and token file the console binary actually runs:
@@ -858,30 +852,25 @@ the pair guard below rather than an opaque template error. */}}
 {{- fail "operatorConsole.contributeStatus.tokenSecret cannot reach courier-console: the injected --contribute-status-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
 {{- end }}
-{{- range $i, $arg := $consoleArgs }}
-{{- if hasPrefix "--auth-mode=" $arg }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = trimPrefix "--auth-mode=" $arg }}{{- end }}
-{{- if hasPrefix "--trusted-header=" $arg }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = trimPrefix "--trusted-header=" $arg }}{{- end }}
-{{- if hasPrefix "--session-key-file=" $arg }}{{- $hasConsoleSessionKeyFile = true }}{{- end }}
-{{- if hasPrefix "--operator-tokens-file=" $arg }}{{- $hasConsoleTokensFile = true }}{{- end }}
-{{- if hasPrefix "--backend-url=" $arg }}{{- $hasConsoleBackendURL = true }}{{- end }}
-{{- if hasPrefix "--forge-base-url=" $arg }}{{- $hasConsoleForgeURL = true }}{{- end }}
-{{- /* the contribute flags count in both spellings: --flag=value and a
-bare --flag whose value is the next argument, the spelling the binary's
-own parser also accepts, so the pair guard below sees what it will run. */}}
-{{- if hasPrefix "--contribute-url=" $arg }}{{- $hasConsoleContributeURL = true }}{{- $effectiveContributeURL = trimPrefix "--contribute-url=" $arg }}{{- end }}
-{{- if and (eq $arg "--contribute-url") (lt (add1 $i) $consoleArgCount) (not (hasPrefix "-" (index $consoleArgs (add1 $i)))) }}
-{{- $hasConsoleContributeURL = true }}
-{{- $effectiveContributeURL = index $consoleArgs (add1 $i) }}
-{{- end }}
-{{- if hasPrefix "--contribute-token-file=" $arg }}{{- $hasConsoleContributeTokenFile = true }}{{- $effectiveContributeToken = true }}{{- end }}
-{{- if and (eq $arg "--contribute-token-file") (lt (add1 $i) $consoleArgCount) (not (hasPrefix "-" (index $consoleArgs (add1 $i)))) }}
-{{- $hasConsoleContributeTokenFile = true }}
-{{- $effectiveContributeToken = true }}
-{{- end }}
-{{- if hasPrefix "--readapi-token-file=" $arg }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
-{{- if hasPrefix "--bind=" $arg }}{{- $hasConsoleBind = true }}{{- end }}
-{{- if hasPrefix "--cookie-secure=" $arg }}{{- $hasConsoleCookieSecure = true }}{{- end }}
-{{- end }}
+{{- /* Resolve the raw console args through courier-console's own parser so the
+  mode, pair, and injection guards below see exactly the flags the binary
+  parses: both spellings count, a value-taking flag consumes the next argument
+  whatever it looks like, and nothing behind Go's first-non-flag boundary
+  (positional, --, or -) counts or suppresses a values-derived flag. The
+  contribute-status flags are resolved by the scan above, not here. */}}
+{{- $consoleScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $consoleArgs "boolFlags" $consoleBoolFlags "watch" (list "auth-mode" "trusted-header" "session-key-file" "operator-tokens-file" "backend-url" "forge-base-url" "contribute-url" "contribute-token-file" "readapi-token-file" "bind" "cookie-secure") "out" $consoleScan) }}
+{{- if get $consoleScan "auth-mode.seen" }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = get $consoleScan "auth-mode" }}{{- end }}
+{{- if get $consoleScan "trusted-header.seen" }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = get $consoleScan "trusted-header" }}{{- end }}
+{{- if get $consoleScan "session-key-file.seen" }}{{- $hasConsoleSessionKeyFile = true }}{{- end }}
+{{- if get $consoleScan "operator-tokens-file.seen" }}{{- $hasConsoleTokensFile = true }}{{- end }}
+{{- if get $consoleScan "backend-url.seen" }}{{- $hasConsoleBackendURL = true }}{{- end }}
+{{- if get $consoleScan "forge-base-url.seen" }}{{- $hasConsoleForgeURL = true }}{{- end }}
+{{- if get $consoleScan "contribute-url.seen" }}{{- $hasConsoleContributeURL = true }}{{- $effectiveContributeURL = get $consoleScan "contribute-url" }}{{- end }}
+{{- if get $consoleScan "contribute-token-file.seen" }}{{- $hasConsoleContributeTokenFile = true }}{{- $effectiveContributeToken = true }}{{- end }}
+{{- if get $consoleScan "readapi-token-file.seen" }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
+{{- if get $consoleScan "bind.seen" }}{{- $hasConsoleBind = true }}{{- end }}
+{{- if get $consoleScan "cookie-secure.seen" }}{{- $hasConsoleCookieSecure = true }}{{- end }}
 {{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") }}
 {{- fail (printf "operator console auth mode %q must be token or header (operatorConsole.auth.mode or a raw --auth-mode override)" $effectiveMode) }}
 {{- end }}
