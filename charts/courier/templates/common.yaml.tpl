@@ -817,7 +817,6 @@ the pair guard below rather than an opaque template error. */}}
 {{- $hasConsoleCookieSecure := false }}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
 {{- $effectiveTrustedHeader := $operatorConsole.auth.trustedHeader }}
-{{- $consoleArgCount := len $consoleArgs }}
 {{- /* The contribution-status pair is detected with the same courier.scanGoFlags
   model as the manager and raw-console scans, so the pair and read-surface
   guards below see the URL and token file the console binary actually runs:
@@ -858,26 +857,29 @@ the pair guard below rather than an opaque template error. */}}
 {{- fail "operatorConsole.contributeStatus.tokenSecret cannot reach courier-console: the injected --contribute-status-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
 {{- end }}
-{{- range $i, $arg := $consoleArgs }}
+{{- /* The contribute POST pair is detected with the same courier.scanGoFlags
+  model as the status pair and the manager and raw-console scans, so the pair
+  guard below sees the URL and token file the console binary actually runs: both
+  -flag and --flag spellings, a bare flag consuming the following argument
+  whatever it looks like, and last occurrence winning. A bare flag followed by a
+  dash-prefixed argument takes that argument as its value rather than leaving the
+  pair incomplete, exactly as courier-console's parser does. The status scan
+  above already fails the render when this same argument list is one
+  courier-console would exit on, so this scan needs no broken-arg guard. */}}
+{{- $postArgScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $consoleArgs "boolFlags" $consoleBoolFlags "watch" (list "contribute-url" "contribute-token-file") "out" $postArgScan) }}
+{{- if hasKey $postArgScan "contribute-url" }}{{- $hasConsoleContributeURL = true }}{{- $effectiveContributeURL = get $postArgScan "contribute-url" }}{{- end }}
+{{- if hasKey $postArgScan "contribute-token-file" }}
+{{- $hasConsoleContributeTokenFile = true }}
+{{- $effectiveContributeToken = true }}
+{{- end }}
+{{- range $arg := $consoleArgs }}
 {{- if hasPrefix "--auth-mode=" $arg }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = trimPrefix "--auth-mode=" $arg }}{{- end }}
 {{- if hasPrefix "--trusted-header=" $arg }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = trimPrefix "--trusted-header=" $arg }}{{- end }}
 {{- if hasPrefix "--session-key-file=" $arg }}{{- $hasConsoleSessionKeyFile = true }}{{- end }}
 {{- if hasPrefix "--operator-tokens-file=" $arg }}{{- $hasConsoleTokensFile = true }}{{- end }}
 {{- if hasPrefix "--backend-url=" $arg }}{{- $hasConsoleBackendURL = true }}{{- end }}
 {{- if hasPrefix "--forge-base-url=" $arg }}{{- $hasConsoleForgeURL = true }}{{- end }}
-{{- /* the contribute flags count in both spellings: --flag=value and a
-bare --flag whose value is the next argument, the spelling the binary's
-own parser also accepts, so the pair guard below sees what it will run. */}}
-{{- if hasPrefix "--contribute-url=" $arg }}{{- $hasConsoleContributeURL = true }}{{- $effectiveContributeURL = trimPrefix "--contribute-url=" $arg }}{{- end }}
-{{- if and (eq $arg "--contribute-url") (lt (add1 $i) $consoleArgCount) (not (hasPrefix "-" (index $consoleArgs (add1 $i)))) }}
-{{- $hasConsoleContributeURL = true }}
-{{- $effectiveContributeURL = index $consoleArgs (add1 $i) }}
-{{- end }}
-{{- if hasPrefix "--contribute-token-file=" $arg }}{{- $hasConsoleContributeTokenFile = true }}{{- $effectiveContributeToken = true }}{{- end }}
-{{- if and (eq $arg "--contribute-token-file") (lt (add1 $i) $consoleArgCount) (not (hasPrefix "-" (index $consoleArgs (add1 $i)))) }}
-{{- $hasConsoleContributeTokenFile = true }}
-{{- $effectiveContributeToken = true }}
-{{- end }}
 {{- if hasPrefix "--readapi-token-file=" $arg }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
 {{- if hasPrefix "--bind=" $arg }}{{- $hasConsoleBind = true }}{{- end }}
 {{- if hasPrefix "--cookie-secure=" $arg }}{{- $hasConsoleCookieSecure = true }}{{- end }}

@@ -3977,6 +3977,61 @@ func TestChartRendersConsoleContributeForm(t *testing.T) {
 		t.Fatal("bare raw URL with a values token did not render the canonical token-file flag")
 	}
 
+	// The single-dash spelling is accepted by courier-console's flag parser,
+	// so a raw -contribute-url counts toward the effective pair exactly as
+	// --contribute-url does: a URL with no token fails the pair guard, so the
+	// chart never renders a console the binary would start unpaired.
+	for _, urlArg := range []string{
+		"--contribute-url=http://operator-override",
+		"-contribute-url=http://operator-override",
+	} {
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+urlArg,
+		)...)
+		if err == nil || !strings.Contains(out, "must be set together") ||
+			!strings.Contains(out, "operatorConsole.contribute.url") ||
+			!strings.Contains(out, "operatorConsole.contribute.tokenSecret") {
+			t.Fatalf("enabled console with %q and no token render error = %v, want the effective-pair message:\n%s", urlArg, err, out)
+		}
+	}
+
+	// A raw single-dash -contribute-url overrides the values-derived URL the
+	// same way the double-dash form does, and because the scan sees it the
+	// chart injects no duplicate --contribute-url that Go's last-wins parser
+	// would use to drop the operator's value.
+	singleDashOverride := runHelm(t, chartDir, operatorConsoleRenderArgs(append(configured,
+		"--set-string", "controllers.console.containers.console.args[0]=-contribute-url=http://operator-override")...)...)
+	if !strings.Contains(singleDashOverride, "-contribute-url=http://operator-override") {
+		t.Fatal("console output is missing the single-dash operator-supplied contribution URL")
+	}
+	if strings.Contains(singleDashOverride, "--contribute-url=http://courier-contribute-api") {
+		t.Fatal("single-dash contribution URL did not suppress the values-derived flag")
+	}
+
+	// A bare single-dash -contribute-url consumes the next argument as its
+	// value whatever it looks like, so a dash-prefixed next argument is not a
+	// token file: the pair is incomplete and the guard fails, exactly as the
+	// binary would run it.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=-contribute-url",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-token-file=/etc/courier/console/contribute-token",
+	)...)
+	if err == nil || !strings.Contains(out, "must be set together") {
+		t.Fatalf("bare single-dash contribution URL consuming a dash-prefixed arg render error = %v, want the effective-pair message:\n%s", err, out)
+	}
+
+	// A bare single-dash -contribute-url with a following value completes the
+	// pair with a values tokenSecret, and the canonical token-file flag rides
+	// the render.
+	bareSingleDash := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+		"--set-string", "controllers.console.containers.console.args[0]=-contribute-url",
+		"--set-string", "controllers.console.containers.console.args[1]=http://operator-override",
+	)...)
+	if !strings.Contains(bareSingleDash, "--contribute-token-file=/etc/courier/console/contribute-token") {
+		t.Fatal("bare single-dash contribution URL with a values token did not render the canonical token-file flag")
+	}
+
 	// A values override that omits the contribute block entirely must render
 	// a contribution-free console, not an opaque template error.
 	plain := runHelm(t, chartDir, operatorConsoleRenderArgs()...)
