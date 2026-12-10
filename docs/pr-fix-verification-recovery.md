@@ -133,13 +133,15 @@ Try the least invasive option that fits what you confirmed.
 4. **Operator requeue on Dispatch.** If the pull request has new, actionable
    feedback but the acknowledged generation will not reopen on its own, a
    Dispatch operator requeue (or marking the item back to the queue) is the
-   source-owned recovery. Dispatch's bounded stale-handout reclaimer can also
+   source-owned recovery. It issues a fresh generation, and it does not reset
+   the acknowledged one. Dispatch's bounded stale-handout reclaimer can also
    reclaim, but two facts matter: it is **disabled by default**, and it only
    reclaims a generation once **every agent that acknowledged it is provably
    inactive** for the window — and that guard looks at the whole agent, not one
    item. So a live connector that is busy with other work keeps one stale
-   acknowledged generation protected. Do not count on the reclaimer; confirm it,
-   or requeue.
+   acknowledged generation protected. Do not count on the reclaimer. Confirm
+   your deployment's settings (the knobs are listed under "What is still
+   unverified or owned elsewhere"), or requeue.
 
 ## What not to do
 
@@ -171,7 +173,17 @@ queue, a hand-out, or a settlement. Keep the two issues separate.
   for Courier to work correctly today.
 - **The stale-handout reclaimer is environment-specific.** It is disabled by
   default and agent-liveness-guarded. Whether it ever fires for a given stuck
-  ack depends on that Dispatch deployment.
+  ack depends on that Dispatch deployment. Three Dispatch-side facts back this
+  runbook, and all three were read from Dispatch's source, not assumed. An ack
+  pins its generation. The scheduled reclaimer is off by default. The
+  reclaimer's liveness guard looks at the whole agent, not one item. These
+  behaviors are deployment-tunable. The scheduled sweep is opt-in:
+  `DISPATCH_PR_FIX_SWEEP_INTERVAL_MS` must be a positive interval. The
+  scheduler itself is gated by `DISPATCH_SCHEDULER_ENABLED`. The manual sweep
+  endpoint stays callable even when the schedule is off. The reclaimer skips a
+  generation while any agent that acknowledged it shows activity inside
+  `PR_FIX_ACK_LIVENESS_MS` (24 hours by default). Confirm your deployment's
+  settings before relying on either recovery path.
 - **Courier never treats `Verifying` as workspace ownership.** A `Verifying` run
   fences its generation and reconciles with the world; it does not hold a
   checkout. Any future "release the fence on a superseded head" behavior must
