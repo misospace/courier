@@ -170,6 +170,47 @@ func TestChartLabelSourceAcceptsOperatorCredentialSeam(t *testing.T) {
 	}
 }
 
+// TestChartLabelSourceCredentialGuardFollowsManagerParsing pins the
+// credential guard's scan semantics against the manager's flag parser: a
+// later empty occurrence wins over an earlier non-empty one, and a
+// credential behind a positional argument stays invisible to the scan.
+// Both renders fail like the startup exit the manager's parser would cause
+// instead of shipping a manifest the manager would exit on.
+func TestChartLabelSourceCredentialGuardFollowsManagerParsing(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	emptyLast, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={--leader-elect,--observer-credential-secret,forge-creds,--observer-credential-secret=}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail when a trailing empty --observer-credential-secret= resolves last, but it succeeded:\n%s", emptyLast)
+	}
+	if !strings.Contains(emptyLast, "labelSource.enabled requires a non-empty") {
+		t.Fatalf("trailing empty credential did not reach the credential guard:\n%s", emptyLast)
+	}
+
+	behindPositional, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={run-positional,--observer-credential-secret=forge-creds}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail when the credential sits behind a positional argument, but it succeeded:\n%s", behindPositional)
+	}
+	if !strings.Contains(behindPositional, "labelSource.enabled requires a non-empty") {
+		t.Fatalf("credential behind a positional argument did not reach the credential guard:\n%s", behindPositional)
+	}
+}
+
 func TestRBACResourceNamesMatchCoderunCRD(t *testing.T) {
 	crd := mustReadChartFile(t, "crd-manifests/courier.misospace.dev_coderruns.yaml")
 	generated := mustReadRepositoryFile(t, "config/rbac/role.yaml")
@@ -698,6 +739,134 @@ func TestChartRendersLiteLLMDiscovery(t *testing.T) {
 	}
 	if !strings.Contains(out, "litellm.enabled requires litellm.operatorNamespaces") {
 		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+}
+
+// TestChartTwoTokenManagerArgsWinOverValues pins #1006 on the per-lane
+// manager args: a two-token value the old hasPrefix scan could not see must
+// win over the values-derived flag instead of being overridden by it, while
+// the inline form, valueless boolean flags, and repeated flags keep
+// rendering as they do today.
+func TestChartTwoTokenManagerArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	dispatchValues := []string{
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://values-dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.queueLane=queue-x",
+		"--set", "dispatch.laneProfile=lane-y",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+	}
+
+	twoTokenArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	twoTokenArgs = append(twoTokenArgs, "--set-string", "controllers.main.containers.main.args={--dispatch-base-url,https://user-dispatch.example.test}")
+	twoToken := runHelm(t, chartDir, twoTokenArgs...)
+	if count := strings.Count(twoToken, "--dispatch-base-url"); count != 1 {
+		t.Fatalf("two-token --dispatch-base-url produced %d flags, want exactly 1:\n%s", count, twoToken)
+	}
+	if count := strings.Count(twoToken, "https://user-dispatch.example.test"); count != 1 {
+		t.Fatalf("the user's --dispatch-base-url value rendered %d times, want exactly 1:\n%s", count, twoToken)
+	}
+	if strings.Contains(twoToken, "--dispatch-base-url=https://values-dispatch.example.test") {
+		t.Fatal("the values-derived --dispatch-base-url rode behind the user's explicit two-token arg")
+	}
+
+	repeatedArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	repeatedArgs = append(repeatedArgs, "--set-string", "controllers.main.containers.main.args={--dispatch-base-url,https://a.example,--dispatch-base-url,https://b.example}")
+	repeated := runHelm(t, chartDir, repeatedArgs...)
+	if count := strings.Count(repeated, "--dispatch-base-url"); count != 2 {
+		t.Fatalf("repeated --dispatch-base-url produced %d flags, want the user's two:\n%s", count, repeated)
+	}
+	if strings.Contains(repeated, "--dispatch-base-url=https://values-dispatch.example.test") {
+		t.Fatal("the values-derived --dispatch-base-url rode behind repeated explicit args")
+	}
+
+	bareBoolArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	bareBoolArgs = append(bareBoolArgs, "--set-string", "controllers.main.containers.main.args[0]=--dispatch-enabled")
+	bareBool := runHelm(t, chartDir, bareBoolArgs...)
+	if count := strings.Count(bareBool, "--dispatch-enabled"); count != 1 {
+		t.Fatalf("bare --dispatch-enabled produced %d mentions, want exactly the user's flag:\n%s", count, bareBool)
+	}
+}
+
+// TestChartTwoTokenSecureArgsWinOverValues pins #1006 on the credential and
+// image scans: a two-token --run-namespace wins over the values-derived
+// flag, and the label-source credential guard sees a two-token
+// --observer-credential-secret exactly as it sees the inline form.
+func TestChartTwoTokenSecureArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out := runHelm(t, chartDir, secureRenderArgs(
+		"--set-string", "controllers.main.containers.main.args={--run-namespace,user-runs-explicit}",
+	)...)
+	if count := strings.Count(out, "--run-namespace"); count != 1 {
+		t.Fatalf("two-token --run-namespace produced %d flags, want exactly 1:\n%s", count, out)
+	}
+	if count := strings.Count(out, "user-runs-explicit"); count != 1 {
+		t.Fatalf("the user's --run-namespace value rendered %d times, want exactly 1:\n%s", count, out)
+	}
+	if strings.Contains(out, "--run-namespace=courier-runs") {
+		t.Fatal("the values-derived --run-namespace rode behind the user's explicit two-token arg")
+	}
+
+	seam := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={--leader-elect,--observer-credential-secret,forge-creds}",
+	)
+	if count := strings.Count(seam, "--observer-credential-secret"); count != 1 {
+		t.Fatalf("two-token --observer-credential-secret produced %d mentions, want exactly 1:\n%s", count, seam)
+	}
+}
+
+// TestChartTwoTokenServiceArgsWinOverValues pins #1006 on the service
+// blocks: a two-token --evidence-intake-bind or --operator-api-bind wins
+// over the values-derived flag instead of being overridden by it.
+func TestChartTwoTokenServiceArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	evidence := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "evidence.enabled=true",
+		"--set", "evidence.keySecret=evidence-key",
+		"--set-string", "controllers.main.containers.main.args={--evidence-intake-bind,:9091}",
+	)
+	if count := strings.Count(evidence, "--evidence-intake-bind"); count != 1 {
+		t.Fatalf("two-token --evidence-intake-bind produced %d flags, want exactly 1:\n%s", count, evidence)
+	}
+	if strings.Contains(evidence, "--evidence-intake-bind=:8082") {
+		t.Fatal("the values-derived --evidence-intake-bind rode behind the user's explicit two-token arg")
+	}
+
+	operatorAPI := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "operatorAPI.enabled=true",
+		"--set", "operatorAPI.keySecret=action-token",
+		"--set-string", "controllers.main.containers.main.args={--operator-api-bind,:9095}",
+	)
+	if count := strings.Count(operatorAPI, "--operator-api-bind"); count != 1 {
+		t.Fatalf("two-token --operator-api-bind produced %d flags, want exactly 1:\n%s", count, operatorAPI)
+	}
+	if strings.Contains(operatorAPI, "--operator-api-bind=:8085") {
+		t.Fatal("the values-derived --operator-api-bind rode behind the user's explicit two-token arg")
 	}
 }
 
@@ -3068,6 +3237,44 @@ func TestChartRejectsOwnershipBoundaryThatStrandsRuns(t *testing.T) {
 			"--set", "dispatch.tokenSecret.name=dispatch-token-secret")...)
 	if err == nil || !strings.Contains(out, "must be deployed there") {
 		t.Fatalf("expected secure discovery outside secure.runNamespace to fail, err = %v:\n%s", err, out)
+	}
+
+	// An explicit --run-namespace arg is the run namespace the manager
+	// parses, inline or two-token, and the boundary must carry it.
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args[0]=--run-namespace=elsewhere",
+			"--set-string", "controllers.main.containers.main.args[1]=--owned-namespace=courier-runs")...)
+	if err == nil || !strings.Contains(out, "the explicit --run-namespace arg \"elsewhere\" must appear in explicit --owned-namespace args") {
+		t.Fatalf("expected an inline run namespace outside the boundary to fail, err = %v:\n%s", err, out)
+	}
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args={--run-namespace,elsewhere,--owned-namespace,courier-runs}")...)
+	if err == nil || !strings.Contains(out, "must appear in explicit --owned-namespace args") {
+		t.Fatalf("expected a two-token run namespace outside the boundary to fail, err = %v:\n%s", err, out)
+	}
+
+	// A boundary that carries the user's run namespace renders: the
+	// values-derived secure.runNamespace neither misfires the check nor
+	// rides behind the explicit arg.
+	alignedRun := runHelm(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args={--run-namespace,elsewhere,--owned-namespace,elsewhere}")...)
+	if count := strings.Count(alignedRun, "--run-namespace"); count != 1 {
+		t.Fatalf("aligned explicit run namespace produced %d run-namespace flags, want exactly 1:\n%s", count, alignedRun)
+	}
+	if strings.Contains(alignedRun, "--run-namespace=courier-runs") {
+		t.Fatal("the values-derived --run-namespace rode behind the aligned explicit arg")
+	}
+
+	// An explicit empty value leaves the manager without a run namespace,
+	// so the render fails instead of CrashLoopBackOff.
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args[0]=--run-namespace=")...)
+	if err == nil || !strings.Contains(out, "effective run namespace is empty") {
+		t.Fatalf("expected an explicit empty run namespace to fail, err = %v:\n%s", err, out)
 	}
 
 	// An owned namespace name that is not a DNS-1123 label fails at render.
