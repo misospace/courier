@@ -1,9 +1,9 @@
 {{- /* courier.scanGoFlags resolves watched flags through an argument list the
   way the Go flag package does, for the binary that will parse the list:
-  -flag and --flag both count, --flag=value and a bare --flag value take the
-  value (a bare flag takes the next argument whatever it looks like), and the
-  last occurrence wins. Parsing ends at the first positional argument or at
-  --, and a boolean flag never takes a separate value. boolFlags must list
+  -flag and --flag both count, --flag=value takes its inline value, a bare
+  --flag takes the next argument whatever it looks like unless the flag is a
+  boolean, which takes no value, and the last occurrence wins. Parsing ends
+  at the first positional argument or at --. boolFlags must list
   the binary's boolean flag names and knownFlags every flag the binary
   registers; TestGoFlagRegistriesMatchBinaries pins both lists to the flag
   registries of cmd/main.go and cmd/courier-console/main.go.
@@ -38,7 +38,7 @@
 {{- if or (eq $name "") (hasPrefix "-" $name) (has $name $helpFlags) }}
 {{- $stop = true }}{{- $_ := set $out "broken" true }}
 {{- else if has $name $watch }}
-{{- if not $inline }}
+{{- if and (not $inline) (not (has $name $bools)) }}
 {{- if lt (add1 $i) $count }}{{- $value = index $args (add1 $i) }}{{- $skip = true }}
 {{- else }}{{- $stop = true }}{{- $_ := set $out "broken" true }}{{- end }}
 {{- end }}

@@ -13,96 +13,48 @@
 {{- $_ := set $img "tag" .Chart.AppVersion }}
 {{- end }}
 {{- $args := concat (list) ($container.args | default (list)) }}
-{{- $hasExecutorImage := false }}
-{{- $hasOpenCodeAgent := false }}
-{{- $hasGithubMCPURL := false }}
-{{- $hasContext7MCPURL := false }}
-{{- $hasMetricsMCPURL := false }}
-{{- $hasDispatchEnabled := false }}
-{{- $hasDispatchBaseURL := false }}
-{{- $hasDispatchAgentName := false }}
-{{- $hasDispatchQueueLane := false }}
-{{- $hasDispatchLane := false }}
-{{- $hasDispatchLaneBinding := false }}
-{{- $hasDispatchRebaseExecutor := false }}
-{{- $hasDispatchRebaseCapable := false }}
-{{- $hasDispatchRebaseLane := false }}
-{{- $hasDispatchPollInterval := false }}
-{{- $hasDispatchHTTPTimeout := false }}
-{{- $hasLabelSourceEnabled := false }}
-{{- $hasLabelSourceRepos := false }}
-{{- $hasLabelSourceTriggerLabel := false }}
-{{- $hasLabelSourceFixLabel := false }}
-{{- $hasLabelSourceLane := false }}
-{{- $hasLabelSourcePollInterval := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--executor-image=" $arg }}
-{{- $hasExecutorImage = true }}
-{{- end }}
-{{- if hasPrefix "--opencode-agent=" $arg }}
-{{- $hasOpenCodeAgent = true }}
-{{- end }}
-{{- if hasPrefix "--github-mcp-url=" $arg }}
-{{- $hasGithubMCPURL = true }}
-{{- end }}
-{{- if hasPrefix "--context7-mcp-url=" $arg }}
-{{- $hasContext7MCPURL = true }}
-{{- end }}
-{{- if hasPrefix "--metrics-mcp-url=" $arg }}
-{{- $hasMetricsMCPURL = true }}
-{{- end }}
-{{- if or (eq $arg "--dispatch-enabled") (hasPrefix "--dispatch-enabled=" $arg) }}
-{{- $hasDispatchEnabled = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-base-url=" $arg }}
-{{- $hasDispatchBaseURL = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-agent-name=" $arg }}
-{{- $hasDispatchAgentName = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-queue-lane=" $arg }}
-{{- $hasDispatchQueueLane = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-lane=" $arg }}
-{{- $hasDispatchLane = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-lane-binding=" $arg }}
-{{- $hasDispatchLaneBinding = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-rebase-executor=" $arg }}
-{{- $hasDispatchRebaseExecutor = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-rebase-capable=" $arg }}
-{{- $hasDispatchRebaseCapable = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-rebase-lane=" $arg }}
-{{- $hasDispatchRebaseLane = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-poll-interval=" $arg }}
-{{- $hasDispatchPollInterval = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-http-timeout=" $arg }}
-{{- $hasDispatchHTTPTimeout = true }}
-{{- end }}
-{{- if or (eq $arg "--label-source-enabled") (hasPrefix "--label-source-enabled=" $arg) }}
-{{- $hasLabelSourceEnabled = true }}
-{{- end }}
-{{- if hasPrefix "--label-source-repos=" $arg }}
-{{- $hasLabelSourceRepos = true }}
-{{- end }}
-{{- if hasPrefix "--label-source-trigger-label=" $arg }}
-{{- $hasLabelSourceTriggerLabel = true }}
-{{- end }}
-{{- if hasPrefix "--label-source-fix-label=" $arg }}
-{{- $hasLabelSourceFixLabel = true }}
-{{- end }}
-{{- if hasPrefix "--label-source-lane=" $arg }}
-{{- $hasLabelSourceLane = true }}
-{{- end }}
-{{- if hasPrefix "--label-source-poll-interval=" $arg }}
-{{- $hasLabelSourcePollInterval = true }}
-{{- end }}
-{{- end }}
+{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
+  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
+  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
+  pins both lists to those sources. */}}
+{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
+{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
+{{- /* Every flag each binary registers, so courier.scanGoFlags can refuse a
+  flag the binary does not define the way flag.Parse does: the manager list is
+  cmd/main.go's registrations plus the five zap.Options.BindFlags flags and
+  the kubeconfig flag controller-runtime's client/config init registers, the
+  console list is parseFlags in cmd/courier-console/main.go.
+  TestGoFlagRegistriesMatchBinaries pins both lists to those sources. */}}
+{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "litellm-operator-namespace" "litellm-proxy-selector" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
+{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
+{{- /* Resolve the raw executor, MCP, dispatch, and label-source args through
+  courier.scanGoFlags, the manager's own parser model, so a raw flag behind
+  Go's first-non-flag boundary neither counts as set nor suppresses the
+  values-derived flag the manager will actually receive. */}}
+{{- $injectionScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "executor-image" "opencode-agent" "github-mcp-url" "context7-mcp-url" "metrics-mcp-url" "dispatch-enabled" "dispatch-base-url" "dispatch-agent-name" "dispatch-queue-lane" "dispatch-lane" "dispatch-lane-binding" "dispatch-rebase-executor" "dispatch-rebase-capable" "dispatch-rebase-lane" "dispatch-poll-interval" "dispatch-http-timeout" "label-source-enabled" "label-source-repos" "label-source-trigger-label" "label-source-fix-label" "label-source-lane" "label-source-poll-interval") "out" $injectionScan) }}
+{{- $hasExecutorImage := get $injectionScan "executor-image.seen" }}
+{{- $hasOpenCodeAgent := get $injectionScan "opencode-agent.seen" }}
+{{- $hasGithubMCPURL := get $injectionScan "github-mcp-url.seen" }}
+{{- $hasContext7MCPURL := get $injectionScan "context7-mcp-url.seen" }}
+{{- $hasMetricsMCPURL := get $injectionScan "metrics-mcp-url.seen" }}
+{{- $hasDispatchEnabled := get $injectionScan "dispatch-enabled.seen" }}
+{{- $hasDispatchBaseURL := get $injectionScan "dispatch-base-url.seen" }}
+{{- $hasDispatchAgentName := get $injectionScan "dispatch-agent-name.seen" }}
+{{- $hasDispatchQueueLane := get $injectionScan "dispatch-queue-lane.seen" }}
+{{- $hasDispatchLane := get $injectionScan "dispatch-lane.seen" }}
+{{- $hasDispatchLaneBinding := get $injectionScan "dispatch-lane-binding.seen" }}
+{{- $hasDispatchRebaseExecutor := get $injectionScan "dispatch-rebase-executor.seen" }}
+{{- $hasDispatchRebaseCapable := get $injectionScan "dispatch-rebase-capable.seen" }}
+{{- $hasDispatchRebaseLane := get $injectionScan "dispatch-rebase-lane.seen" }}
+{{- $hasDispatchPollInterval := get $injectionScan "dispatch-poll-interval.seen" }}
+{{- $hasDispatchHTTPTimeout := get $injectionScan "dispatch-http-timeout.seen" }}
+{{- $hasLabelSourceEnabled := get $injectionScan "label-source-enabled.seen" }}
+{{- $hasLabelSourceRepos := get $injectionScan "label-source-repos.seen" }}
+{{- $hasLabelSourceTriggerLabel := get $injectionScan "label-source-trigger-label.seen" }}
+{{- $hasLabelSourceFixLabel := get $injectionScan "label-source-fix-label.seen" }}
+{{- $hasLabelSourceLane := get $injectionScan "label-source-lane.seen" }}
+{{- $hasLabelSourcePollInterval := get $injectionScan "label-source-poll-interval.seen" }}
 {{- if not $hasExecutorImage }}
 {{- $args = append $args (printf "--executor-image=ghcr.io/misospace/courier-opencode:%s" .Chart.AppVersion) }}
 {{- end }}
@@ -219,18 +171,13 @@
 {{- if or (not $labelSource.repos) (not $labelSource.lane) }}
 {{- fail "labelSource.enabled requires labelSource.repos and labelSource.lane" }}
 {{- end }}
+{{- /* Resolve raw credential args through the manager's parser so a forge
+  credential behind Go's first-non-flag boundary no longer satisfies the label
+  source guard: the manager never parses it, so it has no credential to reuse. */}}
+{{- $credentialScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "git-credential-secret" "github-credential-secret" "observer-credential-secret") "out" $credentialScan) }}
 {{- $hasCredential := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--git-credential-secret=" $arg }}
-{{- if ne (trimPrefix "--git-credential-secret=" $arg) "" }}{{- $hasCredential = true }}{{- end }}
-{{- end }}
-{{- if hasPrefix "--github-credential-secret=" $arg }}
-{{- if ne (trimPrefix "--github-credential-secret=" $arg) "" }}{{- $hasCredential = true }}{{- end }}
-{{- end }}
-{{- if hasPrefix "--observer-credential-secret=" $arg }}
-{{- if ne (trimPrefix "--observer-credential-secret=" $arg) "" }}{{- $hasCredential = true }}{{- end }}
-{{- end }}
-{{- end }}
+{{- range $name := (list "git-credential-secret" "github-credential-secret" "observer-credential-secret") }}{{- if ne (default "" (get $credentialScan $name)) "" }}{{- $hasCredential = true }}{{- end }}{{- end }}
 {{- if not $hasCredential }}
 {{- fail "labelSource.enabled requires a non-empty --observer-credential-secret, --github-credential-secret, or --git-credential-secret arg: the label source reuses the operator's own forge credential and fails fast without one" }}
 {{- end }}
@@ -603,20 +550,6 @@
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
 {{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
 {{- end }}
-{{- /* The boolean flag names courier.scanGoFlags needs: the manager's from
-  cmd/main.go plus zap-devel from zap.Options.BindFlags, the console's from
-  parseFlags in cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries
-  pins both lists to those sources. */}}
-{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
-{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
-{{- /* Every flag each binary registers, so courier.scanGoFlags can refuse a
-  flag the binary does not define the way flag.Parse does: the manager list is
-  cmd/main.go's registrations plus the five zap.Options.BindFlags flags and
-  the kubeconfig flag controller-runtime's client/config init registers, the
-  console list is parseFlags in cmd/courier-console/main.go.
-  TestGoFlagRegistriesMatchBinaries pins both lists to those sources. */}}
-{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "litellm-operator-namespace" "litellm-proxy-selector" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
-{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
 {{- $litellm := .Values.litellm }}
 {{- if $litellm.enabled }}
 {{- if not $litellm.operatorNamespaces }}
@@ -680,12 +613,13 @@
 {{- if not $operatorAPI.keySecret }}
 {{- fail "operatorAPI.enabled requires operatorAPI.keySecret" }}
 {{- end }}
-{{- $hasOperatorAPITokenSecret := false }}
-{{- $hasOperatorAPIBind := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--operator-api-token-secret=" $arg }}{{- $hasOperatorAPITokenSecret = true }}{{- end }}
-{{- if hasPrefix "--operator-api-bind=" $arg }}{{- $hasOperatorAPIBind = true }}{{- end }}
-{{- end }}
+{{- /* Resolve raw operator-api args through the manager's parser so a flag
+  behind Go's first-non-flag boundary no longer suppresses the values-derived
+  token secret and bind the manager needs to start the operator API. */}}
+{{- $operatorAPIScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "operator-api-token-secret" "operator-api-bind") "out" $operatorAPIScan) }}
+{{- $hasOperatorAPITokenSecret := get $operatorAPIScan "operator-api-token-secret.seen" }}
+{{- $hasOperatorAPIBind := get $operatorAPIScan "operator-api-bind.seen" }}
 {{- if not $hasOperatorAPITokenSecret }}{{- $args = append $args (printf "--operator-api-token-secret=%s" $operatorAPI.keySecret) }}{{- end }}
 {{- if not $hasOperatorAPIBind }}{{- $args = append $args (printf "--operator-api-bind=:%d" (int $operatorAPI.port)) }}{{- end }}
 {{- end }}

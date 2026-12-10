@@ -183,13 +183,20 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 		t.Fatalf("$consoleKnownFlags = %v, want every flag cmd/courier-console/main.go registers %v", got, sortedKeys(consoleKnown))
 	}
 
-	// Every flag courier.scanGoFlags watches must exist as a value-taking
-	// flag in the binary that resolves it.
-	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace"}
+	// Every flag courier.scanGoFlags watches must exist in the binary that
+	// resolves it: value flags as value registrations, booleans (watched so a
+	// bare --flag does not swallow the next argument) as boolean registrations.
+	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace", "executor-image", "opencode-agent", "github-mcp-url", "context7-mcp-url", "metrics-mcp-url", "dispatch-base-url", "dispatch-agent-name", "dispatch-queue-lane", "dispatch-lane", "dispatch-lane-binding", "dispatch-rebase-executor", "dispatch-rebase-capable", "dispatch-rebase-lane", "dispatch-poll-interval", "dispatch-http-timeout", "label-source-repos", "label-source-trigger-label", "label-source-fix-label", "label-source-lane", "label-source-poll-interval", "git-credential-secret", "github-credential-secret", "observer-credential-secret", "operator-api-token-secret", "operator-api-bind"}
+	managerBoolWatch := []string{"dispatch-enabled", "label-source-enabled"}
 	consoleWatch := []string{"contribute-status-url", "contribute-status-token-file"}
 	for _, name := range managerWatch {
 		if !manager.value[name] {
 			t.Fatalf("watched manager flag --%s is not registered as a value flag in cmd/main.go", name)
+		}
+	}
+	for _, name := range managerBoolWatch {
+		if !manager.bools[name] {
+			t.Fatalf("watched manager flag --%s is not registered as a boolean flag in cmd/main.go", name)
 		}
 	}
 	for _, name := range consoleWatch {
@@ -198,7 +205,7 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 		}
 	}
 	scan := mustReadChartFile(t, "templates/_arg-scan.tpl")
-	for _, name := range append(managerWatch, consoleWatch...) {
+	for _, name := range append(append(managerWatch, managerBoolWatch...), consoleWatch...) {
 		if !strings.Contains(template, `"`+name+`"`) {
 			t.Fatalf("chart template no longer watches --%s", name)
 		}

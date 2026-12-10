@@ -170,6 +170,126 @@ func TestChartLabelSourceAcceptsOperatorCredentialSeam(t *testing.T) {
 	}
 }
 
+// TestChartManagerInjectionScansRespectGoFlagBoundary pins that the manager
+// injection scans resolve raw controllers.main args the way Go's flag package
+// does, so a raw flag written behind the first positional argument, --, or -
+// no longer suppresses the values-derived flag the manager will actually
+// parse. Each row covers one family from issue #1040; the values-derived flag
+// must appear even though the raw flag rides behind the boundary.
+func TestChartManagerInjectionScansRespectGoFlagBoundary(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	const dispatchValues = "https://values-dispatch.example"
+	cases := []struct {
+		name string
+		sets []string
+		mgr  []string
+		want []string
+	}{
+		{
+			name: "executor-image behind --",
+			mgr:  []string{"--", "--executor-image=raw-exec"},
+			want: []string{"--executor-image=ghcr.io/misospace/courier-opencode:", "--executor-image=raw-exec"},
+		},
+		{
+			name: "metrics-mcp-url behind a positional",
+			sets: []string{"--set", "executor.mcp.metricsURL=https://values-mcp.example"},
+			mgr:  []string{"positional", "--metrics-mcp-url=https://raw-mcp.example"},
+			want: []string{"--metrics-mcp-url=https://values-mcp.example", "--metrics-mcp-url=https://raw-mcp.example"},
+		},
+		{
+			name: "dispatch-base-url behind --",
+			sets: dispatchRenderSet(dispatchValues),
+			mgr:  []string{"--", "--dispatch-base-url=https://raw-dispatch.example"},
+			want: []string{"--dispatch-base-url=" + dispatchValues, "--dispatch-base-url=https://raw-dispatch.example"},
+		},
+		{
+			name: "bare dispatch-enabled bool behind a positional",
+			sets: dispatchRenderSet(dispatchValues),
+			mgr:  []string{"positional", "--dispatch-enabled"},
+			want: []string{"--dispatch-enabled=true"},
+		},
+		{
+			name: "bare label-source-enabled bool behind a positional",
+			sets: []string{
+				"--set", "labelSource.enabled=true",
+				"--set", "labelSource.repos={owner/one}",
+				"--set", "labelSource.lane=lane-y",
+			},
+			mgr: []string{
+				"--observer-credential-secret=obs-creds",
+				"positional",
+				"--label-source-enabled",
+			},
+			want: []string{"--label-source-enabled=true"},
+		},
+		{
+			name: "operator-api-token-secret behind -",
+			sets: []string{"--set", "operatorAPI.enabled=true", "--set", "operatorAPI.keySecret=values-ops"},
+			mgr:  []string{"-", "--operator-api-token-secret=raw-ops"},
+			want: []string{"--operator-api-token-secret=values-ops", "--operator-api-token-secret=raw-ops"},
+		},
+	}
+	for _, tc := range cases {
+		helmArgs := append([]string{"template", "courier", "."}, tc.sets...)
+		for i, arg := range tc.mgr {
+			helmArgs = append(helmArgs, "--set-string", fmt.Sprintf("controllers.main.containers.main.args[%d]=%s", i, arg))
+		}
+		out := runHelm(t, chartDir, helmArgs...)
+		for _, want := range tc.want {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: output is missing %q", tc.name, want)
+			}
+		}
+	}
+}
+
+// TestChartLabelSourceRejectsCredentialBehindGoFlagBoundary pins the credential
+// guard against the same boundary: a forge credential written behind -- is one
+// the manager never parses, so the label source has no credential to reuse and
+// the render must fail.
+func TestChartLabelSourceRejectsCredentialBehindGoFlagBoundary(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args[0]=--",
+		"--set-string", "controllers.main.containers.main.args[1]=--observer-credential-secret=obs-creds",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail with the only credential behind --, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "labelSource.enabled requires a non-empty") {
+		t.Fatalf("expected the label-source credential guard, got:\n%s", out)
+	}
+}
+
+// dispatchRenderSet returns the --set pairs that enable Dispatch with a
+// queue-lane/lane-profile binding on the given base URL.
+func dispatchRenderSet(baseURL string) []string {
+	return []string{
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=" + baseURL,
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.queueLane=queue-x",
+		"--set", "dispatch.laneProfile=lane-y",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.tokenSecret.key=agent-token",
+	}
+}
+
 func TestRBACResourceNamesMatchCoderunCRD(t *testing.T) {
 	crd := mustReadChartFile(t, "crd-manifests/courier.misospace.dev_coderruns.yaml")
 	generated := mustReadRepositoryFile(t, "config/rbac/role.yaml")
