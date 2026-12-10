@@ -227,18 +227,28 @@ func TestRunnerMakesProgressAfterExclusionOverflow(t *testing.T) {
 // retained run that published and sits in Verifying keeps the acknowledged
 // PR-fix generation fenced, so a re-offer of that same generation is absorbed
 // by dedupe and re-acked without a second writer, and its unsettled attempt is
-// never discarded. The fence is generation-scoped, so new evidence Dispatch
-// hands back at a fresh generation reaches a worker as a successor run. This is
-// Courier's half of "new actionable evidence can reach an eligible worker
-// without creating duplicate writers"; whether Dispatch issues that fresh
-// generation while the old ack is live is the source's lifecycle decision.
+// never discarded. The fixture models the attempt's published head and the
+// hand-out receipt Dispatch stamped on each generation, alongside the synthetic
+// PR, attempt, and generation. The fence is generation-scoped, so new evidence
+// Dispatch hands back at a fresh generation reaches a worker as a successor
+// run. This is Courier's half of "new actionable evidence can reach an
+// eligible worker without creating duplicate writers"; whether Dispatch issues
+// that fresh generation while the old ack is live is the source's lifecycle
+// decision.
 func TestRunnerVerifyingRunReOfferAndGenerationBump(t *testing.T) {
 	const pr = 77
+	// publishedHead is the commit the run pushed and published before it
+	// entered Verifying; the hand-out token is the receipt Dispatch stamps
+	// on each generation's hand-out.
+	const publishedHead = "10170000000000000000000000000000000000aa"
+	handoutToken := func(generation int) string {
+		return fmt.Sprintf("handout-token-%d", generation)
+	}
 	followupID := func(generation int) string {
 		return dispatch.EncodeWorkID(dispatch.Task{
 			Type:        "followup-pr",
 			PullRequest: &dispatch.PullRequest{Repo: "acme/widgets", Number: pr},
-			PRFixItem:   &dispatch.PRFixItem{ID: "item-77", Generation: generation, OriginalClaimant: "worker"},
+			PRFixItem:   &dispatch.PRFixItem{ID: "item-77", Generation: generation, HandoutToken: handoutToken(generation), OriginalClaimant: "worker"},
 		})
 	}
 	followupTask := func(generation int) map[string]any {
@@ -247,7 +257,7 @@ func TestRunnerVerifyingRunReOfferAndGenerationBump(t *testing.T) {
 			"shouldRun":   true,
 			"pullRequest": map[string]any{"repoFullName": "acme/widgets", "number": pr},
 			"prFixItem": map[string]any{
-				"id": "item-77", "generation": generation, "originalClaimant": "worker",
+				"id": "item-77", "generation": generation, "handoutToken": handoutToken(generation), "originalClaimant": "worker",
 			},
 			"prFixExclusions": map[string]any{"version": 1, "skipped": []any{}},
 		}
@@ -269,7 +279,12 @@ func TestRunnerVerifyingRunReOfferAndGenerationBump(t *testing.T) {
 			Ref:        pr,
 			Lane:       "local",
 		},
-		Status: courierv1alpha1.CoderRunStatus{Phase: courierv1alpha1.PhaseVerifying, PR: "77"},
+		Status: courierv1alpha1.CoderRunStatus{
+			Phase:      courierv1alpha1.PhaseVerifying,
+			PR:         "77",
+			HeadSHA:    publishedHead,
+			LastCommit: publishedHead,
+		},
 	}
 
 	var mu sync.Mutex
@@ -385,6 +400,236 @@ func TestRunnerVerifyingRunReOfferAndGenerationBump(t *testing.T) {
 	mu.Unlock()
 	if !sawGeneration4 {
 		t.Fatalf("hand-out acks = %v, want a generation-4 ack for the successor", acks)
+	}
+}
+
+// TestRunnerVerifyingFenceSurvivesRestartStaleAckAndHeadChange pins the #1017
+// regression cases the basic re-offer test does not reach. The fence a retained
+// Verifying run holds is derived from the cluster each poll, not from runner
+// memory, and it is generation-scoped, not head-scoped:
+//
+//   - restart: a fresh runner process over the same cluster re-derives the
+//     fence and keeps absorbing re-offers of the acknowledged generation, so a
+//     restart never spawns a duplicate writer.
+//   - stale acknowledgment: a lost hand-out ack (the endpoint refuses) still
+//     leaves the re-offer absorbed — the hand-out stays in the reclaimable
+//     state Dispatch's reclaimer owns, but Courier never turns it into a
+//     second run.
+//   - head change: the run still records the head it published even though the
+//     live head moved; the moved head neither releases the fence nor creates a
+//     duplicate writer for the same generation. Only a fresh generation reaches
+//     a worker as a successor.
+func TestRunnerVerifyingFenceSurvivesRestartStaleAckAndHeadChange(t *testing.T) {
+	const pr = 77
+	const publishedHead = "10170000000000000000000000000000000000aa"
+	const movedHead = "10170000000000000000000000000000000000bb"
+	handoutToken := func(generation int) string {
+		return fmt.Sprintf("handout-token-%d", generation)
+	}
+	followupID := func(generation int) string {
+		return dispatch.EncodeWorkID(dispatch.Task{
+			Type:        "followup-pr",
+			PullRequest: &dispatch.PullRequest{Repo: "acme/widgets", Number: pr},
+			PRFixItem:   &dispatch.PRFixItem{ID: "item-77", Generation: generation, HandoutToken: handoutToken(generation), OriginalClaimant: "worker"},
+		})
+	}
+	followupTask := func(generation int) map[string]any {
+		return map[string]any{
+			"type":        "followup-pr",
+			"shouldRun":   true,
+			"pullRequest": map[string]any{"repoFullName": "acme/widgets", "number": pr},
+			"prFixItem": map[string]any{
+				"id": "item-77", "generation": generation, "handoutToken": handoutToken(generation), "originalClaimant": "worker",
+			},
+			"prFixExclusions": map[string]any{"version": 1, "skipped": []any{}},
+		}
+	}
+
+	lane := &courierv1alpha1.LaneProfile{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "courier", Name: "local"},
+		Spec:       courierv1alpha1.LaneProfileSpec{Concurrency: 8},
+	}
+	retained := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "retained-verifying", Namespace: "courier"},
+		Spec: courierv1alpha1.CoderRunSpec{
+			Source:     "dispatch",
+			WorkItemID: followupID(3),
+			Mode:       courierv1alpha1.ModeFixPR,
+			Repo:       "acme/widgets",
+			Ref:        pr,
+			Lane:       "local",
+		},
+		Status: courierv1alpha1.CoderRunStatus{
+			Phase:      courierv1alpha1.PhaseVerifying,
+			PR:         "77",
+			HeadSHA:    publishedHead,
+			LastCommit: publishedHead,
+		},
+	}
+
+	var mu sync.Mutex
+	var exclusions [][]string
+	var acks []map[string]any
+	offerGeneration := 3
+	failAcks := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodPost && r.URL.Path == "/api/pr-fix-queue/ack" {
+			var ack map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&ack); err != nil {
+				t.Errorf("decode hand-out ack: %v", err)
+			}
+			if failAcks {
+				// A lost acknowledgment: the hand-out stays reclaimable, but
+				// the source must never turn the re-offer into a duplicate.
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "ack lost"})
+				return
+			}
+			acks = append(acks, ack)
+			_ = json.NewEncoder(w).Encode(map[string]any{"acknowledged": true})
+			return
+		}
+		exclusions = append(exclusions, r.URL.Query()["exclude_pr_fix"])
+		_ = json.NewEncoder(w).Encode(followupTask(offerGeneration))
+	}))
+	defer server.Close()
+
+	httpClient, err := dispatch.NewClient(server.URL, "worker", "token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpClient.WithOwnershipBindings(map[string]string{"worker": ""})
+	httpClient.WithPRFixExclusions(true).WithPullRequestStateChecker(dispatch.PullRequestStateCheckerFunc(
+		func(context.Context, string, int) (dispatch.PullRequestState, error) {
+			return dispatch.PullRequestState{State: "open"}, nil
+		}))
+	scheme := runtime.NewScheme()
+	if err := courierv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lane, retained).Build()
+	// newRunner builds a fresh runner process over the same cluster. Each call
+	// has empty in-memory dedupe state, so a fence that only lives in memory
+	// would fail to re-derive after a restart.
+	newRunner := func() *source.Runner {
+		return source.NewRunner(kubeClient, dispatch.New(httpClient), source.RunnerConfig{Source: "dispatch", LaneProfile: "local", Namespace: "courier"})
+	}
+
+	totalRuns := func() int {
+		var runs courierv1alpha1.CoderRunList
+		if err := kubeClient.List(context.Background(), &runs, client.InNamespace("courier")); err != nil {
+			t.Fatal(err)
+		}
+		return len(runs.Items)
+	}
+	getRetained := func() courierv1alpha1.CoderRun {
+		var run courierv1alpha1.CoderRun
+		if err := kubeClient.Get(context.Background(), client.ObjectKey{Namespace: "courier", Name: "retained-verifying"}, &run); err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	countWorkItem := func(id string) int {
+		var runs courierv1alpha1.CoderRunList
+		if err := kubeClient.List(context.Background(), &runs, client.InNamespace("courier")); err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, run := range runs.Items {
+			if run.Spec.WorkItemID == id {
+				count++
+			}
+		}
+		return count
+	}
+	lastExclusions := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(exclusions) == 0 {
+			return nil
+		}
+		return append([]string(nil), exclusions[len(exclusions)-1]...)
+	}
+
+	// Phase 1 — first process: the acknowledged generation is re-offered and
+	// absorbed, fenced, and re-acked. No duplicate writer.
+	first := newRunner()
+	if err := first.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !containsString(lastExclusions(), "acme/widgets#77@3") {
+		t.Fatalf("exclusions = %v, want the retained generation fenced", lastExclusions())
+	}
+	if totalRuns() != 1 {
+		t.Fatalf("runs = %d after re-offer, want 1", totalRuns())
+	}
+
+	// Phase 2 — restart: a fresh runner process re-derives the fence from the
+	// cluster and still absorbs the re-offer. A memory-only fence would fail
+	// here and spawn a duplicate.
+	restarted := newRunner()
+	if err := restarted.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !containsString(lastExclusions(), "acme/widgets#77@3") {
+		t.Fatalf("exclusions after restart = %v, want the fence re-derived from the cluster", lastExclusions())
+	}
+	if totalRuns() != 1 {
+		t.Fatalf("runs = %d after restart re-offer, want 1: a restart must not duplicate the writer", totalRuns())
+	}
+
+	// Phase 3 — stale acknowledgment: the hand-out ack is lost. The re-offer is
+	// still absorbed (no duplicate run); the lost ack is Dispatch's to reclaim,
+	// never a second writer's.
+	mu.Lock()
+	failAcks = true
+	mu.Unlock()
+	if err := restarted.Poll(context.Background()); err != nil {
+		t.Fatalf("a lost hand-out ack must not fail the poll: %v", err)
+	}
+	mu.Lock()
+	failAcks = false
+	mu.Unlock()
+	if totalRuns() != 1 {
+		t.Fatalf("runs = %d after a lost ack, want 1: a stale ack must not create a duplicate writer", totalRuns())
+	}
+
+	// Phase 4 — head change: the live head moved after publication, but the run
+	// still records the head it published and the same-generation re-offer is
+	// still absorbed. The moved head neither releases the fence nor spawns a
+	// duplicate writer for the acknowledged generation.
+	if err := restarted.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := getRetained(); got.Status.HeadSHA != publishedHead || got.Status.HeadSHA == movedHead {
+		t.Fatalf("retained headSHA = %q, want the published head %q (the run does not adopt the moved head)", got.Status.HeadSHA, publishedHead)
+	}
+	if totalRuns() != 1 {
+		t.Fatalf("runs = %d after a head change, want 1: a moved head must not duplicate the writer", totalRuns())
+	}
+
+	// Phase 5 — a fresh generation (new evidence at the moved head) reaches a
+	// worker as a successor, while the retained generation-3 attempt and its
+	// recorded head survive intact.
+	mu.Lock()
+	offerGeneration = 4
+	mu.Unlock()
+	if err := restarted.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if countWorkItem(followupID(4)) != 1 {
+		t.Fatal("a fresh generation did not reach a worker: no successor run")
+	}
+	if countWorkItem(followupID(3)) != 1 {
+		t.Fatal("the retained unsettled generation-3 attempt was discarded")
+	}
+	if totalRuns() != 2 {
+		t.Fatalf("runs = %d, want the retained run plus one successor", totalRuns())
+	}
+	if got := getRetained(); got.Status.HeadSHA != publishedHead {
+		t.Fatalf("retained headSHA = %q after the successor, want it left at the published head %q", got.Status.HeadSHA, publishedHead)
 	}
 }
 
