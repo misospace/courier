@@ -59,12 +59,31 @@ def make_tar_xz(path, members):
             add_bytes(tar, name, data)
 
 
-def make_debian(work, name="bash", version="5.2.15-2+b13", upstream="5.2.15", copyright_text=COPYRIGHT_TEXT, orig_license=GPL_TEXT, signed=True):
+def write_dsc(path, payload, signed=True):
+    armored = [
+        "-----BEGIN PGP SIGNED MESSAGE-----",
+        "Hash: SHA256",
+        "",
+        *payload,
+        "-----BEGIN PGP SIGNATURE-----",
+        "",
+        "ZmFrZQ==",
+        "-----END PGP SIGNATURE-----",
+    ]
+    path.write_text("\n".join(armored if signed else payload) + "\n", encoding="utf-8")
+    return path
+
+
+def make_debian(work, name="bash", version="5.2.15-2+b13", upstream="5.2.15", copyright_text=COPYRIGHT_TEXT, orig_license=GPL_TEXT, orig_copyright=None, signed=True):
     orig = work / f"{name}_{upstream}.orig.tar.gz"
     members = [(f"{name}-{upstream}/Makefile", b"all:\n")]
     if orig_license is not None:
         members.append((f"{name}-{upstream}/COPYING", orig_license))
+    if orig_copyright is not None:
+        members.append((f"{name}-{upstream}/debian/copyright", orig_copyright))
     make_tar_gz(orig, members)
+    signature = work / f"{name}_{upstream}.orig.tar.gz.asc"
+    signature.write_bytes(b"-----BEGIN PGP SIGNATURE-----\nZmFrZQ==\n-----END PGP SIGNATURE-----\n")
     patch = work / f"{name}_{version}.debian.tar.xz"
     patch_members = [("debian/rules", b"#!/usr/bin/make -f\n")]
     if copyright_text is not None:
@@ -79,26 +98,44 @@ def make_debian(work, name="bash", version="5.2.15-2+b13", upstream="5.2.15", co
         "",
         "Files:",
     ]
-    for path in (orig, patch):
+    for path in (orig, signature, patch):
         data = path.read_bytes()
         payload.append(
             f" {hashlib.md5(data).hexdigest()} {hashlib.sha1(data).hexdigest()} {sha256_bytes(data)} {len(data)} {path.name}"
         )
     payload.append("Checksums-Sha256:")
-    for path in (orig, patch):
+    for path in (orig, signature, patch):
         data = path.read_bytes()
         payload.append(f" {sha256_bytes(data)} {len(data)} {path.name}")
-    armored = [
-        "-----BEGIN PGP SIGNED MESSAGE-----",
-        "Hash: SHA256",
+    write_dsc(dsc, payload, signed=signed)
+    return {
+        "name": name,
+        "version": version,
+        "kind": "debian",
+        "license": "GPL-3.0-or-later",
+        "artifacts": [{"url": file_url(dsc), "sha256": sha256_file(dsc)}],
+    }
+
+
+def make_debian_native(work, name="netbase", version="6.6", root="work", copyright_text=COPYRIGHT_TEXT, signed=True):
+    """A native (3.0 native) Debian source: one <name>_<version>.tar.xz carrying debian/copyright."""
+    tarball = work / f"{name}_{version}.tar.xz"
+    members = [(f"{root}/debian/control", b"Source: netbase\n"), (f"{root}/etc/services", b"# services\n")]
+    if copyright_text is not None:
+        members.append((f"{root}/debian/copyright", copyright_text))
+    make_tar_xz(tarball, members=members)
+    dsc = work / f"{name}_{version}.dsc"
+    data = tarball.read_bytes()
+    payload = [
+        "Format: 3.0 (native)",
+        f"Source: {name}",
+        f"Version: {version}",
+        "Architecture: all",
         "",
-        *payload,
-        "-----BEGIN PGP SIGNATURE-----",
-        "",
-        "ZmFrZQ==",
-        "-----END PGP SIGNATURE-----",
+        "Checksums-Sha256:",
+        f" {sha256_bytes(data)} {len(data)} {tarball.name}",
     ]
-    dsc.write_text("\n".join(armored if signed else payload) + "\n", encoding="utf-8")
+    write_dsc(dsc, payload, signed=signed)
     return {
         "name": name,
         "version": version,
@@ -143,6 +180,21 @@ def make_go_zip(work, name="gostaticcheck", version="1.0.0"):
     return {
         "name": name,
         "version": version,
+        "kind": "go",
+        "license": "MIT",
+        "artifacts": [{"url": file_url(path), "sha256": sha256_file(path)}],
+    }
+
+
+def make_go_module_zip(work, module="github.com/example/tool", version="v1.2.3"):
+    """A Go module zip: every member lives under <module>@<version>/."""
+    path = work / "module.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{module}@{version}/main.go", b"package main\n")
+        archive.writestr(f"{module}@{version}/LICENSE", MIT_TEXT)
+    return {
+        "name": "tool",
+        "version": "1.2.3",
         "kind": "go",
         "license": "MIT",
         "artifacts": [{"url": file_url(path), "sha256": sha256_file(path)}],
@@ -225,6 +277,7 @@ class AssemblerTest(unittest.TestCase):
             f"{root}/manifest.json",
             f"{root}/components/debian/bash/5.2.15-2+b13/bash_5.2.15-2+b13.dsc",
             f"{root}/components/debian/bash/5.2.15-2+b13/bash_5.2.15.orig.tar.gz",
+            f"{root}/components/debian/bash/5.2.15-2+b13/bash_5.2.15.orig.tar.gz.asc",
             f"{root}/components/debian/bash/5.2.15-2+b13/bash_5.2.15-2+b13.debian.tar.xz",
             f"{root}/components/debian/bash/5.2.15-2+b13/licenses/debian_copyright",
             f"{root}/components/debian/bash/5.2.15-2+b13/licenses/bash-5.2.15_COPYING",
@@ -391,6 +444,94 @@ class AssemblerTest(unittest.TestCase):
         self.assemble([make_debian(self.work, signed=False)])
         names = tar_member_names(self.out)
         self.assertIn("courier-third-party-source-v0.1.30/components/debian/bash/5.2.15-2+b13/licenses/debian_copyright", names)
+
+    def test_debian_copyright_wins_over_upstream_copy(self):
+        entry = make_debian(self.work, orig_copyright=b"upstream copyright notice\n")
+        self.assemble([entry])
+        root = "courier-third-party-source-v0.1.30"
+        self.assertEqual(
+            tar_extract(self.out, f"{root}/components/debian/bash/5.2.15-2+b13/licenses/debian_copyright"),
+            COPYRIGHT_TEXT,
+        )
+
+    def test_debian_native_source_supported(self):
+        self.assemble([make_debian_native(self.work)])
+        root = "courier-third-party-source-v0.1.30"
+        names = tar_member_names(self.out)
+        self.assertIn(f"{root}/components/debian/netbase/6.6/netbase_6.6.tar.xz", names)
+        self.assertIn(f"{root}/components/debian/netbase/6.6/licenses/work_debian_copyright", names)
+        self.assertEqual(
+            tar_extract(self.out, f"{root}/components/debian/netbase/6.6/licenses/work_debian_copyright"),
+            COPYRIGHT_TEXT,
+        )
+
+    def test_debian_native_source_without_license_fails(self):
+        entry = make_debian_native(self.work, copyright_text=None)
+        self.assert_failure([entry], "no copyright or license text")
+
+    def test_go_module_zip_license_supported(self):
+        self.assemble([make_go_module_zip(self.work)])
+        root = "courier-third-party-source-v0.1.30"
+        names = tar_member_names(self.out)
+        self.assertIn(f"{root}/components/go/tool/1.2.3/licenses/github.com_example_tool@v1.2.3_LICENSE", names)
+        self.assertEqual(
+            tar_extract(self.out, f"{root}/components/go/tool/1.2.3/licenses/github.com_example_tool@v1.2.3_LICENSE"),
+            MIT_TEXT,
+        )
+
+    def test_long_license_member_path_stays_bounded(self):
+        module = "github.com/" + "/".join(f"segment{index}" for index in range(40)) + "/tool"
+        entry = make_go_module_zip(self.work, module=module)
+        self.assemble([entry])
+        names = [name for name in tar_member_names(self.out) if "/licenses/" in name]
+        self.assertTrue(names)
+        for name in names:
+            self.assertLessEqual(len(os.path.basename(name)), 200)
+
+    def test_repeated_identical_reference_staged_once(self):
+        entry = make_debian(self.work)
+        dsc = self.work / f"bash_{entry['version']}.dsc"
+        original = self.work / "bash_5.2.15.orig.tar.gz"
+        line = f" {sha256_bytes(original.read_bytes())} {original.stat().st_size} {original.name}"
+        tampered = dsc.read_text(encoding="utf-8").replace("Checksums-Sha256:", f"Checksums-Sha256:\n{line}")
+        dsc.write_text(tampered, encoding="utf-8")
+        entry["artifacts"][0]["sha256"] = sha256_file(dsc)
+        self.assemble([entry])
+        names = tar_member_names(self.out)
+        self.assertEqual(
+            len([name for name in names if name.endswith("bash_5.2.15.orig.tar.gz")]),
+            1,
+        )
+
+    def test_colliding_staged_file_name_fails(self):
+        entry = make_debian(self.work)
+        dsc = self.work / f"bash_{entry['version']}.dsc"
+        tampered = dsc.read_text(encoding="utf-8").replace(
+            "Checksums-Sha256:",
+            f"Checksums-Sha256:\n {'0' * 64} 12 {dsc.name}",
+        )
+        dsc.write_text(tampered, encoding="utf-8")
+        entry["artifacts"][0]["sha256"] = sha256_file(dsc)
+        manifest = write_manifest(self.work, [entry])
+        result = run_assembler(manifest, self.out)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("would be stored as", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_reserved_stage_name_fails(self):
+        entry = make_debian(self.work)
+        dsc = self.work / f"bash_{entry['version']}.dsc"
+        tampered = dsc.read_text(encoding="utf-8").replace(
+            "Checksums-Sha256:",
+            f"Checksums-Sha256:\n {'0' * 64} 12 licenses",
+        )
+        dsc.write_text(tampered, encoding="utf-8")
+        entry["artifacts"][0]["sha256"] = sha256_file(dsc)
+        manifest = write_manifest(self.work, [entry])
+        result = run_assembler(manifest, self.out)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("reserved directory name", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_download_size_cap_fails(self):
         self.assert_failure(self.full_entries(), "exceeds", env={"COURIER_THIRD_PARTY_SOURCE_MAX_BYTES": "16"})

@@ -28,9 +28,19 @@ against this schema:
 debian artifacts are exactly one .dsc; its Checksums-Sha256 stanza must list
 every referenced source file, which is downloaded and verified from the same
 directory. npm and go artifacts are exactly one source archive (tar or zip)
-that must contain a license text at or below the top directory. Components
-with relink true carry relink_artifacts (object files or equivalent prebuilt
-binaries for LGPL shared libraries) into a relinking/ directory.
+that must contain a license text. Components with relink true carry
+relink_artifacts (object files or equivalent prebuilt binaries for LGPL shared
+libraries) into a relinking/ directory.
+
+A license text is a file named LICENSE, COPYING, NOTICE, COPYRIGHT or a
+LICENSE-* variant that sits at the archive root, directly inside the archive's
+common root directory, or at debian/copyright below that root. Matching the
+common root rather than a fixed depth is what lets both the Go module zip
+shape (module/path@version/LICENSE) and the native Debian source shape
+(source/debian/copyright) carry their license. Debian quilt sources take their
+copyright from the .debian.tar patch tar and their upstream license from the
+.orig tar; native Debian sources have a single <name>_<version>.tar.xz whose
+tree carries debian/copyright.
 
 The archive is separate from Courier's own AGPL corresponding source archive
 built by package-corresponding-source.sh and never contains the repository
@@ -73,7 +83,8 @@ LICENSE_NAMES = {
 SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~:-]{0,199}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DEBIAN_PATCH_TAR_RE = re.compile(r"\.(debian\.tar\.(gz|xz|bz2)|diff\.gz)$")
-DEBIAN_ORIG_TAR_RE = re.compile(r"\.orig[^/]*\.tar\.(gz|xz|bz2)$")
+DEBIAN_SOURCE_TAR_RE = re.compile(r"\.(tar|tar\.gz|tar\.xz|tar\.bz2|tgz|tbz2|txz)$")
+RESERVED_STAGE_NAMES = {"licenses", "relinking"}
 DEFAULT_MAX_BYTES = 1 << 30
 LICENSE_MEMBER_MAX_BYTES = 1 << 20
 DSC_MAX_BYTES = 1 << 18
@@ -197,41 +208,97 @@ def is_license_name(name):
     return upper in LICENSE_NAMES or upper.startswith("LICENSE-")
 
 
+def normalize_member(name):
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    return "/".join(parts)
+
+
+def common_root(directories):
+    """Longest directory prefix shared by every archive member."""
+    root = []
+    for segments in zip(*directories):
+        if len(set(segments)) != 1:
+            break
+        root.append(segments[0])
+    return root
+
+
+def is_license_candidate(parts, root):
+    """True for a license text at the archive root, in its common root, or at debian/copyright."""
+    if ".." in parts or not is_license_name(parts[-1]):
+        return False
+    parent = parts[:-1]
+    if len(parent) <= 1:
+        return True
+    if parent == root:
+        return True
+    return parts == root + ["debian", "copyright"]
+
+
+def flat_license_name(member_path):
+    """Flatten a member path into one bounded license file name."""
+    flat = member_path.replace("/", "_")
+    if len(flat) > 200:
+        flat = flat[:180] + "-" + hashlib.sha256(member_path.encode("utf-8")).hexdigest()[:16]
+    return flat
+
+
 def license_members(path):
-    """Yield (member_path, text_bytes) for license texts at or below the top directory."""
-    members = []
+    """Return (member_path, text_bytes) for the license texts in a source archive."""
     if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as archive:
-            for info in archive.infolist():
-                parts = info.filename.split("/")
-                if not info.is_dir() and 1 <= len(parts) <= 2 and ".." not in parts and is_license_name(parts[-1]):
-                    if 0 < info.file_size <= LICENSE_MEMBER_MAX_BYTES:
-                        with archive.open(info) as handle:
-                            data = handle.read(LICENSE_MEMBER_MAX_BYTES + 1)
-                        if len(data) <= LICENSE_MEMBER_MAX_BYTES:
-                            members.append((info.filename, data))
-    else:
-        with tarfile.open(path, mode="r:*") as archive:
-            for member in archive.getmembers():
-                parts = member.name.split("/")
-                if member.isfile() and 1 <= len(parts) <= 2 and ".." not in parts and is_license_name(parts[-1]):
-                    if 0 < member.size <= LICENSE_MEMBER_MAX_BYTES:
-                        handle = archive.extractfile(member)
-                        if handle:
-                            data = handle.read(LICENSE_MEMBER_MAX_BYTES + 1)
-                            if len(data) <= LICENSE_MEMBER_MAX_BYTES:
-                                members.append((member.name, data))
+        return zip_license_members(path)
+    return tar_license_members(path)
+
+
+def zip_license_members(path):
+    members = []
+    with zipfile.ZipFile(path) as archive:
+        infos = [info for info in archive.infolist() if not info.is_dir()]
+        paths = [normalize_member(info.filename) for info in infos]
+        root = common_root([member.split("/")[:-1] for member in paths])
+        for info, member_path in zip(infos, paths):
+            if not is_license_candidate(member_path.split("/"), root):
+                continue
+            if not 0 < info.file_size <= LICENSE_MEMBER_MAX_BYTES:
+                continue
+            with archive.open(info) as handle:
+                data = handle.read(LICENSE_MEMBER_MAX_BYTES + 1)
+            if len(data) <= LICENSE_MEMBER_MAX_BYTES:
+                members.append((member_path, data))
+    return members
+
+
+def tar_license_members(path):
+    members = []
+    with tarfile.open(path, mode="r:*") as archive:
+        entries = [member for member in archive.getmembers() if member.isfile()]
+        paths = [normalize_member(member.name) for member in entries]
+        root = common_root([member.split("/")[:-1] for member in paths])
+        for member, member_path in zip(entries, paths):
+            if not is_license_candidate(member_path.split("/"), root):
+                continue
+            if not 0 < member.size <= LICENSE_MEMBER_MAX_BYTES:
+                continue
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            data = handle.read(LICENSE_MEMBER_MAX_BYTES + 1)
+            if len(data) <= LICENSE_MEMBER_MAX_BYTES:
+                members.append((member_path, data))
     return members
 
 
 def debian_copyright_member(patch_tar):
-    with tarfile.open(patch_tar, mode="r:*") as archive:
-        for member in archive.getmembers():
-            if member.name.strip("/") == "debian/copyright" and member.isfile():
-                if not 0 < member.size <= LICENSE_MEMBER_MAX_BYTES:
-                    return None
-                handle = archive.extractfile(member)
-                return handle.read() if handle else None
+    try:
+        with tarfile.open(patch_tar, mode="r:*") as archive:
+            for member in archive.getmembers():
+                if normalize_member(member.name) == "debian/copyright" and member.isfile():
+                    if not 0 < member.size <= LICENSE_MEMBER_MAX_BYTES:
+                        return None
+                    handle = archive.extractfile(member)
+                    return handle.read() if handle else None
+    except tarfile.TarError:
+        return None
     return None
 
 
@@ -325,6 +392,26 @@ def assemble(manifest, out_path, work, max_bytes, epoch):
         os.makedirs(licenses_dir)
         artifact = entry["artifacts"][0]
         staged_files = []
+        staged_names = {}
+
+        def reserve_stage_name(name, digest):
+            """Claim a staged file name so that two pinned files cannot overwrite each other."""
+            require(
+                name not in RESERVED_STAGE_NAMES,
+                label,
+                f"file name {name!r} collides with a reserved directory name",
+                "pin sources whose file names do not shadow the archive layout",
+            )
+            if name in staged_names:
+                require(
+                    staged_names[name] == digest,
+                    label,
+                    f"two different pinned files would be stored as {name!r}",
+                    "pin sources whose file names are distinct",
+                )
+                return False
+            staged_names[name] = digest
+            return True
 
         if entry["kind"] == "debian":
             dsc_name = artifact_basename(artifact["url"], f"{entry['name']}_{entry['version']}.dsc")
@@ -332,11 +419,15 @@ def assemble(manifest, out_path, work, max_bytes, epoch):
             download(artifact["url"], dsc_path, artifact["sha256"], max_bytes, label=label)
             referenced = parse_dsc(dsc_path, entry["name"], entry["version"], label)
             dsc_staged = os.path.join(component_dir, dsc_name)
+            reserve_stage_name(dsc_name, artifact["sha256"])
             shutil.copyfile(dsc_path, dsc_staged)
             staged_files.append(dsc_staged)
             base_dir = os.path.dirname(urllib.parse.urlsplit(artifact["url"]).path)
             texts = []
-            for digest, size, filename in referenced:
+            # Patch tars first so Debian's debian/copyright wins over an upstream copy of the same path.
+            for digest, size, filename in sorted(referenced, key=lambda item: 0 if DEBIAN_PATCH_TAR_RE.search(item[2]) else 1):
+                if not reserve_stage_name(filename, digest):
+                    continue
                 dest = os.path.join(component_dir, filename)
                 url = urllib.parse.urljoin(artifact["url"], f"{base_dir}/{filename}")
                 download(url, dest, digest, max_bytes, size_expected=size, label=label)
@@ -345,12 +436,13 @@ def assemble(manifest, out_path, work, max_bytes, epoch):
                     copyright_text = debian_copyright_member(dest)
                     if copyright_text is not None:
                         texts.append(("debian/copyright", copyright_text))
-                elif DEBIAN_ORIG_TAR_RE.search(filename):
+                elif DEBIAN_SOURCE_TAR_RE.search(filename):
                     texts.extend(license_members(dest))
             require(texts, label, "no copyright or license text in the pinned source", "pin a source that carries debian/copyright or a top-level license")
         else:
             fallback = f"{entry['name']}-{entry['version']}.bin"
             stored = artifact_basename(artifact["url"], fallback)
+            reserve_stage_name(stored, artifact["sha256"])
             dest = os.path.join(component_dir, stored)
             download(artifact["url"], dest, artifact["sha256"], max_bytes, label=label)
             staged_files.append(dest)
@@ -359,7 +451,7 @@ def assemble(manifest, out_path, work, max_bytes, epoch):
 
         written_texts = set()
         for member_path, text in texts:
-            flat = member_path.replace("/", "_")
+            flat = flat_license_name(member_path)
             if flat in written_texts:
                 continue
             written_texts.add(flat)
