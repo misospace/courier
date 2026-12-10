@@ -11,11 +11,13 @@ CONTROLLER_TOOLS_VERSION ?= v0.16.5
 ENVTEST_VERSION ?= release-0.25
 ENVTEST_K8S_VERSION ?= 1.37.0
 GOVULNCHECK_VERSION ?= v1.10.0
+STATICCHECK_VERSION ?= v0.8.2
 
 LOCALBIN ?= $(shell pwd)/bin
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 SETUP_ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOVULNCHECK ?= $(LOCALBIN)/govulncheck
+STATICCHECK ?= $(LOCALBIN)/staticcheck
 
 .PHONY: all
 all: build
@@ -54,6 +56,13 @@ envtest: setup-envtest ## Download Kubernetes assets for envtest.
 govulncheck: $(LOCALBIN) ## Run the Go vulnerability scanner.
 	GOBIN=$(LOCALBIN) go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 	$(GOVULNCHECK) ./...
+
+# Scoped to the package set with zero findings; other packages still report
+# pre-existing ones and need their own cleanup before being added here.
+.PHONY: staticcheck
+staticcheck: $(LOCALBIN) ## Run the Go static analyzer over the clean package set.
+	GOBIN=$(LOCALBIN) go install honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION)
+	$(STATICCHECK) -checks "SA*,U1000" ./internal/console/... ./cmd/...
 
 .PHONY: ci-gating-test
 ci-gating-test: ## Run the image-gating truth table and the Docker build-context guard.
