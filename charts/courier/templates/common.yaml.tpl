@@ -612,6 +612,14 @@
   pins both lists to those sources. */}}
 {{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
 {{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
+{{- /* Every flag each binary registers, so courier.scanGoFlags can refuse a
+  flag the binary does not define the way flag.Parse does: the manager list is
+  cmd/main.go's registrations plus the five zap.Options.BindFlags flags and
+  the kubeconfig flag controller-runtime's client/config init registers, the
+  console list is parseFlags in cmd/courier-console/main.go.
+  TestGoFlagRegistriesMatchBinaries pins both lists to those sources. */}}
+{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "litellm-operator-namespace" "litellm-proxy-selector" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
+{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
 {{- $litellm := .Values.litellm }}
 {{- if $litellm.enabled }}
 {{- if not $litellm.operatorNamespaces }}
@@ -626,9 +634,9 @@
   would exit on, or a bare watched flag that swallows a following chart
   flag as its value, fails the render instead. */}}
 {{- $litellmScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "litellm-proxy-selector" "litellm-operator-namespace") "out" $litellmScan) }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "litellm-proxy-selector" "litellm-operator-namespace") "out" $litellmScan) }}
 {{- if get $litellmScan "broken" }}
-{{- fail "controllers.main.containers.main.args end on a bare flag or carry a malformed flag or -h/--help: the manager exits at startup, so litellm discovery cannot render usable flags" }}
+{{- fail "controllers.main.containers.main.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag the manager does not define: the manager exits at startup, so litellm discovery cannot render usable flags" }}
 {{- end }}
 {{- if or (hasPrefix "-" (default "" (get $litellmScan "litellm-operator-namespace"))) (hasPrefix "-" (default "" (get $litellmScan "litellm-proxy-selector"))) }}
 {{- fail "a bare --litellm-operator-namespace or --litellm-proxy-selector in controllers.main.containers.main.args takes the next argument as its value, and that argument is a chart-injected flag the manager validates as an invalid namespace or selector: the manager exits at startup" }}
@@ -719,23 +727,29 @@
   read key must resolve or the console can only fail its status reads. main.go
   reads those values with strings.TrimSpace, so the scan trims every value it
   resolves: a whitespace-only secret is empty to the manager and to the guard.
-  The manager args already carry the injected values-derived flags plus raw
-  overrides, so one scan of them resolves what the manager actually runs,
-  whether or not contributeAPI.enabled settled the flags above, so a raw arg
-  cannot bypass it. It is derived for every live console, so the read-surface
-  guard below covers both the operatorConsole.enabled convenience path and a
-  console started only by raw controllers.console.enabled=true.
+   The manager args already carry the injected values-derived flags plus raw
+   overrides, so one scan of them resolves what the manager actually runs,
+   whether or not contributeAPI.enabled settled the flags above, so a raw
+   arg cannot bypass it.
    The scan also tracks the two credential entry names, which default to
    token: with the read Secret naming the same entry as the admission
    Secret, validateContributeReadFlags (cmd/main.go) exits the manager at
-   startup, so a live console fails the render on that pairing before any
-   status URL check. */}}
-{{- $managerServesStatusReads := true }}
-{{- if $consoleLive }}
+   startup, so that pairing crash-loops a manager-only release too. The
+   shared-entry guard below therefore runs on every render. The scan's
+   broken outcome — a bare trailing flag, a malformed flag, -h/--help, or a
+   flag the manager does not define — makes flag.Parse (cmd/main.go) exit
+   the manager at startup the same way, so the parser-exit guard below runs
+   on every render too. The read-surface guard is console-only: without a
+   live console nothing consumes status reads, and it stays derived for
+   every live console so it covers both the
+   operatorConsole.enabled convenience path and a console started only by
+   raw controllers.console.enabled=true. */}}
 {{- $statusRead := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "watch" (list "contribute-read-key-secret" "contribute-admission-bind" "contribute-admission-key-secret" "contribute-read-key" "contribute-admission-key") "out" $statusRead) }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "contribute-read-key-secret" "contribute-admission-bind" "contribute-admission-key-secret" "contribute-read-key" "contribute-admission-key") "out" $statusRead) }}
+{{- if get $statusRead "broken" }}
+{{- fail "controllers.main.containers.main.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag the manager does not define: the manager exits at startup, so the release cannot render a manager that runs" }}
+{{- end }}
 {{- $effectiveReadKeySecret := trim (default "" (get $statusRead "contribute-read-key-secret")) }}
-{{- $effectiveAdmissionBind := trim (default "" (get $statusRead "contribute-admission-bind")) }}
 {{- $effectiveAdmissionKeySecret := trim (default "" (get $statusRead "contribute-admission-key-secret")) }}
 {{- $effectiveAdmissionKey := "token" }}
 {{- if hasKey $statusRead "contribute-admission-key" }}{{- $effectiveAdmissionKey = trim (get $statusRead "contribute-admission-key") }}{{- end }}
@@ -744,7 +758,10 @@
 {{- if and (not (empty $effectiveReadKeySecret)) (eq $effectiveReadKeySecret $effectiveAdmissionKeySecret) (eq $effectiveReadKey $effectiveAdmissionKey) }}
 {{- fail "contributeAPI.readKeySecret (or raw --contribute-read-key-secret) must not name the same Secret entry as the admission credential (--contribute-admission-key-secret with --contribute-admission-key, both key token by default): the manager exits at startup when one entry authenticates both admissions and status reads" }}
 {{- end }}
-{{- $managerServesStatusReads = and (not (get $statusRead "broken")) (not (or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret))) }}
+{{- $managerServesStatusReads := true }}
+{{- if $consoleLive }}
+{{- $effectiveAdmissionBind := trim (default "" (get $statusRead "contribute-admission-bind")) }}
+{{- $managerServesStatusReads = not (or (empty $effectiveReadKeySecret) (empty $effectiveAdmissionBind) (empty $effectiveAdmissionKeySecret)) }}
 {{- if not $operatorConsole.enabled }}
 {{- /* A raw-enabled console takes its status URL only from raw args, and
   courier-console parses them the same way, so the effective URL is the last
@@ -754,9 +771,9 @@
 {{- $rawConsoleContainers := dig "containers" "console" (dict) $consoleController }}
 {{- $rawConsoleArgs := default (list) (get $rawConsoleContainers "args") }}
 {{- $rawStatusRead := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $rawConsoleArgs "boolFlags" $consoleBoolFlags "watch" (list "contribute-status-url") "out" $rawStatusRead) }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $rawConsoleArgs "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" (list "contribute-status-url") "out" $rawStatusRead) }}
 {{- if get $rawStatusRead "broken" }}
-{{- fail "controllers.console.containers.console.args end on a bare flag or carry a malformed flag or -h/--help: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
+{{- fail "controllers.console.containers.console.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag courier-console does not define: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
 {{- end }}
 {{- $rawContributeStatusURL := default "" (get $rawStatusRead "contribute-status-url") }}
 {{- if and (not (empty $rawContributeStatusURL)) (not $managerServesStatusReads) }}
@@ -829,9 +846,9 @@ the pair guard below rather than an opaque template error. */}}
   the end of the flags counting. A scan courier-console would exit on fails
   the render rather than booting a console that exits. */}}
 {{- $statusArgScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $consoleArgs "boolFlags" $consoleBoolFlags "watch" (list "contribute-status-url" "contribute-status-token-file") "out" $statusArgScan) }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $consoleArgs "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" (list "contribute-status-url" "contribute-status-token-file") "out" $statusArgScan) }}
 {{- if get $statusArgScan "broken" }}
-{{- fail "controllers.console.containers.console.args end on a bare flag or carry a malformed flag or -h/--help: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
+{{- fail "controllers.console.containers.console.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag courier-console does not define: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
 {{- end }}
 {{- if hasKey $statusArgScan "contribute-status-url" }}{{- $hasConsoleContributeStatusURL = true }}{{- $effectiveContributeStatusURL = get $statusArgScan "contribute-status-url" }}{{- end }}
 {{- if hasKey $statusArgScan "contribute-status-token-file" }}
@@ -853,7 +870,7 @@ the pair guard below rather than an opaque template error. */}}
 {{- if and $consoleContributeStatusValues.tokenSecret (not $hasConsoleContributeStatusTokenFile) }}{{- $pendingStatusArgs = append $pendingStatusArgs (printf "--contribute-status-token-file=%s" $contributeStatusTokenPath) }}{{- end }}
 {{- if $pendingStatusArgs }}
 {{- $renderedStatusScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" (concat $consoleArgs $pendingStatusArgs) "boolFlags" $consoleBoolFlags "watch" (list "contribute-status-url" "contribute-status-token-file") "out" $renderedStatusScan) }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" (concat $consoleArgs $pendingStatusArgs) "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" (list "contribute-status-url" "contribute-status-token-file") "out" $renderedStatusScan) }}
 {{- if and $consoleContributeStatusValues.url (not (hasKey $renderedStatusScan "contribute-status-url")) }}
 {{- fail "operatorConsole.contributeStatus.url cannot reach courier-console: the injected --contribute-status-url rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}

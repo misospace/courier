@@ -4548,8 +4548,9 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("read key swallowed as --git-author-name's value render error = %v, want the read-surface guard:\n%s", err, out)
 	}
 
-	// -h/--help makes the manager print usage and exit, so even a complete
-	// raw credential trio behind it never serves reads.
+	// -h/--help makes the manager print usage and exit: the parser-exit
+	// guard fails the render on every release, before the console's status
+	// checks, even with a complete raw credential trio behind it.
 	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
@@ -4558,8 +4559,8 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:8083",
 		"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key-secret=courier-admission-key",
 	)...)
-	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
-		t.Fatalf("--help before the raw credential trio render error = %v, want the read-surface guard:\n%s", err, out)
+	if err == nil || !strings.Contains(out, "the manager exits at startup") {
+		t.Fatalf("--help before the raw credential trio render error = %v, want the parser-exit guard:\n%s", err, out)
 	}
 
 	// The console's own boolean flag consumes nothing, so a positional
@@ -4749,6 +4750,151 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	}
 }
 
+// TestChartContributeSharedEntryGuardWithoutConsole closes the manager-only
+// gap on the shared-entry guard: with no live console, a release whose
+// contributeAPI.readKeySecret names the same Secret entry as
+// contributeAPI.keySecret still crash-loops validateContributeReadFlags
+// (cmd/main.go), so the render must fail with operatorConsole.enabled=false.
+func TestChartContributeSharedEntryGuardWithoutConsole(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// The values path with the default token key on both sides names one
+	// entry for both jobs, and nothing rescues it when no console is live.
+	out, err := runHelmOutput(t, chartDir,
+		"template", "courier", ".",
+		"--set", "operatorConsole.enabled=false",
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-admission-key")
+	if err == nil || !strings.Contains(out, "same Secret entry") {
+		t.Fatalf("manager-only shared read/admission entry render error = %v, want the shared-entry guard:\n%s", err, out)
+	}
+
+	// Raw manager args collide the same way with no console, and the guard
+	// keeps the Go-flag resolution model: last occurrence wins and the key
+	// defaults to token on both sides.
+	out, err = runHelmOutput(t, chartDir,
+		"template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-admission-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-key-secret=courier-admission-key",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-read-key-secret=courier-admission-key")
+	if err == nil || !strings.Contains(out, "same Secret entry") {
+		t.Fatalf("manager-only raw shared read/admission entry render error = %v, want the shared-entry guard:\n%s", err, out)
+	}
+
+	// The manager check only rejects one entry serving both jobs, so the
+	// same Secret with distinct effective entry names stays valid and the
+	// raw --contribute-read-key/--contribute-admission-key names render.
+	managerOnlySplitEntries := runHelm(t, chartDir,
+		"template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-contribute-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-key-secret=courier-contribute-key",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-read-key=status-token",
+		"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key=admission-token")
+	if !strings.Contains(managerOnlySplitEntries, "--contribute-read-key=status-token") ||
+		!strings.Contains(managerOnlySplitEntries, "--contribute-admission-key=admission-token") {
+		t.Fatalf("manager-only shared Secret with distinct entry names did not render:\n%s", managerOnlySplitEntries)
+	}
+}
+
+// TestChartManagerArgsParserExitGuardWithoutConsole closes the manager-only
+// gap on the manager-args scan's broken outcome: a bare trailing flag, a
+// malformed flag, -h/--help, or a flag the manager does not define makes
+// flag.Parse (cmd/main.go) exit the manager at startup, so every release must
+// fail the render instead of rendering a Deployment that crash-loops — with
+// no live console to consume the scan's broken outcome first.
+func TestChartManagerArgsParserExitGuardWithoutConsole(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// operatorConsole.enabled is false by default and litellm is off, so
+	// nothing else consumes the scan's broken outcome: each manager args
+	// list the manager would exit on must fail the render.
+	brokenLists := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "help flag",
+			args: []string{"template", "courier", ".",
+				"--set-string", "controllers.main.containers.main.args[0]=--help"},
+		},
+		{
+			name: "malformed flag",
+			args: []string{"template", "courier", ".",
+				"--set", "controllers.main.containers.main.args={--=malformed}"},
+		},
+		{
+			name: "unknown inline flag",
+			args: []string{"template", "courier", ".",
+				"--set-string", "controllers.main.containers.main.args[0]=--not-a-flag=x"},
+		},
+		{
+			name: "unknown bare flag",
+			args: []string{"template", "courier", ".",
+				"--set-string", "controllers.main.containers.main.args[0]=--not-a-flag",
+				"--set-string", "controllers.main.containers.main.args[1]=value"},
+		},
+		{
+			// The chart's own flag injections follow raw args, so the raw
+			// list carries its own executor image and empties every other
+			// injection for the bare flag to end the list.
+			name: "bare trailing flag",
+			args: []string{
+				"template", "courier", ".",
+				"--set", "controllers.main.containers.main.args={--executor-image=ghcr.io/misospace/courier-opencode:v0.0.0,--done-retention}",
+				"--set", "executor.openCode.agent=",
+				"--set", "retention.done=",
+				"--set", "retention.failed=",
+				"--set", "retention.needsHuman=",
+				"--set", "retention.auditKeep=",
+			},
+		},
+	}
+	for _, tc := range brokenLists {
+		out, err := runHelmOutput(t, chartDir, tc.args...)
+		if err == nil || !strings.Contains(out, "the manager exits at startup") {
+			t.Fatalf("%s: manager-only render error = %v, want the parser-exit guard:\n%s", tc.name, err, out)
+		}
+	}
+
+	// A known flag the scan does not watch still renders: the guard refuses
+	// only flags the manager does not define, not flags outside the watch
+	// list.
+	knownUnwatched := runHelm(t, chartDir, "template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--metrics-bind-address=:9090")
+	if !strings.Contains(knownUnwatched, "--metrics-bind-address=:9090") {
+		t.Fatalf("known unwatched manager flag did not render:\n%s", knownUnwatched)
+	}
+
+	// A live console does not soften the guard: the manager still exits at
+	// startup, and the render fails before the console's status checks run.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.main.containers.main.args[0]=--help")...)
+	if err == nil || !strings.Contains(out, "the manager exits at startup") {
+		t.Fatalf("live console with broken manager args render error = %v, want the parser-exit guard:\n%s", err, out)
+	}
+
+	// A bare flag that consumes the next argument is not broken: the
+	// two-token form the manager parses still renders.
+	twoToken := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "controllers.main.containers.main.args={--done-retention,5m}")
+	if !strings.Contains(twoToken, "--done-retention") {
+		t.Fatalf("two-token manager args did not render:\n%s", twoToken)
+	}
+}
+
 // TestChartOperatorConsoleRawEnabledContributeStatus closes the same
 // deployment-boundary bypass on the read-surface guard: a console started
 // only by raw controllers.console.enabled=true takes its
@@ -4799,6 +4945,14 @@ func TestChartOperatorConsoleRawEnabledContributeStatus(t *testing.T) {
 		"--set-string", "controllers.console.containers.console.args[1]=--trusted-proxy")...)
 	if err == nil || !strings.Contains(out, "courier-console exits at startup") {
 		t.Fatalf("trailing bare console flag render error = %v, want the parser-exit guard:\n%s", err, out)
+	}
+
+	// A flag courier-console does not define is one its parser exits on too,
+	// inline or bare, so the render fails for the same reason.
+	out, err = runHelmOutput(t, chartDir, append(append([]string{}, rawConsole...),
+		"--set-string", "controllers.console.containers.console.args[0]=--not-a-flag=x")...)
+	if err == nil || !strings.Contains(out, "courier-console exits at startup") {
+		t.Fatalf("unknown inline console flag render error = %v, want the parser-exit guard:\n%s", err, out)
 	}
 
 	// The same render succeeds once the manager resolves the bind, admission
