@@ -153,7 +153,9 @@ def image_document(target, packages=(), notices_extra=(), npm_packages=(), binar
                 "envtest": [
                     {
                         "k8s_version": "1.37.0",
-                        "platform": "linux_amd64",
+                        "platform": "1.37.0-linux-amd64",
+                        "os": "linux",
+                        "arch": "amd64",
                         "binaries": [
                             {"name": name, "path": name, "sha256": "0" * 64, "size": 5}
                             for name in inv.ENVTEST_BINARIES
@@ -427,12 +429,31 @@ class NpmAndToolchainFixtureTests(unittest.TestCase):
         self.assertEqual(by_name["@scope/pkg"]["license_files"], [])
 
     def test_envtest_collection(self):
+        # setup-envtest writes <XDG_DATA_HOME>/kubebuilder-envtest/k8s/
+        # <version>-<os>-<arch>/, which is what the image bake produces.
         for name in inv.ENVTEST_BINARIES:
-            self.write(f"envtest-store/k8s/1.37.0/linux_amd64/{name}", "binary")
+            self.write(f"envtest-store/kubebuilder-envtest/k8s/1.37.0-linux-amd64/{name}", "binary")
         sets = inv.collect_envtest(str(self.root / "envtest-store"))
         self.assertEqual(len(sets), 1)
         self.assertEqual(sets[0]["k8s_version"], "1.37.0")
+        self.assertEqual(sets[0]["platform"], "1.37.0-linux-amd64")
+        self.assertEqual(sets[0]["os"], "linux")
+        self.assertEqual(sets[0]["arch"], "amd64")
         self.assertEqual(sorted(b["name"] for b in sets[0]["binaries"]), sorted(inv.ENVTEST_BINARIES))
+
+    def test_envtest_two_platforms(self):
+        for arch in ("amd64", "arm64"):
+            for name in inv.ENVTEST_BINARIES:
+                self.write(f"envtest-store/kubebuilder-envtest/k8s/1.37.0-linux-{arch}/{name}", "binary")
+        sets = inv.collect_envtest(str(self.root / "envtest-store"))
+        self.assertEqual([asset["arch"] for asset in sets], ["amd64", "arm64"])
+
+    def test_envtest_nestled_platform_dirs_are_not_assets(self):
+        # The old k8s/<version>/<platform> shape is not what setup-envtest
+        # writes; reading it would invent an empty asset set.
+        for name in inv.ENVTEST_BINARIES:
+            self.write(f"envtest-store/kubebuilder-envtest/k8s/1.37.0/linux_amd64/{name}", "binary")
+        self.assertEqual(inv.collect_envtest(str(self.root / "envtest-store")), [])
 
     def test_envtest_missing_store(self):
         self.assertEqual(inv.collect_envtest(str(self.root / "absent")), [])
@@ -680,9 +701,9 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         "usr/local/go/VERSION": "go1.27.5",
         "usr/local/share/courier/tools/.tool-pins": "controller-gen v0.16.5\nsetup-envtest release-0.25\n",
         "usr/local/share/courier/tools/bin/controller-gen": "cg",
-        "usr/local/share/courier/envtest-store/k8s/1.37.0/linux_amd64/etcd": "etcd",
-        "usr/local/share/courier/envtest-store/k8s/1.37.0/linux_amd64/kube-apiserver": "apiserver",
-        "usr/local/share/courier/envtest-store/k8s/1.37.0/linux_amd64/kubectl": "kubectl",
+        "usr/local/share/courier/envtest-store/kubebuilder-envtest/k8s/1.37.0-linux-amd64/etcd": "etcd",
+        "usr/local/share/courier/envtest-store/kubebuilder-envtest/k8s/1.37.0-linux-amd64/kube-apiserver": "apiserver",
+        "usr/local/share/courier/envtest-store/kubebuilder-envtest/k8s/1.37.0-linux-amd64/kubectl": "kubectl",
         "usr/local/share/courier/mise-data/installs/go/1.27.5/bin/go": "go",
     }
 
@@ -781,6 +802,10 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         self.assertEqual(
             [binary["name"] for asset in document["toolchain"]["envtest"] for binary in asset["binaries"]],
             list(inv.ENVTEST_BINARIES),
+        )
+        self.assertEqual(
+            [(asset["k8s_version"], asset["os"], asset["arch"]) for asset in document["toolchain"]["envtest"]],
+            [("1.37.0", "linux", "amd64")],
         )
         self.assertEqual(document["toolchain"]["mise_installs"], ["go", "go/1.27.5"])
         self.assertEqual(
