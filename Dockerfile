@@ -8,7 +8,7 @@
 # them on the runner, where the Go build cache persists between runs).
 ARG BINARIES=builder
 
-# Shared pins: the toolchain stage bakes these binaries, the coordinator stage ships their license texts, and the coordinator-go bake fails if the Makefile's controller-gen pin drifts from CONTROLLER_TOOLS_VERSION.
+# One shared pin per tool: toolchain bake, license fetch, and the coordinator-go pin gate all read it.
 ARG CONTROLLER_TOOLS_VERSION=v0.16.5
 ARG HELM_VERSION=v3.18.6
 
