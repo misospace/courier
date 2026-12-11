@@ -10,6 +10,7 @@ derivations, epoch-stripped retries, index-discovered source names, and the
 unresolved paths. CLI behavior is checked through subprocess runs.
 """
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -170,7 +171,8 @@ def image_document(target, packages=(), notices_extra=(), npm_packages=(), binar
         "target": target,
         "image": {
             "ref": target + ":ci",
-            "id": "sha256:" + target,
+            "manifest_digest": "sha256:" + hashlib.sha256(target.encode("utf-8")).hexdigest(),
+            "config_digest": "sha256:" + hashlib.sha256((target + "-config").encode("utf-8")).hexdigest(),
             "repo_digests": [],
             "labels": {},
             "os": "linux",
@@ -535,6 +537,28 @@ class AuditTests(unittest.TestCase):
         violations = inv.audit_image(document)
         self.assertTrue(any("unknown target" in problem for problem, _ in violations))
 
+    def test_missing_manifest_digest_fails(self):
+        document = image_document("coordinator")
+        document["image"]["manifest_digest"] = None
+        violations = inv.audit_image(document)
+        self.assertTrue(any("manifest digest" in problem for problem, _ in violations))
+
+    def test_missing_controller_gen_notice_fails(self):
+        document = image_document("coordinator-go")
+        document["notices"] = [n for n in document["notices"] if "controller-gen" not in n["path"]]
+        violations = inv.audit_image(document)
+        self.assertTrue(any("controller-gen/LICENSE" in problem for problem, _ in violations))
+
+    def test_missing_helm_notice_fails(self):
+        document = image_document("harness-go")
+        document["notices"] = [n for n in document["notices"] if "third-party/helm" not in n["path"]]
+        violations = inv.audit_image(document)
+        self.assertTrue(any("helm/LICENSE" in problem for problem, _ in violations))
+
+    def test_coordinator_contract_does_not_require_the_go_tool_notices(self):
+        document = image_document("coordinator")
+        self.assertEqual(inv.audit_image(document), [])
+
 
 class BuildInventoryTests(unittest.TestCase):
     def setUp(self):
@@ -588,6 +612,28 @@ class BuildInventoryTests(unittest.TestCase):
         for row in inventory["packages"]["debian"]:
             self.assertEqual(row["source_status"], "unresolved")
             self.assertIn("mapping disabled", row["source_note"])
+
+    def test_mapping_disabled_warns_instead_of_failing(self):
+        inventory = inv.build_inventory(self.documents(), None, str(REPO), ALL_TARGETS)
+        self.assertTrue(inventory["audit"]["passed"])
+        self.assertTrue(any("mapping was disabled" in warning for warning in inventory["audit"]["warnings"]))
+
+    def test_unmapped_debian_package_fails_the_audit(self):
+        documents = self.documents()
+        documents[1]["debian"]["packages"] = [debian_package("unobtainium", "1.0")]
+        inventory = inv.build_inventory(documents, self.resolver, str(REPO), ALL_TARGETS)
+        self.assertFalse(inventory["audit"]["passed"])
+        failure = next(f for f in inventory["audit"]["failures"] if "unobtainium" in f["problem"])
+        self.assertIn("no exact source version", failure["problem"])
+        self.assertIn("unobtainium", failure["action"])
+
+    def test_images_record_the_manifest_digest(self):
+        inventory = inv.build_inventory(self.documents(), self.resolver, str(REPO), ALL_TARGETS)
+        by_target = {image["target"]: image for image in inventory["images"]}
+        self.assertEqual(by_target["manager"]["digest"], image_document("manager")["image"]["manifest_digest"])
+        self.assertEqual(by_target["manager"]["digest_kind"], "manifest")
+        self.assertTrue(by_target["manager"]["config_digest"].startswith("sha256:"))
+        self.assertEqual(by_target["manager"]["repo_digests"], [])
 
     def test_audit_failure_surfaces_in_output(self):
         documents = self.documents()
@@ -718,7 +764,11 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         "usr/share/doc/courier/third-party/opencode/LICENSE": "opencode",
         "usr/share/doc/courier/third-party/git/COPYING": "git",
         "usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz": "tarball",
+        "usr/share/doc/courier/third-party/controller-gen/LICENSE": "controller-gen",
+        "usr/share/doc/courier/third-party/helm/LICENSE": "helm",
     }
+
+    MANIFEST_DIGEST = "sha256:" + "b" * 64
 
     def setUp(self):
         self.work = tempfile.TemporaryDirectory()
@@ -736,7 +786,7 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         self.log = self.root / "calls.log"
         self.invocations = []
 
-    def extract(self, target, files):
+    def extract(self, target, files, manifest_digest=None):
         for relative, content in files.items():
             path = self.root / "rootfs" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -752,8 +802,21 @@ err("fake docker: unsupported arguments " + " ".join(argv))
             FAKE_DOCKER_STATE=str(self.state),
             FAKE_DOCKER_LOG=str(self.log),
         )
+        digest = self.MANIFEST_DIGEST if manifest_digest is None else manifest_digest
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), "extract", "--target", target, "--ref", target + ":ci", "--out", str(out)],
+            [
+                sys.executable,
+                str(SCRIPT),
+                "extract",
+                "--target",
+                target,
+                "--ref",
+                target + ":ci",
+                "--manifest-digest",
+                digest,
+                "--out",
+                str(out),
+            ],
             capture_output=True,
             text=True,
             cwd=str(REPO),
@@ -779,7 +842,8 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         document = self.extract("coordinator-go", files)
 
         self.assertEqual(document["schema"], inv.SCHEMA_IMAGE)
-        self.assertEqual(document["image"]["id"], "sha256:aaaa")
+        self.assertEqual(document["image"]["manifest_digest"], self.MANIFEST_DIGEST)
+        self.assertEqual(document["image"]["config_digest"], "sha256:aaaa")
         self.assertEqual(document["image"]["architecture"], "amd64")
         self.assertEqual(document["image"]["labels"]["org.opencontainers.image.licenses"], "AGPL-3.0-only")
         self.assertEqual(document["image"]["repo_digests"], self.IMAGE_INFO[0]["RepoDigests"])
@@ -962,6 +1026,32 @@ class CliTests(unittest.TestCase):
         result = run_cli("extract", "--target", "manager", "--ref", "courier:ci", "--out", str(self.root / "out.json"))
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("Traceback", result.stderr)
+
+    def test_extract_rejects_a_malformed_manifest_digest(self):
+        result = run_cli(
+            "extract",
+            "--target",
+            "manager",
+            "--ref",
+            "courier:ci",
+            "--manifest-digest",
+            "not-a-digest",
+            "--out",
+            str(self.root / "out.json"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is not a sha256 digest", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_merge_fails_when_an_image_carries_no_manifest_digest(self):
+        document = image_document("manager")
+        document["image"]["manifest_digest"] = None
+        self.write_documents([document])
+        result = run_cli(
+            "merge", "--in", str(self.root), "--no-map", "--repo", str(REPO), "--out", str(self.root / "out.json")
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("manifest digest", result.stderr)
 
     def test_extract_rejects_unknown_target_at_merge_time(self):
         # extract validates through docker; the target table is enforced at
