@@ -3898,13 +3898,14 @@ func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
 		t.Fatalf("single-dash trusted-header override dropped the raw arg or the boundary:\n%s", rawHeaderOnly)
 	}
 
-	// A single-dash session-key-file or operator-tokens-file suppresses the
-	// values-derived flag while the mode's Secret mounts stay: the binary
-	// reads the operator's paths, and the chart no longer appends a flag
-	// that would win over them.
+	// A single-dash session-key-file or operator-tokens-file at the
+	// canonical path suppresses the values-derived flag while the mode's
+	// Secret mounts stay: the chart no longer appends a flag that would win
+	// over the raw one. A non-canonical path fails the render instead; the
+	// canonical-path guard test owns that case.
 	customFiles := runHelm(t, chartDir, operatorConsoleRenderArgs(
-		"--set-string", "controllers.console.containers.console.args[0]=-session-key-file=/custom/session-key",
-		"--set-string", "controllers.console.containers.console.args[1]=-operator-tokens-file=/custom/tokens",
+		"--set-string", "controllers.console.containers.console.args[0]=-session-key-file=/etc/courier/console/session-key",
+		"--set-string", "controllers.console.containers.console.args[1]=-operator-tokens-file=/etc/courier/console/tokens",
 	)...)
 	customDeployment := findDocument(t, customFiles, "kind: Deployment", "name: courier-console")
 	for _, unwanted := range []string{
@@ -3916,8 +3917,8 @@ func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"-session-key-file=/custom/session-key",
-		"-operator-tokens-file=/custom/tokens",
+		"-session-key-file=/etc/courier/console/session-key",
+		"-operator-tokens-file=/etc/courier/console/tokens",
 		"secretName: courier-console-session",
 	} {
 		if !strings.Contains(customDeployment, want) {
@@ -3978,6 +3979,130 @@ func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
 		if strings.Contains(cookieSet, "--bind=:8084") {
 			t.Fatalf("bare boolean %q swallowed the next flag:\n%s", cookieArg, cookieSet)
 		}
+	}
+}
+
+// TestChartOperatorConsoleCredentialFileCanonicalPath covers the
+// render-time guard on raw credential-file args: the chart mounts the
+// session key and operator tokens Secrets at exactly one path each, so a
+// raw --session-key-file or --operator-tokens-file arg naming any other
+// path fails the render with the canonical path named, in both Go flag
+// spellings and in the split-value spelling, while the canonical path
+// renders and suppresses the values-derived flag.
+func TestChartOperatorConsoleCredentialFileCanonicalPath(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	for _, spelling := range []string{"-", "--"} {
+		out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"session-key-file=/custom/session-key",
+		)...)
+		if err == nil || !strings.Contains(out, "/etc/courier/console/session-key") {
+			t.Fatalf("raw %ssession-key-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"operator-tokens-file=/custom/tokens",
+		)...)
+		if err == nil || !strings.Contains(out, "/etc/courier/console/tokens") {
+			t.Fatalf("raw %soperator-tokens-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+	}
+
+	// The split-value spelling resolves the same way: the bare flag
+	// consumes the next argument whatever it looks like, and the parsed
+	// path fails the guard.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--session-key-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/custom/session-key",
+	)...)
+	if err == nil || !strings.Contains(out, "/etc/courier/console/session-key") {
+		t.Fatalf("split-value raw --session-key-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// An empty value names no path either: the flag parses, points the
+	// binary at nothing, and the guard names the canonical path.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--session-key-file=",
+	)...)
+	if err == nil || !strings.Contains(out, "/etc/courier/console/session-key") {
+		t.Fatalf("empty raw --session-key-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// The canonical path renders: the raw args stay, the values-derived
+	// duplicate is suppressed (exactly one occurrence of each flag), and
+	// the token-mode Secret mounts stay.
+	canonical := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--session-key-file=/etc/courier/console/session-key",
+		"--set-string", "controllers.console.containers.console.args[1]=--operator-tokens-file=/etc/courier/console/tokens",
+	)...)
+	deployment := findDocument(t, canonical, "kind: Deployment", "name: courier-console")
+	for _, want := range []string{
+		"--session-key-file=/etc/courier/console/session-key",
+		"--operator-tokens-file=/etc/courier/console/tokens",
+		"secretName: courier-console-session",
+		"secretName: courier-console-tokens",
+	} {
+		if !strings.Contains(deployment, want) {
+			t.Fatalf("canonical raw credential files did not render %q:\n%s", want, deployment)
+		}
+	}
+	for _, flag := range []string{"--session-key-file=", "--operator-tokens-file="} {
+		if n := strings.Count(deployment, flag); n != 1 {
+			t.Fatalf("canonical raw credential file rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate):\n%s", n, flag, deployment)
+		}
+	}
+}
+
+// TestChartOperatorConsoleRawArgParseBoundary covers the render-time guard
+// on parse boundaries in a values-enabled console's raw args: Go stops flag
+// parsing at a positional argument or --, so every values-derived flag the
+// chart appends lands behind where courier-console stops parsing, and the
+// render fails instead of shipping a console that starts on its own
+// defaults. A bare value-taking flag consumes its next argument whatever
+// it looks like, so a split value is not a boundary.
+func TestChartOperatorConsoleRawArgParseBoundary(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	for _, boundary := range []string{"positional", "--", "-"} {
+		out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+boundary,
+		)...)
+		if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+			t.Fatalf("console raw args ending at %q render error = %v, want the boundary guard:\n%s", boundary, err, out)
+		}
+	}
+
+	// The boundary fails the render wherever it sits: flags parsed before
+	// it do not make the flags appended after it reachable.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--cookie-secure=false",
+		"--set-string", "controllers.console.containers.console.args[1]=positional",
+	)...)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("console boundary after a parsed flag render error = %v, want the boundary guard:\n%s", err, out)
+	}
+
+	// A bare value-taking flag consumes the next argument, so --bind's
+	// value is not a boundary: the console parses the whole list and the
+	// render succeeds with the values-derived flags appended after it.
+	splitValue := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--bind",
+		"--set-string", "controllers.console.containers.console.args[1]=:9999",
+	)...)
+	splitDeployment := findDocument(t, splitValue, "kind: Deployment", "name: courier-console")
+	if !strings.Contains(splitDeployment, "- --bind") || !strings.Contains(splitDeployment, "- :9999") || !strings.Contains(splitDeployment, "--auth-mode=token") {
+		t.Fatalf("console split-value arg is not a boundary:\n%s", splitDeployment)
 	}
 }
 
@@ -4867,16 +4992,19 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	}
 
 	// The console's own boolean flag consumes nothing, so a positional
-	// argument behind --cookie-secure is a boundary the console binary
-	// honors: the status URL behind it is one the console never parses. The
-	// render succeeding is the proof — a parsed URL would fail the pair
-	// guard here (no tokenSecret) and then the read-surface guard. The raw
-	// args stay in the container untouched.
-	runHelm(t, chartDir, operatorConsoleRenderArgs(
+	// argument behind --cookie-secure is Go's parse boundary: the status
+	// URL behind it is one the console never parses, and every
+	// values-derived flag the chart appends lands behind the same boundary,
+	// so the render fails naming the boundary instead of starting a console
+	// on its own defaults.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set-string", "controllers.console.containers.console.args[0]=--cookie-secure",
 		"--set-string", "controllers.console.containers.console.args[1]=positional",
 		"--set-string", "controllers.console.containers.console.args[2]=--contribute-status-url=http://operator-override",
 	)...)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("console positional behind --cookie-secure render error = %v, want the boundary guard:\n%s", err, out)
+	}
 
 	// The boolean flag on its own still leaves the following flag parsed:
 	// the status URL right after --cookie-secure is effective and its
@@ -4936,14 +5064,15 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 
 	// The console's own scan stops at the same boundary: a raw status URL
 	// behind a positional argument is one the console binary never parses,
-	// so it triggers neither the pair guard nor the read-surface guard and
-	// the render succeeds with status reads unconfigured.
-	boundaryInertURL := runHelm(t, chartDir, operatorConsoleRenderArgs(
+	// and the values-derived flags the chart appends land behind it too, so
+	// the render fails naming the boundary instead of shipping a console
+	// that starts on its own defaults with status reads unconfigured.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set-string", "controllers.console.containers.console.args[0]=positional",
 		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-url=http://operator-override",
 	)...)
-	if !strings.Contains(boundaryInertURL, "name: courier-console") {
-		t.Fatalf("console behind a positional raw arg did not render:\n%s", boundaryInertURL)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("console positional before an inert status URL render error = %v, want the boundary guard:\n%s", err, out)
 	}
 
 	// The same boundary shields the values-derived flags, which ride after
@@ -4984,17 +5113,21 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("raw URL with boundary-hidden injected token-file render error = %v, want the token-file reachability guard:\n%s", err, out)
 	}
 
-	// Flags the raw scan resolves before any boundary need no injected flag,
-	// so the guard stays out and the render survives.
-	rawPairBeforeBoundary := runHelm(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
+	// Flags the raw scan resolves before a boundary need no injected flag,
+	// but the boundary still strands every other values-derived flag the
+	// enabled console appends — mode, credential files, bind, and cookie
+	// posture — behind where Go stops parsing: the console would start on
+	// its own defaults and exit reading credential files it never parses,
+	// so the render fails naming the boundary.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
 		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
 		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
 		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
 		"--set-string", "controllers.console.containers.console.args[2]=positional",
 	)...)...)
-	if !strings.Contains(rawPairBeforeBoundary, "--contribute-status-url=http://operator-override") {
-		t.Fatalf("raw status pair before a boundary did not render:\n%s", rawPairBeforeBoundary)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("raw status pair before a boundary render error = %v, want the boundary guard:\n%s", err, out)
 	}
 
 	// One Secret entry for both jobs makes validateContributeReadFlags exit
