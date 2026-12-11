@@ -175,7 +175,32 @@ const (
 	// and applies its own close policy. The coordinator's assertion is a
 	// proposal, never closure authorization.
 	ResultAlreadyDone Result = "already-done"
+	// ResultEscalated marks a lane transfer: the run handed an unresolved
+	// design question to the lane's escalation target together with a bounded
+	// brief (#930). The work moved to that target, so the outcome is neither a
+	// failure nor a human park, and it must never advance a failed-attempt
+	// budget. It is meaningful only alongside Escalation.
+	ResultEscalated Result = "escalated"
 )
+
+// EscalationReport is the source-neutral carrier of an escalation (#930): the
+// target the unresolved design question was routed to and the coordinator's
+// bounded brief. The brief is model-authored text and a proposal only — the
+// escalation target applies its own policy to it, and nothing here authorizes
+// any action.
+type EscalationReport struct {
+	// Target is the escalation target the work was routed to. It is an
+	// opaque identity the source resolves; the core never interprets it.
+	Target string
+	// DecisionNeeded states the design decision the run could not settle.
+	DecisionNeeded string
+	// AlternativesConsidered lists the alternatives the run weighed.
+	AlternativesConsidered []string
+	// Evidence states what the run observed that makes the decision necessary.
+	Evidence string
+	// WorkCompleted states the work the run finished before escalating.
+	WorkCompleted string
+}
 
 // Lifecycle contains source-neutral metadata for an optional lifecycle report.
 type Lifecycle struct {
@@ -210,6 +235,10 @@ type Lifecycle struct {
 	// showed at the observed head. Adapters bound it to their source's cap
 	// before publishing. Empty for every other result.
 	Evidence string
+	// Escalation carries the escalation brief behind a ResultEscalated lane
+	// transfer (#930): where the unresolved design question was routed and
+	// what the run handed over. Nil for every other result.
+	Escalation *EscalationReport
 }
 
 // CloseCriterion grounds one acceptance criterion in a repository file for a

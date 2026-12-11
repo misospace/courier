@@ -530,10 +530,26 @@ on the run branch; the declaration never substitutes for that check (#169):
   queue mark — both recoverable, neither a `BLOCKED` human park. A CI
   failure discovered after publication is not this outcome: it follows the
   operator's verification and source failure policy.
+- **`escalated`** — a design decision the coordinator cannot settle within its
+  brief (#930). The run hands the question to its lane's escalation target
+  with a bounded brief: the decision needed, the alternatives it weighed, the
+  evidence it observed, and the work it already completed. The lane's
+  configuration grants the escalation, so a lane that names no escalation
+  target never offers the outcome, and an escalated declaration on such a lane
+  parks exactly as a `needs_decision` declaration parks. The executor exits
+  `2` to **NeedsHuman** with its own terminal category `escalated`, and the
+  source receives its own `escalated` lifecycle result with the brief and the
+  target. The source item stays live (`in-progress`) instead of being parked
+  for a human, because the addressee is the escalation target and not a
+  person. The operator records the escalation on `status.escalation`, fenced to
+  the coordinator pod that declared it. An escalation is a lane transfer: it
+  is not a failure, it is not a human decision, and it consumes no
+  failed-attempt budget on either side of the boundary.
 
 Outcome comments are human-attention requests the executor can authoritatively
-stand behind: `needs_decision` and `blocked_external` preserve the full declared
-question or missing explanation after redaction; they are not shortened to the
+stand behind: `needs_decision`, `blocked_external`, and `escalated` preserve
+the full declared question, missing explanation, or escalation brief after
+redaction; they are not shortened to the
 termination reason. The executor never publishes a comment for a success claim
 (`no_change_needed`) — the controller owns that settlement: against the world
 for fix-pr, through the source's evidence-gated close policy or a human hold
@@ -1883,7 +1899,8 @@ never invents a cause. A concrete executor category wins; otherwise
 causal Kubernetes/container failure evidence (`OOMKilled`,
 `ContainerStatusUnknown`, authoritative eviction, scheduling, or node-loss
 reasons; a `PodFailed` with no recorded terminated state and no valid handoff;
-or a missing pod); otherwise a declared `needs_decision`/`blocked_external`;
+or a missing pod); otherwise a declared
+`needs_decision`/`blocked_external`/`escalated`;
 otherwise a non-zero exit with no valid handoff is `executor-crash`; otherwise
 `unknown`. Display allowlists for kubelet/pod reasons are broader than this
 evidence predicate: `Error` and `Completed` are safe to retain for inspection,
@@ -1891,7 +1908,7 @@ but do not alone establish infrastructure failure; pod reason `Shutdown` is
 display-only as well. Missing or
 ambiguous evidence is `unknown`. Categories: `executor-crash`,
 `model-transport-error`, `continuation-exhaustion`, `verifier-rejection`,
-`kubernetes-failure`, `needs-decision`, `blocked-external`,
+`kubernetes-failure`, `needs-decision`, `blocked-external`, `escalated`,
 `capacity-exhaustion`, `provider-unavailable`, `forge-unavailable`, `unknown`.
 
 Several endings share the recoverable capacity channel, and each names the
@@ -2868,6 +2885,15 @@ status:
     attempt: <n>
     failedChecks: [<check name>, ...]
     logs: <bounded check output>
+  escalation:                     # durable record of a lane transfer (#930)
+    target: <escalation target>   # the identity the design question was routed to
+    brief:
+      decisionNeeded: <...>
+      alternativesConsidered: [<...>, ...]
+      evidence: <...>
+      workCompleted: <...>
+    coordinatorPodUID: <uid>      # the incarnation that declared the escalation
+    at: <ts>                      # when the operator recorded it
   retryRequest:                   # operator-owned explicit-retry record (see "Operator-initiated explicit retry")
     id: <opaque request ID>
     requestedAt: <ts>
@@ -2934,6 +2960,8 @@ spec:
     mechanicalChecks: [build, test]  # exact check names, matched case-sensitively
     maxAttempts: 2                  # repair budget per run (0..5; 0 leaves the loop off)
     observationWindowSeconds: 1800  # how long a run may wait on CI (60..21600)
+  escalation:                      # optional escalation policy (#930)
+    target: <escalation target>    # opaque identity the source resolves; absent grants no escalation
 ```
 
 `runtimeImage` is an optional execution-environment selector. It is an image
@@ -3175,6 +3203,15 @@ absent policy, a policy naming no check, and a policy granting no attempt all
 leave the repair loop disabled, and every run on the lane then behaves exactly
 as it does without one. The deployment-managed lane config mirrors the same
 field under the same bounds, so a bootstrap-managed lane can declare it
+without drifting from the schema.
+
+`escalation` is the lane's escalation policy: the target a run may hand an
+unresolved design question to. The target is an opaque identity the source
+resolves, so Courier never infers a lane, an agent, or a repository from it.
+An absent policy grants no escalation: a run on that lane never offers the
+`escalated` outcome, and an escalated declaration there parks exactly as it
+parks a `needs_decision` one. The deployment-managed lane config mirrors the
+same field under the same bounds, so a bootstrap-managed lane can declare it
 without drifting from the schema.
 
 Roles name whatever models the operator has configured — cloud (`anthropic/...`,
@@ -3692,6 +3729,8 @@ legitimate cluster-wide Node List per launch pass.
   committed elsewhere is not success.
   Exit `2` reaches **NeedsHuman** for a `needs_decision` declaration and the
   recoverable **BlockedExternal** phase for a `blocked_external` declaration;
+  an `escalated` declaration on a lane that grants an escalation target also
+  reaches **NeedsHuman**, with the escalation recorded on the run (#930);
   exit `3` (`no_change_needed`) parks **NeedsHuman** for the legacy shim's
   resolve-issue run — the shim records no durable close proposal, so the
   conclusion holds as evidence-incomplete with the hold explained on the work
@@ -4716,6 +4755,36 @@ unsupported-outcome path — automatic retries stop until an operator retry
 annotation re-publishes it once Dispatch accepts the signal. The contract
 change is tracked alongside #267; the source-neutral `blocked-external` lifecycle result and
 `BlockedExternal` phase in the operator are unchanged.
+
+#### Lane transfers across the Dispatch boundary
+
+An `escalated` run must reach Dispatch as a lane transfer, not as a failure and
+not as a human park. Dispatch's `outcome:"failed"` report advances the issued
+generation and increments `fixAttempts` until the item surfaces as
+`status:"BLOCKED", lane:"NEEDS_HUMAN"`. That would park the work for a person
+who is not its addressee, and the escalation target would never see it. The
+Dispatch adapter therefore publishes a dedicated `outcome:"escalated"` task
+report with the escalation block (`target`, `decisionNeeded`,
+`alternativesConsidered`, `evidence`, `workCompleted`), and it sends no
+queue-backed mark at all: every mark in the current vocabulary parks the item
+for a human (`BLOCKED`) or names a dependency wait (`WAITING_EXTERNAL`), and
+neither is true of a lane transfer. The report leaves the item live
+(`in-progress`), and Dispatch is expected to treat it as a no-op for
+fix-attempt accounting: do not advance the generation, do not increment
+`fixAttempts`, and do not park the item.
+
+Dispatch owns what happens next. It creates the escalation-lane item, carries
+the brief, and transfers the claimant to the escalation identity it configures
+for that target. Courier's contract ends at the declared outcome: any other
+source applies its own policy to the same result.
+
+Courier emits the signal forward-compatibly. A Dispatch that does not know the
+outcome rejects the report, and the controller holds it as a pending report on
+the unsupported-outcome path. Automatic retries stop until an operator retry
+annotation re-publishes it once Dispatch accepts the signal. The run itself is
+never failed by that rejection: it keeps its terminal phase, its diagnostic,
+and its durable escalation record, and the work item never burns attempt
+budget it did not spend.
 
 ### Execution observations
 

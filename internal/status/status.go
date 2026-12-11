@@ -139,6 +139,12 @@ type OperatorPatch struct {
 	// diagnostic (#272). It is set once at terminalization and never cleared.
 	// +optional
 	TerminalDiagnostic *courierv1alpha1.TerminalDiagnostic `json:"terminalDiagnostic,omitempty"`
+	// Escalation is the operator-owned durable record of an escalated ending
+	// (#930): the target the unresolved design question was routed to and the
+	// coordinator's bounded brief. It is set once at terminalization and never
+	// cleared.
+	// +optional
+	Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
 	// ControlRequest is the operator-owned fenced control request (#238).
 	// It is raw JSON rather than a typed pointer because the field is
 	// replaceable, not set-once: a changed value replaces the record and an

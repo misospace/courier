@@ -643,9 +643,9 @@ func (c *Coordinator) Run(ctx context.Context, inv executor.Invocation) executor
 				}
 				return c.finishSoftStop(ctx, inv)
 			}
-			outcome, noChange, pr, parseErr := parseOutcome(turn.text, inv.Mode)
+			outcome, noChange, pr, escalation, parseErr := parseOutcome(turn.text, inv.Mode)
 			if parseErr == nil {
-				return c.finish(ctx, inv, outcome, turn.text, noChange, pr)
+				return c.finish(ctx, inv, outcome, turn.text, noChange, pr, escalation)
 			}
 			if budgetNoteInjected {
 				// Tripped (#901): an invalid declaration inside the enforced
@@ -1033,7 +1033,7 @@ func (c *Coordinator) BudgetConsumption() (BudgetConsumption, bool) {
 // a refused declaration leaves the branch published and nothing declared
 // published. The created pull request's number is recorded in run status
 // through the broker status path before the result is honored.
-func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outcome executor.DeclaredOutcome, summary string, noChange *courierv1alpha1.NoChangeClose, pr *declaredPullRequest) executor.HarnessResult {
+func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outcome executor.DeclaredOutcome, summary string, noChange *courierv1alpha1.NoChangeClose, pr *declaredPullRequest, escalation *courierv1alpha1.EscalationBrief) executor.HarnessResult {
 	// The run is ending: the durable status obligations are settled here, in
 	// trusted control, before any declared outcome is honored (§7).
 	if err := c.settleStatus(ctx); err != nil {
@@ -1141,8 +1141,40 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 		// fenced. The free-form summary stays the handoff text; the proposal
 		// carries the declared evidence explicitly for the durable record.
 		return executor.HarnessResult{Kind: kind, Outcome: outcome, Reason: summary, NoChange: noChange}
+	case executor.OutcomeEscalated:
+		return escalatedEnding(inv, escalation)
 	default:
 		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultWorkloadFailed, Reason: fmt.Sprintf("undeclared outcome %q", outcome)}
+	}
+}
+
+// escalatedEnding resolves an escalated declaration (#930): the run hands an
+// unresolved design question to its lane's escalation target with a bounded
+// brief.
+//
+// The lane decides whether escalation exists at all. A lane that grants no
+// target routes nothing, so the run parks exactly as it does today — as a
+// human decision, carrying the brief's decision as the reason — and nothing
+// about the ordinary needs-human ending changes. With a target, the run
+// ends as an escalation: the escalated kind and outcome, the brief, and the
+// target the operator routes it to.
+func escalatedEnding(inv executor.Invocation, brief *courierv1alpha1.EscalationBrief) executor.HarnessResult {
+	decision := ""
+	if brief != nil {
+		decision = brief.DecisionNeeded
+	}
+	if executor.EscalationTarget(inv.Escalation) == "" {
+		return executor.HarnessResult{
+			Kind:    courierv1alpha1.NativeResultNeedsHuman,
+			Outcome: executor.OutcomeNeedsDecision,
+			Reason:  decision,
+		}
+	}
+	return executor.HarnessResult{
+		Kind:       courierv1alpha1.NativeResultEscalated,
+		Outcome:    executor.OutcomeEscalated,
+		Reason:     "coordinator escalated an unresolved design question",
+		Escalation: brief,
 	}
 }
 
@@ -1259,75 +1291,88 @@ func opensPullRequest(mode courierv1alpha1.Mode) bool {
 // workload failure, while the broker re-validates anything that survives. A
 // changes declaration on a run that opens its pull request through the
 // broker (#844) must carry a bounded prTitle and prBody; on a run that does
-// not, both are refused.
-func parseOutcome(text string, mode courierv1alpha1.Mode) (executor.DeclaredOutcome, *courierv1alpha1.NoChangeClose, *declaredPullRequest, error) {
+// not, both are refused. An escalated declaration carries its bounded
+// escalation brief (#930), which the lane's escalation target judges.
+func parseOutcome(text string, mode courierv1alpha1.Mode) (executor.DeclaredOutcome, *courierv1alpha1.NoChangeClose, *declaredPullRequest, *courierv1alpha1.EscalationBrief, error) {
 	var declaration struct {
-		Outcome  string           `json:"outcome"`
-		Evidence string           `json:"evidence"`
-		Question string           `json:"question"`
-		Missing  string           `json:"missing"`
-		Close    *json.RawMessage `json:"close"`
-		PRTitle  string           `json:"prTitle"`
-		PRBody   string           `json:"prBody"`
+		Outcome    string                           `json:"outcome"`
+		Evidence   string                           `json:"evidence"`
+		Question   string                           `json:"question"`
+		Missing    string                           `json:"missing"`
+		Close      *json.RawMessage                 `json:"close"`
+		PRTitle    string                           `json:"prTitle"`
+		PRBody     string                           `json:"prBody"`
+		Escalation *courierv1alpha1.EscalationBrief `json:"escalation"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &declaration); err != nil {
-		return "", nil, nil, fmt.Errorf("final message is not a JSON object: %w", err)
+		return "", nil, nil, nil, fmt.Errorf("final message is not a JSON object: %w", err)
 	}
 	hasPR := declaration.PRTitle != "" || declaration.PRBody != ""
 	outcome := executor.DeclaredOutcome(strings.TrimSpace(declaration.Outcome))
 	switch outcome {
 	case executor.OutcomeChanges:
 		if declaration.Evidence != "" || declaration.Question != "" || declaration.Missing != "" || declaration.Close != nil {
-			return "", nil, nil, errors.New("changes declaration carries no extra fields")
+			return "", nil, nil, nil, errors.New("changes declaration carries no extra fields")
 		}
 		if !opensPullRequest(mode) {
 			if hasPR {
-				return "", nil, nil, errors.New("a run that does not open a pull request declares no prTitle or prBody")
+				return "", nil, nil, nil, errors.New("a run that does not open a pull request declares no prTitle or prBody")
 			}
-			return outcome, nil, nil, nil
+			return outcome, nil, nil, nil, nil
 		}
 		title := strings.TrimSpace(declaration.PRTitle)
 		body := strings.TrimSpace(declaration.PRBody)
 		switch {
 		case title == "":
-			return "", nil, nil, errors.New("changes requires prTitle for a run that opens its pull request through the broker")
+			return "", nil, nil, nil, errors.New("changes requires prTitle for a run that opens its pull request through the broker")
 		case len(title) > maxOutcomePRTitleBytes:
-			return "", nil, nil, fmt.Errorf("declared prTitle exceeds %d bytes", maxOutcomePRTitleBytes)
+			return "", nil, nil, nil, fmt.Errorf("declared prTitle exceeds %d bytes", maxOutcomePRTitleBytes)
 		case body == "":
-			return "", nil, nil, errors.New("changes requires prBody for a run that opens its pull request through the broker")
+			return "", nil, nil, nil, errors.New("changes requires prBody for a run that opens its pull request through the broker")
 		case len(body) > maxOutcomePRBodyBytes:
-			return "", nil, nil, fmt.Errorf("declared prBody exceeds %d bytes", maxOutcomePRBodyBytes)
+			return "", nil, nil, nil, fmt.Errorf("declared prBody exceeds %d bytes", maxOutcomePRBodyBytes)
 		}
-		return outcome, nil, &declaredPullRequest{title: title, body: body}, nil
+		return outcome, nil, &declaredPullRequest{title: title, body: body}, nil, nil
 	case executor.OutcomeNoChangeNeeded:
 		if hasPR {
-			return "", nil, nil, errors.New("only a changes declaration carries a pull-request declaration")
+			return "", nil, nil, nil, errors.New("only a changes declaration carries a pull-request declaration")
 		}
 		if strings.TrimSpace(declaration.Evidence) == "" {
-			return "", nil, nil, errors.New("no_change_needed requires evidence")
+			return "", nil, nil, nil, errors.New("no_change_needed requires evidence")
 		}
 		if declaration.Close == nil {
-			return outcome, nil, nil, nil
+			return outcome, nil, nil, nil, nil
 		}
-		return outcome, parseNoChangeClose(*declaration.Close, declaration.Evidence), nil, nil
+		return outcome, parseNoChangeClose(*declaration.Close, declaration.Evidence), nil, nil, nil
 	case executor.OutcomeNeedsDecision:
 		if hasPR {
-			return "", nil, nil, errors.New("only a changes declaration carries a pull-request declaration")
+			return "", nil, nil, nil, errors.New("only a changes declaration carries a pull-request declaration")
 		}
 		if strings.TrimSpace(declaration.Question) == "" {
-			return "", nil, nil, errors.New("needs_decision requires a question")
+			return "", nil, nil, nil, errors.New("needs_decision requires a question")
 		}
-		return outcome, nil, nil, nil
+		return outcome, nil, nil, nil, nil
 	case executor.OutcomeBlockedExternal:
 		if hasPR {
-			return "", nil, nil, errors.New("only a changes declaration carries a pull-request declaration")
+			return "", nil, nil, nil, errors.New("only a changes declaration carries a pull-request declaration")
 		}
 		if strings.TrimSpace(declaration.Missing) == "" {
-			return "", nil, nil, errors.New("blocked_external requires the missing dependency")
+			return "", nil, nil, nil, errors.New("blocked_external requires the missing dependency")
 		}
-		return outcome, nil, nil, nil
+		return outcome, nil, nil, nil, nil
+	case executor.OutcomeEscalated:
+		if hasPR {
+			return "", nil, nil, nil, errors.New("only a changes declaration carries a pull-request declaration")
+		}
+		// The brief is bounded by the API's own limits: an over-bound or
+		// malformed brief makes the whole declaration invalid, never a
+		// truncated escalation.
+		if err := executor.ValidateEscalationBrief(declaration.Escalation); err != nil {
+			return "", nil, nil, nil, err
+		}
+		return outcome, nil, nil, declaration.Escalation, nil
 	default:
-		return "", nil, nil, fmt.Errorf("unknown outcome %q", declaration.Outcome)
+		return "", nil, nil, nil, fmt.Errorf("unknown outcome %q", declaration.Outcome)
 	}
 }
 

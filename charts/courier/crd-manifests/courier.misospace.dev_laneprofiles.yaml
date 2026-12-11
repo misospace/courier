@@ -197,6 +197,25 @@ spec:
                       everything and declares nothing.
                     type: object
                 type: object
+              escalation:
+                description: |-
+                  Escalation declares where a run on this lane may escalate an
+                  unresolved design question (#930). An absent policy means the lane
+                  grants no escalation: a run that declares the escalated outcome parks
+                  as a human decision exactly as it does today, and no escalation is
+                  ever routed anywhere.
+                properties:
+                  target:
+                    description: |-
+                      Target names the escalation target the run's escalation is routed to.
+                      It is an opaque identity the source resolves; Courier never infers a
+                      lane, an agent, or a repository from it.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - target
+                type: object
               framing:
                 description: |-
                   Framing is free-text lane context injected into the coordinator prompt:

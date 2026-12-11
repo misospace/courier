@@ -11,6 +11,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -106,6 +107,12 @@ type config struct {
 	// (even of an empty set) is meaningful and turns the criterion check
 	// into a vacuous pass instead of a no-op (#249).
 	Criteria string
+	// Escalation is the lane's declared escalation target (#930): where a
+	// run on this lane may hand an unresolved design question. It is
+	// operator configuration, never model text. Nil means the lane grants
+	// no escalation, and an escalated declaration then parks as a human
+	// decision exactly as it does today.
+	Escalation *courierv1alpha1.EscalationPolicy
 	// RebaseAssist is the raw COURIER_REBASE_MODEL_ASSIST enable flag for
 	// model-assisted conflict resolution (#732); parsed by the resolver
 	// adapter, not here, so the on/off vocabulary lives beside the transport.
@@ -149,6 +156,11 @@ type termination struct {
 	// hint in seconds (#866), capacity-exhaustion endings only; 0/absent means
 	// the provider gave no hint, so the operator keeps its default cooldown.
 	ProviderResetAfterSeconds int64 `json:"provider_reset_after_seconds,omitempty"`
+	// Escalation carries the escalation record of an escalated ending
+	// (#930): the lane's declared target and the coordinator's bounded
+	// brief. The operator stamps the incarnation fence and the instant; the
+	// executor never claims them.
+	Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
 }
 
 func main() {
@@ -221,6 +233,14 @@ func readConfig(getenv func(string) string) (config, error) {
 	if resumeBackoff > maxResumeBackoffSeconds {
 		resumeBackoff = maxResumeBackoffSeconds
 	}
+	// The lane's declared escalation target (#930) is operator configuration:
+	// a malformed policy fails the run closed at startup rather than
+	// silently granting no escalation and parking an escalated declaration
+	// as a human decision nobody asked for.
+	escalation, err := escalationPolicy(getenv)
+	if err != nil {
+		return config{}, err
+	}
 	cfg := config{
 		RemoteURL:              remoteURL,
 		BaseRemoteURL:          strings.TrimSpace(getenv("COURIER_BASE_REPO_URL")),
@@ -254,6 +274,7 @@ func readConfig(getenv func(string) string) (config, error) {
 		ExhaustionCodes:        getenv("COURIER_MODEL_EXHAUSTION_CODES"),
 		ExhaustionTypes:        getenv("COURIER_MODEL_EXHAUSTION_TYPES"),
 		Criteria:               strings.TrimSpace(getenv(executor.EnvCriteria)),
+		Escalation:             escalation,
 		RebaseAssist:           getenv("COURIER_REBASE_MODEL_ASSIST"),
 		ModelGatewayURL:        strings.TrimSpace(getenv("COURIER_MODEL_GATEWAY_URL")),
 		ModelGatewayAPIKey:     getenv("COURIER_MODEL_GATEWAY_API_KEY"),
@@ -340,6 +361,23 @@ func readConfig(getenv func(string) string) (config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// escalationPolicy reads the lane's declared escalation target from the run
+// environment (#930). The value is operator configuration carried in the
+// same pod env as the context and budget policies: absent means the lane
+// grants no escalation, and a malformed value is a configuration failure the
+// run refuses to start on.
+func escalationPolicy(getenv func(string) string) (*courierv1alpha1.EscalationPolicy, error) {
+	raw := strings.TrimSpace(getenv(executor.EnvEscalationPolicy))
+	if raw == "" {
+		return nil, nil
+	}
+	var policy courierv1alpha1.EscalationPolicy
+	if err := json.Unmarshal([]byte(raw), &policy); err != nil {
+		return nil, fmt.Errorf("%s is not a valid escalation policy: %w", executor.EnvEscalationPolicy, err)
+	}
+	return &policy, nil
 }
 
 // reporter emits the run's structured events and the terminal handoff. Every
@@ -441,6 +479,9 @@ func (r reporter) terminate(result termination) {
 		}
 	}
 	result.Reason = truncateTerminationReason(r.red.Redact(result.Reason))
+	// emitTermination's shared line fit lets the summary, the reason, and
+	// the escalation brief give ground in that order, so an escape-heavy
+	// brief is delivered truncated rather than silently dropped (#930).
 	emitTermination(r.stdout, r.cfg, result)
 	status := courierlog.StatusOK
 	switch result.Phase {

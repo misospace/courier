@@ -32,6 +32,7 @@ const (
 	terminalCategoryUnknown                = courierv1alpha1.TerminalDiagnosticCategoryUnknown
 	terminalCategoryNeedsDecision          = courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision
 	terminalCategoryBlockedExternal        = courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal
+	terminalCategoryEscalated              = courierv1alpha1.TerminalDiagnosticCategoryEscalated
 	terminalCategoryCapacityExhaustion     = courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion
 	terminalCategoryProviderUnavailable    = courierv1alpha1.TerminalDiagnosticCategoryProviderUnavailable
 	terminalCategoryForgeUnavailable       = courierv1alpha1.TerminalDiagnosticCategoryForgeUnavailable
@@ -43,6 +44,7 @@ const (
 	outcomeNoChangeNeeded  = "no_change_needed"
 	outcomeNeedsDecision   = "needs_decision"
 	outcomeBlockedExternal = "blocked_external"
+	outcomeEscalated       = "escalated"
 )
 
 // maxOutcomeBytes bounds the outcome declaration the executor will buffer:
@@ -58,6 +60,10 @@ type outcomeDeclaration struct {
 	Evidence string `json:"evidence"`
 	Question string `json:"question"`
 	Missing  string `json:"missing"`
+	// Escalation carries the bounded brief an escalated declaration hands
+	// over (#930): the decision the run could not settle, the alternatives
+	// it weighed, the evidence it observed, and the work it completed.
+	Escalation *courierv1alpha1.EscalationBrief `json:"escalation"`
 }
 
 // readOutcome reads and validates the coordinator's outcome declaration from
@@ -101,6 +107,13 @@ func readOutcome(path string) (outcomeDeclaration, bool, error) {
 	case outcomeBlockedExternal:
 		if strings.TrimSpace(decl.Missing) == "" {
 			return decl, true, errors.New("missing is required for outcome blocked_external")
+		}
+	case outcomeEscalated:
+		// The escalation brief is model data bounded by the API's own
+		// limits: an over-bound or malformed brief makes the whole
+		// declaration invalid, never a truncated escalation.
+		if err := executor.ValidateEscalationBrief(decl.Escalation); err != nil {
+			return decl, true, err
 		}
 	default:
 		return decl, true, fmt.Errorf("unknown outcome %q", decl.Outcome)
@@ -208,9 +221,67 @@ func (r reporter) classifyDeclared(ctx context.Context, workspace *git.Workspace
 		r.emitOutcomeDeclared(outcomeBlockedExternal)
 		r.postOutcomeComment(ctx, "**Courier is blocked on an external prerequisite** (run "+r.cfg.RunID+")\n\n"+decl.Missing)
 		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator is blocked on an external prerequisite: " + decl.Missing, Outcome: outcomeBlockedExternal, Category: terminalCategoryBlockedExternal}
+	case outcomeEscalated:
+		return r.classifyEscalated(ctx, decl)
 	}
 	// Unreachable: readOutcome rejects any unknown outcome kind above.
 	return failedWith("opencode wrote an invalid outcome declaration: unknown outcome", terminalCategoryUnknown)
+}
+
+// classifyEscalated resolves an escalated declaration (#930): the run hands
+// an unresolved design question to its lane's escalation target with a
+// bounded brief.
+//
+// A lane that grants no escalation target routes nothing, so the run parks
+// exactly as it does today — as a human decision — and the brief's decision
+// becomes the question it posts. Only the reason names the missing grant,
+// for observability; the phase, result, exit code, outcome kind, category,
+// and comment are the ordinary needs-decision ending.
+//
+// With a target, the run ends as an escalation: the same human park, the
+// escalated outcome kind and category, and the escalation record the
+// operator persists. The reason stays a fixed operator string: the model's
+// decision travels in the record and in the comment, never in the bounded
+// termination reason.
+func (r reporter) classifyEscalated(ctx context.Context, decl outcomeDeclaration) termination {
+	if decl.Escalation == nil {
+		// readOutcome refuses such a declaration; the guard keeps a
+		// hand-assembled one an invalid declaration instead of a panic.
+		return failedWith("opencode wrote an invalid outcome declaration: escalation is required for outcome escalated", terminalCategoryUnknown)
+	}
+	r.emitOutcomeDeclared(outcomeEscalated)
+	decision := decl.Escalation.DecisionNeeded
+	target := executor.EscalationTarget(r.cfg.Escalation)
+	if target == "" {
+		r.postOutcomeComment(ctx, "**Courier needs a decision** (run "+r.cfg.RunID+")\n\n"+decision)
+		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator needs a decision: " + decision + "; the lane grants no escalation target", Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision}
+	}
+	r.postOutcomeComment(ctx, escalationComment(r.cfg.RunID, decl.Escalation))
+	return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator escalated an unresolved design question", Outcome: outcomeEscalated, Category: terminalCategoryEscalated, Escalation: &courierv1alpha1.Escalation{Target: target, Brief: *decl.Escalation}}
+}
+
+// escalationComment renders the comment an escalated ending posts: the brief
+// the run handed over, in the same shape the needs-decision path posts its
+// question — a human-attention request the executor can stand behind. Every
+// part is model-authored and passes through the redactor with the rest of
+// the comment.
+func escalationComment(runID string, brief *courierv1alpha1.EscalationBrief) string {
+	var b strings.Builder
+	b.WriteString("**Courier escalated an unresolved design question** (run " + runID + ")\n\n")
+	b.WriteString("**Decision needed:**\n" + brief.DecisionNeeded + "\n")
+	if len(brief.AlternativesConsidered) > 0 {
+		b.WriteString("\n**Alternatives considered:**\n")
+		for _, alternative := range brief.AlternativesConsidered {
+			b.WriteString("- " + alternative + "\n")
+		}
+	}
+	if brief.Evidence != "" {
+		b.WriteString("\n**Evidence:**\n" + brief.Evidence + "\n")
+	}
+	if brief.WorkCompleted != "" {
+		b.WriteString("\n**Work completed:**\n" + brief.WorkCompleted + "\n")
+	}
+	return b.String()
 }
 
 // classifyUndeclared resolves a run the coordinator ended without a valid
@@ -261,7 +332,7 @@ func (r reporter) emitOutcomeDeclared(kind string) {
 	switch kind {
 	case outcomeBlockedExternal:
 		status = courierlog.StatusError
-	case outcomeNeedsDecision:
+	case outcomeNeedsDecision, outcomeEscalated:
 		status = courierlog.StatusNeedsHuman
 	}
 	r.event(courierlog.EventOutcomeDeclared, status, map[string]any{"outcome": kind})

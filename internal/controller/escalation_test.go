@@ -1,0 +1,435 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/source"
+)
+
+// An escalated ending (#930) is a lane transfer: the coordinator hit a design
+// question it could not settle, declared the escalated outcome with a bounded
+// brief, and the operator records that ending durably and reports it to the
+// source as its own lifecycle result. These tests pin the recognition, the
+// durable record, the classification, and the source report — and the fact
+// that a lane which grants no escalation keeps the ordinary needs-decision
+// ending untouched.
+
+func TestEscalatedEndingRecordsEscalationAndReportsEscalation(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief: courierv1alpha1.EscalationBrief{
+			DecisionNeeded:         "Which persistence backend should the service use?",
+			AlternativesConsidered: []string{"Postgres", "DynamoDB"},
+			Evidence:               "the repository documents both, with no winner",
+			WorkCompleted:          "the read path is implemented and tested",
+		},
+	}
+	run, reconciler, src := escalationFixture(t, record, courierv1alpha1.NativeResultKind(""))
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	escalation := stored.Status.Escalation
+	if escalation == nil {
+		t.Fatal("status.escalation = nil, want the durable escalation record")
+	}
+	if escalation.Target != record.Target {
+		t.Fatalf("escalation target = %q, want %q", escalation.Target, record.Target)
+	}
+	if escalation.Brief.DecisionNeeded != record.Brief.DecisionNeeded {
+		t.Fatalf("escalation decision = %q, want %q", escalation.Brief.DecisionNeeded, record.Brief.DecisionNeeded)
+	}
+	if len(escalation.Brief.AlternativesConsidered) != 2 || escalation.Brief.AlternativesConsidered[0] != "Postgres" {
+		t.Fatalf("escalation alternatives = %#v, want the coordinator's alternatives", escalation.Brief.AlternativesConsidered)
+	}
+	if escalation.Brief.Evidence != record.Brief.Evidence || escalation.Brief.WorkCompleted != record.Brief.WorkCompleted {
+		t.Fatalf("escalation brief = %#v, want the coordinator's brief", escalation.Brief)
+	}
+	// The operator stamps the incarnation fence and its own clock: the
+	// coordinator never claims them.
+	if escalation.CoordinatorPodUID != escalationPodUID {
+		t.Fatalf("escalation coordinatorPodUID = %q, want %q", escalation.CoordinatorPodUID, escalationPodUID)
+	}
+	if escalation.At.IsZero() {
+		t.Fatal("escalation at = zero, want the operator's clock")
+	}
+	diagnostic := stored.Status.TerminalDiagnostic
+	if diagnostic == nil {
+		t.Fatal("terminal diagnostic = nil, want the escalated diagnostic")
+	}
+	if diagnostic.Category != courierv1alpha1.TerminalDiagnosticCategoryEscalated {
+		t.Fatalf("diagnostic category = %q, want %q", diagnostic.Category, courierv1alpha1.TerminalDiagnosticCategoryEscalated)
+	}
+	if diagnostic.Outcome != "escalated" {
+		t.Fatalf("diagnostic outcome = %q, want escalated", diagnostic.Outcome)
+	}
+	if len(src.reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one lifecycle report", src.reports)
+	}
+	report := src.reports[0]
+	if report.Result != source.ResultEscalated {
+		t.Fatalf("report result = %q, want %q", report.Result, source.ResultEscalated)
+	}
+	if report.State != source.StateInProgress {
+		t.Fatalf("report state = %q, want %q: the work was transferred, not parked for a human", report.State, source.StateInProgress)
+	}
+	if report.Escalation == nil {
+		t.Fatal("report escalation = nil, want the escalation brief")
+	}
+	if report.Escalation.Target != record.Target || report.Escalation.DecisionNeeded != record.Brief.DecisionNeeded {
+		t.Fatalf("report escalation = %#v, want the durable record's target and decision", report.Escalation)
+	}
+	if report.Error != record.Brief.DecisionNeeded {
+		t.Fatalf("report error = %q, want the decision text", report.Error)
+	}
+	var sawInProgress bool
+	for _, state := range src.transitions {
+		if state == source.StateNeedsHuman {
+			t.Fatal("the escalated run parked the source item for a human")
+		}
+		if state == source.StateInProgress {
+			sawInProgress = true
+		}
+	}
+	if !sawInProgress {
+		t.Fatalf("transitions = %#v, want the in-progress route", src.transitions)
+	}
+}
+
+// TestEscalatedNativeResultKindIsRecognized pins the native channel: the
+// trusted "escalated" result kind is a classification, it parks the run like
+// a decision without being one, and it classifies as the escalated category.
+func TestEscalatedNativeResultKindIsRecognized(t *testing.T) {
+	if got := nativeResultKindOf(terminationMessage{ResultKind: string(courierv1alpha1.NativeResultEscalated)}); got != courierv1alpha1.NativeResultEscalated {
+		t.Fatalf("nativeResultKindOf = %q, want %q", got, courierv1alpha1.NativeResultEscalated)
+	}
+	if got := phaseForNativeResult(courierv1alpha1.ModeResolveIssue, courierv1alpha1.NativeResultEscalated); got != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phaseForNativeResult = %q, want %q", got, courierv1alpha1.PhaseNeedsHuman)
+	}
+	if got := categoryForNativeResultKind(courierv1alpha1.NativeResultEscalated); got != courierv1alpha1.TerminalDiagnosticCategoryEscalated {
+		t.Fatalf("categoryForNativeResultKind = %q, want %q", got, courierv1alpha1.TerminalDiagnosticCategoryEscalated)
+	}
+	if !knownTerminalDiagnosticCategory(courierv1alpha1.TerminalDiagnosticCategoryEscalated) {
+		t.Fatal("the escalated category is not a known terminal diagnostic category")
+	}
+	if got := classifyTerminalDiagnostic("", nil, "escalated", false, courierv1alpha1.NativeResultKind("")); got != courierv1alpha1.TerminalDiagnosticCategoryEscalated {
+		t.Fatalf("classifyTerminalDiagnostic = %q, want %q", got, courierv1alpha1.TerminalDiagnosticCategoryEscalated)
+	}
+}
+
+// TestEscalatedNativeEndingParksAsNeedsHuman drives the native channel
+// through the reconcile: the run parks, the category is the escalated one,
+// and the durable record and the source report follow the native handoff.
+func TestEscalatedNativeEndingParksAsNeedsHuman(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which queue should the worker consume?"},
+	}
+	run, reconciler, src := escalationFixture(t, record, courierv1alpha1.NativeResultEscalated)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if stored.Status.Escalation == nil {
+		t.Fatal("status.escalation = nil, want the durable escalation record")
+	}
+	if stored.Status.TerminalDiagnostic == nil || stored.Status.TerminalDiagnostic.Category != courierv1alpha1.TerminalDiagnosticCategoryEscalated {
+		t.Fatalf("terminal diagnostic = %#v, want the escalated category", stored.Status.TerminalDiagnostic)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result != source.ResultEscalated {
+		t.Fatalf("reports = %#v, want one escalated report", src.reports)
+	}
+}
+
+// TestInvalidEscalationRecordIsDroppedWhole proves the record is trusted
+// whole: an over-bound or malformed escalation never reaches the durable
+// status and never reaches the source, and the run still parks as an
+// ordinary human decision.
+func TestInvalidEscalationRecordIsDroppedWhole(t *testing.T) {
+	tests := []struct {
+		name   string
+		record *courierv1alpha1.Escalation
+	}{
+		{
+			name:   "no record at all",
+			record: nil,
+		},
+		{
+			name:   "blank target",
+			record: &courierv1alpha1.Escalation{Target: "   ", Brief: courierv1alpha1.EscalationBrief{DecisionNeeded: "a decision"}},
+		},
+		{
+			name:   "over-bound target",
+			record: &courierv1alpha1.Escalation{Target: strings.Repeat("t", 254), Brief: courierv1alpha1.EscalationBrief{DecisionNeeded: "a decision"}},
+		},
+		{
+			name:   "blank decision",
+			record: &courierv1alpha1.Escalation{Target: "design-review-lane", Brief: courierv1alpha1.EscalationBrief{DecisionNeeded: "  "}},
+		},
+		{
+			name: "over-bound decision",
+			record: &courierv1alpha1.Escalation{Target: "design-review-lane", Brief: courierv1alpha1.EscalationBrief{
+				DecisionNeeded: strings.Repeat("d", courierv1alpha1.MaxEscalationDecisionBytes+1),
+			}},
+		},
+		{
+			name: "too many alternatives",
+			record: &courierv1alpha1.Escalation{Target: "design-review-lane", Brief: courierv1alpha1.EscalationBrief{
+				DecisionNeeded:         "a decision",
+				AlternativesConsidered: []string{"a", "b", "c", "d", "e"},
+			}},
+		},
+		{
+			name: "over-bound evidence",
+			record: &courierv1alpha1.Escalation{Target: "design-review-lane", Brief: courierv1alpha1.EscalationBrief{
+				DecisionNeeded: "a decision",
+				Evidence:       strings.Repeat("e", courierv1alpha1.MaxEscalationEvidenceBytes+1),
+			}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			run, reconciler, src := escalationFixture(t, tc.record, courierv1alpha1.NativeResultKind(""))
+			if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			var stored courierv1alpha1.CoderRun
+			if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+				t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+			}
+			if stored.Status.Escalation != nil {
+				t.Fatalf("status.escalation = %#v, want none", stored.Status.Escalation)
+			}
+			if len(src.reports) != 1 {
+				t.Fatalf("reports = %#v, want exactly one lifecycle report", src.reports)
+			}
+			if src.reports[0].Result == source.ResultEscalated {
+				t.Fatalf("report result = %q, want no escalate report", src.reports[0].Result)
+			}
+		})
+	}
+}
+
+// TestNeedsDecisionEndingIsUnchanged pins the lane that grants no
+// escalation: the handoff is today's needs_decision shape, so nothing about
+// the ending changes — no escalation record, and the ordinary blocked report.
+func TestNeedsDecisionEndingIsUnchanged(t *testing.T) {
+	run, reconciler, src := escalationFixture(t, nil, courierv1alpha1.NativeResultKind(""))
+	// The needs_decision handoff carries no escalation object at all.
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if stored.Status.Escalation != nil {
+		t.Fatalf("status.escalation = %#v, want none", stored.Status.Escalation)
+	}
+	if len(src.reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one lifecycle report", src.reports)
+	}
+	report := src.reports[0]
+	if report.Result != source.ResultBlocked {
+		t.Fatalf("report result = %q, want %q", report.Result, source.ResultBlocked)
+	}
+	if report.State != source.StateNeedsHuman {
+		t.Fatalf("report state = %q, want %q", report.State, source.StateNeedsHuman)
+	}
+	if report.Escalation != nil {
+		t.Fatalf("report escalation = %#v, want none", report.Escalation)
+	}
+}
+
+// TestEscalatedEndingConsumesNoFailedAttemptBudget proves the ending takes
+// none of Courier's own failure and park budgets: it is not a failure phase,
+// it records no CI-park attempt, it charges no relaunch, and the source
+// never receives a failed report.
+func TestEscalatedEndingConsumesNoFailedAttemptBudget(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	run, reconciler, src := escalationFixture(t, record, courierv1alpha1.NativeResultEscalated)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase == courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase = %q, want a park rather than a failure", stored.Status.Phase)
+	}
+	if stored.Status.CIPark != nil {
+		t.Fatalf("CIPark = %#v, want no park record: an escalation consumes no repair attempt", stored.Status.CIPark)
+	}
+	if stored.Status.Restarts != 0 {
+		t.Fatalf("restarts = %d, want 0: an escalation charges no relaunch", stored.Status.Restarts)
+	}
+	if stored.Status.TerminalDiagnostic != nil && isFailureDiagnosticCategory(stored.Status.TerminalDiagnostic.Category) {
+		t.Fatalf("diagnostic category = %q, want no failure category", stored.Status.TerminalDiagnostic.Category)
+	}
+	for _, report := range src.reports {
+		if report.Result == source.ResultFailed {
+			t.Fatal("the escalate ending published the failed result")
+		}
+	}
+	for _, event := range src.events {
+		if event == "report:failed" {
+			t.Fatal("the escalate ending published a failed report")
+		}
+	}
+}
+
+// isFailureDiagnosticCategory reports whether a terminal diagnostic category
+// names a failure of the run's own work or infrastructure.
+func isFailureDiagnosticCategory(category courierv1alpha1.TerminalDiagnosticCategory) bool {
+	switch category {
+	case courierv1alpha1.TerminalDiagnosticCategoryWorkloadFailure,
+		courierv1alpha1.TerminalDiagnosticCategoryInfrastructureFailure,
+		courierv1alpha1.TerminalDiagnosticCategoryExecutorCrash,
+		courierv1alpha1.TerminalDiagnosticCategoryModelTransportError,
+		courierv1alpha1.TerminalDiagnosticCategoryVerifierRejection,
+		courierv1alpha1.TerminalDiagnosticCategoryKubernetesFailure:
+		return true
+	default:
+		return false
+	}
+}
+
+// TestEscalatedReportRejectedByAnOlderSourceNeverFailsTheRun pins the
+// compatibility posture on the operator side: a source that does not know the
+// escalated outcome refuses the report, the run parks the report pending an
+// explicit operator retry, and the run itself is never failed.
+func TestEscalatedReportRejectedByAnOlderSourceNeverFailsTheRun(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	run, reconciler, src := escalationFixture(t, record, courierv1alpha1.NativeResultEscalated)
+	src.reportErr = source.ErrUnsupportedOutcome
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman: an unsupported outcome is never a failure", stored.Status.Phase)
+	}
+	supported := apimeta.FindStatusCondition(stored.Status.Conditions, lifecycleReportSupportedCondition)
+	if supported == nil || supported.Status != metav1.ConditionFalse || supported.Reason != lifecycleReportUnsupportedOutcomeReason {
+		t.Fatalf("lifecycle report capability = %#v, want the unsupported-outcome condition", supported)
+	}
+	if stored.Status.Escalation == nil {
+		t.Fatal("status.escalation = nil, want the durable record even when the source rejects the report")
+	}
+}
+
+// escalationPodUID is the incarnation the escalation fixtures fence to.
+const escalationPodUID = "pod-uid-escalated"
+
+// escalationFixture builds a Running run and its terminated coordinator pod
+// in one fake world, exactly as the native-result fixtures do, and renders the
+// escalation record into the COURIER_TERMINATION line the coordinator emits.
+func escalationFixture(t *testing.T, record *courierv1alpha1.Escalation, kind courierv1alpha1.NativeResultKind) (*courierv1alpha1.CoderRun, *CoderRunReconciler, *capacitySource) {
+	t.Helper()
+	run := admissionRun("escalated", "pool-a", courierv1alpha1.PhaseRunning)
+	run.UID = types.UID("run-uid")
+	run.Spec.Mode, run.Spec.Source, run.Spec.WorkItemID = courierv1alpha1.ModeResolveIssue, "fake", "escalated-work"
+	run.Status.Branch = "courier/acme/widgets/issue-1"
+	lane := admissionLaneWithCoordinator("pool-a", 1)
+	pod, err := executor.BuildCoordinatorPod(run, lane, executor.DefaultPodConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod.UID = types.UID(escalationPodUID)
+	pod.Status.Phase = corev1.PodFailed
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: "coordinator",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+			ExitCode:   2,
+			FinishedAt: metav1.NewTime(time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)),
+			Message:    escalationHandoffPayload(record, kind),
+		}},
+	}}
+	c := capacityTestClient(t, lane, run, pod)
+	s := &capacitySource{admissionSource: &admissionSource{}}
+	r := &CoderRunReconciler{
+		Client:    c,
+		APIReader: c,
+		Sources:   NewSourceRegistry(map[string]source.Adapter{"fake": s}),
+		Now:       func() time.Time { return time.Date(2026, 10, 26, 12, 0, 1, 0, time.UTC) },
+	}
+	return run, r, s
+}
+
+// escalationHandoffPayload renders the exact COURIER_TERMINATION line an
+// escalated ending carries: the NeedsHuman/needs-human pair on exit 2, the
+// escalated outcome and category, and the escalation record the coordinator
+// leaves unstamped. A nil record renders the needs_decision handoff, which is
+// today's shape for a lane that grants no escalation.
+func escalationHandoffPayload(record *courierv1alpha1.Escalation, kind courierv1alpha1.NativeResultKind) string {
+	line := struct {
+		Phase      string                      `json:"phase"`
+		Result     string                      `json:"result"`
+		ExitCode   int32                       `json:"exit_code"`
+		Reason     string                      `json:"reason"`
+		Outcome    string                      `json:"outcome,omitempty"`
+		ResultKind string                      `json:"result_kind,omitempty"`
+		Category   string                      `json:"category,omitempty"`
+		Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
+	}{
+		Phase:    "NeedsHuman",
+		Result:   "needs-human",
+		ExitCode: 2,
+		Reason:   "coordinator needs a decision: which persistence backend should the service use?",
+		Outcome:  "needs_decision",
+		Category: string(courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision),
+	}
+	if record != nil {
+		line.Outcome = "escalated"
+		line.Reason = "coordinator escalated an unresolved design question"
+		line.Category = string(courierv1alpha1.TerminalDiagnosticCategoryEscalated)
+		line.Escalation = record
+	}
+	if kind != "" {
+		line.ResultKind = string(kind)
+	}
+	payload, err := json.Marshal(line)
+	if err != nil {
+		return ""
+	}
+	return "COURIER_TERMINATION " + string(payload)
+}

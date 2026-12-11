@@ -82,7 +82,7 @@ func TestTerminationForMatchesOperatorSchema(t *testing.T) {
 			termination{Phase: "Failed", Result: "failure", ExitCode: 1, Outcome: "changes"}},
 	}
 	for _, tt := range tests {
-		got := terminationFor(tt.result)
+		got := terminationFor(tt.result, "")
 		if got.Phase != tt.want.Phase || got.Result != tt.want.Result || got.ExitCode != tt.want.ExitCode || got.Outcome != tt.want.Outcome {
 			t.Fatalf("%s: termination = %+v, want %+v", tt.name, got, tt.want)
 		}
@@ -119,7 +119,7 @@ func TestTerminationForRendersProviderResetHint(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			line, err := json.Marshal(terminationFor(tt.result))
+			line, err := json.Marshal(terminationFor(tt.result, ""))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1074,7 +1074,7 @@ func TestRunTelemetryFrom(t *testing.T) {
 // line the operator parses: the summary key appears with the spend fields,
 // and is absent when the run observed no model request.
 func TestTerminationCarriesUsageSummary(t *testing.T) {
-	payload := terminationFor(executor.HarnessResult{Outcome: executor.OutcomeChanges})
+	payload := terminationFor(executor.HarnessResult{Outcome: executor.OutcomeChanges}, "")
 	payload.Summary = runTelemetryFrom(harness.ModelTelemetrySummary{
 		TotalRequests: 2, CompletedWorkRequests: 1, UsageReported: 1, SpendReported: 1, SpendUSD: 0.5,
 	})
@@ -1119,7 +1119,7 @@ func TestTerminationForCarriesTrustedResultKind(t *testing.T) {
 		{"legacy shape carries no kind", executor.HarnessResult{Outcome: executor.OutcomeChanges}, ""},
 	}
 	for _, tt := range tests {
-		got := terminationFor(tt.result)
+		got := terminationFor(tt.result, "")
 		if got.ResultKind != string(tt.want) {
 			t.Fatalf("%s: result_kind = %q, want %q", tt.name, got.ResultKind, tt.want)
 		}
@@ -1144,7 +1144,7 @@ func TestPersistTerminalResultWritesThroughTheTrustedPath(t *testing.T) {
 		persistTerminalResult(terminationFor(executor.HarnessResult{
 			Kind:   courierv1alpha1.NativeResultInfrastructureFailed,
 			Reason: result.Reason,
-		}), nil, harness.NewStatusReporter(transport, "control-kube-uid", "worker", 0), identity)
+		}, ""), nil, harness.NewStatusReporter(transport, "control-kube-uid", "worker", 0), identity)
 		if len(transport.patches) != 1 || transport.patches[0].TerminalResult == nil ||
 			transport.patches[0].TerminalResult.Kind != courierv1alpha1.NativeResultInfrastructureFailed ||
 			transport.patches[0].TerminalResult.CoordinatorPodUID != "control-kube-uid" {
@@ -1156,7 +1156,7 @@ func TestPersistTerminalResultWritesThroughTheTrustedPath(t *testing.T) {
 		persistTerminalResult(terminationFor(executor.HarnessResult{
 			Kind:   courierv1alpha1.NativeResultInfrastructureFailed,
 			Reason: result.Reason,
-		}), nil, harness.NewStatusReporter(transport, "control-kube-uid", "worker", 0), identity)
+		}, ""), nil, harness.NewStatusReporter(transport, "control-kube-uid", "worker", 0), identity)
 		if len(transport.patches) == 0 {
 			t.Fatal("no write attempt was made")
 		}
@@ -1209,7 +1209,7 @@ func TestPersistTerminalResultKeepsModelTextOutOfDurableReason(t *testing.T) {
 				Outcome: tt.outcome,
 				Kind:    tt.kind,
 				Reason:  tt.summary,
-			})
+			}, "")
 			// The handoff channel keeps the model-authored text: it feeds the
 			// kubelet termination message and the operator's source report.
 			if !strings.Contains(payload.Reason, tt.summary) {

@@ -576,6 +576,71 @@ spec:
                   the run pushed nothing, so its terminal source report must state that no
                   change was pushed rather than claim a fix was pushed.
                 type: boolean
+              escalation:
+                description: |-
+                  Escalation is the durable, incarnation-fenced record of a run's
+                  escalation (#930): the target the unresolved design question was
+                  routed to, with the coordinator's brief. Its presence marks the run as
+                  a lane transfer rather than a failure or a human park. Absent for every
+                  other ending.
+                properties:
+                  at:
+                    description: At is when the operator recorded the escalation.
+                    format: date-time
+                    type: string
+                  brief:
+                    description: Brief is the coordinator's bounded escalation brief.
+                    properties:
+                      alternativesConsidered:
+                        description: |-
+                          AlternativesConsidered lists the alternatives the run weighed and why
+                          it could not choose between them.
+                        items:
+                          maxLength: 128
+                          type: string
+                        maxItems: 4
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      decisionNeeded:
+                        description: |-
+                          DecisionNeeded states the design decision the run could not settle
+                          within its brief.
+                        maxLength: 512
+                        minLength: 1
+                        type: string
+                      evidence:
+                        description: |-
+                          Evidence states what the run observed that makes the decision
+                          necessary.
+                        maxLength: 512
+                        type: string
+                      workCompleted:
+                        description: |-
+                          WorkCompleted states the work the run finished before escalating, so
+                          the escalation target does not redo it.
+                        maxLength: 512
+                        type: string
+                    required:
+                    - decisionNeeded
+                    type: object
+                  coordinatorPodUID:
+                    description: |-
+                      CoordinatorPodUID is the coordinator incarnation that declared the
+                      escalation. It is the fence: the operator records the escalation only
+                      from the coordinator pod whose termination carries the same UID.
+                    maxLength: 128
+                    type: string
+                  target:
+                    description: Target is the escalation target identity the work
+                      was routed to.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - at
+                - brief
+                - target
+                type: object
               failedCheckFingerprint:
                 description: FailedCheckFingerprint is the compact identity (head
                   plus sorted check names) of the last fully-failed CI observation
@@ -719,6 +784,7 @@ spec:
                     - published
                     - no_change
                     - needs_human
+                    - escalated
                     - blocked_external
                     - capacity_exhausted
                     - budget_exhausted
@@ -1215,6 +1281,7 @@ spec:
                     - kubernetes-failure
                     - needs-decision
                     - blocked-external
+                    - escalated
                     - capacity-exhaustion
                     - provider-unavailable
                     - forge-unavailable

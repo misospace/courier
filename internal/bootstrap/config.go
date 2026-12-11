@@ -34,6 +34,9 @@ const (
 	// maxLaneSkills is the largest skill selection one lane may name,
 	// mirroring the CRD's own MaxItems on spec.skills.
 	maxLaneSkills = 16
+	// maxEscalationTarget is the longest escalation target one lane may
+	// name, mirroring the CRD's own MaxLength on spec.escalation.target.
+	maxEscalationTarget = 253
 )
 
 // Profile is the bootstrap-config form of a deployment-managed LaneProfile.
@@ -66,6 +69,11 @@ type Profile struct {
 	// means the lane repairs nothing and every run on it behaves exactly as
 	// it does without a policy. Same bounds as the CRD field it mirrors.
 	CIRepair *courierv1alpha1.CIRepairPolicy `json:"ciRepair,omitempty"`
+	// Escalation declares the lane's escalation target (#930); nil means the
+	// lane grants no escalation and a run that declares the escalated outcome
+	// parks as a human decision exactly as it does today. Same bounds as the
+	// CRD field it mirrors.
+	Escalation *courierv1alpha1.EscalationPolicy `json:"escalation,omitempty"`
 	// Skills names the deployment-approved skill bundles native runs on this
 	// lane load (#658). Same bounds and shadowing rule as the CRD field it
 	// mirrors: approved logical names only, resolved against the
@@ -169,6 +177,11 @@ func Parse(data []byte) ([]Profile, error) {
 				return nil, err
 			}
 		}
+		if profile.Escalation != nil {
+			if err := normalizeEscalation(name, profile.Escalation); err != nil {
+				return nil, err
+			}
+		}
 		if len(profile.Skills) > maxLaneSkills {
 			return nil, fmt.Errorf("bootstrap profile %q: skills must contain at most %d entries", name, maxLaneSkills)
 		}
@@ -196,6 +209,22 @@ func Parse(data []byte) ([]Profile, error) {
 		profiles = append(profiles, profile)
 	}
 	return profiles, nil
+}
+
+// normalizeEscalation validates the declared escalation target against the
+// same bounds the CRD enforces (#930). The target is trimmed and must name
+// something: a lane that declares an escalation grants it to that target, so
+// an empty target is rejected rather than stored as a lane that escalates
+// nowhere.
+func normalizeEscalation(name string, policy *courierv1alpha1.EscalationPolicy) error {
+	policy.Target = strings.TrimSpace(policy.Target)
+	if policy.Target == "" {
+		return fmt.Errorf("bootstrap profile %q: escalation.target must not be empty", name)
+	}
+	if len(policy.Target) > maxEscalationTarget {
+		return fmt.Errorf("bootstrap profile %q: escalation.target must be at most %d characters", name, maxEscalationTarget)
+	}
+	return nil
 }
 
 // normalizeCIRepair validates the declared repair policy against the same

@@ -533,7 +533,11 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 		// and every JSON shape the text documents must be accepted by the
 		// production parser. The enum's source of truth is the executor's
 		// model-declarable outcomes; capacity_exhausted is harness-derived,
-		// never model-declared, and must stay out of the text.
+		// never model-declared, and must stay out of the text. The escalated
+		// outcome (#930) is lane-gated: the parser accepts it, but only a
+		// lane that declares an escalation target may use it, and the goal
+		// contract — not this framing, which the model-surface digest
+		// hashes from the run's mode alone — teaches it.
 		coordinatorFull := surfaces[0]
 		var text strings.Builder
 		for _, section := range surfaceWithTools(coordinatorFull) {
@@ -560,14 +564,20 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 				t.Errorf("parseOutcome accepts outcome %q which the coordinator text never documents; the model cannot declare it", outcome)
 			}
 		}
+		if documented[string(executor.OutcomeEscalated)] {
+			t.Errorf("the coordinator framing teaches the escalated outcome although only a lane with an escalation target may use it")
+		}
+		if _, _, _, _, err := parseOutcome(`{"outcome":"escalated","escalation":{"decisionNeeded":"which storage backend?"}}`, courierv1alpha1.ModeResolveIssue); err != nil {
+			t.Errorf("parseOutcome rejects the escalated outcome the lane-gated goal contract teaches: %v", err)
+		}
 		// Every flat outcome shape the text carries must parse through the
 		// production parser in the mode it documents (the "..." placeholders
 		// are non-empty strings, exactly as the parser sees them): a bare
 		// changes shape is a fix-pr/rebase ending, and the prTitle/prBody
 		// shape is the resolve-issue/contribute ending (#844).
 		for _, shape := range regexp.MustCompile(`\{"outcome":[^{}]*\}`).FindAllString(text.String(), -1) {
-			_, _, _, openErr := parseOutcome(shape, courierv1alpha1.ModeResolveIssue)
-			_, _, _, actErr := parseOutcome(shape, courierv1alpha1.ModeFixPR)
+			_, _, _, _, openErr := parseOutcome(shape, courierv1alpha1.ModeResolveIssue)
+			_, _, _, _, actErr := parseOutcome(shape, courierv1alpha1.ModeFixPR)
 			if openErr != nil && actErr != nil {
 				t.Errorf("coordinator text documents outcome shape the parser rejects in every mode: %s: resolve-issue: %v; fix-pr: %v", shape, openErr, actErr)
 			}
@@ -576,13 +586,13 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 		// text claims they are: the bare changes shape must parse only for a
 		// mode that never opens a pull request, and the pr-carrying shape
 		// only for a mode that does (#844).
-		if _, _, _, err := parseOutcome(`{"outcome":"changes"}`, courierv1alpha1.ModeResolveIssue); err == nil {
+		if _, _, _, _, err := parseOutcome(`{"outcome":"changes"}`, courierv1alpha1.ModeResolveIssue); err == nil {
 			t.Error("a bare changes declaration parses for resolve-issue although the text requires prTitle and prBody there")
 		}
-		if _, _, pr, err := parseOutcome(`{"outcome":"changes","prTitle":"...","prBody":"..."}`, courierv1alpha1.ModeResolveIssue); err != nil || pr == nil {
+		if _, _, pr, _, err := parseOutcome(`{"outcome":"changes","prTitle":"...","prBody":"..."}`, courierv1alpha1.ModeResolveIssue); err != nil || pr == nil {
 			t.Errorf("the documented pr-carrying changes shape must parse for resolve-issue: %v", err)
 		}
-		if _, _, _, err := parseOutcome(`{"outcome":"changes","prTitle":"...","prBody":"..."}`, courierv1alpha1.ModeFixPR); err == nil {
+		if _, _, _, _, err := parseOutcome(`{"outcome":"changes","prTitle":"...","prBody":"..."}`, courierv1alpha1.ModeFixPR); err == nil {
 			t.Error("a pr-carrying changes declaration parses for fix-pr although that run never opens a pull request")
 		}
 		// The close shape rides inside the flat regex's blind spot (nested
@@ -594,7 +604,7 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 			t.Fatalf("coordinator text documents no close criterion shape; the no-change close grammar left the surface")
 		}
 		probe := `{"outcome":"no_change_needed","evidence":"...","close":{"criteria":[` + closeShape + `]}}`
-		if _, _, _, err := parseOutcome(probe, courierv1alpha1.ModeResolveIssue); err != nil {
+		if _, _, _, _, err := parseOutcome(probe, courierv1alpha1.ModeResolveIssue); err != nil {
 			t.Errorf("coordinator text documents a close shape the parser rejects: %s: %v", probe, err)
 		}
 		// The close keys the text teaches must be the keys the persisted

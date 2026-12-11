@@ -134,6 +134,14 @@ type LaneProfileSpec struct {
 	// +optional
 	CIRepair *CIRepairPolicy `json:"ciRepair,omitempty"`
 
+	// Escalation declares where a run on this lane may escalate an
+	// unresolved design question (#930). An absent policy means the lane
+	// grants no escalation: a run that declares the escalated outcome parks
+	// as a human decision exactly as it does today, and no escalation is
+	// ever routed anywhere.
+	// +optional
+	Escalation *EscalationPolicy `json:"escalation,omitempty"`
+
 	// Skills names the deployment-approved skill bundles native runs on this
 	// lane load (#658). Names resolve against the deployment's skill registry
 	// at admission and the resolved identities are pinned per run, so a later
@@ -274,6 +282,24 @@ type CIRepairPolicy struct {
 	// +kubebuilder:validation:Maximum=21600
 	// +optional
 	ObservationWindowSeconds int `json:"observationWindowSeconds,omitempty"`
+}
+
+// EscalationPolicy declares the escalation target a lane may hand an
+// unresolved design question to (#930). It carries declarations only: the
+// target is an opaque identity the source resolves (a queue lane, a claimant
+// identity, or whatever the source's own escalation vocabulary names), and
+// Courier core never interprets it.
+//
+// A lane without this policy grants no escalation: a run that declares the
+// escalated outcome parks as a human decision exactly as it does today, and
+// nothing is routed anywhere.
+type EscalationPolicy struct {
+	// Target names the escalation target the run's escalation is routed to.
+	// It is an opaque identity the source resolves; Courier never infers a
+	// lane, an agent, or a repository from it.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Target string `json:"target"`
 }
 
 // CapacityCooldown is a durable pause on new work for one execution-capacity
