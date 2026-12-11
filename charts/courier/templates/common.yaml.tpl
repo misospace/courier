@@ -810,6 +810,8 @@ the render instead of booting a binary that exits on its missing
 {{- $hasConsoleAuthMode := false }}
 {{- $hasConsoleSessionKeyFile := false }}
 {{- $hasConsoleTokensFile := false }}
+{{- $effectiveSessionKeyFilePath := "" }}
+{{- $effectiveOperatorTokensFilePath := "" }}
 {{- $hasConsoleTrustedHeader := false }}
 {{- $hasConsoleBackendURL := false }}
 {{- $hasConsoleForgeURL := false }}
@@ -855,8 +857,8 @@ the pair guard below rather than an opaque template error. */}}
 {{- end }}
 {{- if hasKey $consoleArgScan "auth-mode" }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = get $consoleArgScan "auth-mode" }}{{- end }}
 {{- if hasKey $consoleArgScan "trusted-header" }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = get $consoleArgScan "trusted-header" }}{{- end }}
-{{- if hasKey $consoleArgScan "session-key-file" }}{{- $hasConsoleSessionKeyFile = true }}{{- end }}
-{{- if hasKey $consoleArgScan "operator-tokens-file" }}{{- $hasConsoleTokensFile = true }}{{- end }}
+{{- if hasKey $consoleArgScan "session-key-file" }}{{- $hasConsoleSessionKeyFile = true }}{{- $effectiveSessionKeyFilePath = get $consoleArgScan "session-key-file" }}{{- end }}
+{{- if hasKey $consoleArgScan "operator-tokens-file" }}{{- $hasConsoleTokensFile = true }}{{- $effectiveOperatorTokensFilePath = get $consoleArgScan "operator-tokens-file" }}{{- end }}
 {{- if hasKey $consoleArgScan "backend-url" }}{{- $hasConsoleBackendURL = true }}{{- end }}
 {{- if hasKey $consoleArgScan "forge-base-url" }}{{- $hasConsoleForgeURL = true }}{{- end }}
 {{- if hasKey $consoleArgScan "readapi-token-file" }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
@@ -869,6 +871,8 @@ the pair guard below rather than an opaque template error. */}}
 last-wins parsed value — empty included — is the effective one */}}
 {{- $effectiveContributeToken = not (empty (get $consoleArgScan "contribute-token-file")) }}
 {{- end }}
+{{- $sessionKeyPath := "/etc/courier/console/session-key" }}
+{{- $operatorTokensPath := "/etc/courier/console/tokens" }}
 {{- $contributeStatusTokenPath := "/etc/courier/console/contribute-status-token" }}
 {{- /* The values-derived status flags are appended after the raw args, so
   resolve them against the final argv with the same scan: a positional or --
@@ -907,6 +911,14 @@ last-wins parsed value — empty included — is the effective one */}}
 {{- fail "operatorConsole.contribute.tokenSecret cannot reach courier-console: the injected --contribute-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
 {{- end }}
+{{- /* Go stops flag parsing at a positional argument or --, and every
+  values-derived flag appended after the raw args lands behind that end, so
+  the console would start on its own defaults. The reachability guards above
+  already name the appended pair flags; this refuses the boundary for every
+  other values-derived injection the enabled console appends. */}}
+{{- if get $consoleArgScan "stopped" }}
+{{- fail "controllers.console.containers.console.args carry a positional argument or --: every values-derived flag the chart appends after the raw args rides behind where Go stops flag parsing, so courier-console never parses them and starts on its own defaults instead of the configured mode, credentials, and port" }}
+{{- end }}
 {{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") }}
 {{- fail (printf "operator console auth mode %q must be token or header (operatorConsole.auth.mode or a raw --auth-mode override)" $effectiveMode) }}
 {{- end }}
@@ -934,8 +946,8 @@ concurrent template rendering stays deterministic per failure class. */}}
 {{- end }}
 {{- if not $hasConsoleAuthMode }}{{- $consoleArgs = append $consoleArgs (printf "--auth-mode=%s" $effectiveMode) }}{{- end }}
 {{- if eq $effectiveMode "token" }}
-{{- if not $hasConsoleSessionKeyFile }}{{- $consoleArgs = append $consoleArgs "--session-key-file=/etc/courier/console/session-key" }}{{- end }}
-{{- if not $hasConsoleTokensFile }}{{- $consoleArgs = append $consoleArgs "--operator-tokens-file=/etc/courier/console/tokens" }}{{- end }}
+{{- if not $hasConsoleSessionKeyFile }}{{- $consoleArgs = append $consoleArgs (printf "--session-key-file=%s" $sessionKeyPath) }}{{- end }}
+{{- if not $hasConsoleTokensFile }}{{- $consoleArgs = append $consoleArgs (printf "--operator-tokens-file=%s" $operatorTokensPath) }}{{- end }}
 {{- else if not $hasConsoleTrustedHeader }}
 {{- $consoleArgs = append $consoleArgs (printf "--trusted-header=%s" $effectiveTrustedHeader) }}
 {{- end }}
@@ -977,6 +989,17 @@ never mounted, and the console would exit at startup. Force the canonical
 path instead of rendering an unstartable pairing. */}}
 {{- if and $hasConsoleContributeStatusTokenFile (ne $effectiveContributeStatusTokenFilePath $contributeStatusTokenPath) }}
 {{- fail (printf "operatorConsole.contributeStatus: a raw --contribute-status-token-file arg must name the canonical path %s, the only path the chart mounts the token Secret at" $contributeStatusTokenPath) }}
+{{- end }}
+{{- /* The chart mounts the session key and operator tokens Secrets at exactly
+  one path each, so a raw credential-file arg is only usable when it names
+  that path: any other value points the binary at a file that is never
+  mounted, and courier-console exits at startup reading it in token mode.
+  Force the canonical path instead, as for the status token file. */}}
+{{- if and $hasConsoleSessionKeyFile (ne $effectiveSessionKeyFilePath $sessionKeyPath) }}
+{{- fail (printf "operatorConsole.auth: a raw --session-key-file arg must name the canonical path %s, the only path the chart mounts the session key Secret at" $sessionKeyPath) }}
+{{- end }}
+{{- if and $hasConsoleTokensFile (ne $effectiveOperatorTokensFilePath $operatorTokensPath) }}
+{{- fail (printf "operatorConsole.auth: a raw --operator-tokens-file arg must name the canonical path %s, the only path the chart mounts the operator tokens Secret at" $operatorTokensPath) }}
 {{- end }}
 {{- if and $consoleContributeStatusValues.tokenSecret (hasKey $consoleContributeStatusValues "tokenSecretKey") (empty $consoleContributeStatusValues.tokenSecretKey) }}
 {{- fail "operatorConsole.contributeStatus.tokenSecretKey must name a Secret entry when tokenSecret is set" }}
