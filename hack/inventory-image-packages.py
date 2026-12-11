@@ -10,7 +10,11 @@ mechanism hack/verify-image-licenses.sh uses) and writes one JSON document of
 extracted facts: the dpkg package database, the npm global tree, Courier's
 notice tree, the baked toolchain (Go VERSION, .tool-pins, envtest assets,
 mise installs), and sha256 digests of every binary under /usr/local/bin. It
-runs where the image exists, so CI runs it inside each image job.
+runs where the image exists, so CI runs it inside each image job. A layout
+path an image does not carry (no node_modules in the manager image, for
+example) is recorded as absent with the copy error instead of failing: the
+notice contract is enforced by the merge audit and by
+hack/verify-image-licenses.sh.
 
 merge combines the per-image documents into the per-digest inventory: it
 deduplicates packages across images, maps Debian binary versions to source
@@ -137,8 +141,12 @@ def sha256_file(path):
     return hasher.hexdigest()
 
 
-def walk_files(root):
-    """Sorted (relative path, sha256, size) for every regular file under root."""
+def walk_files(root, prefix=""):
+    """Sorted (path, sha256, size) for every regular file under root.
+
+    prefix is the image path the walk came from, so entries from separate
+    directories stay distinguishable once merged.
+    """
     entries = []
     for current, dirs, names in os.walk(root):
         dirs.sort()
@@ -146,10 +154,10 @@ def walk_files(root):
             path = os.path.join(current, name)
             if os.path.islink(path) or not os.path.isfile(path):
                 continue
-            rel = os.path.relpath(path, root)
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
             entries.append(
                 {
-                    "path": rel,
+                    "path": f"{prefix}/{rel}" if prefix else rel,
                     "sha256": sha256_file(path),
                     "size": os.path.getsize(path),
                 }
@@ -438,6 +446,12 @@ class SnapshotResolver:
 # Extraction (docker create + docker cp)
 # ---------------------------------------------------------------------------
 
+# Image paths extract probes. Each walk records its entries under the same
+# path it copied, so the constants carry both roles.
+DOC_DIR = "/usr/share/doc/courier"
+BIN_DIR = "/usr/local/bin"
+TOOLS_DIR = "/usr/local/share/courier/tools"
+
 
 def run_cmd(args, target):
     proc = subprocess.run(args, capture_output=True, text=True)
@@ -451,7 +465,7 @@ def docker_extract(target, ref, work):
     """One image document of extracted facts; docker is required."""
     if shutil.which("docker") is None:
         fail(target, "docker is not on PATH", "run extract where the image is built (CI image jobs)")
-    inspect_out = run_cmd(["docker", "image", "inspect", "--format", "{{json .}}", ref], target)
+    inspect_out = run_cmd(["docker", "image", "inspect", ref], target)
     try:
         inspected = json.loads(inspect_out)
     except ValueError as exc:
@@ -477,19 +491,25 @@ def docker_extract(target, ref, work):
     def cleanup():
         subprocess.run(["docker", "rm", container], capture_output=True, text=True)
 
+    copy_errors = []
+
     def cp(src, dest, want_dir):
         """Copy one container path into work. Directories copy their contents
         (the `/.` form hack/verify-image-licenses.sh uses); files land at dest.
-        Returns False when the container path does not exist."""
-        path = src.rstrip("/") + "/." if want_dir else src
+
+        Returns False when the path is not in the image. Every cp() call here
+        probes optional layout, docker phrases a missing path differently
+        across versions and storage backends, and hack/verify-image-licenses.sh
+        stays the gate for the required notice contract, so a failed copy is
+        recorded as absent rather than fatal."""
+        path = (src.rstrip("/") + "/.") if want_dir else src
         if want_dir:
             os.makedirs(dest, exist_ok=True)
         proc = subprocess.run(["docker", "cp", f"{container}:{path}", dest], capture_output=True, text=True)
         if proc.returncode != 0:
-            stderr = (proc.stderr or "").lower()
-            if "no such" in stderr or "not found" in stderr:
-                return False
-            fail(target, f"docker cp {src} failed: {(proc.stderr or '').strip()}", "check the image")
+            detail = (proc.stderr or proc.stdout or "").strip() or f"exit code {proc.returncode}"
+            copy_errors.append({"path": src, "error": detail})
+            return False
         return True
 
     try:
@@ -518,15 +538,8 @@ def docker_extract(target, ref, work):
             document["npm"] = {"present": False, "packages": []}
 
         doc_root = os.path.join(work, "doc")
-        if cp("/usr/share/doc/courier", doc_root, True):
-            document["notices"] = [
-                {
-                    "path": "/usr/share/doc/courier/" + entry["path"],
-                    "sha256": entry["sha256"],
-                    "size": entry["size"],
-                }
-                for entry in walk_files(doc_root)
-            ]
+        if cp(DOC_DIR, doc_root, True):
+            document["notices"] = walk_files(doc_root, DOC_DIR)
         else:
             document["notices"] = []
 
@@ -536,12 +549,12 @@ def docker_extract(target, ref, work):
             with open(go_version_path, encoding="utf-8", errors="replace") as handle:
                 toolchain["go_version"] = handle.read().strip()
         tools_root = os.path.join(work, "courier", "tools")
-        if cp("/usr/local/share/courier/tools", tools_root, True):
+        if cp(TOOLS_DIR, tools_root, True):
             pins_path = os.path.join(tools_root, ".tool-pins")
             if os.path.isfile(pins_path):
                 with open(pins_path, encoding="utf-8", errors="replace") as handle:
                     toolchain["tool_pins"] = parse_tool_pins(handle.read())
-            toolchain["repo_binaries"] = walk_files(os.path.join(tools_root, "bin"))
+            toolchain["repo_binaries"] = walk_files(os.path.join(tools_root, "bin"), TOOLS_DIR + "/bin")
         envtest_root = os.path.join(work, "courier", "envtest-store")
         if cp("/usr/local/share/courier/envtest-store", envtest_root, True):
             toolchain["envtest"] = collect_envtest(envtest_root)
@@ -557,8 +570,8 @@ def docker_extract(target, ref, work):
         document["toolchain"] = toolchain
 
         bin_root = os.path.join(work, "usr-local-bin")
-        if cp("/usr/local/bin", bin_root, True):
-            document["binaries"] = walk_files(bin_root)
+        if cp(BIN_DIR, bin_root, True):
+            document["binaries"] = walk_files(bin_root, BIN_DIR)
         else:
             document["binaries"] = []
         manager_path = os.path.join(work, "manager")
@@ -571,6 +584,7 @@ def docker_extract(target, ref, work):
                 }
             )
         document["binaries"].sort(key=lambda entry: entry["path"])
+        document["copy_errors"] = copy_errors
     finally:
         cleanup()
     return document
@@ -843,6 +857,7 @@ def build_inventory(documents, resolver, repo, require_targets):
                 "debian_packages": len(debian.get("packages", [])),
                 "npm_packages": len(npm.get("packages", [])),
                 "binaries": len(document.get("binaries", [])),
+                "copy_errors": document.get("copy_errors", []),
             }
         )
         suite = debian.get("suite")
