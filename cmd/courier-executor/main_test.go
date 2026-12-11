@@ -2496,14 +2496,17 @@ exit 0
 
 	var output bytes.Buffer
 	var errorsOut bytes.Buffer
-	if code := run(context.Background(), &output, &errorsOut); code != exitNeedsHuman {
-		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitNeedsHuman, errorsOut.String(), output.String())
+	if code := run(context.Background(), &output, &errorsOut); code != exitFailed {
+		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitFailed, errorsOut.String(), output.String())
 	}
 	if !strings.Contains(output.String(), "looping:") {
 		t.Fatalf("reason = %q, want a looping: reason", output.String())
 	}
 	if !strings.Contains(output.String(), "uncommitted [") {
 		t.Fatalf("reason = %q, want the uncommitted summary in the looping history", output.String())
+	}
+	if got := terminationLineJSON(t, output.String())["category"]; got != string(terminalCategoryContinuationExhaustion) {
+		t.Fatalf("termination category = %v, want %q", got, terminalCategoryContinuationExhaustion)
 	}
 
 	events := parseEvents(t, &output)
@@ -2535,11 +2538,14 @@ exit 0
 
 	var output bytes.Buffer
 	var errorsOut bytes.Buffer
-	if code := run(context.Background(), &output, &errorsOut); code != exitNeedsHuman {
-		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitNeedsHuman, errorsOut.String(), output.String())
+	if code := run(context.Background(), &output, &errorsOut); code != exitFailed {
+		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitFailed, errorsOut.String(), output.String())
 	}
 	if !strings.Contains(output.String(), "looping after 2 continuations:") {
 		t.Fatalf("reason = %q, want the continuation-cap reason", output.String())
+	}
+	if got := terminationLineJSON(t, output.String())["category"]; got != string(terminalCategoryContinuationExhaustion) {
+		t.Fatalf("termination category = %v, want %q", got, terminalCategoryContinuationExhaustion)
 	}
 
 	events := parseEvents(t, &output)
@@ -4772,14 +4778,17 @@ exit 0
 
 	var output bytes.Buffer
 	var errorsOut bytes.Buffer
-	if code := run(context.Background(), &output, &errorsOut); code != exitNeedsHuman {
-		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitNeedsHuman, errorsOut.String(), output.String())
+	if code := run(context.Background(), &output, &errorsOut); code != exitFailed {
+		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitFailed, errorsOut.String(), output.String())
 	}
 	if strings.Contains(output.String(), secretValue) {
 		t.Fatal("run stdout leaked the raw secret")
 	}
 	if !strings.Contains(output.String(), "looping:") {
 		t.Fatalf("reason = %q, want a looping: reason", output.String())
+	}
+	if got := terminationLineJSON(t, output.String())["category"]; got != string(terminalCategoryContinuationExhaustion) {
+		t.Fatalf("termination category = %v, want %q", got, terminalCategoryContinuationExhaustion)
 	}
 
 	events := parseEvents(t, &output)
@@ -4810,8 +4819,8 @@ exit 0
 		t.Fatal("missing the COURIER_TERMINATION line")
 	}
 	terminationLine := output.String()[start:]
-	if !strings.Contains(terminationLine, `"phase":"NeedsHuman"`) {
-		t.Fatalf("termination line = %q, want the NeedsHuman phase", terminationLine)
+	if !strings.Contains(terminationLine, `"phase":"Failed"`) {
+		t.Fatalf("termination line = %q, want the Failed phase", terminationLine)
 	}
 	if strings.Contains(terminationLine, secretValue) {
 		t.Fatal("termination reason leaked the raw secret")

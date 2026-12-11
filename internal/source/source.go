@@ -136,7 +136,10 @@ const (
 	ResultStarted Result = "started"
 	// ResultReady marks work that reached source review state.
 	ResultReady Result = "ready"
-	// ResultBlocked marks work requiring human intervention.
+	// ResultBlocked marks work requiring human intervention: a decision the
+	// coordinator could not resolve on its own. An operational failure — an
+	// executor crash, a model transport failure, a no-progress exhaustion —
+	// never settles as blocked; it settles as ResultFailed.
 	ResultBlocked Result = "blocked"
 	// ResultCapacityExhausted explicitly returns an issued attempt due to exhausted execution capacity.
 	ResultCapacityExhausted Result = "capacity-exhausted"
@@ -147,6 +150,9 @@ const (
 	ResultBlockedExternal Result = "blocked-external"
 	// ResultFailed marks work that failed execution. Sources own the policy for
 	// handling it; some may issue a fresh attempt while others only record it.
+	// A coordinator failure is exactly this case: an ending that produced no
+	// decision, which the source's own attempt policy governs instead of a
+	// human-decision block.
 	ResultFailed Result = "failed"
 	// ResultHandedOff means the PR was published but external verification did not pass; the source must not treat it as ready or blocked, and its independent PR-repair mechanism takes over using the carried PR identity.
 	ResultHandedOff Result = "handed-off"
