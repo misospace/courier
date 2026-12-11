@@ -307,6 +307,32 @@ class ResolverTests(unittest.TestCase):
         self.assertIn("binary-amd64/Packages.xz", mapping["reference"]["index"])
         self.assertNotIn("/mr/", "".join(self.fake.calls))
 
+    def test_binmu_source_field_yields_the_source_version(self):
+        # Debian writes the source version in parentheses for a binNMU binary,
+        # so the field is not the source name on its own.
+        index = "Package: bash\nArchitecture: amd64\nSource: bash (5.2.15-2)\nVersion: 5.2.15-2+b13\n"
+        resolver = inv.SnapshotResolver(FakeSnapshot(index=index).fetch, "20261211T000000Z")
+        mapping = resolver.map_package("bookworm", "amd64", "bash", "5.2.15-2+b13")
+        self.assertEqual(mapping["status"], "mapped")
+        self.assertEqual(mapping["source"], {"name": "bash", "version": "5.2.15-2"})
+        self.assertEqual(mapping["how"], "index-exact")
+
+    def test_binmu_source_field_names_the_history_lookup(self):
+        index = "Package: bash\nArchitecture: amd64\nSource: bash (5.2.15-2)\nVersion: 5.2.15-2\n"
+        fake = FakeSnapshot(index=index, mr={"/mr/package/bash/": mr_json(["5.2.15-2"])})
+        resolver = inv.SnapshotResolver(fake.fetch, "20261211T000000Z")
+        mapping = resolver.map_package("bookworm", "amd64", "bash", "5.2.15-2+b13")
+        self.assertEqual(mapping["status"], "mapped")
+        self.assertEqual(mapping["source"], {"name": "bash", "version": "5.2.15-2"})
+        self.assertEqual(mapping["reference"]["mr"], "https://snapshot.debian.org/mr/package/bash/")
+
+    def test_blank_source_field_falls_back_to_the_binary_name(self):
+        index = "Package: foo\nArchitecture: amd64\nSource:\nVersion: 1.0-1\n"
+        resolver = inv.SnapshotResolver(FakeSnapshot(index=index).fetch, "20261211T000000Z")
+        mapping = resolver.map_package("bookworm", "amd64", "foo", "1.0-1")
+        self.assertEqual(mapping["status"], "mapped")
+        self.assertEqual(mapping["source"], {"name": "foo", "version": "1.0-1"})
+
     def test_binnmu_version_resolves_through_history(self):
         mapping = self.resolver.map_package("bookworm", "amd64", "bash", "5.2.15-2+b13")
         self.assertEqual(mapping["status"], "mapped")
