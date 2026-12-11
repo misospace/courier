@@ -672,36 +672,63 @@ def npm_package(name, path, root):
     }
 
 
+def envtest_asset_sets(root):
+    """The directory holding one subdirectory per asset set.
+
+    The image bakes the store with `setup-envtest use` and XDG_DATA_HOME set to
+    it, so setup-envtest's own base path applies: <store>/kubebuilder-envtest,
+    with the sets under a k8s dir. The k8s-only form is accepted so a store
+    copied straight out of a developer's default XDG dir also reads.
+    """
+    for relative in ("kubebuilder-envtest/k8s", "k8s"):
+        candidate = os.path.join(root, *relative.split("/"))
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
 def collect_envtest(root):
-    """envtest asset sets as baked: k8s/<version>/<platform>/ binaries."""
+    """envtest asset sets as baked: k8s/<version>-<os>-<arch>/ binaries.
+
+    setup-envtest names each set dir "<major>.<minor>.<patch>-<os>-<arch>", so
+    the version never contains a dash and the last two fields are the platform.
+    """
     sets = []
-    k8s_root = os.path.join(root, "k8s")
-    if not os.path.isdir(k8s_root):
+    k8s_root = envtest_asset_sets(root)
+    if k8s_root is None:
         return sets
-    for version in sorted(os.listdir(k8s_root)):
-        version_dir = os.path.join(k8s_root, version)
-        if not os.path.isdir(version_dir):
+    for entry in sorted(os.listdir(k8s_root)):
+        asset_dir = os.path.join(k8s_root, entry)
+        if not os.path.isdir(asset_dir):
             continue
-        for platform in sorted(os.listdir(version_dir)):
-            platform_dir = os.path.join(version_dir, platform)
-            if not os.path.isdir(platform_dir):
-                continue
-            binaries = []
-            for current, dirs, names in os.walk(platform_dir):
-                dirs.sort()
-                for file_name in sorted(names):
-                    file_path = os.path.join(current, file_name)
-                    if os.path.islink(file_path) or not os.path.isfile(file_path):
-                        continue
-                    binaries.append(
-                        {
-                            "name": file_name,
-                            "path": os.path.relpath(file_path, platform_dir),
-                            "sha256": sha256_file(file_path),
-                            "size": os.path.getsize(file_path),
-                        }
-                    )
-            sets.append({"k8s_version": version, "platform": platform, "binaries": binaries})
+        version, _, rest = entry.partition("-")
+        platform_os, _, platform_arch = rest.rpartition("-")
+        if not version or not platform_os or not platform_arch:
+            continue
+        binaries = []
+        for current, dirs, names in os.walk(asset_dir):
+            dirs.sort()
+            for file_name in sorted(names):
+                file_path = os.path.join(current, file_name)
+                if os.path.islink(file_path) or not os.path.isfile(file_path):
+                    continue
+                binaries.append(
+                    {
+                        "name": file_name,
+                        "path": os.path.relpath(file_path, asset_dir),
+                        "sha256": sha256_file(file_path),
+                        "size": os.path.getsize(file_path),
+                    }
+                )
+        sets.append(
+            {
+                "k8s_version": version,
+                "platform": entry,
+                "os": platform_os,
+                "arch": platform_arch,
+                "binaries": binaries,
+            }
+        )
     return sets
 
 
