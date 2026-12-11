@@ -822,6 +822,7 @@ the pair guards below rather than an opaque template error. */}}
 {{- $consoleContributeValues := $operatorConsole.contribute | default (dict) }}
 {{- $effectiveContributeURL := $consoleContributeValues.url }}
 {{- $hasConsoleContributeTokenFile := false }}
+{{- $effectiveContributeTokenFilePath := "" }}
 {{- $effectiveContributeToken := not (empty $consoleContributeValues.tokenSecret) }}
 {{- $hasConsoleContributeStatusURL := false }}
 {{- /* default dict keeps a values override that omits the contributeStatus
@@ -833,6 +834,7 @@ the pair guard below rather than an opaque template error. */}}
 {{- $effectiveContributeStatusTokenFilePath := "" }}
 {{- $effectiveContributeStatusToken := not (empty $consoleContributeStatusValues.tokenSecret) }}
 {{- $hasConsoleReadAPITokenFile := false }}
+{{- $effectiveReadAPITokenFilePath := "" }}
 {{- $hasConsoleBind := false }}
 {{- $hasConsoleCookieSecure := false }}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
@@ -861,12 +863,13 @@ the pair guard below rather than an opaque template error. */}}
 {{- if hasKey $consoleArgScan "operator-tokens-file" }}{{- $hasConsoleTokensFile = true }}{{- $effectiveOperatorTokensFilePath = get $consoleArgScan "operator-tokens-file" }}{{- end }}
 {{- if hasKey $consoleArgScan "backend-url" }}{{- $hasConsoleBackendURL = true }}{{- end }}
 {{- if hasKey $consoleArgScan "forge-base-url" }}{{- $hasConsoleForgeURL = true }}{{- end }}
-{{- if hasKey $consoleArgScan "readapi-token-file" }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
+{{- if hasKey $consoleArgScan "readapi-token-file" }}{{- $hasConsoleReadAPITokenFile = true }}{{- $effectiveReadAPITokenFilePath = get $consoleArgScan "readapi-token-file" }}{{- end }}
 {{- if hasKey $consoleArgScan "bind" }}{{- $hasConsoleBind = true }}{{- end }}
 {{- if hasKey $consoleArgScan "cookie-secure" }}{{- $hasConsoleCookieSecure = true }}{{- end }}
 {{- if hasKey $consoleArgScan "contribute-url" }}{{- $hasConsoleContributeURL = true }}{{- $effectiveContributeURL = get $consoleArgScan "contribute-url" }}{{- end }}
 {{- if hasKey $consoleArgScan "contribute-token-file" }}
 {{- $hasConsoleContributeTokenFile = true }}
+{{- $effectiveContributeTokenFilePath = get $consoleArgScan "contribute-token-file" }}
 {{- /* a raw token-file flag suppresses the values-derived append, so its
 last-wins parsed value — empty included — is the effective one */}}
 {{- $effectiveContributeToken = not (empty (get $consoleArgScan "contribute-token-file")) }}
@@ -874,6 +877,8 @@ last-wins parsed value — empty included — is the effective one */}}
 {{- $sessionKeyPath := "/etc/courier/console/session-key" }}
 {{- $operatorTokensPath := "/etc/courier/console/tokens" }}
 {{- $contributeStatusTokenPath := "/etc/courier/console/contribute-status-token" }}
+{{- $contributeTokenPath := "/etc/courier/console/contribute-token" }}
+{{- $readAPITokenPath := "/etc/courier/console/readapi-token" }}
 {{- /* The values-derived status flags are appended after the raw args, so
   resolve them against the final argv with the same scan: a positional or --
   in the raw args leaves an injected flag past where courier-console stops
@@ -900,7 +905,7 @@ last-wins parsed value — empty included — is the effective one */}}
   argument or -- leaves them where Go stops parsing. */}}
 {{- $pendingContributeArgs := list }}
 {{- if and $consoleContributeValues.url (not $hasConsoleContributeURL) }}{{- $pendingContributeArgs = append $pendingContributeArgs (printf "--contribute-url=%s" $consoleContributeValues.url) }}{{- end }}
-{{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $pendingContributeArgs = append $pendingContributeArgs "--contribute-token-file=/etc/courier/console/contribute-token" }}{{- end }}
+{{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $pendingContributeArgs = append $pendingContributeArgs (printf "--contribute-token-file=%s" $contributeTokenPath) }}{{- end }}
 {{- if $pendingContributeArgs }}
 {{- $renderedContributeScan := dict }}
 {{- $_ := include "courier.scanConsoleArgs" (dict "args" (concat $consoleArgs $pendingContributeArgs) "watch" (list "contribute-url" "contribute-token-file") "out" $renderedContributeScan) }}
@@ -918,6 +923,28 @@ last-wins parsed value — empty included — is the effective one */}}
   other values-derived injection the enabled console appends. */}}
 {{- if get $consoleArgScan "stopped" }}
 {{- fail "controllers.console.containers.console.args carry a positional argument or --: every values-derived flag the chart appends after the raw args rides behind where Go stops flag parsing, so courier-console never parses them and starts on its own defaults instead of the configured mode, credentials, and port" }}
+{{- end }}
+{{- /* The chart mounts the contribution token Secret at exactly one path,
+  so a raw token-file arg is only usable when it names that path: any other
+  value completes the flag pair but points the binary at a file that is never
+  mounted, and the console would exit at startup. An empty value names no
+  path at all, so the effective-pair guard below owns that case. */}}
+{{- if and $hasConsoleContributeTokenFile (not (empty $effectiveContributeTokenFilePath)) (ne $effectiveContributeTokenFilePath $contributeTokenPath) }}
+{{- fail (printf "operatorConsole.contribute: a raw --contribute-token-file arg must name the canonical path %s, the only path the chart mounts the contribution token Secret at" $contributeTokenPath) }}
+{{- end }}
+{{- /* The chart mounts the read API token Secret at exactly one path, so a
+  raw token-file arg is only usable when it names that path: any other value
+  points the binary at a file that is never mounted, and the console would
+  exit at startup. An empty value names no path either, so it fails here. */}}
+{{- if and $hasConsoleReadAPITokenFile (ne $effectiveReadAPITokenFilePath $readAPITokenPath) }}
+{{- fail (printf "operatorConsole.readAPITokenSecret: a raw --readapi-token-file arg must name the canonical path %s, the only path the chart mounts the read API token Secret at" $readAPITokenPath) }}
+{{- end }}
+{{- /* The chart mounts the read API token Secret only from
+  operatorConsole.readAPITokenSecret, so a raw readapi token-file arg needs
+  that Secret: without it the binary reads a file the chart never mounted and
+  exits at startup. */}}
+{{- if and $hasConsoleReadAPITokenFile (not (empty $effectiveReadAPITokenFilePath)) (empty $operatorConsole.readAPITokenSecret) }}
+{{- fail "operatorConsole.readAPITokenSecret must be set with a raw --readapi-token-file arg: the chart mounts the read API token only from that Secret" }}
 {{- end }}
 {{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") }}
 {{- fail (printf "operator console auth mode %q must be token or header (operatorConsole.auth.mode or a raw --auth-mode override)" $effectiveMode) }}
@@ -967,8 +994,15 @@ instead of crash-looping the console. */}}
 {{- if and $effectiveContribute (eq $effectiveMode "header") }}
 {{- fail "operatorConsole.contribute requires token mode (operatorConsole.auth.mode)" }}
 {{- end }}
+{{- /* The chart mounts the contribution token Secret only from tokenSecret,
+  so a raw token-file arg needs that Secret: without it the binary reads a
+  file the chart never mounted and exits at startup. This guard follows the
+  effective-pair guard above, which owns the half-pair case. */}}
+{{- if and $hasConsoleContributeTokenFile (not (empty $effectiveContributeTokenFilePath)) (empty $consoleContributeValues.tokenSecret) }}
+{{- fail "operatorConsole.contribute.tokenSecret must be set with a raw --contribute-token-file arg: the chart mounts the contribution token only from that Secret" }}
+{{- end }}
 {{- if and $consoleContributeValues.url (not $hasConsoleContributeURL) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-url=%s" $consoleContributeValues.url) }}{{- end }}
-{{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $consoleArgs = append $consoleArgs "--contribute-token-file=/etc/courier/console/contribute-token" }}{{- end }}
+{{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-token-file=%s" $contributeTokenPath) }}{{- end }}
 {{- /* The effective contribution-status pair mirrors the binary's own startup
 rule: values and raw args both count, and half a pair fails the render
 instead of crash-looping the console. */}}
@@ -1010,7 +1044,7 @@ path instead of rendering an unstartable pairing. */}}
 {{- if and $consoleContributeStatusValues.url (not $hasConsoleContributeStatusURL) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-status-url=%s" $consoleContributeStatusValues.url) }}{{- end }}
 {{- if and $consoleContributeStatusValues.tokenSecret (not $hasConsoleContributeStatusTokenFile) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-status-token-file=%s" $contributeStatusTokenPath) }}{{- end }}
 {{- if and $operatorConsole.readAPITokenSecret (not $hasConsoleReadAPITokenFile) }}
-{{- $consoleArgs = append $consoleArgs "--readapi-token-file=/etc/courier/console/readapi-token" }}
+{{- $consoleArgs = append $consoleArgs (printf "--readapi-token-file=%s" $readAPITokenPath) }}
 {{- end }}
 {{- if not $hasConsoleBind }}{{- $consoleArgs = append $consoleArgs (printf "--bind=:%d" (int $operatorConsole.port)) }}{{- end }}
 {{- /* cookie posture is explicit in the Deployment, so a reviewer sees the
@@ -1036,7 +1070,7 @@ Secure-cookie setting without reading defaults. */}}
   "type" "secret"
   "name" $consoleContributeValues.tokenSecret
   "items" (list (dict "key" $consoleContributeValues.tokenSecretKey "path" "contribute-token"))
-  "advancedMounts" (dict "console" (dict "console" (list (dict "path" "/etc/courier/console/contribute-token" "subPath" "contribute-token" "readOnly" true))))) }}
+  "advancedMounts" (dict "console" (dict "console" (list (dict "path" $contributeTokenPath "subPath" "contribute-token" "readOnly" true))))) }}
 {{- end }}
 {{- if eq $effectiveMode "token" }}
 {{- $_ := set $persistence "console-session-key" (dict
@@ -1055,7 +1089,7 @@ Secure-cookie setting without reading defaults. */}}
   "type" "secret"
   "name" $operatorConsole.readAPITokenSecret
   "items" (list (dict "key" $operatorConsole.readAPITokenSecretKey "path" "readapi-token"))
-  "advancedMounts" (dict "console" (dict "console" (list (dict "path" "/etc/courier/console/readapi-token" "subPath" "readapi-token" "readOnly" true))))) }}
+  "advancedMounts" (dict "console" (dict "console" (list (dict "path" $readAPITokenPath "subPath" "readapi-token" "readOnly" true))))) }}
 {{- end }}
 {{- if $consoleContributeStatusValues.tokenSecret }}
 {{- $_ := set $persistence "console-contribute-status-token" (dict

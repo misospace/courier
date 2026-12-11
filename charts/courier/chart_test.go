@@ -3942,17 +3942,17 @@ func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
 		t.Fatalf("single-dash URL overrides are missing from the console args:\n%s", urlsDeployment)
 	}
 
-	// A single-dash readapi token file suppresses the values-derived flag
-	// the readAPITokenSecret injection would have added.
+	// A single-dash readapi token file at the canonical path suppresses the
+	// values-derived flag the readAPITokenSecret injection would have added.
 	readAPI := runHelm(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
-		"--set-string", "controllers.console.containers.console.args[0]=-readapi-token-file=/custom/readapi-token",
+		"--set-string", "controllers.console.containers.console.args[0]=-readapi-token-file=/etc/courier/console/readapi-token",
 	)...)
 	readAPIDeployment := findDocument(t, readAPI, "kind: Deployment", "name: courier-console")
 	if strings.Contains(readAPIDeployment, "--readapi-token-file=/etc/courier/console/readapi-token") {
 		t.Fatalf("single-dash readapi token file did not suppress the values-derived flag:\n%s", readAPIDeployment)
 	}
-	if !strings.Contains(readAPIDeployment, "-readapi-token-file=/custom/readapi-token") {
+	if !strings.Contains(readAPIDeployment, "-readapi-token-file=/etc/courier/console/readapi-token") {
 		t.Fatalf("single-dash readapi token file is missing from the console args:\n%s", readAPIDeployment)
 	}
 
@@ -4055,6 +4055,119 @@ func TestChartOperatorConsoleCredentialFileCanonicalPath(t *testing.T) {
 		if n := strings.Count(deployment, flag); n != 1 {
 			t.Fatalf("canonical raw credential file rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate):\n%s", n, flag, deployment)
 		}
+	}
+}
+
+// TestChartOperatorConsoleTokenFileCanonicalPath covers the render-time
+// guard on raw token-file args: the chart mounts the contribution token and
+// the read API token Secrets at exactly one path each, so a raw
+// --contribute-token-file or --readapi-token-file arg naming any other path
+// fails the render with the canonical path named, in both Go flag spellings
+// and in the split-value spelling, while the canonical path renders and
+// suppresses the values-derived flag.
+func TestChartOperatorConsoleTokenFileCanonicalPath(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	contributeValues := []string{
+		"--set", "operatorConsole.contribute.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+	}
+	readAPIValues := []string{
+		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
+	}
+
+	for _, spelling := range []string{"-", "--"} {
+		out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, contributeValues...),
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"contribute-token-file=/custom/contribute-token")...)...)
+		if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/contribute-token") {
+			t.Fatalf("raw %scontribute-token-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"readapi-token-file=/custom/readapi-token")...)...)
+		if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+			t.Fatalf("raw %sreadapi-token-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+	}
+
+	// The split-value spelling resolves the same way: the bare flag
+	// consumes the next argument whatever it looks like, and the parsed
+	// path fails the guard.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, contributeValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/custom/contribute-token")...)...)
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/contribute-token") {
+		t.Fatalf("split-value raw --contribute-token-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/custom/readapi-token")...)...)
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+		t.Fatalf("split-value raw --readapi-token-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// The canonical paths render: the raw args stay, the values-derived
+	// duplicates are suppressed (exactly one occurrence of each flag), and
+	// the Secret mounts stay.
+	canonicalContribute := runHelm(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, contributeValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file=/etc/courier/console/contribute-token")...)...)
+	contributeDeployment := findDocument(t, canonicalContribute, "kind: Deployment", "name: courier-console")
+	for _, want := range []string{
+		"--contribute-token-file=/etc/courier/console/contribute-token",
+		"mountPath: /etc/courier/console/contribute-token",
+	} {
+		if !strings.Contains(contributeDeployment, want) {
+			t.Fatalf("canonical raw contribute token file did not render %q:\n%s", want, contributeDeployment)
+		}
+	}
+	if n := strings.Count(contributeDeployment, "--contribute-token-file="); n != 1 {
+		t.Fatalf("canonical raw contribute token file rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate):\n%s", n, "--contribute-token-file=", contributeDeployment)
+	}
+
+	canonicalReadAPI := runHelm(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file=/etc/courier/console/readapi-token")...)...)
+	readAPIDeployment := findDocument(t, canonicalReadAPI, "kind: Deployment", "name: courier-console")
+	for _, want := range []string{
+		"--readapi-token-file=/etc/courier/console/readapi-token",
+		"mountPath: /etc/courier/console/readapi-token",
+	} {
+		if !strings.Contains(readAPIDeployment, want) {
+			t.Fatalf("canonical raw read API token file did not render %q:\n%s", want, readAPIDeployment)
+		}
+	}
+	if n := strings.Count(readAPIDeployment, "--readapi-token-file="); n != 1 {
+		t.Fatalf("canonical raw read API token file rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate):\n%s", n, "--readapi-token-file=", readAPIDeployment)
+	}
+
+	// An empty value names no path: the flag parses, points the binary at
+	// nothing, and the guard names the canonical path.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file=",
+	)...)...)
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+		t.Fatalf("empty raw --readapi-token-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// The canonical path is the chart's mount path, so a raw token-file arg
+	// also needs the Secret the chart mounts it from: without it the binary
+	// reads a file the chart never mounted and exits at startup.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contribute.url=http://courier-contribute-api",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file=/etc/courier/console/contribute-token",
+	)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.contribute.tokenSecret must be set with a raw --contribute-token-file arg") {
+		t.Fatalf("canonical raw contribute token file without tokenSecret render error = %v, want the mount-availability guard:\n%s", err, out)
+	}
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file=/etc/courier/console/readapi-token",
+	)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.readAPITokenSecret must be set with a raw --readapi-token-file arg") {
+		t.Fatalf("canonical raw read API token file without readAPITokenSecret render error = %v, want the mount-availability guard:\n%s", err, out)
 	}
 }
 
@@ -5491,17 +5604,33 @@ func TestChartOperatorConsoleReadAPIToken(t *testing.T) {
 	}
 
 	// A raw --readapi-token-file override wins over the default injection:
-	// the flag is never appended when one is already present. (The Secret
-	// volume itself stays mounted — it is driven by the value, not the args.)
+	// the flag is never appended when one is already present. It must name
+	// the canonical mount path, the only path the chart mounts the Secret
+	// at. (The Secret volume itself stays mounted — it is driven by the
+	// value, not the args.)
 	overridden := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
+		"--set", "controllers.console.containers.console.args[0]=--readapi-token-file=/etc/courier/console/readapi-token",
+	)...)
+	if !strings.Contains(overridden, "--readapi-token-file=/etc/courier/console/readapi-token") {
+		t.Fatal("raw --readapi-token-file override is missing from the render")
+	}
+	overriddenDeployment := findDocument(t, overridden, "kind: Deployment", "name: courier-console")
+	if n := strings.Count(overriddenDeployment, "--readapi-token-file="); n != 1 {
+		t.Fatalf("raw --readapi-token-file override rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate)", n, "--readapi-token-file=")
+	}
+	if !strings.Contains(overriddenDeployment, "mountPath: /etc/courier/console/readapi-token") {
+		t.Fatal("raw --readapi-token-file override dropped the read API token mount")
+	}
+
+	// A raw path the chart never mounts fails the render with the canonical
+	// path named.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
 		"--set", "controllers.console.containers.console.args[0]=--readapi-token-file=/custom/path",
 	)...)
-	if !strings.Contains(overridden, "--readapi-token-file=/custom/path") {
-		t.Fatal("raw --readapi-token-file override is missing from the render")
-	}
-	if strings.Contains(overridden, "--readapi-token-file=/etc/courier/console/readapi-token") {
-		t.Fatal("default --readapi-token-file was injected despite a raw override")
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+		t.Fatalf("raw --readapi-token-file=/custom/path render error = %v, want the canonical-path guard:\n%s", err, out)
 	}
 }
 
