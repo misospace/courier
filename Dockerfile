@@ -8,7 +8,7 @@
 # them on the runner, where the Go build cache persists between runs).
 ARG BINARIES=builder
 
-# Shared pins: the toolchain stage bakes these binaries, the coordinator stage ships their license texts.
+# Shared pins: the toolchain stage bakes these binaries, the coordinator stage ships their license texts, and the coordinator-go bake fails if the Makefile's controller-gen pin drifts from CONTROLLER_TOOLS_VERSION.
 ARG CONTROLLER_TOOLS_VERSION=v0.16.5
 ARG HELM_VERSION=v3.18.6
 
@@ -160,6 +160,8 @@ WORKDIR /workspace
 # the small bootstrap contract above.
 FROM coordinator AS coordinator-go
 
+ARG CONTROLLER_TOOLS_VERSION
+
 USER root
 RUN apt-get update && \
 	apt-get install -y --no-install-recommends make && \
@@ -197,6 +199,10 @@ RUN set -eux; \
 	cd /tmp/courier-toolchain && \
 	MISE_YES=1 MISE_DATA_DIR=/usr/local/share/courier/mise-data mise install --locked && \
 	cg_pin="$(sed -n 's/^CONTROLLER_TOOLS_VERSION ?= //p' Makefile)" && \
+	if [ "$cg_pin" != "${CONTROLLER_TOOLS_VERSION}" ]; then \
+		echo "Makefile CONTROLLER_TOOLS_VERSION ($cg_pin) must equal the Dockerfile pin (${CONTROLLER_TOOLS_VERSION}): coordinator-go ships controller-gen from both pins and the license text describes the Dockerfile one" >&2; \
+		exit 1; \
+	fi && \
 	se_pin="$(sed -n 's/^ENVTEST_VERSION ?= //p' Makefile)" && \
 	k8s="$(sed -n 's/^ENVTEST_K8S_VERSION ?= //p' Makefile)" && \
 	mkdir -p /usr/local/share/courier/tools/bin && \
