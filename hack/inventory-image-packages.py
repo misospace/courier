@@ -29,7 +29,8 @@ component and the required action.
 Debian source mapping resolves a binary (name, version) against, in order:
   1. the suite binary Packages index at the requested snapshot (main, then
      <suite>-security from the debian-security archive), whose Source field is
-     the authoritative binary-to-source-name map;
+     the authoritative binary-to-source map and carries the source version in
+     parentheses for a binNMU binary;
   2. the snapshot.debian.org per-package version history
      (https://snapshot.debian.org/mr/package/<name>/), which matches the exact
      source version or a binNMU derivation (binary version = source version +
@@ -70,6 +71,7 @@ SUITE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 PACKAGE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MR_HEADER_RE = re.compile(r"^\[(\d+)\]\{version:string\}$")
+SOURCE_FIELD_RE = re.compile(r"^([^\s(]+)(?: \(([^()]*)\))?$")
 GIT_TARBALL_RE = re.compile(r"^git-v[0-9][^/]*\.tar\.gz$")
 
 # The five Dockerfile targets and the notice contract each one carries. The
@@ -258,6 +260,22 @@ def parse_mr_result(payload):
     raise Failure("snapshot result is neither a list nor a compact string", "check the endpoint")
 
 
+def parse_source_field(value, binary):
+    """Split a Packages-index Source field into (name, version).
+
+    The field is the authoritative binary-to-source map. A binNMU binary
+    carries its source version in parentheses, for example
+    `Source: bash (5.2.15-2)` for binary version `5.2.15-2+b13`.
+    """
+    text = (value or "").strip()
+    if not text:
+        return binary, None
+    match = SOURCE_FIELD_RE.match(text)
+    if not match:
+        return text, None
+    return match.group(1), match.group(2)
+
+
 def strip_epoch(version):
     if ":" in version:
         epoch, _, rest = version.partition(":")
@@ -392,17 +410,17 @@ class SnapshotResolver:
             index_url = sources.get(name)
             exact = [stanza for stanza in stanzas if stanza.get("Version") == version]
             if exact:
-                source_name = exact[0].get("Source") or name
+                source_name, source_version = parse_source_field(exact[0].get("Source"), name)
                 return {
                     **base,
                     "status": "mapped",
-                    "source": {"name": source_name, "version": version},
+                    "source": {"name": source_name, "version": source_version or version},
                     "how": "index-exact",
                     "reference": {"index": index_url},
                 }
         candidate_name = name
         if stanzas:
-            candidate_name = stanzas[0].get("Source") or name
+            candidate_name, _ = parse_source_field(stanzas[0].get("Source"), name)
         try:
             history = self.mr_versions(candidate_name)
         except Failure as exc:
