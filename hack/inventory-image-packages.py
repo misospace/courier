@@ -100,6 +100,8 @@ DOC_CONTRACT = {
         "third-party/go/go/PATENTS",
         "third-party/mise/LICENSE",
         "third-party/opencode/LICENSE",
+        "third-party/controller-gen/LICENSE",
+        "third-party/helm/LICENSE",
         "third-party/git/COPYING",
     ],
     "go": [
@@ -110,6 +112,8 @@ DOC_CONTRACT = {
         "third-party/go/go/PATENTS",
         "third-party/mise/LICENSE",
         "third-party/opencode/LICENSE",
+        "third-party/controller-gen/LICENSE",
+        "third-party/helm/LICENSE",
         "third-party/git/COPYING",
     ],
 }
