@@ -487,6 +487,7 @@ func TestRunningPodExitMapsPhaseAndSourceState(t *testing.T) {
 		wantSource                  source.State
 		wantReport                  bool
 		wantResult                  source.Result
+		wantError                   string
 		wantBlockedReportParksPRFix bool
 	}{
 		{name: "success", exitCode: 0, wantPhase: courierv1alpha1.PhaseVerifying},
@@ -500,7 +501,9 @@ func TestRunningPodExitMapsPhaseAndSourceState(t *testing.T) {
 		// A fix-pr no_change_needed declaration is settled against the world
 		// by Verifying, not mapped straight to NeedsHuman (issue #267).
 		{name: "no-change-needed fix-pr", mode: courierv1alpha1.ModeFixPR, exitCode: 3, wantPhase: courierv1alpha1.PhaseVerifying},
-		{name: "failure", exitCode: 17, wantPhase: courierv1alpha1.PhaseFailed, wantSource: source.StateNeedsHuman, wantReport: true, wantResult: source.ResultBlocked},
+		// A coordinator that ended without a decision is an operational
+		// failure: the item stays active, never parked for a human.
+		{name: "failure", exitCode: 17, wantPhase: courierv1alpha1.PhaseFailed, wantSource: source.StateInProgress, wantReport: true, wantResult: source.ResultFailed, wantError: "coordinator failed (executor-crash): coordinator exited without a valid handoff"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -543,6 +546,14 @@ func TestRunningPodExitMapsPhaseAndSourceState(t *testing.T) {
 			} else if len(item.reports) != 1 || item.reports[0].Result != tt.wantResult || item.reports[0].BlockedReportParksPRFix != tt.wantBlockedReportParksPRFix {
 				t.Fatalf("lifecycle reports = %#v, want one with result %q and blocked-report parking %t", item.reports, tt.wantResult, tt.wantBlockedReportParksPRFix)
 			}
+			if tt.wantError != "" {
+				if len(item.reports) != 1 {
+					t.Fatalf("lifecycle reports = %#v, want one", item.reports)
+				}
+				if item.reports[0].Error != tt.wantError {
+					t.Fatalf("lifecycle report error = %q, want %q", item.reports[0].Error, tt.wantError)
+				}
+			}
 			if calls != 0 {
 				t.Fatalf("observer calls = %d, want 0 before Verifying reconcile", calls)
 			}
@@ -572,8 +583,161 @@ func TestBlockedExternalOutcomeDoesNotOverrideFailureExit(t *testing.T) {
 	if updated.Status.Phase != courierv1alpha1.PhaseFailed {
 		t.Fatalf("phase = %q, want Failed from exit-code mapping", updated.Status.Phase)
 	}
-	if len(item.reports) != 1 || item.reports[0].Result != source.ResultBlocked || item.reports[0].State != source.StateNeedsHuman || item.reports[0].Error != "coordinator failed" {
-		t.Fatalf("lifecycle reports = %#v, want human-blocked coordinator failure", item.reports)
+	// The failure exit decides the phase and the disposition; the
+	// blocked-external outcome only names the cause in the diagnostic.
+	if len(item.reports) != 1 || item.reports[0].Result != source.ResultFailed || item.reports[0].State != source.StateInProgress || item.reports[0].Error != "coordinator failed (blocked-external): coordinator declared it was blocked on an external prerequisite" {
+		t.Fatalf("lifecycle reports = %#v, want an operational failure that keeps the blocked-external outcome out of the disposition", item.reports)
+	}
+}
+
+// TestCoordinatorFailureSettlesAsOperationalFailure pins the settlement of a
+// coordinator that ended without a decision: every operational ending settles
+// as the source-neutral failed result with the item left active, and the
+// report's error carries the durable diagnostic's category beside its bounded
+// operator-derived reason (#1061).
+func TestCoordinatorFailureSettlesAsOperationalFailure(t *testing.T) {
+	tests := []struct {
+		name      string
+		exitCode  int32
+		outcome   string
+		reason    string
+		category  string
+		wantError string
+	}{
+		{
+			name: "generic crash", exitCode: 17,
+			wantError: "coordinator failed (executor-crash): coordinator exited without a valid handoff",
+		},
+		{
+			name: "model transport failure", exitCode: 1, reason: "opencode exited with status 1",
+			category:  string(courierv1alpha1.TerminalDiagnosticCategoryModelTransportError),
+			wantError: "coordinator failed (model-transport-error): coordinator model transport exited with a non-zero status",
+		},
+		{
+			name: "no-progress exhaustion", exitCode: 1, reason: "looping: no work in two turns",
+			category:  string(courierv1alpha1.TerminalDiagnosticCategoryContinuationExhaustion),
+			wantError: "coordinator failed (continuation-exhaustion): coordinator exhausted its continuation budget",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			item := &admissionSource{}
+			run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+			run.Spec.Source = "test"
+			run.Spec.WorkItemID = "opaque-work-item"
+			pod := coordinatorPodWithCategory(run, tt.exitCode, tt.outcome, tt.reason, tt.category)
+			client := phaseClient(t, run, pod)
+			reconciler := &CoderRunReconciler{
+				Client:       client,
+				Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+				StatusWriter: fakeStatusWriter{client: client},
+			}
+			if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+			var updated courierv1alpha1.CoderRun
+			if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			if updated.Status.Phase != courierv1alpha1.PhaseFailed {
+				t.Fatalf("phase = %q, want Failed", updated.Status.Phase)
+			}
+			if len(item.transitions) != 1 || item.transitions[0] != source.StateInProgress {
+				t.Fatalf("source transitions = %#v, want [in-progress]; an operational failure leaves the item active", item.transitions)
+			}
+			if len(item.reports) != 1 {
+				t.Fatalf("lifecycle reports = %#v, want exactly one", item.reports)
+			}
+			if item.reports[0].Result != source.ResultFailed {
+				t.Fatalf("report result = %q, want %q; a coordinator failure is not a human decision", item.reports[0].Result, source.ResultFailed)
+			}
+			if item.reports[0].State != source.StateInProgress {
+				t.Fatalf("report state = %q, want %q", item.reports[0].State, source.StateInProgress)
+			}
+			if item.reports[0].Error != tt.wantError {
+				t.Fatalf("report error = %q, want %q", item.reports[0].Error, tt.wantError)
+			}
+		})
+	}
+}
+
+// TestNeedsDecisionEndingStillSettlesAsHumanBlock pins the other half of the
+// split: a coordinator that declared a decision is a human park, so the
+// blocked result and the needs-human state stay with the human decision and
+// never with an operational failure (#1061).
+func TestNeedsDecisionEndingStillSettlesAsHumanBlock(t *testing.T) {
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Spec.Source = "test"
+	run.Spec.WorkItemID = "opaque-work-item"
+	pod := coordinatorPodWithCategory(run, 2, "needs_decision", "coordinator needs a decision: which base?", string(courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision))
+	client := phaseClient(t, run, pod)
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: fakeStatusWriter{client: client},
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	var updated courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if updated.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", updated.Status.Phase)
+	}
+	if len(item.transitions) != 1 || item.transitions[0] != source.StateNeedsHuman {
+		t.Fatalf("source transitions = %#v, want [needs-human]; a declared decision parks the item", item.transitions)
+	}
+	if len(item.reports) != 1 {
+		t.Fatalf("lifecycle reports = %#v, want exactly one", item.reports)
+	}
+	if item.reports[0].Result != source.ResultBlocked || item.reports[0].State != source.StateNeedsHuman {
+		t.Fatalf("report = %#v, want the blocked result and the needs-human state", item.reports[0])
+	}
+	// The source report states the human-intervention cause; the
+	// coordinator's own question rides its issue/PR comment, never the
+	// operator's report or the durable diagnostic.
+	if item.reports[0].Error != "run requires human intervention" {
+		t.Fatalf("report error = %q, want the human-intervention cause", item.reports[0].Error)
+	}
+}
+
+// TestCoordinatorFailureReportRetryReproducesOperationalDisposition proves the
+// retried report of a failed coordinator carries the same disposition and the
+// same diagnostic as the first attempt: the durable diagnostic is restored
+// with the report intent, so a retry can never downgrade an operational
+// failure into a human block (#1061).
+func TestCoordinatorFailureReportRetryReproducesOperationalDisposition(t *testing.T) {
+	item := &admissionSource{reportErrors: []error{errors.New("502 upstream unavailable")}}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Spec.Source = "test"
+	run.Spec.WorkItemID = "opaque-work-item"
+	client := phaseClient(t, run, coordinatorPod(run, 17))
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if len(item.reports) != 1 {
+		t.Fatalf("lifecycle reports = %#v, want the first attempt", item.reports)
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("retry Reconcile() error = %v", err)
+	}
+	if len(item.reports) != 2 {
+		t.Fatalf("lifecycle reports = %#v, want the retried report", item.reports)
+	}
+	retried := item.reports[1]
+	if retried.Result != source.ResultFailed || retried.State != source.StateInProgress {
+		t.Fatalf("retried report = %#v, want the failed result and the in-progress state", retried)
+	}
+	if retried.Error != "coordinator failed (executor-crash): coordinator exited without a valid handoff" {
+		t.Fatalf("retried report error = %q, want the first attempt's diagnostic", retried.Error)
 	}
 }
 
@@ -585,12 +749,14 @@ func TestRunningDirectTerminalEnrichesObservedPR(t *testing.T) {
 		observer     WorldObserver
 		wantPhase    courierv1alpha1.Phase
 		wantSource   source.State
+		wantResult   source.Result
 		wantPR       string
 		wantReportPR string
 	}{
 		{
 			name:         "needs human publishes observed PR",
 			wantSource:   source.StateNeedsHuman,
+			wantResult:   source.ResultBlocked,
 			exitCode:     2,
 			observer:     fakeWorldObserver{observation: PRObservation{PR: "42", Checks: []CheckObservation{{Name: "check", State: CheckStateFailed}}}},
 			wantPhase:    courierv1alpha1.PhaseNeedsHuman,
@@ -599,7 +765,8 @@ func TestRunningDirectTerminalEnrichesObservedPR(t *testing.T) {
 		},
 		{
 			name:         "failed retains prior PR on observer error",
-			wantSource:   source.StateNeedsHuman,
+			wantSource:   source.StateInProgress,
+			wantResult:   source.ResultFailed,
 			exitCode:     17,
 			priorPR:      "42",
 			observer:     fakeWorldObserver{err: errors.New("github unavailable")},
@@ -610,6 +777,7 @@ func TestRunningDirectTerminalEnrichesObservedPR(t *testing.T) {
 		{
 			name:         "observer error without prior PR still terminalizes",
 			wantSource:   source.StateNeedsHuman,
+			wantResult:   source.ResultBlocked,
 			exitCode:     2,
 			observer:     fakeWorldObserver{err: errors.New("github unavailable")},
 			wantPhase:    courierv1alpha1.PhaseNeedsHuman,
@@ -618,7 +786,8 @@ func TestRunningDirectTerminalEnrichesObservedPR(t *testing.T) {
 		},
 		{
 			name:         "no observer still terminalizes",
-			wantSource:   source.StateNeedsHuman,
+			wantSource:   source.StateInProgress,
+			wantResult:   source.ResultFailed,
 			exitCode:     17,
 			observer:     nil,
 			wantPhase:    courierv1alpha1.PhaseFailed,
@@ -628,6 +797,7 @@ func TestRunningDirectTerminalEnrichesObservedPR(t *testing.T) {
 		{
 			name:         "no PR observed stays empty",
 			wantSource:   source.StateNeedsHuman,
+			wantResult:   source.ResultBlocked,
 			exitCode:     2,
 			observer:     fakeWorldObserver{observation: PRObservation{}},
 			wantPhase:    courierv1alpha1.PhaseNeedsHuman,
@@ -636,7 +806,8 @@ func TestRunningDirectTerminalEnrichesObservedPR(t *testing.T) {
 		},
 		{
 			name:         "failed publishes live observed PR",
-			wantSource:   source.StateNeedsHuman,
+			wantSource:   source.StateInProgress,
+			wantResult:   source.ResultFailed,
 			exitCode:     17,
 			observer:     fakeWorldObserver{observation: PRObservation{PR: "42", Checks: []CheckObservation{{Name: "check", State: CheckStateFailed}}}},
 			wantPhase:    courierv1alpha1.PhaseFailed,
@@ -646,6 +817,7 @@ func TestRunningDirectTerminalEnrichesObservedPR(t *testing.T) {
 		{
 			name:         "all-green observation on terminal exit stays terminal",
 			wantSource:   source.StateNeedsHuman,
+			wantResult:   source.ResultBlocked,
 			exitCode:     2,
 			observer:     fakeWorldObserver{observation: PRObservation{PR: "42", Head: "sha-1", Checks: []CheckObservation{{Name: "check", State: CheckStatePassed}}}},
 			wantPhase:    courierv1alpha1.PhaseNeedsHuman,
@@ -684,8 +856,8 @@ func TestRunningDirectTerminalEnrichesObservedPR(t *testing.T) {
 			if updated.Status.PR != tt.wantPR {
 				t.Fatalf("PR = %q, want %q", updated.Status.PR, tt.wantPR)
 			}
-			if len(item.reports) != 1 || item.reports[0].PR != tt.wantReportPR || item.reports[0].State != tt.wantSource {
-				t.Fatalf("reports = %#v, want one report with PR %q and state %q", item.reports, tt.wantReportPR, tt.wantSource)
+			if len(item.reports) != 1 || item.reports[0].PR != tt.wantReportPR || item.reports[0].State != tt.wantSource || item.reports[0].Result != tt.wantResult {
+				t.Fatalf("reports = %#v, want one report with PR %q, state %q and result %q", item.reports, tt.wantReportPR, tt.wantSource, tt.wantResult)
 			}
 			if updated.Status.LastCommit != "abc123" {
 				t.Fatalf("LastCommit = %q, want abc123", updated.Status.LastCommit)
@@ -2218,6 +2390,13 @@ func coordinatorPod(run *courierv1alpha1.CoderRun, exitCode int32) *corev1.Pod {
 }
 
 func coordinatorPodWithOutcome(run *courierv1alpha1.CoderRun, exitCode int32, outcome, reason string) *corev1.Pod {
+	return coordinatorPodWithCategory(run, exitCode, outcome, reason, "")
+}
+
+// coordinatorPodWithCategory mirrors coordinatorPodWithOutcome and carries the
+// handoff's durable diagnostic category, so a test can pin an ending whose
+// cause the executor itself classified.
+func coordinatorPodWithCategory(run *courierv1alpha1.CoderRun, exitCode int32, outcome, reason, category string) *corev1.Pod {
 	pod := coordinatorPod(run, exitCode)
 	phase, result := "Failed", "failure"
 	switch exitCode {
@@ -2228,7 +2407,7 @@ func coordinatorPodWithOutcome(run *courierv1alpha1.CoderRun, exitCode int32, ou
 	case 3:
 		phase, result = "NoChangeNeeded", "success"
 	}
-	payload, _ := json.Marshal(terminationMessage{Phase: phase, Result: result, ExitCode: exitCode, Outcome: outcome, Reason: reason})
+	payload, _ := json.Marshal(terminationMessage{Phase: phase, Result: result, ExitCode: exitCode, Outcome: outcome, Reason: reason, Category: category})
 	pod.Status.ContainerStatuses[0].State.Terminated.Message = "COURIER_TERMINATION " + string(payload)
 	return pod
 }

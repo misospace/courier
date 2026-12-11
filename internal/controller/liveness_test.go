@@ -2167,11 +2167,11 @@ func TestTerminatedCoordinatorNotDeletedStillMapsExitCode(t *testing.T) {
 	if updated.Status.Restarts != 0 {
 		t.Fatalf("restarts = %d, want 0; a coordinator failure is a terminal phase, not an infrastructure loss", updated.Status.Restarts)
 	}
-	if len(src.transitions) != 1 || src.transitions[0] != source.StateNeedsHuman {
-		t.Fatalf("transitions = %#v, want [needs-human]; a coordinator failure parks the source for a human", src.transitions)
+	if len(src.transitions) != 1 || src.transitions[0] != source.StateInProgress {
+		t.Fatalf("transitions = %#v, want [in-progress]; a coordinator failure leaves the source item active", src.transitions)
 	}
-	if len(src.reports) != 1 || src.reports[0].Result != source.ResultBlocked {
-		t.Fatalf("reports = %#v, want one blocked report", src.reports)
+	if len(src.reports) != 1 || src.reports[0].Result != source.ResultFailed {
+		t.Fatalf("reports = %#v, want one failed report", src.reports)
 	}
 	if !strings.Contains(src.reports[0].Error, "coordinator failed") {
 		t.Fatalf("reported error = %q, want the coordinator-failure cause", src.reports[0].Error)

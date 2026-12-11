@@ -2216,6 +2216,9 @@ func pendingLifecycleIntent(run *courierv1alpha1.CoderRun) terminalLifecycleInte
 		skipPRFixQueueMark: cond.Reason == lifecycleReportPendingBlockedReportParksPRFixReason,
 		ciFailure:          cond.Reason == lifecycleReportPendingExternalVerificationFailureReason,
 		error:              cond.Message,
+		// The durable diagnostic rides the report intent, so a retried
+		// report reproduces the same disposition and diagnostic.
+		diagnostic: run.Status.TerminalDiagnostic,
 	}
 }
 
@@ -2286,7 +2289,7 @@ func (r *CoderRunReconciler) publishTerminalLifecycle(ctx context.Context, run *
 }
 
 func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem, phase courierv1alpha1.Phase, intent terminalLifecycleIntent) error {
-	state := stateForTerminalPhase(phase, run.Spec.Mode, intent)
+	state := stateForTerminalPhase(phase)
 	legacyNoChange := phase == courierv1alpha1.PhaseAwaitingReview && run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR && !intent.alreadyAddressed
 	if legacyNoChange {
 		state = source.StateInProgress
@@ -2335,10 +2338,9 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 
 // stateForTerminalPhase is the source state published for a terminal phase.
 // Only phases reached through transitionTerminal carry a state; everything else
-// publishes none.
-func stateForTerminalPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode, intent terminalLifecycleIntent) source.State {
-	// Only a fix-pr external-check failure is retryable by its source. Other
-	// terminal failures are parked for human attention rather than left active.
+// publishes none. A human decision parks the item for a human; an operational
+// ending leaves it active and re-offerable under the source's own policy.
+func stateForTerminalPhase(phase courierv1alpha1.Phase) source.State {
 	switch phase {
 	case courierv1alpha1.PhaseAwaitingReview:
 		return source.StateInReview
@@ -2350,14 +2352,12 @@ func stateForTerminalPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.
 	case courierv1alpha1.PhaseNeedsHuman:
 		return source.StateNeedsHuman
 	case courierv1alpha1.PhaseFailed:
-		if (runMode == courierv1alpha1.ModeFixPR && intent.ciFailure) || runMode == courierv1alpha1.ModeRebase {
-			// A rebase Failed ending is writer contention or a mechanical
-			// verdict, retryable under the source's attempt cap — never a
-			// human park (#715). A rebase semantic conflict parks NeedsHuman
-			// instead, through the NeedsHuman case below.
-			return source.StateInProgress
-		}
-		return source.StateNeedsHuman
+		// Every Failed ending is operational: an external verification
+		// failure, a rebase attempt failure (#715), or a coordinator
+		// failure. The item stays active and re-offerable, and the source's
+		// own attempt policy governs it. A rebase semantic conflict parks
+		// NeedsHuman instead, through the NeedsHuman case below.
+		return source.StateInProgress
 	default:
 		return ""
 	}
@@ -2698,10 +2698,14 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 			lifecycle.Result = source.ResultFailed
 			lifecycle.Error = rebaseAttemptFailedReason
 		} else {
-			// Coordinator failures are not an external CI attempt. Park the
-			// source for human attention rather than triggering queue retries.
-			lifecycle.Result = source.ResultBlocked
-			lifecycle.Error = "coordinator failed"
+			// A coordinator failure is an operational ending, never a
+			// decision: it settles as the source-neutral failed result
+			// (Dispatch's "failed" outcome) and leaves the item active, so
+			// the source's own attempt policy governs the re-offer. The
+			// bounded diagnostic category and reason ride the report so the
+			// source can tell this ending apart from a genuine NeedsHuman.
+			lifecycle.Result = source.ResultFailed
+			lifecycle.Error = operationalFailureSummary(intent.diagnostic)
 		}
 	case courierv1alpha1.PhaseHandedOff:
 		lifecycle.Result = source.ResultHandedOff
