@@ -24,6 +24,7 @@ func scanFlagRegistry(t *testing.T, dir string) registryFlags {
 	t.Helper()
 	reg := registryFlags{bools: map[string]bool{}, value: map[string]bool{}}
 	fset := token.NewFileSet()
+	//lint:ignore SA1019 the scan is build-tag agnostic by design; go/packages is not needed here.
 	pkgs, err := parser.ParseDir(fset, dir, nil, 0)
 	if err != nil {
 		t.Fatalf("parse %s: %v", dir, err)

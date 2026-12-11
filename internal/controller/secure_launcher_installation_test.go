@@ -874,7 +874,7 @@ func TestLaunchSecureWithInstallationTokenCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LaunchSecure: %v", err)
 	}
-	if result.Requeue || result.RequeueAfter > 0 {
+	if result.RequeueAfter > 0 {
 		t.Fatalf("App-mode provisioning returned a requeue: %#v", result)
 	}
 	if minter.calls != 2 {

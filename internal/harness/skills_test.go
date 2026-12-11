@@ -116,7 +116,7 @@ func TestRunSkillServesVerifiedInstructionsAsData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := coordinator.runTool(nil, ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"alpha"}`}, "")
+	result := coordinator.runTool(context.TODO(), ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"alpha"}`}, "")
 	if result.IsError {
 		t.Fatalf("skill result = %+v", result)
 	}
@@ -128,7 +128,7 @@ func TestRunSkillServesVerifiedInstructionsAsData(t *testing.T) {
 	}
 
 	// A delegated role loads through the same path.
-	subagentResult := coordinator.runTool(nil, ToolCall{ID: "c2", Name: toolSkill, Arguments: `{"name":"repo-guide"}`}, "b1")
+	subagentResult := coordinator.runTool(context.TODO(), ToolCall{ID: "c2", Name: toolSkill, Arguments: `{"name":"repo-guide"}`}, "b1")
 	if subagentResult.IsError {
 		t.Fatalf("subagent skill result = %+v", subagentResult)
 	}
@@ -149,12 +149,12 @@ func TestRunSkillUnknownNameIsToolData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := coordinator.runTool(nil, ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"ghost"}`}, "")
+	result := coordinator.runTool(context.TODO(), ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"ghost"}`}, "")
 	if !result.IsError || !strings.Contains(result.Content, "ghost") || !strings.Contains(result.Content, "alpha") {
 		t.Fatalf("unknown skill result = %+v", result)
 	}
 	for _, args := range []string{`{`, `{"name":"  "}`, `{}`} {
-		result := coordinator.runTool(nil, ToolCall{ID: "c1", Name: toolSkill, Arguments: args}, "")
+		result := coordinator.runTool(context.TODO(), ToolCall{ID: "c1", Name: toolSkill, Arguments: args}, "")
 		if !result.IsError {
 			t.Fatalf("arguments %q: expected a tool error, got %+v", args, result)
 		}
@@ -173,12 +173,12 @@ func TestRunSkillOnSkilllessCoordinatorIsToolData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := coordinator.runTool(nil, ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"alpha"}`}, "")
+	result := coordinator.runTool(context.TODO(), ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"alpha"}`}, "")
 	if !result.IsError || !strings.Contains(result.Content, "no skills") {
 		t.Fatalf("skillless skill result = %+v", result)
 	}
 	// The same guard holds in subagent context: any model text stays data.
-	subagentResult := coordinator.runTool(nil, ToolCall{ID: "c2", Name: toolSkill, Arguments: `{"name":"alpha"}`}, "b1")
+	subagentResult := coordinator.runTool(context.TODO(), ToolCall{ID: "c2", Name: toolSkill, Arguments: `{"name":"alpha"}`}, "b1")
 	if !subagentResult.IsError {
 		t.Fatalf("skillless subagent skill result = %+v", subagentResult)
 	}
@@ -211,7 +211,7 @@ func TestRunSkillBoundsTheAssetListing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := coordinator.runTool(nil, ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"wide"}`}, "")
+	result := coordinator.runTool(context.TODO(), ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"wide"}`}, "")
 	if result.IsError {
 		t.Fatalf("skill result = %+v", result)
 	}
@@ -313,7 +313,7 @@ func TestSkillToolServesMaterializedBundle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := coordinator.runTool(nil, ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"alpha"}`}, "")
+	result := coordinator.runTool(context.TODO(), ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"alpha"}`}, "")
 	if result.IsError {
 		t.Fatalf("skill result = %+v", result)
 	}
@@ -369,7 +369,7 @@ func TestSkillToolServesScriptContentAsData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := coordinator.runTool(nil, ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"alpha"}`}, "")
+	result := coordinator.runTool(context.TODO(), ToolCall{ID: "c1", Name: toolSkill, Arguments: `{"name":"alpha"}`}, "")
 	if result.IsError {
 		t.Fatalf("skill result = %+v", result)
 	}

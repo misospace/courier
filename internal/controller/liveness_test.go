@@ -122,8 +122,8 @@ func TestLivenessStaleHeartbeatReapsAndRelaunches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a reaped run must relaunch from its checkpoint")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a reaped run must relaunch from its checkpoint")
 	}
 	var got corev1.Pod
 	podKey := types.NamespacedName{Name: "run-coordinator", Namespace: "default"}
@@ -162,8 +162,8 @@ func TestLivenessStaleHeartbeatNoPodRelaunches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a run with no pod must relaunch from its checkpoint")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a run with no pod must relaunch from its checkpoint")
 	}
 	var updated courierv1alpha1.CoderRun
 	if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
@@ -224,8 +224,8 @@ func TestLivenessCrashLoopBackOffPodReaped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a crashlooping coordinator must be reaped and relaunched")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a crashlooping coordinator must be reaped and relaunched")
 	}
 	var got corev1.Pod
 	podKey := types.NamespacedName{Name: "run-coordinator", Namespace: "default"}
@@ -318,8 +318,8 @@ func TestWedgeCeilingPreservesUnrecoverableCoordinator(t *testing.T) {
 			podKey := types.NamespacedName{Name: "run-coordinator", Namespace: "default"}
 			err = client.Get(context.Background(), podKey, &got)
 			if !tc.wantPreserved {
-				if !result.Requeue {
-					t.Fatalf("Requeue = false, want true; a run below the ceiling must relaunch")
+				if result.RequeueAfter <= 0 {
+					t.Fatalf("RequeueAfter = 0, want a requeue; a run below the ceiling must relaunch")
 				}
 				if !apierrors.IsNotFound(err) {
 					t.Fatalf("get pod: %v, want NotFound; the inert object must be deleted so the pod name is free for the replacement", err)
@@ -340,7 +340,7 @@ func TestWedgeCeilingPreservesUnrecoverableCoordinator(t *testing.T) {
 			}
 			// At the ceiling the inert object survives — the NeedsHuman
 			// hand-off keeps the only record of the cause.
-			if result.Requeue || result.RequeueAfter != 0 {
+			if result.RequeueAfter != 0 {
 				t.Fatalf("result = %#v, want no requeue; the terminal hand-off takes no requeue", result)
 			}
 			if apierrors.IsNotFound(err) {
@@ -395,9 +395,6 @@ func TestWedgeChargeDeferredUntilDeadObjectIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue {
-		t.Fatalf("Requeue = true, want false; a still-terminating dead object defers the relaunch")
-	}
 	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; the charge is deferred until the dead object is gone", result.RequeueAfter, observationRequeueDelay)
 	}
@@ -437,9 +434,6 @@ func TestWedgeChargeDeferredUntilDeadObjectIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() in-flight pass error = %v", err)
 	}
-	if result.Requeue {
-		t.Fatalf("Requeue = true, want false; an in-flight delete defers the relaunch")
-	}
 	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; an in-flight delete is re-observed", result.RequeueAfter, observationRequeueDelay)
 	}
@@ -471,8 +465,8 @@ func TestWedgeChargeDeferredUntilDeadObjectIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() final pass error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a confirmed-gone loss must relaunch from its checkpoint")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a confirmed-gone loss must relaunch from its checkpoint")
 	}
 	var after courierv1alpha1.CoderRun
 	if err := c.Get(context.Background(), admissionKey("run"), &after); err != nil {
@@ -517,9 +511,6 @@ func TestWedgeChargeDeferredWhenCacheLagsBehindTermination(t *testing.T) {
 	result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
-	}
-	if result.Requeue {
-		t.Fatalf("Requeue = true, want false; a coordinator surviving the live read defers the relaunch")
 	}
 	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; a cached view that missed a sibling's delete must not count a second wedge", result.RequeueAfter, observationRequeueDelay)
@@ -567,9 +558,6 @@ func TestWedgeChargeDeferredWhenLiveWorldDisagreesWithCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue {
-		t.Fatalf("Requeue = true, want false; a contradictory observation defers, it does not act")
-	}
 	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; a stale cached snapshot must not authorize a deletion, and the live view alone must not charge a loss the cache has not caught up with", result.RequeueAfter, observationRequeueDelay)
 	}
@@ -602,8 +590,8 @@ func TestWedgeChargeDeferredWhenLiveWorldDisagreesWithCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() after cache catch-up error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a confirmed-gone loss must relaunch from its checkpoint")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a confirmed-gone loss must relaunch from its checkpoint")
 	}
 	var after courierv1alpha1.CoderRun
 	if err := caughtUp.Get(context.Background(), admissionKey("run"), &after); err != nil {
@@ -639,9 +627,6 @@ func TestWedgeChargeDeferredWhenLiveReadFails(t *testing.T) {
 	result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
-	}
-	if result.Requeue {
-		t.Fatalf("Requeue = true, want false; a failed live read defers the relaunch")
 	}
 	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; a failed live read is not evidence the name is free", result.RequeueAfter, observationRequeueDelay)
@@ -691,9 +676,6 @@ func TestWorkerReapDeferredWhileCoordinatorSurvivesLive(t *testing.T) {
 	result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
-	}
-	if result.Requeue {
-		t.Fatalf("Requeue = true, want false; a coordinator surviving the live read defers the relaunch")
 	}
 	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; a worker delete must not charge the ceiling while a coordinator survives the live read", result.RequeueAfter, observationRequeueDelay)
@@ -850,8 +832,8 @@ func TestLivenessJustBelowCeilingRelaunches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a run below the ceiling must relaunch")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a run below the ceiling must relaunch")
 	}
 	var got corev1.Pod
 	podKey := types.NamespacedName{Name: "run-coordinator", Namespace: "default"}
@@ -888,8 +870,8 @@ func TestLivenessNewlyCreatedPodNotReaped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue {
-		t.Fatal("Requeue = true, want false; a just-created pod must not be reaped")
+	if result.RequeueAfter > 0 {
+		t.Fatal("RequeueAfter > 0, want no requeue; a just-created pod must not be reaped")
 	}
 	var got corev1.Pod
 	podKey := types.NamespacedName{Name: "run-coordinator", Namespace: "default"}
@@ -959,8 +941,8 @@ func TestLivenessFreshPodNotImmediatelyReaped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue {
-		t.Fatal("Requeue = true, want false; a freshly started pod must not be reaped")
+	if result.RequeueAfter > 0 {
+		t.Fatal("RequeueAfter > 0, want no requeue; a freshly started pod must not be reaped")
 	}
 	var got corev1.Pod
 	podKey := types.NamespacedName{Name: "run-coordinator", Namespace: "default"}
@@ -1101,8 +1083,8 @@ func TestCoordinatorPodDeletedRelaunchesWithoutHeartbeat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a loss confirmed by the API server must relaunch from the checkpoint")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a loss confirmed by the API server must relaunch from the checkpoint")
 	}
 	var updated courierv1alpha1.CoderRun
 	if err := cached.Get(context.Background(), admissionKey("run"), &updated); err != nil {
@@ -1132,7 +1114,7 @@ func TestCoordinatorLiveThoughCacheMissedItIsNotRelaunched(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue || result.RequeueAfter != 0 {
+	if result.RequeueAfter != 0 {
 		t.Fatalf("result = %#v, want no requeue; a coordinator found live is not a loss", result)
 	}
 	var updated courierv1alpha1.CoderRun
@@ -1163,9 +1145,6 @@ func TestTerminatingCoordinatorIsNeitherLiveNorLost(t *testing.T) {
 	result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
-	}
-	if result.Requeue {
-		t.Fatalf("Requeue = true, want false; a terminating coordinator is not a confirmed loss")
 	}
 	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; a terminating coordinator is re-observed", result.RequeueAfter, observationRequeueDelay)
@@ -1248,8 +1227,8 @@ func TestTerminalCoordinatorWithoutContainerStatusesRelaunches(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Reconcile() error = %v", err)
 			}
-			if !result.Requeue {
-				t.Fatalf("Requeue = false, want true; an unobservable dead coordinator must relaunch from its checkpoint")
+			if result.RequeueAfter <= 0 {
+				t.Fatalf("RequeueAfter = 0, want a requeue; an unobservable dead coordinator must relaunch from its checkpoint")
 			}
 			var got corev1.Pod
 			podKey := types.NamespacedName{Name: "run-coordinator", Namespace: "default"}
@@ -1285,7 +1264,7 @@ func TestTerminalCoordinatorLiveReadShowsLiveCoordinatorNotCharged(t *testing.T)
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue || result.RequeueAfter != 0 {
+	if result.RequeueAfter != 0 {
 		t.Fatalf("result = %#v, want no requeue; a live coordinator is not a loss", result)
 	}
 	var got corev1.Pod
@@ -1373,9 +1352,6 @@ func TestPodLossChargeDeferredUntilDeadObjectIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue {
-		t.Fatalf("Requeue = true, want false; a still-terminating dead object defers the relaunch")
-	}
 	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; the charge is deferred until the dead object is gone", result.RequeueAfter, observationRequeueDelay)
 	}
@@ -1424,8 +1400,8 @@ func TestPodLossChargeDeferredUntilDeadObjectIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() second pass error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a confirmed-gone loss must relaunch from its checkpoint")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a confirmed-gone loss must relaunch from its checkpoint")
 	}
 	var after courierv1alpha1.CoderRun
 	if err := c.Get(context.Background(), admissionKey("run"), &after); err != nil {
@@ -1467,8 +1443,8 @@ func TestPodLossRelaunchRetainsBranch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a lost coordinator must relaunch from its checkpoint")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a lost coordinator must relaunch from its checkpoint")
 	}
 	var updated courierv1alpha1.CoderRun
 	if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
@@ -1532,8 +1508,8 @@ func TestStaleHeartbeatMissingPodPublishesPodLossReason(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a stale heartbeat with no pod must relaunch from the checkpoint")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a stale heartbeat with no pod must relaunch from the checkpoint")
 	}
 	var updated courierv1alpha1.CoderRun
 	if err := cached.Get(context.Background(), admissionKey("run"), &updated); err != nil {
@@ -1660,7 +1636,7 @@ func TestActiveOperationSuppressesStaleHeartbeatReap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue || result.RequeueAfter > 0 {
+	if result.RequeueAfter > 0 {
 		t.Fatalf("result = %#v, want no requeue; a valid entry suppresses stall reaping for any duration", result)
 	}
 	assertNotReaped(t, client, src)
@@ -1728,8 +1704,8 @@ func TestInvalidOperationEntriesDoNotSuppressReap(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Reconcile() error = %v", err)
 			}
-			if !result.Requeue {
-				t.Fatalf("Requeue = false, want true; an invalid entry must not suppress the stale-heartbeat reap")
+			if result.RequeueAfter <= 0 {
+				t.Fatalf("RequeueAfter = 0, want a requeue; an invalid entry must not suppress the stale-heartbeat reap")
 			}
 			var updated courierv1alpha1.CoderRun
 			if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
@@ -1856,9 +1832,6 @@ func TestReapDeleteConflictsWhenPodWasReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue {
-		t.Fatal("Requeue = true, want a bounded re-observation after the conflict")
-	}
 	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; a conflicted delete re-observes instead of acting", result.RequeueAfter, observationRequeueDelay)
 	}
@@ -1905,7 +1878,7 @@ func TestParallelOperationsRemainProtectedWhenOneCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue || result.RequeueAfter > 0 {
+	if result.RequeueAfter > 0 {
 		t.Fatalf("result = %#v, want no requeue; the surviving operation suppresses stall reaping", result)
 	}
 	assertNotReaped(t, client, src)
@@ -2003,8 +1976,8 @@ func TestWedgeReapLeavesNonCoordinatorRunPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a wedged coordinator must still relaunch")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a wedged coordinator must still relaunch")
 	}
 	var got corev1.Pod
 	if err := c.Get(context.Background(), types.NamespacedName{Name: "run-coordinator", Namespace: "default"}, &got); !apierrors.IsNotFound(err) {
@@ -2053,7 +2026,7 @@ func TestDeferredWedgeChargeSurvivesCoordinatorTeardownExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() wedge pass error = %v", err)
 	}
-	if result.Requeue || result.RequeueAfter != observationRequeueDelay {
+	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("result = %#v, want the deferred re-observation; a still-terminating object defers the charge", result)
 	}
 	var got corev1.Pod
@@ -2079,7 +2052,7 @@ func TestDeferredWedgeChargeSurvivesCoordinatorTeardownExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() teardown pass error = %v", err)
 	}
-	if result.Requeue || result.RequeueAfter != observationRequeueDelay {
+	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("result = %#v, want the deferred re-observation; a terminating coordinator's teardown exit is never mapped", result)
 	}
 	var mid courierv1alpha1.CoderRun
@@ -2110,8 +2083,8 @@ func TestDeferredWedgeChargeSurvivesCoordinatorTeardownExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() final pass error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a confirmed-gone loss must relaunch from its checkpoint")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a confirmed-gone loss must relaunch from its checkpoint")
 	}
 	var after courierv1alpha1.CoderRun
 	if err := c.Get(context.Background(), admissionKey("run"), &after); err != nil {
@@ -2154,7 +2127,7 @@ func TestTerminatedCoordinatorNotDeletedStillMapsExitCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue || result.RequeueAfter != 0 {
+	if result.RequeueAfter != 0 {
 		t.Fatalf("result = %#v, want no requeue; a terminalized run settles in place", result)
 	}
 	var updated courierv1alpha1.CoderRun
@@ -2214,9 +2187,6 @@ func TestTerminatingCoordinatorMeaningfulExitTakesPodLossRelaunch(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	if result.Requeue {
-		t.Fatalf("Requeue = true, want false; a terminating coordinator is re-observed, not relaunched")
-	}
 	if result.RequeueAfter != observationRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; a terminating coordinator's meaningful exit is deferred, not mapped", result.RequeueAfter, observationRequeueDelay)
 	}
@@ -2252,8 +2222,8 @@ func TestTerminatingCoordinatorMeaningfulExitTakesPodLossRelaunch(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Reconcile() final pass error = %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a confirmed-gone loss must relaunch from its checkpoint")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a requeue; a confirmed-gone loss must relaunch from its checkpoint")
 	}
 	var after courierv1alpha1.CoderRun
 	if err := c.Get(context.Background(), admissionKey("run"), &after); err != nil {

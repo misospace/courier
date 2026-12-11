@@ -787,11 +787,10 @@ func TestPathScopeValidation(t *testing.T) {
 	if _, err := NewPathScope([]string{"clean", "also\x00"}); err == nil {
 		t.Fatal("a NUL byte in any entry must reject the whole scope")
 	}
-	scope, err := NewPathScope([]string{"a/b/", "c", ".", "", "../escape", "/absolute"})
-	if err == nil {
+	if _, err := NewPathScope([]string{"a/b/", "c", ".", "", "../escape", "/absolute"}); err == nil {
 		t.Fatal("../escape must be rejected")
 	}
-	scope, err = NewPathScope([]string{"a/b/", "c", ".", ""})
+	scope, err := NewPathScope([]string{"a/b/", "c", ".", ""})
 	if err != nil {
 		t.Fatal(err)
 	}
