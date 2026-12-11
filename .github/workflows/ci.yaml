@@ -273,6 +273,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4.4.1
 
       - name: Build manager image
+        id: build-manager
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -299,7 +300,11 @@ jobs:
           upload-release-assets: false
 
       - name: Inventory manager image packages
-        run: python3 hack/inventory-image-packages.py extract --target manager --ref courier:ci --out "$RUNNER_TEMP/inventory-manager.json"
+        env:
+          IMAGE_DIGEST: ${{ steps.build-manager.outputs.digest }}
+        run: |
+          test -n "$IMAGE_DIGEST" || { echo "the build reported no image digest" >&2; exit 1; }
+          python3 hack/inventory-image-packages.py extract --target manager --ref courier:ci --manifest-digest "$IMAGE_DIGEST" --out "$RUNNER_TEMP/inventory-manager.json"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -347,6 +352,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4.4.1
 
       - name: Build coordinator image
+        id: build-coordinator
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -380,7 +386,11 @@ jobs:
           upload-release-assets: false
 
       - name: Inventory coordinator image packages
-        run: python3 hack/inventory-image-packages.py extract --target coordinator --ref courier-coordinator:ci --out "$RUNNER_TEMP/inventory-coordinator.json"
+        env:
+          IMAGE_DIGEST: ${{ steps.build-coordinator.outputs.digest }}
+        run: |
+          test -n "$IMAGE_DIGEST" || { echo "the build reported no image digest" >&2; exit 1; }
+          python3 hack/inventory-image-packages.py extract --target coordinator --ref courier-coordinator:ci --manifest-digest "$IMAGE_DIGEST" --out "$RUNNER_TEMP/inventory-coordinator.json"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -414,6 +424,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4.4.1
 
       - name: Build harness image
+        id: build-harness
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -432,6 +443,7 @@ jobs:
         run: test "$(docker inspect --format '{{.Config.User}}' courier-harness:ci)" = "65532:65532"
 
       - name: Build Go toolchain harness image
+        id: build-harness-go
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -472,7 +484,7 @@ jobs:
           upload-release-assets: false
 
       - name: Verify harness-go license files
-        run: bash hack/verify-image-licenses.sh courier-harness-go:ci toolchain
+        run: bash hack/verify-image-licenses.sh courier-harness-go:ci go
 
       - name: Inventory harness-go image licenses
         uses: anchore/sbom-action@v0.24.4
@@ -484,9 +496,14 @@ jobs:
           upload-release-assets: false
 
       - name: Inventory harness images packages
+        env:
+          HARNESS_DIGEST: ${{ steps.build-harness.outputs.digest }}
+          HARNESS_GO_DIGEST: ${{ steps.build-harness-go.outputs.digest }}
         run: |
-          python3 hack/inventory-image-packages.py extract --target harness --ref courier-harness:ci --out "$RUNNER_TEMP/inventory-harness.json"
-          python3 hack/inventory-image-packages.py extract --target harness-go --ref courier-harness-go:ci --out "$RUNNER_TEMP/inventory-harness-go.json"
+          test -n "$HARNESS_DIGEST" || { echo "the harness build reported no image digest" >&2; exit 1; }
+          test -n "$HARNESS_GO_DIGEST" || { echo "the harness-go build reported no image digest" >&2; exit 1; }
+          python3 hack/inventory-image-packages.py extract --target harness --ref courier-harness:ci --manifest-digest "$HARNESS_DIGEST" --out "$RUNNER_TEMP/inventory-harness.json"
+          python3 hack/inventory-image-packages.py extract --target harness-go --ref courier-harness-go:ci --manifest-digest "$HARNESS_GO_DIGEST" --out "$RUNNER_TEMP/inventory-harness-go.json"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -554,6 +571,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4.4.1
 
       - name: Build Go toolchain coordinator image
+        id: build-coordinator-go
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
@@ -599,7 +617,7 @@ jobs:
           sh /source/hack/verify-courier-go-runtime.sh --smoke
 
       - name: Verify coordinator-go license files
-        run: bash hack/verify-image-licenses.sh courier-go:ci toolchain
+        run: bash hack/verify-image-licenses.sh courier-go:ci go
 
       - name: Inventory coordinator-go image licenses
         uses: anchore/sbom-action@v0.24.4
@@ -611,7 +629,11 @@ jobs:
           upload-release-assets: false
 
       - name: Inventory coordinator-go image packages
-        run: python3 hack/inventory-image-packages.py extract --target coordinator-go --ref courier-go:ci --out "$RUNNER_TEMP/inventory-coordinator-go.json"
+        env:
+          IMAGE_DIGEST: ${{ steps.build-coordinator-go.outputs.digest }}
+        run: |
+          test -n "$IMAGE_DIGEST" || { echo "the build reported no image digest" >&2; exit 1; }
+          python3 hack/inventory-image-packages.py extract --target coordinator-go --ref courier-go:ci --manifest-digest "$IMAGE_DIGEST" --out "$RUNNER_TEMP/inventory-coordinator-go.json"
 
       - uses: actions/upload-artifact@v7.0.2
         with:

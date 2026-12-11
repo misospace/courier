@@ -16,15 +16,21 @@ example) is recorded as absent with the copy error instead of failing: the
 notice contract is enforced by the merge audit and by
 hack/verify-image-licenses.sh.
 
+The image is identified by its manifest digest, the digest a registry serves
+for the built content. CI builds locally, so that digest comes from the build
+metadata (buildx containerimage.digest) and reaches extract through
+--manifest-digest; the docker image ID is the image config digest and is
+recorded as such. The published digest is the one the release workflow
+attaches to the release with the inventory (#996).
+
 merge combines the per-image documents into the per-digest inventory: it
 deduplicates packages across images, maps Debian binary versions to source
 package versions through snapshot.debian.org, records the repository-declared
 build pins for the baked tools (mise, envtest, controller-gen, Helm, the
 custom Git build, OpenCode), and audits the extracted notice trees against the
-image contract. Mapping is best-effort and recorded: a package whose source
-cannot be resolved stays in the inventory with its status and reason. Missing
-contract notice materials are audit failures and exit non-zero with the
-component and the required action.
+image contract. A Debian package that does not resolve to an exact source
+version is an audit failure, as is missing contract notice material: both
+exit non-zero with the package, the component, and the required action.
 
 Debian source mapping resolves a binary (name, version) against, in order:
   1. the suite binary Packages index at the requested snapshot (main, then
@@ -73,6 +79,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MR_HEADER_RE = re.compile(r"^\[(\d+)\]\{version:string\}$")
 SOURCE_FIELD_RE = re.compile(r"^([^\s(]+)(?: \(([^()]*)\))?$")
 GIT_TARBALL_RE = re.compile(r"^git-v[0-9][^/]*\.tar\.gz$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 # The five Dockerfile targets and the notice contract each one carries. The
 # table mirrors the Dockerfile stages; verify-image-licenses.sh remains the
@@ -111,6 +118,8 @@ DOC_CONTRACT = {
         "third-party/mise/LICENSE",
         "third-party/opencode/LICENSE",
         "third-party/git/COPYING",
+        "third-party/controller-gen/LICENSE",
+        "third-party/helm/LICENSE",
     ],
 }
 # Extra go-kind contract items checked outside the doc tree.
@@ -479,7 +488,7 @@ def run_cmd(args, target):
     return proc.stdout
 
 
-def docker_extract(target, ref, work):
+def docker_extract(target, ref, work, manifest_digest=None):
     """One image document of extracted facts; docker is required."""
     if shutil.which("docker") is None:
         fail(target, "docker is not on PATH", "run extract where the image is built (CI image jobs)")
@@ -496,7 +505,8 @@ def docker_extract(target, ref, work):
         "target": target,
         "image": {
             "ref": ref,
-            "id": info.get("Id"),
+            "manifest_digest": manifest_digest,
+            "config_digest": info.get("Id"),
             "repo_digests": info.get("RepoDigests") or [],
             "labels": config.get("Labels") or {},
             "os": info.get("Os"),
@@ -789,6 +799,13 @@ def audit_image(document):
         return [(f"unknown target {target!r}", "pass a target name from the Dockerfile stages: " + ", ".join(sorted(KINDS)))]
     notices = {entry["path"]: entry for entry in document.get("notices", [])}
     violations = []
+    if not (document.get("image") or {}).get("manifest_digest"):
+        violations.append(
+            (
+                "image carries no manifest digest",
+                "the inventory keys packages by image digest, so extract must run with --manifest-digest carrying the build's containerimage.digest",
+            )
+        )
     for relative in DOC_CONTRACT[kind]:
         path = f"/usr/share/doc/courier/{relative}"
         entry = notices.get(path)
@@ -895,7 +912,9 @@ def build_inventory(documents, resolver, repo, require_targets):
             {
                 "target": target,
                 "ref": image.get("ref"),
-                "digest": image.get("id"),
+                "digest": image.get("manifest_digest"),
+                "digest_kind": "manifest",
+                "config_digest": image.get("config_digest"),
                 "repo_digests": image.get("repo_digests", []),
                 "architecture": image.get("architecture"),
                 "kind": KINDS.get(target),
@@ -981,6 +1000,25 @@ def build_inventory(documents, resolver, repo, require_targets):
             if mapping.get("reason"):
                 row["source_note"] = mapping["reason"]
             mapping_summary[mapping.get("status", "unresolved")] = mapping_summary.get(mapping.get("status", "unresolved"), 0) + 1
+            if resolver is None:
+                continue
+            status = mapping.get("status")
+            if status == "mapped":
+                continue
+            reason = mapping.get("reason")
+            problem = f"Debian package {row['name']} {row['version']} has no exact source version ({status})"
+            if reason:
+                problem = f"{problem}: {reason}"
+            audit_failures.append(
+                {
+                    "target": ", ".join(row["images"]),
+                    "problem": problem,
+                    "action": f"map {row['name']} {row['version']} to its exact Debian source package version through snapshot.debian.org, or record an approved exception for it",
+                }
+            )
+
+    if resolver is None:
+        audit_warnings.append("Debian source mapping was disabled, so no exact source versions are recorded")
 
     toolchain_by_image = {
         target: by_target[target].get("toolchain", {}) for target in sorted(by_target) if KINDS.get(target) == "go"
@@ -1020,6 +1058,7 @@ def main(argv):
     extract = subparsers.add_parser("extract", help="extract one image's inventory document")
     extract.add_argument("--target", required=True, help="Dockerfile target name (manager, coordinator, coordinator-go, harness, harness-go)")
     extract.add_argument("--ref", required=True, help="local image reference to inspect")
+    extract.add_argument("--manifest-digest", default="", help="digest of the built image manifest (buildx containerimage.digest)")
     extract.add_argument("--out", help="output file (default: stdout)")
 
     merge = subparsers.add_parser("merge", help="merge per-image documents into the per-digest inventory")
@@ -1034,8 +1073,18 @@ def main(argv):
     args = parser.parse_args(argv)
     try:
         if args.command == "extract":
+            manifest_digest = (args.manifest_digest or "").strip()
+            if manifest_digest:
+                require(
+                    DIGEST_RE.match(manifest_digest),
+                    "extract",
+                    f"manifest digest {manifest_digest!r} is not a sha256 digest",
+                    "pass the build's containerimage.digest, for example --manifest-digest sha256:<64 hex characters>",
+                )
+            else:
+                manifest_digest = None
             with tempfile.TemporaryDirectory(prefix="courier-image-inventory-") as work:
-                document = docker_extract(args.target, args.ref, work)
+                document = docker_extract(args.target, args.ref, work, manifest_digest)
             payload = json.dumps(document, indent=2, sort_keys=True) + "\n"
             if args.out:
                 os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
