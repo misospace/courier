@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Hermetic tests for hack/inventory-image-packages.py.
 
-No docker and no network: the docker extraction path is exercised through its
-pure parsing and audit functions against fixture trees, and the snapshot.debian.org
-resolver runs against an injected fetcher with recorded-style fixtures. The
+No docker and no network: the docker extraction path runs against a fake
+docker CLI backed by a rootfs fixture, the pure parsing and audit functions
+run against fixture trees, and the snapshot.debian.org resolver runs against
+an injected fetcher with recorded-style fixtures. The
 Debian binary-to-source mapping function is covered for exact matches, binNMU
 derivations, epoch-stripped retries, index-discovered source names, and the
 unresolved paths. CLI behavior is checked through subprocess runs.
@@ -575,6 +576,226 @@ class BuildInventoryTests(unittest.TestCase):
         inventory = inv.build_inventory(self.documents(), self.resolver, str(REPO), ALL_TARGETS)
         payload = json.dumps(inventory, sort_keys=True)
         self.assertEqual(json.loads(payload), inventory)
+
+
+class DockerExtractTests(unittest.TestCase):
+    """Extract against a fake docker CLI, with a rootfs fixture as the image.
+
+    The fake reproduces the two shapes of real docker output that the extractor
+    depends on: `docker image inspect` prints a JSON array, while
+    `--format '{{json .}}'` prints one bare object, so a regression to the
+    template form fails here. It words a missing path differently for the
+    directory and file forms, as docker does across versions and storage
+    backends, because the extractor must not read that wording.
+    """
+
+    FAKE_DOCKER = r'''
+import json
+import os
+import shutil
+import sys
+
+state = json.load(open(os.environ["FAKE_DOCKER_STATE"], encoding="utf-8"))
+with open(os.environ["FAKE_DOCKER_LOG"], "a", encoding="utf-8") as log:
+    log.write(" ".join(sys.argv[1:]) + "\n")
+argv = sys.argv[1:]
+
+
+def err(message):
+    sys.stderr.write(message + "\n")
+    raise SystemExit(1)
+
+
+if argv[:2] == ["image", "inspect"]:
+    if "--format" in argv:
+        print(json.dumps(state["inspect"][0]))
+    else:
+        print(json.dumps(state["inspect"], indent=4))
+    raise SystemExit(0)
+if argv[0] == "create":
+    print("cafebabe0001")
+    raise SystemExit(0)
+if argv[0] == "rm":
+    raise SystemExit(0)
+if argv[0] == "cp":
+    container, _, path = argv[1].partition(":")
+    dest = argv[2]
+    if container != "cafebabe0001":
+        err("Error: No such container: " + container)
+    contents = path.endswith("/.")
+    if contents:
+        path = path[:-2]
+    source = os.path.join(state["rootfs"], path.lstrip("/"))
+    if not os.path.exists(source):
+        if contents:
+            err("Error: No such container:path: " + container + ":" + path)
+        err("Error: Could not copy source path " + path)
+    if contents:
+        shutil.copytree(source, dest, dirs_exist_ok=True)
+    elif os.path.isdir(source):
+        shutil.copytree(source, os.path.join(dest, os.path.basename(path)))
+    else:
+        shutil.copy(source, dest)
+    raise SystemExit(0)
+err("fake docker: unsupported arguments " + " ".join(argv))
+'''
+
+    IMAGE_INFO = [
+        {
+            "Id": "sha256:aaaa",
+            "RepoDigests": ["ghcr.io/misospace/courier/manager@sha256:aaaa"],
+            "Config": {"Labels": {"org.opencontainers.image.licenses": "AGPL-3.0-only"}},
+            "Os": "linux",
+            "Architecture": "amd64",
+        }
+    ]
+
+    GO_TOOLCHAIN = {
+        "usr/local/go/VERSION": "go1.27.5",
+        "usr/local/share/courier/tools/.tool-pins": "controller-gen v0.16.5\nsetup-envtest release-0.25\n",
+        "usr/local/share/courier/tools/bin/controller-gen": "cg",
+        "usr/local/share/courier/envtest-store/k8s/1.37.0/linux_amd64/etcd": "etcd",
+        "usr/local/share/courier/envtest-store/k8s/1.37.0/linux_amd64/kube-apiserver": "apiserver",
+        "usr/local/share/courier/envtest-store/k8s/1.37.0/linux_amd64/kubectl": "kubectl",
+        "usr/local/share/courier/mise-data/installs/go/1.27.5/bin/go": "go",
+    }
+
+    CONTRACT_DOCS = {
+        "usr/share/doc/courier/LICENSE": "AGPL",
+        "usr/share/doc/courier/NOTICE": "notice",
+        "usr/share/doc/courier/LICENSES/Apache-2.0.txt": "apache",
+        "usr/share/doc/courier/third-party/go/go/LICENSE": "go",
+        "usr/share/doc/courier/third-party/go/go/PATENTS": "patents",
+        "usr/share/doc/courier/third-party/go/modules/example.com/mod/LICENSE": "dep",
+        "usr/share/doc/courier/third-party/mise/LICENSE": "mise",
+        "usr/share/doc/courier/third-party/opencode/LICENSE": "opencode",
+        "usr/share/doc/courier/third-party/git/COPYING": "git",
+        "usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz": "tarball",
+    }
+
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory()
+        self.root = Path(self.work.name)
+        self.addCleanup(self.work.cleanup)
+        stub = self.root / "docker-stub.py"
+        stub.write_text(self.FAKE_DOCKER, encoding="utf-8")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        wrapper = bin_dir / "docker"
+        wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {stub} \"$@\"\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+        self.bin_dir = bin_dir
+        self.state = self.root / "state.json"
+        self.log = self.root / "calls.log"
+        self.invocations = []
+
+    def extract(self, target, files):
+        for relative, content in files.items():
+            path = self.root / "rootfs" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        self.state.write_text(
+            json.dumps({"rootfs": str(self.root / "rootfs"), "inspect": self.IMAGE_INFO}),
+            encoding="utf-8",
+        )
+        out = self.root / "out.json"
+        env = dict(
+            os.environ,
+            PATH=os.pathsep.join([str(self.bin_dir), os.environ.get("PATH", "")]),
+            FAKE_DOCKER_STATE=str(self.state),
+            FAKE_DOCKER_LOG=str(self.log),
+        )
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "extract", "--target", target, "--ref", target + ":ci", "--out", str(out)],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO),
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(out.read_text(encoding="utf-8"))
+        self.invocations = self.log.read_text(encoding="utf-8").splitlines()
+        self.log.unlink()
+        return document
+
+    def test_extract_reads_the_image_document(self):
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["usr/local/lib/node_modules/opencode-ai/package.json"] = json.dumps(
+            {"name": "opencode-ai", "version": "1.18.31", "license": "MIT"}
+        )
+        files["usr/local/lib/node_modules/opencode-ai/LICENSE"] = "MIT fixture"
+        files["usr/local/bin/courier-worker"] = "worker"
+        files["manager"] = "manager"
+        document = self.extract("coordinator-go", files)
+
+        self.assertEqual(document["schema"], inv.SCHEMA_IMAGE)
+        self.assertEqual(document["image"]["id"], "sha256:aaaa")
+        self.assertEqual(document["image"]["architecture"], "amd64")
+        self.assertEqual(document["image"]["labels"]["org.opencontainers.image.licenses"], "AGPL-3.0-only")
+        self.assertEqual(document["image"]["repo_digests"], self.IMAGE_INFO[0]["RepoDigests"])
+        self.assertEqual(document["os_release"]["VERSION_CODENAME"], "bookworm")
+        self.assertTrue(document["debian"]["present"])
+        self.assertEqual(document["debian"]["suite"], "bookworm")
+        self.assertEqual(
+            [package["name"] for package in document["debian"]["packages"]],
+            ["bash", "libc6"],
+        )
+        self.assertEqual(document["npm"]["packages"][0]["name"], "opencode-ai")
+        self.assertEqual(len(document["npm"]["packages"][0]["license_files"]), 1)
+        self.assertEqual(len(document["notices"]), len(self.CONTRACT_DOCS))
+        self.assertTrue(all(entry["path"].startswith("/usr/share/doc/courier/") for entry in document["notices"]))
+        self.assertIn("/usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz", {entry["path"] for entry in document["notices"]})
+        paths = [entry["path"] for entry in document["binaries"]]
+        self.assertEqual(paths, ["/manager", "/usr/local/bin/courier-worker"])
+        self.assertEqual(document["toolchain"]["go_version"], "go1.27.5")
+        self.assertEqual(document["toolchain"]["tool_pins"], {"controller-gen": "v0.16.5", "setup-envtest": "release-0.25"})
+        self.assertEqual(
+            [binary["name"] for asset in document["toolchain"]["envtest"] for binary in asset["binaries"]],
+            list(inv.ENVTEST_BINARIES),
+        )
+        self.assertEqual(document["toolchain"]["mise_installs"], ["go", "go/1.27.5"])
+        self.assertEqual(
+            [entry["path"] for entry in document["toolchain"]["repo_binaries"]],
+            ["/usr/local/share/courier/tools/bin/controller-gen"],
+        )
+        self.assertEqual(document["copy_errors"], [])
+        self.assertEqual(inv.audit_image(document), [])
+
+    def test_extract_records_absent_layout_paths(self):
+        files = {"etc/os-release": 'VERSION_CODENAME="trixie"\n'}
+        files.update(self.CONTRACT_DOCS)
+        files["manager"] = "manager"
+        document = self.extract("manager", files)
+
+        self.assertFalse(document["debian"]["present"])
+        self.assertEqual(document["debian"]["packages"], [])
+        self.assertFalse(document["npm"]["present"])
+        self.assertIsNone(document["toolchain"]["go_version"])
+        self.assertEqual(document["toolchain"]["envtest"], [])
+        self.assertEqual([entry["path"] for entry in document["binaries"]], ["/manager"])
+        absent = {entry["path"] for entry in document["copy_errors"]}
+        self.assertEqual(
+            absent,
+            {
+                "/var/lib/dpkg/status",
+                "/usr/local/lib/node_modules",
+                "/usr/local/go/VERSION",
+                inv.TOOLS_DIR,
+                "/usr/local/share/courier/envtest-store",
+                "/usr/local/share/courier/mise-data/installs",
+                "/usr/local/bin",
+            },
+        )
+        self.assertTrue(all(entry["error"] for entry in document["copy_errors"]))
+
+    def test_extract_removes_its_container(self):
+        document = self.extract("manager", {"etc/os-release": "VERSION_CODENAME=trixie\n"})
+        self.assertEqual(document["target"], "manager")
+        self.assertIn("create manager:ci", self.invocations)
+        self.assertIn("rm cafebabe0001", self.invocations)
 
 
 class CliTests(unittest.TestCase):
