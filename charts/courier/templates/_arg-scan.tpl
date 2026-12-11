@@ -65,6 +65,6 @@
   Args: args, watch (names to resolve), out (dict mutated here). */ -}}
 {{- define "courier.scanConsoleArgs" -}}
 {{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
-{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
+{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "oidc-allowed-groups" "oidc-allowed-subjects" "oidc-callback-url" "oidc-client-id" "oidc-client-secret-file" "oidc-group-claim" "oidc-issuer" "oidc-scopes" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
 {{- $_ := include "courier.scanGoFlags" (dict "args" .args "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" .watch "out" .out) }}
 {{- end -}}

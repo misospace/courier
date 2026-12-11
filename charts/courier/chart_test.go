@@ -3877,7 +3877,7 @@ func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
 		"--set-string", "controllers.console.containers.console.args[0]=-auth-mode",
 		"--set-string", "controllers.console.containers.console.args[1]=-trusted-header=X-Lab-User",
 	)...)
-	if err == nil || !strings.Contains(out, "must be token or header") {
+	if err == nil || !strings.Contains(out, "must be token, header, or oidc") {
 		t.Fatalf("bare -auth-mode swallowing a dash-prefixed flag render error = %v, want the mode guard:\n%s", err, out)
 	}
 
@@ -4090,7 +4090,7 @@ func TestChartOperatorConsoleRejectsIncompleteConfiguration(t *testing.T) {
 				"--set", "operatorConsole.auth.operatorTokensSecret=courier-console-tokens",
 				"--set", "controllers.console.containers.console.args[0]=--auth-mode=cookie",
 			},
-			want: "must be token or header",
+			want: "must be token, header, or oidc",
 		},
 		{
 			name: "unknown auth mode",
@@ -4100,7 +4100,7 @@ func TestChartOperatorConsoleRejectsIncompleteConfiguration(t *testing.T) {
 				"--set", "operatorConsole.auth.sessionKeySecret=courier-console-session",
 				"--set", "operatorConsole.auth.operatorTokensSecret=courier-console-tokens",
 			},
-			want: "must be token or header",
+			want: "must be token, header, or oidc",
 		},
 	}
 	for _, testCase := range cases {
@@ -4114,6 +4114,294 @@ func TestChartOperatorConsoleRejectsIncompleteConfiguration(t *testing.T) {
 				t.Fatalf("helm template failed without the expected message %q:\n%s", testCase.want, out)
 			}
 		})
+	}
+}
+
+// operatorConsoleOIDCRenderArgs returns the helm template arguments that
+// render an oidc-mode operator console with the provider fields every oidc
+// render needs (the authorization source is the caller's: a subject allowlist
+// or a group claim with allowed groups), extended with the caller's own
+// arguments.
+func operatorConsoleOIDCRenderArgs(extra ...string) []string {
+	args := []string{"template", "courier", ".",
+		"--set", "operatorConsole.enabled=true",
+		"--set", "operatorConsole.auth.mode=oidc",
+		"--set", "operatorConsole.auth.sessionKeySecret=courier-console-session",
+		"--set", "operatorConsole.auth.oidc.issuer=https://auth.example.com/application/o/courier",
+		"--set", "operatorConsole.auth.oidc.clientID=courier-console",
+		"--set", "operatorConsole.auth.oidc.clientSecret=courier-console-oidc",
+		"--set", "operatorConsole.auth.oidc.callbackURL=https://console.example.com/auth/oidc/callback",
+	}
+	return append(args, extra...)
+}
+
+// TestChartOperatorConsoleOIDCMode covers the oidc render end to end: the
+// chart injects the flow's flags, mounts the session key and the client
+// secret into the console container only, requires no operator tokens
+// secret, and renders no ingress boundary — oidc authenticates over the
+// wire, not the network position.
+func TestChartOperatorConsoleOIDCMode(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	oidcRender := runHelm(t, chartDir, operatorConsoleOIDCRenderArgs(
+		"--set-json", `operatorConsole.auth.oidc.allowedSubjects=["operator-1"]`,
+	)...)
+	for _, want := range []string{
+		"--auth-mode=oidc",
+		"--session-key-file=/etc/courier/console/session-key",
+		"--oidc-issuer=https://auth.example.com/application/o/courier",
+		"--oidc-client-id=courier-console",
+		"--oidc-client-secret-file=/etc/courier/console/oidc-client-secret",
+		"--oidc-callback-url=https://console.example.com/auth/oidc/callback",
+		"--oidc-allowed-subjects=operator-1",
+		"--bind=:8084",
+		"--cookie-secure=true",
+		"secretName: courier-console-session",
+		"secretName: courier-console-oidc",
+		"mountPath: /etc/courier/console/oidc-client-secret",
+	} {
+		if !strings.Contains(oidcRender, want) {
+			t.Fatalf("oidc-mode chart output is missing %q", want)
+		}
+	}
+	// The operator tokens secret is a token-mode credential: an oidc render
+	// never injects its flag, and no render of this shape requires it.
+	if strings.Contains(oidcRender, "--operator-tokens-file") {
+		t.Fatal("oidc-mode console render injected the token-mode operator tokens flag")
+	}
+	if strings.Contains(oidcRender, "kind: NetworkPolicy") {
+		t.Fatal("oidc-mode console chart output unexpectedly contains a NetworkPolicy")
+	}
+	if strings.Contains(oidcRender, "kind: Ingress") {
+		t.Fatal("oidc-mode console chart output unexpectedly contains an Ingress")
+	}
+	// Credential isolation: the client secret mounts into the console
+	// controller only, never the manager.
+	consoleDeployment := findDocument(t, oidcRender, "kind: Deployment", "name: courier-console")
+	if !strings.Contains(consoleDeployment, "secretName: courier-console-oidc") {
+		t.Fatal("console Deployment does not mount the OIDC client secret")
+	}
+	managerDeployment := findDocument(t, oidcRender, "kind: Deployment", "name: courier")
+	if strings.Contains(managerDeployment, "courier-console-oidc") {
+		t.Fatal("manager Deployment references the OIDC client secret")
+	}
+
+	// Group-claim authorization: no subject allowlist, a claim, and its
+	// allowed values render as their own flags.
+	groups := runHelm(t, chartDir, operatorConsoleOIDCRenderArgs(
+		"--set", "operatorConsole.auth.oidc.groupClaim=groups",
+		"--set-json", `operatorConsole.auth.oidc.allowedGroups=["courier-operators"]`,
+		"--set-json", `operatorConsole.auth.oidc.scopes=["openid","profile","email","groups"]`,
+	)...)
+	for _, want := range []string{
+		"--oidc-group-claim=groups",
+		"--oidc-allowed-groups=courier-operators",
+		"--oidc-scopes=openid,profile,email,groups",
+	} {
+		if !strings.Contains(groups, want) {
+			t.Fatalf("oidc group-claim chart output is missing %q", want)
+		}
+	}
+	if strings.Contains(groups, "--oidc-allowed-subjects") {
+		t.Fatal("oidc group-claim chart output injected a subject allowlist flag")
+	}
+}
+
+// TestChartOperatorConsoleOIDCRejectsIncompleteConfiguration pins the oidc
+// render guards to the binary's own startup rules: every provider field,
+// the session key, and an explicit authorization source must resolve, the
+// URLs must carry the shape the console parses, and a raw secret-file arg
+// may only name the canonical mount path.
+func TestChartOperatorConsoleOIDCRejectsIncompleteConfiguration(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	oidcBase := []string{
+		"--set", "operatorConsole.enabled=true",
+		"--set", "operatorConsole.auth.mode=oidc",
+	}
+	oidcComplete := append(append([]string{}, oidcBase...),
+		"--set", "operatorConsole.auth.sessionKeySecret=courier-console-session",
+		"--set", "operatorConsole.auth.oidc.issuer=https://auth.example.com/application/o/courier",
+		"--set", "operatorConsole.auth.oidc.clientID=courier-console",
+		"--set", "operatorConsole.auth.oidc.clientSecret=courier-console-oidc",
+		"--set", "operatorConsole.auth.oidc.callbackURL=https://console.example.com/auth/oidc/callback",
+		"--set-json", `operatorConsole.auth.oidc.allowedSubjects=["operator-1"]`,
+	)
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "oidc mode without the session key secret",
+			args: append(append([]string{}, oidcComplete...), "--set", "operatorConsole.auth.sessionKeySecret="),
+			want: "oidc mode requires operatorConsole.auth.sessionKeySecret",
+		},
+		{
+			name: "oidc mode without the issuer",
+			args: append(append([]string{}, oidcComplete...), "--set", "operatorConsole.auth.oidc.issuer="),
+			want: "requires operatorConsole.auth.oidc.issuer",
+		},
+		{
+			name: "oidc issuer with a query string",
+			args: append(append([]string{}, oidcComplete...), "--set", "operatorConsole.auth.oidc.issuer=https://auth.example.com/o/courier?x=1"),
+			want: "issuer must be an absolute http(s) URL without userinfo, query, or fragment",
+		},
+		{
+			name: "oidc issuer with userinfo",
+			args: append(append([]string{}, oidcComplete...), "--set", "operatorConsole.auth.oidc.issuer=https://user:pw@auth.example.com/o/courier"),
+			want: "issuer must be an absolute http(s) URL without userinfo, query, or fragment",
+		},
+		{
+			name: "oidc mode without the client id",
+			args: append(append([]string{}, oidcComplete...), "--set", "operatorConsole.auth.oidc.clientID="),
+			want: "requires operatorConsole.auth.oidc.clientID",
+		},
+		{
+			name: "oidc mode without the client secret",
+			args: append(append([]string{}, oidcComplete...), "--set", "operatorConsole.auth.oidc.clientSecret="),
+			want: "requires operatorConsole.auth.oidc.clientSecret",
+		},
+		{
+			name: "oidc mode without the callback URL",
+			args: append(append([]string{}, oidcComplete...), "--set", "operatorConsole.auth.oidc.callbackURL="),
+			want: "requires operatorConsole.auth.oidc.callbackURL",
+		},
+		{
+			name: "oidc callback URL with the wrong path",
+			args: append(append([]string{}, oidcComplete...), "--set", "operatorConsole.auth.oidc.callbackURL=https://console.example.com/callback"),
+			want: "whose path is exactly /auth/oidc/callback",
+		},
+		{
+			name: "oidc callback URL with a fragment",
+			args: append(append([]string{}, oidcComplete...), "--set", "operatorConsole.auth.oidc.callbackURL=https://console.example.com/auth/oidc/callback#frag"),
+			want: "whose path is exactly /auth/oidc/callback",
+		},
+		{
+			name: "oidc mode without an authorization source",
+			args: []string{
+				"--set", "operatorConsole.enabled=true",
+				"--set", "operatorConsole.auth.mode=oidc",
+				"--set", "operatorConsole.auth.sessionKeySecret=courier-console-session",
+				"--set", "operatorConsole.auth.oidc.issuer=https://auth.example.com/application/o/courier",
+				"--set", "operatorConsole.auth.oidc.clientID=courier-console",
+				"--set", "operatorConsole.auth.oidc.clientSecret=courier-console-oidc",
+				"--set", "operatorConsole.auth.oidc.callbackURL=https://console.example.com/auth/oidc/callback",
+			},
+			want: "requires an authorization source",
+		},
+		{
+			name: "oidc group claim without allowed groups",
+			args: append(append([]string{}, oidcBase...),
+				"--set", "operatorConsole.auth.sessionKeySecret=courier-console-session",
+				"--set", "operatorConsole.auth.oidc.issuer=https://auth.example.com/application/o/courier",
+				"--set", "operatorConsole.auth.oidc.clientID=courier-console",
+				"--set", "operatorConsole.auth.oidc.clientSecret=courier-console-oidc",
+				"--set", "operatorConsole.auth.oidc.callbackURL=https://console.example.com/auth/oidc/callback",
+				"--set", "operatorConsole.auth.oidc.groupClaim=groups",
+			),
+			want: "groupClaim requires operatorConsole.auth.oidc.allowedGroups",
+		},
+		{
+			name: "oidc raw client-secret file outside the canonical mount path",
+			args: append(append([]string{}, oidcComplete...),
+				"--set-string", "controllers.console.containers.console.args[0]=--oidc-client-secret-file=/etc/other/secret",
+			),
+			want: "must name the canonical path /etc/courier/console/oidc-client-secret",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			fullArgs := append([]string{"template", "courier", "."}, testCase.args...)
+			out, err := runHelmOutput(t, chartDir, fullArgs...)
+			if err == nil {
+				t.Fatalf("expected helm template to fail, but it succeeded:\n%s", out)
+			}
+			if !strings.Contains(out, testCase.want) {
+				t.Fatalf("helm template failed without the expected message %q:\n%s", testCase.want, out)
+			}
+		})
+	}
+}
+
+// TestChartOperatorConsoleOIDCContributeGuard pins the read-only oidc
+// console: the contribution pair is a token-mode write surface, so a render
+// pairing it with oidc mode fails instead of shipping an unused admission
+// credential.
+func TestChartOperatorConsoleOIDCContributeGuard(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out, err := runHelmOutput(t, chartDir, operatorConsoleOIDCRenderArgs(
+		"--set-json", `operatorConsole.auth.oidc.allowedSubjects=["operator-1"]`,
+		"--set", "operatorConsole.contribute.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contribute.tokenSecret=courier-contribute-token",
+	)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.contribute requires token mode") {
+		t.Fatalf("oidc render with the contribution pair error = %v, want the token-mode guard:\n%s", err, out)
+	}
+}
+
+// TestChartOperatorConsoleOIDCRawArgsOverride pins the effective-mode
+// discipline for oidc: a raw --auth-mode=oidc override drives the oidc
+// guards and flag injection even when the values say header, and a raw oidc
+// flag replaces the values-derived injection for that flag.
+func TestChartOperatorConsoleOIDCRawArgsOverride(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	rendered := runHelm(t, chartDir,
+		"template", "courier", ".",
+		"--set", "operatorConsole.enabled=true",
+		"--set", "operatorConsole.auth.mode=header",
+		"--set", "operatorConsole.auth.sessionKeySecret=courier-console-session",
+		"--set", "operatorConsole.auth.oidc.clientSecret=courier-console-oidc",
+		"--set-string", "controllers.console.containers.console.args[0]=--auth-mode=oidc",
+		"--set-string", "controllers.console.containers.console.args[1]=--oidc-issuer=https://raw.example.com",
+		"--set-string", "controllers.console.containers.console.args[2]=--oidc-client-id=raw-client",
+		"--set-string", "controllers.console.containers.console.args[3]=--oidc-client-secret-file=/etc/courier/console/oidc-client-secret",
+		"--set-string", "controllers.console.containers.console.args[4]=--oidc-callback-url=https://console.example.com/auth/oidc/callback",
+		"--set-string", "controllers.console.containers.console.args[5]=--oidc-allowed-subjects=raw-operator",
+	)
+	for _, want := range []string{
+		"--oidc-issuer=https://raw.example.com",
+		"--oidc-client-id=raw-client",
+		"--oidc-allowed-subjects=raw-operator",
+		"secretName: courier-console-oidc",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("oidc raw-override render is missing %q:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "--trusted-header=") {
+		t.Fatal("oidc raw-override render injected the header-mode trusted header")
+	}
+	// The values-derived injections for flags the raw args already carry are
+	// skipped: the raw oidc issuer is the only --oidc-issuer the binary sees.
+	if count := strings.Count(rendered, "--oidc-issuer="); count != 1 {
+		t.Fatalf("oidc raw-override render carries %d --oidc-issuer flags, want 1", count)
 	}
 }
 

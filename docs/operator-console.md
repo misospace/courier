@@ -88,6 +88,100 @@ a CNI that enforces NetworkPolicy; verify your cluster enforces it before
 you rely on the boundary. The render fails when the peer list is missing or
 malformed. A request without the header gets a plain 403 page.
 
+**OIDC mode**. Operators sign in through a standard OIDC provider
+(`--auth-mode=oidc`) — Authentik or any provider that serves OIDC
+discovery. The console runs an authorization-code flow with PKCE, state,
+and nonce, verifies the returned ID token (issuer, audience, signature,
+expiry) with a maintained OIDC library, and exchanges it for the same
+HMAC-signed session cookie token mode mints. There is no fallback: a
+failed OIDC authentication never drops back to token or header sign-in.
+
+OIDC mode requires explicit configuration, and the console refuses to
+start when anything is missing:
+
+- `--oidc-issuer`: the provider's issuer URL. The console discovers the
+  authorization, token, and key endpoints from it at startup, and a
+  discovery failure stops startup.
+- `--oidc-client-id` and `--oidc-client-secret-file`: the client
+  registered at the provider. The secret is read from a mounted file
+  only and is never logged or rendered.
+- `--oidc-callback-url`: this deployment's external callback URL,
+  registered at the provider. Its path must be exactly
+  `/auth/oidc/callback` — the console's fixed callback route. The flow
+  accepts no browser-controlled redirect target.
+- An authorization source: `--oidc-allowed-subjects` (a subject
+  allowlist), or `--oidc-group-claim` with `--oidc-allowed-groups`.
+  Being authenticated does not by itself grant access: an identity
+  outside every configured allowlist gets the forbidden page, never a
+  session. Group-claim authorization usually needs the provider's groups
+  scope — Authentik's `groups` — added through `--oidc-scopes`.
+
+The flow bounds its own state: pending authorizations are single-use and
+expire after ten minutes, so a replayed or stale state is refused, and
+the pending table is bounded. Discovery and the code exchange each run
+under a ten-second timeout. Sessions reuse the existing boundary: signed
+session cookie (`HttpOnly`, `SameSite=Lax`, `Secure` per
+`--cookie-secure`), CSRF-verified sign-out, and the same twelve-hour
+session lifetime; a console restart signs everyone out. The mutating
+contribution form stays unavailable in OIDC mode — an OIDC console is
+read-only — and the chart fails a render that pairs the contribution
+credential with OIDC mode.
+
+The Helm chart validates the same configuration at render time: an
+incomplete OIDC set, a malformed issuer or callback URL, or a missing
+authorization source fails the render instead of crash-looping the
+console. The chart mounts the session key and the client secret into the
+console container only, and renders no ingress NetworkPolicy: OIDC
+authenticates over the wire, not the network position.
+
+### OIDC provider setup (Authentik)
+
+1. Create an Application/Provider in Authentik for the console with
+   redirect URI `https://<console-host>/auth/oidc/callback` (the
+   `--oidc-callback-url` value) and note the client ID and secret. When
+   you authorize by group claim, make sure the application issues the
+   `groups` claim (add the `groups` scope to `--oidc-scopes`).
+2. Provision two Secrets in the release namespace: the session-signing
+   key and the OIDC client secret (entry name defaults to
+   `client-secret`).
+3. Point the chart at them and enable OIDC mode. The issuer is the
+   application's slug URL, for example
+   `https://<authentik-host>/application/o/<slug>/`:
+
+```sh
+kubectl create secret generic courier-console-session \
+  --from-literal=key="$(head -c 32 /dev/urandom | base64)" \
+  --namespace courier-console-ns
+kubectl create secret generic courier-console-oidc \
+  --from-literal=client-secret="<authentik-client-secret>" \
+  --namespace courier-console-ns
+
+helm upgrade --install courier charts/courier \
+  --namespace courier-console-ns \
+  --set operatorConsole.enabled=true \
+  --set operatorConsole.auth.mode=oidc \
+  --set operatorConsole.auth.sessionKeySecret=courier-console-session \
+  --set operatorConsole.auth.oidc.issuer="https://authentik.example.com/application/o/courier/" \
+  --set operatorConsole.auth.oidc.clientID="<client-id>" \
+  --set operatorConsole.auth.oidc.clientSecret=courier-console-oidc \
+  --set operatorConsole.auth.oidc.callbackURL="https://console.example.com/auth/oidc/callback" \
+  --set-json 'operatorConsole.auth.oidc.allowedSubjects=["<operator-subject>"]'
+```
+
+**Upgrading from token or header mode.** Switching
+`operatorConsole.auth.mode` to `oidc` (or back) is a values change plus
+an upgrade: the chart's guards validate the new mode's configuration
+before it renders, and sessions are in-memory, so a mode switch signs
+everyone out. Rotating the session key or the client secret is an
+independent Secret update plus a console restart, and also signs everyone
+out. Keep `--oidc-callback-url` stable across upgrades: the provider's
+registered redirect URI must match what the console sends.
+
+**Deployment follow-up (#1059).** After a compatible published chart,
+migrate the home-ops console to Authentik through its existing
+Terraform-managed provider/application and Secret conventions. This
+implementation does not complete that step by itself.
+
 CSRF groundwork is in place: each session's CSRF token is derived as
 `HMAC(sessionKey, sessionID + ":csrf")`, embedded in rendered forms, and
 verified on state-changing POSTs. Logout enforces it today; future
@@ -215,7 +309,7 @@ The console is disabled by default. Enabling it renders a second controller
 Deployment and a ClusterIP-only Service named `courier-console` (port 80 →
 the console port). No Ingress is rendered. In header mode the chart also
 renders the `courier-console-header-ingress` NetworkPolicy described above;
-token mode renders no policy. Exposing the console is a deployment concern,
+token and oidc modes render no policy. Exposing the console is a deployment concern,
 and the default posture is ClusterIP-only with no public ingress.
 
 ```sh

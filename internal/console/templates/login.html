@@ -3,9 +3,14 @@
 {{if .LoginError}}
 <p class="state state-error">{{.LoginError}}</p>
 {{end}}
+{{if .OIDCSignIn}}
+<p class="state-note">Continue with your identity provider.</p>
+<a class="button" href="/auth/oidc/start">Sign in with your identity provider</a>
+{{else}}
 <form method="post" action="/login" class="login">
   <label for="token">Operator token</label>
   <input type="password" id="token" name="token" autocomplete="current-password" required>
   <button type="submit">Sign in</button>
 </form>
+{{end}}
 {{end}}
