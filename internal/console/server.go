@@ -1,6 +1,9 @@
 // Package console implements the Courier operator console: a small,
 // server-rendered interface for authenticated operators. It is deliberately
-// independent of the operator binary and Kubernetes API, using only the standard library and the stdlib-only sourceoffer helper. Its pages render
+// independent of the operator binary and Kubernetes API. Beyond the standard
+// library and the stdlib-only sourceoffer helper, the only external imports
+// are github.com/coreos/go-oidc/v3 and golang.org/x/oauth2, used by the OIDC
+// authentication mode alone; every other path stays dependency-free. Its pages render
 // the operator read API's allowlisted projections over fixed or validated
 // GET paths; the read API client lives in backend.go and decodes
 // projection JSON into its own view types rather than importing the read
@@ -43,6 +46,10 @@ const (
 	// AuthModeHeader trusts an upstream proxy to authenticate operators and
 	// to carry the identity in a fixed header.
 	AuthModeHeader AuthMode = "header"
+	// AuthModeOIDC authenticates operators through a standard OIDC provider
+	// (authorization-code flow with PKCE), in exchange for the same
+	// HMAC-signed session cookie token mode mints.
+	AuthModeOIDC AuthMode = "oidc"
 )
 
 // Config configures a Server. Secrets are carried as bytes read from files
@@ -123,6 +130,34 @@ type Config struct {
 	// outbound link. It must be an http(s) origin with no path, query,
 	// fragment, or userinfo.
 	ForgeBaseURL string
+	// OIDCIssuerURL is the OIDC provider's issuer URL. Required in oidc
+	// mode; it must be an absolute http(s) URL with no userinfo, query, or
+	// fragment.
+	OIDCIssuerURL string
+	// OIDCClientID is the OAuth2 client id registered at the provider.
+	// Required in oidc mode.
+	OIDCClientID string
+	// OIDCClientSecret is the OAuth2 client secret. Required in oidc mode.
+	// It reaches the console as bytes read from a mounted file by the
+	// caller, never from an environment value.
+	OIDCClientSecret []byte
+	// OIDCRedirectURL is this deployment's external callback URL, registered
+	// at the provider. Required in oidc mode; its path must equal the
+	// console's fixed callback route (/auth/oidc/callback) exactly.
+	OIDCRedirectURL string
+	// OIDCAllowedSubjects is the subject allowlist: an empty list disables
+	// the subject check, and a non-empty list admits only its subjects.
+	OIDCAllowedSubjects []string
+	// OIDCGroupClaim names the ID-token claim carrying groups. When set,
+	// OIDCAllowedGroups must be non-empty and the claim's value must
+	// intersect it.
+	OIDCGroupClaim string
+	// OIDCAllowedGroups are the allowed group values for OIDCGroupClaim.
+	OIDCAllowedGroups []string
+	// OIDCScopes are the OIDC scopes requested at the provider. Empty
+	// defaults to openid, profile, and email; the resolved set must contain
+	// openid.
+	OIDCScopes []string
 }
 
 // Server is the console's HTTP server. Construct it with NewServer and serve
@@ -142,6 +177,9 @@ type Server struct {
 	// explorer. It is never nil; with no ForgeBaseURL configured it
 	// composes nothing.
 	forge *forgeLinks
+	// oidc runs the authorization-code flow in oidc mode. Nil in every
+	// other mode; its routes are registered only when it is set.
+	oidc  *oidcFlow
 	pages map[string]*template.Template
 	mux   *http.ServeMux
 }
@@ -191,6 +229,14 @@ func NewServer(cfg Config) (*Server, error) {
 		forge:               forge,
 		pages:               pages,
 	}
+	if cfg.Mode == AuthModeOIDC {
+		flow, err := newOIDCFlow(cfg, auth)
+		if err != nil {
+			return nil, err
+		}
+		flow.server = s
+		s.oidc = flow
+	}
 	if cfg.ContributeStatusURL != "" {
 		contributions, err := newHTTPContributeStatusClient(cfg.ContributeStatusURL, cfg.ContributeStatusToken)
 		if err != nil {
@@ -205,6 +251,10 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /login", s.handleLogin)
 	mux.HandleFunc("POST /login", s.handleLoginSubmit)
 	mux.HandleFunc("POST /logout", s.handleLogout)
+	if s.oidc != nil {
+		mux.HandleFunc("GET /auth/oidc/start", s.oidc.startHandler)
+		mux.HandleFunc("GET "+oidcCallbackPath, s.oidc.callbackHandler)
+	}
 	s.mux = mux
 	// Authenticated pages; unauthenticated token-mode requests are sent to
 	// /login, header-mode requests without the trusted header are refused.
@@ -262,8 +312,9 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 // handleOverview renders the namespace overview over the read API's
 // summary, lane, and source projections. It lives in overview.go.
 
-// handleLogin renders the token form. In header mode there is nothing to
-// sign in to: identity comes from the trusted proxy, so the page redirects
+// handleLogin renders the sign-in page: the token form in token mode, the
+// provider sign-in affordance in oidc mode. In header mode there is nothing
+// to sign in to: identity comes from the trusted proxy, so the page redirects
 // to the overview.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if s.auth.mode == AuthModeHeader {
@@ -292,6 +343,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 	if s.auth.mode == AuthModeHeader {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	if s.auth.mode == AuthModeOIDC {
+		// The token form has no meaning in oidc mode: no token is compared
+		// and no session is minted under any circumstance.
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
 	if err := r.ParseForm(); err != nil {
@@ -420,6 +477,10 @@ type pageData struct {
 	CSRF string
 	// LoginError carries the rejected-login message.
 	LoginError string
+	// OIDCSignIn reports that the console authenticates through an OIDC
+	// provider; the login page renders the provider sign-in affordance
+	// instead of the token form.
+	OIDCSignIn bool
 	// BackendErr is the backend probe error, empty when healthy or when no
 	// backend is configured.
 	BackendErr string
@@ -500,13 +561,23 @@ type pageData struct {
 // the request's mode.
 func (s *Server) pageData(r *http.Request, title, active string) pageData {
 	data := pageData{Title: title, Active: active}
+	data.OIDCSignIn = s.auth.mode == AuthModeOIDC
 	if sessionID, ok := s.auth.sessionAndIdentity(r); ok {
 		data.Authenticated = true
-		if s.auth.mode == AuthModeToken {
+		if s.auth.mode == AuthModeToken || s.auth.mode == AuthModeOIDC {
 			data.CSRF = csrfToken(s.auth.key, sessionID)
 		}
 	}
 	return data
+}
+
+// renderOIDCLoginError re-renders the login page with one generic error;
+// the OIDC flow's failures never carry provider-supplied text or token
+// material into the page.
+func (s *Server) renderOIDCLoginError(w http.ResponseWriter, r *http.Request, message string) {
+	data := s.pageData(r, "Sign in", "")
+	data.LoginError = message
+	s.render(w, http.StatusBadRequest, "login", data)
 }
 
 // render executes the page through the shared layout. Pages carry their
@@ -542,7 +613,7 @@ func (s *Server) requireOperator(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		if s.auth.mode == AuthModeToken {
+		if s.auth.mode == AuthModeToken || s.auth.mode == AuthModeOIDC {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}

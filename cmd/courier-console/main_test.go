@@ -444,3 +444,115 @@ func TestLoginThrottleNotice(t *testing.T) {
 		})
 	}
 }
+
+// TestParseFlagsOIDC pins the oidc-mode flag plumbing: every flag parses into
+// its Config field, the required flags fail closed when missing, an empty
+// comma entry is fatal, and oidc flags outside oidc mode are ignored.
+func TestParseFlagsOIDC(t *testing.T) {
+	dir := t.TempDir()
+	sessionKeyFile := filepath.Join(dir, "session-key")
+	secretFile := filepath.Join(dir, "client-secret")
+	for path, value := range map[string]string{sessionKeyFile: "key-material\n", secretFile: " client-secret-material\n"} {
+		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	full := []string{
+		"--auth-mode=oidc",
+		"--session-key-file=" + sessionKeyFile,
+		"--oidc-issuer=https://auth.example.test",
+		"--oidc-client-id=courier-console",
+		"--oidc-client-secret-file=" + secretFile,
+		"--oidc-callback-url=https://console.example.test/auth/oidc/callback",
+		"--oidc-allowed-subjects=subj-1, subj-2",
+		"--oidc-group-claim=groups",
+		"--oidc-allowed-groups=ops, sre",
+		"--oidc-scopes=openid, email",
+	}
+
+	_, cfg, err := parseFlags(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Mode != console.AuthModeOIDC {
+		t.Fatalf("mode = %q, want oidc", cfg.Mode)
+	}
+	if string(cfg.SessionKey) != "key-material" || string(cfg.OIDCClientSecret) != "client-secret-material" {
+		t.Fatalf("secrets not read trimmed: key %q secret %q", cfg.SessionKey, cfg.OIDCClientSecret)
+	}
+	if cfg.OIDCIssuerURL != "https://auth.example.test" || cfg.OIDCClientID != "courier-console" || cfg.OIDCRedirectURL != "https://console.example.test/auth/oidc/callback" {
+		t.Fatalf("oidc URLs = (%q, %q, %q)", cfg.OIDCIssuerURL, cfg.OIDCClientID, cfg.OIDCRedirectURL)
+	}
+	if strings.Join(cfg.OIDCAllowedSubjects, "|") != "subj-1|subj-2" || strings.Join(cfg.OIDCAllowedGroups, "|") != "ops|sre" || strings.Join(cfg.OIDCScopes, "|") != "openid|email" {
+		t.Fatalf("oidc lists = (%v, %v, %v)", cfg.OIDCAllowedSubjects, cfg.OIDCAllowedGroups, cfg.OIDCScopes)
+	}
+	if cfg.OIDCGroupClaim != "groups" {
+		t.Fatalf("group claim = %q, want groups", cfg.OIDCGroupClaim)
+	}
+
+	// The default scope list resolves to openid, profile, and email.
+	_, cfg, err = parseFlags([]string{
+		"--auth-mode=oidc",
+		"--session-key-file=" + sessionKeyFile,
+		"--oidc-issuer=https://auth.example.test",
+		"--oidc-client-id=courier-console",
+		"--oidc-client-secret-file=" + secretFile,
+		"--oidc-callback-url=https://console.example.test/auth/oidc/callback",
+		"--oidc-allowed-subjects=subj-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(cfg.OIDCScopes, ",") != "openid,profile,email" {
+		t.Fatalf("default scopes = %v, want openid,profile,email", cfg.OIDCScopes)
+	}
+
+	for _, testCase := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"missing issuer", []string{"--auth-mode=oidc", "--session-key-file=" + sessionKeyFile, "--oidc-client-id=x", "--oidc-client-secret-file=" + secretFile, "--oidc-callback-url=https://console.example.test/auth/oidc/callback", "--oidc-allowed-subjects=s"}, "--oidc-issuer"},
+		{"missing client id", []string{"--auth-mode=oidc", "--session-key-file=" + sessionKeyFile, "--oidc-issuer=https://auth.example.test", "--oidc-client-secret-file=" + secretFile, "--oidc-callback-url=https://console.example.test/auth/oidc/callback", "--oidc-allowed-subjects=s"}, "--oidc-client-id"},
+		{"missing secret file", []string{"--auth-mode=oidc", "--session-key-file=" + sessionKeyFile, "--oidc-issuer=https://auth.example.test", "--oidc-client-id=x", "--oidc-callback-url=https://console.example.test/auth/oidc/callback", "--oidc-allowed-subjects=s"}, "--oidc-client-secret-file"},
+		{"missing callback url", []string{"--auth-mode=oidc", "--session-key-file=" + sessionKeyFile, "--oidc-issuer=https://auth.example.test", "--oidc-client-id=x", "--oidc-client-secret-file=" + secretFile, "--oidc-allowed-subjects=s"}, "--oidc-callback-url"},
+		{"missing session key file", []string{"--auth-mode=oidc", "--oidc-issuer=https://auth.example.test", "--oidc-client-id=x", "--oidc-client-secret-file=" + secretFile, "--oidc-callback-url=https://console.example.test/auth/oidc/callback", "--oidc-allowed-subjects=s"}, "--session-key-file"},
+		{"empty subject entry", append(full, "--oidc-allowed-subjects=subj-1,,subj-2"), "empty entry"},
+		{"empty group entry", append(full, "--oidc-allowed-groups=ops, "), "empty entry"},
+		{"group claim without groups", []string{"--auth-mode=oidc", "--session-key-file=" + sessionKeyFile, "--oidc-issuer=https://auth.example.test", "--oidc-client-id=x", "--oidc-client-secret-file=" + secretFile, "--oidc-callback-url=https://console.example.test/auth/oidc/callback", "--oidc-allowed-subjects=s", "--oidc-group-claim=groups"}, "--oidc-allowed-groups"},
+		{"no authorization source", []string{"--auth-mode=oidc", "--session-key-file=" + sessionKeyFile, "--oidc-issuer=https://auth.example.test", "--oidc-client-id=x", "--oidc-client-secret-file=" + secretFile, "--oidc-callback-url=https://console.example.test/auth/oidc/callback"}, "authorization source"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			_, _, err := parseFlags(testCase.args)
+			if err == nil || !strings.Contains(err.Error(), testCase.want) {
+				t.Fatalf("parseFlags error = %v, want it to name %q", err, testCase.want)
+			}
+		})
+	}
+
+	// oidc flags outside oidc mode are ignored, like --trusted-header in
+	// token mode.
+	tokensFile := filepath.Join(dir, "tokens")
+	if err := os.WriteFile(tokensFile, []byte("operator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, cfg, err = parseFlags([]string{
+		"--session-key-file=" + sessionKeyFile,
+		"--operator-tokens-file=" + tokensFile,
+		"--oidc-issuer=https://auth.example.test",
+		"--oidc-allowed-subjects=a,,b",
+		"--oidc-group-claim=groups",
+	})
+	if err != nil {
+		t.Fatalf("oidc flags in token mode must be ignored: %v", err)
+	}
+	if cfg.OIDCIssuerURL != "" || len(cfg.OIDCAllowedSubjects) != 0 || cfg.OIDCGroupClaim != "" {
+		t.Fatalf("oidc flags leaked into token-mode config: %#v", cfg)
+	}
+
+	// The unknown-mode error names all three modes.
+	err = runArgs([]string{"--auth-mode=cookie"})
+	if err == nil || !strings.Contains(err.Error(), `unknown --auth-mode "cookie" (want token, header, or oidc)`) {
+		t.Fatalf("unknown-mode error = %v", err)
+	}
+}

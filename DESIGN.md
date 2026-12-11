@@ -3367,10 +3367,12 @@ via a Link header (rel="source"). Official release manager and console binaries
 embed the revision-specific source archive URL; custom builds configure
 COURIER_SOURCE_URL. The endpoint exposes no operator state or credentials.
 See [licensing](docs/licensing.md). The console is
-deliberately independent of the manager and of the Kubernetes API: its only
-non-standard-library production import outside the console package is the
-standard-library-only `internal/sourceoffer` helper. It never talks to a
-cluster and reaches the operator
+deliberately independent of the manager and of the Kubernetes API: beyond the
+standard library, its production imports are the stdlib-only
+`internal/sourceoffer` helper and — for the OIDC authentication mode alone —
+`github.com/coreos/go-oidc/v3` with `golang.org/x/oauth2`, because provider
+discovery and ID-token verification are delegated to a maintained library
+rather than hand-rolled. It never talks to a cluster and reaches the operator
 read API over fixed GET paths plus one composed run-detail path. The run explorer reads the
 read API's paginated run projection (`/v1/runs`, issue #825) and renders it
 server-side, with no client-side JavaScript, so filters and pagination are GET
@@ -3542,8 +3544,29 @@ raw `controllers.console` args, so an operator-supplied `--auth-mode=header`
 override can never drive the binary past the guards or the policy.
 Enforcement presumes a CNI that enforces NetworkPolicy, which the docs
 state; a hostNetwork proxy cannot be a peer and needs a companion ipBlock
-policy. Token mode renders no policy: it authenticates a token over the
-wire, not network position.
+policy. Token and oidc modes render no policy: they authenticate over the
+wire, not network position. OIDC mode (#1059) runs the authorization-code
+flow with PKCE, state, and nonce against a standard provider
+(`--auth-mode=oidc`, Authentik-compatible): discovery and ID-token
+verification — issuer, audience, signature, expiry — go through go-oidc,
+the nonce is checked against the pending authorization, and the verified
+subject becomes the session identity. Authentication alone is never
+authorization: an explicit subject allowlist or a group claim with allowed
+groups must be configured, and an identity outside every configured source
+gets the forbidden page, never a session. The flow reuses the signed
+session-cookie boundary, CSRF-verified sign-out, and the 12-hour session
+lifetime; pending authorizations are bounded, single-use, and expire in ten
+minutes, so replayed and stale states are refused, discovery and the code
+exchange run under bounded timeouts, and no failure falls back to token or
+header sign-in. The flow accepts no browser-controlled redirect target: the
+configured callback URL must name the console's fixed
+`/auth/oidc/callback` route. The console is read-only in oidc mode — the
+contribution form and the other POST surfaces stay unavailable — and the
+chart fails a render that pairs the contribution credential with oidc mode.
+The chart validates the oidc configuration at render time with the same
+fail-closed rules as the binary's startup, mounts the session key and the
+client secret into the console container only, and follows the effective
+mode from raw args like every other mode.
 
 The `Secure` cookie posture is configured, never inferred: every supported
 deployment terminates TLS at a proxy whose hop to the console listener is

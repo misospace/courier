@@ -527,9 +527,11 @@ operatorConsole:
   port: 8084
   auth:
     # -- Authentication mode: token (shared operator tokens exchanged for a
-    #    signed session cookie) or header (the upstream proxy's identity
-    #    header). The console must only be reachable from the trusted proxy
-    #    in header mode.
+    #    signed session cookie), header (the upstream proxy's identity
+    #    header), or oidc (a standard OIDC provider, authorization-code flow
+    #    with PKCE, exchanging the verified identity for the same signed
+    #    session cookie). The console must only be reachable from the trusted
+    #    proxy in header mode.
     mode: token
     # -- Name of a Secret in the release namespace whose "sessionKeySecretKey"
     #    entry holds the HMAC session-signing key. Required in token mode.
@@ -555,6 +557,42 @@ operatorConsole:
     #    plaintext the operator controls; the token flow is not meant to
     #    run over untrusted plaintext.
     cookieSecure: true
+    # -- OIDC provider configuration. Required in oidc mode; the chart fails
+    #    the render for an incomplete set, mirroring the binary's startup
+    #    rules. sessionKeySecret stays required: the flow reuses the signed
+    #    session-cookie boundary. The console keeps its contribution and
+    #    other POST surfaces unavailable in oidc mode.
+    oidc:
+      # -- The provider's issuer URL, an absolute http(s) URL without
+      #    userinfo, query, or fragment. The console discovers the
+      #    authorization, token, and key endpoints from it at startup.
+      issuer: ""
+      # -- The OAuth2 client id registered at the provider.
+      clientID: ""
+      # -- Name of a Secret in the release namespace whose
+      #    "clientSecretKey" entry holds the OAuth2 client secret. The chart
+      #    mounts it into the console container only.
+      clientSecret: ""
+      clientSecretKey: client-secret
+      # -- This deployment's external callback URL, registered at the
+      #    provider. Its path must be exactly /auth/oidc/callback, the
+      #    console's fixed callback route.
+      callbackURL: ""
+      # -- Subjects allowed to sign in. Authentication alone never grants
+      #    access: either this list, or groupClaim with allowedGroups, must
+      #    be set.
+      allowedSubjects: []
+      # -- ID-token claim name carrying groups (for example "groups"). When
+      #    set, allowedGroups must be non-empty and the claim's value must
+      #    intersect it.
+      groupClaim: ""
+      # -- Allowed group values for groupClaim.
+      allowedGroups: []
+      # -- Scopes requested at the provider; empty uses the binary default
+      #    (openid, profile, email). The set must include openid. A
+      #    provider-specific scope (Authentik's "groups") may be needed for
+      #    group-claim authorization.
+      scopes: []
   # -- Base URL of the operator read API; empty renders the
   #    backend-unavailable states and leaves the run explorer off.
   backendURL: ""

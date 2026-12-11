@@ -119,13 +119,15 @@ func parseFlags(args []string) (string, console.Config, error) {
 	var bind, authMode, sessionKeyFile, operatorTokensFile, trustedHeader, backendURL string
 	var contributeURL, contributeStatusURL, contributeTokenFile, contributeStatusTokenFile, readAPITokenFile string
 	var forgeBaseURL string
+	var oidcIssuer, oidcClientID, oidcClientSecretFile, oidcCallbackURL string
+	var oidcAllowedSubjects, oidcGroupClaim, oidcAllowedGroups, oidcScopes string
 	var backendTimeout, contributeTimeout time.Duration
 	var cookieSecure, loginRateLimit bool
 	var loginFailureLimit int
 	var loginFailureWindow time.Duration
 	var trustedProxy string
 	flags.StringVar(&bind, "bind", defaultBind, "listen address")
-	flags.StringVar(&authMode, "auth-mode", string(console.AuthModeToken), "authentication mode: token or header")
+	flags.StringVar(&authMode, "auth-mode", string(console.AuthModeToken), "authentication mode: token, header, or oidc")
 	flags.StringVar(&sessionKeyFile, "session-key-file", "", "file holding the HMAC session-signing key (required in token mode)")
 	flags.StringVar(&operatorTokensFile, "operator-tokens-file", "", "file holding newline-separated accepted operator tokens (required in token mode)")
 	flags.StringVar(&trustedHeader, "trusted-header", "", "trusted upstream identity header (required in header mode)")
@@ -143,6 +145,14 @@ func parseFlags(args []string) (string, console.Config, error) {
 	flags.IntVar(&loginFailureLimit, "login-rate-limit-attempts", console.DefaultLoginFailureLimit, "wrong token attempts one client may make per window before POST /login is refused; 1..1000")
 	flags.DurationVar(&loginFailureWindow, "login-rate-limit-window", console.DefaultLoginFailureWindow, "fixed window the failed-login count lives in; 1s..24h")
 	flags.StringVar(&trustedProxy, "trusted-proxy", "", "comma-separated CIDRs or bare IPs whose connections may carry X-Forwarded-For for the login throttle; list only proxies that strip a client-supplied header or append your real peer; ignored in header mode")
+	flags.StringVar(&oidcIssuer, "oidc-issuer", "", "OIDC issuer URL (required in oidc mode)")
+	flags.StringVar(&oidcClientID, "oidc-client-id", "", "OAuth2 client id registered at the OIDC provider (required in oidc mode)")
+	flags.StringVar(&oidcClientSecretFile, "oidc-client-secret-file", "", "file holding the OIDC client secret (required in oidc mode)")
+	flags.StringVar(&oidcCallbackURL, "oidc-callback-url", "", "this deployment's external OIDC callback URL, registered at the provider; its path must be /auth/oidc/callback (required in oidc mode)")
+	flags.StringVar(&oidcAllowedSubjects, "oidc-allowed-subjects", "", "comma-separated OIDC subjects allowed to sign in")
+	flags.StringVar(&oidcGroupClaim, "oidc-group-claim", "", "ID-token claim name carrying groups; requires --oidc-allowed-groups")
+	flags.StringVar(&oidcAllowedGroups, "oidc-allowed-groups", "", "comma-separated allowed group values; required with --oidc-group-claim")
+	flags.StringVar(&oidcScopes, "oidc-scopes", "openid,profile,email", "comma-separated OIDC scopes; the set must include openid")
 	if err := flags.Parse(args); err != nil {
 		return "", console.Config{}, err
 	}
@@ -200,8 +210,50 @@ func parseFlags(args []string) (string, console.Config, error) {
 		if trustedHeader == "" {
 			return "", console.Config{}, errors.New("courier-console header mode requires --trusted-header")
 		}
+	case console.AuthModeOIDC:
+		if sessionKeyFile == "" {
+			return "", console.Config{}, errors.New("courier-console oidc mode requires --session-key-file")
+		}
+		if oidcIssuer == "" || oidcClientID == "" || oidcClientSecretFile == "" || oidcCallbackURL == "" {
+			return "", console.Config{}, errors.New("courier-console oidc mode requires --oidc-issuer, --oidc-client-id, --oidc-client-secret-file, and --oidc-callback-url")
+		}
+		allowedSubjects, err := parseOIDCStringList("--oidc-allowed-subjects", oidcAllowedSubjects)
+		if err != nil {
+			return "", console.Config{}, err
+		}
+		allowedGroups, err := parseOIDCStringList("--oidc-allowed-groups", oidcAllowedGroups)
+		if err != nil {
+			return "", console.Config{}, err
+		}
+		scopes, err := parseOIDCStringList("--oidc-scopes", oidcScopes)
+		if err != nil {
+			return "", console.Config{}, err
+		}
+		if oidcGroupClaim != "" && len(allowedGroups) == 0 {
+			return "", console.Config{}, errors.New("courier-console --oidc-group-claim requires --oidc-allowed-groups")
+		}
+		if len(allowedSubjects) == 0 && oidcGroupClaim == "" {
+			return "", console.Config{}, errors.New("courier-console oidc mode requires an authorization source: --oidc-allowed-subjects, or --oidc-group-claim with --oidc-allowed-groups")
+		}
+		sessionKey, err := readTrimmedFile(sessionKeyFile)
+		if err != nil {
+			return "", console.Config{}, err
+		}
+		clientSecret, err := readTrimmedFile(oidcClientSecretFile)
+		if err != nil {
+			return "", console.Config{}, err
+		}
+		cfg.SessionKey = sessionKey
+		cfg.OIDCIssuerURL = oidcIssuer
+		cfg.OIDCClientID = oidcClientID
+		cfg.OIDCClientSecret = clientSecret
+		cfg.OIDCRedirectURL = oidcCallbackURL
+		cfg.OIDCAllowedSubjects = allowedSubjects
+		cfg.OIDCGroupClaim = oidcGroupClaim
+		cfg.OIDCAllowedGroups = allowedGroups
+		cfg.OIDCScopes = scopes
 	default:
-		return "", console.Config{}, fmt.Errorf("courier-console: unknown --auth-mode %q (want token or header)", authMode)
+		return "", console.Config{}, fmt.Errorf("courier-console: unknown --auth-mode %q (want token, header, or oidc)", authMode)
 	}
 	if readAPITokenFile != "" {
 		token, err := readTrimmedFile(readAPITokenFile)
@@ -221,6 +273,25 @@ func parseFlags(args []string) (string, console.Config, error) {
 		cfg.ContributeStatusToken = token
 	}
 	return bind, cfg, nil
+}
+
+// parseOIDCStringList splits a comma-separated flag value, trimming spaces
+// around entries. An entry that is empty after trimming is fatal: the lists
+// are allowlists, and a silent drop would widen or narrow them without the
+// operator saying so.
+func parseOIDCStringList(flagName, list string) ([]string, error) {
+	if list == "" {
+		return nil, nil
+	}
+	var entries []string
+	for _, entry := range strings.Split(list, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			return nil, fmt.Errorf("courier-console: %s carries an empty entry", flagName)
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
 }
 
 // parseTrustedProxies parses the comma-separated CIDR-or-IP list for the
