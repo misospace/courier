@@ -8,6 +8,10 @@
 # them on the runner, where the Go build cache persists between runs).
 ARG BINARIES=builder
 
+# Shared pins: the toolchain stage bakes these binaries, the coordinator stage ships their license texts.
+ARG CONTROLLER_TOOLS_VERSION=v0.16.5
+ARG HELM_VERSION=v3.18.6
+
 # Build the manager and executor binaries.
 FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS source-tree
 ARG TARGETOS
@@ -55,8 +59,8 @@ COPY dist/ /workspace/
 FROM binaries-${BINARIES} AS binaries
 
 FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS toolchain
-ARG CONTROLLER_TOOLS_VERSION=v0.16.5
-ARG HELM_VERSION=v3.18.6
+ARG CONTROLLER_TOOLS_VERSION
+ARG HELM_VERSION
 
 RUN --mount=type=cache,target=/go/pkg/mod \
 	--mount=type=cache,target=/root/.cache/go-build \
@@ -82,6 +86,8 @@ ARG OPENCODE_VERSION=1.18.31
 # build time only, never at runtime. linux-x64 matches the amd64-only image
 # builds.
 ARG MISE_VERSION=v2026.10.17
+ARG CONTROLLER_TOOLS_VERSION
+ARG HELM_VERSION
 
 RUN set -eux; \
 	apt-get update && \
@@ -116,6 +122,12 @@ RUN set -eux; \
 	wget -qO /usr/share/doc/courier/third-party/mise/LICENSE "https://raw.githubusercontent.com/jdx/mise/${MISE_VERSION}/LICENSE" && \
 	test -s /usr/share/doc/courier/third-party/mise/LICENSE && \
 	rm /tmp/mise && \
+	install -d /usr/share/doc/courier/third-party/controller-gen && \
+	wget -qO /usr/share/doc/courier/third-party/controller-gen/LICENSE "https://raw.githubusercontent.com/kubernetes-sigs/controller-tools/${CONTROLLER_TOOLS_VERSION}/LICENSE" && \
+	test -s /usr/share/doc/courier/third-party/controller-gen/LICENSE && \
+	install -d /usr/share/doc/courier/third-party/helm && \
+	wget -qO /usr/share/doc/courier/third-party/helm/LICENSE "https://raw.githubusercontent.com/helm/helm/${HELM_VERSION}/LICENSE" && \
+	test -s /usr/share/doc/courier/third-party/helm/LICENSE && \
 	apt-get purge -y --auto-remove \
 		build-essential \
 		libssl-dev \

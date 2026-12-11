@@ -505,6 +505,23 @@ class AuditTests(unittest.TestCase):
         violations = inv.audit_image(document)
         self.assertTrue(any("mise/LICENSE" in problem for problem, _ in violations))
 
+    def test_missing_controller_gen_license_fails(self):
+        for target in ("coordinator", "coordinator-go"):
+            document = image_document(target)
+            document["notices"] = [n for n in document["notices"] if not n["path"].endswith("controller-gen/LICENSE")]
+            violations = inv.audit_image(document)
+            self.assertTrue(
+                any("controller-gen/LICENSE" in problem for problem, _ in violations),
+                target,
+            )
+
+    def test_missing_helm_license_fails(self):
+        for target in ("coordinator", "coordinator-go"):
+            document = image_document(target)
+            document["notices"] = [n for n in document["notices"] if not n["path"].endswith("helm/LICENSE")]
+            violations = inv.audit_image(document)
+            self.assertTrue(any("helm/LICENSE" in problem for problem, _ in violations), target)
+
     def test_empty_notice_file_fails(self):
         document = image_document("manager")
         for notice in document["notices"]:
@@ -716,6 +733,8 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         "usr/share/doc/courier/third-party/go/modules/example.com/mod/LICENSE": "dep",
         "usr/share/doc/courier/third-party/mise/LICENSE": "mise",
         "usr/share/doc/courier/third-party/opencode/LICENSE": "opencode",
+        "usr/share/doc/courier/third-party/controller-gen/LICENSE": "controller-gen",
+        "usr/share/doc/courier/third-party/helm/LICENSE": "helm",
         "usr/share/doc/courier/third-party/git/COPYING": "git",
         "usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz": "tarball",
     }
