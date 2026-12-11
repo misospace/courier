@@ -60,9 +60,14 @@ ARG HELM_VERSION=v3.18.6
 
 RUN --mount=type=cache,target=/go/pkg/mod \
 	--mount=type=cache,target=/root/.cache/go-build \
-	mkdir -p /out && \
+	mkdir -p /out/notices/controller-gen /out/notices/helm && \
 	GOBIN=/out go install sigs.k8s.io/controller-tools/cmd/controller-gen@${CONTROLLER_TOOLS_VERSION} && \
-	GOBIN=/out go install helm.sh/helm/v3/cmd/helm@${HELM_VERSION}
+	GOBIN=/out go install helm.sh/helm/v3/cmd/helm@${HELM_VERSION} && \
+	controller_license="$(find "$(go env GOMODCACHE)/sigs.k8s.io/controller-tools@${CONTROLLER_TOOLS_VERSION}" -maxdepth 1 -iname 'LICENSE*' -print -quit)" && \
+	helm_license="$(find "$(go env GOMODCACHE)/helm.sh/helm/v3@${HELM_VERSION}" -maxdepth 1 -iname 'LICENSE*' -print -quit)" && \
+	test -n "$controller_license" && test -n "$helm_license" && \
+	install -m 0644 "$controller_license" /out/notices/controller-gen/LICENSE && \
+	install -m 0644 "$helm_license" /out/notices/helm/LICENSE
 
 # Coordinator image: the bootstrap OpenCode runtime. The executor contract
 # (BOOTSTRAP.md) requires courier-executor, git, ssh (the remote-read
@@ -157,6 +162,8 @@ RUN apt-get update && \
 COPY --from=toolchain /usr/local/go /usr/local/go
 COPY --from=toolchain /out/controller-gen /usr/local/bin/controller-gen
 COPY --from=toolchain /out/helm /usr/local/bin/helm
+COPY --from=toolchain /out/notices/controller-gen /usr/share/doc/courier/third-party/controller-gen
+COPY --from=toolchain /out/notices/helm /usr/share/doc/courier/third-party/helm
 
 ENV PATH=/usr/local/go/bin:${PATH} \
 	CONTROLLER_GEN=/usr/local/bin/controller-gen \

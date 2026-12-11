@@ -241,8 +241,11 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           bash hack/verify-image-licenses.sh "$MANAGER_IMAGE:$VERSION" manager
-          for image in "$COORDINATOR_IMAGE" "$TOOLCHAIN_IMAGE" "$HARNESS_IMAGE" "$HARNESS_GO_IMAGE"; do
+          for image in "$COORDINATOR_IMAGE" "$HARNESS_IMAGE"; do
             bash hack/verify-image-licenses.sh "$image:$VERSION" toolchain
+          done
+          for image in "$TOOLCHAIN_IMAGE" "$HARNESS_GO_IMAGE"; do
+            bash hack/verify-image-licenses.sh "$image:$VERSION" go
           done
 
       - name: Validate manager image

@@ -7,6 +7,10 @@ cover.out
 # Go
 vendor/
 
+# Python bytecode from the hack/ tooling
+__pycache__/
+*.pyc
+
 # Editor / OS
 .DS_Store
 .idea/
