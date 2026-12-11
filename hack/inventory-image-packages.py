@@ -1,0 +1,1029 @@
+#!/usr/bin/env python3
+"""Build the per-digest redistribution inventory for the Courier images.
+
+Usage:
+  inventory-image-packages.py extract --target NAME --ref IMAGE [--out FILE]
+  inventory-image-packages.py merge --in DIR [--require NAME,...] [--snapshot TS] [--repo DIR] [--out FILE]
+
+extract inspects one locally built image (docker create + docker cp, the same
+mechanism hack/verify-image-licenses.sh uses) and writes one JSON document of
+extracted facts: the dpkg package database, the npm global tree, Courier's
+notice tree, the baked toolchain (Go VERSION, .tool-pins, envtest assets,
+mise installs), and sha256 digests of every binary under /usr/local/bin. It
+runs where the image exists, so CI runs it inside each image job.
+
+merge combines the per-image documents into the per-digest inventory: it
+deduplicates packages across images, maps Debian binary versions to source
+package versions through snapshot.debian.org, records the repository-declared
+build pins for the baked tools (mise, envtest, controller-gen, Helm, the
+custom Git build, OpenCode), and audits the extracted notice trees against the
+image contract. Mapping is best-effort and recorded: a package whose source
+cannot be resolved stays in the inventory with its status and reason. Missing
+contract notice materials are audit failures and exit non-zero with the
+component and the required action.
+
+Debian source mapping resolves a binary (name, version) against, in order:
+  1. the suite binary Packages index at the requested snapshot (main, then
+     <suite>-security from the debian-security archive), whose Source field is
+     the authoritative binary-to-source-name map;
+  2. the snapshot.debian.org per-package version history
+     (https://snapshot.debian.org/mr/package/<name>/), which matches the exact
+     source version or a binNMU derivation (binary version = source version +
+     "+suffix").
+The snapshot timestamp defaults to the current UTC day and is recorded in the
+output so a reader can re-resolve every mapping.
+
+The inventory is an input to redistribution review and to the third-party
+source manifest assembled by hack/package-third-party-source.py; it does not
+replace hack/verify-image-licenses.sh, which stays the enforcement gate for
+the notice contract.
+"""
+
+import argparse
+import hashlib
+import json
+import lzma
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SCHEMA_IMAGE = "courier-image-inventory/v1"
+SCHEMA_SET = "courier-image-inventory-set/v1"
+SNAPSHOT_ARCHIVE_BASE = "https://snapshot.debian.org/archive"
+SNAPSHOT_MR_BASE = "https://snapshot.debian.org/mr"
+USER_AGENT = "courier-image-inventory/1"
+FETCH_TIMEOUT = 60
+LICENSE_MEMBER_MAX_BYTES = 1 << 20
+TIMESTAMP_RE = re.compile(r"^\d{8}T\d{6}Z$")
+SUITE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+PACKAGE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MR_HEADER_RE = re.compile(r"^\[(\d+)\]\{version:string\}$")
+GIT_TARBALL_RE = re.compile(r"^git-v[0-9][^/]*\.tar\.gz$")
+
+# The five Dockerfile targets and the notice contract each one carries. The
+# table mirrors the Dockerfile stages; verify-image-licenses.sh remains the
+# enforcement gate, and this audit records the same contract per digest.
+KINDS = {
+    "manager": "manager",
+    "coordinator": "coordinator",
+    "harness": "coordinator",
+    "coordinator-go": "go",
+    "harness-go": "go",
+}
+DOC_CONTRACT = {
+    "manager": [
+        "LICENSE",
+        "NOTICE",
+        "LICENSES/Apache-2.0.txt",
+        "third-party/go/go/LICENSE",
+        "third-party/go/go/PATENTS",
+    ],
+    "coordinator": [
+        "LICENSE",
+        "NOTICE",
+        "LICENSES/Apache-2.0.txt",
+        "third-party/go/go/LICENSE",
+        "third-party/go/go/PATENTS",
+        "third-party/mise/LICENSE",
+        "third-party/opencode/LICENSE",
+        "third-party/git/COPYING",
+    ],
+    "go": [
+        "LICENSE",
+        "NOTICE",
+        "LICENSES/Apache-2.0.txt",
+        "third-party/go/go/LICENSE",
+        "third-party/go/go/PATENTS",
+        "third-party/mise/LICENSE",
+        "third-party/opencode/LICENSE",
+        "third-party/git/COPYING",
+    ],
+}
+# Extra go-kind contract items checked outside the doc tree.
+ENVTEST_BINARIES = ("etcd", "kube-apiserver", "kubectl")
+TOOL_PIN_NAMES = ("controller-gen", "setup-envtest")
+LICENSE_FILE_RE = re.compile(r"^(license|licence|copying|notice|copyright|patents)([^/]*)$", re.IGNORECASE)
+
+
+class Failure(Exception):
+    pass
+
+
+def fail(target, problem, action):
+    raise Failure(f"{target}: {problem}; {action}")
+
+
+def require(condition, target, problem, action):
+    if not condition:
+        fail(target, problem, action)
+
+
+def sha256_file(path):
+    hasher = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(1 << 16)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def walk_files(root):
+    """Sorted (relative path, sha256, size) for every regular file under root."""
+    entries = []
+    for current, dirs, names in os.walk(root):
+        dirs.sort()
+        for name in sorted(names):
+            path = os.path.join(current, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            rel = os.path.relpath(path, root)
+            entries.append(
+                {
+                    "path": rel,
+                    "sha256": sha256_file(path),
+                    "size": os.path.getsize(path),
+                }
+            )
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+
+
+def parse_dpkg_status(text):
+    """Installed packages from a /var/lib/dpkg/status document."""
+    packages = []
+    stanza = {}
+    for line in text.splitlines() + [""]:
+        if not line:
+            status = stanza.get("Status", "")
+            if stanza.get("Package") and status.split()[:3] == ["install", "ok", "installed"]:
+                packages.append(
+                    {
+                        "name": stanza["Package"],
+                        "version": stanza.get("Version", ""),
+                        "architecture": stanza.get("Architecture", ""),
+                    }
+                )
+            stanza = {}
+            continue
+        if line.startswith((" ", "\t")):
+            continue
+        if ":" in line:
+            key, _, value = line.partition(":")
+            stanza[key.strip()] = value.strip()
+    return packages
+
+
+def parse_os_release(text):
+    fields = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        fields[key.strip()] = value.strip().strip('"')
+    return fields
+
+
+def parse_packages_index(text):
+    """Binary package stanzas from a dists Packages index."""
+    stanzas = []
+    stanza = {}
+    for line in text.splitlines() + [""]:
+        if not line:
+            if stanza.get("Package"):
+                stanzas.append(stanza)
+            stanza = {}
+            continue
+        if line.startswith((" ", "\t")):
+            continue
+        if ":" in line:
+            key, _, value = line.partition(":")
+            stanza[key.strip()] = value.strip()
+    return stanzas
+
+
+def parse_mr_result(payload):
+    """Version list from a snapshot.debian.org /mr/ response.
+
+    The service encodes small results as a JSON array of {"version": ...}
+    objects and large ones as a compact "[N]{version:string}" string with N
+    newline-separated versions.
+    """
+    try:
+        document = json.loads(payload)
+    except (ValueError, UnicodeError) as exc:
+        raise Failure(f"snapshot response is not JSON: {exc}", "check the endpoint and retry")
+    if not isinstance(document, dict):
+        raise Failure("snapshot response is not a JSON object", "check the endpoint")
+    result = document.get("result")
+    if isinstance(result, list):
+        versions = []
+        for entry in result:
+            if not isinstance(entry, dict) or not isinstance(entry.get("version"), str):
+                raise Failure("snapshot result entry has no version string", "check the endpoint")
+            versions.append(entry["version"])
+        return versions
+    if isinstance(result, str):
+        lines = result.split("\n")
+        header = MR_HEADER_RE.match(lines[0]) if lines else None
+        if not header:
+            raise Failure("unrecognized compact snapshot result format", "check the endpoint")
+        count = int(header.group(1))
+        body = lines[1 : 1 + count]
+        if len(body) != count or any(not line for line in body):
+            raise Failure("compact snapshot result does not carry its declared count", "check the endpoint")
+        return body
+    raise Failure("snapshot result is neither a list nor a compact string", "check the endpoint")
+
+
+def strip_epoch(version):
+    if ":" in version:
+        epoch, _, rest = version.partition(":")
+        if epoch.isdigit():
+            return rest
+    return version
+
+
+def match_source_version(version, candidates):
+    """Map a binary version onto a source version from the same package.
+
+    Returns (source_version, how) for the exact match, the longest binNMU
+    derivation (binary = source + "+suffix"), or an epoch-stripped retry of
+    either; None when nothing matches.
+    """
+    for candidate in candidates:
+        if candidate == version:
+            return candidate, "exact"
+    best = None
+    for candidate in candidates:
+        if version.startswith(candidate + "+") and (best is None or len(candidate) > len(best)):
+            best = candidate
+    if best is not None:
+        return best, "binnmu"
+    stripped = strip_epoch(version)
+    if stripped != version:
+        for candidate in candidates:
+            if candidate == stripped:
+                return candidate, "epoch-exact"
+        best = None
+        for candidate in candidates:
+            if stripped.startswith(candidate + "+") and (best is None or len(candidate) > len(best)):
+                best = candidate
+        if best is not None:
+            return best, "epoch-binnmu"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# snapshot.debian.org resolver
+# ---------------------------------------------------------------------------
+
+
+class SnapshotResolver:
+    def __init__(self, fetch, timestamp):
+        # fetch(url) -> bytes; injected so tests run without network access.
+        self.fetch = fetch
+        self.timestamp = timestamp
+        self._index_cache = {}
+        self._mr_cache = {}
+
+    def archive_base(self):
+        return f"{SNAPSHOT_ARCHIVE_BASE}/debian/{self.timestamp}"
+
+    def index_url(self, suite, arch, security):
+        if security:
+            return (
+                f"{SNAPSHOT_ARCHIVE_BASE}/debian-security/{self.timestamp}"
+                f"/dists/{suite}-security/main/binary-{arch}/Packages.xz"
+            )
+        return f"{self.archive_base()}/dists/{suite}/main/binary-{arch}/Packages.xz"
+
+    def index_for(self, suite, arch):
+        """name -> list of stanzas, from the main and security indexes."""
+        key = (suite, arch)
+        if key in self._index_cache:
+            return self._index_cache[key]
+        by_name = {}
+        sources = {}
+        for security in (False, True):
+            url = self.index_url(suite, arch, security)
+            try:
+                raw = self.fetch(url)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    continue
+                raise Failure(f"cannot download {url}: HTTP {exc.code}", "check the snapshot timestamp and suite")
+            except OSError as exc:
+                raise Failure(f"cannot download {url}: {exc}", "check snapshot.debian.org reachability")
+            try:
+                text = lzma.decompress(raw).decode("utf-8", "strict")
+            except (ValueError, lzma.LZMAError, UnicodeError) as exc:
+                raise Failure(f"{url} is not a valid xz-compressed index: {exc}", "check the snapshot timestamp")
+            for stanza in parse_packages_index(text):
+                name = stanza.get("Package")
+                if not name:
+                    continue
+                by_name.setdefault(name, []).append(stanza)
+                sources[name] = url
+        self._index_cache[key] = (by_name, sources)
+        return self._index_cache[key]
+
+    def mr_url(self, name):
+        return f"{SNAPSHOT_MR_BASE}/package/{urllib.parse.quote(name)}/"
+
+    def mr_versions(self, name):
+        """Source-version history for a package name; None when unknown (404)."""
+        if name in self._mr_cache:
+            return self._mr_cache[name]
+        url = self.mr_url(name)
+        try:
+            payload = self.fetch(url).decode("utf-8", "strict")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                self._mr_cache[name] = None
+                return None
+            raise Failure(f"cannot download {url}: HTTP {exc.code}", "check the endpoint")
+        except OSError as exc:
+            raise Failure(f"cannot download {url}: {exc}", "check snapshot.debian.org reachability")
+        except UnicodeError as exc:
+            raise Failure(f"{url} is not valid UTF-8: {exc}", "check the endpoint")
+        versions = parse_mr_result(payload)
+        self._mr_cache[name] = versions
+        return versions
+
+    def map_package(self, suite, arch, name, version):
+        """Resolve one binary package to its source package, recording status."""
+        base = {"name": name, "version": version}
+        stanzas = []
+        index_url = None
+        if suite and SUITE_RE.match(suite) and PACKAGE_NAME_RE.match(name):
+            try:
+                by_name, sources = self.index_for(suite, arch)
+            except Failure as exc:
+                return {
+                    **base,
+                    "status": "unresolved",
+                    "source": None,
+                    "reason": f"index unavailable: {exc}",
+                }
+            stanzas = by_name.get(name, [])
+            index_url = sources.get(name)
+            exact = [stanza for stanza in stanzas if stanza.get("Version") == version]
+            if exact:
+                source_name = exact[0].get("Source") or name
+                return {
+                    **base,
+                    "status": "mapped",
+                    "source": {"name": source_name, "version": version},
+                    "how": "index-exact",
+                    "reference": {"index": index_url},
+                }
+        candidate_name = name
+        if stanzas:
+            candidate_name = stanzas[0].get("Source") or name
+        try:
+            history = self.mr_versions(candidate_name)
+        except Failure as exc:
+            return {
+                **base,
+                "status": "unresolved",
+                "source": None,
+                "reason": f"version history unavailable: {exc}",
+            }
+        if history:
+            match = match_source_version(version, history)
+            if match:
+                source_version, how = match
+                return {
+                    **base,
+                    "status": "mapped",
+                    "source": {"name": candidate_name, "version": source_version},
+                    "how": how if not stanzas else f"{how}-history",
+                    "reference": {
+                        "mr": self.mr_url(candidate_name),
+                        "source_page": f"https://snapshot.debian.org/package/{urllib.parse.quote(candidate_name)}/{urllib.parse.quote(source_version)}/",
+                    },
+                }
+        if stanzas:
+            return {
+                **base,
+                "status": "source-name-only",
+                "source": {"name": candidate_name, "version": None},
+                "reason": "source name resolved from the suite index but no matching source version",
+                "reference": {"index": index_url} if index_url else None,
+            }
+        return {
+            **base,
+            "status": "unresolved",
+            "source": None,
+            "reason": "package absent from the suite index and version history; the source name may differ from the binary name",
+        }
+
+
+# ---------------------------------------------------------------------------
+# Extraction (docker create + docker cp)
+# ---------------------------------------------------------------------------
+
+
+def run_cmd(args, target):
+    proc = subprocess.run(args, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        fail(target, f"`{' '.join(args)}` failed: {detail}", "check docker availability and the image reference")
+    return proc.stdout
+
+
+def docker_extract(target, ref, work):
+    """One image document of extracted facts; docker is required."""
+    if shutil.which("docker") is None:
+        fail(target, "docker is not on PATH", "run extract where the image is built (CI image jobs)")
+    inspect_out = run_cmd(["docker", "image", "inspect", "--format", "{{json .}}", ref], target)
+    try:
+        inspected = json.loads(inspect_out)
+    except ValueError as exc:
+        fail(target, f"docker image inspect returned invalid JSON: {exc}", "check the image reference")
+    require(isinstance(inspected, list) and len(inspected) == 1, target, "docker image inspect returned an unexpected shape", "check the image reference")
+    info = inspected[0]
+    config = info.get("Config") or {}
+    document = {
+        "schema": SCHEMA_IMAGE,
+        "target": target,
+        "image": {
+            "ref": ref,
+            "id": info.get("Id"),
+            "repo_digests": info.get("RepoDigests") or [],
+            "labels": config.get("Labels") or {},
+            "os": info.get("Os"),
+            "architecture": info.get("Architecture"),
+        },
+    }
+
+    container = run_cmd(["docker", "create", ref], target).strip()
+
+    def cleanup():
+        subprocess.run(["docker", "rm", container], capture_output=True, text=True)
+
+    def cp(src, dest, want_dir):
+        """Copy one container path into work. Directories copy their contents
+        (the `/.` form hack/verify-image-licenses.sh uses); files land at dest.
+        Returns False when the container path does not exist."""
+        path = src.rstrip("/") + "/." if want_dir else src
+        if want_dir:
+            os.makedirs(dest, exist_ok=True)
+        proc = subprocess.run(["docker", "cp", f"{container}:{path}", dest], capture_output=True, text=True)
+        if proc.returncode != 0:
+            stderr = (proc.stderr or "").lower()
+            if "no such" in stderr or "not found" in stderr:
+                return False
+            fail(target, f"docker cp {src} failed: {(proc.stderr or '').strip()}", "check the image")
+        return True
+
+    try:
+        status_path = os.path.join(work, "dpkg-status")
+        if cp("/var/lib/dpkg/status", status_path, False):
+            with open(status_path, encoding="utf-8", errors="replace") as handle:
+                packages = parse_dpkg_status(handle.read())
+            document["debian"] = {"present": True, "packages": packages}
+        else:
+            document["debian"] = {"present": False, "packages": []}
+
+        os_release = {}
+        os_release_path = os.path.join(work, "os-release")
+        if cp("/etc/os-release", os_release_path, False):
+            with open(os_release_path, encoding="utf-8", errors="replace") as handle:
+                os_release = parse_os_release(handle.read())
+        document["os_release"] = os_release
+        suite = os_release.get("VERSION_CODENAME") or os_release.get("VERSION_ID") or None
+        if document["debian"]["present"]:
+            document["debian"]["suite"] = suite
+
+        npm_root = os.path.join(work, "node_modules")
+        if cp("/usr/local/lib/node_modules", npm_root, True):
+            document["npm"] = {"present": True, "packages": parse_npm_root(npm_root)}
+        else:
+            document["npm"] = {"present": False, "packages": []}
+
+        doc_root = os.path.join(work, "doc")
+        if cp("/usr/share/doc/courier", doc_root, True):
+            document["notices"] = [
+                {
+                    "path": "/usr/share/doc/courier/" + entry["path"],
+                    "sha256": entry["sha256"],
+                    "size": entry["size"],
+                }
+                for entry in walk_files(doc_root)
+            ]
+        else:
+            document["notices"] = []
+
+        toolchain = {"go_version": None, "tool_pins": {}, "envtest": [], "mise_installs": [], "repo_binaries": []}
+        go_version_path = os.path.join(work, "go-VERSION")
+        if cp("/usr/local/go/VERSION", go_version_path, False):
+            with open(go_version_path, encoding="utf-8", errors="replace") as handle:
+                toolchain["go_version"] = handle.read().strip()
+        tools_root = os.path.join(work, "courier", "tools")
+        if cp("/usr/local/share/courier/tools", tools_root, True):
+            pins_path = os.path.join(tools_root, ".tool-pins")
+            if os.path.isfile(pins_path):
+                with open(pins_path, encoding="utf-8", errors="replace") as handle:
+                    toolchain["tool_pins"] = parse_tool_pins(handle.read())
+            toolchain["repo_binaries"] = walk_files(os.path.join(tools_root, "bin"))
+        envtest_root = os.path.join(work, "courier", "envtest-store")
+        if cp("/usr/local/share/courier/envtest-store", envtest_root, True):
+            toolchain["envtest"] = collect_envtest(envtest_root)
+        mise_root = os.path.join(work, "courier", "mise-data", "installs")
+        if cp("/usr/local/share/courier/mise-data/installs", mise_root, True):
+            installs = []
+            for current, dirs, _names in os.walk(mise_root):
+                for name in dirs:
+                    rel = os.path.relpath(os.path.join(current, name), mise_root)
+                    if rel.count(os.sep) <= 1:
+                        installs.append(rel.replace(os.sep, "/"))
+            toolchain["mise_installs"] = sorted(installs)
+        document["toolchain"] = toolchain
+
+        bin_root = os.path.join(work, "usr-local-bin")
+        if cp("/usr/local/bin", bin_root, True):
+            document["binaries"] = walk_files(bin_root)
+        else:
+            document["binaries"] = []
+        manager_path = os.path.join(work, "manager")
+        if cp("/manager", manager_path, False) and os.path.isfile(manager_path):
+            document["binaries"].append(
+                {
+                    "path": "/manager",
+                    "sha256": sha256_file(manager_path),
+                    "size": os.path.getsize(manager_path),
+                }
+            )
+        document["binaries"].sort(key=lambda entry: entry["path"])
+    finally:
+        cleanup()
+    return document
+
+
+def parse_tool_pins(text):
+    pins = {}
+    for line in text.splitlines():
+        name, _, version = line.partition(" ")
+        if name.strip() and version.strip():
+            pins[name.strip()] = version.strip()
+    return pins
+
+
+def parse_npm_root(root):
+    """Top-level (and @scope-nested) global packages with license texts."""
+    packages = []
+    if not os.path.isdir(root):
+        return packages
+    for entry in sorted(os.listdir(root)):
+        path = os.path.join(root, entry)
+        if entry.startswith("@"):
+            if not os.path.isdir(path):
+                continue
+            for nested in sorted(os.listdir(path)):
+                nested_path = os.path.join(path, nested)
+                if os.path.isdir(nested_path):
+                    packages.append(npm_package(f"{entry}/{nested}", nested_path, root))
+        elif os.path.isdir(path):
+            packages.append(npm_package(entry, path, root))
+    return [package for package in packages if package is not None]
+
+
+def npm_package(name, path, root):
+    manifest_path = os.path.join(path, "package.json")
+    if not os.path.isfile(manifest_path):
+        return None
+    try:
+        with open(manifest_path, encoding="utf-8", errors="replace") as handle:
+            manifest = json.load(handle)
+    except (ValueError, UnicodeError):
+        manifest = {}
+    license_files = []
+    for current, dirs, names in os.walk(path):
+        dirs.sort()
+        for file_name in sorted(names):
+            if not LICENSE_FILE_RE.match(file_name):
+                continue
+            file_path = os.path.join(current, file_name)
+            if os.path.islink(file_path) or not os.path.isfile(file_path):
+                continue
+            size = os.path.getsize(file_path)
+            if size == 0 or size > LICENSE_MEMBER_MAX_BYTES:
+                continue
+            license_files.append(
+                {
+                    "path": os.path.relpath(file_path, root),
+                    "sha256": sha256_file(file_path),
+                    "size": size,
+                }
+            )
+    return {
+        "name": manifest.get("name", name),
+        "version": manifest.get("version"),
+        "license": manifest.get("license"),
+        "license_files": license_files,
+    }
+
+
+def collect_envtest(root):
+    """envtest asset sets as baked: k8s/<version>/<platform>/ binaries."""
+    sets = []
+    k8s_root = os.path.join(root, "k8s")
+    if not os.path.isdir(k8s_root):
+        return sets
+    for version in sorted(os.listdir(k8s_root)):
+        version_dir = os.path.join(k8s_root, version)
+        if not os.path.isdir(version_dir):
+            continue
+        for platform in sorted(os.listdir(version_dir)):
+            platform_dir = os.path.join(version_dir, platform)
+            if not os.path.isdir(platform_dir):
+                continue
+            binaries = []
+            for current, dirs, names in os.walk(platform_dir):
+                dirs.sort()
+                for file_name in sorted(names):
+                    file_path = os.path.join(current, file_name)
+                    if os.path.islink(file_path) or not os.path.isfile(file_path):
+                        continue
+                    binaries.append(
+                        {
+                            "name": file_name,
+                            "path": os.path.relpath(file_path, platform_dir),
+                            "sha256": sha256_file(file_path),
+                            "size": os.path.getsize(file_path),
+                        }
+                    )
+            sets.append({"k8s_version": version, "platform": platform, "binaries": binaries})
+    return sets
+
+
+# ---------------------------------------------------------------------------
+# Repository-declared build pins
+# ---------------------------------------------------------------------------
+
+
+def declared_pins(repo):
+    """The repository pins that declare what the images bake, for provenance."""
+    pins = {"dockerfile": {}, "makefile": {}, "mise": {}}
+    dockerfile = os.path.join(repo, "Dockerfile")
+    if os.path.isfile(dockerfile):
+        with open(dockerfile, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                match = re.match(r"^ARG (MISE_VERSION|OPENCODE_VERSION|CONTROLLER_TOOLS_VERSION|HELM_VERSION)=(.+)$", line.strip())
+                if match:
+                    pins["dockerfile"][match.group(1)] = match.group(2)
+    makefile = os.path.join(repo, "Makefile")
+    if os.path.isfile(makefile):
+        with open(makefile, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                match = re.match(r"^(MISE_VERSION|OPENCODE_VERSION|CONTROLLER_TOOLS_VERSION|ENVTEST_VERSION|ENVTEST_K8S_VERSION) \?= (.+)$", line.strip())
+                if match:
+                    pins["makefile"][match.group(1)] = match.group(2)
+    mise_config = os.path.join(repo, ".mise", "config.toml")
+    if os.path.isfile(mise_config):
+        with open(mise_config, encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+        tools = {}
+        in_tools = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped == "[tools]":
+                in_tools = True
+                continue
+            if in_tools:
+                if stripped.startswith("["):
+                    in_tools = False
+                    continue
+                name, _, value = stripped.partition("=")
+                if name.strip() and value.strip():
+                    tools[name.strip()] = value.strip().strip('"')
+        pins["mise"]["tools"] = tools
+    return pins
+
+
+# ---------------------------------------------------------------------------
+# Audit
+# ---------------------------------------------------------------------------
+
+
+def audit_image(document):
+    """Contract violations for one image document, as (problem, action) rows."""
+    target = document.get("target", "<unknown>")
+    kind = KINDS.get(target)
+    if kind is None:
+        return [(f"unknown target {target!r}", "pass a target name from the Dockerfile stages: " + ", ".join(sorted(KINDS)))]
+    notices = {entry["path"]: entry for entry in document.get("notices", [])}
+    violations = []
+    for relative in DOC_CONTRACT[kind]:
+        path = f"/usr/share/doc/courier/{relative}"
+        entry = notices.get(path)
+        if entry is None or entry["size"] == 0:
+            violations.append(
+                (
+                    f"missing or empty notice {relative}",
+                    f"the {kind} image contract requires {path}; check the Dockerfile notice installation",
+                )
+            )
+    module_files = [path for path in notices if path.startswith("/usr/share/doc/courier/third-party/go/modules/")]
+    if not module_files:
+        violations.append(
+            (
+                "no vendored Go module notice files",
+                "every image carries the vendor-preserved Go dependency notices under third-party/go/modules; check the go-notices stage",
+            )
+        )
+    git_dir = "/usr/share/doc/courier/third-party/git"
+    git_files = [path for path in notices if path.startswith(git_dir + "/")]
+    if kind in ("coordinator", "go"):
+        if not any(GIT_TARBALL_RE.match(os.path.basename(path)) for path in git_files):
+            violations.append(
+                (
+                    "no custom Git source tarball notice",
+                    f"the {kind} image contract requires the exact Git source tarball under {git_dir}; check the Dockerfile git build step",
+                )
+            )
+    if kind == "go":
+        toolchain = document.get("toolchain", {})
+        if not toolchain.get("go_version"):
+            violations.append(
+                ("no Go VERSION file", "the go image contract requires /usr/local/go/VERSION; check the toolchain stage copy")
+            )
+        pins = toolchain.get("tool_pins", {})
+        for name in TOOL_PIN_NAMES:
+            if name not in pins:
+                violations.append(
+                    (f"tool pin {name} missing", f"the go image contract requires {name} in .tool-pins; check the Dockerfile toolchain bake")
+                )
+        envtest = toolchain.get("envtest", [])
+        names = {binary["name"] for asset in envtest for binary in asset["binaries"]}
+        missing = [name for name in ENVTEST_BINARIES if name not in names]
+        if missing:
+            violations.append(
+                (
+                    f"envtest assets incomplete (missing {', '.join(missing)})",
+                    "the go image contract bakes the envtest asset store with etcd, kube-apiserver, and kubectl; check the setup-envtest bake",
+                )
+            )
+        if not toolchain.get("mise_installs"):
+            violations.append(
+                ("no mise-locked tool installs", "the go image contract bakes the mise-locked tools; check the mise install --locked step")
+            )
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# Merge
+# ---------------------------------------------------------------------------
+
+
+def load_image_documents(paths):
+    documents = []
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                document = json.load(handle)
+        except (OSError, UnicodeError, ValueError) as exc:
+            fail(path, f"cannot read image inventory: {exc}", "run extract for this image first")
+        require(
+            isinstance(document, dict) and document.get("schema") == SCHEMA_IMAGE,
+            path,
+            f"schema must be {SCHEMA_IMAGE}",
+            "regenerate with hack/inventory-image-packages.py extract",
+        )
+        documents.append(document)
+    return documents
+
+
+def build_inventory(documents, resolver, repo, require_targets):
+    by_target = {}
+    for document in documents:
+        target = document.get("target")
+        require(isinstance(target, str) and target, str(document.get("image", {}).get("ref", "<unknown>")), "image document has no target", "regenerate with extract --target")
+        require(target not in by_target, target, "duplicate image document for this target", "pass one document per image target")
+        by_target[target] = document
+    for target in require_targets:
+        require(target in by_target, target, f"required image {target} is missing from the inputs", "run extract for every image target and re-download the artifacts")
+
+    images = []
+    debian_rows = {}
+    npm_rows = {}
+    binary_rows = {}
+    notice_rows = {}
+    audit_failures = []
+    audit_warnings = []
+    for target in sorted(by_target):
+        document = by_target[target]
+        image = document.get("image", {})
+        debian = document.get("debian", {"present": False, "packages": []})
+        npm = document.get("npm", {"present": False, "packages": []})
+        images.append(
+            {
+                "target": target,
+                "ref": image.get("ref"),
+                "digest": image.get("id"),
+                "repo_digests": image.get("repo_digests", []),
+                "architecture": image.get("architecture"),
+                "kind": KINDS.get(target),
+                "debian_packages": len(debian.get("packages", [])),
+                "npm_packages": len(npm.get("packages", [])),
+                "binaries": len(document.get("binaries", [])),
+            }
+        )
+        suite = debian.get("suite")
+        arch = image.get("architecture") or "amd64"
+        for package in debian.get("packages", []):
+            key = (package["name"], package["version"], package.get("architecture", arch))
+            row = debian_rows.setdefault(
+                key,
+                {
+                    "name": package["name"],
+                    "version": package["version"],
+                    "architecture": package.get("architecture", arch),
+                    "images": [],
+                },
+            )
+            if target not in row["images"]:
+                row["images"].append(target)
+        for package in npm.get("packages", []):
+            key = (package["name"], package.get("version"))
+            row = npm_rows.setdefault(
+                key,
+                {
+                    "name": package["name"],
+                    "version": package.get("version"),
+                    "license": package.get("license"),
+                    "license_files": package.get("license_files", []),
+                    "images": [],
+                },
+            )
+            if target not in row["images"]:
+                row["images"].append(target)
+            if not package.get("license_files"):
+                warning = f"npm package {package['name']} {package.get('version')} carries no license file"
+                if warning not in audit_warnings:
+                    audit_warnings.append(warning)
+        for entry in document.get("binaries", []):
+            key = (entry["path"], entry["sha256"])
+            row = binary_rows.setdefault(
+                key,
+                {"path": entry["path"], "sha256": entry["sha256"], "size": entry["size"], "images": []},
+            )
+            if target not in row["images"]:
+                row["images"].append(target)
+        for entry in document.get("notices", []):
+            key = (entry["path"], entry["sha256"])
+            row = notice_rows.setdefault(
+                key,
+                {"path": entry["path"], "sha256": entry["sha256"], "size": entry["size"], "images": []},
+            )
+            if target not in row["images"]:
+                row["images"].append(target)
+        for problem, action in audit_image(document):
+            audit_failures.append({"target": target, "problem": problem, "action": action})
+
+    # Debian source mapping, grouped so one suite index serves every image.
+    suites = {}
+    for row in debian_rows.values():
+        suite = None
+        for target in row["images"]:
+            document = by_target[target]
+            suite = document.get("debian", {}).get("suite") or suite
+        suites.setdefault((suite, row["architecture"]), []).append(row)
+    mapping_summary = {"mapped": 0, "source-name-only": 0, "unresolved": 0}
+    for (suite, arch), rows in sorted(suites.items(), key=lambda item: (str(item[0][0]), item[0][1])):
+        for row in sorted(rows, key=lambda item: item["name"]):
+            if resolver is not None:
+                mapping = resolver.map_package(suite, arch, row["name"], row["version"])
+            else:
+                mapping = {"status": "unresolved", "source": None, "reason": "mapping disabled"}
+            row["source"] = mapping.get("source")
+            row["source_status"] = mapping.get("status")
+            if mapping.get("how"):
+                row["source_how"] = mapping["how"]
+            if mapping.get("reference"):
+                row["source_reference"] = mapping["reference"]
+            if mapping.get("reason"):
+                row["source_note"] = mapping["reason"]
+            mapping_summary[mapping.get("status", "unresolved")] = mapping_summary.get(mapping.get("status", "unresolved"), 0) + 1
+
+    toolchain_by_image = {
+        target: by_target[target].get("toolchain", {}) for target in sorted(by_target) if KINDS.get(target) == "go"
+    }
+    return {
+        "schema": SCHEMA_SET,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "snapshot": {
+            "timestamp": resolver.timestamp if resolver else None,
+            "archive_base": resolver.archive_base() if resolver else None,
+            "mr_base": SNAPSHOT_MR_BASE,
+        },
+        "images": images,
+        "packages": {
+            "debian": [debian_rows[key] for key in sorted(debian_rows)],
+            "npm": [npm_rows[key] for key in sorted(npm_rows)],
+            "binaries": [binary_rows[key] for key in sorted(binary_rows)],
+        },
+        "notices": [notice_rows[key] for key in sorted(notice_rows)],
+        "debian_source_mapping": {**mapping_summary, "suites": sorted({str(suite) for suite, _ in suites})},
+        "provenance": {
+            "declared_pins": declared_pins(repo),
+            "toolchain_by_image": toolchain_by_image,
+        },
+        "audit": {
+            "passed": not audit_failures,
+            "failures": audit_failures,
+            "warnings": audit_warnings,
+        },
+    }
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    extract = subparsers.add_parser("extract", help="extract one image's inventory document")
+    extract.add_argument("--target", required=True, help="Dockerfile target name (manager, coordinator, coordinator-go, harness, harness-go)")
+    extract.add_argument("--ref", required=True, help="local image reference to inspect")
+    extract.add_argument("--out", help="output file (default: stdout)")
+
+    merge = subparsers.add_parser("merge", help="merge per-image documents into the per-digest inventory")
+    merge.add_argument("--in", dest="input_dir", help="directory of image inventory documents")
+    merge.add_argument("--image-json", action="append", default=[], help="image inventory document (repeatable)")
+    merge.add_argument("--require", default="", help="comma-separated targets that must all be present")
+    merge.add_argument("--snapshot", help="snapshot.debian.org timestamp (YYYYMMDDHHMMSSZ; default: current UTC day)")
+    merge.add_argument("--repo", help="repository checkout for declared pins (default: the script's parent directory)")
+    merge.add_argument("--no-map", action="store_true", help="skip snapshot.debian.org mapping (offline)")
+    merge.add_argument("--out", help="output file (default: stdout)")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "extract":
+            with tempfile.TemporaryDirectory(prefix="courier-image-inventory-") as work:
+                document = docker_extract(args.target, args.ref, work)
+            payload = json.dumps(document, indent=2, sort_keys=True) + "\n"
+            if args.out:
+                os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+                with open(args.out, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+            else:
+                sys.stdout.write(payload)
+            return 0
+
+        timestamp = args.snapshot
+        if timestamp is None:
+            timestamp = time.strftime("%Y%m%d", time.gmtime()) + "T000000Z"
+        require(TIMESTAMP_RE.match(timestamp), "merge", f"snapshot timestamp {timestamp!r} is not YYYYMMDDHHMMSSZ", "pass --snapshot in snapshot.debian.org timestamp form")
+        paths = list(args.image_json)
+        if args.input_dir:
+            require(os.path.isdir(args.input_dir), "merge", f"input directory {args.input_dir} does not exist", "download the inventory artifacts first")
+            for name in sorted(os.listdir(args.input_dir)):
+                path = os.path.join(args.input_dir, name)
+                if os.path.isfile(path) and name.endswith(".json") and os.path.abspath(path) != os.path.abspath(args.out or ""):
+                    paths.append(path)
+        require(paths, "merge", "no image inventory documents given", "pass --in or --image-json")
+        documents = load_image_documents(paths)
+        require_targets = [name.strip() for name in args.require.split(",") if name.strip()]
+        resolver = None
+        if not args.no_map:
+            def fetch(url):
+                request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
+                    return response.read()
+            resolver = SnapshotResolver(fetch, timestamp)
+        repo = args.repo or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        inventory = build_inventory(documents, resolver, repo, require_targets)
+        payload = json.dumps(inventory, indent=2, sort_keys=True) + "\n"
+        if args.out:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+            with open(args.out, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+        else:
+            sys.stdout.write(payload)
+        if not inventory["audit"]["passed"]:
+            for failure in inventory["audit"]["failures"]:
+                print(f"error: {failure['target']}: {failure['problem']}; {failure['action']}", file=sys.stderr)
+            return 1
+        return 0
+    except Failure as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
