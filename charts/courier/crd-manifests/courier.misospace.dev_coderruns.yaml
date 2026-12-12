@@ -1278,6 +1278,38 @@ spec:
                       container terminated and reported one.
                     format: int32
                     type: integer
+                  notice:
+                    description: |-
+                      Notice reports delivery of the human-attention notice for a
+                      needs-decision or external-blocker ending, kept separate from the work
+                      outcome so the operator read model distinguishes a terminal needs-human
+                      from confirmed or missing notice delivery (#942). Absent when the ending
+                      asked for no notice or the handoff carried no delivery receipt.
+                    properties:
+                      commentID:
+                        description: |-
+                          CommentID is the forge-assigned comment identity, recorded only when a
+                          write response or an authoritative re-read observed it.
+                        maxLength: 128
+                        type: string
+                      noticeID:
+                        description: |-
+                          NoticeID is the deterministic identity scoped to run, incarnation,
+                          outcome, and intended target, so reconciliation recognizes the same notice
+                          and never duplicates it.
+                        maxLength: 128
+                        type: string
+                      state:
+                        description: State is the bounded delivery state.
+                        enum:
+                        - not_attempted
+                        - posted
+                        - failed
+                        - unknown
+                        type: string
+                    required:
+                    - state
+                    type: object
                   observedAt:
                     description: ObservedAt is when the operator captured this diagnostic.
                     format: date-time

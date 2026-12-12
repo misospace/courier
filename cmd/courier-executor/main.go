@@ -149,6 +149,10 @@ type termination struct {
 	// hint in seconds (#866), capacity-exhaustion endings only; 0/absent means
 	// the provider gave no hint, so the operator keeps its default cooldown.
 	ProviderResetAfterSeconds int64 `json:"provider_reset_after_seconds,omitempty"`
+	// Notice is the bounded, redacted receipt of delivering the human-attention
+	// notice for a needs-decision or external-blocker ending, kept separate from
+	// the run's work outcome (#942). Absent when the ending asked for no notice.
+	Notice *courierv1alpha1.NoticeDelivery `json:"notice,omitempty"`
 }
 
 func main() {
