@@ -4256,7 +4256,14 @@ read-pull-request capability reports a fix-pr run's pinned pull request
 conflicting with its live base, the executor replays the branch onto that base
 before workspace preparation under the identical mechanical rules, bounded
 checks, and head-lease force-push, and the run then continues its ordinary
-lifecycle on the rebased branch. This is why the standalone lane remains the
+lifecycle on the rebased branch. A semantic conflict in that pre-flight ends the
+run NeedsHuman with the same bounded `rebaseRefusal` evidence. The fix-pr lane
+settles that ending through the report alone and sends no independent BLOCKED
+mark. A source that did not dispatch the attempt as a mechanical rebase
+declines the episode transfer (misospace/dispatch#1675). That source marks the
+queue item as the ordinary human-decision block in the same settlement. The
+item ends BLOCKED and needs-human, the same classification the dedicated rebase
+lane gives its identical ending. This is why the standalone lane remains the
 path for a conflicting pull request without review feedback: fix-pr runs are
 issued for review feedback, and review feedback supersedes rebase work because
 the replay happens inside the fix run.
