@@ -1,6 +1,7 @@
 package main
 
 import (
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/executor"
 	"io"
 	"os"
@@ -11,7 +12,8 @@ import (
 // pod termination-message budget: when the marshalled payload would push the
 // line past executor.MaxTerminationLineBytes, the compact telemetry summary
 // is shrunk — subagent entries dropped lowest-runtime first, then the summary
-// key itself — so phase, result, exit_code, outcome and reason always survive.
+// key itself — then optional rebase-refusal detail is dropped, so phase,
+// result, exit_code, outcome and reason always survive.
 func emitTermination(stdout io.Writer, cfg config, result termination) {
 	line := fitTerminationLine(result)
 	if line == "" {
@@ -30,15 +32,17 @@ func emitTermination(stdout io.Writer, cfg config, result termination) {
 }
 
 // fitTerminationLine renders the handoff line, shrinking the telemetry summary
-// until the line fits the termination-message budget, and — only once the
-// summary is fully gone — delegating the reason-shrink step to the shared
-// executor.FitTerminationLine so the two COURIER_TERMINATION producers
-// (here and courier-control) cannot drift on the wire prefix, the budget,
-// or the truncation marker (#210). The summary always gives ground first;
-// the reason is cut last and only as much as needed to fit, and it is kept
-// non-empty. phase/result/exit_code/outcome are never touched. It may shrink
-// result.Summary in place: a caller must not reuse the passed Summary
-// pointer expecting the untouched payload.
+// until the line fits the termination-message budget, then dropping optional
+// rebase-refusal detail, and — only once those cannot give more ground —
+// delegating the reason-shrink step to the shared executor.FitTerminationLine
+// so the two COURIER_TERMINATION producers (here and courier-control) cannot
+// drift on the wire prefix, the budget, or the truncation marker (#210). The
+// summary always gives ground first, then the refusal's optional detail; the
+// reason is cut last and only as much as needed to fit, and it is kept
+// non-empty. phase/result/exit_code/outcome and the refusal's typed kind are
+// never touched. It may shrink result.Summary and result.RebaseRefusal in
+// place: a caller must not reuse the passed pointers expecting the untouched
+// payload.
 func fitTerminationLine(result termination) string {
 	line := marshalTerminationLine(result)
 	for len(line) > executor.MaxTerminationLineBytes && result.Summary != nil {
@@ -53,13 +57,44 @@ func fitTerminationLine(result termination) string {
 		}
 		line = marshalTerminationLine(result)
 	}
-	// Last resort: the summary is gone yet the line still overruns the
-	// budget. An escape-heavy reason marshals to far more bytes than its raw
-	// length (each <, > or & becomes a six-byte \uXXXX escape), so the
-	// raw-byte truncation in terminate cannot see the overrun. The shared
-	// FitTerminationLine cuts the reason until the line fits; it is the only
-	// field left allowed to give ground and it always stays non-empty.
+	// The per-field refusal bounds alone can still overflow the serialized
+	// line (20 files × 200 chars plus the explanation exceed the budget), so
+	// drop optional refusal detail — largest evidence first, each re-measured —
+	// before the reason gives ground. The typed kind always survives: dropping
+	// it would degrade the structured refusal to an ordinary blocked report.
+	for len(line) > executor.MaxTerminationLineBytes && result.RebaseRefusal != nil {
+		if !dropRebaseRefusalDetail(result.RebaseRefusal) {
+			break
+		}
+		line = marshalTerminationLine(result)
+	}
+	// Last resort: the summary and the optional refusal detail are gone yet the
+	// line still overruns the budget. An escape-heavy reason marshals to far
+	// more bytes than its raw length (each <, > or & becomes a six-byte \uXXXX
+	// escape), so the raw-byte truncation in terminate cannot see the overrun.
+	// The shared FitTerminationLine cuts the reason until the line fits; it is
+	// the only field left allowed to give ground and it always stays non-empty.
 	return executor.FitTerminationLine(&result)
+}
+
+// dropRebaseRefusalDetail removes one optional refusal detail: the explanation
+// first, then the conflicting-file entries lowest-index last, then the base
+// ref, then the expected remote head. It returns false once only the typed
+// kind remains, which the budget fit never drops.
+func dropRebaseRefusalDetail(refusal *courierv1alpha1.RebaseRefusalEvidence) bool {
+	switch {
+	case refusal.Explanation != "":
+		refusal.Explanation = ""
+	case len(refusal.ConflictingFiles) > 0:
+		refusal.ConflictingFiles = refusal.ConflictingFiles[:len(refusal.ConflictingFiles)-1]
+	case refusal.BaseRef != "":
+		refusal.BaseRef = ""
+	case refusal.ExpectedRemoteHead != "":
+		refusal.ExpectedRemoteHead = ""
+	default:
+		return false
+	}
+	return true
 }
 
 // marshalTerminationLine renders the handoff line for a fixed termination.

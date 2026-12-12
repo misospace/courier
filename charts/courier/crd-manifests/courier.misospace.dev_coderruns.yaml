@@ -1332,6 +1332,33 @@ spec:
                     description: Reason is a short, redacted, length-bounded explanation.
                     maxLength: 1024
                     type: string
+                  rebaseRefusal:
+                    description: |-
+                      RebaseRefusalEvidence is the bounded, structured non-mechanical-conflict
+                      refusal the mechanical rebase executor reports when a semantic conflict
+                      stops an attempt (#1077). It is evidence for the source's episode transfer,
+                      never an identity input, and never fabricated from prose.
+                    properties:
+                      baseRef:
+                        maxLength: 200
+                        type: string
+                      conflictingFiles:
+                        items:
+                          type: string
+                        maxItems: 20
+                        type: array
+                      expectedRemoteHead:
+                        maxLength: 100
+                        type: string
+                      explanation:
+                        maxLength: 1000
+                        type: string
+                      kind:
+                        maxLength: 64
+                        type: string
+                    required:
+                    - kind
+                    type: object
                 required:
                 - category
                 type: object

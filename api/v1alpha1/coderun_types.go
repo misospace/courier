@@ -592,6 +592,27 @@ type NoticeDelivery struct {
 	CommentID string `json:"commentID,omitempty"`
 }
 
+// RebaseRefusalEvidence is the bounded, structured non-mechanical-conflict
+// refusal the mechanical rebase executor reports when a semantic conflict
+// stops an attempt (#1077). It is evidence for the source's episode transfer,
+// never an identity input, and never fabricated from prose.
+type RebaseRefusalEvidence struct {
+	// +kubebuilder:validation:MaxLength=64
+	Kind string `json:"kind"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=20
+	ConflictingFiles []string `json:"conflictingFiles,omitempty"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=1000
+	Explanation string `json:"explanation,omitempty"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=200
+	BaseRef string `json:"baseRef,omitempty"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=100
+	ExpectedRemoteHead string `json:"expectedRemoteHead,omitempty"`
+}
+
 // TerminalDiagnostic is the durable, bounded, redacted record of how a run's
 // coordinator ended. The operator captures it before pod cleanup so the cause
 // survives pod deletion and controller restart. It is best-effort: absent when
@@ -633,6 +654,8 @@ type TerminalDiagnostic struct {
 	// asked for no notice or the handoff carried no delivery receipt.
 	// +optional
 	Notice *NoticeDelivery `json:"notice,omitempty"`
+	// +optional
+	RebaseRefusal *RebaseRefusalEvidence `json:"rebaseRefusal,omitempty"`
 }
 
 // TerminalContainerDiagnostic is the bounded pod/container identity retained

@@ -216,6 +216,23 @@ type Lifecycle struct {
 	// showed at the observed head. Adapters bound it to their source's cap
 	// before publishing. Empty for every other result.
 	Evidence string
+	// RebaseRefusal carries the bounded structured non-mechanical-conflict
+	// refusal (#1077) a blocked lifecycle report may carry: the typed
+	// conflict evidence the mechanical rebase engine stopped on. Adapters
+	// bound and serialize it to their source's wire shape; nil for every
+	// result except a rebase semantic-conflict blocked report.
+	RebaseRefusal *RebaseRefusal
+}
+
+// RebaseRefusal is the source-neutral bounded structured non-mechanical-conflict
+// refusal (#1077) a blocked lifecycle report may carry. Adapters bound and
+// serialize it to their source's wire shape; empty/nil for every other report.
+type RebaseRefusal struct {
+	Kind               string
+	ConflictingFiles   []string
+	Explanation        string
+	BaseRef            string
+	ExpectedRemoteHead string
 }
 
 // CloseCriterion grounds one acceptance criterion in a repository file for a

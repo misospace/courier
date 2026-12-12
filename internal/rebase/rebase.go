@@ -303,8 +303,9 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 					return classifyInfra(ctx, w, "abort the stopped rebase", abortErr)
 				}
 				return Result{Outcome: OutcomeSemanticConflict,
-					Reason:   semantic.reason,
-					Conflict: &ConflictReport{Base: opts.Base, Files: semantic.files, Reason: semantic.reason},
+					Reason:    semantic.reason,
+					Conflict:  &ConflictReport{Base: opts.Base, Files: semantic.files, Reason: semantic.reason},
+					LeaseHead: result.LeaseHead,
 				}, nil
 			}
 			var unavailable *resolverUnavailableError
@@ -335,8 +336,9 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 	// rebase and does not block mechanical publication.
 	if reason, stop := checkRebasedTree(ctx, w, opts, touched); stop {
 		return Result{Outcome: OutcomeSemanticConflict,
-			Reason:   reason,
-			Conflict: &ConflictReport{Base: opts.Base, Files: []string{}, Reason: reason},
+			Reason:    reason,
+			Conflict:  &ConflictReport{Base: opts.Base, Files: []string{}, Reason: reason},
+			LeaseHead: result.LeaseHead,
 		}, nil
 	}
 
