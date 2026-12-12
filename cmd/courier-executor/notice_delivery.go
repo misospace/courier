@@ -202,8 +202,10 @@ const (
 // identity, not authentication: any other attributed publisher, and a
 // credential that cannot vouch for itself, leave provenance unverified, so the
 // match withholds rather than claiming a receipt that could suppress a
-// delivery. Anything short of a verified match, including a failed or
-// bound-truncated read, is inconclusive and the caller must not write blind.
+// delivery. The login compares case-insensitively, as GitHub treats account
+// names and the rest of this codebase compares forge identities. Anything short
+// of a verified match, including a failed or bound-truncated read, is
+// inconclusive and the caller must not write blind.
 func findNoticeComment(ctx context.Context, provider noticeForge, repo string, ref int, identity string) (string, noticeReconciliation) {
 	comments, complete, err := provider.ListCommentsComplete(ctx, forge.PullRequestRef{Repo: repo, Number: ref})
 	if err != nil || !complete {
@@ -215,7 +217,7 @@ func findNoticeComment(ctx context.Context, provider noticeForge, repo string, r
 			continue
 		}
 		publisher, verified := authenticatedPublisher(ctx, provider)
-		if !verified || comment.Author != publisher {
+		if !verified || !strings.EqualFold(comment.Author, publisher) {
 			return "", noticeReadInconclusive
 		}
 		return comment.ID, noticeObserved
