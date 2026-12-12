@@ -1324,6 +1324,8 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 	// blocked body byte-identical.
 	if rebaseRefusal != nil && outcome == "blocked" {
 		if refusal := rebaseRefusalBody(rebaseRefusal); refusal != nil {
+			// A rendered refusal classifies the block as a human decision, so
+			// the queue item ends BLOCKED and needs-human, not a bare give-up.
 			body["blockReason"] = "human_decision"
 			body["rebaseRefusal"] = refusal
 		}
