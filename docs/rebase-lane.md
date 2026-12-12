@@ -82,13 +82,24 @@ binary takes an explicit branch before workspace preparation:
 | --- | --- | --- | --- |
 | published | exit 0 | Verifying | (world verification settles it) |
 | up-to-date | exit 3, declared no-change | Verifying | (world verification settles it) |
-| semantic conflict | exit 2, needs-decision | NeedsHuman | `blocked` + BLOCKED mark (a human decides) |
+| semantic conflict | exit 2, needs-decision | NeedsHuman | `blocked` + BLOCKED mark (a human decides), carrying bounded `rebaseRefusal` evidence |
 | remote head moved | exit 1 | Failed | `failed` (the source's attempt cap governs) |
 | failed | exit 1 | Failed | `failed` |
 
 One attempt per conflicting episode: the engine never retries itself, and a
 declined or failed attempt returns the episode to the source's own bounded
 attempt policy.
+
+The semantic-conflict blocked report carries the engine's typed conflict
+evidence as a bounded `rebaseRefusal` object — `kind`
+(`nonmechanical_conflict`), conflicting files, the redacted worker reason, the
+base ref, and the verified remote head — with `blockReason: human_decision`,
+so a Dispatch receiver can transfer the conflict episode onto an authorized
+repair attempt. The fields are evidence only: the source derives episode
+identity from its own row state, and the values are bounded and redacted at
+every hop (executor, operator durable status, source adapter), so a malformed
+value fails closed to the ordinary blocked body. Every other ending keeps its
+current report unchanged.
 
 ## The rebase-only intake contract
 

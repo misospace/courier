@@ -345,6 +345,14 @@ func buildTerminalDiagnostic(now time.Time, exitCode *int32, reasonOverride, out
 	}
 	if pod != nil {
 		diagnostic.Container = coordinatorContainerDiagnostic(pod)
+		// The rebase semantic-conflict refusal is durable evidence for the
+		// source's episode transfer (#1077): re-bounded here, and re-read by
+		// pendingLifecycleIntent so a retried report reproduces it.
+		if message, valid := parseCoordinatorTermination(pod); valid {
+			if refusal := boundedRebaseRefusal(message.RebaseRefusal); refusal != nil {
+				diagnostic.RebaseRefusal = refusal
+			}
+		}
 	}
 	return diagnostic
 }

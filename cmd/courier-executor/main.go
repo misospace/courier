@@ -153,6 +153,10 @@ type termination struct {
 	// notice for a needs-decision or external-blocker ending, kept separate from
 	// the run's work outcome (#942). Absent when the ending asked for no notice.
 	Notice *courierv1alpha1.NoticeDelivery `json:"notice,omitempty"`
+	// RebaseRefusal carries the bounded structured non-mechanical-conflict
+	// refusal for a rebase semantic conflict (#1077); nil for every other
+	// ending.
+	RebaseRefusal *courierv1alpha1.RebaseRefusalEvidence `json:"rebase_refusal,omitempty"`
 }
 
 func main() {

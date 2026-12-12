@@ -2721,6 +2721,19 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 			lifecycle.Error = "run requires human intervention"
 		}
 		lifecycle.BlockedReportParksPRFix = intent.skipPRFixQueueMark
+		// The rebase semantic-conflict refusal rides the blocked report as
+		// bounded evidence for the source's episode transfer (#1077); the
+		// slice is copied so the lifecycle never aliases the durable status.
+		if intent.diagnostic != nil && intent.diagnostic.RebaseRefusal != nil {
+			refusal := intent.diagnostic.RebaseRefusal
+			lifecycle.RebaseRefusal = &source.RebaseRefusal{
+				Kind:               refusal.Kind,
+				ConflictingFiles:   slices.Clone(refusal.ConflictingFiles),
+				Explanation:        refusal.Explanation,
+				BaseRef:            refusal.BaseRef,
+				ExpectedRemoteHead: refusal.ExpectedRemoteHead,
+			}
+		}
 	case courierv1alpha1.PhaseBlockedExternal:
 		lifecycle.Result = source.ResultBlockedExternal
 		lifecycle.Error = intent.error
@@ -3120,6 +3133,9 @@ type terminationMessage struct {
 	Category        string                                   `json:"category,omitempty"`
 	Summary         *courierv1alpha1.RunTelemetry            `json:"summary"`
 	WorkspaceSafety *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspace_safety,omitempty"`
+	// RebaseRefusal is the executor's bounded structured refusal evidence for
+	// a rebase semantic conflict (#1077); absent on every other ending.
+	RebaseRefusal *courierv1alpha1.RebaseRefusalEvidence `json:"rebase_refusal,omitempty"`
 	// ProviderResetAfterSeconds is the producer-bounded (#866) quota-reset
 	// hint on a capacity_exhausted ending: seconds from the validated handoff
 	// until the exhausted allowance may return. Absent on every other ending,
@@ -3174,6 +3190,60 @@ func boundedNoticeDelivery(in *courierv1alpha1.NoticeDelivery) *courierv1alpha1.
 		NoticeID:  bound(in.NoticeID, 128),
 		CommentID: bound(in.CommentID, 128),
 	}
+}
+
+// boundedRebaseRefusal re-bounds the executor's refusal evidence before it
+// reaches the durable status (#1077): the executor already bounded it, but a
+// handoff this operator did not produce must never write an oversized or
+// control-character-bearing value onto the run.
+func boundedRebaseRefusal(in *courierv1alpha1.RebaseRefusalEvidence) *courierv1alpha1.RebaseRefusalEvidence {
+	if in == nil || strings.TrimSpace(in.Kind) == "" {
+		return nil
+	}
+	kind := strings.TrimSpace(in.Kind)
+	if utf8.RuneCountInString(kind) > 64 {
+		kind = string([]rune(kind)[:64])
+	}
+	files := make([]string, 0, len(in.ConflictingFiles))
+	for _, file := range in.ConflictingFiles {
+		file = strings.TrimSpace(file)
+		if file == "" || utf8.RuneCountInString(file) > 200 || hasControlChar(file) {
+			continue
+		}
+		files = append(files, file)
+		if len(files) == 20 {
+			break
+		}
+	}
+	explanation := terminalDiagnosticRedactor.Redact(strings.TrimSpace(in.Explanation))
+	if utf8.RuneCountInString(explanation) > 1000 {
+		explanation = string([]rune(explanation)[:1000])
+	}
+	baseRef := strings.TrimSpace(in.BaseRef)
+	if utf8.RuneCountInString(baseRef) > 200 {
+		baseRef = string([]rune(baseRef)[:200])
+	}
+	remoteHead := strings.TrimSpace(in.ExpectedRemoteHead)
+	if utf8.RuneCountInString(remoteHead) > 100 {
+		remoteHead = string([]rune(remoteHead)[:100])
+	}
+	return &courierv1alpha1.RebaseRefusalEvidence{
+		Kind:               kind,
+		ConflictingFiles:   files,
+		Explanation:        explanation,
+		BaseRef:            baseRef,
+		ExpectedRemoteHead: remoteHead,
+	}
+}
+
+// hasControlChar reports whether text carries a C0 control character or DEL.
+func hasControlChar(text string) bool {
+	for _, r := range text {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func validTerminationPhaseResult(exitCode int32, phase, result string) bool {

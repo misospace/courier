@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/git"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/rebase"
 	"strings"
+	"unicode/utf8"
 )
 
 // runRebaseMode is the rebase execution path (#715). It runs in trusted
@@ -85,7 +87,7 @@ func runRebaseMode(ctx context.Context, report reporter, cfg config) int {
 		if outcome.Conflict != nil && len(outcome.Conflict.Files) > 0 {
 			reason = fmt.Sprintf("%s (files: %s)", reason, strings.Join(outcome.Conflict.Files, ", "))
 		}
-		report.terminate(termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: reason, Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision})
+		report.terminate(termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: reason, Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision, RebaseRefusal: rebaseRefusalEvidence(outcome, report.red)})
 		return exitNeedsHuman
 	case rebase.OutcomeRemoteHeadMoved:
 		// Writer contention, not a human decision: the source's attempt cap
@@ -96,6 +98,59 @@ func runRebaseMode(ctx context.Context, report reporter, cfg config) int {
 		report.terminate(termination{Phase: "Failed", Result: "failure", ExitCode: exitFailed, Reason: outcome.Reason, Category: terminalCategoryUnknown})
 		return exitFailed
 	}
+}
+
+// rebaseRefusalEvidence builds the bounded, redacted refusal evidence the
+// semantic-conflict ending carries to the source (#1077). Non-conforming file
+// entries are dropped, never rewritten; oversized text is cut on a rune
+// boundary. It returns nil when the engine recorded no conflict.
+func rebaseRefusalEvidence(outcome rebase.Result, red *courierlog.Redactor) *courierv1alpha1.RebaseRefusalEvidence {
+	if outcome.Conflict == nil {
+		return nil
+	}
+	return &courierv1alpha1.RebaseRefusalEvidence{
+		Kind:               "nonmechanical_conflict",
+		ConflictingFiles:   boundRefusalFiles(outcome.Conflict.Files),
+		Explanation:        boundRefusalText(strings.TrimSpace(red.Redact(outcome.Conflict.Reason)), 1000),
+		BaseRef:            boundRefusalText(strings.TrimSpace(outcome.Conflict.Base), 200),
+		ExpectedRemoteHead: boundRefusalText(strings.TrimSpace(outcome.LeaseHead), 100),
+	}
+}
+
+// boundRefusalFiles keeps the Dispatch-conforming file entries: trimmed,
+// non-empty, no control characters, at most 200 chars, capped at 20.
+func boundRefusalFiles(files []string) []string {
+	bounded := make([]string, 0, len(files))
+	for _, file := range files {
+		file = strings.TrimSpace(file)
+		if file == "" || utf8.RuneCountInString(file) > 200 || hasRefusalControlChar(file) {
+			continue
+		}
+		bounded = append(bounded, file)
+		if len(bounded) == 20 {
+			break
+		}
+	}
+	return bounded
+}
+
+// boundRefusalText cuts text to at most max characters on a rune boundary.
+func boundRefusalText(text string, max int) string {
+	if utf8.RuneCountInString(text) <= max {
+		return text
+	}
+	return string([]rune(text)[:max])
+}
+
+// hasRefusalControlChar reports whether text carries a C0 control character
+// or DEL, which Dispatch rejects in a conflicting-file entry.
+func hasRefusalControlChar(text string) bool {
+	for _, r := range text {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // reportRebaseAssist emits the per-turn evidence that a configured model

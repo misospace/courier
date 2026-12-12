@@ -4241,8 +4241,14 @@ re-identifies fork/head/base ownership, and replays the branch onto the PR's
 live base with closed mechanical rules that stop for a human on anything they
 cannot prove. Publication stays the trusted path — head-lease force-push to the
 existing PR branch plus bounded repository checks — regardless of who resolved
-a conflict. The versioned rebase-only intake contract with Dispatch and the
-supported release combinations are documented in
+a conflict. A semantic conflict ends the run NeedsHuman carrying the engine's
+typed conflict evidence — conflicting files, redacted reason, base ref, and
+verified remote head — as bounded `rebaseRefusal` on the durable terminal
+diagnostic and on the source's blocked report, so the source can transfer the
+episode onto an authorized repair attempt; the fields are evidence, never
+identity, and every other ending's report is unchanged. The versioned
+rebase-only intake contract with Dispatch and the supported release
+combinations are documented in
 [docs/rebase-lane.md](./docs/rebase-lane.md).
 
 The same engine also serves fix-pr runs (#887): when the forge's
