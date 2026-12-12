@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.1.30](https://github.com/misospace/courier/compare/v0.1.29...v0.1.30) (2026-12-12)
+
+
+### Features
+
+* **bootstrap:** add declarative lane suspension support ([#987](https://github.com/misospace/courier/issues/987)) ([#1043](https://github.com/misospace/courier/issues/1043)) ([2f71a6a](https://github.com/misospace/courier/commit/2f71a6a204810a5de565f5d84eff289e52220df3))
+* **deps:** update dependency astro (7.4.14 → 7.5.0) ([#1057](https://github.com/misospace/courier/issues/1057)) ([f07c5e1](https://github.com/misospace/courier/commit/f07c5e140aab25cbaa8d30f4c76debac7bfb53b6))
+* **deps:** update module github.com/prometheus/prometheus (v0.316.0 → v0.317.0) ([#1073](https://github.com/misospace/courier/issues/1073)) ([51144bb](https://github.com/misospace/courier/commit/51144bbeb0887e959048d89f4a75970bf891cca6))
+* **executor:** track decision/blocker notice delivery apart from run outcome ([#1009](https://github.com/misospace/courier/issues/1009)) ([3c674a8](https://github.com/misospace/courier/commit/3c674a8f2268bd54382c7cca5b6f7e66a6e797d2))
+* **helm:** package observability dashboard and alert rules as opt-in chart resources ([#1052](https://github.com/misospace/courier/issues/1052)) ([3368828](https://github.com/misospace/courier/commit/33688286c59ab52929f26f22a11b45b258d3ad5c))
+* **release:** add pinned third-party GPL/LGPL source assembler ([#1045](https://github.com/misospace/courier/issues/1045)) ([8b997fb](https://github.com/misospace/courier/commit/8b997fb54bceb74d152cb7ca1fc03961d80c6be7))
+
+
+### Bug Fixes
+
+* bound check-read pagination in GetCheckRuns and GetCommitStatuses ([#1048](https://github.com/misospace/courier/issues/1048)) ([85b7d55](https://github.com/misospace/courier/commit/85b7d552f763d767ad8556a73f88dd0a8c19167f))
+* **chart:** detect single-dash contribute POST flags in the enabled-console scan ([#1042](https://github.com/misospace/courier/issues/1042)) ([ea12686](https://github.com/misospace/courier/commit/ea12686fddc4ed4e2054e327ca1d35d7b58c339e))
+* **chart:** guard enabled-console raw credential paths and parse boundaries ([#1068](https://github.com/misospace/courier/issues/1068)) ([2826e6e](https://github.com/misospace/courier/commit/2826e6eb8acd1720b91490cac56537e9cd360da2)), closes [#1066](https://github.com/misospace/courier/issues/1066)
+* **chart:** guard raw console token-file args against unmounted paths ([#1069](https://github.com/misospace/courier/issues/1069)) ([9657c42](https://github.com/misospace/courier/commit/9657c42304e0d9a2de6484ce5a40cc5d88b69bf6)), closes [#1067](https://github.com/misospace/courier/issues/1067)
+* **chart:** resolve enabled-console raw flag scans through Go's flag parser ([#1056](https://github.com/misospace/courier/issues/1056)) ([33f451f](https://github.com/misospace/courier/commit/33f451fb268b443bb19804d08992b9eeddd35d68)), closes [#1041](https://github.com/misospace/courier/issues/1041)
+* **controller:** gate no-change settlement on forge review evidence ([#1025](https://github.com/misospace/courier/issues/1025)) ([#1032](https://github.com/misospace/courier/issues/1032)) ([d183e53](https://github.com/misospace/courier/commit/d183e53889c82c39ce022db65785eb6cc8981f3f))
+* **deps:** bump golang.org/x/net to v0.64.0 ([#1083](https://github.com/misospace/courier/issues/1083)) ([febbff4](https://github.com/misospace/courier/commit/febbff4b081356cbb58b7deda05364b3c6a5d170))
+* **deps:** update dependency astro (7.5.0 → 7.5.1) ([#1075](https://github.com/misospace/courier/issues/1075)) ([3e129a7](https://github.com/misospace/courier/commit/3e129a75cb68ea0c843ce357d6540155b86dcf60))
+* **extcap:** reject explicit 0 or negative poll/timeout seconds ([#1049](https://github.com/misospace/courier/issues/1049)) ([9dd616e](https://github.com/misospace/courier/commit/9dd616e5837fa6f1eaa46c2a3166705db1603114))
+* **helm:** fail the chart render when rendered manager args would exit the manager at startup ([#1034](https://github.com/misospace/courier/issues/1034)) ([4319e3c](https://github.com/misospace/courier/commit/4319e3cb494e94392e1cafc7041ee44a783e1539))
+* **lifecycle:** distinguish coordinator failures from genuine human decisions ([#1064](https://github.com/misospace/courier/issues/1064)) ([157fa95](https://github.com/misospace/courier/commit/157fa95a09bfde6c0ca9bbeecaf4f9578a8fd1d3)), closes [#1061](https://github.com/misospace/courier/issues/1061)
+* **rebase:** carry typed semantic-conflict refusal to the Dispatch blocked report ([#1079](https://github.com/misospace/courier/issues/1079)) ([ac9fa2f](https://github.com/misospace/courier/commit/ac9fa2f75ac0759fa46476de141780d6f3c46a6d))
+
+
+### Chores
+
+* widen the staticcheck scan from the clean set to ./... ([#1053](https://github.com/misospace/courier/issues/1053)) ([5e68d6e](https://github.com/misospace/courier/commit/5e68d6ee6292408150f76c09cf5b539aa8550f02))
+
 ## [0.1.29](https://github.com/misospace/courier/compare/v0.1.28...v0.1.29) (2026-12-09)
 
 
