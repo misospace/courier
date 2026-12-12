@@ -18,7 +18,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/misospace/courier/internal/connector"
 	"github.com/misospace/courier/internal/source"
@@ -1346,7 +1345,9 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 // transfer contract (misospace/dispatch, blob 5d786341). It fails closed to
 // nil — the ordinary blocked body — when the kind is missing, and bounds
 // every value defensively so an oversized or control-character-bearing field
-// can never 400 the report.
+// can never 400 the report: the receiver measures string length in UTF-16
+// code units (JavaScript string length), so the bounds count UTF-16 units,
+// not Go runes.
 func rebaseRefusalBody(refusal *source.RebaseRefusal) map[string]any {
 	if refusal == nil {
 		return nil
@@ -1358,7 +1359,7 @@ func rebaseRefusalBody(refusal *source.RebaseRefusal) map[string]any {
 	files := make([]string, 0, len(refusal.ConflictingFiles))
 	for _, file := range refusal.ConflictingFiles {
 		file = strings.TrimSpace(file)
-		if file == "" || utf8.RuneCountInString(file) > 200 || hasControlChars(file) {
+		if file == "" || utf16Len(file) > 200 || hasControlChars(file) {
 			continue
 		}
 		files = append(files, file)
@@ -1382,12 +1383,40 @@ func rebaseRefusalBody(refusal *source.RebaseRefusal) map[string]any {
 	return body
 }
 
-// boundRefusalText cuts text to at most max characters on a rune boundary.
+// boundRefusalText cuts text to at most max UTF-16 code units on a rune
+// boundary: Dispatch's parser measures with JavaScript string length, which
+// counts UTF-16 code units, so a Go rune count can exceed the receiver's
+// bound and 400 the report.
 func boundRefusalText(text string, max int) string {
-	if utf8.RuneCountInString(text) <= max {
+	if utf16Len(text) <= max {
 		return text
 	}
-	return string([]rune(text)[:max])
+	units := 0
+	for i, r := range text {
+		width := 1
+		if r >= 0x10000 {
+			width = 2
+		}
+		if units+width > max {
+			return text[:i]
+		}
+		units += width
+	}
+	return text
+}
+
+// utf16Len counts text's UTF-16 code units — the length JavaScript's .length
+// reports for the string.
+func utf16Len(text string) int {
+	units := 0
+	for _, r := range text {
+		if r >= 0x10000 {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return units
 }
 
 // hasControlChars reports whether text carries a C0 control character or DEL,
@@ -1630,7 +1659,15 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 		final = c.reportTaskWithPR(ctx, d, outcome, "", lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, nil)
 	case source.ResultBlocked:
 		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, lifecycle.RebaseRefusal)
-		if lifecycle.BlockedReportParksPRFix {
+		if lifecycle.BlockedReportParksPRFix || rebaseRefusalBody(lifecycle.RebaseRefusal) != nil {
+			// A valid structured refusal settles the queue item exclusively
+			// through the report: Dispatch transfers the episode — which
+			// requires the row QUEUED with the exact live receipt — or marks
+			// the row itself in the same settlement. An independent BLOCKED
+			// mark landing after a failed or ambiguous report would park the
+			// same live generation and clear that receipt, making the transfer
+			// impossible; the report's idempotency-keyed retry is the safe
+			// settlement path. Nil-refusal reports keep the report+mark pair.
 			final = reportErr
 		} else {
 			final = errors.Join(reportErr, c.markPRFixBlocked(ctx, d, lifecycle.Error))

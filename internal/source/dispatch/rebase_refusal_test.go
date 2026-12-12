@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -105,10 +106,12 @@ func TestRebaseRefusalBlockedReportCarriesTransferContract(t *testing.T) {
 	if !ok || item["id"] != "fix-1" || item["generation"] != float64(3) || item["handoutToken"] != "hand-9" {
 		t.Fatalf("prFixItem = %#v, want the exact receipt", body["prFixItem"])
 	}
-	// The secondary BLOCKED mark is unchanged: it still targets the issued
-	// generation, so Dispatch's fence makes it a no-op after a transfer.
-	if len(marks) != 1 || marks[0]["status"] != "BLOCKED" || marks[0]["generation"] != float64(3) {
-		t.Fatalf("marks = %#v, want the BLOCKED mark on the old generation", marks)
+	// The valid structured refusal settles the queue item exclusively through
+	// the report: no independent BLOCKED mark may be sent, because a mark
+	// landing after a failed or ambiguous report would park the row on the
+	// same live generation and clear the receipt the transfer requires.
+	if len(marks) != 0 {
+		t.Fatalf("marks = %#v, want no independent BLOCKED mark for a structured refusal", marks)
 	}
 }
 
@@ -156,6 +159,11 @@ func TestRebaseRefusalFailsClosedAndBounded(t *testing.T) {
 		if _, ok := body["blockReason"]; ok || body["rebaseRefusal"] != nil {
 			t.Fatalf("report = %#v, want the ordinary blocked body", body)
 		}
+		// A refusal that fails closed to the ordinary body is an ordinary
+		// blocked report: the ordinary report+mark pair still settles it.
+		if len(marks) != 1 || marks[0]["status"] != "BLOCKED" {
+			t.Fatalf("marks = %#v, want the ordinary BLOCKED mark", marks)
+		}
 	})
 
 	t.Run("oversized values are bounded", func(t *testing.T) {
@@ -195,6 +203,44 @@ func TestRebaseRefusalFailsClosedAndBounded(t *testing.T) {
 			if utf8.RuneCountInString(file.(string)) > 200 {
 				t.Fatalf("conflictingFiles entry %q exceeds 200 chars", file)
 			}
+		}
+	})
+
+	t.Run("astral text is bounded in UTF-16 code units", func(t *testing.T) {
+		// Dispatch measures strings with JavaScript length (UTF-16 code
+		// units); a rune-count bound can exceed it and 400 the whole
+		// report, so every retained value is bounded in UTF-16 units.
+		var reports, marks []map[string]any
+		client := rebaseRefusalTestClient(t, recordDispatchReports(t, &reports, &marks).URL)
+		lifecycle := rebaseRefusalLifecycle()
+		lifecycle.RebaseRefusal.Kind = strings.Repeat("k", 100) + strings.Repeat("𝚿", 40)
+		lifecycle.RebaseRefusal.Explanation = strings.Repeat("𝚿", 600)
+		lifecycle.RebaseRefusal.BaseRef = strings.Repeat("𝚿", 150)
+		lifecycle.RebaseRefusal.ExpectedRemoteHead = strings.Repeat("𝚿", 80)
+		lifecycle.RebaseRefusal.ConflictingFiles = []string{
+			strings.Repeat("𝚿", 101),
+			strings.Repeat("𝚿", 100),
+			"ok.go",
+		}
+		if err := client.Report(context.Background(), rebaseRefusalWorkID(), lifecycle); err != nil {
+			t.Fatal(err)
+		}
+		refusal := reports[0]["rebaseRefusal"].(map[string]any)
+		if units := utf16Len(refusal["kind"].(string)); units != 64 {
+			t.Fatalf("kind = %d UTF-16 units, want the 64-unit cap", units)
+		}
+		if units := utf16Len(refusal["explanation"].(string)); units != 1000 {
+			t.Fatalf("explanation = %d UTF-16 units, want the 1000-unit cap", units)
+		}
+		if units := utf16Len(refusal["baseRef"].(string)); units != 200 {
+			t.Fatalf("baseRef = %d UTF-16 units, want the 200-unit cap", units)
+		}
+		if units := utf16Len(refusal["expectedRemoteHead"].(string)); units != 100 {
+			t.Fatalf("expectedRemoteHead = %d UTF-16 units, want the 100-unit cap", units)
+		}
+		files := refusal["conflictingFiles"].([]any)
+		if len(files) != 2 || files[0].(string) != strings.Repeat("𝚿", 100) || files[1].(string) != "ok.go" {
+			t.Fatalf("conflictingFiles = %#v, want the 202-unit entry dropped and the conforming entries kept", files)
 		}
 	})
 
@@ -240,5 +286,143 @@ func TestRebaseRefusalReportRetryIsIdempotent(t *testing.T) {
 		if refusal["kind"] != "nonmechanical_conflict" || refusal["baseRef"] != "main" || refusal["expectedRemoteHead"] != "abc123" {
 			t.Fatalf("retried refusal = %#v, want the same evidence", refusal)
 		}
+	}
+}
+
+// A structured refusal whose first report fails transiently before Dispatch
+// accepts it (503, nothing committed) must not send the independent BLOCKED
+// mark: the mark would land on the same live generation, clear the hand-out
+// receipt, and park the row, so the pending retry could never transfer. The
+// retried report settles the item exclusively through the report.
+func TestRebaseRefusalTransientReportFailureSendsNoBlockedMark(t *testing.T) {
+	var mu sync.Mutex
+	var reports, marks []map[string]any
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/tasks/report"):
+			mu.Lock()
+			attempts++
+			attempt := attempts
+			mu.Unlock()
+			if attempt == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "upstream unavailable"})
+				return
+			}
+			mu.Lock()
+			reports = append(reports, body)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case r.URL.Path == "/api/pr-fix-queue/mark":
+			mu.Lock()
+			marks = append(marks, body)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		default:
+			t.Fatalf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := rebaseRefusalTestClient(t, server.URL)
+
+	lifecycle := rebaseRefusalLifecycle()
+	lifecycle.IdempotencyKey = "coderun/default/refusal-run/NeedsHuman"
+	if err := client.Report(context.Background(), rebaseRefusalWorkID(), lifecycle); err == nil {
+		t.Fatal("the transiently failed report should surface its error for the lifecycle retry")
+	}
+	mu.Lock()
+	markCount := len(marks)
+	mu.Unlock()
+	if markCount != 0 {
+		t.Fatalf("marks = %d, want none after the failed report: a BLOCKED mark on the live generation would clear the receipt the transfer requires", markCount)
+	}
+	if err := client.Report(context.Background(), rebaseRefusalWorkID(), lifecycle); err != nil {
+		t.Fatalf("the retried report should settle through the report alone: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reports) != 1 {
+		t.Fatalf("accepted reports = %d, want the one retried report", len(reports))
+	}
+	if len(marks) != 0 {
+		t.Fatalf("marks = %d, want none: the structured refusal settles exclusively through the report", len(marks))
+	}
+	if reports[0]["blockReason"] != "human_decision" || reports[0]["rebaseRefusal"] == nil {
+		t.Fatalf("retried report = %#v, want the structured refusal contract", reports[0])
+	}
+}
+
+// The report was accepted — Dispatch settled the transfer — but the response
+// was lost on the wire: the client sees a transport failure and must not send
+// the independent BLOCKED mark, which could clear a live receipt on the
+// settled row. The idempotency-keyed retry replays the stored resolution.
+func TestRebaseRefusalLostResponseAfterAcceptanceSendsNoBlockedMark(t *testing.T) {
+	var mu sync.Mutex
+	var accepted, marks []map[string]any
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/tasks/report"):
+			mu.Lock()
+			attempts++
+			attempt := attempts
+			mu.Unlock()
+			if attempt == 1 {
+				// Accepted, then the response is lost: record the body and
+				// close the connection without writing any reply.
+				mu.Lock()
+				accepted = append(accepted, body)
+				mu.Unlock()
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Errorf("hijacking the connection: %v", err)
+					return
+				}
+				_ = conn.Close()
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case r.URL.Path == "/api/pr-fix-queue/mark":
+			mu.Lock()
+			marks = append(marks, body)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		default:
+			t.Fatalf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := rebaseRefusalTestClient(t, server.URL)
+
+	lifecycle := rebaseRefusalLifecycle()
+	lifecycle.IdempotencyKey = "coderun/default/refusal-run/NeedsHuman"
+	if err := client.Report(context.Background(), rebaseRefusalWorkID(), lifecycle); err == nil {
+		t.Fatal("the lost response should surface as a report failure")
+	}
+	mu.Lock()
+	acceptedCount := len(accepted)
+	markCount := len(marks)
+	mu.Unlock()
+	if acceptedCount != 1 {
+		t.Fatalf("accepted reports = %d, want the one accepted report", acceptedCount)
+	}
+	if markCount != 0 {
+		t.Fatalf("marks = %d, want none after the lost response: the mark could clear a live receipt on the settled row", markCount)
+	}
+	if err := client.Report(context.Background(), rebaseRefusalWorkID(), lifecycle); err != nil {
+		t.Fatalf("the idempotency-keyed retry should replay the stored resolution: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(marks) != 0 {
+		t.Fatalf("marks = %d, want none on the retry either", len(marks))
+	}
+	if len(accepted) != 1 {
+		t.Fatalf("accepted reports = %d, want the retry to replay, not re-settle", len(accepted))
 	}
 }

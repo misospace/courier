@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/source"
 )
 
@@ -190,5 +191,53 @@ func TestLifecycleForPhaseCarriesRebaseRefusal(t *testing.T) {
 	failed := lifecycleForPhase(courierv1alpha1.PhaseFailed, courierv1alpha1.ModeRebase, source.StateInProgress, "", nil, intent)
 	if failed.RebaseRefusal != nil {
 		t.Fatalf("failed report carries a refusal: %#v", failed.RebaseRefusal)
+	}
+}
+
+// The writer's worst-case handoff shape — the max-bound escape-heavy refusal
+// marshaled on the shared MarshalTerminationLine path — parses and persists:
+// the operator's parse accepts the line, and the durable diagnostic keeps the
+// typed kind with the bounded evidence.
+func TestParseCoordinatorTerminationMaxBoundRefusal(t *testing.T) {
+	run := admissionRun("maxbound-run", "local", courierv1alpha1.PhaseRunning)
+	exit := int32(exitNeedsHuman)
+	pod := coordinatorPod(run, exit)
+	files := make([]string, 20)
+	for i := range files {
+		files[i] = strings.Repeat("x<>", 66) + "xy"
+	}
+	message := terminationMessage{
+		Phase: "NeedsHuman", Result: "needs-human", ExitCode: exit,
+		Outcome: "needs_decision", Reason: "semantic conflict in code.go",
+		Category: string(courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision),
+		RebaseRefusal: &courierv1alpha1.RebaseRefusalEvidence{
+			Kind:               "nonmechanical_conflict",
+			ConflictingFiles:   files,
+			Explanation:        strings.Repeat("<>&", 333) + "&",
+			BaseRef:            strings.Repeat("v<1>", 40),
+			ExpectedRemoteHead: strings.Repeat("<ab>", 20),
+		},
+	}
+	pod.Status.ContainerStatuses[0].State.Terminated.Message = executor.MarshalTerminationLine(message)
+
+	parsed, valid := parseCoordinatorTermination(pod)
+	if !valid {
+		t.Fatal("the max-bound escape-heavy handoff did not parse")
+	}
+	if parsed.RebaseRefusal == nil || parsed.RebaseRefusal.Kind != "nonmechanical_conflict" {
+		t.Fatalf("parsed refusal = %#v, want the typed evidence", parsed.RebaseRefusal)
+	}
+
+	now := time.Date(2026, 12, 12, 1, 2, 3, 0, time.UTC)
+	diagnostic := buildTerminalDiagnostic(now, &exit, "", "needs_decision", "", false, pod, "")
+	refusal := diagnostic.RebaseRefusal
+	if refusal == nil || refusal.Kind != "nonmechanical_conflict" {
+		t.Fatalf("diagnostic RebaseRefusal = %#v, want the persisted typed evidence", diagnostic.RebaseRefusal)
+	}
+	if len(refusal.ConflictingFiles) != 20 || refusal.ConflictingFiles[0] != files[0] {
+		t.Fatalf("persisted conflictingFiles = %#v, want the bounded 20 entries", refusal.ConflictingFiles)
+	}
+	if utf8.RuneCountInString(refusal.Explanation) > 1000 {
+		t.Fatalf("persisted explanation runes = %d, want the 1000-rune bound", utf8.RuneCountInString(refusal.Explanation))
 	}
 }

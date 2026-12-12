@@ -214,4 +214,36 @@ func TestRebaseRefusalEvidenceBounds(t *testing.T) {
 			t.Fatalf("expectedRemoteHead runes = %d, want a 100-rune cap", utf8.RuneCountInString(got.ExpectedRemoteHead))
 		}
 	})
+
+	t.Run("astral text is bounded in UTF-16 code units", func(t *testing.T) {
+		// The wire receiver measures JavaScript string length (UTF-16 code
+		// units), which a rune count can exceed: astral entries past the
+		// 200-unit cap are dropped and astral text is cut on the UTF-16
+		// bound, never past it.
+		outcome := rebase.Result{
+			LeaseHead: strings.Repeat("𝚿", 60),
+			Conflict: &rebase.ConflictReport{
+				Base: strings.Repeat("𝚿", 150),
+				Files: []string{
+					strings.Repeat("𝚿", 101),
+					strings.Repeat("𝚿", 100),
+					"ok.go",
+				},
+				Reason: strings.Repeat("𝚿", 600),
+			},
+		}
+		got := rebaseRefusalEvidence(outcome, red)
+		if len(got.ConflictingFiles) != 2 || got.ConflictingFiles[0] != strings.Repeat("𝚿", 100) || got.ConflictingFiles[1] != "ok.go" {
+			t.Fatalf("conflictingFiles = %#v, want the 202-unit entry dropped and the conforming entries kept", got.ConflictingFiles)
+		}
+		if utf16Len(got.Explanation) != 1000 || utf8.RuneCountInString(got.Explanation) != 500 {
+			t.Fatalf("explanation units = %d (runes = %d), want a 1000-UTF-16-unit cut", utf16Len(got.Explanation), utf8.RuneCountInString(got.Explanation))
+		}
+		if utf16Len(got.BaseRef) != 200 {
+			t.Fatalf("baseRef units = %d, want the 200-UTF-16-unit cap", utf16Len(got.BaseRef))
+		}
+		if utf16Len(got.ExpectedRemoteHead) != 100 {
+			t.Fatalf("expectedRemoteHead units = %d, want the 100-UTF-16-unit cap", utf16Len(got.ExpectedRemoteHead))
+		}
+	})
 }

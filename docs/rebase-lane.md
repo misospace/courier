@@ -82,7 +82,7 @@ binary takes an explicit branch before workspace preparation:
 | --- | --- | --- | --- |
 | published | exit 0 | Verifying | (world verification settles it) |
 | up-to-date | exit 3, declared no-change | Verifying | (world verification settles it) |
-| semantic conflict | exit 2, needs-decision | NeedsHuman | `blocked` + BLOCKED mark (a human decides), carrying bounded `rebaseRefusal` evidence |
+| semantic conflict | exit 2, needs-decision | NeedsHuman | `blocked` report settling the item alone (human decision or episode transfer), carrying bounded `rebaseRefusal` evidence |
 | remote head moved | exit 1 | Failed | `failed` (the source's attempt cap governs) |
 | failed | exit 1 | Failed | `failed` |
 
@@ -95,11 +95,16 @@ evidence as a bounded `rebaseRefusal` object — `kind`
 (`nonmechanical_conflict`), conflicting files, the redacted worker reason, the
 base ref, and the verified remote head — with `blockReason: human_decision`,
 so a Dispatch receiver can transfer the conflict episode onto an authorized
-repair attempt. The fields are evidence only: the source derives episode
-identity from its own row state, and the values are bounded and redacted at
-every hop (executor, operator durable status, source adapter), so a malformed
-value fails closed to the ordinary blocked body. Every other ending keeps its
-current report unchanged.
+repair attempt. The report settles the queue item exclusively: no independent
+BLOCKED mark rides alongside it, because a mark landing after a failed or
+ambiguous report would clear the live receipt the transfer requires. The
+fields are evidence only: the source derives episode identity from its own row
+state, and the values are bounded and redacted at every hop (executor,
+operator durable status, source adapter) — wire bounds count UTF-16 code
+units, the receiver's JavaScript string length, and the handoff line drops
+optional refusal detail before the reason gives ground so it fits the pod
+termination-message budget — so a malformed value fails closed to the ordinary
+blocked body. Every other ending keeps its current report unchanged.
 
 ## The rebase-only intake contract
 

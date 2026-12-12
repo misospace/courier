@@ -8,7 +8,6 @@ import (
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/rebase"
 	"strings"
-	"unicode/utf8"
 )
 
 // runRebaseMode is the rebase execution path (#715). It runs in trusted
@@ -103,7 +102,8 @@ func runRebaseMode(ctx context.Context, report reporter, cfg config) int {
 // rebaseRefusalEvidence builds the bounded, redacted refusal evidence the
 // semantic-conflict ending carries to the source (#1077). Non-conforming file
 // entries are dropped, never rewritten; oversized text is cut on a rune
-// boundary. It returns nil when the engine recorded no conflict.
+// boundary within the receiver's UTF-16 length bound. It returns nil when the
+// engine recorded no conflict.
 func rebaseRefusalEvidence(outcome rebase.Result, red *courierlog.Redactor) *courierv1alpha1.RebaseRefusalEvidence {
 	if outcome.Conflict == nil {
 		return nil
@@ -118,12 +118,13 @@ func rebaseRefusalEvidence(outcome rebase.Result, red *courierlog.Redactor) *cou
 }
 
 // boundRefusalFiles keeps the Dispatch-conforming file entries: trimmed,
-// non-empty, no control characters, at most 200 chars, capped at 20.
+// non-empty, no control characters, at most 200 UTF-16 code units — the
+// receiver measures string length in UTF-16 units — capped at 20.
 func boundRefusalFiles(files []string) []string {
 	bounded := make([]string, 0, len(files))
 	for _, file := range files {
 		file = strings.TrimSpace(file)
-		if file == "" || utf8.RuneCountInString(file) > 200 || hasRefusalControlChar(file) {
+		if file == "" || utf16Len(file) > 200 || hasRefusalControlChar(file) {
 			continue
 		}
 		bounded = append(bounded, file)
@@ -134,12 +135,40 @@ func boundRefusalFiles(files []string) []string {
 	return bounded
 }
 
-// boundRefusalText cuts text to at most max characters on a rune boundary.
+// boundRefusalText cuts text to at most max UTF-16 code units on a rune
+// boundary: Dispatch's parser measures with JavaScript string length, which
+// counts UTF-16 code units, so a Go rune count can exceed the receiver's
+// bound and 400 the report.
 func boundRefusalText(text string, max int) string {
-	if utf8.RuneCountInString(text) <= max {
+	if utf16Len(text) <= max {
 		return text
 	}
-	return string([]rune(text)[:max])
+	units := 0
+	for i, r := range text {
+		width := 1
+		if r >= 0x10000 {
+			width = 2
+		}
+		if units+width > max {
+			return text[:i]
+		}
+		units += width
+	}
+	return text
+}
+
+// utf16Len counts text's UTF-16 code units — the length JavaScript's .length
+// reports for the string.
+func utf16Len(text string) int {
+	units := 0
+	for _, r := range text {
+		if r >= 0x10000 {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return units
 }
 
 // hasRefusalControlChar reports whether text carries a C0 control character
