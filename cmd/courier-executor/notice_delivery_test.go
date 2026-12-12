@@ -516,6 +516,45 @@ func TestNoticePublisherResolutionGatesMarkerMatch(t *testing.T) {
 	}
 }
 
+// TestNoticePublisherMatchIsCaseInsensitive pins that the publisher check folds
+// case the way every other forge identity comparison in this codebase does:
+// GitHub may report an account login in any case, so a marker attributed to a
+// login differing only by case is still this run's own notice. A login that
+// differs by more than case stays a look-alike and withholds, so folding never
+// suppresses a real delivery.
+func TestNoticePublisherMatchIsCaseInsensitive(t *testing.T) {
+	identity := computeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+	for _, tc := range []struct {
+		name      string
+		author    string
+		publisher string
+		wantState courierv1alpha1.NoticeDeliveryState
+	}{
+		{"comment author in a different case confirms the receipt", "CoUrIeR-Bot", "courier-bot", courierv1alpha1.NoticeDeliveryPosted},
+		{"resolved publisher in a different case confirms the receipt", "courier-bot", "CoUrIeR-BOT", courierv1alpha1.NoticeDeliveryPosted},
+		{"login differing by more than case withholds", "courier-robot", "courier-bot", courierv1alpha1.NoticeDeliveryUnknown},
+		{"look-alike differing by case and a letter withholds", "Courier-Robot", "courier-bot", courierv1alpha1.NoticeDeliveryUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &publisherStub{stubNoticeForge: &stubNoticeForge{
+				caps:     forge.NewCapabilities(forge.CapabilityListComments, forge.CapabilityCommentWorkItem),
+				complete: true,
+				comments: []forge.Comment{{ID: "555", Author: tc.author, Body: noticeMarkerLine(identity)}},
+			}, publisher: tc.publisher}
+			delivery := deliverWithStub(t, stub, outcomeNeedsDecision, true)
+			if delivery.State != tc.wantState {
+				t.Fatalf("state = %v, want %v", delivery.State, tc.wantState)
+			}
+			if stub.writes != 0 {
+				t.Fatalf("a reconciling notice must never write blind, got %d writes", stub.writes)
+			}
+			if tc.wantState == courierv1alpha1.NoticeDeliveryPosted && delivery.CommentID != "555" {
+				t.Fatalf("commentID = %v, want the observed 555", delivery.CommentID)
+			}
+		})
+	}
+}
+
 // TestNoticeMarkerWithoutPublisherResolverIsUnknown pins the conservative
 // fallback for a seam that does not implement publisher identity resolution:
 // the marker match stays unverifiable, so the notice is withheld as unknown
