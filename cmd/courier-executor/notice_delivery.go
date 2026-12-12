@@ -182,10 +182,10 @@ func (r reporter) writeNotice(ctx context.Context, provider noticeForge, notice 
 
 // noticeReconciliation is the outcome of one authoritative notice lookup:
 // noticeAbsent is a proved-empty exhaustive listing, noticeObserved is the
-// notice's own marker already published on this exact target by an attributed
-// author, and noticeReadInconclusive is a read that cannot rule out an
+// notice's own marker already published on this exact target by this run's own
+// publisher, and noticeReadInconclusive is a read that cannot rule out an
 // earlier delivery — it failed, stopped at the listing bound, or matched the
-// marker without an attributable publisher.
+// marker without a verified publisher.
 type noticeReconciliation int
 
 const (
@@ -197,9 +197,12 @@ const (
 // findNoticeComment reports the forge comment identity of the notice already
 // posted for this identity on this exact target. A match counts only when the
 // marker sits at its defined boundary — the exact first line of the body,
-// where the producer writes it — under a publisher the forge attributes, so a
-// quoted or model-authored mention elsewhere in a body is never an
-// authoritative receipt. Anything short of that, including a failed or
+// where the producer writes it — and the forge attributes that body to the
+// publisher this run's own credential resolves to. The marker identity is
+// identity, not authentication: any other attributed publisher, and a
+// credential that cannot vouch for itself, leave provenance unverified, so the
+// match withholds rather than claiming a receipt that could suppress a
+// delivery. Anything short of a verified match, including a failed or
 // bound-truncated read, is inconclusive and the caller must not write blind.
 func findNoticeComment(ctx context.Context, provider noticeForge, repo string, ref int, identity string) (string, noticeReconciliation) {
 	comments, complete, err := provider.ListCommentsComplete(ctx, forge.PullRequestRef{Repo: repo, Number: ref})
@@ -211,12 +214,31 @@ func findNoticeComment(ctx context.Context, provider noticeForge, repo string, r
 		if commentFirstLine(comment.Body) != marker {
 			continue
 		}
-		if comment.Author == "" {
+		publisher, verified := authenticatedPublisher(ctx, provider)
+		if !verified || comment.Author != publisher {
 			return "", noticeReadInconclusive
 		}
 		return comment.ID, noticeObserved
 	}
 	return "", noticeAbsent
+}
+
+// authenticatedPublisher resolves the forge login this run's publishing
+// credential authenticates as, so a marker match can be tied to the identity
+// that writes the notice. A provider offering no identity resolution, a
+// credential that cannot answer, and an empty login all leave the publisher
+// unverifiable, which a match must never be read as.
+func authenticatedPublisher(ctx context.Context, provider noticeForge) (string, bool) {
+	resolver, ok := provider.(forge.PublisherResolver)
+	if !ok {
+		return "", false
+	}
+	login, err := resolver.AuthenticatedPublisher(ctx)
+	if err != nil {
+		return "", false
+	}
+	login = strings.TrimSpace(login)
+	return login, login != ""
 }
 
 // commentFirstLine returns the body's first line without its line terminator,

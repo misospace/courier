@@ -510,6 +510,19 @@ func (c *Client) CreateComment(ctx context.Context, owner, repo string, number i
 	return err
 }
 
+// Viewer is the GitHub account the client's credential authenticates as.
+type Viewer struct {
+	Login string `json:"login"`
+}
+
+// GetViewer resolves the account this client's credential authenticates as,
+// which is the identity every comment it posts is attributed to.
+func (c *Client) GetViewer(ctx context.Context) (Viewer, error) {
+	var out Viewer
+	err := c.doJSON(ctx, http.MethodGet, "user", nil, &out)
+	return out, err
+}
+
 // conversationListPageCap bounds the conversation and review listings.
 // Bodies on an attacker-visible pull request can be inflated, and the
 // reviewer's handoff rides one managed body, so an unbounded paged read of

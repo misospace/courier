@@ -27,6 +27,7 @@ var _ forge.RepositoryPolicyProvider = (*Provider)(nil)
 var _ forge.PullRequestHeadLister = (*Provider)(nil)
 var _ forge.LabeledWorkItemLister = (*Provider)(nil)
 var _ forge.WorkItemLabelMutator = (*Provider)(nil)
+var _ forge.PublisherResolver = (*Provider)(nil)
 
 // redactedError is an error whose string form was sanitized with
 // forge.RedactDetail before it crossed the forge boundary. It unwraps to the
@@ -499,6 +500,18 @@ func (p *Provider) CommentWorkItem(ctx context.Context, ref forge.WorkItemRef, b
 		return forge.Comment{}, boundaryError(err)
 	}
 	return forge.Comment{ID: strconv.FormatInt(c.ID, 10), Body: c.Body, URL: c.HTMLURL}, nil
+}
+
+// AuthenticatedPublisher reports the login this provider's credential
+// authenticates as, resolved through the same client that posts the comment.
+// An empty login leaves publisher provenance unverifiable, which a caller
+// reconciling one managed body must read as unknown rather than as a match.
+func (p *Provider) AuthenticatedPublisher(ctx context.Context) (string, error) {
+	viewer, err := p.client.GetViewer(ctx)
+	if err != nil {
+		return "", boundaryError(err)
+	}
+	return strings.TrimSpace(viewer.Login), nil
 }
 
 // ListWorkItemsByLabel lists the open work items carrying label in one

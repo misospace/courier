@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -62,12 +63,16 @@ func TestBoundedNoticeReasonTrimsToBound(t *testing.T) {
 // forge actually created (status 0 means 200). When pageFill is positive every
 // listing page answers with that many filler comments, so a read bounded at
 // the client's page cap can be pinned without 2000 hand-written entries.
+// viewerLogin is the login the /user identity endpoint attributes the
+// credential to; empty makes that endpoint refuse, pinning a credential that
+// cannot vouch for its own publisher identity.
 type forgeFixture struct {
-	server     *httptest.Server
-	mu         sync.Mutex
-	posted     []string
-	listStatus int
-	pageFill   int
+	server      *httptest.Server
+	mu          sync.Mutex
+	posted      []string
+	listStatus  int
+	pageFill    int
+	viewerLogin string
 }
 
 func (f *forgeFixture) comments() []string {
@@ -82,6 +87,18 @@ func newForgeFixture(t *testing.T, postStatus, listStatus int, listBody string) 
 	filler := fillerComments()
 	fixture.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/user") {
+			fixture.mu.Lock()
+			login := fixture.viewerLogin
+			fixture.mu.Unlock()
+			if login == "" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"message":"identity unavailable"}`)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"login":%q}`, login)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/comments") {
 			if r.Method == http.MethodPost {
 				body, _ := io.ReadAll(r.Body)
@@ -227,13 +244,16 @@ func TestOutcomeNoticeNotAttemptedWithoutRef(t *testing.T) {
 }
 
 // TestOutcomeNoticeNotDuplicatedWhenAlreadyPosted seeds the target with a
-// comment already carrying this run's notice identity, then proves the run
-// recognizes it and posts nothing new, reporting a posted receipt with the
-// observed comment id.
+// comment already carrying this run's notice marker under the login the run's
+// credential resolves to, then proves the run recognizes it as its own receipt
+// and posts nothing new, reporting a posted receipt with the observed comment
+// id.
 func TestOutcomeNoticeNotDuplicatedWhenAlreadyPosted(t *testing.T) {
 	identity := computeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
 	seed := `[{"id":555,"user":{"login":"courier-bot"},"body":"` + strings.ReplaceAll(noticeMarkerLine(identity), `"`, `\"`) + `"}]`
-	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, 0, seed), "7", "Which payment provider should the run use?")
+	fixture := newForgeFixture(t, http.StatusOK, 0, seed)
+	fixture.viewerLogin = "courier-bot"
+	code, out, comments := needsDecisionRun(t, fixture, "7", "Which payment provider should the run use?")
 	if code != exitNeedsHuman {
 		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
 	}
@@ -271,14 +291,16 @@ func TestOutcomeNoticeQuotedMarkerDoesNotSuppressDelivery(t *testing.T) {
 }
 
 // TestOutcomeNoticeUnattributedMarkerIsInconclusive seeds a body whose first
-// line is the marker but whose publisher the forge does not attribute. An
-// unattributable match cannot be accepted as this run's receipt, and writing
-// anyway could duplicate a delivery that landed, so the notice is withheld as
-// unknown.
+// line is the marker but whose publisher the forge does not attribute, while
+// the run's credential does resolve to a login. A match the credential cannot
+// vouch for cannot be accepted as this run's receipt, and writing anyway could
+// duplicate a delivery that landed, so the notice is withheld as unknown.
 func TestOutcomeNoticeUnattributedMarkerIsInconclusive(t *testing.T) {
 	identity := computeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
 	seed := `[{"id":555,"body":"` + strings.ReplaceAll(noticeMarkerLine(identity), `"`, `\"`) + `"}]`
-	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, 0, seed), "7", "Which provider?")
+	fixture := newForgeFixture(t, http.StatusOK, 0, seed)
+	fixture.viewerLogin = "courier-bot"
+	code, out, comments := needsDecisionRun(t, fixture, "7", "Which provider?")
 	if code != exitNeedsHuman {
 		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
 	}
@@ -288,6 +310,51 @@ func TestOutcomeNoticeUnattributedMarkerIsInconclusive(t *testing.T) {
 	notice := noticeFromLine(t, out)
 	if notice["state"] != string(courierv1alpha1.NoticeDeliveryUnknown) {
 		t.Fatalf("an unattributed marker match must be unknown, got %v", notice["state"])
+	}
+}
+
+// TestOutcomeNoticeMarkerFromOtherPublisherIsUnknown seeds a marker match
+// attributed to a login the run's credential does not resolve to. Another
+// publisher's notice with this run's marker is not this run's receipt: the
+// write is withheld as unknown rather than claimed or blindly retried, so a
+// notice another actor posted under the same identity cannot be laundered
+// into a duplicate or a false receipt.
+func TestOutcomeNoticeMarkerFromOtherPublisherIsUnknown(t *testing.T) {
+	identity := computeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
+	seed := `[{"id":555,"user":{"login":"someone-else"},"body":"` + strings.ReplaceAll(noticeMarkerLine(identity), `"`, `\"`) + `"}]`
+	fixture := newForgeFixture(t, http.StatusOK, 0, seed)
+	fixture.viewerLogin = "courier-bot"
+	code, out, comments := needsDecisionRun(t, fixture, "7", "Which provider?")
+	if code != exitNeedsHuman {
+		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
+	}
+	if len(comments) != 0 {
+		t.Fatalf("a marker match from another publisher must suppress the write, got %d comments", len(comments))
+	}
+	notice := noticeFromLine(t, out)
+	if notice["state"] != string(courierv1alpha1.NoticeDeliveryUnknown) {
+		t.Fatalf("a mismatching publisher must be unknown, got %v", notice["state"])
+	}
+}
+
+// TestOutcomeNoticeMarkerWithUnavailableIdentityIsUnknown seeds a marker match
+// while the credential cannot answer for its own identity. Provenance stays
+// unverifiable, so the match is withheld as unknown rather than accepted or
+// blindly retried.
+func TestOutcomeNoticeMarkerWithUnavailableIdentityIsUnknown(t *testing.T) {
+	identity := computeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
+	seed := `[{"id":555,"user":{"login":"courier-bot"},"body":"` + strings.ReplaceAll(noticeMarkerLine(identity), `"`, `\"`) + `"}]`
+	fixture := newForgeFixture(t, http.StatusOK, 0, seed)
+	code, out, comments := needsDecisionRun(t, fixture, "7", "Which provider?")
+	if code != exitNeedsHuman {
+		t.Fatalf("exit = %d, want NeedsHuman; out=%q", code, out)
+	}
+	if len(comments) != 0 {
+		t.Fatalf("an unverifiable publisher must suppress the write, got %d comments", len(comments))
+	}
+	notice := noticeFromLine(t, out)
+	if notice["state"] != string(courierv1alpha1.NoticeDeliveryUnknown) {
+		t.Fatalf("an unavailable identity must be unknown, got %v", notice["state"])
 	}
 }
 
@@ -365,7 +432,7 @@ func (s *stubNoticeForge) CommentWorkItem(context.Context, forge.WorkItemRef, st
 	return forge.Comment{ID: "1"}, nil
 }
 
-func deliverWithStub(t *testing.T, stub *stubNoticeForge, scope string, reconcile bool) *courierv1alpha1.NoticeDelivery {
+func deliverWithStub(t *testing.T, stub noticeForge, scope string, reconcile bool) *courierv1alpha1.NoticeDelivery {
 	t.Helper()
 	r := reporter{
 		events: courierlog.NewEmitter(io.Discard, courierlog.LevelInfo),
@@ -393,6 +460,79 @@ func TestCoverageCommentWritesWithoutListCapability(t *testing.T) {
 	delivery := deliverWithStub(t, stub, "coverage", false)
 	if delivery.State != courierv1alpha1.NoticeDeliveryPosted || stub.writes != 1 {
 		t.Fatalf("the non-reconciling handoff comment must stay best-effort: state=%v writes=%d", delivery.State, stub.writes)
+	}
+}
+
+// publisherStub layers the optional publisher identity resolution on top of
+// the notice seam double, so each resolver outcome can be pinned against one
+// seeded marker match.
+type publisherStub struct {
+	*stubNoticeForge
+	publisher string
+	err       error
+}
+
+func (s *publisherStub) AuthenticatedPublisher(context.Context) (string, error) {
+	return s.publisher, s.err
+}
+
+// TestNoticePublisherResolutionGatesMarkerMatch pins that a marker match only
+// becomes a receipt when the seam's optional identity resolution vouches for
+// the comment's author: a matching publisher confirms it, a mismatching
+// publisher, an empty login, and a resolver failure all withhold the write as
+// unknown, and a seam offering no identity resolution at all withholds it too
+// — identity is never assumed from the marker alone.
+func TestNoticePublisherResolutionGatesMarkerMatch(t *testing.T) {
+	identity := computeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+	marker := []forge.Comment{{ID: "555", Author: "courier-bot", Body: noticeMarkerLine(identity)}}
+	for _, tc := range []struct {
+		name      string
+		publisher string
+		err       error
+		wantState courierv1alpha1.NoticeDeliveryState
+	}{
+		{"matching publisher confirms the receipt", "courier-bot", nil, courierv1alpha1.NoticeDeliveryPosted},
+		{"mismatching publisher withholds", "someone-else", nil, courierv1alpha1.NoticeDeliveryUnknown},
+		{"empty publisher withholds", "", nil, courierv1alpha1.NoticeDeliveryUnknown},
+		{"resolver failure withholds", "", errors.New("identity refused"), courierv1alpha1.NoticeDeliveryUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &publisherStub{stubNoticeForge: &stubNoticeForge{
+				caps:     forge.NewCapabilities(forge.CapabilityListComments, forge.CapabilityCommentWorkItem),
+				complete: true,
+				comments: marker,
+			}, publisher: tc.publisher, err: tc.err}
+			delivery := deliverWithStub(t, stub, outcomeNeedsDecision, true)
+			if delivery.State != tc.wantState {
+				t.Fatalf("state = %v, want %v", delivery.State, tc.wantState)
+			}
+			if stub.writes != 0 {
+				t.Fatalf("a reconciling notice must never write blind, got %d writes", stub.writes)
+			}
+			if tc.wantState == courierv1alpha1.NoticeDeliveryPosted && delivery.CommentID != "555" {
+				t.Fatalf("commentID = %v, want the observed 555", delivery.CommentID)
+			}
+		})
+	}
+}
+
+// TestNoticeMarkerWithoutPublisherResolverIsUnknown pins the conservative
+// fallback for a seam that does not implement publisher identity resolution:
+// the marker match stays unverifiable, so the notice is withheld as unknown
+// rather than accepted or retried blind.
+func TestNoticeMarkerWithoutPublisherResolverIsUnknown(t *testing.T) {
+	identity := computeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+	stub := &stubNoticeForge{
+		caps:     forge.NewCapabilities(forge.CapabilityListComments, forge.CapabilityCommentWorkItem),
+		complete: true,
+		comments: []forge.Comment{{ID: "555", Author: "courier-bot", Body: noticeMarkerLine(identity)}},
+	}
+	delivery := deliverWithStub(t, stub, outcomeNeedsDecision, true)
+	if delivery.State != courierv1alpha1.NoticeDeliveryUnknown {
+		t.Fatalf("state = %v, want unknown when the seam cannot resolve a publisher", delivery.State)
+	}
+	if stub.writes != 0 {
+		t.Fatalf("an unverifiable marker match must not write, got %d writes", stub.writes)
 	}
 }
 
