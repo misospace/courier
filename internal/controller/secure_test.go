@@ -1210,7 +1210,7 @@ func TestLaunchSecureProvisionsTopology(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LaunchSecure: %v", err)
 	}
-	if result.Requeue || result.RequeueAfter > 0 {
+	if result.RequeueAfter > 0 {
 		t.Fatalf("provisioning returned a requeue: %#v", result)
 	}
 
@@ -2709,8 +2709,8 @@ func TestReconcileControlLossReturnsToClaimed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a lost control pod must relaunch the round")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a relaunch requeue; a lost control pod must relaunch the round")
 	}
 	var updated courier.CoderRun
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(run), &updated); err != nil {
@@ -2784,8 +2784,8 @@ func TestReconcileControlLossWithoutStatusReturnsToClaimed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; an unobservable dead control pod must relaunch the round")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a relaunch requeue; an unobservable dead control pod must relaunch the round")
 	}
 	var updated courier.CoderRun
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(run), &updated); err != nil {
@@ -2856,7 +2856,7 @@ func TestReconcileControlLossAtCeilingFencesThenNeedsHuman(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if result.Requeue || result.RequeueAfter != 0 {
+	if result.RequeueAfter != 0 {
 		t.Fatalf("result = %#v, want no requeue; the ceiling hand-off terminalizes in this reconcile", result)
 	}
 	var updated courier.CoderRun
@@ -3021,8 +3021,8 @@ func TestWedgeOfSecureRunReapsOnlyCoordinatorAndFencesRound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if !result.Requeue {
-		t.Fatalf("Requeue = false, want true; a wedged control must relaunch the round")
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("RequeueAfter = 0, want a relaunch requeue; a wedged control must relaunch the round")
 	}
 	var updated courier.CoderRun
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(run), &updated); err != nil {
@@ -3085,7 +3085,7 @@ func TestWedgeOfSecureRunAtCeilingFencesThenNeedsHuman(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if result.Requeue || result.RequeueAfter != 0 {
+	if result.RequeueAfter != 0 {
 		t.Fatalf("result = %#v, want no requeue; the ceiling hand-off terminalizes in this reconcile", result)
 	}
 	var updated courier.CoderRun
@@ -3294,7 +3294,7 @@ func TestWedgeOfSecureRunAtConfiguredCeilingFencesThenNeedsHuman(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if result.Requeue || result.RequeueAfter != 0 {
+	if result.RequeueAfter != 0 {
 		t.Fatalf("result = %#v, want no requeue; the configured-ceiling hand-off terminalizes in this reconcile", result)
 	}
 	var updated courier.CoderRun
@@ -3499,9 +3499,6 @@ func TestSecureBrokenTopologyDefersChargeUntilControlObjectIsGone(t *testing.T) 
 	if result.RequeueAfter != secureRequeueDelay {
 		t.Fatalf("RequeueAfter = %v, want %v; a delete still re-confirming defers", result.RequeueAfter, secureRequeueDelay)
 	}
-	if result.Requeue {
-		t.Fatal("Requeue = true, want false; a deferred charge must not relaunch")
-	}
 	var updated courier.CoderRun
 	if err := c.Get(ctx, client.ObjectKeyFromObject(run), &updated); err != nil {
 		t.Fatal(err)
@@ -3539,8 +3536,8 @@ func TestSecureBrokenTopologyDefersChargeUntilControlObjectIsGone(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if !result.Requeue {
-		t.Fatal("Requeue = false, want true; a confirmed-gone loss must relaunch")
+	if result.RequeueAfter <= 0 {
+		t.Fatal("RequeueAfter = 0, want a relaunch requeue; a confirmed-gone loss must relaunch")
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(run), &updated); err != nil {
 		t.Fatal(err)
@@ -3595,8 +3592,8 @@ func TestSecureBrokenTopologyChargesRecoverableControlInPlace(t *testing.T) {
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v, want the broken topology handled", handled, err)
 	}
-	if result.RequeueAfter != 0 || !result.Requeue {
-		t.Fatalf("result = %+v, want Requeue with no requeue delay; a recoverable control object is charged in place, not deferred", result)
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("result = %+v, want a relaunch requeue; a recoverable control object is charged in place, not deferred", result)
 	}
 	var updated courier.CoderRun
 	if err := c.Get(ctx, client.ObjectKeyFromObject(run), &updated); err != nil {
@@ -3751,7 +3748,7 @@ func TestFenceAndRelaunchToleratesControlPodVanishingBeforeReread(t *testing.T) 
 	if err != nil {
 		t.Fatalf("fenceAndRelaunch: %v", err)
 	}
-	if !handled || !result.Requeue {
+	if !handled || result.RequeueAfter <= 0 {
 		t.Fatalf("handled=%v result=%+v, want the relaunch handled with a requeue", handled, result)
 	}
 	var updated courier.CoderRun
@@ -3809,7 +3806,7 @@ func TestSecureBrokenTopologyReobservesWhenControlPodWasReplaced(t *testing.T) {
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v, want the broken topology handled", handled, err)
 	}
-	if result.RequeueAfter != secureRequeueDelay || result.Requeue {
+	if result.RequeueAfter != secureRequeueDelay {
 		t.Fatalf("result = %+v, want a bounded re-observation after the conflict; a conflicted delete must not act", result)
 	}
 	if len(enforcing.preconditions) == 0 {
@@ -3930,8 +3927,8 @@ func TestSecureBrokenTopologyJudgesCeilingFromLiveRun(t *testing.T) {
 		if api.runReads == 0 {
 			t.Fatal("the ceiling judgement must read the run through the uncached APIReader, not the cached Client")
 		}
-		if !result.Requeue || result.RequeueAfter != 0 {
-			t.Fatalf("result = %+v, want an immediate relaunch below the world's ceiling", result)
+		if result.RequeueAfter <= 0 {
+			t.Fatalf("result = %+v, want a relaunch below the world's ceiling", result)
 		}
 		var updated courier.CoderRun
 		if err := c.Get(ctx, client.ObjectKeyFromObject(run), &updated); err != nil {
@@ -4008,8 +4005,8 @@ func TestObserveTopologyDefersBrokenBrokerForYoungControl(t *testing.T) {
 		if err != nil || !handled {
 			t.Fatalf("handled=%v err=%v, want the broker-verdict grace to defer the round", handled, err)
 		}
-		if result.RequeueAfter != secureRequeueDelay || result.Requeue {
-			t.Fatalf("result = %+v, want the deferred requeue without an immediate relaunch", result)
+		if result.RequeueAfter != secureRequeueDelay {
+			t.Fatalf("result = %+v, want the deferred requeue without a relaunch", result)
 		}
 		var updated courier.CoderRun
 		if err := c.Get(ctx, client.ObjectKeyFromObject(run), &updated); err != nil {
@@ -4050,8 +4047,8 @@ func TestObserveTopologyDefersBrokenBrokerForYoungControl(t *testing.T) {
 		if err != nil || !handled {
 			t.Fatalf("handled=%v err=%v, want the worker loss fenced", handled, err)
 		}
-		if !result.Requeue || result.RequeueAfter != 0 {
-			t.Fatalf("result = %+v, want an immediate relaunch, not the grace deferral", result)
+		if result.RequeueAfter <= 0 {
+			t.Fatalf("result = %+v, want a relaunch, not the grace deferral", result)
 		}
 		assertRoundFencedAndCharged(t, c, run)
 	})
@@ -4073,8 +4070,8 @@ func TestObserveTopologyDefersBrokenBrokerForYoungControl(t *testing.T) {
 		if err != nil || !handled {
 			t.Fatalf("handled=%v err=%v, want the vanished broker fenced", handled, err)
 		}
-		if !result.Requeue || result.RequeueAfter != 0 {
-			t.Fatalf("result = %+v, want an immediate relaunch, not the grace deferral", result)
+		if result.RequeueAfter <= 0 {
+			t.Fatalf("result = %+v, want a relaunch, not the grace deferral", result)
 		}
 		assertRoundFencedAndCharged(t, c, run)
 	})
@@ -4104,8 +4101,8 @@ func assertBrokenBrokerFenced(t *testing.T, name string, controlStartedAt time.T
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v, want the broken broker fenced", handled, err)
 	}
-	if !result.Requeue || result.RequeueAfter != 0 {
-		t.Fatalf("result = %+v, want an immediate relaunch below the ceiling", result)
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("result = %+v, want a relaunch below the ceiling", result)
 	}
 	assertRoundFencedAndCharged(t, c, run)
 }
@@ -4179,7 +4176,7 @@ func TestObserveTopologyPreservesControlWithVerdictHandoff(t *testing.T) {
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v, want the verdict-bearing control preserved and handled", handled, err)
 	}
-	if result.RequeueAfter != secureRequeueDelay || result.Requeue {
+	if result.RequeueAfter != secureRequeueDelay {
 		t.Fatalf("result = %+v, want the deferred requeue; a preserved verdict is never a relaunch", result)
 	}
 	var updated courier.CoderRun

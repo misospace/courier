@@ -360,6 +360,42 @@ type RunDetail struct {
 	// observed the object at now", never a claim that T is at or before now.
 	TimelineObservedAt *metav1.Time `json:"timelineObservedAt,omitempty"`
 	TerminalReason     string       `json:"terminalReason,omitempty"`
+	// Usage is the run's model-usage status, projected from status.telemetry.
+	// Nil means the run recorded no usage telemetry — absence, never a zero.
+	Usage *RunUsageView `json:"usage,omitempty"`
+}
+
+// RunUsageView is the nonsecret per-run model-usage status projected
+// from status.telemetry. It never carries credential material (#960).
+type RunUsageView struct {
+	// ModelCalls mirrors status.telemetry.modelCalls: the coordinator's own
+	// completed model steps.
+	ModelCalls int `json:"modelCalls,omitempty"`
+	// Tokens is the run's token tally, nil when none was recorded.
+	Tokens *TokenUsageView `json:"tokens,omitempty"`
+	// SpendState is "reported" when the model gateway priced every request the
+	// run observed, "partial" when it priced some and SpendUSD is only that
+	// subtotal, and "unknown" when it priced none. Telemetry written before
+	// gateway spend accounting carried no state; it projects "unknown" too,
+	// because silence is never zero.
+	SpendState string `json:"spendState"`
+	// SpendUSD is the gateway's summed spend over the requests it priced, a
+	// plain decimal string. Present only when SpendState is "reported" or
+	// "partial".
+	SpendUSD string `json:"spendUsd,omitempty"`
+}
+
+// TokenUsageView is the run's per-kind token tally, copied from
+// status.telemetry.tokens without recomputation. Total counts each token once
+// and is not always the sum of the kinds, which overlap where a gateway
+// reports its prompt-cache subset inside its prompt count.
+type TokenUsageView struct {
+	Input      int64 `json:"input,omitempty"`
+	Output     int64 `json:"output,omitempty"`
+	Reasoning  int64 `json:"reasoning,omitempty"`
+	CacheRead  int64 `json:"cacheRead,omitempty"`
+	CacheWrite int64 `json:"cacheWrite,omitempty"`
+	Total      int64 `json:"total,omitempty"`
 }
 
 // CoordinatorDiagnostic is the redacted projection of Status.TerminalDiagnostic.

@@ -702,11 +702,13 @@ func TestModelRequestSinkEmitsModelCall(t *testing.T) {
 	sink := modelRequestSink{
 		emitter: courierlog.NewEmitter(&stdout, courierlog.LevelInfo),
 		stderr:  &stderr,
+		runUID:  "uid-1",
 		invocation: executor.Invocation{
 			RunName: "run-1",
 			Repo:    "owner/name",
 			Ref:     7,
 			Mode:    courierv1alpha1.ModeResolveIssue,
+			Lane:    "local",
 		},
 	}
 	sink.ModelRequestObserved(harness.RequestObservation{
@@ -715,7 +717,7 @@ func TestModelRequestSinkEmitsModelCall(t *testing.T) {
 		Model:                 "test/coordinator",
 		Attempt:               0,
 		OK:                    true,
-		Usage:                 &harness.Usage{InputTokens: 120, OutputTokens: 30, CacheReadTokens: 80, CacheWriteTokens: 5},
+		Usage:                 &harness.Usage{InputTokens: 120, OutputTokens: 30, CacheReadTokens: 80, CacheWriteTokens: 5, SpendUSD: spendPointer(0.0042)},
 		EstimatedPromptTokens: 150,
 	})
 	if stderr.Len() != 0 {
@@ -759,7 +761,20 @@ func TestModelRequestSinkEmitsModelCall(t *testing.T) {
 			t.Fatalf("detail[%q] = %v, want %v (the provider's report)", key, detail[key], want)
 		}
 	}
+	// #960: lane/run UID correlation, the gateway-visible model half, and the
+	// gateway-reported spend on the request's own line.
+	if event["lane"] != "local" || event["run_uid"] != "uid-1" {
+		t.Fatalf("correlation identity = %v/%v, want local/uid-1", event["lane"], event["run_uid"])
+	}
+	if detail["gateway_model_id"] != "coordinator" {
+		t.Fatalf("gateway_model_id = %v, want the provider half of the binding", detail["gateway_model_id"])
+	}
+	if detail["spend_reported"] != true || detail["spend_usd"] != 0.0042 {
+		t.Fatalf("spend = %v/%v, want reported 0.0042", detail["spend_reported"], detail["spend_usd"])
+	}
 }
+
+func spendPointer(v float64) *float64 { return &v }
 
 // TestModelRequestSinkFailedAttemptReportsAbsence pins the explicit-absence
 // rule at the log boundary: a request whose provider did not report usage is
@@ -806,6 +821,13 @@ func TestModelRequestSinkFailedAttemptReportsAbsence(t *testing.T) {
 	}
 	if detail["usage_reported"] != false {
 		t.Fatalf("usage_reported = %v, want false (the provider reported none)", detail["usage_reported"])
+	}
+	// #960: no usage means spend is unknown, explicitly, not a zero.
+	if detail["spend_reported"] != false {
+		t.Fatalf("spend_reported = %v, want false with no usage report", detail["spend_reported"])
+	}
+	if _, present := detail["spend_usd"]; present {
+		t.Fatal("detail carries spend_usd for a request with no spend; absence must not become a zero")
 	}
 	if detail["attempt"] != float64(1) {
 		t.Fatalf("attempt = %v, want 1 (a retry)", detail["attempt"])
@@ -867,8 +889,8 @@ func TestBootstrapReceiptSinkCarriesStderrTails(t *testing.T) {
 func TestEmitModelTelemetry(t *testing.T) {
 	var stdout bytes.Buffer
 	emitter := courierlog.NewEmitter(&stdout, courierlog.LevelInfo)
-	invocation := executor.Invocation{RunName: "run-1", Repo: "owner/name", Ref: 7, Mode: courierv1alpha1.ModeResolveIssue}
-	emitModelTelemetry(emitter, invocation, harness.ModelTelemetrySummary{
+	invocation := executor.Invocation{RunName: "run-1", Repo: "owner/name", Ref: 7, Mode: courierv1alpha1.ModeResolveIssue, Lane: "local"}
+	emitModelTelemetry(emitter, invocation, "uid-1", harness.ModelTelemetrySummary{
 		TotalRequests:            5,
 		ProbeRequests:            2,
 		WorkRequests:             3,
@@ -876,6 +898,9 @@ func TestEmitModelTelemetry(t *testing.T) {
 		ByRoleModel:              []harness.RoleModelRequests{{Role: "coder", Model: "test/coder", Requests: 3, Retries: 1, UsageReported: 1, UsageMissing: 2}},
 		UsageReported:            2,
 		UsageMissing:             3,
+		SpendReported:            2,
+		SpendUnknown:             3,
+		SpendUSD:                 0.0042,
 		InputTokens:              400,
 		OutputTokens:             30,
 		CacheReadTokens:          5,
@@ -937,6 +962,17 @@ func TestEmitModelTelemetry(t *testing.T) {
 	if cell["role"] != "coder" || cell["model"] != "test/coder" || cell["requests"] != float64(3) || cell["retries"] != float64(1) {
 		t.Fatalf("cell = %v, want the coder cell's tallies", cell)
 	}
+	// #960: lane and run UID ride the summary line for correlation.
+	if event["lane"] != "local" || event["run_uid"] != "uid-1" {
+		t.Fatalf("correlation identity = %v/%v, want local/uid-1", event["lane"], event["run_uid"])
+	}
+	// #960: the spend split and the sum over gateway-reported requests.
+	if detail["spend_reported"] != float64(2) || detail["spend_unknown"] != float64(3) {
+		t.Fatalf("spend split = %v/%v, want 2 reported / 3 unknown", detail["spend_reported"], detail["spend_unknown"])
+	}
+	if detail["spend_usd"] != 0.0042 {
+		t.Fatalf("spend_usd = %v, want the gateway-reported sum", detail["spend_usd"])
+	}
 }
 
 // TestEmitModelTelemetryWithNoReportedUsageOmitsTokenSums pins the explicit
@@ -947,11 +983,12 @@ func TestEmitModelTelemetryWithNoReportedUsageOmitsTokenSums(t *testing.T) {
 	var stdout bytes.Buffer
 	emitter := courierlog.NewEmitter(&stdout, courierlog.LevelInfo)
 	invocation := executor.Invocation{RunName: "run-1", Repo: "owner/name", Ref: 7, Mode: courierv1alpha1.ModeResolveIssue}
-	emitModelTelemetry(emitter, invocation, harness.ModelTelemetrySummary{
+	emitModelTelemetry(emitter, invocation, "uid-2", harness.ModelTelemetrySummary{
 		TotalRequests:            2,
 		ProbeRequests:            1,
 		WorkRequests:             1,
 		UsageMissing:             2,
+		SpendUnknown:             2,
 		MaxEstimatedPromptTokens: 300,
 	}, "sha256:0000000000000000000000000000000000000000000000000000000000000000")
 	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
@@ -963,13 +1000,102 @@ func TestEmitModelTelemetryWithNoReportedUsageOmitsTokenSums(t *testing.T) {
 	if detail["usage_missing"] != float64(2) || detail["usage_reported"] != float64(0) {
 		t.Fatalf("usage split = %v/%v, want 2 missing / 0 reported", detail["usage_missing"], detail["usage_reported"])
 	}
+	// #960: a gateway that never named a spend is an explicit unknown, never
+	// a zero sum: the counts say so and spend_usd stays absent.
+	if detail["spend_unknown"] != float64(2) || detail["spend_reported"] != float64(0) {
+		t.Fatalf("spend split = %v/%v, want 2 unknown / 0 reported", detail["spend_unknown"], detail["spend_reported"])
+	}
 	if detail["model_surface"] != "sha256:0000000000000000000000000000000000000000000000000000000000000000" {
 		t.Fatalf("model_surface = %v, want the run's digest string", detail["model_surface"])
 	}
-	for _, key := range []string{"input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "max_input_tokens"} {
+	for _, key := range []string{"input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "max_input_tokens", "spend_usd"} {
 		if _, present := detail[key]; present {
 			t.Fatalf("summary carries %q when no provider reported usage; absence must not become a zero", key)
 		}
+	}
+}
+
+// TestRunTelemetryFrom pins the #960 compact status projection: a run with no
+// observed request claims nothing. Spend states how much of the run its sum
+// covers: "reported" when the gateway priced every request, "partial" for a
+// subtotal, and the explicit "unknown" when it priced none, never a zero.
+// ModelCalls counts completed model turns only: probes, failed retries, and
+// transport-rejected requests stay in the log split, not status. Total counts
+// each token once, so an OpenAI report's cached subset is never added to the
+// input count that already contains it.
+func TestRunTelemetryFrom(t *testing.T) {
+	if got := runTelemetryFrom(harness.ModelTelemetrySummary{}); got != nil {
+		t.Fatalf("runTelemetryFrom(zero) = %+v, want nil", got)
+	}
+	// The OpenAI shape: the 40 cached tokens are inside the 100 input tokens,
+	// so the parts overlap and the counted-once total is 122.
+	reported := runTelemetryFrom(harness.ModelTelemetrySummary{
+		TotalRequests: 4, CompletedWorkRequests: 2, UsageReported: 4, InputTokens: 100, OutputTokens: 20,
+		CacheReadTokens: 40, CacheWriteTokens: 2, TokenTotal: 122, SpendReported: 4, SpendUSD: 0.0125,
+	})
+	if reported == nil || reported.ModelCalls != 2 {
+		t.Fatalf("reported = %+v, want 2 completed model calls, not the 4 observed requests", reported)
+	}
+	if reported.Tokens == nil || reported.Tokens.Total != 122 {
+		t.Fatalf("tokens = %+v, want each token counted once, not the 162 the overlapping parts sum to", reported.Tokens)
+	}
+	if reported.SpendState != courierv1alpha1.SpendStateReported || reported.SpendUSD != "0.0125" {
+		t.Fatalf("spend = %q/%q, want reported/0.0125", reported.SpendState, reported.SpendUSD)
+	}
+	// The same account with two requests the gateway left unpriced is a
+	// subtotal, and the state says so.
+	partial := runTelemetryFrom(harness.ModelTelemetrySummary{
+		TotalRequests: 4, CompletedWorkRequests: 2, UsageReported: 4, InputTokens: 100, OutputTokens: 20,
+		TokenTotal: 120, SpendReported: 2, SpendUnknown: 2, SpendUSD: 0.0125,
+	})
+	if partial == nil || partial.SpendState != courierv1alpha1.SpendStatePartial || partial.SpendUSD != "0.0125" {
+		t.Fatalf("partial = %+v, want the same subtotal under the partial state", partial)
+	}
+	// A stated-free request beside unpriced ones is partial: $0 is never the
+	// whole account of a run the gateway priced only in part.
+	free := runTelemetryFrom(harness.ModelTelemetrySummary{
+		TotalRequests: 2, UsageReported: 2, InputTokens: 10, TokenTotal: 10, SpendReported: 1, SpendUnknown: 1, SpendUSD: 0,
+	})
+	if free == nil || free.SpendState != courierv1alpha1.SpendStatePartial || free.SpendUSD != "0" {
+		t.Fatalf("free = %+v, want a partial $0 subtotal, never a complete reported run", free)
+	}
+	unknown := runTelemetryFrom(harness.ModelTelemetrySummary{
+		TotalRequests: 2, UsageMissing: 2, SpendUnknown: 2,
+	})
+	if unknown == nil || unknown.SpendState != courierv1alpha1.SpendStateUnknown || unknown.SpendUSD != "" {
+		t.Fatalf("unknown = %+v, want explicit unknown with no spend sum", unknown)
+	}
+	if unknown.Tokens != nil {
+		t.Fatalf("tokens = %+v, want none when no provider reported usage", unknown.Tokens)
+	}
+}
+
+// TestTerminationCarriesUsageSummary proves the summary rides the handoff
+// line the operator parses: the summary key appears with the spend fields,
+// and is absent when the run observed no model request.
+func TestTerminationCarriesUsageSummary(t *testing.T) {
+	payload := terminationFor(executor.HarnessResult{Outcome: executor.OutcomeChanges})
+	payload.Summary = runTelemetryFrom(harness.ModelTelemetrySummary{
+		TotalRequests: 2, CompletedWorkRequests: 1, UsageReported: 1, SpendReported: 1, SpendUSD: 0.5,
+	})
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line map[string]any
+	if err := json.Unmarshal(raw, &line); err != nil {
+		t.Fatal(err)
+	}
+	summary, ok := line["summary"].(map[string]any)
+	if !ok || summary["modelCalls"] != float64(1) || summary["spendState"] != "reported" || summary["spendUsd"] != "0.5" {
+		t.Fatalf("summary = %v, want the reported-spend compact form", line["summary"])
+	}
+	payload.Summary = nil
+	if raw, err = json.Marshal(payload); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "summary") {
+		t.Fatalf("handoff carries a summary key with no telemetry: %s", raw)
 	}
 }
 
@@ -1165,5 +1291,119 @@ func TestEmitSkillsLoadedCarriesIdentitiesAtInfoLevel(t *testing.T) {
 	}
 	if strings.Contains(line, "alpha instructions") {
 		t.Fatal("skill instruction bodies must never reach telemetry")
+	}
+}
+
+// TestCompletionAdvisorySinkEmitsEvaluation pins the #935 telemetry
+// contract: one run.completion_advisory line per evaluation, carrying the
+// configured mode, the trigger outcome, the verdict, what the harness did
+// with it, a bounded reason, and the usage the provider reported. The line
+// is Verbose so it reaches the log store at info level, and a degraded
+// evaluation is the one case that carries error status.
+func TestCompletionAdvisorySinkEmitsEvaluation(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	sink := completionAdvisorySink{
+		emitter: courierlog.NewEmitter(&stdout, courierlog.LevelInfo),
+		stderr:  &stderr,
+		invocation: executor.Invocation{
+			RunName: "run-1",
+			Repo:    "owner/name",
+			Ref:     7,
+			Mode:    courierv1alpha1.ModeResolveIssue,
+		},
+	}
+	usage := &harness.Usage{InputTokens: 120, OutputTokens: 18}
+	sink.CompletionAdvisoryObserved(harness.CompletionAdvisoryEvent{
+		Mode:           "act",
+		Trigger:        "",
+		Verdict:        "continue",
+		Outcome:        "continued",
+		Reason:         "the goal is not done",
+		Model:          "judge-model",
+		ElapsedMillis:  250,
+		Usage:          usage,
+		AdvisoryNumber: 1,
+	})
+	sink.CompletionAdvisoryObserved(harness.CompletionAdvisoryEvent{
+		Mode:    "observe",
+		Trigger: "cap-reached",
+		Outcome: "skipped",
+		Model:   "judge-model",
+	})
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want clean emissions", stderr.String())
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("emitted %d lines, want exactly two: %q", len(lines), stdout.String())
+	}
+	var continued, skipped map[string]any
+	for _, line := range lines {
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatalf("emitted line is not JSON: %v: %q", err, line)
+		}
+		if event["event"] != courierlog.EventCompletionAdvisory {
+			t.Fatalf("event = %v, want %q", event["event"], courierlog.EventCompletionAdvisory)
+		}
+		if event["run_id"] != "run-1" || event["repo"] != "owner/name" {
+			t.Fatalf("run identity = %v/%v, want the invocation's", event["run_id"], event["repo"])
+		}
+		detail, ok := event["detail"].(map[string]any)
+		if !ok {
+			t.Fatalf("detail = %v, want the verbose payload at info level", event["detail"])
+		}
+		if detail["mode"] == "act" {
+			continued = detail
+			if event["status"] != courierlog.StatusOK {
+				t.Fatalf("continued evaluation status = %v, want ok", event["status"])
+			}
+			if detail["outcome"] != "continued" || detail["verdict"] != "continue" || detail["reason"] != "the goal is not done" {
+				t.Fatalf("detail = %v, want the continued evaluation", detail)
+			}
+			if detail["usage_reported"] != true || detail["input_tokens"] != float64(120) || detail["output_tokens"] != float64(18) {
+				t.Fatalf("detail = %v, want the provider-reported usage", detail)
+			}
+		} else {
+			skipped = detail
+			if detail["outcome"] != "skipped" || detail["trigger"] != "cap-reached" {
+				t.Fatalf("detail = %v, want the skipped evaluation", detail)
+			}
+			if detail["usage_reported"] != false {
+				t.Fatalf("detail = %v, want an explicit usage absence, never a zero", detail)
+			}
+		}
+	}
+	if continued == nil || skipped == nil {
+		t.Fatalf("emissions = %q, want one continued and one skipped evaluation", stdout.String())
+	}
+}
+
+// TestCompletionAdvisorySinkDegradedCarriesErrorStatus pins the one status
+// case: a degraded evaluation reports the advisory path's failure beside
+// the run's existing behavior — a fact about the check, never a run-status
+// claim.
+func TestCompletionAdvisorySinkDegradedCarriesErrorStatus(t *testing.T) {
+	var stdout bytes.Buffer
+	sink := completionAdvisorySink{
+		emitter: courierlog.NewEmitter(&stdout, courierlog.LevelInfo),
+		stderr:  io.Discard,
+		invocation: executor.Invocation{
+			RunName: "run-1",
+			Mode:    courierv1alpha1.ModeResolveIssue,
+		},
+	}
+	sink.CompletionAdvisoryObserved(harness.CompletionAdvisoryEvent{
+		Mode:    "act",
+		Outcome: "degraded",
+		Reason:  "harness: completion advisory degraded (provider): gateway down",
+		Model:   "judge-model",
+	})
+	var event map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &event); err != nil {
+		t.Fatalf("emitted line is not JSON: %v", err)
+	}
+	if event["status"] != courierlog.StatusError {
+		t.Fatalf("status = %v, want error for a degraded evaluation", event["status"])
 	}
 }

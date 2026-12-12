@@ -169,6 +169,9 @@ func (r *Reconciler) ensure(ctx context.Context, profile *Profile) error {
 			},
 			Spec: desiredSpec(profile),
 		}
+		if annotations := desiredAnnotations(profile); annotations != nil {
+			desired.Annotations = annotations
+		}
 		if err := r.Create(ctx, desired); err != nil {
 			if apierrors.IsAlreadyExists(err) {
 				log.FromContext(ctx).Info("LaneProfile appeared between get and create; applying next pass", "name", profile.Name, "namespace", r.Namespace)
@@ -187,9 +190,34 @@ func (r *Reconciler) ensure(ctx context.Context, profile *Profile) error {
 		r.logCollision(ctx, profile.Name, err)
 		return err
 	}
+
 	desired := desiredSpec(profile)
-	if !apiequality.Semantic.DeepEqual(existing.Spec, desired) {
+	desiredAnn := desiredAnnotations(profile)
+	// A declared Suspended is authoritative: it reverts conflicting manual
+	// annotation edits on the next pass (#987). An undeclared one leaves the
+	// annotation operator-owned.
+	annotationsNeedUpdate := suspendAnnotationDiffers(existing.Annotations, desiredAnn)
+
+	if !apiequality.Semantic.DeepEqual(existing.Spec, desired) || annotationsNeedUpdate {
 		existing.Spec = desired
+		if desiredAnn != nil {
+			if existing.Annotations == nil {
+				existing.Annotations = make(map[string]string)
+			}
+			// The empty desired map is the remove encoding for
+			// Suspended=false.
+			if len(desiredAnn) == 0 {
+				delete(existing.Annotations, courierv1alpha1.SuspendAnnotation)
+			} else {
+				for k, v := range desiredAnn {
+					existing.Annotations[k] = v
+				}
+			}
+			// Do not store an emptied annotations map on the object.
+			if len(existing.Annotations) == 0 {
+				existing.Annotations = nil
+			}
+		}
 		if err := r.Update(ctx, existing); err != nil {
 			if apierrors.IsConflict(err) {
 				log.FromContext(ctx).Info("LaneProfile update conflict; retrying next pass", "name", existing.Name, "namespace", r.Namespace)
@@ -226,6 +254,38 @@ func desiredSpec(profile *Profile) courierv1alpha1.LaneProfileSpec {
 		// and the reconciler never churns on absence.
 		Skills: profile.Skills,
 	}
+}
+
+// desiredAnnotations returns the suspend annotations the bootstrap reconciler
+// manages for this profile (#987). nil (Suspended undeclared) means the
+// annotation stays operator-owned and the reconciler touches nothing. A
+// non-nil result owns the annotation: a one-entry map sets it to "true"; an
+// empty map is the remove encoding, telling the caller to delete the key
+// rather than write "false", so the absent annotation keeps matching the
+// Suspended() method's unsuspended default.
+func desiredAnnotations(profile *Profile) map[string]string {
+	if profile.Suspended == nil {
+		return nil
+	}
+	if *profile.Suspended {
+		return map[string]string{courierv1alpha1.SuspendAnnotation: "true"}
+	}
+	return map[string]string{}
+}
+
+// suspendAnnotationDiffers reports whether the managed suspend annotation is
+// out of its desired state. A nil desired map means Suspended is undeclared:
+// the annotation is operator-owned and never triggers an update. A present
+// desired map owns the key. An empty one wants the key absent, so a present
+// annotation counts as drift whether its value is "true" or empty; a one-entry
+// one wants the key set to "true".
+func suspendAnnotationDiffers(existing, desired map[string]string) bool {
+	if desired == nil {
+		return false
+	}
+	desiredVal, wantSet := desired[courierv1alpha1.SuspendAnnotation]
+	existingVal, isSet := existing[courierv1alpha1.SuspendAnnotation]
+	return wantSet != isSet || (wantSet && existingVal != desiredVal)
 }
 
 // logCollision records that name is in the unmanaged-collision state. The

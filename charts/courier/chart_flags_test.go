@@ -24,6 +24,7 @@ func scanFlagRegistry(t *testing.T, dir string) registryFlags {
 	t.Helper()
 	reg := registryFlags{bools: map[string]bool{}, value: map[string]bool{}}
 	fset := token.NewFileSet()
+	//lint:ignore SA1019 the scan is build-tag agnostic by design; go/packages is not needed here.
 	pkgs, err := parser.ParseDir(fset, dir, nil, 0)
 	if err != nil {
 		t.Fatalf("parse %s: %v", dir, err)
@@ -111,10 +112,10 @@ func sameStringSet(list []string, set map[string]bool) bool {
 }
 
 // TestGoFlagRegistriesMatchBinaries pins the boolean-flag lists in
-// templates/common.yaml.tpl and the courier.scanGoFlags define to the flag
-// registries of the binaries that parse manager and console args, so the
-// chart's arg model cannot drift from what cmd/main.go and
-// cmd/courier-console/main.go actually accept.
+// templates/common.yaml.tpl and templates/_arg-scan.tpl and the
+// courier.scanGoFlags define to the flag registries of the binaries that
+// parse manager and console args, so the chart's arg model cannot drift from
+// what cmd/main.go and cmd/courier-console/main.go actually accept.
 func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 	manager := scanFlagRegistry(t, filepath.Join("..", "..", "cmd"))
 	console := scanFlagRegistry(t, filepath.Join("..", "..", "cmd", "courier-console"))
@@ -142,28 +143,64 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 		managerExpected[name] = true
 	}
 	template := mustReadChartFile(t, "templates/common.yaml.tpl")
+	scan := mustReadChartFile(t, "templates/_arg-scan.tpl")
 	if got := templateStringList(t, template, "managerBoolFlags"); !sameStringSet(got, managerExpected) {
 		t.Fatalf("$managerBoolFlags = %v, want the boolean flags registered by cmd/main.go plus zap-devel %v", got, sortedKeys(managerExpected))
 	}
-	if got := templateStringList(t, template, "consoleBoolFlags"); !sameStringSet(got, console.bools) {
+	if got := templateStringList(t, scan, "consoleBoolFlags"); !sameStringSet(got, console.bools) {
 		t.Fatalf("$consoleBoolFlags = %v, want the boolean flags registered by cmd/courier-console/main.go %v", got, sortedKeys(console.bools))
 	}
 
-	// Every flag courier.scanGoFlags watches must exist as a value-taking
-	// flag in the binary that resolves it.
+	// $managerKnownFlags and $consoleKnownFlags pin every flag each binary
+	// registers, so courier.scanGoFlags can refuse a flag the binary does
+	// not define. The manager registry also carries the five
+	// zap.Options.BindFlags flags and the kubeconfig flag
+	// controller-runtime's pkg/client/config init registers on
+	// flag.CommandLine; the console parses its own FlagSet, so its registry
+	// is exactly parseFlags.
+	managerKnown := map[string]bool{}
+	for name := range manager.value {
+		managerKnown[name] = true
+	}
+	for name := range manager.bools {
+		managerKnown[name] = true
+	}
+	managerKnown["zap-devel"] = true
+	managerKnown["zap-encoder"] = true
+	managerKnown["zap-log-level"] = true
+	managerKnown["zap-stacktrace-level"] = true
+	managerKnown["zap-time-encoding"] = true
+	managerKnown["kubeconfig"] = true
+	if got := templateStringList(t, template, "managerKnownFlags"); !sameStringSet(got, managerKnown) {
+		t.Fatalf("$managerKnownFlags = %v, want every flag cmd/main.go and its dependency flag registrations accept %v", got, sortedKeys(managerKnown))
+	}
+	consoleKnown := map[string]bool{}
+	for name := range console.value {
+		consoleKnown[name] = true
+	}
+	for name := range console.bools {
+		consoleKnown[name] = true
+	}
+	if got := templateStringList(t, scan, "consoleKnownFlags"); !sameStringSet(got, consoleKnown) {
+		t.Fatalf("$consoleKnownFlags = %v, want every flag cmd/courier-console/main.go registers %v", got, sortedKeys(consoleKnown))
+	}
+
+	// Every flag courier.scanGoFlags watches must exist in the binary that
+	// resolves it: a bare watched value flag takes the next argument and a
+	// bare watched boolean records true, and the pinned bool lists decide
+	// which model each watched flag follows.
 	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace"}
-	consoleWatch := []string{"contribute-status-url", "contribute-status-token-file"}
+	consoleWatch := []string{"auth-mode", "backend-url", "bind", "contribute-status-token-file", "contribute-status-url", "cookie-secure", "forge-base-url", "operator-tokens-file", "readapi-token-file", "session-key-file", "trusted-header"}
 	for _, name := range managerWatch {
 		if !manager.value[name] {
 			t.Fatalf("watched manager flag --%s is not registered as a value flag in cmd/main.go", name)
 		}
 	}
 	for _, name := range consoleWatch {
-		if !console.value[name] {
-			t.Fatalf("watched console flag --%s is not registered as a value flag in cmd/courier-console/main.go", name)
+		if !console.value[name] && !console.bools[name] {
+			t.Fatalf("watched console flag --%s is not registered in cmd/courier-console/main.go", name)
 		}
 	}
-	scan := mustReadChartFile(t, "templates/_arg-scan.tpl")
 	for _, name := range append(managerWatch, consoleWatch...) {
 		if !strings.Contains(template, `"`+name+`"`) {
 			t.Fatalf("chart template no longer watches --%s", name)

@@ -789,3 +789,78 @@ func TestParseRejectsOutOfBoundsCIRepairPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSuspendedFieldOmitted(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+`)
+	profiles, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Suspended != nil {
+		t.Fatalf("suspended = %v, want nil when omitted", *profiles[0].Suspended)
+	}
+}
+
+func TestParseSuspendedFieldTrue(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+    suspended: true
+`)
+	profiles, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Suspended == nil {
+		t.Fatal("suspended = nil, want true")
+	}
+	if !*profiles[0].Suspended {
+		t.Fatal("suspended = false, want true")
+	}
+}
+
+func TestParseSuspendedFieldFalse(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+    suspended: false
+`)
+	profiles, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Suspended == nil {
+		t.Fatal("suspended = nil, want false")
+	}
+	if *profiles[0].Suspended {
+		t.Fatal("suspended = true, want false")
+	}
+}
+
+// TestParseRejectsNonBooleanSuspended pins the bootstrap half of the #987
+// strict-boolean contract: only true/false are accepted, so a typo or a
+// templated string never becomes an accidental suspension or a silently
+// ignored field. The chart enforces the same rule at render time.
+func TestParseRejectsNonBooleanSuspended(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		doc  string
+	}{
+		{"string", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    suspended: affirmative\n"},
+		{"quoted-true", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    suspended: \"true\"\n"},
+		{"integer", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    suspended: 3\n"},
+		{"list", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    suspended: [true]\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.doc)); err == nil {
+				t.Fatalf("Parse accepted a non-boolean suspended:\n%s", tc.doc)
+			}
+		})
+	}
+}

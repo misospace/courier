@@ -25,15 +25,24 @@ import (
 // per-tool counts and per-session detail too large for the
 // termination-message budget.
 type Summary struct {
-	ModelCalls      int                             `json:"model_calls"`
-	ToolCalls       int                             `json:"tool_calls"`
-	ToolCallsByName map[string]int                  `json:"tool_calls_by_name"`
-	Tokens          courierv1alpha1.TokenUsage      `json:"tokens"`
-	MaxContext      int64                           `json:"max_context"`
-	Sessions        []SessionStat                   `json:"sessions"`
-	Subagents       []courierv1alpha1.SubagentTally `json:"subagents"`
-	DurationMillis  int64                           `json:"duration_millis"`
-	Continuations   int                             `json:"continuations,omitempty"`
+	ModelCalls      int                        `json:"model_calls"`
+	ToolCalls       int                        `json:"tool_calls"`
+	ToolCallsByName map[string]int             `json:"tool_calls_by_name"`
+	Tokens          courierv1alpha1.TokenUsage `json:"tokens"`
+	MaxContext      int64                      `json:"max_context"`
+	Sessions        []SessionStat              `json:"sessions"`
+	// SessionsTruncated reports that the distinct-session tally hit its
+	// bound and later session ids were dropped, so a Sessions total
+	// reported beside it is a lower bound, not the run's session count.
+	SessionsTruncated bool `json:"sessionsTruncated,omitempty"`
+	// PartsTruncated reports that the part tally hit its bound and later
+	// new part keys were dropped, so every tally projected over the parts
+	// (model calls, tool calls, tokens, subagents) is a lower bound, not
+	// the run's totals.
+	PartsTruncated bool                            `json:"partsTruncated,omitempty"`
+	Subagents      []courierv1alpha1.SubagentTally `json:"subagents"`
+	DurationMillis int64                           `json:"duration_millis"`
+	Continuations  int                             `json:"continuations,omitempty"`
 }
 
 // SessionStat is one session's contribution to a run summary.
@@ -48,6 +57,18 @@ type SessionStat struct {
 
 // maxSubagents bounds the subagent list in the compact status form by count.
 const maxSubagents = 24
+
+// maxParts bounds the part tally: a pathological stream of unique part ids
+// (or id-less emissions) must not grow the tracker without limit. A new key
+// past the bound is dropped and the truncation disclosed, never grown into.
+const maxParts = 1 << 16
+
+// maxSessionIDs bounds the deduped session set independently of maxParts:
+// top-level session ids are recorded before the part tally's cap check, and
+// task metadata session ids keep arriving on re-emissions of an existing
+// part, so neither feed is bounded by the part cap alone. Past the bound a
+// new session id is dropped and the truncation disclosed, never grown into.
+const maxSessionIDs = 1 << 12
 
 // maxCompactBytes is a pre-shrink bound keeping the compact summary
 // proportionate inside the termination line, not the authoritative size
@@ -152,6 +173,12 @@ type Tracker struct {
 	// seen: top-level event sessionIDs plus subagent task metadata
 	// sessionIds. It drives the Sessions total.
 	sessionIDs map[string]struct{}
+	// sessionsTruncated records that a new session id was dropped at
+	// maxSessionIDs, so the Sessions total is a lower bound.
+	sessionsTruncated bool
+	// partsTruncated records that a new part key was dropped at maxParts,
+	// so every tally projected over the parts is a lower bound.
+	partsTruncated bool
 	// coordinator is the first non-empty top-level session id.
 	coordinator string
 	// idless is a monotonic counter minting unique keys for id-less
@@ -188,7 +215,7 @@ func (t *Tracker) Observe(line []byte) {
 		if t.coordinator == "" {
 			t.coordinator = ev.SessionID
 		}
-		t.sessionIDs[ev.SessionID] = struct{}{}
+		t.addSessionID(ev.SessionID)
 	}
 	if ev.Part == nil {
 		return
@@ -207,6 +234,12 @@ func (t *Tracker) Observe(line []byte) {
 	}
 	pv := t.parts[key]
 	if pv == nil {
+		// The tally is bounded: a new key past maxParts is dropped while
+		// existing keys keep updating; the drop is disclosed, not silent.
+		if len(t.parts) >= maxParts {
+			t.partsTruncated = true
+			return
+		}
 		pv = &partView{}
 		t.parts[key] = pv
 		if p.Tokens != nil {
@@ -244,11 +277,29 @@ func (t *Tracker) Observe(line []byte) {
 					pv.model = p.State.Metadata.Model.ModelID
 				}
 				if p.State.Metadata.SessionID != "" {
-					t.sessionIDs[p.State.Metadata.SessionID] = struct{}{}
+					t.addSessionID(p.State.Metadata.SessionID)
 				}
 			}
 		}
 	}
+}
+
+// addSessionID records one session id in the deduped set. The set is bounded
+// independently of the part tally: a new id past maxSessionIDs is dropped and
+// the truncation disclosed, while an id already in the set never counts
+// against the bound.
+func (t *Tracker) addSessionID(id string) {
+	if id == "" {
+		return
+	}
+	if _, ok := t.sessionIDs[id]; ok {
+		return
+	}
+	if len(t.sessionIDs) >= maxSessionIDs {
+		t.sessionsTruncated = true
+		return
+	}
+	t.sessionIDs[id] = struct{}{}
 }
 
 // SetContinuations records how many executor continuations the run used.
@@ -383,15 +434,17 @@ func (t *Tracker) Summary() Summary {
 	sort.Slice(stats, func(i, j int) bool { return stats[i].SessionID < stats[j].SessionID })
 
 	return Summary{
-		ModelCalls:      a.modelCalls,
-		ToolCalls:       a.toolCalls,
-		ToolCallsByName: a.toolByName,
-		Tokens:          a.tokens,
-		MaxContext:      a.maxContext,
-		Sessions:        stats,
-		Subagents:       sortedSubagents(a.subagents),
-		DurationMillis:  a.coordDur,
-		Continuations:   t.continuations,
+		ModelCalls:        a.modelCalls,
+		ToolCalls:         a.toolCalls,
+		ToolCallsByName:   a.toolByName,
+		Tokens:            a.tokens,
+		MaxContext:        a.maxContext,
+		Sessions:          stats,
+		SessionsTruncated: t.sessionsTruncated,
+		PartsTruncated:    t.partsTruncated,
+		Subagents:         sortedSubagents(a.subagents),
+		DurationMillis:    a.coordDur,
+		Continuations:     t.continuations,
 	}
 }
 
@@ -408,13 +461,15 @@ func (t *Tracker) Compact() *courierv1alpha1.RunTelemetry {
 		subagents = subagents[:maxSubagents]
 	}
 	rt := &courierv1alpha1.RunTelemetry{
-		ModelCalls:     a.modelCalls,
-		ToolCalls:      a.toolCalls,
-		Sessions:       len(t.sessionIDs),
-		MaxContext:     a.maxContext,
-		Subagents:      subagents,
-		DurationMillis: a.coordDur,
-		Continuations:  t.continuations,
+		ModelCalls:        a.modelCalls,
+		ToolCalls:         a.toolCalls,
+		Sessions:          len(t.sessionIDs),
+		SessionsTruncated: t.sessionsTruncated,
+		PartsTruncated:    t.partsTruncated,
+		MaxContext:        a.maxContext,
+		Subagents:         subagents,
+		DurationMillis:    a.coordDur,
+		Continuations:     t.continuations,
 	}
 	// Omit the token object entirely on tool-only runs: every field is
 	// zero and carries omitempty, so an empty Tokens would serialize as a
@@ -439,7 +494,9 @@ func (t *Tracker) Compact() *courierv1alpha1.RunTelemetry {
 }
 
 // tokensToUsage flattens a part's token block into the shared TokenUsage,
-// computing the part's total.
+// computing the part's total. The executor protocol names cache counts beside
+// the input count, so these parts are already disjoint. The native harness
+// reports overlapping ones and sums its own counted-once total instead.
 func tokensToUsage(tok *partTokens) courierv1alpha1.TokenUsage {
 	var cacheRead, cacheWrite int64
 	if tok.Cache != nil {

@@ -926,6 +926,110 @@ func TestHTTPClientReportNoChangeSettlesWithoutAnAttempt(t *testing.T) {
 	}
 }
 
+// The evidence-verified no-change settlement (#1025) posts the dedicated
+// already_addressed outcome with the bounded evidence and the attempt fence;
+// the report itself settles the queue item, so no queue mark rides along.
+func TestHTTPClientReportAlreadyAddressedWire(t *testing.T) {
+	var reports []map[string]any
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		body, _ := io.ReadAll(r.Body)
+		var request map[string]any
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Fatal(err)
+		}
+		if r.URL.Path == "/api/agents/worker/tasks/report" {
+			reports = append(reports, request)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42}, PRFixItem: &PRFixItem{ID: "item-1", Generation: 5, HandoutToken: "fence-token"}})
+	evidence := "forge list-reviews: no changes-requested review on head abc; 0 review(s) observed; 0 changes-requested on older commits are stale"
+	if err := client.Report(context.Background(), id, source.Lifecycle{State: source.StateInReview, Result: source.ResultAlreadyAddressed, Evidence: evidence, IdempotencyKey: "run/awaiting-review"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 1 || paths[0] != "/api/agents/worker/tasks/report" {
+		t.Fatalf("paths = %v, want only the tasks/report route: the report settles the item", paths)
+	}
+	if len(reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one", reports)
+	}
+	report := reports[0]
+	if report["outcome"] != "already_addressed" || report["taskType"] != "followup-pr" || report["repoFullName"] != "acme/widgets" {
+		t.Fatalf("report = %#v, want the already_addressed followup-pr report", report)
+	}
+	if report["idempotencyKey"] != "run/awaiting-review" {
+		t.Fatalf("report = %#v, want the idempotency key carried", report)
+	}
+	if report["pullRequestNumber"] != float64(42) {
+		t.Fatalf("report = %#v, want the pull request number", report)
+	}
+	if report["evidence"] != evidence {
+		t.Fatalf("report evidence = %#v, want %q", report["evidence"], evidence)
+	}
+	fence, _ := report["prFixItem"].(map[string]any)
+	if fence["id"] != "item-1" || fence["generation"] != float64(5) || fence["handoutToken"] != "fence-token" {
+		t.Fatalf("prFixItem = %#v, want the full attempt fence", fence)
+	}
+}
+
+// Over-long already-addressed evidence is bounded Courier-side, well under
+// Dispatch's cap, so an oversized reading can never be refused downstream.
+func TestHTTPClientReportAlreadyAddressedBoundsEvidence(t *testing.T) {
+	var reports []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var request map[string]any
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Fatal(err)
+		}
+		reports = append(reports, request)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42}, PRFixItem: &PRFixItem{ID: "item-1", Generation: 5}})
+	if err := client.Report(context.Background(), id, source.Lifecycle{State: source.StateInReview, Result: source.ResultAlreadyAddressed, Evidence: strings.Repeat("e", 2000)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one", reports)
+	}
+	evidence, _ := reports[0]["evidence"].(string)
+	if len(evidence) > outcomeAlreadyAddressedEvidenceMax {
+		t.Fatalf("evidence length = %d, want at most %d bytes", len(evidence), outcomeAlreadyAddressedEvidenceMax)
+	}
+}
+
+// A Dispatch that does not yet recognize already_addressed refuses the report
+// as an invalid outcome: the exchange classifies as an unsupported outcome,
+// like every other task report.
+func TestHTTPClientReportAlreadyAddressedInvalidOutcomeIsUnsupported(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"Invalid outcome. Must be one of: pr_opened, pr_updated, issue_updated, issue_closed, blocked, failed"}`))
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42}, PRFixItem: &PRFixItem{ID: "item-1", Generation: 5}})
+	err = client.Report(context.Background(), id, source.Lifecycle{State: source.StateInReview, Result: source.ResultAlreadyAddressed, Evidence: "forge list-reviews: no changes-requested review on head abc"})
+	if !errors.Is(err, source.ErrUnsupportedOutcome) {
+		t.Fatalf("Report() error = %v, want ErrUnsupportedOutcome", err)
+	}
+}
+
 func TestHTTPClientReportCarriesIdempotencyKey(t *testing.T) {
 	var request map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1216,6 +1320,63 @@ func TestHTTPClientReportMapsBlockedAndFailed(t *testing.T) {
 	}
 	if len(requests) != 3 || requests[0]["taskType"] != "followup-pr" || requests[0]["outcome"] != "blocked" || requests[0]["error"] != "blocked" || requests[1]["status"] != "BLOCKED" || requests[1]["repo"] != "acme/widgets" || requests[1]["pr"] != float64(77) || requests[2]["taskType"] != "implement" || requests[2]["outcome"] != "failed" || requests[2]["error"] != "failed" || requests[2]["issueNumber"] != float64(42) || requests[2]["pullRequestNumber"] != nil || requests[2]["prFixItem"] != nil {
 		t.Fatalf("requests = %#v, want blocked report + queue mark, then an issue-work failed report without a queue mark", requests)
+	}
+}
+
+// TestHTTPClientReportDistinguishesCoordinatorFailureFromHumanDecision pins
+// the two wire dispositions side by side: a coordinator failure is the
+// source-neutral failed outcome carrying its diagnostic in the report's error
+// and never parks the PR-fix queue, while a genuine human decision is the
+// blocked outcome with the queue's BLOCKED mark (#1061).
+func TestHTTPClientReportDistinguishesCoordinatorFailureFromHumanDecision(t *testing.T) {
+	var reports []map[string]any
+	var marks []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Fatalf("request = %s %s, want POST", r.Method, r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		var request map[string]any
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Fatal(err)
+		}
+		switch r.URL.Path {
+		case "/api/agents/worker/tasks/report":
+			reports = append(reports, request)
+		case "/api/pr-fix-queue/mark":
+			marks = append(marks, request)
+		default:
+			t.Fatalf("request = %s %s, want a task report or a pr-fix queue mark", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 77, URL: "https://github.com/acme/widgets/pull/77"}, PRFixItem: &PRFixItem{ID: "queue-item", Generation: 1, OriginalClaimant: "worker"}})
+
+	failure := "coordinator failed (executor-crash): coordinator exited without a valid handoff"
+	if err := client.Report(context.Background(), id, source.Lifecycle{State: source.StateInProgress, Result: source.ResultFailed, Error: failure}); err != nil {
+		t.Fatal(err)
+	}
+	if len(reports) != 1 || reports[0]["outcome"] != "failed" || reports[0]["error"] != failure {
+		t.Fatalf("reports = %#v, want one failed report carrying the diagnostic", reports)
+	}
+	if len(marks) != 0 {
+		t.Fatalf("pr-fix queue marks = %#v, want none; a coordinator failure never parks the queue", marks)
+	}
+
+	question := "coordinator needs a decision: which payment provider should the run use?"
+	if err := client.Report(context.Background(), id, source.Lifecycle{State: source.StateNeedsHuman, Result: source.ResultBlocked, Error: question}); err != nil {
+		t.Fatal(err)
+	}
+	if len(reports) != 2 || reports[1]["outcome"] != "blocked" || reports[1]["error"] != question {
+		t.Fatalf("reports = %#v, want the blocked report carrying the question", reports)
+	}
+	if len(marks) != 1 || marks[0]["status"] != "BLOCKED" || marks[0]["repo"] != "acme/widgets" || marks[0]["pr"] != float64(77) || marks[0]["note"] != question {
+		t.Fatalf("pr-fix queue marks = %#v, want the BLOCKED mark for the human decision", marks)
 	}
 }
 

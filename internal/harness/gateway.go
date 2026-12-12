@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -174,6 +175,14 @@ func gatewayModelID(model string) string {
 		return model
 	}
 	return rest
+}
+
+// GatewayModelID is the gateway-visible model half of a provider/model
+// binding: the identity a LiteLLM gateway logs a request against, so a caller
+// correlating gateway usage with run identity derives the same id the request
+// actually carried (#960).
+func GatewayModelID(model string) string {
+	return gatewayModelID(model)
 }
 
 // wireStreamOptions is the streaming option the OpenAI-compatible request
@@ -644,13 +653,20 @@ type wireChunk struct {
 // report's mandatory totals — a present usage object missing either is not
 // an exact report — while the cache subset is optional and defaults to zero
 // when the provider omits it. Counts decode as JSON numbers, and a value
-// that is not a whole number fails the count, not the turn.
+// that is not a whole number fails the count, not the turn. Cost is the
+// gateway's own price for the request where it names one (#960): optional
+// like the cache subset, and read as an absence rather than a zero when it
+// cannot be read. It stays raw so a price the harness cannot read is read
+// alone, after the counts: the optional field never shares the counts'
+// decode, because a gateway that writes its price as text, a boolean, or an
+// object still reported exact tokens beside it.
 type wireUsage struct {
 	PromptTokens        json.Number `json:"prompt_tokens"`
 	CompletionTokens    json.Number `json:"completion_tokens"`
 	PromptTokensDetails struct {
 		Cached json.Number `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
+	Cost json.RawMessage `json:"cost,omitempty"`
 }
 
 // decodeUsage decodes the provider's usage report leniently (#738): a
@@ -663,7 +679,9 @@ type wireUsage struct {
 // exact report is decoded: a present object missing either names no exact
 // usage at all, and an absent field is never an invented zero (#738). The
 // prompt-cache subset is optional and takes its documented default of zero
-// when the provider omits it. The second return reports whether an exact
+// when the provider omits it. The gateway's spend rides only an exact report
+// (#960): a voided token report voids the spend reported beside it, while an
+// unreadable spend voids nothing. The second return reports whether an exact
 // report was decoded.
 func decodeUsage(raw json.RawMessage) (*Usage, bool) {
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -683,6 +701,10 @@ func decodeUsage(raw json.RawMessage) (*Usage, bool) {
 		InputTokens:     prompt,
 		OutputTokens:    completion,
 		CacheReadTokens: cached,
+		// This transport's headline input total already contains the cache
+		// subset it reports beside it (events.Usage).
+		CacheIncludedInInput: true,
+		SpendUSD:             optionalSpend(wire.Cost),
 	}, true
 }
 
@@ -726,6 +748,29 @@ func optionalWholeCount(number json.Number) (int64, bool) {
 		return 0, true
 	}
 	return wholeCount(number)
+}
+
+// optionalSpend reads one gateway-reported spend (#960). The field is raw so
+// its shape is read on its own, never inside the counts' decode: a value that
+// is not a JSON number, such as text, a boolean, an object, an array, or an
+// explicit null, is an unreadable price, like a non-numeric or non-finite one.
+// Every unreadable case and an absent report are the absence the caller
+// records as nil: a spend the harness cannot read never fails the turn it
+// describes, never becomes the zero of an unpriced one, and never voids the
+// exact token counts reported beside it.
+func optionalSpend(raw json.RawMessage) *float64 {
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return nil
+	}
+	if number == "" {
+		return nil
+	}
+	value, err := number.Float64()
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return nil
+	}
+	return &value
 }
 
 type wireChoice struct {

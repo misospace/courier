@@ -159,7 +159,7 @@ func TestLoadForRunVerifiesAndRendersBundle(t *testing.T) {
 	if want := filepath.Join(dir, "alpha"); view.Source != want {
 		t.Fatalf("source = %q, want the registered path %q", view.Source, want)
 	}
-	if view.Source != view.Source && strings.Contains(view.Source, "..") {
+	if strings.Contains(view.Source, "..") {
 		t.Fatal("source must never carry the kubelet ..data timestamp chain")
 	}
 	if !strings.Contains(view.Instructions, "$(rm -rf /)") {

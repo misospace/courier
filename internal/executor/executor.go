@@ -49,15 +49,18 @@ type Outcome struct {
 type Invocation struct {
 	RunName   string
 	Namespace string
-	Mode      courierv1alpha1.Mode
-	Repo      string
-	Ref       int
-	Branch    string
-	HeadRepo  string
-	HeadSHA   string
-	Goal      string
-	Model     string
-	Roles     map[string]string
+	// Lane is the CoderRun's recorded lane name, run identity for telemetry
+	// correlation (#960). It is a nonsecret label, never credential material.
+	Lane     string
+	Mode     courierv1alpha1.Mode
+	Repo     string
+	Ref      int
+	Branch   string
+	HeadRepo string
+	HeadSHA  string
+	Goal     string
+	Model    string
+	Roles    map[string]string
 	// GatewayTransport is the lane's declared model wire format (#716):
 	// openai (the default when empty) or anthropic. It is a lane-declared
 	// value, never inferred from a model name.
@@ -696,15 +699,18 @@ func newInvocation(run *courierv1alpha1.CoderRun, lane *courierv1alpha1.LaneProf
 	return Invocation{
 		RunName:   run.Name,
 		Namespace: run.Namespace,
-		Mode:      run.Spec.Mode,
-		Repo:      run.Spec.Repo,
-		Ref:       run.Spec.Ref,
-		Branch:    run.Status.Branch,
-		HeadRepo:  run.Status.HeadRepo,
-		HeadSHA:   run.Status.HeadSHA,
-		Goal:      goal,
-		Model:     model,
-		Roles:     roles,
+		// The recorded spec lane, not the lane object's live identity: a
+		// relaunch reconstructs the lane the run was admitted to (#960).
+		Lane:     run.Spec.Lane,
+		Mode:     run.Spec.Mode,
+		Repo:     run.Spec.Repo,
+		Ref:      run.Spec.Ref,
+		Branch:   run.Status.Branch,
+		HeadRepo: run.Status.HeadRepo,
+		HeadSHA:  run.Status.HeadSHA,
+		Goal:     goal,
+		Model:    model,
+		Roles:    roles,
 		// The lane declares its model wire format (#716): openai when empty,
 		// anthropic for the native Messages surface. Passed through verbatim;
 		// the control binary fails closed on an unknown value.
@@ -786,6 +792,12 @@ func RunContextEnvironment(inv Invocation) []EnvVar {
 	if strings.TrimSpace(inv.Criteria) != "" {
 		values = append(values, EnvVar{Name: EnvCriteria, Value: inv.Criteria})
 	}
+	// The lane name rides beside the run identity it labels (#960), and only
+	// when recorded: absence is meaningful to the reconstruction boundary —
+	// a legacy invocation carries no lane rather than an empty stand-in.
+	if inv.Lane != "" {
+		values = append(values, EnvVar{Name: EnvLane, Value: inv.Lane})
+	}
 	// The pinned skill envelope travels beside the run context it belongs to
 	// (#658), but only when the run pins skills: a skillless run carries no
 	// envelope, so absence is meaningful to the reconstruction boundary
@@ -813,6 +825,14 @@ func RunContextEnvironment(inv Invocation) []EnvVar {
 // operator's pod rendering (RunContextEnvironment) and the standalone
 // executor's config read name the same variable and cannot drift.
 const EnvCriteria = "COURIER_CRITERIA"
+
+// EnvLane is the run-context environment key carrying the CoderRun's
+// recorded lane name to a coordinator for telemetry correlation (#960).
+// Exported so the operator's pod rendering (RunContextEnvironment) and the
+// native control's reconstruction (InvocationFromEnv) name the same variable
+// and cannot drift. The lane name is nonsecret run identity, never
+// credential material.
+const EnvLane = "COURIER_LANE"
 
 // EnvContextPolicy is the trusted environment key carrying the lane's
 // declared context policy to a coordinator (#636): the LaneProfile's
@@ -1051,6 +1071,7 @@ func InvocationFromEnv(get func(string) string) (Invocation, error) {
 	inv := Invocation{
 		RunName:   get("COURIER_RUN_NAME"),
 		Namespace: get("COURIER_RUN_NAMESPACE"),
+		Lane:      get(EnvLane),
 		Repo:      get("COURIER_REPO"),
 		HeadRepo:  get("COURIER_HEAD_REPO"),
 		HeadSHA:   get("COURIER_HEAD_SHA"),

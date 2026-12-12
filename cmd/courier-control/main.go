@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -59,6 +60,11 @@ type termination struct {
 	// hint in seconds, capacity-exhaustion endings only; 0/absent means no
 	// hint, so the operator keeps its default cooldown.
 	ProviderResetAfterSeconds int64 `json:"provider_reset_after_seconds,omitempty"`
+	// Summary is the run's compact usage telemetry (#960): request counts,
+	// provider-reported tokens, and the explicit reported-or-unknown spend
+	// state, persisted to status.telemetry by the operator. Absent when the
+	// run observed no model request.
+	Summary *courierv1alpha1.RunTelemetry `json:"summary,omitempty"`
 }
 
 // Probe retry rounds are bounded infrastructure retries covering a
@@ -192,7 +198,30 @@ func runArgs(args []string) error {
 		emitter:    modelEvents,
 		stderr:     os.Stderr,
 		invocation: invocation,
+		runUID:     identity.runUID,
 	})
+
+	// The deployment's advisory independent completion check (#935): the
+	// mode and decision model rendered into this pod's environment. An
+	// unparseable or contradictory declaration is operator configuration
+	// that never reached the gate — a relaunch would re-read the same pod
+	// env and fail the same way — so the run declares NeedsHuman instead
+	// of crashlooping an unparseable configuration, exactly like the
+	// malformed context policy above (#636).
+	completionAdvisory, err := harness.ParseCompletionAdvisoryConfig(
+		os.Getenv(topology.EnvCompletionAdvisoryMode),
+		os.Getenv(topology.EnvCompletionAdvisoryModel),
+	)
+	if err != nil {
+		emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), "")
+		return declareNeedsHuman(
+			"the deployment's completion-advisory configuration cannot be reconstructed from the run environment",
+			[]harness.Capability{{
+				Name: "completion-advisory", State: harness.StateUnavailable,
+				Detail: "COURIER_COMPLETION_ADVISORY_MODE/MODEL is not a valid advisory declaration", Required: false,
+			}},
+			reporter, identity)
+	}
 
 	// The trusted non-model startup phase (#730 review): the publication
 	// engine, the run's skill view, and the model-surface provenance digest —
@@ -221,10 +250,10 @@ func runArgs(args []string) error {
 		// skills capability. No model request has been issued.
 		var skillsErr *skillLoadError
 		if errors.As(err, &skillsErr) {
-			emitModelTelemetry(modelEvents, invocation, modelTally.Summary(), "")
+			emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), "")
 			return declareNeedsHuman(skillsErr.reason(), []harness.Capability{skillsErr.capability()}, reporter, identity)
 		}
-		emitModelTelemetry(modelEvents, invocation, modelTally.Summary(), "")
+		emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), "")
 		return err
 	}
 	if gateFail != nil {
@@ -232,10 +261,10 @@ func runArgs(args []string) error {
 		// carries the surface identity that explains the gate's probe spend
 		// (#730 review).
 		if gateFail.exhausted {
-			emitModelTelemetry(modelEvents, invocation, modelTally.Summary(), work.surface.Digest)
+			emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), work.surface.Digest)
 			return declareBlockedExternal(gateFail.reason, gateFail.caps, reporter, identity)
 		}
-		emitModelTelemetry(modelEvents, invocation, modelTally.Summary(), work.surface.Digest)
+		emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), work.surface.Digest)
 		return declareNeedsHuman(gateFail.reason, gateFail.caps, reporter, identity)
 	}
 
@@ -315,18 +344,28 @@ func runArgs(args []string) error {
 			invocation: invocation,
 		},
 		Skills: work.skills,
+		// The deployment's advisory independent completion check (#935):
+		// nil or mode off is the disabled baseline; observe and act wire
+		// the bounded judge through the same gateway, and the check's one
+		// event per evaluation rides the structured event log.
+		CompletionAdvisory: completionAdvisory,
+		CompletionAdvisoryTelemetry: completionAdvisorySink{
+			emitter:    courierlog.NewEmitter(os.Stdout, courierlog.ParseLevel(os.Getenv("COURIER_LOG_LEVEL"))),
+			stderr:     os.Stderr,
+			invocation: invocation,
+		},
 	})
 	if err != nil {
 		// A coordinator that failed construction already made its gate's
 		// probe requests, and the surface identity that explains them is
 		// durable (#730 review): the summary is emitted before the failure
 		// returns, on the same best-effort terms as every other exit (#738).
-		emitModelTelemetry(modelEvents, invocation, modelTally.Summary(), work.surface.Digest)
+		emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), work.surface.Digest)
 		return fmt.Errorf("courier-control: %w", err)
 	}
 
 	result := coordinator.Run(ctx, invocation)
-	emitModelTelemetry(modelEvents, invocation, modelTally.Summary(), work.surface.Digest)
+	emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), work.surface.Digest)
 	// The coordination-budget consumption (#901): one run.budget line on
 	// every finished run whose lane declared a budget, so operators see how
 	// close the run came to its ceilings without reading the terminal
@@ -334,7 +373,7 @@ func runArgs(args []string) error {
 	if consumption, declared := coordinator.BudgetConsumption(); declared {
 		emitRunBudget(modelEvents, invocation, consumption)
 	}
-	return declare(result, invocation.Mode, reporter, identity)
+	return declare(result, invocation.Mode, reporter, identity, modelTally.Summary())
 }
 
 // modelWorkDeps carries what the pre-model startup phase needs: the run's
@@ -403,7 +442,7 @@ func prepareModelWork(deps modelWorkDeps) (*modelWork, *gateFailure, error) {
 		// gate have not run (#730 review). The summary is emitted before the
 		// failure returns, on the same best-effort terms as every other exit
 		// (#738).
-		emitModelTelemetry(deps.emitter, deps.invocation, deps.tally.Summary(), "")
+		emitModelTelemetry(deps.emitter, deps.invocation, deps.identity.runUID, deps.tally.Summary(), "")
 		return nil, nil, fmt.Errorf("courier-control: publication engine: %w", err)
 	}
 
@@ -421,7 +460,7 @@ func prepareModelWork(deps modelWorkDeps) (*modelWork, *gateFailure, error) {
 		// No model request has been issued. The caller declares the
 		// skills-capability NeedsHuman, because the declare path exits the
 		// process.
-		emitModelTelemetry(deps.emitter, deps.invocation, deps.tally.Summary(), "")
+		emitModelTelemetry(deps.emitter, deps.invocation, deps.identity.runUID, deps.tally.Summary(), "")
 		return nil, nil, fmt.Errorf("courier-control: skills: %w", err)
 	}
 
@@ -445,12 +484,12 @@ func prepareModelWork(deps modelWorkDeps) (*modelWork, *gateFailure, error) {
 		Mode:             deps.invocation.Mode,
 	})
 	if err != nil {
-		emitModelTelemetry(deps.emitter, deps.invocation, deps.tally.Summary(), "")
+		emitModelTelemetry(deps.emitter, deps.invocation, deps.identity.runUID, deps.tally.Summary(), "")
 		return nil, nil, fmt.Errorf("courier-control: model-surface provenance: %w", err)
 	}
 	emitRunSurface(deps.emitter, deps.invocation, surface)
 	if err := deps.reporter.ModelSurface(deps.ctx, surface.SchemaVersion, surface.Digest); err != nil {
-		emitModelTelemetry(deps.emitter, deps.invocation, deps.tally.Summary(), "")
+		emitModelTelemetry(deps.emitter, deps.invocation, deps.identity.runUID, deps.tally.Summary(), "")
 		return nil, nil, fmt.Errorf("courier-control: persist model-surface provenance: %w", err)
 	}
 
@@ -558,7 +597,7 @@ func exhaustedGate(err error) bool {
 // event is Verbose so the summary reaches the log store at
 // info level on every finished run, like run.summary. Emission is
 // best-effort: a dropped event is noted on stderr and the run continues.
-func emitModelTelemetry(emitter *courierlog.Emitter, invocation executor.Invocation, summary harness.ModelTelemetrySummary, modelSurface string) {
+func emitModelTelemetry(emitter *courierlog.Emitter, invocation executor.Invocation, runUID string, summary harness.ModelTelemetrySummary, modelSurface string) {
 	cells := make([]map[string]any, 0, len(summary.ByRoleModel))
 	for _, cell := range summary.ByRoleModel {
 		cells = append(cells, map[string]any{
@@ -578,6 +617,8 @@ func emitModelTelemetry(emitter *courierlog.Emitter, invocation executor.Invocat
 		"by_role_model":               cells,
 		"usage_reported":              summary.UsageReported,
 		"usage_missing":               summary.UsageMissing,
+		"spend_reported":              summary.SpendReported,
+		"spend_unknown":               summary.SpendUnknown,
 		"max_estimated_prompt_tokens": summary.MaxEstimatedPromptTokens,
 		"compactions":                 summary.Compactions,
 		"compactions_net_saved":       summary.CompactionsNetSaved,
@@ -594,6 +635,11 @@ func emitModelTelemetry(emitter *courierlog.Emitter, invocation executor.Invocat
 		detail["cache_write_tokens"] = summary.CacheWriteTokens
 		detail["max_input_tokens"] = summary.MaxInputTokens
 	}
+	// Spend rides only when the gateway named it: an all-unknown run says so
+	// through spend_unknown, never through a zero sum (#960).
+	if summary.SpendReported > 0 {
+		detail["spend_usd"] = summary.SpendUSD
+	}
 	// No status: like session.compacted, the summary is observability, never
 	// a liveness or completion claim about the run.
 	err := emitter.Emit(courierlog.Event{
@@ -602,6 +648,8 @@ func emitModelTelemetry(emitter *courierlog.Emitter, invocation executor.Invocat
 		Repo:    invocation.Repo,
 		Ref:     invocation.Ref,
 		Mode:    string(invocation.Mode),
+		Lane:    invocation.Lane,
+		RunUID:  runUID,
 		Detail:  detail,
 		Verbose: true,
 	})
@@ -688,10 +736,42 @@ func emitRunSurface(emitter *courierlog.Emitter, invocation executor.Invocation,
 // the persisted result is the durable intent the operator classifies from —
 // the termination handoff below is the fallback channel for a write that
 // never landed.
-func declare(result executor.HarnessResult, mode courierv1alpha1.Mode, reporter *harness.StatusReporter, identity *controlIdentity) error {
+func declare(result executor.HarnessResult, mode courierv1alpha1.Mode, reporter *harness.StatusReporter, identity *controlIdentity, summary harness.ModelTelemetrySummary) error {
 	payload := terminationFor(result)
+	payload.Summary = runTelemetryFrom(summary)
 	persistTerminalResult(payload, noChangeProposalFor(mode, result), reporter, identity)
 	return handoff(payload)
+}
+
+// runTelemetryFrom folds the harness model-telemetry snapshot into the compact
+// status form (#960); ModelCalls counts completed work turns, with the gate's
+// probes and transport-rejected requests staying in the model.telemetry log split.
+func runTelemetryFrom(summary harness.ModelTelemetrySummary) *courierv1alpha1.RunTelemetry {
+	if summary.TotalRequests == 0 {
+		return nil
+	}
+	telemetry := &courierv1alpha1.RunTelemetry{ModelCalls: summary.CompletedWorkRequests}
+	if summary.UsageReported > 0 {
+		telemetry.Tokens = &courierv1alpha1.TokenUsage{
+			Input:      summary.InputTokens,
+			Output:     summary.OutputTokens,
+			CacheRead:  summary.CacheReadTokens,
+			CacheWrite: summary.CacheWriteTokens,
+			Total:      summary.TokenTotal,
+		}
+	}
+	// SpendUnknown counts every unpriced request, so every run lands in exactly one spend state.
+	switch {
+	case summary.SpendReported == 0:
+		telemetry.SpendState = courierv1alpha1.SpendStateUnknown
+	case summary.SpendUnknown == 0:
+		telemetry.SpendState = courierv1alpha1.SpendStateReported
+		telemetry.SpendUSD = strconv.FormatFloat(summary.SpendUSD, 'f', -1, 64)
+	default:
+		telemetry.SpendState = courierv1alpha1.SpendStatePartial
+		telemetry.SpendUSD = strconv.FormatFloat(summary.SpendUSD, 'f', -1, 64)
+	}
+	return telemetry
 }
 
 // noChangeProposalFor gates the grounded close proposal (#720): durable only
@@ -848,6 +928,60 @@ func (s budgetSink) BudgetNearLimit(event harness.BudgetWarningEvent) {
 	}
 }
 
+// completionAdvisorySink adapts the harness's advisory completion check
+// telemetry (#935) onto the run's structured event log: one
+// run.completion_advisory line per evaluation. The judge's reason is
+// model-authored text and rides only as bounded, redacted detail, never a
+// status claim; a degraded evaluation sets Status to error, a fact about the
+// advisory path, never a run-status claim.
+type completionAdvisorySink struct {
+	emitter    *courierlog.Emitter
+	stderr     io.Writer
+	invocation executor.Invocation
+}
+
+// CompletionAdvisoryObserved implements harness.CompletionAdvisorySink.
+func (s completionAdvisorySink) CompletionAdvisoryObserved(event harness.CompletionAdvisoryEvent) {
+	status := courierlog.StatusOK
+	if event.Outcome == harness.AdvisoryOutcomeDegraded {
+		status = courierlog.StatusError
+	}
+	detail := map[string]any{
+		"mode":     event.Mode,
+		"outcome":  event.Outcome,
+		"trigger":  event.Trigger,
+		"model":    event.Model,
+		"advisory": event.AdvisoryNumber,
+	}
+	if event.Verdict != "" {
+		detail["verdict"] = event.Verdict
+	}
+	if event.Reason != "" {
+		detail["reason"] = event.Reason
+	}
+	if event.ElapsedMillis > 0 {
+		detail["elapsed_ms"] = event.ElapsedMillis
+	}
+	detail["usage_reported"] = event.Usage != nil
+	if event.Usage != nil {
+		detail["input_tokens"] = event.Usage.InputTokens
+		detail["output_tokens"] = event.Usage.OutputTokens
+	}
+	err := s.emitter.Emit(courierlog.Event{
+		Type:    courierlog.EventCompletionAdvisory,
+		RunID:   s.invocation.RunName,
+		Repo:    s.invocation.Repo,
+		Ref:     s.invocation.Ref,
+		Mode:    string(s.invocation.Mode),
+		Status:  status,
+		Detail:  detail,
+		Verbose: true,
+	})
+	if err != nil {
+		fmt.Fprintf(s.stderr, "courier-control: dropped %s event: %v\n", courierlog.EventCompletionAdvisory, err)
+	}
+}
+
 // modelRequestSink adapts the harness's per-request model telemetry (#738)
 // onto the run's structured event log: one model.call line per model request
 // the native harness sent — a capability-gate probe or a session turn
@@ -865,6 +999,8 @@ type modelRequestSink struct {
 	emitter    *courierlog.Emitter
 	stderr     io.Writer
 	invocation executor.Invocation
+	// runUID is the CoderRun UID this incarnation's requests correlate to (#960).
+	runUID string
 }
 
 // ModelRequestObserved implements harness.ModelRequestSink.
@@ -878,6 +1014,15 @@ func (s modelRequestSink) ModelRequestObserved(observation harness.RequestObserv
 		"attempt":                 observation.Attempt,
 		"usage_reported":          observation.Usage != nil,
 		"estimated_prompt_tokens": observation.EstimatedPromptTokens,
+		// The gateway-visible model half is the identity LiteLLM's own
+		// logs carry, so a spend lookup can start from this line (#960).
+		"gateway_model_id": harness.GatewayModelID(observation.Model),
+	}
+	// Spend is the gateway's report or an explicit unknown, never zero (#960).
+	spendReported := observation.Usage != nil && observation.Usage.SpendUSD != nil
+	detail["spend_reported"] = spendReported
+	if spendReported {
+		detail["spend_usd"] = *observation.Usage.SpendUSD
 	}
 	if observation.Usage != nil {
 		detail["input_tokens"] = observation.Usage.InputTokens
@@ -891,6 +1036,8 @@ func (s modelRequestSink) ModelRequestObserved(observation harness.RequestObserv
 		Repo:    s.invocation.Repo,
 		Ref:     s.invocation.Ref,
 		Mode:    string(s.invocation.Mode),
+		Lane:    s.invocation.Lane,
+		RunUID:  s.runUID,
 		Role:    observation.Role,
 		Model:   observation.Model,
 		Status:  status,

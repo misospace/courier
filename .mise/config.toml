@@ -9,15 +9,16 @@ description = "Install the pinned toolchain, controller-gen, setup-envtest, and 
 run = "hack/bootstrap.sh tools"
 
 [tasks.check]
-description = "CI-equivalent checks without requiring GNU make: generated-code drift, tidy diff, gofmt, vet, build, image-gating scripts"
+description = "CI-equivalent checks without requiring GNU make: generated-code drift, tidy diff, gofmt, vet, build, image-gating scripts, release metadata license pins"
 run = [
   "sh hack/tools.sh generate",
-  """git diff --exit-code -- ':(glob)api/**/zz_generated.deepcopy.go' charts/courier/crd-manifests config/rbac/role.yaml || { echo "generated code is stale; run 'sh hack/tools.sh generate', then commit" >&2; exit 1; }""",
+  """git diff --exit-code -- ':(glob)api/**/zz_generated.deepcopy.go' charts/courier/crd-manifests charts/courier/observability config/rbac/role.yaml || { echo "generated code is stale; run 'sh hack/tools.sh generate', then commit" >&2; exit 1; }""",
   "go mod tidy -diff",
   """unformatted=$(gofmt -l .); if [ -n "$unformatted" ]; then printf '%s\\n' "$unformatted" >&2; exit 1; fi""",
   "go vet ./...",
   "go build ./...",
   "bash hack/test-ci-images-gating.sh",
+  "bash hack/verify-release-metadata-labels.sh",
 ]
 
 [tasks.test]

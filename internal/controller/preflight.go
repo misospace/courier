@@ -715,10 +715,9 @@ func (s *SecureControl) runLiveProbes(ctx context.Context, run *courier.CoderRun
 			topology.ProbePod(run, node, s.Config.ProbeImage, script),
 			topology.BrokerProbePod(run, node, s.Config.ProbeImage, brokerScript),
 		} {
-			if err := s.Client.Delete(ctx, pod); err == nil {
-				// A leftover probe from an earlier attempt: wait for its
-				// termination below instead of failing on a name conflict.
-			}
+			// Best-effort: clear a leftover probe from an earlier attempt and
+			// wait for its termination below instead of failing on a name conflict.
+			_ = s.Client.Delete(ctx, pod)
 			if err := s.Client.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
 				if apierrors.IsInvalid(err) {
 					// The dry-run proof already covers this spec, so an

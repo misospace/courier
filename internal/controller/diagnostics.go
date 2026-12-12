@@ -17,6 +17,11 @@ const terminalDiagnosticReasonSuffix = "... [truncated]"
 const wedgedReapDiagnosticReason = "coordinator was reaped as wedged after no successful activity"
 const terminalContainerReasonBytes = 128
 
+// coordinatorFailedReason is the operator's label for a coordinator ending
+// that produced no decision: a crash, a model transport error, a no-progress
+// exhaustion, or another operational failure of the run itself.
+const coordinatorFailedReason = "coordinator failed"
+
 // allowlistedContainerReasons is the small, closed set of kubelet
 // `ContainerStateTerminated.Reason` values that may enter the diagnostic.
 // The runtime writes these; arbitrary CRD or message content does not, so a
@@ -203,6 +208,28 @@ func boundedDiagnosticOutcome(outcome string) string {
 		runes = runes[:64]
 	}
 	return string(runes)
+}
+
+// operationalFailureSummary renders the bounded, redacted summary of an
+// operational coordinator failure for the source settlement: the durable
+// diagnostic's category, the stable handle on the cause, beside its
+// operator-derived reason. The executor's freeform termination text is never
+// an input, so a model-controlled question can never ride a failure report.
+// A run that reached its terminal phase without a diagnostic keeps the bare
+// operator label: the operator never invents a cause.
+func operationalFailureSummary(diagnostic *courierv1alpha1.TerminalDiagnostic) string {
+	if diagnostic == nil {
+		return coordinatorFailedReason
+	}
+	category := strings.TrimSpace(string(diagnostic.Category))
+	if category == "" {
+		return coordinatorFailedReason
+	}
+	summary := coordinatorFailedReason + " (" + category + ")"
+	if reason := strings.TrimSpace(diagnostic.Reason); reason != "" {
+		summary += ": " + reason
+	}
+	return boundedDiagnosticReason(summary)
 }
 
 // categoryDiagnosticReason returns a short, allowlisted, operator-generated

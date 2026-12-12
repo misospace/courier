@@ -34,6 +34,32 @@ func TestGatewayModelIDDerivesGatewayName(t *testing.T) {
 	}
 }
 
+// The exported wrapper is the seam outside the harness reads the same identity
+// with (#960): gateway usage and spend logs are keyed by the model half, so a
+// correlator must not derive it a second time.
+func TestGatewayModelIDExposesGatewayVisibleIdentity(t *testing.T) {
+	tests := []struct {
+		name  string
+		model string
+		want  string
+	}{
+		{name: "the provider half is dropped", model: "litellm/qwen3.8-flash-next", want: "qwen3.8-flash-next"},
+		{name: "a bare name is kept verbatim", model: "qwen3.8-flash-next", want: "qwen3.8-flash-next"},
+		{name: "only the first segment is the provider half", model: "deep/nested", want: "nested"},
+		{name: "the empty binding is the empty binding", model: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := GatewayModelID(tt.model); got != tt.want {
+				t.Fatalf("GatewayModelID(%q) = %q, want %q", tt.model, got, tt.want)
+			}
+			if got, internal := GatewayModelID(tt.model), gatewayModelID(tt.model); got != internal {
+				t.Fatalf("GatewayModelID(%q) = %q, want the unexported derivation %q", tt.model, got, internal)
+			}
+		})
+	}
+}
+
 // The OpenAI-compatible request carries the model half, while the harness's
 // own accounting keeps the configured binding — the binding identity a run
 // reports is never rewritten to a wire detail.

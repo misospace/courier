@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.1.29](https://github.com/misospace/courier/compare/v0.1.28...v0.1.29) (2026-12-09)
+
+
+### Bug Fixes
+
+* disclose part-tally truncation in per-run telemetry ([#1035](https://github.com/misospace/courier/issues/1035)) ([5757346](https://github.com/misospace/courier/commit/575734617160fcc269d608b95bd43d6789c2799c))
+* **release:** pin image license label override ([#1037](https://github.com/misospace/courier/issues/1037)) ([ef5139b](https://github.com/misospace/courier/commit/ef5139b864435ed7907f19b9994d985b5945838d))
+
+## [0.1.28](https://github.com/misospace/courier/compare/v0.1.27...v0.1.28) (2026-12-09)
+
+
+### Features
+
+* **capacity:** gate local admission on Prometheus contention observations ([#1013](https://github.com/misospace/courier/issues/1013)) ([1e6cb67](https://github.com/misospace/courier/commit/1e6cb6740bf311f4f7cd22078fc52c56f24627ba))
+* **capacity:** opt-in external capacity admission with MiniMax adapter ([#998](https://github.com/misospace/courier/issues/998)) ([49ad2c7](https://github.com/misospace/courier/commit/49ad2c7668d01514c9e72cfe85d7e816985b40ab))
+* **deps:** update module golang.org/x/mod (v0.43.0 → v0.44.0) ([#1027](https://github.com/misospace/courier/issues/1027)) ([f991f52](https://github.com/misospace/courier/commit/f991f5252e19c5bb9250e91fe43e0b4e6d4e201e))
+* **deps:** update module golang.org/x/sys (v0.50.0 → v0.51.0) ([#1023](https://github.com/misospace/courier/issues/1023)) ([0646723](https://github.com/misospace/courier/commit/0646723a015adf423862e0abe1c1fc17b52e65ff))
+* **harness:** advisory independent completion check for prematurely stopped coordinators ([#935](https://github.com/misospace/courier/issues/935)) ([#1022](https://github.com/misospace/courier/issues/1022)) ([56082d9](https://github.com/misospace/courier/commit/56082d976072fbddfffc1f47ae632fbf55f16bbe))
+* **helm:** update chart common (5.3.0 → 5.4.0) ([#1020](https://github.com/misospace/courier/issues/1020)) ([fb35bc9](https://github.com/misospace/courier/commit/fb35bc9a07b4bd4d1ee044dd718714f69d4b7a36))
+* **operator-api:** authorized semantic retry and soft-stop controls over shipped contracts ([#1011](https://github.com/misospace/courier/issues/1011)) ([b75c5d5](https://github.com/misospace/courier/commit/b75c5d5fe186b689397d9e3c9071fc549f55e544))
+* **operator:** opt-in LiteLLM operator CRD discovery with capability diagnostics ([#993](https://github.com/misospace/courier/issues/993)) ([e019f74](https://github.com/misospace/courier/commit/e019f747075bd383ce8ca49ebbdbc2c4de1a8660))
+* **telemetry:** correlate gateway usage with run identity ([#960](https://github.com/misospace/courier/issues/960)) ([#1002](https://github.com/misospace/courier/issues/1002)) ([ab8c9db](https://github.com/misospace/courier/commit/ab8c9db5a5a8f9c7b65a7d30574efbdc95a20bf5))
+
+
+### Bug Fixes
+
+* bound the unbounded output captures on coordinator paths ([#1024](https://github.com/misospace/courier/issues/1024)) ([#1031](https://github.com/misospace/courier/issues/1031)) ([04706cb](https://github.com/misospace/courier/commit/04706cb6ccce043344a4024cee0c0d722a16a9cb))
+* **broker:** bound the forge-read value and its marshal copy, not just the delivered response ([#1021](https://github.com/misospace/courier/issues/1021)) ([3b4d820](https://github.com/misospace/courier/commit/3b4d8209be2db5b985c77fb1e85bd80ed6647bcd))
+* **console:** bound login-throttle overflow with a shared failure window ([#1012](https://github.com/misospace/courier/issues/1012)) ([e4fc782](https://github.com/misospace/courier/commit/e4fc78262af9580c4191fa9d174d3f9466825ff4))
+* **console:** never forward the admission bearer on a redirect ([#963](https://github.com/misospace/courier/issues/963)) ([#1015](https://github.com/misospace/courier/issues/1015)) ([9469b92](https://github.com/misospace/courier/commit/9469b9231806f38215ccd48497a20837777d340b))
+* **controller:** register superseded installation tokens on the secure rotation path ([#992](https://github.com/misospace/courier/issues/992)) ([3a3d189](https://github.com/misospace/courier/commit/3a3d189adc9770ee90022d9051983105df1b6198))
+* **deps:** update go (1.27.4 → 1.27.5) ([#1014](https://github.com/misospace/courier/issues/1014)) ([205f670](https://github.com/misospace/courier/commit/205f670422e47659750aa8d03a8f600e01d3c31d))
+* **deps:** update kubernetes monorepo (v0.37.3 → v0.37.4) ([#1019](https://github.com/misospace/courier/issues/1019)) ([d3b1f34](https://github.com/misospace/courier/commit/d3b1f34e21b97f2a2371e2a778d93e4097574f54))
+* **deps:** update module github.com/modelcontextprotocol/go-sdk (v1.9.0 → v1.9.1) ([#1008](https://github.com/misospace/courier/issues/1008)) ([77fdf67](https://github.com/misospace/courier/commit/77fdf67621195b423d38785aa3a391394db3e921))
+* **dispatch:** keep execution observations free of handout tokens ([#1033](https://github.com/misospace/courier/issues/1033)) ([d6c1215](https://github.com/misospace/courier/commit/d6c1215baba004c7048b3045d78c8a81730c91e5))
+* **github-release:** update release helm (4.3.2 → 4.3.3) ([#1004](https://github.com/misospace/courier/issues/1004)) ([e9d5204](https://github.com/misospace/courier/commit/e9d5204bdd6e42951a1d42be454e4a3c75b3a699))
+* **harness:** disclose omitted briefs in the bounded budget handoff ([#1000](https://github.com/misospace/courier/issues/1000)) ([0e457f3](https://github.com/misospace/courier/commit/0e457f3751a8fd9ef408dc91ccd7640c9ef52197))
+* **harness:** keep untrusted transcript text out of system-role compaction framing ([#1003](https://github.com/misospace/courier/issues/1003)) ([eebf682](https://github.com/misospace/courier/commit/eebf68234bfff45233e235b1fa68bf3cb9da520e))
+* **litellm:** deliver bounded discovery diagnostics to the connector payload ([#1007](https://github.com/misospace/courier/issues/1007)) ([3d2227d](https://github.com/misospace/courier/commit/3d2227d45f9f80323f190e41833fa05033f3279e))
+
+
+### Chores
+
+* **container:** update image node (0042e17 → c54438b) ([#990](https://github.com/misospace/courier/issues/990)) ([df72f23](https://github.com/misospace/courier/commit/df72f236265fb86c9cf53dc1259a6d360f845f3a))
+* **deps:** lock file maintenance ([#1005](https://github.com/misospace/courier/issues/1005)) ([c98cf61](https://github.com/misospace/courier/commit/c98cf61b6d0bb55a7f3babb7b9cf23941ef05157))
+
 ## [0.1.27](https://github.com/misospace/courier/compare/v0.1.26...v0.1.27) (2026-12-04)
 
 

@@ -991,6 +991,32 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 		detail.NativeResultAt = nr.At.DeepCopy()
 	}
 
+	if t := run.Status.Telemetry; t != nil {
+		usage := &RunUsageView{ModelCalls: t.ModelCalls, SpendState: t.SpendState}
+		if usage.SpendState == "" {
+			// Telemetry predating gateway spend accounting: the projection
+			// states the explicit unknown rather than repeating silence.
+			usage.SpendState = courierv1alpha1.SpendStateUnknown
+		}
+		// Spend is the gateway's own accounting: it crosses only under a state
+		// that says the sum covers priced requests, never as a stale value
+		// beside another state.
+		if t.SpendState == courierv1alpha1.SpendStateReported || t.SpendState == courierv1alpha1.SpendStatePartial {
+			usage.SpendUSD = t.SpendUSD
+		}
+		if t.Tokens != nil {
+			usage.Tokens = &TokenUsageView{
+				Input:      t.Tokens.Input,
+				Output:     t.Tokens.Output,
+				Reasoning:  t.Tokens.Reasoning,
+				CacheRead:  t.Tokens.CacheRead,
+				CacheWrite: t.Tokens.CacheWrite,
+				Total:      t.Tokens.Total,
+			}
+		}
+		detail.Usage = usage
+	}
+
 	for i := range run.Status.Conditions {
 		cond := run.Status.Conditions[i]
 		if !conditionAllowlist[cond.Type] {

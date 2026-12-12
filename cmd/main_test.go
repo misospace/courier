@@ -2577,3 +2577,85 @@ func TestResolveLiteLLMDiscovery(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateCompletionAdvisoryFlags pins the #935 startup fail-fast: the
+// advisory declaration is the harness's own vocabulary, and a mode without
+// its decision model, its transport, or secure mode stops startup instead
+// of parking runs later.
+func TestValidateCompletionAdvisoryFlags(t *testing.T) {
+	tests := []struct {
+		name       string
+		mode       string
+		model      string
+		gatewayURL string
+		secureMode bool
+		wantErr    string // substring required in the error; empty means no error
+	}{
+		{name: "default off needs nothing"},
+		{name: "explicit off needs nothing", mode: "off"},
+		{
+			name:       "observe with model and gateway in secure mode",
+			mode:       "observe",
+			model:      "judge-model",
+			gatewayURL: "http://gateway:4000/v1",
+			secureMode: true,
+		},
+		{
+			name:       "act with model and gateway in secure mode",
+			mode:       "act",
+			model:      "judge-model",
+			gatewayURL: "http://gateway:4000/v1",
+			secureMode: true,
+		},
+		{
+			name:    "observe without a model",
+			mode:    "observe",
+			wantErr: "requires a decision model",
+		},
+		{
+			name:    "act without a model",
+			mode:    "act",
+			wantErr: "requires a decision model",
+		},
+		{
+			name:    "observe without secure mode",
+			mode:    "observe",
+			model:   "judge-model",
+			wantErr: "requires --secure-mode",
+		},
+		{
+			name:       "act without a gateway",
+			mode:       "act",
+			model:      "judge-model",
+			secureMode: true,
+			wantErr:    "requires --model-gateway-url",
+		},
+		{
+			name:       "off with a model is contradictory",
+			mode:       "off",
+			model:      "judge-model",
+			secureMode: true,
+			wantErr:    "off but a decision model is configured",
+		},
+		{
+			name:    "unknown mode",
+			mode:    "shadow",
+			model:   "judge-model",
+			wantErr: "unknown completion advisory mode",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateCompletionAdvisoryFlags(test.mode, test.model, test.gatewayURL, test.secureMode)
+			if test.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateCompletionAdvisoryFlags() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("validateCompletionAdvisoryFlags() error = %v, want it to contain %q", err, test.wantErr)
+			}
+		})
+	}
+}

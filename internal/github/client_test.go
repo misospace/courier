@@ -467,6 +467,60 @@ func TestCommitStatusesRejectPrematureEmptyPage(t *testing.T) {
 	}
 }
 
+func TestGetCheckRunsStopsAtPageCap(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		runs := make([]CheckRun, 100)
+		for i := range runs {
+			runs[i] = CheckRun{ID: int64(i + 1)}
+		}
+		// total_count sits one page beyond the cap, so full pages alone can
+		// never reach it and the cap is the only thing that ends the walk.
+		_ = json.NewEncoder(w).Encode(CheckRuns{TotalCount: maxCheckPages*100 + 100, CheckRuns: runs})
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.GetCheckRuns(context.Background(), "acme", "demo", "abc")
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("exceeded %d pages", maxCheckPages)) {
+		t.Fatalf("error = %v, want page-ceiling error", err)
+	}
+	if requests != maxCheckPages {
+		t.Fatalf("requests = %d, want %d", requests, maxCheckPages)
+	}
+}
+
+func TestGetCommitStatusesStopsAtPageCap(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		statuses := make([]CommitStatus, 100)
+		for i := range statuses {
+			statuses[i] = CommitStatus{State: "success"}
+		}
+		// total_count sits one page beyond the cap, so full pages alone can
+		// never reach it and the cap is the only thing that ends the walk.
+		_ = json.NewEncoder(w).Encode(CommitStatuses{TotalCount: maxCheckPages*100 + 100, Statuses: statuses})
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.GetCommitStatuses(context.Background(), "acme", "demo", "abc")
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("exceeded %d pages", maxCheckPages)) {
+		t.Fatalf("error = %v, want page-ceiling error", err)
+	}
+	if requests != maxCheckPages {
+		t.Fatalf("requests = %d, want %d", requests, maxCheckPages)
+	}
+}
+
 func TestCommitStatusStateMapsGitHubState(t *testing.T) {
 	for state, want := range map[string]controller.CheckState{
 		"pending":      controller.CheckStatePending,
@@ -1416,6 +1470,208 @@ func TestListPullRequestReviews(t *testing.T) {
 		var apiErr *APIError
 		if reviews != nil || !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
 			t.Fatalf("reviews = %#v, error = %v (%T); want a nil list and a 404 APIError", reviews, err, err)
+		}
+	})
+}
+
+func TestListPullRequestReviewsCompleteReportsCapping(t *testing.T) {
+	reviewPage := func(first int) string {
+		entries := make([]map[string]any, 0, 100)
+		for i := 0; i < 100; i++ {
+			entries = append(entries, map[string]any{
+				"id":           first + i,
+				"state":        "APPROVED",
+				"body":         "lgtm",
+				"submitted_at": "2026-02-03T04:05:06Z",
+				"user":         map[string]string{"login": fmt.Sprintf("approver-%d", first+i)},
+			})
+		}
+		out, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	t.Run("a final short page is a complete listing", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("page") == "1" {
+				_, _ = io.WriteString(w, `[{"id":101,"state":"APPROVED","body":"lgtm","submitted_at":"2026-02-03T04:05:06Z","user":{"login":"octocat"}}]`)
+				return
+			}
+			_, _ = io.WriteString(w, `[]`)
+		}))
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reviews, complete, err := client.ListPullRequestReviewsComplete(context.Background(), "acme", "demo", 7)
+		if err != nil || len(reviews) != 1 || !complete {
+			t.Fatalf("reviews = %d, complete = %v, err = %v; want one review from a complete listing", len(reviews), complete, err)
+		}
+	})
+	t.Run("a full page at the cap is an incomplete listing", func(t *testing.T) {
+		pages := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			pages++
+			_, _ = io.WriteString(w, reviewPage(pages*100))
+		}))
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reviews, complete, err := client.ListPullRequestReviewsComplete(context.Background(), "acme", "demo", 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if complete {
+			t.Fatal("complete = true, want false when every capped page is full")
+		}
+		if len(reviews) != conversationListPageCap*100 {
+			t.Fatalf("reviews = %d, want the capped pages listed", len(reviews))
+		}
+	})
+}
+
+// commentPage builds one full conversation page whose comments each carry a
+// body of the given size, keeping the page's raw JSON near body size × count.
+func commentPage(comments int, body string) []IssueComment {
+	out := make([]IssueComment, comments)
+	for i := range out {
+		out[i] = IssueComment{ID: int64(i + 1), Body: body}
+	}
+	return out
+}
+
+func TestReadByteBudgetBoundsPaging(t *testing.T) {
+	newServer := func(requests *int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*requests++
+			page := r.URL.Query().Get("page")
+			w.Header().Set("Content-Type", "application/json")
+			if page == "1" || page == "2" {
+				if err := json.NewEncoder(w).Encode(commentPage(100, strings.Repeat("x", 4<<10))); err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			_, _ = io.WriteString(w, `[]`)
+		}))
+	}
+	t.Run("crossing the bound stops the walk at the page that crosses", func(t *testing.T) {
+		requests := 0
+		server := newServer(&requests)
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Each page is ~400 KiB: the first fits a 500 KiB budget, the
+		// second crosses it, and no third page is ever requested.
+		ctx := forge.WithReadByteBudget(context.Background(), 500<<10)
+		comments, err := client.ListIssueComments(ctx, "acme", "demo", 7)
+		if !errors.Is(err, forge.ErrReadTooLarge) {
+			t.Fatalf("error = %v, want ErrReadTooLarge", err)
+		}
+		if comments != nil {
+			t.Fatalf("a bounded read returned %d comments; want no partial listing", len(comments))
+		}
+		if requests != 2 {
+			t.Fatalf("requests = %d, want 2: the walk must stop at the crossing page", requests)
+		}
+	})
+	t.Run("a listing inside the bound is delivered whole", func(t *testing.T) {
+		requests := 0
+		server := newServer(&requests)
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := forge.WithReadByteBudget(context.Background(), 1<<20)
+		comments, err := client.ListIssueComments(ctx, "acme", "demo", 7)
+		if err != nil || len(comments) != 200 {
+			t.Fatalf("comments = %d, %v; want 200 comments delivered whole", len(comments), err)
+		}
+	})
+	t.Run("an unbudgeted context reads the same listing unchanged", func(t *testing.T) {
+		requests := 0
+		server := newServer(&requests)
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments, err := client.ListIssueComments(context.Background(), "acme", "demo", 7)
+		if err != nil || len(comments) != 200 {
+			t.Fatalf("comments = %d, %v; want 200 comments", len(comments), err)
+		}
+	})
+	t.Run("the bound classifies as definite, not transient availability", func(t *testing.T) {
+		requests := 0
+		server := newServer(&requests)
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := forge.WithReadByteBudget(context.Background(), 500<<10)
+		_, err = client.ListIssueComments(ctx, "acme", "demo", 7)
+		if forge.IsTransientAvailability(err) {
+			t.Fatalf("ErrReadTooLarge classified as transient availability: %v", err)
+		}
+	})
+	t.Run("an API error is not shadowed by a spent budget", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"message":"rate limit exceeded"}`)
+		}))
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := forge.WithReadByteBudget(context.Background(), 1)
+		_, err = client.ListIssueComments(ctx, "acme", "demo", 7)
+		if errors.Is(err, forge.ErrReadTooLarge) {
+			t.Fatalf("the budget shadowed the API error: %v", err)
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("error = %v, want a 429 APIError", err)
+		}
+	})
+	t.Run("the check-runs walk with no page cap stops at the bound", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			runs := make([]CheckRun, 100)
+			for i := range runs {
+				runs[i] = CheckRun{ID: int64(i + 1), Name: "ci", Status: "completed", Conclusion: "success", Output: &CheckRunOutput{Text: strings.Repeat("x", 4<<10)}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(CheckRuns{TotalCount: 100000, CheckRuns: runs}); err != nil {
+				t.Error(err)
+			}
+		}))
+		defer server.Close()
+		client, err := NewClient(server.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// total_count keeps this walk going as long as the forge answers full
+		// pages: the bound is the only thing that ends it, after the page
+		// that crosses and never later.
+		ctx := forge.WithReadByteBudget(context.Background(), 500<<10)
+		_, err = client.GetCheckRuns(ctx, "acme", "demo", "abc")
+		if !errors.Is(err, forge.ErrReadTooLarge) {
+			t.Fatalf("error = %v, want ErrReadTooLarge", err)
+		}
+		if requests != 2 {
+			t.Fatalf("requests = %d, want 2: the walk must stop at the crossing page", requests)
 		}
 	})
 }

@@ -9,6 +9,8 @@
 //	time    string  RFC3339 UTC timestamp of the event
 //	event   string  dotted event type (see the Event* constants)
 //	run_id  string  CoderRun name; required on every event
+//	lane    string  LaneProfile name the run used, when applicable
+//	run_uid string  CoderRun UID, when applicable
 //	repo    string  target repository, "owner/name"
 //	ref     int     issue number (resolve-issue) or PR number (fix-pr)
 //	mode    string  resolve-issue | fix-pr
@@ -17,6 +19,10 @@
 //	model   string  model binding, when applicable
 //	status  string  outcome: ok, error, needs-human, or a phase name
 //	detail  object  verbose diagnostic payload, included at debug level or when the event marks itself Verbose
+//
+// lane and run_uid carry the identity a gateway's own usage and spend logs
+// correlate against: the name is not durable across a recreated CoderRun and
+// the UID is (#960).
 //
 // Fixed fields are always safe to emit; detail is gated on the emitter's
 // level, an event may opt in via its Verbose flag, and it is redacted
@@ -190,6 +196,18 @@ const (
 	// reach the log store at info level on every finished run that computed
 	// them, like run.summary.
 	EventRunSurface = "run.surface"
+	// EventCompletionAdvisory reports one evaluation of the advisory
+	// independent completion check (#935): the configured mode, the trigger
+	// outcome (the deterministic decline reason when the judge was not
+	// asked), the judge's verdict when it gave one, what the harness did
+	// with it (continued, observed, degraded, or skipped), a bounded
+	// reason, the request's elapsed milliseconds, and the usage the
+	// provider reported when it did. The judge's reason is model-authored
+	// text and rides only here, bounded and redacted — never as an
+	// instruction, a status claim, or a completion assertion. The event is
+	// Verbose so the evaluations reach the log store at info level on
+	// every run that configured the check, like session.budget_exhausted.
+	EventCompletionAdvisory = "run.completion_advisory"
 )
 
 // Status values for the status field.
@@ -240,6 +258,8 @@ func ParseLevel(value string) Level {
 type Event struct {
 	Type   string
 	RunID  string
+	Lane   string
+	RunUID string
 	Repo   string
 	Ref    int
 	Mode   string
@@ -261,6 +281,8 @@ type eventLine struct {
 	Time   string          `json:"time"`
 	Event  string          `json:"event"`
 	RunID  string          `json:"run_id"`
+	Lane   string          `json:"lane,omitempty"`
+	RunUID string          `json:"run_uid,omitempty"`
 	Repo   string          `json:"repo,omitempty"`
 	Ref    int             `json:"ref,omitempty"`
 	Mode   string          `json:"mode,omitempty"`
@@ -332,6 +354,8 @@ func (e *Emitter) Emit(event Event) error {
 		Time:   e.now().UTC().Format(time.RFC3339),
 		Event:  e.redactor.Redact(event.Type),
 		RunID:  e.redactor.Redact(event.RunID),
+		Lane:   e.redactor.Redact(event.Lane),
+		RunUID: e.redactor.Redact(event.RunUID),
 		Repo:   e.redactor.Redact(event.Repo),
 		Ref:    event.Ref,
 		Mode:   e.redactor.Redact(event.Mode),

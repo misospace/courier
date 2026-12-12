@@ -80,6 +80,7 @@ generate() {
 	# Mirrors the Makefile targets; the Makefile must stay the pin authority.
 	bin/controller-gen rbac:roleName=manager-role crd paths="./..." output:crd:artifacts:config=charts/courier/crd-manifests output:rbac:artifacts:config=config/rbac
 	bin/controller-gen object:headerFile="hack/boilerplate.go.txt" paths="./..."
+	sh hack/sync-observability-assets.sh
 }
 
 case "${1:-}" in

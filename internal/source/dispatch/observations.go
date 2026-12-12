@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -84,20 +85,80 @@ func (c *HTTPClient) ReportExecution(ctx context.Context, obs source.ExecutionOb
 	return err
 }
 
-// observationsWorkBody spells the body's work object: the opaque work item
-// ID, the stable dedupe identity, and the source-neutral mode. The Dispatch
-// work type is added only for a mode the route understands; a mode with no
-// mapping keeps "mode" and carries no "type".
+// observationsWorkBody spells the body's work object: a bounded,
+// credential-free observation identifier (never the raw opaque work ID), the
+// stable dedupe identity — projected when the source identity fell back to the
+// raw opaque ID, and again when it outgrows the route's identity limit — and
+// the source-neutral mode. The Dispatch work type is added only for a mode the
+// route understands; a mode with no mapping keeps "mode" and carries no
+// "type".
 func observationsWorkBody(obs source.ExecutionObservation) map[string]any {
+	identity := obs.WorkIdentity
+	switch {
+	case identity == obs.WorkItemID:
+		// The raw fallback could embed a hand-out token; the projection never does.
+		identity = observationWorkItemID(obs.WorkItemID)
+	case len(identity) > maxObservationWorkIdentity:
+		// A long PR-fix ID can outgrow the route's identity limit; the digest stays bounded and credential-free.
+		identity = observationWorkItemDigest(obs.WorkItemID)
+	}
 	body := map[string]any{
-		"itemId":   obs.WorkItemID,
-		"identity": obs.WorkIdentity,
+		"itemId":   observationWorkItemID(obs.WorkItemID),
+		"identity": identity,
 		"mode":     obs.Mode,
 	}
 	if workType, ok := observationWorkType(obs.Mode); ok {
 		body["type"] = workType
 	}
 	return body
+}
+
+// maxObservationWorkItemID mirrors the deployed Dispatch route's work.itemId
+// limit (src/lib/agent-executions.ts MAX_WORK_ITEM_ID); a longer value is
+// refused with HTTP 400, so the observation must never send one.
+const maxObservationWorkItemID = 200
+
+// maxObservationWorkIdentity mirrors the deployed Dispatch route's
+// work.identity limit (src/lib/agent-executions.ts MAX_WORK_IDENTITY); a
+// longer value is refused with HTTP 400, so the observation must never send
+// one.
+const maxObservationWorkIdentity = 300
+
+// observationWorkItemID is the bounded, credential-free identifier the
+// execution-observation route accepts as work.itemId, and the fallback for
+// work.identity when the source identity is the raw opaque ID. The opaque
+// Dispatch work ID is the base64 of the whole work descriptor: a queue-backed follow-up (and
+// rebase) carries its hand-out token there and can exceed the route's length
+// limit, so telemetry sends a stable projection of the work's non-sensitive
+// coordinates instead — the credential-free queue-backed identity for a
+// follow-up, a "type/repo#number" reference otherwise, and a one-way digest
+// when no safe coordinate is present. It never carries a handout, claim,
+// receipt, or fence token in raw or encoded form, is stable for a given
+// attempt across retries and restarts, and is distinct across PR-fix
+// generations. It is display/reference only: Dispatch keys the execution row
+// by the durable run UID, and claim, settlement, and deduplication still
+// address the raw work item ID, which this projection never mutates.
+func observationWorkItemID(id string) string {
+	d, err := decodeWorkID(id)
+	if err != nil {
+		return observationWorkItemDigest(id)
+	}
+	ref := fmt.Sprintf("%s/%s#%d", d.Type, d.Repo, d.Number)
+	if d.Type == "followup-pr" && d.PRFixID != "" {
+		ref = prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation)
+	}
+	if len(ref) > maxObservationWorkItemID {
+		return observationWorkItemDigest(id)
+	}
+	return ref
+}
+
+// observationWorkItemDigest is the fixed-length, one-way fallback reference:
+// it keeps an unaddressable or over-long work item inside the route's limit
+// and reveals nothing of the credential it may embed.
+func observationWorkItemDigest(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return fmt.Sprintf("dispatch:%x", sum[:])
 }
 
 // reclassifyObservationsRoute reclassifies a bare 404/405/501 on the

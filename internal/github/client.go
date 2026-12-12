@@ -25,6 +25,9 @@ const (
 	defaultBaseURL      = "https://api.github.com/"
 	apiVersion          = "2022-11-28"
 	maxPullRequestPages = 1000
+	// maxCheckPages bounds the check-runs and commit-status walks so a
+	// misreporting forge cannot make the operator accumulate pages forever.
+	maxCheckPages = 1000
 )
 
 // defaultRequestTimeout bounds one GitHub request end to end: the connection
@@ -312,7 +315,28 @@ type PullRequestReview struct {
 	HTMLURL     string `json:"html_url"`
 	State       string `json:"state"`
 	SubmittedAt string `json:"submitted_at"`
-	User        struct {
+	CommitID    string `json:"commit_id"`
+	// AuthorAssociation is GitHub's reported relationship of the review
+	// author to the repository.
+	AuthorAssociation string `json:"author_association"`
+	User              struct {
+		Login string `json:"login"`
+	} `json:"user"`
+}
+
+// PullRequestReviewComment is one entry of GitHub's pull-request review-comments
+// listing: an inline diff comment anchored to a commit and a path. It carries no
+// review state; a reviewer posts it without submitting a review, so a review
+// listing alone never sees it.
+type PullRequestReviewComment struct {
+	ID        int64  `json:"id"`
+	Body      string `json:"body"`
+	HTMLURL   string `json:"html_url"`
+	CommitID  string `json:"commit_id"`
+	Path      string `json:"path"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+	User      struct {
 		Login string `json:"login"`
 	} `json:"user"`
 }
@@ -502,20 +526,18 @@ const conversationListPageCap = 20
 // request, paginating up to conversationListPageCap pages. The
 // issue-comments endpoint is where the reviewer's sticky comment lives; the
 // pull-request review-comments endpoint serves inline diff comments and must
-// never be read through this call. A read that stops at the cap reports no
-// error; callers that must distinguish absence from an incomplete read use
-// listIssueComments.
+// never be read through this call. A capped listing is returned as-is; a
+// consumer that must not read a capped listing as complete uses
+// ListIssueCommentsComplete.
 func (c *Client) ListIssueComments(ctx context.Context, owner, repo string, number int) ([]IssueComment, error) {
-	comments, _, err := c.listIssueComments(ctx, owner, repo, number)
+	comments, _, err := c.ListIssueCommentsComplete(ctx, owner, repo, number)
 	return comments, err
 }
 
-// listIssueComments additionally reports whether the read covered the whole
-// conversation. complete is false only when pagination stopped at the cap
-// with a full final page, so more comments may exist beyond the bound; a
-// consumer looking for one managed body must treat absence from an
-// incomplete read as inconclusive, never as confirmed absence.
-func (c *Client) listIssueComments(ctx context.Context, owner, repo string, number int) ([]IssueComment, bool, error) {
+// ListIssueCommentsComplete additionally reports whether the bounded listing
+// saw every page: false means the page cap was reached with a full final page,
+// so comments beyond the cap were never listed.
+func (c *Client) ListIssueCommentsComplete(ctx context.Context, owner, repo string, number int) ([]IssueComment, bool, error) {
 	endpoint := repoEndpoint(owner, repo, "issues", strconv.Itoa(number), "comments")
 	var out []IssueComment
 	for page := 1; page <= conversationListPageCap; page++ {
@@ -532,24 +554,56 @@ func (c *Client) listIssueComments(ctx context.Context, owner, repo string, numb
 	return out, false, nil
 }
 
+// ListPullRequestReviewCommentsComplete lists the inline diff comments on a
+// pull request, paginating up to conversationListPageCap pages, and reports
+// whether the listing saw every page. This is the review-comments endpoint; a
+// reviewer's inline note never appears in the review or issue-comment listings.
+func (c *Client) ListPullRequestReviewCommentsComplete(ctx context.Context, owner, repo string, number int) ([]PullRequestReviewComment, bool, error) {
+	endpoint := repoEndpoint(owner, repo, "pulls", strconv.Itoa(number), "comments")
+	var out []PullRequestReviewComment
+	for page := 1; page <= conversationListPageCap; page++ {
+		var current []PullRequestReviewComment
+		err := c.doJSONQuery(ctx, http.MethodGet, endpoint, pageQuery(page), nil, &current)
+		if err != nil {
+			return nil, false, err
+		}
+		out = append(out, current...)
+		if len(current) < 100 {
+			return out, true, nil
+		}
+	}
+	return out, false, nil
+}
+
 // ListPullRequestReviews lists the native reviews on a pull request,
 // paginating up to conversationListPageCap pages. The managed review body
-// lives in this listing.
+// lives in this listing. A capped listing is returned as-is: a consumer
+// looking for one managed body treats absence from the listed pages exactly
+// as absence. Consumers that must not read a capped listing as complete use
+// ListPullRequestReviewsComplete.
 func (c *Client) ListPullRequestReviews(ctx context.Context, owner, repo string, number int) ([]PullRequestReview, error) {
+	reviews, _, err := c.ListPullRequestReviewsComplete(ctx, owner, repo, number)
+	return reviews, err
+}
+
+// ListPullRequestReviewsComplete additionally reports whether the bounded
+// listing saw every page: false means the page cap was reached with a full
+// final page, so reviews beyond the cap were never listed.
+func (c *Client) ListPullRequestReviewsComplete(ctx context.Context, owner, repo string, number int) ([]PullRequestReview, bool, error) {
 	endpoint := repoEndpoint(owner, repo, "pulls", strconv.Itoa(number), "reviews")
 	var out []PullRequestReview
 	for page := 1; page <= conversationListPageCap; page++ {
 		var current []PullRequestReview
 		err := c.doJSONQuery(ctx, http.MethodGet, endpoint, pageQuery(page), nil, &current)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out = append(out, current...)
 		if len(current) < 100 {
-			return out, nil
+			return out, true, nil
 		}
 	}
-	return out, nil
+	return out, false, nil
 }
 
 // GetPullRequest reads the current pull request from GitHub.
@@ -664,6 +718,9 @@ func (c *Client) GetCheckRuns(ctx context.Context, owner, repo, ref string) (Che
 		if len(out.CheckRuns) == out.TotalCount {
 			return out, nil
 		}
+		if page == maxCheckPages {
+			return CheckRuns{}, fmt.Errorf("GitHub check-runs response exceeded %d pages", maxCheckPages)
+		}
 	}
 }
 
@@ -691,6 +748,9 @@ func (c *Client) GetCommitStatuses(ctx context.Context, owner, repo, ref string)
 		}
 		if len(out.Statuses) == out.TotalCount {
 			return out, nil
+		}
+		if page == maxCheckPages {
+			return CommitStatuses{}, fmt.Errorf("GitHub commit-status response exceeded %d pages", maxCheckPages)
 		}
 	}
 }
@@ -796,6 +856,11 @@ func (c *Client) doJSONQuery(ctx context.Context, method, relative, query string
 			apiErr.Message = forge.RedactDetail(payload.Message)
 		}
 		return apiErr
+	}
+	// A page of answer material counts against the caller's read bound, if
+	// any; the error bodies above are diagnostics and never consume it.
+	if err := forge.ConsumeReadBytes(ctx, int64(len(data))); err != nil {
+		return err
 	}
 	if output == nil || len(data) == 0 {
 		return nil

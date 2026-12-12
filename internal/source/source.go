@@ -136,7 +136,10 @@ const (
 	ResultStarted Result = "started"
 	// ResultReady marks work that reached source review state.
 	ResultReady Result = "ready"
-	// ResultBlocked marks work requiring human intervention.
+	// ResultBlocked marks work requiring human intervention: a decision the
+	// coordinator could not resolve on its own. An operational failure — an
+	// executor crash, a model transport failure, a no-progress exhaustion —
+	// never settles as blocked; it settles as ResultFailed.
 	ResultBlocked Result = "blocked"
 	// ResultCapacityExhausted explicitly returns an issued attempt due to exhausted execution capacity.
 	ResultCapacityExhausted Result = "capacity-exhausted"
@@ -147,9 +150,24 @@ const (
 	ResultBlockedExternal Result = "blocked-external"
 	// ResultFailed marks work that failed execution. Sources own the policy for
 	// handling it; some may issue a fresh attempt while others only record it.
+	// A coordinator failure is exactly this case: an ending that produced no
+	// decision, which the source's own attempt policy governs instead of a
+	// human-decision block.
 	ResultFailed Result = "failed"
 	// ResultHandedOff means the PR was published but external verification did not pass; the source must not treat it as ready or blocked, and its independent PR-repair mechanism takes over using the carried PR identity.
 	ResultHandedOff Result = "handed-off"
+	// ResultAlreadyAddressed marks a fix-pr attempt whose declared no-change was
+	// verified against authoritative forge review state: a complete reading of
+	// the still-current head — reviews plus conversation and inline comments —
+	// carries a human-approved review decision submitted against that head, with
+	// no outstanding changes-requested decision and no newer human review or
+	// comment, so the queued feedback is accepted resolved without a push
+	// (#1025). Absence of a change request, a change request retired only by a
+	// new commit, or an approval pinned to another commit never settles. It
+	// settles the work item through the source's already-addressed path with
+	// bounded evidence (Lifecycle.Evidence); it is never published from a bare
+	// declaration.
+	ResultAlreadyAddressed Result = "already-addressed"
 	// ResultNoChange is retained for enum compatibility, not settlement
 	// authority. A no-change assertion and green CI cannot prove queued review
 	// feedback was addressed. Dispatch rejects this result without wire effects;
@@ -193,6 +211,11 @@ type Lifecycle struct {
 	// evidence-gated close policy is the only authority — and adapters
 	// without such a path must refuse the result rather than ignore it.
 	Close *CloseProposal
+	// Evidence carries the bounded, trusted-field reading behind a
+	// ResultAlreadyAddressed settlement (#1025): what the forge review state
+	// showed at the observed head. Adapters bound it to their source's cap
+	// before publishing. Empty for every other result.
+	Evidence string
 }
 
 // CloseCriterion grounds one acceptance criterion in a repository file for a

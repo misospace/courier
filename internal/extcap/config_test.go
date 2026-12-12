@@ -3,6 +3,7 @@ package extcap
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const minimalChecks = `
@@ -26,8 +27,8 @@ func TestParseChecksAppliesDefaults(t *testing.T) {
 	if *got.BlockAtPercent != DefaultBlockAtPercent || *got.ResumeAtPercent != DefaultResumeAtPercent {
 		t.Fatalf("thresholds = %v/%v, want %v/%v", got.BlockAtPercent, got.ResumeAtPercent, DefaultBlockAtPercent, DefaultResumeAtPercent)
 	}
-	if got.PollIntervalSeconds != 60 || got.TimeoutSeconds != 10 {
-		t.Fatalf("interval/timeout = %d/%d, want 60/10", got.PollIntervalSeconds, got.TimeoutSeconds)
+	if *got.PollIntervalSeconds != 60 || *got.TimeoutSeconds != 10 {
+		t.Fatalf("interval/timeout = %d/%d, want 60/10", *got.PollIntervalSeconds, *got.TimeoutSeconds)
 	}
 	if got.BaseURL != miniMaxDefaultBaseURL {
 		t.Fatalf("BaseURL = %q, want %q", got.BaseURL, miniMaxDefaultBaseURL)
@@ -64,6 +65,43 @@ func TestParseChecksPercentExplicitValues(t *testing.T) {
 			}
 			if *checks[0].BlockAtPercent != DefaultBlockAtPercent || *checks[0].ResumeAtPercent != DefaultResumeAtPercent {
 				t.Fatalf("thresholds = %v/%v, want defaults", *checks[0].BlockAtPercent, *checks[0].ResumeAtPercent)
+			}
+		})
+	}
+}
+
+func TestParseChecksSecondsExplicitValues(t *testing.T) {
+	const base = `checks:
+  - capacityID: minimax-pool
+    provider: minimax
+    modelName: general
+    credentialSecretName: courier-minimax
+    credentialSecretKey: token
+`
+	for _, tc := range []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"interval zero rejected", "    pollIntervalSeconds: 0\n", "pollIntervalSeconds"},
+		{"interval negative rejected", "    pollIntervalSeconds: -5\n", "pollIntervalSeconds"},
+		{"timeout zero rejected", "    timeoutSeconds: 0\n", "timeoutSeconds"},
+		{"timeout negative rejected", "    timeoutSeconds: -5\n", "timeoutSeconds"},
+		{"explicit null takes default", "    pollIntervalSeconds: null\n    timeoutSeconds: null\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checks, err := ParseChecks([]byte(base + tc.extra))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseChecks error = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseChecks: %v", err)
+			}
+			if *checks[0].PollIntervalSeconds != int(DefaultPollInterval/time.Second) || *checks[0].TimeoutSeconds != int(DefaultTimeout/time.Second) {
+				t.Fatalf("interval/timeout = %v/%v, want defaults", *checks[0].PollIntervalSeconds, *checks[0].TimeoutSeconds)
 			}
 		})
 	}
@@ -162,13 +200,16 @@ func TestValidateCheck(t *testing.T) {
 		{"percent negative", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(-1), percent(60) }), "blockAtPercent"},
 		{"block explicit zero rejected", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(0), percent(60) }), "blockAtPercent"},
 		{"resume explicit zero rejected", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(30), percent(0) }), "resumeAtPercent"},
-		{"interval too small", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = 4 }), "pollIntervalSeconds"},
-		{"interval too large", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = 3601 }), "pollIntervalSeconds"},
-		{"timeout too small", mutate(func(c *CheckConfig) { c.TimeoutSeconds = -1 }), "timeoutSeconds"},
-		{"timeout too large", mutate(func(c *CheckConfig) { c.TimeoutSeconds = 121 }), "timeoutSeconds"},
+		{"interval too small", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(4) }), "pollIntervalSeconds"},
+		{"interval too large", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(3601) }), "pollIntervalSeconds"},
+		{"interval explicit zero rejected", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(0) }), "pollIntervalSeconds"},
+		{"interval negative rejected", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(-1) }), "pollIntervalSeconds"},
+		{"timeout too small", mutate(func(c *CheckConfig) { c.TimeoutSeconds = seconds(-1) }), "timeoutSeconds"},
+		{"timeout too large", mutate(func(c *CheckConfig) { c.TimeoutSeconds = seconds(121) }), "timeoutSeconds"},
+		{"timeout explicit zero rejected", mutate(func(c *CheckConfig) { c.TimeoutSeconds = seconds(0) }), "timeoutSeconds"},
 		{"freshness below floor", mutate(func(c *CheckConfig) { c.MaxAgeSeconds = 4 }), "maxAgeSeconds"},
 		{"freshness above cap", mutate(func(c *CheckConfig) { c.MaxAgeSeconds = 86401 }), "maxAgeSeconds"},
-		{"freshness below poll interval", mutate(func(c *CheckConfig) { c.PollIntervalSeconds, c.MaxAgeSeconds = 120, 60 }), "must cover at least one poll interval"},
+		{"freshness below poll interval", mutate(func(c *CheckConfig) { c.PollIntervalSeconds, c.MaxAgeSeconds = seconds(120), 60 }), "must cover at least one poll interval"},
 		{"missing secret name", mutate(func(c *CheckConfig) { c.CredentialSecretName = "" }), "credentialSecretName is required"},
 		{"invalid secret name", mutate(func(c *CheckConfig) { c.CredentialSecretName = "Bad Name" }), "DNS-1123 subdomain"},
 		{"missing secret key", mutate(func(c *CheckConfig) { c.CredentialSecretKey = "" }), "credentialSecretKey is required"},
@@ -257,4 +298,110 @@ func TestParseChecksPinsProviderModel(t *testing.T) {
 	if _, err := ParseChecks([]byte(base + "    modelName: video\n")); err == nil || !strings.Contains(err.Error(), "not supported") {
 		t.Fatalf("ParseChecks(video) error = %v, want not supported", err)
 	}
+}
+
+func prometheusCheck() CheckConfig {
+	return CheckConfig{
+		CapacityID:          "prom-pool",
+		ProviderName:        ProviderPrometheus,
+		Query:               `sum(rate(x{job="p"}[5m]))`,
+		MaxSampleAgeSeconds: 60,
+		BaseURL:             "http://prometheus.monitoring.svc:9090",
+	}
+}
+
+// TestValidateCheckPrometheus pins the prometheus check's validation contract:
+// a query and a sample-age bound are mandatory, a model dimension is refused,
+// the sample-age bound is bounded to [5,86400], and a plain http origin is
+// reachable only while the check carries no credential (#982).
+func TestValidateCheckPrometheus(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     CheckConfig
+		wantErr string
+	}{
+		{"valid http without credential", prometheusCheck(), ""},
+		{"valid sample age floor", func() CheckConfig { c := prometheusCheck(); c.MaxSampleAgeSeconds = 5; return c }(), ""},
+		{"valid sample age cap", func() CheckConfig { c := prometheusCheck(); c.MaxSampleAgeSeconds = 86400; return c }(), ""},
+		{"missing query", func() CheckConfig { c := prometheusCheck(); c.Query = ""; return c }(), "query is required"},
+		{"modelName rejected", func() CheckConfig { c := prometheusCheck(); c.ModelName = "llama"; return c }(), "no model dimension"},
+		{"maxSampleAgeSeconds unset", func() CheckConfig { c := prometheusCheck(); c.MaxSampleAgeSeconds = 0; return c }(), "maxSampleAgeSeconds is required"},
+		{"maxSampleAgeSeconds above cap", func() CheckConfig { c := prometheusCheck(); c.MaxSampleAgeSeconds = 100000; return c }(), "maxSampleAgeSeconds"},
+		{"maxSampleAgeSeconds below floor", func() CheckConfig { c := prometheusCheck(); c.MaxSampleAgeSeconds = 4; return c }(), "maxSampleAgeSeconds"},
+		{
+			"http with credential rejected",
+			func() CheckConfig {
+				c := prometheusCheck()
+				c.CredentialSecretName, c.CredentialSecretKey = "prom-token", "token"
+				return c
+			}(),
+			"https",
+		},
+		{
+			"https with credential accepted",
+			func() CheckConfig {
+				c := prometheusCheck()
+				c.BaseURL = "https://prom.example:9090"
+				c.CredentialSecretName, c.CredentialSecretKey = "prom-token", "token"
+				return c
+			}(),
+			"",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			err := ValidateCheck(&cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateCheck: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateCheck error = %v, want containing %q", err, tc.wantErr)
+			}
+			if !strings.HasPrefix(err.Error(), "check ") {
+				t.Fatalf("error %q lacks check prefix", err)
+			}
+		})
+	}
+}
+
+// TestValidateCheckMinimaxForbidsQueryAndSampleAge pins that a provider with no
+// query or backend-sample dimension rejects both fields, and that minimax still
+// requires its credential Secret reference (#982).
+func TestValidateCheckMinimaxForbidsQueryAndSampleAge(t *testing.T) {
+	t.Run("query rejected", func(t *testing.T) {
+		cfg := testCheck("pool")
+		cfg.Query = "up"
+		err := ValidateCheck(&cfg)
+		if err == nil || !strings.Contains(err.Error(), "does not read a query expression") {
+			t.Fatalf("ValidateCheck error = %v, want query rejection", err)
+		}
+	})
+	t.Run("maxSampleAgeSeconds rejected", func(t *testing.T) {
+		cfg := testCheck("pool")
+		cfg.MaxSampleAgeSeconds = 60
+		err := ValidateCheck(&cfg)
+		if err == nil || !strings.Contains(err.Error(), "maxSampleAgeSeconds is not supported") {
+			t.Fatalf("ValidateCheck error = %v, want sample-age rejection", err)
+		}
+	})
+	t.Run("credentialSecretName still required", func(t *testing.T) {
+		cfg := testCheck("pool")
+		cfg.CredentialSecretName = ""
+		err := ValidateCheck(&cfg)
+		if err == nil || !strings.Contains(err.Error(), "credentialSecretName is required") {
+			t.Fatalf("ValidateCheck error = %v, want credentialSecretName required", err)
+		}
+	})
+	t.Run("credentialSecretKey still required", func(t *testing.T) {
+		cfg := testCheck("pool")
+		cfg.CredentialSecretKey = ""
+		err := ValidateCheck(&cfg)
+		if err == nil || !strings.Contains(err.Error(), "credentialSecretKey is required") {
+			t.Fatalf("ValidateCheck error = %v, want credentialSecretKey required", err)
+		}
+	})
 }

@@ -810,6 +810,14 @@ spec:
                 - coordinatorPodUID
                 - criteria
                 type: object
+              noChangeSettleHeadSHA:
+                description: |-
+                  NoChangeSettleHeadSHA is the PR head commit the already-addressed
+                  no-change settlement's resolved evidence reading observed. It is
+                  recorded at settlement so a delayed report retry re-reads the forge
+                  against the head the settlement certified, not the head resolved at
+                  claim time.
+                type: string
               phase:
                 description: Phase is the current lifecycle phase.
                 enum:
@@ -1106,8 +1114,36 @@ spec:
                     type: integer
                   modelCalls:
                     type: integer
+                  partsTruncated:
+                    description: |-
+                      PartsTruncated reports that the run's part tally hit its bound and
+                      later new part keys were dropped, so every tally projected over the
+                      parts (ModelCalls, ToolCalls, Tokens, Subagents) is a lower bound,
+                      not the run's totals.
+                    type: boolean
                   sessions:
                     type: integer
+                  sessionsTruncated:
+                    description: |-
+                      SessionsTruncated reports that the run's distinct-session tally hit
+                      its bound and later session ids were dropped, so Sessions is a lower
+                      bound, not the run's session count.
+                    type: boolean
+                  spendState:
+                    description: |-
+                      SpendState names the model gateway's spend report for the run:
+                      "reported", "partial", or "unknown" (#960). Empty means the run recorded
+                      no gateway telemetry at all, which is not a claim that spend is unknown.
+                    type: string
+                  spendUsd:
+                    description: |-
+                      SpendUSD is the summed gateway-reported spend over the requests whose
+                      gateway named one, present only when SpendState is "reported" or
+                      "partial". Under "partial" it is a subtotal, not the run's whole spend.
+                      It is the gateway's own accounting, never an estimate, carried as a plain
+                      decimal string (no exponent) so no consumer has to parse a float.
+                    pattern: ^[0-9]+(\.[0-9]+)?$
+                    type: string
                   subagents:
                     items:
                       description: |-
@@ -1152,6 +1188,10 @@ spec:
                         format: int64
                         type: integer
                       total:
+                        description: |-
+                          Total is the run's tokens with each one counted once. It is not always
+                          the sum of the fields above: a gateway that reports its prompt-cache
+                          subset inside its prompt count names overlapping parts.
                         format: int64
                         type: integer
                     type: object

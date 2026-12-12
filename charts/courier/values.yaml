@@ -88,11 +88,11 @@ labelSource:
 #    resources, so lanes can never race the CRD during install. Entries carry
 #    the full portable spec: optional runtimeImage, concurrency, required
 #    roles (role name -> model), multi-line framing, and the optional
-#    capacityGroup, context, resources, and ciRepair fields documented in
-#    BOOTSTRAP.md. No secrets belong on this surface. A values change updates
-#    the ConfigMap and the pod template's configMaps checksum, so a normal
-#    helm upgrade rolls the manager without an external reloader. An explicit
-#    --bootstrap-lane-profiles-file arg under
+#    capacityGroup, context, resources, ciRepair, and suspended fields
+#    documented in BOOTSTRAP.md. No secrets belong on this surface. A values
+#    change updates the ConfigMap and the pod template's configMaps checksum,
+#    so a normal helm upgrade rolls the manager without an external reloader.
+#    An explicit --bootstrap-lane-profiles-file arg under
 #    controllers.main.containers.main.args takes precedence and disables this
 #    transport. Separately applied (user-managed) LaneProfile CRs remain
 #    supported and are never touched by either mechanism.
@@ -107,6 +107,10 @@ laneProfiles: {}
   #   # reasoning only survives their own protocol (#716). The choice is
   #   # explicit per lane and never inferred from a model name.
   #   transport: openai
+  #   # Declarative lane suspension (#987). true sets the suspend annotation
+  #   # and pauses new work; false removes it; omitting the field leaves the
+  #   # annotation to operators. Runs already admitted finish normally.
+  #   suspended: false
   #   framing: |
   #     keep parallelism modest and leave the pull request ready for review
   # -- Deployment-approved skill bundles registered at manager startup.
@@ -147,38 +151,67 @@ cron:
   # -- Cron discovery poll interval.
   pollInterval: 30s
 
-# -- External provider capacity admission (#981). Disabled by default. When
-#    enabled the checks serialize into a release ConfigMap mounted into the
-#    manager and passed through --external-capacity-checks-file; the manager
-#    blocks new discovery and admission for a capacity identity while the
-#    provider reports remaining at or below blockAtPercent, and resumes only
-#    at or above resumeAtPercent. Unknown, stale, or invalid observations
-#    fail closed; runs already admitted finish. Each check sets capacityID
-#    (the LaneProfile capacity identity it gates), provider (minimax),
-#    modelName, and credentialSecretName plus credentialSecretKey naming the
-#    Secret entry holding the provider subscription key — the file carries
-#    Secret references only, never token values. Optional per-check fields
-#    fall back to the manager defaults when omitted: blockAtPercent 50,
-#    resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and the
-#    provider's default baseURL. A values change updates the ConfigMap and
-#    the pod template's configMaps checksum, so a normal helm upgrade rolls
-#    the manager. An explicit --external-capacity-checks-file arg under
-#    controllers.main.containers.main.args takes precedence and disables
+# -- External capacity admission (#981 minimax, #982 prometheus). Off by
+#    default. When enabled, the checks are written to a release ConfigMap,
+#    mounted into the manager, and read through --external-capacity-checks-file.
+#    The manager blocks new discovery and admission for a capacity identity
+#    while the provider reports remaining at or below blockAtPercent, and
+#    resumes only at or above resumeAtPercent. Unknown, stale, or invalid
+#    readings fail closed; runs already admitted finish. Each check sets
+#    capacityID (the LaneProfile capacity identity it gates) and provider
+#    (minimax or prometheus). Other fields depend on the provider, and the
+#    manager rejects a check that is missing one it needs:
+#      minimax: modelName, credentialSecretName, and credentialSecretKey
+#        naming the Secret entry holding the subscription key. The file
+#        carries Secret references only, never token values.
+#      prometheus: query (an instant-query expression returning remaining
+#        percent of usable capacity, 0..100) and maxSampleAgeSeconds (the
+#        oldest a query result may be before the identity fails closed).
+#        Prometheus stamps a result with the query's evaluation time, so
+#        maxSampleAgeSeconds ages out a cached or replayed response, not the
+#        samples the query read. The query enforces source freshness itself:
+#        it must return no series once its inputs are too old, as the example
+#        below does. baseURL is required, and a credential is optional: an
+#        unauthenticated in-cluster Prometheus may use plain http, but a check
+#        that carries a credential must use https or a loopback host.
+#    Optional fields fall back to manager defaults when omitted: blockAtPercent
+#    50, resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and
+#    maxAgeSeconds 2x the poll interval. The chart forwards these fields as
+#    written and requires only capacityID and provider, so the manager stays
+#    the single source of truth for per-provider rules. A values change updates
+#    the ConfigMap and the pod template's configMaps checksum, so a normal helm
+#    upgrade rolls the manager. An explicit --external-capacity-checks-file arg
+#    under controllers.main.containers.main.args takes precedence and disables
 #    this transport.
 externalCapacity:
   enabled: false
   checks: []
+  # A minimax subscription-plan check (Secret-backed, https):
   # - capacityID: pool-a
   #   provider: minimax
   #   modelName: general
   #   credentialSecretName: courier-minimax
   #   credentialSecretKey: token
-  #   blockAtPercent: 50        # optional; block new work at or below this remaining percent
-  #   resumeAtPercent: 60       # optional; resume only at or above this percent (hysteresis band)
-  #   pollIntervalSeconds: 60   # optional; bounded provider poll interval
-  #   timeoutSeconds: 10        # optional; bounded per-fetch timeout
-  #   maxAgeSeconds: 120        # optional; staleness bound, defaults to 2x poll interval
-  #   baseURL: ""               # optional; provider origin override (https unless loopback)
+  #   blockAtPercent: 50        # block new work at or below this remaining percent
+  #   resumeAtPercent: 60       # resume only at or above this percent (hysteresis band)
+  #   pollIntervalSeconds: 60   # bounded provider poll interval
+  #   timeoutSeconds: 10        # bounded per-fetch timeout
+  #   maxAgeSeconds: 120        # Courier-side staleness bound, defaults to 2x poll interval
+  #   baseURL: ""               # provider origin override (https unless loopback)
+  # A prometheus contention check (in-cluster, unauthenticated, plain http).
+  # The query returns usable capacity minus busy slots, queue pressure, and
+  # interactive headroom, as a percent of usable capacity. The guard at the end
+  # makes the query answer with no series once its inputs are older than
+  # maxSampleAgeSeconds: Prometheus stamps a result with the evaluation time,
+  # so only the query can age out a stalled pipeline.
+  # - capacityID: local-pool
+  #   provider: prometheus
+  #   baseURL: http://prometheus-operated.monitoring.svc:9090
+  #   query: 100 * (sum(pool_usable_slots) - sum(pool_busy_slots) - sum(pool_waiting_requests)) / sum(pool_usable_slots) and on() (time() - min(timestamp(pool_usable_slots)) < 90) and on() (time() - min(timestamp(pool_busy_slots)) < 90) and on() (time() - min(timestamp(pool_waiting_requests)) < 90)
+  #   maxSampleAgeSeconds: 90   # oldest accepted result; keep it equal to the guard
+  #   blockAtPercent: 15        # block when usable headroom falls to or below this
+  #   resumeAtPercent: 25       # resume only once this much headroom is back
+  #   pollIntervalSeconds: 30
 
 # -- Secure topology (HARNESS.md). Disabled by default: the legacy
 # single-pod coordinator remains explicitly insecure. When enabled, every
@@ -322,6 +355,18 @@ secure:
       namespace: ""
       podSelector: {}
       port: 0
+  # -- Advisory independent completion check (#935) for prematurely stopped
+  # native coordinators. `mode` is off (the disabled baseline), observe (run
+  # the bounded decision-model check and record telemetry only), or act (also
+  # automate the single bounded continuation a continue verdict permits);
+  # observe and act require `model`, the identifier the deployment's model
+  # gateway serves the judge under, and a configured secure.modelGateway.url.
+  # The check is deployment configuration, never a lane role: it rides the
+  # same gateway as every other model call, and a half-configured block fails
+  # the render.
+  completionAdvisory:
+    mode: ""
+    model: ""
 
 # -- Optional Prometheus Operator ServiceMonitor for the controller's
 # metrics endpoint (port 8080). When enabled, renders a `<release>-metrics`
@@ -333,6 +378,44 @@ serviceMonitor:
   interval: 30s
   scrapeTimeout: 10s
   labels: []
+
+# -- Optional Grafana dashboard ConfigMap (#1010). Disabled by default: nothing
+#    renders and no Grafana CRD is required. When enabled the chart renders the
+#    canonical observability/dashboards/courier-overview.json verbatim from the
+#    packaged chart file into a release-named ConfigMap (`<release>-grafana-
+#    dashboards`, key `courier-overview.json`). The dashboard binds its data
+#    source through its own `${DS_PROMETHEUS}` template variable, so no
+#    datasource name is hardcoded here. A Grafana sidecar discovers the ConfigMap
+#    with a label (add `labels: {grafana_dashboard: "1"}`); a Grafana Operator
+#    GrafanaDashboard references the same ConfigMap with `configMapRef` and owns
+#    its own selector/datasource. Neither is required for the ConfigMap to
+#    install. `labels` and `annotations` are plain key/value maps merged onto the
+#    common-library labels. See observability/README.md.
+grafanaDashboards:
+  enabled: false
+  labels: {}
+  annotations: {}
+
+# -- Optional namespaced PrometheusRule (#1010). Disabled by default: nothing
+#    renders. When enabled the chart renders the canonical
+#    observability/rules/courier-alerts.yml verbatim from the packaged chart
+#    file into a release-named PrometheusRule (`<release>-prometheus-rules`),
+#    preserving every expression, threshold and severity. The only rewrite is
+#    CourierControllerDown (A8): its canonical `up{job=~".*courier.*"}` matches
+#    by job label, which is not release-unique, so the chart scopes it to this
+#    release's metrics Service (`service: <release>-metrics`, `namespace:` the
+#    release namespace — the labels Prometheus stamps on every scrape target).
+#    `scrapeService` overrides that Service name when you scrape Courier
+#    through your own Service; `controllerDownMatcher` replaces the whole
+#    `up{...}` matcher. Enable serviceMonitor to have the chart render the
+#    scraped Service, or point scrapeService at an existing one. Independent of
+#    serviceMonitor: each installs on its own. See observability/README.md.
+prometheusRule:
+  enabled: false
+  scrapeService: ""
+  controllerDownMatcher: ""
+  labels: {}
+  annotations: {}
 
 evidence:
   # -- Failure-evidence intake (#115). Disabled by default. When enabled the
@@ -402,6 +485,26 @@ readAPI:
   # -- Port the read API listener binds to inside the manager container;
   #    the rendered Service routes port 80 to it.
   port: 8084
+
+operatorAPI:
+  # -- Authenticated semantic operator actions (issue #827). Disabled by
+  #    default. When enabled the manager serves POST /v1/runs/{name}/retry and
+  #    POST /v1/runs/{name}/soft-stop on its bind port and the chart renders the
+  #    ClusterIP Service frontends POST to. Each action records the existing
+  #    operator-owned retry / soft-stop annotation ingress for one named CoderRun
+  #    and returns the controller-owned state; there is no generic
+  #    patch/delete endpoint and no direct model-visible cluster credential —
+  #    the listener runs under the operator's own ServiceAccount. The bearer
+  #    token lives in a Secret you create in the release namespace; it is never
+  #    rendered into the pod spec or logged. Namespaces acted on follow the
+  #    ownership boundary; a request for a namespace outside it is refused.
+  enabled: false
+  # -- Name of the Secret (in the release namespace) whose "token" entry holds
+  #    the bearer token the operator action API requires. Required when enabled.
+  keySecret: ""
+  # -- Port the operator action API listener binds to inside the manager
+  #    container; the rendered Service routes port 80 to it.
+  port: 8085
 
 # -- Operator console (#821). Disabled by default: enabling it
 #    renders a second controller running the standalone courier-console

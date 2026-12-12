@@ -42,8 +42,10 @@ import (
 	"github.com/misospace/courier/internal/extcap"
 	"github.com/misospace/courier/internal/forge"
 	couriergithub "github.com/misospace/courier/internal/github"
+	"github.com/misospace/courier/internal/harness"
 	"github.com/misospace/courier/internal/litellm"
 	courierlog "github.com/misospace/courier/internal/log"
+	"github.com/misospace/courier/internal/operatorapi"
 	"github.com/misospace/courier/internal/readapi"
 	"github.com/misospace/courier/internal/skills"
 	"github.com/misospace/courier/internal/source"
@@ -149,6 +151,9 @@ func main() {
 	var readAPIBind string
 	var readAPITokenSecret string
 	var readAPITokenKey string
+	var operatorAPIBind string
+	var operatorAPITokenSecret string
+	var operatorAPITokenKey string
 	var contributeReadKeySecret string
 	var contributeReadKey string
 	var doneRetention time.Duration
@@ -176,6 +181,8 @@ func main() {
 	var modelGatewayKeyName string
 	var modelGatewayCIDR string
 	var modelGatewayPort int
+	var completionAdvisoryMode string
+	var completionAdvisoryModel string
 	var litellmOperatorNamespaces stringSliceValue
 	var litellmProxySelector string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
@@ -222,13 +229,15 @@ func main() {
 	flag.IntVar(&dependencyCachePort, "dependency-cache-port", 0, "Secure mode: cache port override; empty uses the Service's first port.")
 	flag.StringVar(&probeImage, "probe-image", defaultsProbeImage, "Secure mode: image for disposable network-probe pods.")
 	flag.StringVar(&bootstrapLaneProfilesFile, "bootstrap-lane-profiles-file", "", "Path to a YAML file of deployment-managed bootstrap LaneProfiles; empty disables bootstrap lane management.")
-	flag.StringVar(&externalCapacityChecksFile, "external-capacity-checks-file", "", "Path to a YAML file of external provider capacity checks keyed by capacity identity; each check names a provider, model, thresholds, and a credential Secret key reference. Empty disables external-capacity-aware lane admission (#981).")
+	flag.StringVar(&externalCapacityChecksFile, "external-capacity-checks-file", "", "Path to a YAML file of external provider capacity checks keyed by capacity identity; each check names a provider, that provider's observation fields (model, query, endpoint, freshness bounds, thresholds), and a credential Secret key reference. Empty disables external-capacity-aware lane admission (#981, #982).")
 	flag.StringVar(&skillBundlesFile, "skill-bundles-file", "", "Path to YAML file of deployment-approved skill bundles registered at startup; empty disables skill bundle registration.")
 	flag.StringVar(&modelGatewayURL, "model-gateway-url", "", "Secure mode: OpenAI-compatible model gateway API root (for example http://litellm:4000/v1); empty means the native harness fails closed on the model-bindings capability.")
 	flag.StringVar(&modelGatewayKeySecret, "model-gateway-key-secret", "", "Secure mode: namespace/name of the deployment's model-gateway key Secret; copied per run into trusted control only.")
 	flag.StringVar(&modelGatewayKeyName, "model-gateway-key-name", "key", "Secure mode: key within the model-gateway key Secret.")
 	flag.StringVar(&modelGatewayCIDR, "model-gateway-cidr", "", "Secure mode: CIDR of the model gateway for control egress policy; empty means no gateway egress slot.")
 	flag.IntVar(&modelGatewayPort, "model-gateway-port", 0, "Secure mode: model gateway port for control egress policy.")
+	flag.StringVar(&completionAdvisoryMode, "completion-advisory-mode", "off", "Secure mode: advisory independent completion check (#935) for prematurely stopped native coordinators: off (default, disabled baseline), observe (run the bounded decision-model check and record telemetry only), or act (also automate the single bounded continuation a continue verdict permits). observe and act require --completion-advisory-model and --model-gateway-url.")
+	flag.StringVar(&completionAdvisoryModel, "completion-advisory-model", "", "Secure mode: model identifier the deployment's model gateway serves the completion-advisory judge under (#935); required when --completion-advisory-mode is observe or act, and never a lane role.")
 	flag.Var(&litellmOperatorNamespaces, "litellm-operator-namespace", "Repeatable opt-in namespace holding LiteLLM operator CRDs (#958): the manager discovers LiteLLMProxy and LiteLLMModel resources there through a dynamic client and reports bounded capability diagnostics. Empty disables the subsystem: nothing is listed, no diagnostics are emitted, and no CRD is required.")
 	flag.StringVar(&litellmProxySelector, "litellm-proxy-selector", "", "Optional label selector narrowing which LiteLLMProxy resources LiteLLM discovery counts; requires --litellm-operator-namespace (#958).")
 	var rebaseModelAssist bool
@@ -274,6 +283,9 @@ func main() {
 	flag.StringVar(&readAPIBind, "readapi-bind", "", "Address the operator's own read-only HTTP API binds to in-process (for example :8084); it serves namespace-scoped projections of CoderRun and LaneProfile state behind a bearer token. Empty leaves the API off, and a non-empty value requires --readapi-token-secret.")
 	flag.StringVar(&readAPITokenSecret, "readapi-token-secret", "", "Name of the Secret in the operator namespace holding the read API bearer token; required with --readapi-bind.")
 	flag.StringVar(&readAPITokenKey, "readapi-token-key", "token", "Key within the read API token Secret.")
+	flag.StringVar(&operatorAPIBind, "operator-api-bind", "", "Address the operator's own semantic-action API binds to in-process (for example :8085); it serves authenticated POST /v1/runs/{name}/retry and POST /v1/runs/{name}/soft-stop that record the existing retry and soft-stop annotation ingress for one named CoderRun (#827). Empty leaves the API off, and a non-empty value requires --operator-api-token-secret.")
+	flag.StringVar(&operatorAPITokenSecret, "operator-api-token-secret", "", "Name of the Secret in the operator namespace holding the operator action API bearer token; required with --operator-api-bind.")
+	flag.StringVar(&operatorAPITokenKey, "operator-api-token-key", "token", "Key within the operator action API token Secret.")
 	flag.StringVar(&contributeReadKeySecret, "contribute-read-key-secret", "", "Name of the Secret in the operator namespace holding the contribution status-read bearer token (#819). The same admission listener answers GET /v1/contributions/<run> with it; the admission token never authenticates a read. Empty leaves status reads off.")
 	flag.StringVar(&contributeReadKey, "contribute-read-key", "token", "Key within the contribution read key Secret.")
 	flag.DurationVar(&doneRetention, "done-retention", 5*time.Minute, "How long a resolved Done CoderRun is kept before the retention reaper deletes it.")
@@ -459,11 +471,9 @@ func main() {
 	// Only a non-nil registry reaches the gate interfaces: a typed-nil
 	// pointer in a non-nil interface would panic the fail-closed check
 	// instead of admitting everything.
-	var capacityGate controller.CapacityPosturer
-	var runnerCapacityGate source.CapacityPosturer
+	var capacityGate extcap.CapacityPosturer
 	if extcapRegistry != nil {
 		capacityGate = extcapRegistry
-		runnerCapacityGate = extcapRegistry
 	}
 
 	podConfig := executor.DefaultPodConfig()
@@ -499,6 +509,15 @@ func main() {
 	// publish under different rules than the deployment asked for (#732).
 	if err := validateRebaseModelAssistFlags(rebaseModelAssist, rebaseModelGatewayURL); err != nil {
 		setupLog.Error(err, "unable to configure rebase model assist")
+		os.Exit(1)
+	}
+	// Fail fast on a completion advisory configured without its decision
+	// model, its transport, or secure mode rather than at the first
+	// premature stop: the check runs only in the native harness's control
+	// pod, and a half-configured binding must never silently run or be
+	// silently ignored (#935).
+	if err := validateCompletionAdvisoryFlags(completionAdvisoryMode, completionAdvisoryModel, modelGatewayURL, secureMode); err != nil {
+		setupLog.Error(err, "unable to configure completion advisory")
 		os.Exit(1)
 	}
 	launcher := &controller.CoordinatorLauncher{
@@ -688,6 +707,53 @@ func main() {
 			os.Exit(1)
 		}
 		setupLog.Info("read API enabled", "bind", readBind, "namespace", servedNamespace)
+	}
+
+	// Semantic operator actions (#827): authenticated POST endpoints that record
+	// the existing retry and soft-stop annotation ingress for one named CoderRun.
+	// Like the read API this is an in-process listener on the manager, so it runs
+	// under the operator's own ServiceAccount and writes only the annotation the
+	// kubectl path would set — never a generic patch/delete surface, and no new
+	// model-visible cluster credential. The controller stays the sole translator.
+	if bind := strings.TrimSpace(operatorAPIBind); bind != "" {
+		if operatorNamespace == "" {
+			setupLog.Error(fmt.Errorf("POD_NAMESPACE is empty"), "unable to configure the operator action API")
+			os.Exit(1)
+		}
+		servedNamespace, err := readAPINamespace(ownedRunNamespaces, operatorNamespace)
+		if err != nil {
+			setupLog.Error(err, "unable to configure the operator action API")
+			os.Exit(1)
+		}
+		if strings.TrimSpace(operatorAPITokenSecret) == "" {
+			setupLog.Error(fmt.Errorf("--operator-api-token-secret is required with --operator-api-bind"), "unable to configure the operator action API")
+			os.Exit(1)
+		}
+		token, err := loadBearerToken(startupCtx, mgr.GetAPIReader(), operatorNamespace, operatorAPITokenSecret, operatorAPITokenKey, "operator action API")
+		if err != nil {
+			setupLog.Error(err, "unable to configure the operator action API")
+			os.Exit(1)
+		}
+		server, err := operatorapi.New(operatorapi.Config{
+			Client:           mgr.GetClient(),
+			Reader:           mgr.GetAPIReader(),
+			Token:            token,
+			Bind:             bind,
+			DefaultNamespace: servedNamespace,
+			OwnedNamespaces:  ownedRunNamespaces,
+			Logger:           mgr.GetLogger(),
+		})
+		if err != nil {
+			setupLog.Error(err, "unable to configure the operator action API")
+			os.Exit(1)
+		}
+		if err := mgr.Add(server); err != nil {
+			setupLog.Error(err, "unable to add the operator action API server")
+			os.Exit(1)
+		}
+		setupLog.Info("operator action API enabled", "bind", bind, "namespace", servedNamespace)
+	} else if strings.TrimSpace(operatorAPITokenSecret) != "" {
+		setupLog.Info("operator action API disabled: --operator-api-bind is empty, action POSTs will be refused", "secret", strings.TrimSpace(operatorAPITokenSecret))
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
@@ -1004,7 +1070,7 @@ func main() {
 				PollInterval: dispatchPollInterval,
 			})
 			runner.Metrics = discoveryMetrics
-			runner.ExternalCapacity = runnerCapacityGate
+			runner.ExternalCapacity = capacityGate
 			if err := mgr.Add(runner); err != nil {
 				setupLog.Error(err, "unable to add Dispatch discovery runner", "queueLane", binding.queueLane)
 				os.Exit(1)
@@ -1069,7 +1135,7 @@ func main() {
 			PollInterval: labelSourcePollInterval,
 		})
 		runner.Metrics = discoveryMetrics
-		runner.ExternalCapacity = runnerCapacityGate
+		runner.ExternalCapacity = capacityGate
 		if err := mgr.Add(runner); err != nil {
 			setupLog.Error(err, "unable to add label source discovery runner")
 			os.Exit(1)
@@ -1119,7 +1185,7 @@ func main() {
 				PollInterval: cronPollInterval,
 			})
 			runner.Metrics = discoveryMetrics
-			runner.ExternalCapacity = runnerCapacityGate
+			runner.ExternalCapacity = capacityGate
 			if err := mgr.Add(runner); err != nil {
 				setupLog.Error(err, "unable to add Cron discovery runner", "lane", lane.lane)
 				os.Exit(1)
@@ -1138,6 +1204,7 @@ func main() {
 		StatusWriter:               status.KubePatchWriter{Client: mgr.GetClient()},
 		Observer:                   worldObserver,
 		PullRequests:               pullRequestReader(worldObserver),
+		PRFeedback:                 prFeedbackResolver(worldObserver),
 		WorkItemComments:           workItemCommenter(commentObserver),
 		WorkItemLinks:              workItemLinker(commentObserver),
 		Events:                     runEvents,
@@ -1166,6 +1233,8 @@ func main() {
 			gatewayKeyName:          modelGatewayKeyName,
 			gatewayCIDR:             modelGatewayCIDR,
 			gatewayPort:             modelGatewayPort,
+			completionAdvisoryMode:  completionAdvisoryMode,
+			completionAdvisoryModel: completionAdvisoryModel,
 			observer:                worldObserver,
 			installationTokenMinter: installationTokenMinter,
 			observerSecret:          observerCredentialSecret,
@@ -1283,6 +1352,20 @@ func pullRequestReader(observer controller.WorldObserver) controller.PullRequest
 	return githubObserver
 }
 
+// prFeedbackResolver gives the reconciler the forge capability its
+// no-change settlement reads through (#1025): the registry-selected
+// provider's review listing for the pull request's repository, built on
+// the operator's own read credential. The core never receives a
+// forge-specific client or CLI — only the resolver seam and the
+// capability it drives.
+func prFeedbackResolver(observer controller.WorldObserver) controller.PRFeedbackResolver {
+	githubObserver, ok := observer.(couriergithub.Observer)
+	if !ok || githubObserver.Client == nil {
+		return nil
+	}
+	return githubObserver
+}
+
 // workItemCommenter gives the reconciler its best-effort source-issue comment
 // delivery for an already-done run's evidence-gated close. The observer it
 // receives is the explicitly configured work-item comment identity, built from
@@ -1355,6 +1438,28 @@ func (c alreadyDoneCommenter) CommentWorkItem(ctx context.Context, run *courierv
 func validateRebaseModelAssistFlags(enabled bool, gatewayURL string) error {
 	if enabled && strings.TrimSpace(gatewayURL) == "" {
 		return fmt.Errorf("--rebase-model-assist is enabled but --rebase-model-gateway-url is not set")
+	}
+	return nil
+}
+
+// validateCompletionAdvisoryFlags fails fast on an advisory independent
+// completion check configured without its decision model, its transport, or
+// secure mode (#935): the harness parses the same declaration fail-closed at
+// construction, so a contradictory pair, an unknown mode, or a mode without
+// a model stops startup instead of parking runs later.
+func validateCompletionAdvisoryFlags(mode, model, gatewayURL string, secureMode bool) error {
+	config, err := harness.ParseCompletionAdvisoryConfig(mode, model)
+	if err != nil {
+		return err
+	}
+	if config.Mode == harness.CompletionAdvisoryOff {
+		return nil
+	}
+	if !secureMode {
+		return fmt.Errorf("--completion-advisory-mode %q requires --secure-mode: the check runs in the native harness's control pod only", config.Mode)
+	}
+	if strings.TrimSpace(gatewayURL) == "" {
+		return fmt.Errorf("--completion-advisory-mode %q requires --model-gateway-url: the judge rides the deployment's model gateway", config.Mode)
 	}
 	return nil
 }
@@ -2215,19 +2320,25 @@ func loadBearerToken(ctx context.Context, reader client.Reader, namespace, secre
 
 // secureConfig carries the parsed secure-mode flags into buildSecureControl.
 type secureConfig struct {
-	providersFile           string
-	registry                *forge.Registry
-	runNamespace            string
-	harnessImage            string
-	laneRuntimeImage        string
-	probeImage              string
-	cacheService            string
-	cachePort               int
-	gatewayURL              string
-	gatewayKeySecret        string
-	gatewayKeyName          string
-	gatewayCIDR             string
-	gatewayPort             int
+	providersFile    string
+	registry         *forge.Registry
+	runNamespace     string
+	harnessImage     string
+	laneRuntimeImage string
+	probeImage       string
+	cacheService     string
+	cachePort        int
+	gatewayURL       string
+	gatewayKeySecret string
+	gatewayKeyName   string
+	gatewayCIDR      string
+	gatewayPort      int
+	// completionAdvisoryMode and completionAdvisoryModel carry the
+	// deployment's advisory independent completion check (#935): the mode
+	// and the decision model rendered into every control pod the
+	// deployment launches.
+	completionAdvisoryMode  string
+	completionAdvisoryModel string
 	observer                controller.WorldObserver
 	installationTokenMinter controller.InstallationTokenMinter
 	observerSecret          string
@@ -2381,6 +2492,8 @@ func buildSecureControl(config secureConfig) (*controller.SecureControl, error) 
 			GatewayURL:              strings.TrimSpace(config.gatewayURL),
 			GatewayKeySecret:        strings.TrimSpace(config.gatewayKeySecret),
 			GatewayKeyName:          strings.TrimSpace(config.gatewayKeyName),
+			CompletionAdvisoryMode:  strings.TrimSpace(config.completionAdvisoryMode),
+			CompletionAdvisoryModel: strings.TrimSpace(config.completionAdvisoryModel),
 			TokenReviewClusterRole:  strings.TrimSpace(config.tokenReviewRole),
 			Skills:                  config.skillRegistry,
 			ReviewerIdentity:        strings.TrimSpace(config.reviewerIdentity),

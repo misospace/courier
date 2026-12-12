@@ -11,11 +11,13 @@ CONTROLLER_TOOLS_VERSION ?= v0.16.5
 ENVTEST_VERSION ?= release-0.25
 ENVTEST_K8S_VERSION ?= 1.37.0
 GOVULNCHECK_VERSION ?= v1.10.0
+STATICCHECK_VERSION ?= v0.8.2
 
 LOCALBIN ?= $(shell pwd)/bin
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 SETUP_ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOVULNCHECK ?= $(LOCALBIN)/govulncheck
+STATICCHECK ?= $(LOCALBIN)/staticcheck
 
 .PHONY: all
 all: build
@@ -23,7 +25,7 @@ all: build
 ##@ Development
 
 .PHONY: manifests
-manifests: controller-gen ## Generate CRDs into the Helm chart and the RBAC reference into config/.
+manifests: controller-gen sync-observability-assets ## Generate CRDs into the Helm chart and the RBAC reference into config/.
 	$(CONTROLLER_GEN) rbac:roleName=manager-role crd \
 		paths="./..." \
 		output:crd:artifacts:config=charts/courier/crd-manifests \
@@ -32,6 +34,10 @@ manifests: controller-gen ## Generate CRDs into the Helm chart and the RBAC refe
 .PHONY: generate
 generate: controller-gen ## Generate deepcopy code.
 	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./..."
+
+.PHONY: sync-observability-assets
+sync-observability-assets: ## Copy canonical observability assets into the chart.
+	sh hack/sync-observability-assets.sh
 
 .PHONY: fmt
 fmt: ## Run go fmt.
@@ -54,6 +60,11 @@ envtest: setup-envtest ## Download Kubernetes assets for envtest.
 govulncheck: $(LOCALBIN) ## Run the Go vulnerability scanner.
 	GOBIN=$(LOCALBIN) go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 	$(GOVULNCHECK) ./...
+
+.PHONY: staticcheck
+staticcheck: $(LOCALBIN) ## Run the Go static analyzer over all packages.
+	GOBIN=$(LOCALBIN) go install honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION)
+	$(STATICCHECK) -checks "SA*,U1000" ./...
 
 .PHONY: ci-gating-test
 ci-gating-test: ## Run the image-gating truth table and the Docker build-context guard.

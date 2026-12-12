@@ -280,25 +280,35 @@ func (p *Provider) listPullRequestsByHead(ctx context.Context, base forge.PullRe
 // from the pull-request reviews endpoint, where the managed review body
 // lives; the review ID crosses the boundary as the decimal GitHub ID.
 func (p *Provider) ListReviews(ctx context.Context, ref forge.PullRequestRef) ([]forge.Review, error) {
+	reviews, _, err := p.ListReviewsComplete(ctx, ref)
+	return reviews, err
+}
+
+// ListReviewsComplete additionally reports whether the bounded listing saw
+// every page; consumers that cannot read a capped listing as complete must
+// check the flag before classifying the review state.
+func (p *Provider) ListReviewsComplete(ctx context.Context, ref forge.PullRequestRef) ([]forge.Review, bool, error) {
 	owner, repo, err := splitRepository(ref.Repo)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	reviews, err := p.client.ListPullRequestReviews(ctx, owner, repo, ref.Number)
+	reviews, complete, err := p.client.ListPullRequestReviewsComplete(ctx, owner, repo, ref.Number)
 	if err != nil {
-		return nil, boundaryError(err)
+		return nil, false, boundaryError(err)
 	}
 	out := make([]forge.Review, 0, len(reviews))
 	for _, review := range reviews {
 		out = append(out, forge.Review{
-			ID:          strconv.FormatInt(review.ID, 10),
-			Author:      review.User.Login,
-			State:       review.State,
-			Body:        review.Body,
-			SubmittedAt: review.SubmittedAt,
+			ID:                strconv.FormatInt(review.ID, 10),
+			Author:            review.User.Login,
+			State:             review.State,
+			Body:              review.Body,
+			SubmittedAt:       review.SubmittedAt,
+			Commit:            review.CommitID,
+			AuthorAssociation: review.AuthorAssociation,
 		})
 	}
-	return out, nil
+	return out, complete, nil
 }
 
 // ListComments lists the conversation comments on a pull request. GitHub
@@ -306,25 +316,74 @@ func (p *Provider) ListReviews(ctx context.Context, ref forge.PullRequestRef) ([
 // the issue-comments endpoint; the pull-request review-comments endpoint
 // serves inline diff comments and is never read. The comment ID crosses the
 // boundary as the decimal GitHub ID, the URL as the HTML URL, and the
-// created/updated times as GitHub's own RFC3339 strings. A bounded read that
-// stopped at the page cap reports no error, so a caller that must tell
-// absence from an incomplete read uses ListCommentsComplete.
+// created/updated times as GitHub's own RFC3339 strings.
 func (p *Provider) ListComments(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, error) {
-	comments, _, err := p.ListCommentsComplete(ctx, ref)
-	return comments, err
+	owner, repo, err := splitRepository(ref.Repo)
+	if err != nil {
+		return nil, err
+	}
+	comments, err := p.client.ListIssueComments(ctx, owner, repo, ref.Number)
+	if err != nil {
+		return nil, boundaryError(err)
+	}
+	out := make([]forge.Comment, 0, len(comments))
+	for _, comment := range comments {
+		out = append(out, forge.Comment{
+			ID:        strconv.FormatInt(comment.ID, 10),
+			Author:    comment.User.Login,
+			Body:      comment.Body,
+			URL:       comment.HTMLURL,
+			CreatedAt: comment.CreatedAt,
+			UpdatedAt: comment.UpdatedAt,
+		})
+	}
+	return out, nil
 }
 
-// ListCommentsComplete lists the conversation comments and reports whether
-// the read is known to cover the whole conversation. A false with no error
-// means the bounded listing stopped at its page cap and more comments may
-// exist beyond it, so a consumer reconciling one managed body must treat its
-// absence as inconclusive rather than missing.
+// ListCommentsComplete additionally reports whether the bounded conversation
+// listing saw every page; false means the page cap was reached and comments
+// beyond it were never seen, so a consumer cannot rule out newer feedback.
 func (p *Provider) ListCommentsComplete(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, bool, error) {
 	owner, repo, err := splitRepository(ref.Repo)
 	if err != nil {
 		return nil, false, err
 	}
-	comments, complete, err := p.client.listIssueComments(ctx, owner, repo, ref.Number)
+	comments, complete, err := p.client.ListIssueCommentsComplete(ctx, owner, repo, ref.Number)
+	if err != nil {
+		return nil, false, boundaryError(err)
+	}
+	out := make([]forge.Comment, 0, len(comments))
+	for _, comment := range comments {
+		out = append(out, forge.Comment{
+			ID:        strconv.FormatInt(comment.ID, 10),
+			Author:    comment.User.Login,
+			Body:      comment.Body,
+			URL:       comment.HTMLURL,
+			CreatedAt: comment.CreatedAt,
+			UpdatedAt: comment.UpdatedAt,
+		})
+	}
+	return out, complete, nil
+}
+
+// ListReviewComments lists the inline diff comments on a pull request through
+// the pull-request review-comments endpoint, which is distinct from the
+// conversation and review listings. A reviewer's inline note carries no review
+// state, so a consumer that must see every reviewer signal reads this too.
+func (p *Provider) ListReviewComments(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, error) {
+	comments, _, err := p.ListReviewCommentsComplete(ctx, ref)
+	return comments, err
+}
+
+// ListReviewCommentsComplete additionally reports whether the bounded inline
+// listing saw every page; false means the page cap was reached and inline
+// comments beyond it were never seen.
+func (p *Provider) ListReviewCommentsComplete(ctx context.Context, ref forge.PullRequestRef) ([]forge.Comment, bool, error) {
+	owner, repo, err := splitRepository(ref.Repo)
+	if err != nil {
+		return nil, false, err
+	}
+	comments, complete, err := p.client.ListPullRequestReviewCommentsComplete(ctx, owner, repo, ref.Number)
 	if err != nil {
 		return nil, false, boundaryError(err)
 	}
