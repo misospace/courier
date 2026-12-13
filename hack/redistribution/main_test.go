@@ -59,8 +59,8 @@ func buildPackage(name, version, license, purl string) string {
 	return fmt.Sprintf(`{"name": %q, "versionInfo": %q, "licenseConcluded": "NOASSERTION", "licenseDeclared": %q%s}`, name, version, license, refs)
 }
 
-// benignSPDX renders an inventory with one notice-only package. Only copyleft
-// packages trigger contract lookups, so this input never adds a violation.
+// benignSPDX renders an inventory with one notice-only package that no
+// component entry names, so this input never adds a violation.
 func benignSPDX(t *testing.T) string {
 	t.Helper()
 	return writeFile(t, "benign.spdx.json", buildSPDX(
@@ -708,6 +708,96 @@ func TestVersionUnpinnedEntryCoversAnyVersion(t *testing.T) {
 	}
 	if lines := violationLines(stderr); len(lines) != 0 {
 		t.Fatalf("violations = %v, want none", lines)
+	}
+}
+
+func TestStaleVersionEntryReportsForANoticeOnlyPackage(t *testing.T) {
+	entries := `[
+  {
+    "scope": "npm",
+    "obligation": "notice",
+    "exception": {"reason": "the npm set travels with the image", "tracked_by": ["https://github.com/misospace/courier/issues/994"]}
+  },
+  {
+    "component": "opencode-ai",
+    "version": "1.18.31",
+    "obligation": "notice",
+    "delivery": "in-image",
+    "evidence": [{"path": "/usr/share/doc/courier/third-party/opencode/LICENSE"}]
+  }
+]`
+	contract := writeFile(t, "requirements.json", buildContract(t, entries))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("opencode-ai", "1.19.0", "MIT", "pkg:npm/opencode-ai@1.19.0")))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom)
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 1 {
+		t.Fatalf("violations = %v, want exactly one", lines)
+	}
+	for _, want := range []string{"component=opencode-ai", "1.19.0", "pins the version 1.18.31"} {
+		if !strings.Contains(lines[0], want) {
+			t.Fatalf("violation %q does not name %q", lines[0], want)
+		}
+	}
+}
+
+func TestMatchingPinForANoticeOnlyPackagePasses(t *testing.T) {
+	entry := `{
+  "component": "opencode-ai",
+  "version": "1.18.31",
+  "obligation": "notice",
+  "delivery": "in-image",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/opencode/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("opencode-ai", "1.18.31", "MIT", "pkg:npm/opencode-ai@1.18.31")))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0, stderr = %s", code, stderr)
+	}
+	if lines := violationLines(stderr); len(lines) != 0 {
+		t.Fatalf("violations = %v, want none", lines)
+	}
+}
+
+func TestStaleVersionEntryReportsEvenWhenAScopeCoversThePackage(t *testing.T) {
+	entries := `[
+  {
+    "scope": "golang",
+    "obligation": "corresponding-source",
+    "delivery": "in-image",
+    "evidence": [{"path": "/usr/share/doc/courier/third-party/go/go/LICENSE"}]
+  },
+  {
+    "component": "libfoo",
+    "version": "1.2.3",
+    "obligation": "corresponding-source",
+    "delivery": "in-image",
+    "evidence": [{"path": "/usr/share/doc/courier/third-party/libfoo/LICENSE"}]
+  }
+]`
+	contract := writeFile(t, "requirements.json", buildContract(t, entries))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libfoo", "1.2.4", "GPL-2.0-only", "pkg:golang/github.com%2Fsome%2Flibfoo@1.2.4")))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom)
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 1 {
+		t.Fatalf("violations = %v, want exactly one", lines)
+	}
+	for _, want := range []string{"component=libfoo", "1.2.4", "pins the version 1.2.3"} {
+		if !strings.Contains(lines[0], want) {
+			t.Fatalf("violation %q does not name %q", lines[0], want)
+		}
 	}
 }
 

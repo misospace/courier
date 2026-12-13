@@ -749,32 +749,41 @@ func checkSBOM(target string, entries []contractEntry, document spdxDocument, mo
 	for _, pkg := range document.Packages {
 		report.packages++
 		class, license := classifyLicense(pkg.LicenseConcluded, pkg.LicenseDeclared)
-		switch class {
-		case licenseUnclassified:
+		if class == licenseUnclassified {
 			report.unclassified++
 			if len(report.unclassifiedName) < maxReportedNames {
 				report.unclassifiedName = append(report.unclassifiedName, pkg.Name)
 			}
-		case licenseCopyleft:
-			if isOwnModule(pkg.Name, modulePath) {
-				continue
-			}
+			continue
+		}
+		if isOwnModule(pkg.Name, modulePath) {
+			continue
+		}
+		if class == licenseCopyleft {
 			report.copyleft++
-			covering, stale := coveringEntry(entries, pkg.Name, pkg.VersionInfo, scopeForPackage(pkg))
-			switch {
-			case covering == nil && stale != nil:
-				violations = append(violations, violationLine(target, pkg.Name,
-					fmt.Sprintf("%s is licensed %s and the contract entry for it pins the version %s", describePackage(pkg), license, stale.Version),
-					"update the pinned version in config/redistribution/requirements.json, or record an exception with the tracking issue"))
-			case covering == nil:
-				violations = append(violations, violationLine(target, pkg.Name,
-					fmt.Sprintf("%s is licensed %s and no contract entry covers it", describePackage(pkg), license),
-					"add an entry to config/redistribution/requirements.json with the source delivery, or record an exception with the tracking issue"))
-			case covering.Exception == nil && covering.Obligation == "notice":
-				violations = append(violations, violationLine(target, pkg.Name,
-					fmt.Sprintf("%s is licensed %s and its covering entry delivers a notice only", describePackage(pkg), license),
-					"add a corresponding-source entry for it to config/redistribution/requirements.json"))
-			}
+		}
+		covering, stale := componentCoverage(entries, pkg.Name, pkg.VersionInfo)
+		if covering == nil && stale != nil {
+			violations = append(violations, violationLine(target, pkg.Name,
+				fmt.Sprintf("%s is licensed %s and the contract entry for it pins the version %s", describePackage(pkg), license, stale.Version),
+				"update the pinned version in config/redistribution/requirements.json, or record an exception with the tracking issue"))
+			continue
+		}
+		if class != licenseCopyleft {
+			continue
+		}
+		if covering == nil {
+			covering = scopeCoverage(entries, scopeForPackage(pkg))
+		}
+		switch {
+		case covering == nil:
+			violations = append(violations, violationLine(target, pkg.Name,
+				fmt.Sprintf("%s is licensed %s and no contract entry covers it", describePackage(pkg), license),
+				"add an entry to config/redistribution/requirements.json with the source delivery, or record an exception with the tracking issue"))
+		case covering.Exception == nil && covering.Obligation == "notice":
+			violations = append(violations, violationLine(target, pkg.Name,
+				fmt.Sprintf("%s is licensed %s and its covering entry delivers a notice only", describePackage(pkg), license),
+				"add a corresponding-source entry for it to config/redistribution/requirements.json"))
 		}
 	}
 	return violations, report
@@ -794,13 +803,12 @@ func isOwnModule(name, modulePath string) bool {
 	return name == modulePath || strings.HasPrefix(name, modulePath+"/")
 }
 
-// coveringEntry finds the contract entry that covers a package. A component
-// entry covers the package only when it pins no version or the version the
-// image carries; a stale pin does not cover a newer version. A scope entry
-// covers every package of its scope. The second result names a component
-// entry whose pinned version does not match, so the caller can report it.
-func coveringEntry(entries []contractEntry, name, version, scope string) (*contractEntry, *contractEntry) {
-	var stale *contractEntry
+// componentCoverage finds the component entry that covers a package by name
+// and version: an entry covers it when it pins no version or the version the
+// image carries. The second result names the first entry whose pinned version
+// does not match, so a stale pin reports its own violation for a notice-only
+// and a copyleft package alike.
+func componentCoverage(entries []contractEntry, name, version string) (covering, stale *contractEntry) {
 	for i := range entries {
 		if entries[i].Component == nil || *entries[i].Component != name {
 			continue
@@ -812,12 +820,17 @@ func coveringEntry(entries []contractEntry, name, version, scope string) (*contr
 			stale = &entries[i]
 		}
 	}
+	return nil, stale
+}
+
+// scopeCoverage finds the scope entry that covers every package of its scope.
+func scopeCoverage(entries []contractEntry, scope string) *contractEntry {
 	for i := range entries {
 		if entries[i].Scope != nil && *entries[i].Scope == scope {
-			return &entries[i], nil
+			return &entries[i]
 		}
 	}
-	return nil, stale
+	return nil
 }
 
 func scopeForPackage(pkg spdxPackage) string {
