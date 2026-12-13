@@ -32,15 +32,18 @@ image contract. A Debian package that does not resolve to an exact source
 version is an audit failure, as is missing contract notice material: both
 exit non-zero with the package, the component, and the required action.
 
-Debian source mapping resolves a binary (name, version) against, in order:
-  1. the suite binary Packages index at the requested snapshot (main, then
-     <suite>-security from the debian-security archive), whose Source field is
-     the authoritative binary-to-source map and carries the source version in
-     parentheses for a binNMU binary;
-  2. the snapshot.debian.org per-package version history
-     (https://snapshot.debian.org/mr/package/<name>/), which matches the exact
-     source version or a binNMU derivation (binary version = source version +
-     "+suffix").
+Debian source mapping resolves an installed binary (name, version) against:
+  1. the Source field of the installed dpkg status stanza, which names the
+     source package of that exact installed version and carries the source
+     version in parentheses when it differs from the binary version (a binNMU
+     binary, or a source package that does not carry the binary's epoch);
+  2. the suite binary Packages index at the requested snapshot (main, then
+     <suite>-security from the debian-security archive), read for the image's
+     own architecture so that an Architecture: all package resolves against
+     binary-<arch> rather than a binary-all index that does not exist;
+  3. the snapshot.debian.org per-package version history
+     (https://snapshot.debian.org/mr/package/<name>/), which proves that the
+     exact source version exists in the Debian archive.
 The snapshot timestamp defaults to the current UTC day and is recorded in the
 output so a reader can re-resolve every mapping.
 
@@ -78,6 +81,7 @@ PACKAGE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MR_HEADER_RE = re.compile(r"^\[(\d+)\]\{version:string\}$")
 SOURCE_FIELD_RE = re.compile(r"^([^\s(]+)(?: \(([^()]*)\))?$")
+BINNMU_RE = re.compile(r"^(.*)\+b\d+$")
 GIT_TARBALL_RE = re.compile(r"^git-v[0-9][^/]*\.tar\.gz$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -182,18 +186,30 @@ def walk_files(root, prefix=""):
 
 
 def parse_dpkg_status(text):
-    """Installed packages from a /var/lib/dpkg/status document."""
+    """Installed packages from a /var/lib/dpkg/status document.
+
+    The Source field is the binary-to-source map of the installed version:
+    dpkg records the source name when it differs from the binary name, and
+    the source version in parentheses when it differs from the binary version.
+    """
     packages = []
     stanza = {}
     for line in text.splitlines() + [""]:
         if not line:
             status = stanza.get("Status", "")
             if stanza.get("Package") and status.split()[:3] == ["install", "ok", "installed"]:
+                raw_source = stanza.get("Source", "")
+                if raw_source:
+                    source_name, source_version = parse_source_field(raw_source, stanza["Package"])
+                else:
+                    source_name, source_version = None, None
                 packages.append(
                     {
                         "name": stanza["Package"],
                         "version": stanza.get("Version", ""),
                         "architecture": stanza.get("Architecture", ""),
+                        "source_name": source_name,
+                        "source_version": source_version,
                     }
                 )
             stanza = {}
@@ -293,33 +309,46 @@ def strip_epoch(version):
     return version
 
 
+def strip_binnmu(version):
+    """Drop the binNMU suffix (binary version = source version + "+bN")."""
+    match = BINNMU_RE.match(version)
+    return match.group(1) if match else version
+
+
+def source_version_candidates(version, source_version=None):
+    """Ordered (version, how) source versions a binary version can carry.
+
+    The installed Source field names the source version outright when it
+    differs from the binary version; otherwise the source version is the
+    binary version, with the binNMU and epoch derivations as fallbacks.
+    """
+    candidates = []
+    if source_version:
+        candidates.append((source_version, "exact"))
+    candidates.append((version, "exact"))
+    stripped = strip_epoch(version)
+    if stripped != version:
+        candidates.append((stripped, "epoch-exact"))
+    binnmu = strip_binnmu(version)
+    if binnmu != version:
+        candidates.append((binnmu, "binnmu"))
+        stripped_binnmu = strip_epoch(binnmu)
+        if stripped_binnmu != binnmu:
+            candidates.append((stripped_binnmu, "epoch-binnmu"))
+    return candidates
+
+
 def match_source_version(version, candidates):
     """Map a binary version onto a source version from the same package.
 
-    Returns (source_version, how) for the exact match, the longest binNMU
-    derivation (binary = source + "+suffix"), or an epoch-stripped retry of
+    Returns (source_version, how) for the exact match, the binNMU derivation
+    (binary version = source version + "+bN"), or an epoch-stripped retry of
     either; None when nothing matches.
     """
-    for candidate in candidates:
-        if candidate == version:
-            return candidate, "exact"
-    best = None
-    for candidate in candidates:
-        if version.startswith(candidate + "+") and (best is None or len(candidate) > len(best)):
-            best = candidate
-    if best is not None:
-        return best, "binnmu"
-    stripped = strip_epoch(version)
-    if stripped != version:
-        for candidate in candidates:
-            if candidate == stripped:
-                return candidate, "epoch-exact"
-        best = None
-        for candidate in candidates:
-            if stripped.startswith(candidate + "+") and (best is None or len(candidate) > len(best)):
-                best = candidate
-        if best is not None:
-            return best, "epoch-binnmu"
+    history = set(candidates)
+    for candidate, how in source_version_candidates(version):
+        if candidate in history:
+            return candidate, how
     return None
 
 
@@ -400,72 +429,81 @@ class SnapshotResolver:
         self._mr_cache[name] = versions
         return versions
 
-    def map_package(self, suite, arch, name, version):
-        """Resolve one binary package to its source package, recording status."""
+    def map_package(self, suite, arch, name, version, source_name=None, source_version=None):
+        """Resolve one binary package to its source package, recording status.
+
+        The installed Source field is the authoritative binary-to-source map
+        for the installed version; the suite index at the snapshot corroborates
+        it, and the source package's version history proves that the exact
+        source version exists in the Debian archive.
+        """
         base = {"name": name, "version": version}
-        stanzas = []
+        notes = []
         index_url = None
+        index_name = None
+        index_version = None
+        index_exact = False
         if suite and SUITE_RE.match(suite) and PACKAGE_NAME_RE.match(name):
             try:
                 by_name, sources = self.index_for(suite, arch)
             except Failure as exc:
-                return {
-                    **base,
-                    "status": "unresolved",
-                    "source": None,
-                    "reason": f"index unavailable: {exc}",
-                }
-            stanzas = by_name.get(name, [])
-            index_url = sources.get(name)
-            exact = [stanza for stanza in stanzas if stanza.get("Version") == version]
-            if exact:
-                source_name, source_version = parse_source_field(exact[0].get("Source"), name)
-                return {
-                    **base,
-                    "status": "mapped",
-                    "source": {"name": source_name, "version": source_version or version},
-                    "how": "index-exact",
-                    "reference": {"index": index_url},
-                }
-        candidate_name = name
-        if stanzas:
-            candidate_name, _ = parse_source_field(stanzas[0].get("Source"), name)
-        try:
-            history = self.mr_versions(candidate_name)
-        except Failure as exc:
+                notes.append(f"index unavailable: {exc}")
+            else:
+                stanzas = by_name.get(name, [])
+                index_url = sources.get(name)
+                exact = [stanza for stanza in stanzas if stanza.get("Version") == version]
+                if exact:
+                    index_name, index_version = parse_source_field(exact[0].get("Source"), name)
+                    index_exact = True
+                elif stanzas:
+                    index_name, _ = parse_source_field(stanzas[0].get("Source"), name)
+        if index_exact:
             return {
                 **base,
-                "status": "unresolved",
-                "source": None,
-                "reason": f"version history unavailable: {exc}",
+                "status": "mapped",
+                "source": {"name": index_name, "version": index_version or version},
+                "how": "index-exact",
+                "reference": {"index": index_url},
             }
-        if history:
-            match = match_source_version(version, history)
-            if match:
-                source_version, how = match
-                return {
-                    **base,
-                    "status": "mapped",
-                    "source": {"name": candidate_name, "version": source_version},
-                    "how": how if not stanzas else f"{how}-history",
-                    "reference": {
-                        "mr": self.mr_url(candidate_name),
-                        "source_page": f"https://snapshot.debian.org/package/{urllib.parse.quote(candidate_name)}/{urllib.parse.quote(source_version)}/",
-                    },
-                }
-        if stanzas:
-            return {
-                **base,
-                "status": "source-name-only",
-                "source": {"name": candidate_name, "version": None},
-                "reason": "source name resolved from the suite index but no matching source version",
-                "reference": {"index": index_url} if index_url else None,
-            }
+        candidates = []
+        if source_name:
+            candidates.append((source_name, source_version, "installed-source"))
+        if index_name:
+            candidates.append((index_name, None, "index-source-name"))
+        candidates.append((name, None, "binary-name"))
+        tried = set()
+        for candidate_name, candidate_version, evidence in candidates:
+            if candidate_name in tried:
+                continue
+            tried.add(candidate_name)
+            try:
+                history = self.mr_versions(candidate_name)
+            except Failure as exc:
+                notes.append(f"version history unavailable for {candidate_name}: {exc}")
+                continue
+            if history is None:
+                notes.append(f"no version history for the source package {candidate_name}")
+                continue
+            for candidate, how in source_version_candidates(version, candidate_version):
+                if candidate in history:
+                    return {
+                        **base,
+                        "status": "mapped",
+                        "source": {"name": candidate_name, "version": candidate},
+                        "how": f"{evidence}-{how}",
+                        "reference": {
+                            "mr": self.mr_url(candidate_name),
+                            "source_page": f"https://snapshot.debian.org/package/{urllib.parse.quote(candidate_name)}/{urllib.parse.quote(candidate)}/",
+                        },
+                    }
+        reason = "package absent from the suite index and version history; the source name may differ from the binary name"
+        if notes:
+            reason = "; ".join(notes)
         return {
             **base,
             "status": "unresolved",
             "source": None,
-            "reason": "package absent from the suite index and version history; the source name may differ from the binary name",
+            "reason": reason,
         }
 
 
@@ -925,18 +963,23 @@ def build_inventory(documents, resolver, repo, require_targets):
             }
         )
         suite = debian.get("suite")
-        arch = image.get("architecture") or "amd64"
+        image_arch = image.get("architecture") or "amd64"
         for package in debian.get("packages", []):
-            key = (package["name"], package["version"], package.get("architecture", arch))
+            key = (package["name"], package["version"], package.get("architecture", ""))
             row = debian_rows.setdefault(
                 key,
                 {
                     "name": package["name"],
                     "version": package["version"],
-                    "architecture": package.get("architecture", arch),
+                    "architecture": package.get("architecture", ""),
+                    "source_name": package.get("source_name"),
+                    "source_version": package.get("source_version"),
                     "images": [],
                 },
             )
+            if package.get("source_name") and not row["source_name"]:
+                row["source_name"] = package["source_name"]
+                row["source_version"] = package.get("source_version")
             if target not in row["images"]:
                 row["images"].append(target)
         for package in npm.get("packages", []):
@@ -977,18 +1020,32 @@ def build_inventory(documents, resolver, repo, require_targets):
             audit_failures.append({"target": target, "problem": problem, "action": action})
 
     # Debian source mapping, grouped so one suite index serves every image.
+    # The index is read for the image's own architecture: an Architecture: all
+    # package is published in the binary-<arch> index, not in a binary-all
+    # index, which the Debian archive does not carry.
     suites = {}
     for row in debian_rows.values():
         suite = None
+        arch = None
         for target in row["images"]:
             document = by_target[target]
             suite = document.get("debian", {}).get("suite") or suite
-        suites.setdefault((suite, row["architecture"]), []).append(row)
-    mapping_summary = {"mapped": 0, "source-name-only": 0, "unresolved": 0}
+            arch = (document.get("image") or {}).get("architecture") or arch
+            if suite and arch:
+                break
+        suites.setdefault((suite, arch or "amd64"), []).append(row)
+    mapping_summary = {"mapped": 0, "unresolved": 0}
     for (suite, arch), rows in sorted(suites.items(), key=lambda item: (str(item[0][0]), item[0][1])):
         for row in sorted(rows, key=lambda item: item["name"]):
             if resolver is not None:
-                mapping = resolver.map_package(suite, arch, row["name"], row["version"])
+                mapping = resolver.map_package(
+                    suite,
+                    arch,
+                    row["name"],
+                    row["version"],
+                    row.get("source_name"),
+                    row.get("source_version"),
+                )
             else:
                 mapping = {"status": "unresolved", "source": None, "reason": "mapping disabled"}
             row["source"] = mapping.get("source")

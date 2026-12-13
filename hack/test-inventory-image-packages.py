@@ -36,13 +36,21 @@ Essential: yes
 Status: install ok installed
 Architecture: amd64
 Version: 5.2.15-2+b13
+Source: bash (5.2.15-2)
 Multi-Arch: foreign
 
 Package: libc6
 Status: install ok installed
 Architecture: amd64
 Version: 2.36-9+deb12u14
+Source: glibc
 Multi-Arch: same
+
+Package: ncurses-base
+Status: install ok installed
+Architecture: all
+Version: 6.4-4
+Source: ncurses
 
 Package: halfpkg
 Status: install half-installed
@@ -191,8 +199,14 @@ def image_document(target, packages=(), notices_extra=(), npm_packages=(), binar
     }
 
 
-def debian_package(name, version, architecture="amd64"):
-    return {"name": name, "version": version, "architecture": architecture}
+def debian_package(name, version, architecture="amd64", source_name=None, source_version=None):
+    return {
+        "name": name,
+        "version": version,
+        "architecture": architecture,
+        "source_name": source_name,
+        "source_version": source_version,
+    }
 
 
 ALL_TARGETS = ["manager", "coordinator", "coordinator-go", "harness", "harness-go"]
@@ -213,8 +227,9 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(
             packages,
             [
-                debian_package("bash", "5.2.15-2+b13"),
-                debian_package("libc6", "2.36-9+deb12u14"),
+                debian_package("bash", "5.2.15-2+b13", "amd64", "bash", "5.2.15-2"),
+                debian_package("libc6", "2.36-9+deb12u14", "amd64", "glibc", None),
+                debian_package("ncurses-base", "6.4-4", "all", "ncurses", None),
             ],
         )
 
@@ -330,6 +345,52 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(mapping["source"], {"name": "bash", "version": "5.2.15-2"})
         self.assertEqual(mapping["reference"]["mr"], "https://snapshot.debian.org/mr/package/bash/")
 
+    def test_installed_source_field_names_the_source_package(self):
+        # The installed Source field is the binary-to-source map of the
+        # installed version, so a binary whose name differs from its source
+        # package resolves without the suite index.
+        fake = FakeSnapshot(index=None, mr={"/mr/package/shadow/": mr_json(["1:4.13+dfsg1-1+deb12u2"])})
+        resolver = inv.SnapshotResolver(fake.fetch, "20261211T000000Z")
+        mapping = resolver.map_package(
+            "bookworm",
+            "amd64",
+            "login",
+            "1:4.13+dfsg1-1+deb12u2",
+            "shadow",
+            None,
+        )
+        self.assertEqual(mapping["status"], "mapped")
+        self.assertEqual(mapping["source"], {"name": "shadow", "version": "1:4.13+dfsg1-1+deb12u2"})
+        self.assertEqual(mapping["how"], "installed-source-exact")
+
+    def test_installed_source_version_wins_over_the_binary_version(self):
+        # bsdutils carries the source version in parentheses because the
+        # source package does not carry the binary's epoch.
+        fake = FakeSnapshot(index=None, mr={"/mr/package/util-linux/": mr_json(["2.38.1-5+deb12u3"])})
+        resolver = inv.SnapshotResolver(fake.fetch, "20261211T000000Z")
+        mapping = resolver.map_package(
+            "bookworm",
+            "amd64",
+            "bsdutils",
+            "1:2.38.1-5+deb12u3",
+            "util-linux",
+            "2.38.1-5+deb12u3",
+        )
+        self.assertEqual(mapping["status"], "mapped")
+        self.assertEqual(mapping["source"], {"name": "util-linux", "version": "2.38.1-5+deb12u3"})
+
+    def test_arch_all_package_resolves_through_the_image_architecture(self):
+        # The Debian archive has no binary-all index; an Architecture: all
+        # package is published in the binary-<arch> index of the image.
+        index = "Package: ncurses-base\nArchitecture: all\nSource: ncurses\nVersion: 6.4-4\n"
+        fake = FakeSnapshot(index=index)
+        resolver = inv.SnapshotResolver(fake.fetch, "20261211T000000Z")
+        mapping = resolver.map_package("bookworm", "amd64", "ncurses-base", "6.4-4")
+        self.assertEqual(mapping["status"], "mapped")
+        self.assertEqual(mapping["source"], {"name": "ncurses", "version": "6.4-4"})
+        self.assertTrue(any("binary-amd64" in url for url in fake.calls))
+        self.assertFalse(any("binary-all" in url for url in fake.calls))
+
     def test_blank_source_field_falls_back_to_the_binary_name(self):
         index = "Package: foo\nArchitecture: amd64\nSource:\nVersion: 1.0-1\n"
         resolver = inv.SnapshotResolver(FakeSnapshot(index=index).fetch, "20261211T000000Z")
@@ -341,7 +402,7 @@ class ResolverTests(unittest.TestCase):
         mapping = self.resolver.map_package("bookworm", "amd64", "bash", "5.2.15-2+b13")
         self.assertEqual(mapping["status"], "mapped")
         self.assertEqual(mapping["source"], {"name": "bash", "version": "5.2.15-2"})
-        self.assertEqual(mapping["how"], "binnmu-history")
+        self.assertEqual(mapping["how"], "index-source-name-binnmu")
         self.assertIn("/mr/package/bash/", mapping["reference"]["mr"])
 
     def test_absent_package_is_unresolved_with_reason(self):
@@ -357,13 +418,14 @@ class ResolverTests(unittest.TestCase):
         mapping = self.resolver.map_package("bookworm", "amd64", "bash", "5.2.15-2+b13")
         self.assertEqual(mapping["source"], {"name": "bash", "version": "5.2.15-2"})
 
-    def test_superseded_version_without_history_is_source_name_only(self):
+    def test_superseded_version_without_history_is_unresolved(self):
         superseded_index = "Package: libc6\nSource: glibc\nVersion: 2.41-12\nArchitecture: amd64\n"
         fake = FakeSnapshot(index=superseded_index, mr={"/mr/package/glibc/": mr_json(["2.44-4"])})
         resolver = inv.SnapshotResolver(fake.fetch, "20261211T000000Z")
         mapping = resolver.map_package("bookworm", "amd64", "libc6", "2.36-9+deb12u14")
-        self.assertEqual(mapping["status"], "source-name-only")
-        self.assertEqual(mapping["source"], {"name": "glibc", "version": None})
+        self.assertEqual(mapping["status"], "unresolved")
+        self.assertIsNone(mapping["source"])
+        self.assertTrue(mapping["reason"])
 
     def test_security_index_is_merged(self):
         fake = FakeSnapshot(security=SECURITY_INDEX, mr={"/mr/package/openssl/": mr_json(["3.0.17-1~deb12u1"])})
@@ -594,6 +656,24 @@ class BuildInventoryTests(unittest.TestCase):
         self.assertEqual(bash["source"], {"name": "bash", "version": "5.2.15-2"})
         self.assertEqual(inventory["debian_source_mapping"]["mapped"], 2)
         self.assertEqual(inventory["snapshot"]["timestamp"], "20261211T000000Z")
+
+    def test_arch_all_package_maps_through_the_image_architecture(self):
+        # The Debian archive has no binary-all index, so the merge reads the
+        # suite index for the image's own architecture.
+        index = "Package: ncurses-base\nArchitecture: all\nSource: ncurses\nVersion: 6.4-4\n"
+        fake = FakeSnapshot(index=index)
+        resolver = inv.SnapshotResolver(fake.fetch, "20261211T000000Z")
+        documents = self.documents()
+        for document in documents:
+            document["debian"]["packages"] = []
+        documents[1]["debian"]["packages"] = [debian_package("ncurses-base", "6.4-4", "all", "ncurses")]
+        inventory = inv.build_inventory(documents, resolver, str(REPO), ALL_TARGETS)
+        row = next(row for row in inventory["packages"]["debian"] if row["name"] == "ncurses-base")
+        self.assertEqual(row["source"], {"name": "ncurses", "version": "6.4-4"})
+        self.assertEqual(row["architecture"], "all")
+        self.assertEqual(row["source_name"], "ncurses")
+        self.assertTrue(any("binary-amd64" in url for url in fake.calls))
+        self.assertFalse(any("binary-all" in url for url in fake.calls))
 
     def test_missing_required_target_fails(self):
         documents = self.documents()[:-1]
@@ -852,7 +932,11 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         self.assertEqual(document["debian"]["suite"], "bookworm")
         self.assertEqual(
             [package["name"] for package in document["debian"]["packages"]],
-            ["bash", "libc6"],
+            ["bash", "libc6", "ncurses-base"],
+        )
+        self.assertEqual(
+            [package["source_name"] for package in document["debian"]["packages"]],
+            ["bash", "glibc", "ncurses"],
         )
         self.assertEqual(document["npm"]["packages"][0]["name"], "opencode-ai")
         self.assertEqual(len(document["npm"]["packages"][0]["license_files"]), 1)
