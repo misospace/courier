@@ -259,6 +259,11 @@ func run(args []string, stdout, stderr io.Writer, extractor imageExtractor) int 
 		flags.Usage()
 		return 2
 	}
+	if *sbomPath == "" && *imageRef == "" && *manifestPath == "" {
+		fmt.Fprintln(stderr, "error: at least one of --sbom, --image, or --manifest is required")
+		flags.Usage()
+		return 2
+	}
 
 	agreement, err := loadContract(*requirementsPath)
 	if err != nil {

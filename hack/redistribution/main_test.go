@@ -59,6 +59,14 @@ func buildPackage(name, version, license, purl string) string {
 	return fmt.Sprintf(`{"name": %q, "versionInfo": %q, "licenseConcluded": "NOASSERTION", "licenseDeclared": %q%s}`, name, version, license, refs)
 }
 
+// benignSPDX renders an inventory with one notice-only package. Only copyleft
+// packages trigger contract lookups, so this input never adds a violation.
+func benignSPDX(t *testing.T) string {
+	t.Helper()
+	return writeFile(t, "benign.spdx.json", buildSPDX(
+		buildPackage("benign", "1.0.0", "MIT", "pkg:npm/benign@1.0.0")))
+}
+
 func runGate(t *testing.T, extractor imageExtractor, args ...string) (int, string, string) {
 	t.Helper()
 	var stdout, stderr strings.Builder
@@ -225,7 +233,7 @@ func TestOwnModuleIsNeverCopyleft(t *testing.T) {
 func TestMissingTargetIsAViolation(t *testing.T) {
 	contract := writeFile(t, "requirements.json",
 		`{"schema": "courier-redistribution-requirements/v1", "targets": [{"target": "manager", "entries": []}]}`)
-	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", benignSPDX(t))
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
@@ -248,7 +256,7 @@ func TestUnknownTargetIsAViolation(t *testing.T) {
   {"target": "harness-go", "entries": []},
   {"target": "console", "entries": []}
 ]}`)
-	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", benignSPDX(t))
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
@@ -263,7 +271,7 @@ func TestUnknownTargetIsAViolation(t *testing.T) {
 
 func TestUnknownTargetArgumentIsAViolation(t *testing.T) {
 	contract := writeFile(t, "requirements.json", buildContract(t, `[`+noticeEntry+`]`))
-	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "console")
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "console", "--sbom", benignSPDX(t))
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
@@ -279,7 +287,7 @@ func TestUnknownTargetArgumentIsAViolation(t *testing.T) {
 func TestEntryWithoutEvidenceAndExceptionIsAViolation(t *testing.T) {
 	entry := `{"scope": "npm", "obligation": "notice", "delivery": "in-image"}`
 	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
-	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", benignSPDX(t))
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
@@ -297,7 +305,7 @@ func TestEntryWithoutEvidenceAndExceptionIsAViolation(t *testing.T) {
 func TestExceptionWithoutTrackingURLIsAViolation(t *testing.T) {
 	entry := `{"scope": "npm", "obligation": "notice", "exception": {"reason": "waiting for the archive"}}`
 	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
-	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", benignSPDX(t))
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
@@ -313,7 +321,7 @@ func TestExceptionWithoutTrackingURLIsAViolation(t *testing.T) {
 func TestEvidenceOutsideTheImageRootIsAViolation(t *testing.T) {
 	entry := `{"scope": "npm", "obligation": "notice", "evidence": [{"path": "/etc/passwd"}]}`
 	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
-	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", benignSPDX(t))
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
@@ -515,7 +523,7 @@ func TestEvidenceGlobTraversalIsAViolation(t *testing.T) {
 }`
 	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
 
-	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", benignSPDX(t))
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
@@ -533,7 +541,7 @@ func TestEvidenceNullByteIsAViolation(t *testing.T) {
 }`
 	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
 
-	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", benignSPDX(t))
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
@@ -758,7 +766,7 @@ func TestSPDXWithoutPackagesIsAViolation(t *testing.T) {
 
 func TestWrongSchemaIsAUsageError(t *testing.T) {
 	contract := writeFile(t, "requirements.json", `{"schema": "wrong/v1", "targets": []}`)
-	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", benignSPDX(t))
 	if code != 2 {
 		t.Fatalf("code = %d, want 2", code)
 	}
@@ -775,6 +783,17 @@ func TestMissingFlagsAreAUsageError(t *testing.T) {
 	code, _, _ = runGate(t, fakeExtractor{}, "--requirements", "requirements.json")
 	if code != 2 {
 		t.Fatalf("code = %d, want 2", code)
+	}
+}
+
+func TestNoPackageInputIsAUsageError(t *testing.T) {
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+noticeEntry+`]`))
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	if code != 2 {
+		t.Fatalf("code = %d, want 2", code)
+	}
+	if !strings.Contains(stderr, "at least one of --sbom, --image, or --manifest") {
+		t.Fatalf("stderr = %q, want the missing-input error", stderr)
 	}
 }
 
