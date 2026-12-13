@@ -458,10 +458,14 @@ class SnapshotResolver:
                 elif stanzas:
                     index_name, _ = parse_source_field(stanzas[0].get("Source"), name)
         if index_exact:
+            # installed Source outranks the index for the installed version
             return {
                 **base,
                 "status": "mapped",
-                "source": {"name": index_name, "version": index_version or version},
+                "source": {
+                    "name": source_name or index_name,
+                    "version": source_version or index_version or version,
+                },
                 "how": "index-exact",
                 "reference": {"index": index_url},
             }
@@ -672,11 +676,16 @@ def parse_npm_root(root):
         return packages
     for entry in sorted(os.listdir(root)):
         path = os.path.join(root, entry)
+        # skip symlinked dirs: they can point outside the extracted root
+        if os.path.islink(path):
+            continue
         if entry.startswith("@"):
             if not os.path.isdir(path):
                 continue
             for nested in sorted(os.listdir(path)):
                 nested_path = os.path.join(path, nested)
+                if os.path.islink(nested_path):
+                    continue
                 if os.path.isdir(nested_path):
                     packages.append(npm_package(f"{entry}/{nested}", nested_path, root))
         elif os.path.isdir(path):

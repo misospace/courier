@@ -345,6 +345,24 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(mapping["source"], {"name": "bash", "version": "5.2.15-2"})
         self.assertEqual(mapping["reference"]["mr"], "https://snapshot.debian.org/mr/package/bash/")
 
+    def test_index_exact_prefers_installed_source_version(self):
+        # The source package does not carry the binary's epoch, so the
+        # installed Source field's version is authoritative over the binary
+        # version even when the binary version matches the suite index.
+        index = "Package: bsdutils\nArchitecture: amd64\nSource: util-linux\nVersion: 1:2.38.1-5+deb12u3\n"
+        resolver = inv.SnapshotResolver(FakeSnapshot(index=index).fetch, "20261211T000000Z")
+        mapping = resolver.map_package(
+            "bookworm",
+            "amd64",
+            "bsdutils",
+            "1:2.38.1-5+deb12u3",
+            "util-linux",
+            "2.38.1-5+deb12u3",
+        )
+        self.assertEqual(mapping["status"], "mapped")
+        self.assertEqual(mapping["source"], {"name": "util-linux", "version": "2.38.1-5+deb12u3"})
+        self.assertEqual(mapping["how"], "index-exact")
+
     def test_installed_source_field_names_the_source_package(self):
         # The installed Source field is the binary-to-source map of the
         # installed version, so a binary whose name differs from its source
@@ -491,6 +509,18 @@ class NpmAndToolchainFixtureTests(unittest.TestCase):
         self.assertEqual(by_name["opencode-ai"]["version"], "1.18.31")
         self.assertEqual(len(by_name["opencode-ai"]["license_files"]), 1)
         self.assertEqual(by_name["@scope/pkg"]["license_files"], [])
+
+    def test_npm_root_skips_symlinked_package_directories(self):
+        # A symlinked package directory can point outside the extracted root,
+        # so it is never walked or hashed into the inventory.
+        self.write("node_modules/real/package.json", json.dumps({"name": "real", "version": "1.0.0"}))
+        self.write("outside/package.json", json.dumps({"name": "outside", "version": "2.0.0"}))
+        self.write("outside/LICENSE", "leaked")
+        os.symlink(str(self.root / "outside"), str(self.root / "node_modules" / "evil"), target_is_directory=True)
+        self.write("node_modules/@scope/real/package.json", json.dumps({"name": "@scope/real", "version": "1.0.0"}))
+        os.symlink(str(self.root / "outside"), str(self.root / "node_modules" / "@scope" / "evil"), target_is_directory=True)
+        packages = inv.parse_npm_root(str(self.root / "node_modules"))
+        self.assertEqual({package["name"] for package in packages}, {"real", "@scope/real"})
 
     def test_envtest_collection(self):
         # setup-envtest writes <XDG_DATA_HOME>/kubebuilder-envtest/k8s/
