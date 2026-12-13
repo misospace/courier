@@ -18,8 +18,7 @@
             {
               "glob": "/usr/share/doc/courier/third-party/go/modules/*"
             }
-          ],
-          "note": "The vendored Go dependency notices travel in the image."
+          ]
         },
         {
           "scope": "debian",
@@ -62,8 +61,7 @@
             {
               "glob": "/usr/share/doc/courier/third-party/go/modules/*"
             }
-          ],
-          "note": "The vendored Go dependency notices travel in the image."
+          ]
         },
         {
           "scope": "debian",
@@ -96,8 +94,7 @@
             {
               "glob": "/usr/share/doc/courier/third-party/opencode/*"
             }
-          ],
-          "note": "The OpenCode npm license and notice files travel in the image."
+          ]
         },
         {
           "component": "git",
@@ -112,8 +109,7 @@
             {
               "path": "/usr/share/doc/courier/third-party/git/COPYING"
             }
-          ],
-          "note": "The image carries the exact Git source tarball and its COPYING notice."
+          ]
         },
         {
           "component": "mise",
@@ -155,8 +151,7 @@
             {
               "glob": "/usr/share/doc/courier/third-party/go/modules/*"
             }
-          ],
-          "note": "The vendored Go dependency notices travel in the image."
+          ]
         },
         {
           "scope": "debian",
@@ -189,8 +184,7 @@
             {
               "glob": "/usr/share/doc/courier/third-party/opencode/*"
             }
-          ],
-          "note": "The OpenCode npm license and notice files travel in the image."
+          ]
         },
         {
           "component": "git",
@@ -205,8 +199,7 @@
             {
               "path": "/usr/share/doc/courier/third-party/git/COPYING"
             }
-          ],
-          "note": "The image carries the exact Git source tarball and its COPYING notice."
+          ]
         },
         {
           "component": "mise",
@@ -270,8 +263,7 @@
             {
               "glob": "/usr/share/doc/courier/third-party/go/modules/*"
             }
-          ],
-          "note": "The vendored Go dependency notices travel in the image."
+          ]
         },
         {
           "scope": "debian",
@@ -304,8 +296,7 @@
             {
               "glob": "/usr/share/doc/courier/third-party/opencode/*"
             }
-          ],
-          "note": "The OpenCode npm license and notice files travel in the image."
+          ]
         },
         {
           "component": "git",
@@ -320,8 +311,7 @@
             {
               "path": "/usr/share/doc/courier/third-party/git/COPYING"
             }
-          ],
-          "note": "The image carries the exact Git source tarball and its COPYING notice."
+          ]
         },
         {
           "component": "mise",
@@ -363,8 +353,7 @@
             {
               "glob": "/usr/share/doc/courier/third-party/go/modules/*"
             }
-          ],
-          "note": "The vendored Go dependency notices travel in the image."
+          ]
         },
         {
           "scope": "debian",
@@ -397,8 +386,7 @@
             {
               "glob": "/usr/share/doc/courier/third-party/opencode/*"
             }
-          ],
-          "note": "The OpenCode npm license and notice files travel in the image."
+          ]
         },
         {
           "component": "git",
@@ -413,8 +401,7 @@
             {
               "path": "/usr/share/doc/courier/third-party/git/COPYING"
             }
-          ],
-          "note": "The image carries the exact Git source tarball and its COPYING notice."
+          ]
         },
         {
           "component": "mise",

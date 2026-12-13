@@ -59,7 +59,6 @@ type contractEntry struct {
 	Delivery   string             `json:"delivery"`
 	Evidence   []contractEvidence `json:"evidence"`
 	Exception  *contractException `json:"exception"`
-	Note       string             `json:"note"`
 }
 
 type contractEvidence struct {
