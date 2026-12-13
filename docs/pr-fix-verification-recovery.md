@@ -124,23 +124,34 @@ Try the least invasive option that fits what you confirmed.
    generation, Courier offers it and starts a new run, while the retained run and
    its attempt stay intact. Confirm the offered generation differs from the run's
    recorded generation before you expect a new worker.
-3. **Retry a terminal run explicitly.** If the run is already terminal
-   (`Failed`, `NeedsHuman`, `AwaitingReview`, `HandedOff`) and you want the same
-   work to run again, request an explicit retry per
-   [docs/explicit-retry.md](./explicit-retry.md). That requeues with a fresh
-   attempt identity. A retry does **not** apply to a `Verifying` run: the run is
+3. **Retry a terminal run explicitly.** The retry targets are the terminal
+   failure phases `Failed` and `NeedsHuman`, and only those. Request an
+   explicit retry per [docs/explicit-retry.md](./explicit-retry.md); it
+   requeues with a fresh attempt identity. Every other phase is refused with
+   `not-retryable-phase`: `AwaitingReview` and `HandedOff` await review, not a
+   rerun, and a retry does **not** apply to a `Verifying` run — the run is
    still settling and still fences its generation.
-4. **Operator requeue on Dispatch.** If the pull request has new, actionable
-   feedback but the acknowledged generation will not reopen on its own, a
-   Dispatch operator requeue (or marking the item back to the queue) is the
-   source-owned recovery. It issues a fresh generation, and it does not reset
-   the acknowledged one. Dispatch's bounded stale-handout reclaimer can also
-   reclaim, but two facts matter: it is **disabled by default**, and it only
-   reclaims a generation once **every agent that acknowledged it is provably
-   inactive** for the window — and that guard looks at the whole agent, not one
-   item. So a live connector that is busy with other work keeps one stale
-   acknowledged generation protected. Do not count on the reclaimer. Confirm
-   your deployment's settings (the knobs are listed under "What is still
+4. **Fenced operator requeue on Dispatch.** If the pull request has new,
+   actionable feedback but the acknowledged generation will not reopen on its
+   own, a Dispatch operator requeue is the source-owned recovery, and for the
+   stuck shape it is fenced. Dispatch accepts a requeue of an item that is
+   `QUEUED` with a hand-out stamped at its current generation only with an
+   explicit `confirmWriterDead` confirmation, refuses it while the run ledger
+   shows a live or settling writer, and mints a fresh generation under a
+   compare-and-set pinned to the hand-out records it read. The acknowledged
+   generation stays fenced exactly as described above. Two facts from
+   Dispatch's source bound that confirmation. First, a worker that has not
+   reported yet leaves no ledger row and reads as `unknown`: the ledger is an
+   advisory floor, so confirm the writer is gone yourself before confirming.
+   Second, marking the item back to `QUEUED` is **not** a recovery here — a
+   mark opens a fresh generation only when the item is not already queued.
+   Dispatch's bounded stale-handout reclaimer can also reclaim, but two facts
+   matter: it is **disabled by default**, and it only reclaims a generation
+   once **every agent that acknowledged it is provably inactive** for the
+   window — and that guard looks at the whole agent, not one item. So a live
+   connector that is busy with other work keeps one stale acknowledged
+   generation protected. Do not count on the reclaimer. Confirm your
+   deployment's settings (the knobs are listed under "What is still
    unverified or owned elsewhere"), or requeue.
 
 ## What not to do
@@ -170,7 +181,10 @@ queue, a hand-out, or a settlement. Keep the two issues separate.
   open a fresh generation until the run reports, a reclaim fires, or an operator
   requeues. Making Dispatch reopen a generation on new evidence for a live,
   acknowledged generation is a Dispatch-side change, and it is **not** required
-  for Courier to work correctly today.
+  for Courier to work correctly today. Dispatch ships the fenced operator
+  release for this shape and tracks automatic recovery there as an open plan
+  (its `docs/pr-fix-recovery-policy.md`, "Settled generations held by stale
+  acknowledged hand-out"). Courier recovery does not wait on that plan.
 - **The stale-handout reclaimer is environment-specific.** It is disabled by
   default and agent-liveness-guarded. Whether it ever fires for a given stuck
   ack depends on that Dispatch deployment. Three Dispatch-side facts back this
