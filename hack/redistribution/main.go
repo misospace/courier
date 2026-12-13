@@ -487,15 +487,19 @@ func validateEntries(target string, entries []contractEntry) []string {
 					"an evidence entry has neither a path nor a glob",
 					"add the evidence path or the evidence glob"))
 			}
-			if evidence.Path != "" && !strings.HasPrefix(evidence.Path, evidenceRoot+"/") {
-				violations = append(violations, violationLine(target, label,
-					fmt.Sprintf("the evidence path %s is outside %s", evidence.Path, evidenceRoot),
-					fmt.Sprintf("move the evidence under %s", evidenceRoot)))
+			if evidence.Path != "" {
+				if problem := evidenceLocationProblem(evidence.Path); problem != "" {
+					violations = append(violations, violationLine(target, label,
+						fmt.Sprintf("the evidence path %s %s", evidence.Path, problem),
+						fmt.Sprintf("move the evidence under %s", evidenceRoot)))
+				}
 			}
-			if evidence.Glob != "" && !strings.HasPrefix(evidence.Glob, evidenceRoot+"/") {
-				violations = append(violations, violationLine(target, label,
-					fmt.Sprintf("the evidence glob %s is outside %s", evidence.Glob, evidenceRoot),
-					fmt.Sprintf("move the evidence under %s", evidenceRoot)))
+			if evidence.Glob != "" {
+				if problem := evidenceLocationProblem(evidence.Glob); problem != "" {
+					violations = append(violations, violationLine(target, label,
+						fmt.Sprintf("the evidence glob %s %s", evidence.Glob, problem),
+						fmt.Sprintf("move the evidence under %s", evidenceRoot)))
+				}
 			}
 			if evidence.SHA256 != "" && !isSHA256(evidence.SHA256) {
 				violations = append(violations, violationLine(target, label,
@@ -505,6 +509,24 @@ func validateEntries(target string, entries []contractEntry) []string {
 		}
 	}
 	return violations
+}
+
+// evidenceLocationProblem reports why an evidence path or glob cannot resolve
+// inside the extraction root: a null byte, a location outside the evidence
+// root, or a ".." segment. It returns an empty string when the location is safe.
+func evidenceLocationProblem(value string) string {
+	if strings.ContainsRune(value, 0) {
+		return "contains a null byte"
+	}
+	if !strings.HasPrefix(value, evidenceRoot+"/") {
+		return "is outside " + evidenceRoot
+	}
+	for _, segment := range strings.Split(value, "/") {
+		if segment == ".." {
+			return "contains a .. segment"
+		}
+	}
+	return ""
 }
 
 func isSHA256(value string) bool {
@@ -536,14 +558,39 @@ func checkImage(ctx context.Context, target string, entries []contractEntry, ref
 }
 
 func verifyImageEvidence(target string, entries []contractEntry, root string) []string {
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return []string{violationLine(target, "image",
+			fmt.Sprintf("the extraction root %s cannot be read: %v", root, err),
+			"rebuild the image and run the gate again")}
+	}
 	var violations []string
 	for _, entry := range entries {
 		label := entry.label()
 		for _, evidence := range entry.Evidence {
 			switch {
 			case evidence.Path != "":
-				path := localPath(root, evidence.Path)
-				info, err := os.Stat(path)
+				local, err := localPath(resolvedRoot, evidence.Path)
+				if err != nil {
+					violations = append(violations, violationLine(target, label,
+						fmt.Sprintf("the evidence path %s is unsafe: %v", evidence.Path, err),
+						fmt.Sprintf("keep the evidence under %s with no .. segments or null bytes", evidenceRoot)))
+					continue
+				}
+				resolved, err := filepath.EvalSymlinks(local)
+				if err != nil {
+					violations = append(violations, violationLine(target, label,
+						fmt.Sprintf("the image does not carry %s", evidence.Path),
+						fmt.Sprintf("add the file to the image at %s", evidence.Path)))
+					continue
+				}
+				if !isUnderRoot(resolvedRoot, resolved) {
+					violations = append(violations, violationLine(target, label,
+						fmt.Sprintf("the evidence path %s resolves outside the image content", evidence.Path),
+						fmt.Sprintf("add a regular file to the image at %s", evidence.Path)))
+					continue
+				}
+				info, err := os.Lstat(resolved)
 				if err != nil || info.IsDir() {
 					violations = append(violations, violationLine(target, label,
 						fmt.Sprintf("the image does not carry %s", evidence.Path),
@@ -559,7 +606,7 @@ func verifyImageEvidence(target string, entries []contractEntry, root string) []
 				if evidence.SHA256 == "" {
 					continue
 				}
-				digest, err := fileSHA256(path)
+				digest, err := fileSHA256(resolved)
 				if err != nil {
 					violations = append(violations, violationLine(target, label,
 						fmt.Sprintf("the image file %s cannot be read", evidence.Path),
@@ -572,7 +619,7 @@ func verifyImageEvidence(target string, entries []contractEntry, root string) []
 						fmt.Sprintf("rebuild the image with the pinned %s", evidence.Path)))
 				}
 			case evidence.Glob != "":
-				if !globHasFile(root, evidence.Glob) {
+				if !globHasFile(resolvedRoot, evidence.Glob) {
 					violations = append(violations, violationLine(target, label,
 						fmt.Sprintf("the image does not carry a file for %s", evidence.Glob),
 						fmt.Sprintf("add the files to the image under %s", evidence.Glob)))
@@ -583,36 +630,71 @@ func verifyImageEvidence(target string, entries []contractEntry, root string) []
 	return violations
 }
 
-func localPath(root, path string) string {
-	relative := strings.TrimPrefix(path, evidenceRoot)
-	return filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(relative, "/")))
+// localPath maps an evidence path or glob onto the extraction root. It rejects
+// any location that could resolve outside the root, so the image check never
+// reads a host file.
+func localPath(root, value string) (string, error) {
+	if strings.ContainsRune(value, 0) {
+		return "", errors.New("the location contains a null byte")
+	}
+	relative, ok := strings.CutPrefix(value, evidenceRoot+"/")
+	if !ok {
+		return "", fmt.Errorf("the location is outside %s", evidenceRoot)
+	}
+	for _, segment := range strings.Split(relative, "/") {
+		if segment == ".." {
+			return "", errors.New("the location contains a .. segment")
+		}
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(strings.TrimPrefix(relative, "/")))
+	if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) {
+		return "", fmt.Errorf("the location is outside %s", evidenceRoot)
+	}
+	return filepath.Join(root, cleaned), nil
+}
+
+// isUnderRoot reports whether path lies inside root. Both must be resolved
+// absolute paths.
+func isUnderRoot(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 func globHasFile(root, pattern string) bool {
-	relative := strings.TrimPrefix(pattern, evidenceRoot)
-	matches, err := filepath.Glob(filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(relative, "/"))))
+	local, err := localPath(root, pattern)
+	if err != nil {
+		return false
+	}
+	matches, err := filepath.Glob(local)
 	if err != nil {
 		return false
 	}
 	for _, match := range matches {
-		info, err := os.Stat(match)
+		resolved, err := filepath.EvalSymlinks(match)
+		if err != nil || !isUnderRoot(root, resolved) {
+			continue
+		}
+		info, err := os.Lstat(resolved)
 		if err != nil {
 			continue
 		}
-		if !info.IsDir() {
-			if info.Size() > 0 {
+		if info.IsDir() {
+			if dirHasFile(root, resolved) {
 				return true
 			}
 			continue
 		}
-		if dirHasFile(match) {
+		if info.Size() > 0 {
 			return true
 		}
 	}
 	return false
 }
 
-func dirHasFile(dir string) bool {
+func dirHasFile(root, dir string) bool {
 	found := false
 	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -621,8 +703,12 @@ func dirHasFile(dir string) bool {
 		if entry.IsDir() {
 			return nil
 		}
-		info, err := entry.Info()
-		if err != nil {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil || !isUnderRoot(root, resolved) {
+			return nil
+		}
+		info, err := os.Lstat(resolved)
+		if err != nil || info.IsDir() {
 			return nil
 		}
 		if info.Size() > 0 {
@@ -669,8 +755,12 @@ func checkSBOM(target string, entries []contractEntry, document spdxDocument, mo
 				continue
 			}
 			report.copyleft++
-			covering := coveringEntry(entries, pkg.Name, scopeForPackage(pkg))
+			covering, stale := coveringEntry(entries, pkg.Name, pkg.VersionInfo, scopeForPackage(pkg))
 			switch {
+			case covering == nil && stale != nil:
+				violations = append(violations, violationLine(target, pkg.Name,
+					fmt.Sprintf("%s is licensed %s and the contract entry for it pins the version %s", describePackage(pkg), license, stale.Version),
+					"update the pinned version in config/redistribution/requirements.json, or record an exception with the tracking issue"))
 			case covering == nil:
 				violations = append(violations, violationLine(target, pkg.Name,
 					fmt.Sprintf("%s is licensed %s and no contract entry covers it", describePackage(pkg), license),
@@ -699,18 +789,30 @@ func isOwnModule(name, modulePath string) bool {
 	return name == modulePath || strings.HasPrefix(name, modulePath+"/")
 }
 
-func coveringEntry(entries []contractEntry, name, scope string) *contractEntry {
+// coveringEntry finds the contract entry that covers a package. A component
+// entry covers the package only when it pins no version or the version the
+// image carries; a stale pin does not cover a newer version. A scope entry
+// covers every package of its scope. The second result names a component
+// entry whose pinned version does not match, so the caller can report it.
+func coveringEntry(entries []contractEntry, name, version, scope string) (*contractEntry, *contractEntry) {
+	var stale *contractEntry
 	for i := range entries {
-		if entries[i].Component != nil && *entries[i].Component == name {
-			return &entries[i]
+		if entries[i].Component == nil || *entries[i].Component != name {
+			continue
+		}
+		if entries[i].Version == "" || entries[i].Version == version {
+			return &entries[i], nil
+		}
+		if stale == nil {
+			stale = &entries[i]
 		}
 	}
 	for i := range entries {
 		if entries[i].Scope != nil && *entries[i].Scope == scope {
-			return &entries[i]
+			return &entries[i], nil
 		}
 	}
-	return nil
+	return nil, stale
 }
 
 func scopeForPackage(pkg spdxPackage) string {

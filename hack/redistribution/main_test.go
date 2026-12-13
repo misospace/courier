@@ -431,6 +431,278 @@ func TestImageEvidencePassesAgainstTheFakeTree(t *testing.T) {
 	}
 }
 
+func TestEvidenceLocationProblems(t *testing.T) {
+	cases := []struct {
+		value   string
+		problem string
+	}{
+		{"/usr/share/doc/courier/third-party/git/COPYING", ""},
+		{"/usr/share/doc/courier/third-party/go/modules/*", ""},
+		{"/etc/passwd", "is outside " + evidenceRoot},
+		{evidenceRoot, "is outside " + evidenceRoot},
+		{"/usr/share/doc/courier/../secret", "contains a .. segment"},
+		{"/usr/share/doc/courier/third-party/../../secret", "contains a .. segment"},
+		{"/usr/share/doc/courier/third-party\x00go", "contains a null byte"},
+	}
+	for _, test := range cases {
+		if got := evidenceLocationProblem(test.value); got != test.problem {
+			t.Errorf("evidenceLocationProblem(%q) = %q, want %q", test.value, got, test.problem)
+		}
+	}
+}
+
+func TestLocalPathRejectsUnsafeLocations(t *testing.T) {
+	root := t.TempDir()
+	for _, value := range []string{
+		"/etc/passwd",
+		evidenceRoot,
+		"/usr/share/doc/courier/../secret",
+		"/usr/share/doc/courier/third-party/../../secret",
+		"/usr/share/doc/courier/third-party\x00go/LICENSE",
+	} {
+		if got, err := localPath(root, value); err == nil {
+			t.Errorf("localPath(%q) = %q, want a rejection", value, got)
+		}
+	}
+	if globHasFile(root, "/usr/share/doc/courier/../*") {
+		t.Errorf("globHasFile accepted a .. traversal pattern")
+	}
+	got, err := localPath(root, "/usr/share/doc/courier/third-party/git/COPYING")
+	if err != nil {
+		t.Fatalf("localPath: %v", err)
+	}
+	if want := filepath.Join(root, "third-party", "git", "COPYING"); got != want {
+		t.Errorf("localPath = %q, want %q", got, want)
+	}
+}
+
+func TestEvidencePathTraversalCannotReadOutsideTheImage(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "secret"), []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	entry := `{
+  "scope": "npm",
+  "obligation": "notice",
+  "evidence": [{"path": "/usr/share/doc/courier/../secret"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+
+	code, _, stderr := runGate(t, fakeExtractor{root: root}, "--requirements", contract, "--target", "manager", "--image", "courier:ci")
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 2 {
+		t.Fatalf("violations = %v, want the contract and the image rejection", lines)
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, "/usr/share/doc/courier/../secret") || !strings.Contains(line, "..") {
+			t.Fatalf("violation %q does not name the rejected traversal", line)
+		}
+	}
+}
+
+func TestEvidenceGlobTraversalIsAViolation(t *testing.T) {
+	entry := `{
+  "scope": "npm",
+  "obligation": "notice",
+  "evidence": [{"glob": "/usr/share/doc/courier/../*"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 1 || !strings.Contains(lines[0], "contains a .. segment") {
+		t.Fatalf("violations = %v, want the glob traversal rejection", lines)
+	}
+}
+
+func TestEvidenceNullByteIsAViolation(t *testing.T) {
+	entry := `{
+  "scope": "npm",
+  "obligation": "notice",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party\u0000go/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager")
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 1 || !strings.Contains(lines[0], "contains a null byte") {
+		t.Fatalf("violations = %v, want the null byte rejection", lines)
+	}
+}
+
+func TestEvidenceSymlinkEscapingTheRootIsAViolation(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	if err := os.MkdirAll(filepath.Join(root, "third-party", "go", "go"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.WriteFile(outside, []byte("outside content"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	link := filepath.Join(root, "third-party", "go", "go", "LICENSE")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	entry := `{
+  "scope": "golang",
+  "obligation": "notice",
+  "delivery": "in-image",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/go/go/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+
+	code, _, stderr := runGate(t, fakeExtractor{root: root}, "--requirements", contract, "--target", "manager", "--image", "courier:ci")
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 1 || !strings.Contains(lines[0], "resolves outside the image content") {
+		t.Fatalf("violations = %v, want the escaping symlink rejection", lines)
+	}
+}
+
+func TestEvidenceSymlinkInsideTheRootPasses(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "third-party", "go", "go"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "third-party", "go", "go", "LICENSE.real"), []byte("license"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := os.Symlink("LICENSE.real", filepath.Join(root, "third-party", "go", "go", "LICENSE")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	entry := `{
+  "scope": "golang",
+  "obligation": "notice",
+  "delivery": "in-image",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/go/go/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+
+	code, _, stderr := runGate(t, fakeExtractor{root: root}, "--requirements", contract, "--target", "manager", "--image", "courier:ci")
+	if code != 0 {
+		t.Fatalf("code = %d, want 0, stderr = %s", code, stderr)
+	}
+	if lines := violationLines(stderr); len(lines) != 0 {
+		t.Fatalf("violations = %v, want none", lines)
+	}
+}
+
+func TestGlobMatchSymlinkEscapingTheRootDoesNotPass(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	modules := filepath.Join(root, "third-party", "go", "modules")
+	if err := os.MkdirAll(modules, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(modules, "dep")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	entry := `{
+  "scope": "golang",
+  "obligation": "notice",
+  "delivery": "in-image",
+  "evidence": [{"glob": "/usr/share/doc/courier/third-party/go/modules/*"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+
+	code, _, stderr := runGate(t, fakeExtractor{root: root}, "--requirements", contract, "--target", "manager", "--image", "courier:ci")
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 1 || !strings.Contains(lines[0], "does not carry a file for") {
+		t.Fatalf("violations = %v, want the glob rejection", lines)
+	}
+}
+
+func TestStaleVersionEntryDoesNotCoverANewerPackage(t *testing.T) {
+	entry := `{
+  "component": "libfoo",
+  "version": "1.2.3",
+  "obligation": "corresponding-source",
+  "delivery": "in-image",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/libfoo/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libfoo", "1.2.4", "GPL-2.0-only", "pkg:npm/libfoo@1.2.4")))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom)
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 1 {
+		t.Fatalf("violations = %v, want exactly one", lines)
+	}
+	for _, want := range []string{"component=libfoo", "1.2.4", "pins the version 1.2.3"} {
+		if !strings.Contains(lines[0], want) {
+			t.Fatalf("violation %q does not name %q", lines[0], want)
+		}
+	}
+}
+
+func TestPinnedVersionEntryCoversTheSameVersion(t *testing.T) {
+	entry := `{
+  "component": "libfoo",
+  "version": "1.2.3",
+  "obligation": "corresponding-source",
+  "delivery": "in-image",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/libfoo/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libfoo", "1.2.3", "GPL-2.0-only", "pkg:npm/libfoo@1.2.3")))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0, stderr = %s", code, stderr)
+	}
+	if lines := violationLines(stderr); len(lines) != 0 {
+		t.Fatalf("violations = %v, want none", lines)
+	}
+}
+
+func TestVersionUnpinnedEntryCoversAnyVersion(t *testing.T) {
+	entry := `{
+  "component": "libfoo",
+  "obligation": "corresponding-source",
+  "delivery": "in-image",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/libfoo/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libfoo", "1.2.4", "GPL-2.0-only", "pkg:npm/libfoo@1.2.4")))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0, stderr = %s", code, stderr)
+	}
+	if lines := violationLines(stderr); len(lines) != 0 {
+		t.Fatalf("violations = %v, want none", lines)
+	}
+}
+
 func TestManifestCheck(t *testing.T) {
 	entry := `{
   "component": "libfoo",

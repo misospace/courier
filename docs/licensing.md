@@ -24,7 +24,7 @@ For local chart packaging, copy LICENSE, NOTICE and LICENSES/Apache-2.0.txt into
 
 The gate program `hack/redistribution` verifies the third-party components in a Courier image. It reads the contract in `config/redistribution/requirements.json`. The contract covers the five image targets: manager, coordinator, coordinator-go, harness, and harness-go. Each target lists the components that need a notice, the components that need their source, and the evidence that proves the delivery.
 
-An entry names one component or one scope. A component entry names a single component. A scope entry covers every package of that ecosystem in the SPDX inventory. The four scopes are debian, npm, golang, and other.
+An entry names one component or one scope. A component entry names a single component. A scope entry covers every package of that ecosystem in the SPDX inventory. The four scopes are debian, npm, golang, and other. A component entry that pins a version covers only packages of that version. An entry without a version pin covers any version.
 
 Run the gate from the repository root:
 
@@ -63,7 +63,7 @@ The coordinator, coordinator-go, harness, and harness-go images carry these path
 - `/usr/share/doc/courier/third-party/git/COPYING`
 - `/usr/share/doc/courier/third-party/mise/LICENSE`
 
-The contract pins the sha256 of the Git tarball. The gate fails when the file in the image carries a different digest. A path entry passes when the image carries that file and the file is not empty. A glob entry passes when the image carries at least one file that matches it and that file is not empty.
+The contract pins the sha256 of the Git tarball. The gate fails when the file in the image carries a different digest. A path entry passes when the image carries that file and the file is not empty. A glob entry passes when the image carries at least one file that matches it and that file is not empty. An evidence path must stay under /usr/share/doc/courier. The gate rejects a path or a glob that contains a .. segment or a null byte. The gate resolves symlinks and reads only the resolved file. If the resolved file lies outside the extracted evidence, the gate reports a violation.
 
 The CI workflow and the release workflow write an SPDX inventory of every image with the anchore/sbom-action. The gate reads that inventory to find the packages with a copyleft license.
 
