@@ -32,7 +32,7 @@ Run the gate from the repository root:
 go run ./hack/redistribution --requirements config/redistribution/requirements.json --target manager --sbom courier-manager.spdx.json --image courier:ci
 ```
 
-The gate takes an SPDX file, an image, and a source manifest. All three inputs are optional. Without an image, the gate reads the SPDX file alone. Without an SPDX file, the gate verifies the evidence files in the image alone. When the contract carries a third-party-source-archive obligation without an exception, the gate requires the manifest. It reports a violation when the manifest is missing.
+The gate takes an SPDX file, an image, and a source manifest. It requires at least one of the three and exits 2 when none is given. Without an image, the gate reads the SPDX file alone. Without an SPDX file, the gate verifies the evidence files in the image alone. When the contract carries a third-party-source-archive obligation without an exception, the gate requires the manifest. It reports a violation when the manifest is missing.
 
 The gate treats the GPL family, that is GPL, LGPL and AGPL, as copyleft. It treats every other license as notice-only.
 
@@ -44,7 +44,7 @@ The gate writes one line per violation to standard error:
 target=manager component=git: the image does not carry /usr/share/doc/courier/third-party/git/COPYING; add the file to the image at /usr/share/doc/courier/third-party/git/COPYING
 ```
 
-Every line names the target, the component, the problem, and the action that fixes it. The exit code is 0 when the gate finds no violation. It is 1 when the gate finds at least one violation. It is 2 when an input is wrong.
+Every line names the target, the component, the problem, and the action that fixes it. The exit code is 0 when the gate finds no violation. It is 1 when the gate finds at least one violation. It is 2 when an input is wrong or when none of the three is given.
 
 The CI workflow runs the gate in every image job. Each run follows the SPDX inventory step of that job. The release workflow runs the gate for the five published images after it verifies the published license files.
 
