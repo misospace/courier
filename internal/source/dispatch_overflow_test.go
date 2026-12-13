@@ -403,10 +403,10 @@ func TestRunnerVerifyingRunReOfferAndGenerationBump(t *testing.T) {
 	}
 }
 
-// TestRunnerVerifyingFenceSurvivesRestartStaleAckAndHeadChange pins the #1017
+// TestRunnerVerifyingFenceSurvivesRestartAndStaleAck pins the #1017
 // regression cases the basic re-offer test does not reach. The fence a retained
 // Verifying run holds is derived from the cluster each poll, not from runner
-// memory, and it is generation-scoped, not head-scoped:
+// memory, and it is generation-scoped:
 //
 //   - restart: a fresh runner process over the same cluster re-derives the
 //     fence and keeps absorbing re-offers of the acknowledged generation, so a
@@ -415,14 +415,17 @@ func TestRunnerVerifyingRunReOfferAndGenerationBump(t *testing.T) {
 //     leaves the re-offer absorbed — the hand-out stays in the reclaimable
 //     state Dispatch's reclaimer owns, but Courier never turns it into a
 //     second run.
-//   - head change: the run still records the head it published even though the
-//     live head moved; the moved head neither releases the fence nor creates a
-//     duplicate writer for the same generation. Only a fresh generation reaches
-//     a worker as a successor.
-func TestRunnerVerifyingFenceSurvivesRestartStaleAckAndHeadChange(t *testing.T) {
+//
+// This is a generation-only test on purpose. A Dispatch offer carries the
+// generation and the pull request's open/merged state, never its head, so a
+// moved head reaches the source boundary only as a fresh-generation offer —
+// the last phase covers that shape and pins that absorbing never rewrites the
+// retained attempt. Whether Dispatch issues that fresh generation while an
+// acknowledged hand-out is live is Dispatch's lifecycle decision, tracked on
+// the Dispatch side (see docs/pr-fix-verification-recovery.md).
+func TestRunnerVerifyingFenceSurvivesRestartAndStaleAck(t *testing.T) {
 	const pr = 77
 	const publishedHead = "10170000000000000000000000000000000000aa"
-	const movedHead = "10170000000000000000000000000000000000bb"
 	handoutToken := func(generation int) string {
 		return fmt.Sprintf("handout-token-%d", generation)
 	}
@@ -596,23 +599,27 @@ func TestRunnerVerifyingFenceSurvivesRestartStaleAckAndHeadChange(t *testing.T) 
 		t.Fatalf("runs = %d after a lost ack, want 1: a stale ack must not create a duplicate writer", totalRuns())
 	}
 
-	// Phase 4 — head change: the live head moved after publication, but the run
-	// still records the head it published and the same-generation re-offer is
-	// still absorbed. The moved head neither releases the fence nor spawns a
-	// duplicate writer for the acknowledged generation.
+	// Phase 4 — repeated absorption leaves the record intact: with the ack
+	// endpoint healthy again, another same-generation re-offer is absorbed, and
+	// the retained run keeps the work identity and published head it recorded.
+	// Absorbing a re-offer never rewrites the retained attempt.
 	if err := restarted.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := getRetained(); got.Status.HeadSHA != publishedHead || got.Status.HeadSHA == movedHead {
-		t.Fatalf("retained headSHA = %q, want the published head %q (the run does not adopt the moved head)", got.Status.HeadSHA, publishedHead)
+	if got := getRetained(); got.Status.HeadSHA != publishedHead || got.Status.LastCommit != publishedHead {
+		t.Fatalf("retained headSHA/lastCommit = %q/%q, want the published head %q kept", got.Status.HeadSHA, got.Status.LastCommit, publishedHead)
+	}
+	if got := getRetained(); got.Spec.WorkItemID != followupID(3) {
+		t.Fatalf("retained workItemID = %q, want the acknowledged generation-3 identity kept", got.Spec.WorkItemID)
 	}
 	if totalRuns() != 1 {
-		t.Fatalf("runs = %d after a head change, want 1: a moved head must not duplicate the writer", totalRuns())
+		t.Fatalf("runs = %d after a repeated re-offer, want 1: absorption must not duplicate the writer", totalRuns())
 	}
 
-	// Phase 5 — a fresh generation (new evidence at the moved head) reaches a
-	// worker as a successor, while the retained generation-3 attempt and its
-	// recorded head survive intact.
+	// Phase 5 — a fresh generation (the only shape in which new evidence,
+	// including a moved head, reaches this boundary) reaches a worker as a
+	// successor, while the retained generation-3 attempt and its recorded head
+	// survive intact.
 	mu.Lock()
 	offerGeneration = 4
 	mu.Unlock()
