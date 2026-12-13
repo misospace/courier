@@ -612,6 +612,25 @@ class NpmAndToolchainFixtureTests(unittest.TestCase):
         packages = inv.parse_npm_root(str(self.root / "node_modules"))
         self.assertEqual({package["name"] for package in packages}, {"real", "@scope/real"})
 
+    def test_npm_root_skips_a_symlinked_manifest(self):
+        # package.json itself can be a symlink to a file outside the copied
+        # root; opening it through the link would read that file.
+        self.write("node_modules/real/package.json", json.dumps({"name": "real", "version": "1.0.0"}))
+        self.write("outside/package.json", json.dumps({"name": "outside", "version": "9.9.9"}))
+        (self.root / "node_modules" / "evil").mkdir(parents=True)
+        os.symlink(
+            str(self.root / "outside" / "package.json"),
+            str(self.root / "node_modules" / "evil" / "package.json"),
+        )
+        (self.root / "node_modules" / "@scope").mkdir(parents=True)
+        (self.root / "node_modules" / "@scope" / "evil").mkdir()
+        os.symlink(
+            str(self.root / "outside" / "package.json"),
+            str(self.root / "node_modules" / "@scope" / "evil" / "package.json"),
+        )
+        packages = inv.parse_npm_root(str(self.root / "node_modules"))
+        self.assertEqual({package["name"] for package in packages}, {"real"})
+
     def test_envtest_collection(self):
         # setup-envtest writes <XDG_DATA_HOME>/kubebuilder-envtest/k8s/
         # <version>-<os>-<arch>/, which is what the image bake produces.
@@ -1275,8 +1294,24 @@ class CliTests(unittest.TestCase):
         self.assertTrue(out.is_file())
 
     def test_extract_without_docker_fails_actionably(self):
+        result = run_cli(
+            "extract",
+            "--target",
+            "manager",
+            "--ref",
+            "courier:ci",
+            "--manifest-digest",
+            "sha256:" + "b" * 64,
+            "--out",
+            str(self.root / "out.json"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_extract_requires_a_manifest_digest(self):
         result = run_cli("extract", "--target", "manager", "--ref", "courier:ci", "--out", str(self.root / "out.json"))
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--manifest-digest", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
     def test_extract_rejects_a_malformed_manifest_digest(self):

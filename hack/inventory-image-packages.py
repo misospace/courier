@@ -2,7 +2,7 @@
 """Build the per-digest redistribution inventory for the Courier images.
 
 Usage:
-  inventory-image-packages.py extract --target NAME --ref IMAGE [--out FILE]
+  inventory-image-packages.py extract --target NAME --ref IMAGE --manifest-digest DIGEST [--out FILE]
   inventory-image-packages.py merge --in DIR [--require NAME,...] [--snapshot TS] [--repo DIR] [--out FILE]
 
 extract inspects one locally built image (docker create + docker cp, the same
@@ -764,7 +764,8 @@ def parse_npm_root(root):
 
 def npm_package(name, path, root):
     manifest_path = os.path.join(path, "package.json")
-    if not os.path.isfile(manifest_path):
+    # a symlinked manifest can point outside the extracted root
+    if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
         return None
     try:
         with open(manifest_path, encoding="utf-8", errors="replace") as handle:
@@ -1201,7 +1202,7 @@ def main(argv):
     extract = subparsers.add_parser("extract", help="extract one image's inventory document")
     extract.add_argument("--target", required=True, help="Dockerfile target name (manager, coordinator, coordinator-go, harness, harness-go)")
     extract.add_argument("--ref", required=True, help="local image reference to inspect")
-    extract.add_argument("--manifest-digest", default="", help="digest of the built image manifest (buildx containerimage.digest)")
+    extract.add_argument("--manifest-digest", required=True, help="digest of the built image manifest (buildx containerimage.digest)")
     extract.add_argument("--out", help="output file (default: stdout)")
 
     merge = subparsers.add_parser("merge", help="merge per-image documents into the per-digest inventory")
@@ -1216,16 +1217,13 @@ def main(argv):
     args = parser.parse_args(argv)
     try:
         if args.command == "extract":
-            manifest_digest = (args.manifest_digest or "").strip()
-            if manifest_digest:
-                require(
-                    DIGEST_RE.match(manifest_digest),
-                    "extract",
-                    f"manifest digest {manifest_digest!r} is not a sha256 digest",
-                    "pass the build's containerimage.digest, for example --manifest-digest sha256:<64 hex characters>",
-                )
-            else:
-                manifest_digest = None
+            manifest_digest = args.manifest_digest.strip()
+            require(
+                DIGEST_RE.match(manifest_digest),
+                "extract",
+                f"manifest digest {manifest_digest!r} is not a sha256 digest",
+                "pass the build's containerimage.digest, for example --manifest-digest sha256:<64 hex characters>",
+            )
             with tempfile.TemporaryDirectory(prefix="courier-image-inventory-") as work:
                 document = docker_extract(args.target, args.ref, work, manifest_digest)
             payload = json.dumps(document, indent=2, sort_keys=True) + "\n"
