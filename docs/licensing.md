@@ -8,12 +8,91 @@ The previous Apache-2.0 license is preserved in [LICENSES/Apache-2.0.txt](../LIC
 
 ## Corresponding source
 
+This section covers Courier's own source offer. The source of third-party components travels in a separate archive, described in the third-party source delivery section below.
+
 The release workflow starts on publication of a GitHub Release, rather than tag creation, and publishes a revision-named source archive before publishing images. A manual rerun must target an already published release tag. It contains the committed tree, build and installation definitions, and vendored Go build dependencies. The release manager and console binaries embed its URL. The console offers it at /source from every page; the read, contribution and metrics MCP HTTP APIs advertise it in a Link response header with rel="source". The image revision label also identifies the exact repository commit.
 
 For a modified or locally built deployment, set COURIER_SOURCE_URL in both the manager and console environments to the actual no-charge corresponding-source archive. With Helm, use controllers.main.containers.main.env.COURIER_SOURCE_URL and controllers.console.containers.console.env.COURIER_SOURCE_URL. Override the URL for the corresponding deployed build, not upstream main. The console returns 503 instead of pretending to offer source when no valid URL is configured. The standalone metrics MCP binary is built separately from the release images; set COURIER_SOURCE_URL in its environment as well. Never include credentials in the source URL.
 
-The coordinator and harness images include the exact Git source tarball used for their custom Git build, together with its COPYING notice, at /usr/share/doc/courier/third-party/git. The CI license-inventory job collects linked Go license reports and the image jobs produce SPDX SBOMs for all five image targets. The linked Go report is checked against reviewed permissive classifications (and Courier's own AGPL license) in CI and release builds. All Courier images also carry the vendor-preserved Go dependency license and notice files, Go toolchain LICENSE/PATENTS, and, where installed, the pinned mise/OpenCode license texts. Image SBOMs remain inputs to manual redistribution review, not proof of compliance.
+The coordinator and harness images include the exact Git source tarball used for their custom Git build, together with its COPYING notice, at /usr/share/doc/courier/third-party/git. The CI license-inventory job collects linked Go license reports and the image jobs produce SPDX SBOMs for all five image targets. The linked Go report is checked against reviewed permissive classifications (and Courier's own AGPL license) in CI and release builds. All Courier images also carry the vendor-preserved Go dependency license and notice files, Go toolchain LICENSE/PATENTS, and, where installed, the pinned mise/OpenCode license texts. Image SBOMs remain inputs to manual redistribution review, not proof of compliance. The redistribution compliance gate below verifies these files and the SPDX inventory of every image.
 
 Distributors must provide complete corresponding source and applicable notices as required by the licenses of the software they convey. Operators of modified Courier versions supporting remote network interaction must prominently offer the actual corresponding source to remote users, as required by AGPL section 13. An upstream repository link alone is not sufficient if it does not contain the modifications or other required corresponding source. Provide a no-charge, network-accessible source location for that deployed version, including required build and installation scripts. This does not require exposing secrets or unrelated services.
 
 For local chart packaging, copy LICENSE, NOTICE and LICENSES/Apache-2.0.txt into the chart (as the release workflow does) before running helm package. Preserve the separate licenses of chart dependencies.
+
+## Redistribution compliance gate
+
+The gate program `hack/redistribution` verifies the third-party components in a Courier image. It reads the contract in `config/redistribution/requirements.json`. The contract covers the five image targets: manager, coordinator, coordinator-go, harness, and harness-go. Each target lists the components that need a notice, the components that need their source, and the evidence that proves the delivery.
+
+An entry names one component or one scope. A component entry names a single component. A scope entry covers every package of that ecosystem in the SPDX inventory. The four scopes are debian, npm, golang, and other.
+
+Run the gate from the repository root:
+
+```sh
+go run ./hack/redistribution --requirements config/redistribution/requirements.json --target manager --sbom courier-manager.spdx.json --image courier:ci
+```
+
+The gate takes an SPDX file and an image. Both inputs are optional. Without an image, the gate reads the SPDX file alone. Without an SPDX file, the gate verifies the evidence files in the image alone.
+
+The gate treats the GPL family, that is GPL, LGPL and AGPL, as copyleft. It treats every other license as notice-only.
+
+The gate reads the license of every package in the SPDX file. A package with a copyleft license needs its source. Such a package must be covered by an entry that delivers the source. An entry that delivers a notice only does not cover that package. An entry that records an exception covers the package, and the gate reports the exception as open. A package whose license is NOASSERTION never fails the gate. The gate also skips the Courier module itself, because the Courier source offer is a separate mechanism.
+
+The gate writes one line per violation to standard error:
+
+```text
+target=manager component=git: the image does not carry /usr/share/doc/courier/third-party/git/COPYING; add the file to the image at /usr/share/doc/courier/third-party/git/COPYING
+```
+
+Every line names the target, the component, the problem, and the action that fixes it. The exit code is 0 when the gate finds no violation. It is 1 when the gate finds at least one violation. It is 2 when an input is wrong.
+
+The CI workflow runs the gate in every image job. Each run follows the SPDX inventory step of that job. The release workflow runs the gate for the five published images after it verifies the published license files.
+
+## Redistribution evidence
+
+The contract records the evidence for every target. The gate extracts `/usr/share/doc/courier` from the image and verifies these paths:
+
+- `/usr/share/doc/courier/third-party/go/go/LICENSE`
+- `/usr/share/doc/courier/third-party/go/go/PATENTS`
+- `/usr/share/doc/courier/third-party/go/modules/*`
+
+The coordinator, coordinator-go, harness, and harness-go images carry these paths too:
+
+- `/usr/share/doc/courier/third-party/opencode/*`
+- `/usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz`
+- `/usr/share/doc/courier/third-party/git/COPYING`
+- `/usr/share/doc/courier/third-party/mise/LICENSE`
+
+The contract pins the sha256 of the Git tarball. The gate fails when the file in the image carries a different digest. A path entry passes when the image carries that file and the file is not empty. A glob entry passes when the image carries at least one file that matches it and that file is not empty.
+
+The CI workflow and the release workflow write an SPDX inventory of every image with the anchore/sbom-action. The gate reads that inventory to find the packages with a copyleft license.
+
+## Remaining redistribution exceptions
+
+The contract records every open exception with a reason and with the URL of the issue that tracks it.
+
+The Debian OS package source is the first exception. Debian OS packages carry copyleft licenses. Their source arrives in the third-party corresponding-source archive. The per-digest manifest of that archive lands in issue #994. Its release publication lands in issue #996.
+
+The npm package set is the second exception. The npm packages of the pinned OpenCode build travel with their license and notice files in the image. The npm CLI of the node base image travels with that base image. The per-digest inventory of the npm set lands in issue #994.
+
+The baked controller-gen and Helm license texts are the third exception. They are still pending. They reach the images with issue #1071 and pull request #1072. The Go dependency notices of both binaries are collected in issue #1074.
+
+The components without a package manager identity are the fourth exception. The image notice contract in hack/verify-image-licenses.sh covers them. The per-digest inventory of them lands in issue #994.
+
+The packages whose SPDX license is NOASSERTION are the fifth case. The gate counts them and lists up to twenty names in its summary. The gate never fails on these packages. A reviewer reads them by hand.
+
+## Third-party source delivery
+
+The third-party corresponding-source archive delivers the source of the components whose licenses require it. The archive is the planned mechanism for that delivery. No manifest exists yet. The per-digest manifest lands with issue #994. The release publication of the archive lands with issue #996. The archive is separate from Courier's own AGPL source archive. It never contains the Courier repository tree.
+
+The script `hack/package-third-party-source.py` builds the archive. It reads a manifest and writes the archive. The manifest uses the schema `courier-third-party-source-manifest/v1`. It lists every component that needs source delivery. Each entry holds the name, the version, the kind, the license, and the pinned URL and sha256 of the source artifact.
+
+The archive lays out each component in its own directory:
+
+```text
+components/<kind>/<name>/<version>/
+```
+
+The directory holds the pinned source artifacts. Its `licenses` subdirectory holds the license texts. Its `relinking` subdirectory holds the prebuilt objects for the components that need relinking. The archive root holds `manifest.json` and `README.md`.
+
+The Debian source artifact is a `.dsc` file. The npm and Go source artifacts are source archives. Every artifact carries its license text.
