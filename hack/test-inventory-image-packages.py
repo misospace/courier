@@ -64,6 +64,10 @@ Version: 2.0-1
 """
 
 PACKAGES_INDEX = """\
+Package: base-files
+Architecture: amd64
+Version: 13.8
+
 Package: libc6
 Status: install ok installed
 Architecture: amd64
@@ -131,7 +135,9 @@ def mr_compact(versions):
     return json.dumps({"package": "x", "result": body}).encode("utf-8")
 
 
-def image_document(target, packages=(), notices_extra=(), npm_packages=(), binaries=(), toolchain=None):
+def image_document(target, packages=None, notices_extra=(), npm_packages=(), binaries=(), toolchain=None):
+    if packages is None:
+        packages = [debian_package("base-files", "13.8")]
     kind = inv.KINDS[target]
     notices = [
         {"path": "/usr/share/doc/courier/" + relative, "sha256": "0" * 64, "size": 10}
@@ -189,6 +195,7 @@ def image_document(target, packages=(), notices_extra=(), npm_packages=(), binar
         "os_release": {"VERSION_CODENAME": "bookworm"} if packages else {},
         "debian": {
             "present": bool(packages),
+            "format": "status" if packages else None,
             "suite": "bookworm" if packages else None,
             "packages": list(packages),
         },
@@ -235,6 +242,54 @@ class ParsingTests(unittest.TestCase):
 
     def test_dpkg_status_empty(self):
         self.assertEqual(inv.parse_dpkg_status(""), [])
+
+    def test_dpkg_control_reads_installed_record_without_status(self):
+        # The distroless status.d control files carry no Status field; the
+        # file's presence is the installed record.
+        record = inv.parse_dpkg_control(
+            "Package: tzdata-legacy\n"
+            "Version: 2026f-0+deb13u1\n"
+            "Architecture: all\n"
+            "Source: tzdata\n"
+            "Description: legacy timezone data\n"
+            " This is a continuation line.\n"
+        )
+        self.assertEqual(record["name"], "tzdata-legacy")
+        self.assertEqual(record["version"], "2026f-0+deb13u1")
+        self.assertEqual(record["architecture"], "all")
+        self.assertEqual(record["source_name"], "tzdata")
+        self.assertIsNone(record["source_version"])
+
+    def test_dpkg_control_keeps_parenthesized_source_version(self):
+        record = inv.parse_dpkg_control(
+            "Package: bsdutils\nVersion: 1:2.38.1-5+deb12u3\nSource: util-linux (2.38.1-5+deb12u3)\n"
+        )
+        self.assertEqual(record["source_name"], "util-linux")
+        self.assertEqual(record["source_version"], "2.38.1-5+deb12u3")
+
+    def test_dpkg_control_without_package_is_none(self):
+        self.assertIsNone(inv.parse_dpkg_control("Version: 1.0-1\nArchitecture: all\n"))
+
+    def test_dpkg_status_d_walks_the_production_layout(self):
+        with tempfile.TemporaryDirectory() as root:
+            control = Path(root)
+            (control / "base-files").write_text(
+                "Package: base-files\nVersion: 13.8+deb13u8\nArchitecture: amd64\n", encoding="utf-8"
+            )
+            (control / "base-files.md5sums").write_text(
+                "abc123  usr/share/doc/base-files/copyright\n", encoding="utf-8"
+            )
+            (control / "tzdata-legacy").write_text(
+                "Package: tzdata-legacy\nVersion: 2026f-0+deb13u1\nArchitecture: all\nSource: tzdata\n",
+                encoding="utf-8",
+            )
+            os.symlink("/etc/passwd", os.path.join(root, "escaped"))
+            packages = inv.parse_dpkg_status_d(root)
+        self.assertEqual([package["name"] for package in packages], ["base-files", "tzdata-legacy"])
+        self.assertEqual(packages[1]["source_name"], "tzdata")
+
+    def test_dpkg_status_d_missing_directory_is_empty(self):
+        self.assertEqual(inv.parse_dpkg_status_d("/nonexistent/status.d"), [])
 
     def test_os_release_strips_quotes(self):
         fields = inv.parse_os_release('ID=debian\nVERSION_CODENAME="bookworm"\nVERSION_ID="12"\n')
@@ -348,7 +403,8 @@ class ResolverTests(unittest.TestCase):
     def test_index_exact_prefers_installed_source_version(self):
         # The source package does not carry the binary's epoch, so the
         # installed Source field's version is authoritative over the binary
-        # version even when the binary version matches the suite index.
+        # version even when the binary version matches the suite index. The
+        # mapping is attributed to the installed Source field, not the index.
         index = "Package: bsdutils\nArchitecture: amd64\nSource: util-linux\nVersion: 1:2.38.1-5+deb12u3\n"
         resolver = inv.SnapshotResolver(FakeSnapshot(index=index).fetch, "20261211T000000Z")
         mapping = resolver.map_package(
@@ -361,7 +417,41 @@ class ResolverTests(unittest.TestCase):
         )
         self.assertEqual(mapping["status"], "mapped")
         self.assertEqual(mapping["source"], {"name": "util-linux", "version": "2.38.1-5+deb12u3"})
-        self.assertEqual(mapping["how"], "index-exact")
+        self.assertEqual(mapping["how"], "installed-source")
+
+    def test_index_exact_installed_source_name_attributed_without_history(self):
+        # The tzdata-legacy shape: the installed Source field names the
+        # source package and the clean binary version is the source version
+        # verbatim, so the index-exact match maps without a history query.
+        index = "Package: tzdata-legacy\nArchitecture: all\nSource: tzdata\nVersion: 2026f-0+deb13u1\n"
+        fake = FakeSnapshot(index=index)
+        resolver = inv.SnapshotResolver(fake.fetch, "20261211T000000Z")
+        mapping = resolver.map_package("trixie", "amd64", "tzdata-legacy", "2026f-0+deb13u1", "tzdata", None)
+        self.assertEqual(mapping["status"], "mapped")
+        self.assertEqual(mapping["source"], {"name": "tzdata", "version": "2026f-0+deb13u1"})
+        self.assertEqual(mapping["how"], "installed-source")
+        self.assertNotIn("/mr/", "".join(fake.calls))
+
+    def test_index_exact_epoch_version_falls_through_to_history(self):
+        # A source package may or may not carry the binary's epoch, so a
+        # derivable version without an explicit Source version is verified
+        # against the source package history instead of claimed verbatim.
+        index = "Package: bsdutils\nArchitecture: amd64\nSource: util-linux\nVersion: 1:2.38.1-5+deb12u3\n"
+        fake = FakeSnapshot(index=index, mr={"/mr/package/util-linux/": mr_json(["2.38.1-5+deb12u3"])})
+        resolver = inv.SnapshotResolver(fake.fetch, "20261211T000000Z")
+        mapping = resolver.map_package("bookworm", "amd64", "bsdutils", "1:2.38.1-5+deb12u3")
+        self.assertEqual(mapping["status"], "mapped")
+        self.assertEqual(mapping["source"], {"name": "util-linux", "version": "2.38.1-5+deb12u3"})
+        self.assertEqual(mapping["how"], "index-source-name-epoch-exact")
+
+    def test_index_exact_binnmu_without_source_version_falls_through_to_history(self):
+        index = "Package: bash\nArchitecture: amd64\nVersion: 5.2.15-2+b13\n"
+        fake = FakeSnapshot(index=index, mr={"/mr/package/bash/": mr_json(["5.2.15-2"])})
+        resolver = inv.SnapshotResolver(fake.fetch, "20261211T000000Z")
+        mapping = resolver.map_package("bookworm", "amd64", "bash", "5.2.15-2+b13")
+        self.assertEqual(mapping["status"], "mapped")
+        self.assertEqual(mapping["source"], {"name": "bash", "version": "5.2.15-2"})
+        self.assertEqual(mapping["how"], "index-source-name-binnmu")
 
     def test_installed_source_field_names_the_source_package(self):
         # The installed Source field is the binary-to-source map of the
@@ -585,6 +675,18 @@ class AuditTests(unittest.TestCase):
     def test_complete_manager_image_passes(self):
         self.assertEqual(inv.audit_image(image_document("manager")), [])
 
+    def test_missing_debian_database_fails(self):
+        document = image_document("manager")
+        document["debian"] = {"present": False, "format": None, "suite": None, "packages": []}
+        violations = inv.audit_image(document)
+        self.assertTrue(any("Debian package database" in problem for problem, _ in violations))
+
+    def test_empty_debian_database_fails(self):
+        document = image_document("manager")
+        document["debian"]["packages"] = []
+        violations = inv.audit_image(document)
+        self.assertTrue(any("Debian package database" in problem for problem, _ in violations))
+
     def test_missing_git_tarball_fails(self):
         document = image_document("coordinator")
         document["notices"] = [n for n in document["notices"] if "git-v2.47.3" not in n["path"]]
@@ -678,13 +780,16 @@ class BuildInventoryTests(unittest.TestCase):
         inventory = inv.build_inventory(self.documents(), self.resolver, str(REPO), ALL_TARGETS)
         self.assertTrue(inventory["audit"]["passed"])
         debian = inventory["packages"]["debian"]
-        self.assertEqual(len(debian), 2)
+        self.assertEqual(len(debian), 3)
         libc6 = next(row for row in debian if row["name"] == "libc6")
         self.assertEqual(libc6["source"], {"name": "glibc", "version": "2.36-9+deb12u14"})
         self.assertEqual(sorted(libc6["images"]), ["coordinator", "coordinator-go", "harness"])
         bash = next(row for row in debian if row["name"] == "bash")
         self.assertEqual(bash["source"], {"name": "bash", "version": "5.2.15-2"})
-        self.assertEqual(inventory["debian_source_mapping"]["mapped"], 2)
+        base_files = next(row for row in debian if row["name"] == "base-files")
+        self.assertEqual(base_files["source"], {"name": "base-files", "version": "13.8"})
+        self.assertEqual(sorted(base_files["images"]), ["harness-go", "manager"])
+        self.assertEqual(inventory["debian_source_mapping"]["mapped"], 3)
         self.assertEqual(inventory["snapshot"]["timestamp"], "20261211T000000Z")
 
     def test_arch_all_package_maps_through_the_image_architecture(self):
@@ -959,6 +1064,7 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         self.assertEqual(document["image"]["repo_digests"], self.IMAGE_INFO[0]["RepoDigests"])
         self.assertEqual(document["os_release"]["VERSION_CODENAME"], "bookworm")
         self.assertTrue(document["debian"]["present"])
+        self.assertEqual(document["debian"]["format"], "status")
         self.assertEqual(document["debian"]["suite"], "bookworm")
         self.assertEqual(
             [package["name"] for package in document["debian"]["packages"]],
@@ -993,6 +1099,37 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         self.assertEqual(document["copy_errors"], [])
         self.assertEqual(inv.audit_image(document), [])
 
+    def test_extract_reads_the_distroless_status_database(self):
+        # The distroless manager image carries the dpkg database as per-package
+        # control files under /var/lib/dpkg/status.d, with .md5sums sidecars
+        # and no combined status document.
+        files = dict(self.CONTRACT_DOCS)
+        files["var/lib/dpkg/status.d/base-files"] = (
+            "Package: base-files\nVersion: 13.8+deb13u8\nArchitecture: amd64\n"
+        )
+        files["var/lib/dpkg/status.d/base-files.md5sums"] = (
+            "abc123  usr/share/doc/base-files/copyright\n"
+        )
+        files["var/lib/dpkg/status.d/tzdata-legacy"] = (
+            "Package: tzdata-legacy\nVersion: 2026f-0+deb13u1\nArchitecture: all\nSource: tzdata\n"
+        )
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nVERSION_CODENAME=trixie\n'
+        files["manager"] = "manager"
+        document = self.extract("manager", files)
+
+        self.assertTrue(document["debian"]["present"])
+        self.assertEqual(document["debian"]["format"], "status.d")
+        self.assertEqual(document["debian"]["suite"], "trixie")
+        self.assertEqual(
+            [package["name"] for package in document["debian"]["packages"]],
+            ["base-files", "tzdata-legacy"],
+        )
+        self.assertEqual(document["debian"]["packages"][1]["source_name"], "tzdata")
+        # the combined status document is absent in this layout, and the
+        # probe records that fact rather than failing
+        self.assertIn("/var/lib/dpkg/status", {entry["path"] for entry in document["copy_errors"]})
+        self.assertEqual(inv.audit_image(document), [])
+
     def test_extract_records_absent_layout_paths(self):
         files = {"etc/os-release": 'VERSION_CODENAME="trixie"\n'}
         files.update(self.CONTRACT_DOCS)
@@ -1010,6 +1147,7 @@ err("fake docker: unsupported arguments " + " ".join(argv))
             absent,
             {
                 "/var/lib/dpkg/status",
+                "/var/lib/dpkg/status.d",
                 "/usr/local/lib/node_modules",
                 "/usr/local/go/VERSION",
                 inv.TOOLS_DIR,

@@ -7,13 +7,15 @@ Usage:
 
 extract inspects one locally built image (docker create + docker cp, the same
 mechanism hack/verify-image-licenses.sh uses) and writes one JSON document of
-extracted facts: the dpkg package database, the npm global tree, Courier's
-notice tree, the baked toolchain (Go VERSION, .tool-pins, envtest assets,
-mise installs), and sha256 digests of every binary under /usr/local/bin. It
-runs where the image exists, so CI runs it inside each image job. A layout
-path an image does not carry (no node_modules in the manager image, for
-example) is recorded as absent with the copy error instead of failing: the
-notice contract is enforced by the merge audit and by
+extracted facts: the dpkg package database (the combined /var/lib/dpkg/status
+document, or the per-package control files under /var/lib/dpkg/status.d that
+the distroless manager image carries), the npm global tree, Courier's notice
+tree, the baked toolchain (Go VERSION, .tool-pins, envtest assets, mise
+installs), and sha256 digests of every binary under /usr/local/bin. It runs
+where the image exists, so CI runs it inside each image job. A layout path an
+image does not carry (no node_modules in the manager image, for example) is
+recorded as absent with the copy error instead of failing: the notice and
+package-database contracts are enforced by the merge audit and by
 hack/verify-image-licenses.sh.
 
 The image is identified by its manifest digest, the digest a registry serves
@@ -219,6 +221,60 @@ def parse_dpkg_status(text):
         if ":" in line:
             key, _, value = line.partition(":")
             stanza[key.strip()] = value.strip()
+    return packages
+
+
+def parse_dpkg_control(text):
+    """One installed package record from a dpkg control file.
+
+    The distroless images carry the dpkg database as one control file per
+    package under /var/lib/dpkg/status.d instead of the combined status
+    document. These control files carry the same control fields as a status
+    stanza but no Status field; the file's presence is the installed record.
+    The Source field is preserved exactly as in the combined document.
+    """
+    fields = {}
+    for line in text.splitlines():
+        if line.startswith((" ", "\t")):
+            continue
+        if ":" in line:
+            key, _, value = line.partition(":")
+            fields[key.strip()] = value.strip()
+    name = fields.get("Package")
+    if not name:
+        return None
+    raw_source = fields.get("Source", "")
+    if raw_source:
+        source_name, source_version = parse_source_field(raw_source, name)
+    else:
+        source_name, source_version = None, None
+    return {
+        "name": name,
+        "version": fields.get("Version", ""),
+        "architecture": fields.get("Architecture", ""),
+        "source_name": source_name,
+        "source_version": source_version,
+    }
+
+
+def parse_dpkg_status_d(root):
+    """Installed packages from a copied /var/lib/dpkg/status.d directory.
+
+    Each control file is one installed record. The .md5sums sidecars and any
+    symlinked entry are not control files and are skipped, so the walk never
+    reads a path the image did not place under the database.
+    """
+    packages = []
+    if not os.path.isdir(root):
+        return packages
+    for name in sorted(os.listdir(root)):
+        path = os.path.join(root, name)
+        if name.endswith(".md5sums") or os.path.islink(path) or not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            record = parse_dpkg_control(handle.read())
+        if record is not None:
+            packages.append(record)
     return packages
 
 
@@ -458,17 +514,24 @@ class SnapshotResolver:
                 elif stanzas:
                     index_name, _ = parse_source_field(stanzas[0].get("Source"), name)
         if index_exact:
-            # installed Source outranks the index for the installed version
-            return {
-                **base,
-                "status": "mapped",
-                "source": {
-                    "name": source_name or index_name,
-                    "version": source_version or index_version or version,
-                },
-                "how": "index-exact",
-                "reference": {"index": index_url},
-            }
+            # An exact suite-index match proves the binary version is in the
+            # archive at the snapshot. The source-version claim rides on the
+            # installed Source field, which outranks the index, on the index's
+            # own Source field, or on the binary version verbatim when it
+            # carries no derivation. A derivable version without either
+            # Source version falls through to the history path below, which
+            # verifies the derivation against the source package history.
+            if source_version or index_version or len(source_version_candidates(version)) == 1:
+                return {
+                    **base,
+                    "status": "mapped",
+                    "source": {
+                        "name": source_name or index_name,
+                        "version": source_version or index_version or version,
+                    },
+                    "how": "installed-source" if source_name or source_version else "index-exact",
+                    "reference": {"index": index_url},
+                }
         candidates = []
         if source_name:
             candidates.append((source_name, source_version, "installed-source"))
@@ -584,12 +647,18 @@ def docker_extract(target, ref, work, manifest_digest=None):
 
     try:
         status_path = os.path.join(work, "dpkg-status")
+        status_d_path = os.path.join(work, "dpkg-status.d")
         if cp("/var/lib/dpkg/status", status_path, False):
             with open(status_path, encoding="utf-8", errors="replace") as handle:
                 packages = parse_dpkg_status(handle.read())
-            document["debian"] = {"present": True, "packages": packages}
+            database = "status"
+        elif cp("/var/lib/dpkg/status.d", status_d_path, True):
+            packages = parse_dpkg_status_d(status_d_path)
+            database = "status.d"
         else:
-            document["debian"] = {"present": False, "packages": []}
+            packages = []
+            database = None
+        document["debian"] = {"present": database is not None, "format": database, "packages": packages}
 
         os_release = {}
         os_release_path = os.path.join(work, "os-release")
@@ -863,6 +932,14 @@ def audit_image(document):
                     f"the {kind} image contract requires {path}; check the Dockerfile notice installation",
                 )
             )
+    debian = document.get("debian") or {}
+    if not debian.get("present") or not debian.get("packages"):
+        violations.append(
+            (
+                "no installed Debian package database",
+                "every Courier image carries a dpkg database at /var/lib/dpkg/status or, for the distroless manager image, per-package control files under /var/lib/dpkg/status.d; the inventory cannot audit an image without installed packages, so check the image base and re-extract",
+            )
+        )
     module_files = [path for path in notices if path.startswith("/usr/share/doc/courier/third-party/go/modules/")]
     if not module_files:
         violations.append(
