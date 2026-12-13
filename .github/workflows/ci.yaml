@@ -659,7 +659,8 @@ jobs:
 
   image-inventory:
     runs-on: ubuntu-latest
-    needs: [image-manager, image-coordinator, image-coordinator-go, image-harness]
+    needs: [images-classify, image-manager, image-coordinator, image-coordinator-go, image-harness]
+    if: needs.images-classify.outputs.images_required == 'true'
     permissions:
       contents: read
     steps:
