@@ -393,6 +393,18 @@ type WorkItemLabelMutator interface {
 	RemoveWorkItemLabel(context.Context, WorkItemRef, string /* label */) error
 }
 
+// PublisherResolver optionally reports the forge login the provider's current
+// credential publishes as. Supporting it is not universal: a credential that
+// cannot vouch for its own identity simply does not implement this, and a
+// consumer reconciling one managed body must then withhold rather than accept
+// an attributed marker it cannot tie to its own publisher.
+type PublisherResolver interface {
+	// AuthenticatedPublisher reports the login the provider's credential
+	// authenticates as. An empty login means the credential cannot provide a
+	// trustworthy publisher identity, which a caller must read as unknown.
+	AuthenticatedPublisher(ctx context.Context) (string, error)
+}
+
 // Provider interface remains the model-influenced forge surface.
 type Provider interface {
 	// Config returns the provider's forge-agnostic configuration. It never

@@ -12,9 +12,11 @@
   mutated here).
   out gets each watched flag's raw value — a bare watched boolean takes no
   next argument and records "true", the value the Go parser gives it —
-  "<name>.seen" once the flag parses, and broken=true when the binary would
-  exit instead of running: a trailing bare flag, a malformed flag,
-  -h/--help, or a flag the binary does not define. */ -}}
+  "<name>.seen" once the flag parses, broken=true when the binary would
+  exit instead of running: a trailing bare flag, a malformed flag, -h/--help,
+  or a flag the binary does not define, and stopped=true when parsing ends
+  before the end of the list at a positional argument or --, the arguments
+  past it being ones the binary never sees. */ -}}
 {{- define "courier.scanGoFlags" -}}
 {{- $out := .out }}
 {{- $args := .args }}
@@ -28,7 +30,7 @@
 {{- range $i, $arg := $args }}
 {{- if $stop }}{{- /* the parser reads nothing past the end of the flags */ -}}
 {{- else if $skip }}{{- $skip = false }}{{- /* this argument was consumed as a value */ -}}
-{{- else if or (lt (len $arg) 2) (not (hasPrefix "-" $arg)) (eq $arg "--") }}{{- $stop = true }}
+{{- else if or (lt (len $arg) 2) (not (hasPrefix "-" $arg)) (eq $arg "--") }}{{- $stop = true }}{{- $_ := set $out "stopped" true }}
 {{- else }}
 {{- $rest := trimPrefix "-" $arg }}
 {{- if hasPrefix "--" $arg }}{{- $rest = trimPrefix "--" $arg }}{{- end }}

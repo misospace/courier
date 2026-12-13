@@ -238,6 +238,27 @@ func TestRunFixPRConflictingBranchSemanticConflictStopsForHuman(t *testing.T) {
 			t.Fatalf("output missing %q: %q", fragment, stdout)
 		}
 	}
+	// #1087: the pre-flight decline carries the same typed refusal evidence the
+	// dedicated rebase lane reports, not only a file list inside prose.
+	refusal, ok := terminationLineJSON(t, stdout)["rebase_refusal"].(map[string]any)
+	if !ok {
+		t.Fatalf("handoff rebase_refusal = %#v, want the structured refusal", terminationLineJSON(t, stdout))
+	}
+	if refusal["kind"] != "nonmechanical_conflict" {
+		t.Fatalf("refusal kind = %#v, want nonmechanical_conflict", refusal["kind"])
+	}
+	if files, ok := refusal["conflictingFiles"].([]any); !ok || len(files) != 1 || files[0] != "README.md" {
+		t.Fatalf("refusal conflictingFiles = %#v, want the conflicted README.md", refusal["conflictingFiles"])
+	}
+	if refusal["baseRef"] != "main" {
+		t.Fatalf("refusal baseRef = %#v, want the base the replay stopped on", refusal["baseRef"])
+	}
+	if refusal["expectedRemoteHead"] != preRunHead {
+		t.Fatalf("refusal expectedRemoteHead = %#v, want the leased head %q", refusal["expectedRemoteHead"], preRunHead)
+	}
+	if explanation, ok := refusal["explanation"].(string); !ok || strings.TrimSpace(explanation) == "" {
+		t.Fatalf("refusal explanation = %#v, want the bounded worker reason", refusal["explanation"])
+	}
 	if head := remoteHeadSHA(t, remote, rebasePreflightBranch); head != preRunHead {
 		t.Fatalf("remote branch head = %q, want the untouched %q: a declined replay must leave no half-rebased branch", head, preRunHead)
 	}

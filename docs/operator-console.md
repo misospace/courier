@@ -190,7 +190,11 @@ Enable the manager's `contributeAPI.enabled` with its `keySecret`, then set
 `operatorConsole.contribute.url` and `tokenSecret` together. The chart render
 fails if only one is set; a raw `--contribute-url` or `--contribute-token-file`
 arg in `controllers.console.containers.console.args` counts toward that pair,
-and a raw token-file path is the operator's own mount to provide. The form is
+and a raw `--contribute-token-file` arg must name the canonical mount path
+`/etc/courier/console/contribute-token`, the only path the chart mounts the
+contribution token Secret at — the render fails otherwise, and a raw
+token-file arg also needs `operatorConsole.contribute.tokenSecret`, the Secret
+the chart mounts that path from. The form is
 off by default.
 
 ```sh
@@ -338,6 +342,12 @@ The token Secret is optional. With no token, or with no `--backend-url`, the
 Overview and Run pages say their data is not configured, and the console sends
 no unauthenticated projection request. The token reaches the console only as a
 file path read from a mounted Secret, and it never travels to the browser.
+
+A raw `--readapi-token-file` arg in `controllers.console.containers.console.args`
+must name the same path, `/etc/courier/console/readapi-token`, and needs
+`operatorConsole.readAPITokenSecret` set: the chart mounts the token Secret at
+that one path, so any other path fails the render instead of starting a console
+that cannot read its token.
 
 Rotate the read API token by replacing the Secret and rolling the console pod.
 The console reads the token once at startup and mounts it with `subPath`, which

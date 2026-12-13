@@ -848,7 +848,7 @@ func TestObserveRunningSettleLegacyGitCredentials(t *testing.T) {
 		if err != nil {
 			t.Fatalf("observeRunning: %v", err)
 		}
-		if result.RequeueAfter != 0 || result.Requeue {
+		if result.RequeueAfter != 0 {
 			t.Fatalf("static settle result = %#v, want the unchanged zero result", result)
 		}
 		if fresh.ensures != 0 {
@@ -864,7 +864,7 @@ func TestObserveRunningSettleLegacyGitCredentials(t *testing.T) {
 		if err != nil {
 			t.Fatalf("observeRunning: %v", err)
 		}
-		if result.RequeueAfter != 0 || result.Requeue {
+		if result.RequeueAfter != 0 {
 			t.Fatalf("result = %#v, want the unchanged zero result", result)
 		}
 	})

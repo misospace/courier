@@ -850,7 +850,7 @@ func (s *SecureControl) fenceAndRelaunch(ctx context.Context, run *courier.Coder
 	if err := s.Patcher.patchStatus(ctx, before, run); err != nil {
 		return ctrl.Result{}, true, err
 	}
-	return ctrl.Result{Requeue: true}, true, nil
+	return ctrl.Result{RequeueAfter: secureRequeueDelay}, true, nil
 }
 
 // Fence tears the worker and the credentialed broker of the round down:

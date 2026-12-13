@@ -196,13 +196,16 @@ func (s *sessionRun) settleUndeclaredTurn(workState git.WorkState) (bool, int) {
 	}
 	if !worldReadFailed && s.prevFingerprint != "" && fingerprint == s.prevFingerprint {
 		s.history = append(s.history, summary)
-		s.report.terminateCaptured(s.ctx, s.workspace, s.startCommit, termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "looping: " + summarizeHistory(s.history), Category: terminalCategoryContinuationExhaustion})
-		return false, exitNeedsHuman
+		// The no-progress guard and the continuation cap spend the run's own
+		// bounded budget, not a decision: the ending is an operational
+		// failure, so the source's attempt policy governs the re-offer.
+		s.report.terminateCaptured(s.ctx, s.workspace, s.startCommit, failedWith("looping: "+summarizeHistory(s.history), terminalCategoryContinuationExhaustion))
+		return false, exitFailed
 	}
 	if s.continuations >= s.cfg.MaxContinuations {
 		s.history = append(s.history, summary)
-		s.report.terminateCaptured(s.ctx, s.workspace, s.startCommit, termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: fmt.Sprintf("looping after %d continuations: %s", s.continuations, summarizeHistory(s.history)), Category: terminalCategoryContinuationExhaustion})
-		return false, exitNeedsHuman
+		s.report.terminateCaptured(s.ctx, s.workspace, s.startCommit, failedWith(fmt.Sprintf("looping after %d continuations: %s", s.continuations, summarizeHistory(s.history)), terminalCategoryContinuationExhaustion))
+		return false, exitFailed
 	}
 	s.continuations++
 	s.report.event(courierlog.EventExecutorContinuation, courierlog.StatusOK, map[string]any{

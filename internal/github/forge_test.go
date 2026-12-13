@@ -168,6 +168,48 @@ func TestProviderCommentWorkItem(t *testing.T) {
 	}
 }
 
+// TestProviderAuthenticatedPublisher pins that publisher identity resolution
+// rides the same client that posts the comments, and that a refused identity
+// lookup crosses the boundary as an error rather than an empty login.
+func TestProviderAuthenticatedPublisher(t *testing.T) {
+	var refuse bool
+	var seenAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/user" {
+			http.NotFound(w, r)
+			return
+		}
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		if refuse {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"message":"Forbidden"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"login":"courier-bot"}`)
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL, CredentialRef: "secret/gh"}, client)
+
+	login, err := p.AuthenticatedPublisher(context.Background())
+	if err != nil || login != "courier-bot" {
+		t.Fatalf("AuthenticatedPublisher() = %q, %v", login, err)
+	}
+	if seenAuth != "Bearer token" {
+		t.Fatalf("authorization = %q, want the posting credential", seenAuth)
+	}
+
+	refuse = true
+	if _, err := p.AuthenticatedPublisher(context.Background()); err == nil {
+		t.Fatal("AuthenticatedPublisher() on a refused lookup error = nil, want error")
+	}
+}
+
 // A credential in an API error must not cross the provider boundary: the
 // error string and the typed *APIError fields are sanitized, and the typed
 // error itself survives the sanitization.

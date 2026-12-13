@@ -13,94 +13,53 @@
 {{- $_ := set $img "tag" .Chart.AppVersion }}
 {{- end }}
 {{- $args := concat (list) ($container.args | default (list)) }}
-{{- $hasExecutorImage := false }}
-{{- $hasOpenCodeAgent := false }}
-{{- $hasGithubMCPURL := false }}
-{{- $hasContext7MCPURL := false }}
-{{- $hasMetricsMCPURL := false }}
+{{- /* The boolean flag names courier.scanGoFlags needs from the manager:
+  cmd/main.go's plus zap-devel from zap.Options.BindFlags.
+  TestGoFlagRegistriesMatchBinaries pins this list to that source; the
+  console's registries live in courier.scanConsoleArgs. */}}
+{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
+{{- /* Every flag the manager registers, so courier.scanGoFlags can refuse a
+  flag the binary does not define the way flag.Parse does: cmd/main.go's
+  registrations plus the five zap.Options.BindFlags flags and the kubeconfig
+  flag controller-runtime's client/config init registers.
+  TestGoFlagRegistriesMatchBinaries pins this list to that source. */}}
+{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "litellm-operator-namespace" "litellm-proxy-selector" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
+{{- /* Explicit args win under Go flag-package semantics, so a two-token
+  value counts like the inline form and the chart never appends its own
+  value behind it (#1006). The boolean dispatch-enabled and
+  label-source-enabled take no value — a bare one must not consume the
+  next argument — so the scan watches only the value flags and their
+  occurrence stays the inline-or-bare check below. */}}
+{{- $laneScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "executor-image" "opencode-agent" "github-mcp-url" "context7-mcp-url" "metrics-mcp-url" "dispatch-base-url" "dispatch-agent-name" "dispatch-queue-lane" "dispatch-lane" "dispatch-lane-binding" "dispatch-rebase-executor" "dispatch-rebase-capable" "dispatch-rebase-lane" "dispatch-poll-interval" "dispatch-http-timeout" "label-source-repos" "label-source-trigger-label" "label-source-fix-label" "label-source-lane" "label-source-poll-interval") "out" $laneScan) }}
+{{- $hasExecutorImage := hasKey $laneScan "executor-image.seen" }}
+{{- $hasOpenCodeAgent := hasKey $laneScan "opencode-agent.seen" }}
+{{- $hasGithubMCPURL := hasKey $laneScan "github-mcp-url.seen" }}
+{{- $hasContext7MCPURL := hasKey $laneScan "context7-mcp-url.seen" }}
+{{- $hasMetricsMCPURL := hasKey $laneScan "metrics-mcp-url.seen" }}
 {{- $hasDispatchEnabled := false }}
-{{- $hasDispatchBaseURL := false }}
-{{- $hasDispatchAgentName := false }}
-{{- $hasDispatchQueueLane := false }}
-{{- $hasDispatchLane := false }}
-{{- $hasDispatchLaneBinding := false }}
-{{- $hasDispatchRebaseExecutor := false }}
-{{- $hasDispatchRebaseCapable := false }}
-{{- $hasDispatchRebaseLane := false }}
-{{- $hasDispatchPollInterval := false }}
-{{- $hasDispatchHTTPTimeout := false }}
+{{- $hasDispatchBaseURL := hasKey $laneScan "dispatch-base-url.seen" }}
+{{- $hasDispatchAgentName := hasKey $laneScan "dispatch-agent-name.seen" }}
+{{- $hasDispatchQueueLane := hasKey $laneScan "dispatch-queue-lane.seen" }}
+{{- $hasDispatchLane := hasKey $laneScan "dispatch-lane.seen" }}
+{{- $hasDispatchLaneBinding := hasKey $laneScan "dispatch-lane-binding.seen" }}
+{{- $hasDispatchRebaseExecutor := hasKey $laneScan "dispatch-rebase-executor.seen" }}
+{{- $hasDispatchRebaseCapable := hasKey $laneScan "dispatch-rebase-capable.seen" }}
+{{- $hasDispatchRebaseLane := hasKey $laneScan "dispatch-rebase-lane.seen" }}
+{{- $hasDispatchPollInterval := hasKey $laneScan "dispatch-poll-interval.seen" }}
+{{- $hasDispatchHTTPTimeout := hasKey $laneScan "dispatch-http-timeout.seen" }}
 {{- $hasLabelSourceEnabled := false }}
-{{- $hasLabelSourceRepos := false }}
-{{- $hasLabelSourceTriggerLabel := false }}
-{{- $hasLabelSourceFixLabel := false }}
-{{- $hasLabelSourceLane := false }}
-{{- $hasLabelSourcePollInterval := false }}
+{{- $hasLabelSourceRepos := hasKey $laneScan "label-source-repos.seen" }}
+{{- $hasLabelSourceTriggerLabel := hasKey $laneScan "label-source-trigger-label.seen" }}
+{{- $hasLabelSourceFixLabel := hasKey $laneScan "label-source-fix-label.seen" }}
+{{- $hasLabelSourceLane := hasKey $laneScan "label-source-lane.seen" }}
+{{- $hasLabelSourcePollInterval := hasKey $laneScan "label-source-poll-interval.seen" }}
 {{- range $arg := $args }}
-{{- if hasPrefix "--executor-image=" $arg }}
-{{- $hasExecutorImage = true }}
-{{- end }}
-{{- if hasPrefix "--opencode-agent=" $arg }}
-{{- $hasOpenCodeAgent = true }}
-{{- end }}
-{{- if hasPrefix "--github-mcp-url=" $arg }}
-{{- $hasGithubMCPURL = true }}
-{{- end }}
-{{- if hasPrefix "--context7-mcp-url=" $arg }}
-{{- $hasContext7MCPURL = true }}
-{{- end }}
-{{- if hasPrefix "--metrics-mcp-url=" $arg }}
-{{- $hasMetricsMCPURL = true }}
-{{- end }}
 {{- if or (eq $arg "--dispatch-enabled") (hasPrefix "--dispatch-enabled=" $arg) }}
 {{- $hasDispatchEnabled = true }}
 {{- end }}
-{{- if hasPrefix "--dispatch-base-url=" $arg }}
-{{- $hasDispatchBaseURL = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-agent-name=" $arg }}
-{{- $hasDispatchAgentName = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-queue-lane=" $arg }}
-{{- $hasDispatchQueueLane = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-lane=" $arg }}
-{{- $hasDispatchLane = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-lane-binding=" $arg }}
-{{- $hasDispatchLaneBinding = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-rebase-executor=" $arg }}
-{{- $hasDispatchRebaseExecutor = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-rebase-capable=" $arg }}
-{{- $hasDispatchRebaseCapable = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-rebase-lane=" $arg }}
-{{- $hasDispatchRebaseLane = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-poll-interval=" $arg }}
-{{- $hasDispatchPollInterval = true }}
-{{- end }}
-{{- if hasPrefix "--dispatch-http-timeout=" $arg }}
-{{- $hasDispatchHTTPTimeout = true }}
-{{- end }}
 {{- if or (eq $arg "--label-source-enabled") (hasPrefix "--label-source-enabled=" $arg) }}
 {{- $hasLabelSourceEnabled = true }}
-{{- end }}
-{{- if hasPrefix "--label-source-repos=" $arg }}
-{{- $hasLabelSourceRepos = true }}
-{{- end }}
-{{- if hasPrefix "--label-source-trigger-label=" $arg }}
-{{- $hasLabelSourceTriggerLabel = true }}
-{{- end }}
-{{- if hasPrefix "--label-source-fix-label=" $arg }}
-{{- $hasLabelSourceFixLabel = true }}
-{{- end }}
-{{- if hasPrefix "--label-source-lane=" $arg }}
-{{- $hasLabelSourceLane = true }}
-{{- end }}
-{{- if hasPrefix "--label-source-poll-interval=" $arg }}
-{{- $hasLabelSourcePollInterval = true }}
 {{- end }}
 {{- end }}
 {{- if not $hasExecutorImage }}
@@ -219,17 +178,11 @@
 {{- if or (not $labelSource.repos) (not $labelSource.lane) }}
 {{- fail "labelSource.enabled requires labelSource.repos and labelSource.lane" }}
 {{- end }}
+{{- $credScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "git-credential-secret" "github-credential-secret" "observer-credential-secret") "out" $credScan) }}
 {{- $hasCredential := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--git-credential-secret=" $arg }}
-{{- if ne (trimPrefix "--git-credential-secret=" $arg) "" }}{{- $hasCredential = true }}{{- end }}
-{{- end }}
-{{- if hasPrefix "--github-credential-secret=" $arg }}
-{{- if ne (trimPrefix "--github-credential-secret=" $arg) "" }}{{- $hasCredential = true }}{{- end }}
-{{- end }}
-{{- if hasPrefix "--observer-credential-secret=" $arg }}
-{{- if ne (trimPrefix "--observer-credential-secret=" $arg) "" }}{{- $hasCredential = true }}{{- end }}
-{{- end }}
+{{- range $name := list "git-credential-secret" "github-credential-secret" "observer-credential-secret" }}
+{{- if ne (default "" (get $credScan $name)) "" }}{{- $hasCredential = true }}{{- end }}
 {{- end }}
 {{- if not $hasCredential }}
 {{- fail "labelSource.enabled requires a non-empty --observer-credential-secret, --github-credential-secret, or --git-credential-secret arg: the label source reuses the operator's own forge credential and fails fast without one" }}
@@ -242,6 +195,8 @@
 {{- if and (not $hasLabelSourcePollInterval) $labelSource.pollInterval }}{{- $args = append $args (printf "--label-source-poll-interval=%s" $labelSource.pollInterval) }}{{- end }}
 {{- end }}
 {{- $secure := .Values.secure }}
+{{- $hasExplicitRunNamespace := false }}
+{{- $explicitRunNamespace := "" }}
 {{- if $secure.enabled }}
 {{- if not $secure.runNamespace }}
 {{- fail "secure.enabled requires secure.runNamespace" }}
@@ -265,25 +220,25 @@
 {{- fail (printf "provider %q requires credentials.forge-api with secretName and key" $registration.name) }}
 {{- end }}
 {{- end }}
+{{- /* The value flags resolve under Go flag-package semantics so a two-token
+  form wins over the rendered value (#1006). secure-mode is a boolean flag
+  and the bare broker form keeps its bespoke value extraction and
+  render-time failure (#632), so both stay out of the scan's watch list. */}}
+{{- $secureScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "forge-providers-file" "run-namespace" "harness-image" "lane-runtime-image" "probe-image" "dependency-cache-service" "dependency-cache-port") "out" $secureScan) }}
 {{- $hasSecureMode := false }}
-{{- $hasProvidersFile := false }}
-{{- $hasRunNamespace := false }}
-{{- $hasHarnessImage := false }}
-{{- $hasLaneRuntimeImage := false }}
-{{- $hasProbeImage := false }}
-{{- $hasCacheService := false }}
-{{- $hasCachePort := false }}
+{{- $hasProvidersFile := hasKey $secureScan "forge-providers-file.seen" }}
+{{- $hasRunNamespace := hasKey $secureScan "run-namespace.seen" }}
+{{- if $hasRunNamespace }}{{- $hasExplicitRunNamespace = true }}{{- $explicitRunNamespace = get $secureScan "run-namespace" }}{{- end }}
+{{- $hasHarnessImage := hasKey $secureScan "harness-image.seen" }}
+{{- $hasLaneRuntimeImage := hasKey $secureScan "lane-runtime-image.seen" }}
+{{- $hasProbeImage := hasKey $secureScan "probe-image.seen" }}
+{{- $hasCacheService := hasKey $secureScan "dependency-cache-service.seen" }}
+{{- $hasCachePort := hasKey $secureScan "dependency-cache-port.seen" }}
 {{- $hasBrokerTokenReviewRole := false }}
 {{- $explicitBrokerTokenReviewRole := "" }}
 {{- range $i, $arg := $args }}
 {{- if hasPrefix "--secure-mode=" $arg }}{{- $hasSecureMode = true }}{{- end }}
-{{- if hasPrefix "--forge-providers-file=" $arg }}{{- $hasProvidersFile = true }}{{- end }}
-{{- if hasPrefix "--run-namespace=" $arg }}{{- $hasRunNamespace = true }}{{- end }}
-{{- if hasPrefix "--harness-image=" $arg }}{{- $hasHarnessImage = true }}{{- end }}
-{{- if hasPrefix "--lane-runtime-image=" $arg }}{{- $hasLaneRuntimeImage = true }}{{- end }}
-{{- if hasPrefix "--probe-image=" $arg }}{{- $hasProbeImage = true }}{{- end }}
-{{- if hasPrefix "--dependency-cache-service=" $arg }}{{- $hasCacheService = true }}{{- end }}
-{{- if hasPrefix "--dependency-cache-port=" $arg }}{{- $hasCachePort = true }}{{- end }}
 {{- if hasPrefix "--broker-tokenreview-cluster-role=" $arg }}{{- $hasBrokerTokenReviewRole = true }}{{- $explicitBrokerTokenReviewRole = $arg }}
 {{- else if hasPrefix "-broker-tokenreview-cluster-role=" $arg }}{{- $hasBrokerTokenReviewRole = true }}{{- $explicitBrokerTokenReviewRole = printf "--%s" (trimPrefix "-" $arg) }}
 {{- else if or (eq $arg "--broker-tokenreview-cluster-role") (eq $arg "-broker-tokenreview-cluster-role") }}
@@ -594,29 +549,15 @@
 {{- if not $evidence.keySecret }}
 {{- fail "evidence.enabled requires evidence.keySecret" }}
 {{- end }}
-{{- $hasEvidenceKeySecret := false }}
-{{- $hasEvidenceBind := false }}
-{{- $hasEvidenceService := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--evidence-intake-key-secret=" $arg }}{{- $hasEvidenceKeySecret = true }}{{- end }}
-{{- if hasPrefix "--evidence-intake-bind=" $arg }}{{- $hasEvidenceBind = true }}{{- end }}
-{{- if hasPrefix "--evidence-intake-service=" $arg }}{{- $hasEvidenceService = true }}{{- end }}
-{{- end }}
+{{- $evidenceScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "evidence-intake-key-secret" "evidence-intake-bind" "evidence-intake-service") "out" $evidenceScan) }}
+{{- $hasEvidenceKeySecret := hasKey $evidenceScan "evidence-intake-key-secret.seen" }}
+{{- $hasEvidenceBind := hasKey $evidenceScan "evidence-intake-bind.seen" }}
+{{- $hasEvidenceService := hasKey $evidenceScan "evidence-intake-service.seen" }}
 {{- if not $hasEvidenceKeySecret }}{{- $args = append $args (printf "--evidence-intake-key-secret=%s" $evidence.keySecret) }}{{- end }}
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
 {{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
 {{- end }}
-{{- /* The boolean flag names courier.scanGoFlags needs from the manager:
-  cmd/main.go's plus zap-devel from zap.Options.BindFlags.
-  TestGoFlagRegistriesMatchBinaries pins this list to that source; the
-  console's registries live in courier.scanConsoleArgs. */}}
-{{- $managerBoolFlags := (list "dispatch-enabled" "dispatch-pr-fix-exclusions" "label-source-enabled" "leader-elect" "rebase-model-assist" "secure-mode" "zap-devel") }}
-{{- /* Every flag the manager registers, so courier.scanGoFlags can refuse a
-  flag the binary does not define the way flag.Parse does: cmd/main.go's
-  registrations plus the five zap.Options.BindFlags flags and the kubeconfig
-  flag controller-runtime's client/config init registers.
-  TestGoFlagRegistriesMatchBinaries pins this list to that source. */}}
-{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "litellm-operator-namespace" "litellm-proxy-selector" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
 {{- $litellm := .Values.litellm }}
 {{- if $litellm.enabled }}
 {{- if not $litellm.operatorNamespaces }}
@@ -649,14 +590,11 @@
 {{- if not $contributeAPI.keySecret }}
 {{- fail "contributeAPI.enabled requires contributeAPI.keySecret" }}
 {{- end }}
-{{- $hasAdmissionKeySecret := false }}
-{{- $hasAdmissionBind := false }}
-{{- $hasReadKeySecret := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--contribute-admission-key-secret=" $arg }}{{- $hasAdmissionKeySecret = true }}{{- end }}
-{{- if hasPrefix "--contribute-admission-bind=" $arg }}{{- $hasAdmissionBind = true }}{{- end }}
-{{- if hasPrefix "--contribute-read-key-secret=" $arg }}{{- $hasReadKeySecret = true }}{{- end }}
-{{- end }}
+{{- $contributeScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "contribute-admission-key-secret" "contribute-admission-bind" "contribute-read-key-secret") "out" $contributeScan) }}
+{{- $hasAdmissionKeySecret := hasKey $contributeScan "contribute-admission-key-secret.seen" }}
+{{- $hasAdmissionBind := hasKey $contributeScan "contribute-admission-bind.seen" }}
+{{- $hasReadKeySecret := hasKey $contributeScan "contribute-read-key-secret.seen" }}
 {{- if not $hasAdmissionKeySecret }}{{- $args = append $args (printf "--contribute-admission-key-secret=%s" $contributeAPI.keySecret) }}{{- end }}
 {{- if not $hasAdmissionBind }}{{- $args = append $args (printf "--contribute-admission-bind=:%d" (int $contributeAPI.port)) }}{{- end }}
 {{- if and $contributeAPI.readKeySecret (not $hasReadKeySecret) }}{{- $args = append $args (printf "--contribute-read-key-secret=%s" $contributeAPI.readKeySecret) }}{{- end }}
@@ -666,12 +604,10 @@
 {{- if not $readAPI.keySecret }}
 {{- fail "readAPI.enabled requires readAPI.keySecret" }}
 {{- end }}
-{{- $hasReadAPITokenSecret := false }}
-{{- $hasReadAPIBind := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--readapi-token-secret=" $arg }}{{- $hasReadAPITokenSecret = true }}{{- end }}
-{{- if hasPrefix "--readapi-bind=" $arg }}{{- $hasReadAPIBind = true }}{{- end }}
-{{- end }}
+{{- $readAPIScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "readapi-token-secret" "readapi-bind") "out" $readAPIScan) }}
+{{- $hasReadAPITokenSecret := hasKey $readAPIScan "readapi-token-secret.seen" }}
+{{- $hasReadAPIBind := hasKey $readAPIScan "readapi-bind.seen" }}
 {{- if not $hasReadAPITokenSecret }}{{- $args = append $args (printf "--readapi-token-secret=%s" $readAPI.keySecret) }}{{- end }}
 {{- if not $hasReadAPIBind }}{{- $args = append $args (printf "--readapi-bind=:%d" (int $readAPI.port)) }}{{- end }}
 {{- end }}
@@ -680,12 +616,10 @@
 {{- if not $operatorAPI.keySecret }}
 {{- fail "operatorAPI.enabled requires operatorAPI.keySecret" }}
 {{- end }}
-{{- $hasOperatorAPITokenSecret := false }}
-{{- $hasOperatorAPIBind := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--operator-api-token-secret=" $arg }}{{- $hasOperatorAPITokenSecret = true }}{{- end }}
-{{- if hasPrefix "--operator-api-bind=" $arg }}{{- $hasOperatorAPIBind = true }}{{- end }}
-{{- end }}
+{{- $operatorAPIScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "operator-api-token-secret" "operator-api-bind") "out" $operatorAPIScan) }}
+{{- $hasOperatorAPITokenSecret := hasKey $operatorAPIScan "operator-api-token-secret.seen" }}
+{{- $hasOperatorAPIBind := hasKey $operatorAPIScan "operator-api-bind.seen" }}
 {{- if not $hasOperatorAPITokenSecret }}{{- $args = append $args (printf "--operator-api-token-secret=%s" $operatorAPI.keySecret) }}{{- end }}
 {{- if not $hasOperatorAPIBind }}{{- $args = append $args (printf "--operator-api-bind=:%d" (int $operatorAPI.port)) }}{{- end }}
 {{- end }}
@@ -810,6 +744,8 @@ the render instead of booting a binary that exits on its missing
 {{- $hasConsoleAuthMode := false }}
 {{- $hasConsoleSessionKeyFile := false }}
 {{- $hasConsoleTokensFile := false }}
+{{- $effectiveSessionKeyFilePath := "" }}
+{{- $effectiveOperatorTokensFilePath := "" }}
 {{- $hasConsoleTrustedHeader := false }}
 {{- $hasConsoleBackendURL := false }}
 {{- $hasConsoleForgeURL := false }}
@@ -820,6 +756,7 @@ the pair guards below rather than an opaque template error. */}}
 {{- $consoleContributeValues := $operatorConsole.contribute | default (dict) }}
 {{- $effectiveContributeURL := $consoleContributeValues.url }}
 {{- $hasConsoleContributeTokenFile := false }}
+{{- $effectiveContributeTokenFilePath := "" }}
 {{- $effectiveContributeToken := not (empty $consoleContributeValues.tokenSecret) }}
 {{- $hasConsoleContributeStatusURL := false }}
 {{- /* default dict keeps a values override that omits the contributeStatus
@@ -831,6 +768,7 @@ the pair guard below rather than an opaque template error. */}}
 {{- $effectiveContributeStatusTokenFilePath := "" }}
 {{- $effectiveContributeStatusToken := not (empty $consoleContributeStatusValues.tokenSecret) }}
 {{- $hasConsoleReadAPITokenFile := false }}
+{{- $effectiveReadAPITokenFilePath := "" }}
 {{- $hasConsoleBind := false }}
 {{- $hasConsoleCookieSecure := false }}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
@@ -855,21 +793,26 @@ the pair guard below rather than an opaque template error. */}}
 {{- end }}
 {{- if hasKey $consoleArgScan "auth-mode" }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = get $consoleArgScan "auth-mode" }}{{- end }}
 {{- if hasKey $consoleArgScan "trusted-header" }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = get $consoleArgScan "trusted-header" }}{{- end }}
-{{- if hasKey $consoleArgScan "session-key-file" }}{{- $hasConsoleSessionKeyFile = true }}{{- end }}
-{{- if hasKey $consoleArgScan "operator-tokens-file" }}{{- $hasConsoleTokensFile = true }}{{- end }}
+{{- if hasKey $consoleArgScan "session-key-file" }}{{- $hasConsoleSessionKeyFile = true }}{{- $effectiveSessionKeyFilePath = get $consoleArgScan "session-key-file" }}{{- end }}
+{{- if hasKey $consoleArgScan "operator-tokens-file" }}{{- $hasConsoleTokensFile = true }}{{- $effectiveOperatorTokensFilePath = get $consoleArgScan "operator-tokens-file" }}{{- end }}
 {{- if hasKey $consoleArgScan "backend-url" }}{{- $hasConsoleBackendURL = true }}{{- end }}
 {{- if hasKey $consoleArgScan "forge-base-url" }}{{- $hasConsoleForgeURL = true }}{{- end }}
-{{- if hasKey $consoleArgScan "readapi-token-file" }}{{- $hasConsoleReadAPITokenFile = true }}{{- end }}
+{{- if hasKey $consoleArgScan "readapi-token-file" }}{{- $hasConsoleReadAPITokenFile = true }}{{- $effectiveReadAPITokenFilePath = get $consoleArgScan "readapi-token-file" }}{{- end }}
 {{- if hasKey $consoleArgScan "bind" }}{{- $hasConsoleBind = true }}{{- end }}
 {{- if hasKey $consoleArgScan "cookie-secure" }}{{- $hasConsoleCookieSecure = true }}{{- end }}
 {{- if hasKey $consoleArgScan "contribute-url" }}{{- $hasConsoleContributeURL = true }}{{- $effectiveContributeURL = get $consoleArgScan "contribute-url" }}{{- end }}
 {{- if hasKey $consoleArgScan "contribute-token-file" }}
 {{- $hasConsoleContributeTokenFile = true }}
+{{- $effectiveContributeTokenFilePath = get $consoleArgScan "contribute-token-file" }}
 {{- /* a raw token-file flag suppresses the values-derived append, so its
 last-wins parsed value — empty included — is the effective one */}}
 {{- $effectiveContributeToken = not (empty (get $consoleArgScan "contribute-token-file")) }}
 {{- end }}
+{{- $sessionKeyPath := "/etc/courier/console/session-key" }}
+{{- $operatorTokensPath := "/etc/courier/console/tokens" }}
 {{- $contributeStatusTokenPath := "/etc/courier/console/contribute-status-token" }}
+{{- $contributeTokenPath := "/etc/courier/console/contribute-token" }}
+{{- $readAPITokenPath := "/etc/courier/console/readapi-token" }}
 {{- /* The values-derived status flags are appended after the raw args, so
   resolve them against the final argv with the same scan: a positional or --
   in the raw args leaves an injected flag past where courier-console stops
@@ -896,7 +839,7 @@ last-wins parsed value — empty included — is the effective one */}}
   argument or -- leaves them where Go stops parsing. */}}
 {{- $pendingContributeArgs := list }}
 {{- if and $consoleContributeValues.url (not $hasConsoleContributeURL) }}{{- $pendingContributeArgs = append $pendingContributeArgs (printf "--contribute-url=%s" $consoleContributeValues.url) }}{{- end }}
-{{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $pendingContributeArgs = append $pendingContributeArgs "--contribute-token-file=/etc/courier/console/contribute-token" }}{{- end }}
+{{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $pendingContributeArgs = append $pendingContributeArgs (printf "--contribute-token-file=%s" $contributeTokenPath) }}{{- end }}
 {{- if $pendingContributeArgs }}
 {{- $renderedContributeScan := dict }}
 {{- $_ := include "courier.scanConsoleArgs" (dict "args" (concat $consoleArgs $pendingContributeArgs) "watch" (list "contribute-url" "contribute-token-file") "out" $renderedContributeScan) }}
@@ -906,6 +849,36 @@ last-wins parsed value — empty included — is the effective one */}}
 {{- if and $consoleContributeValues.tokenSecret (not (hasKey $renderedContributeScan "contribute-token-file")) }}
 {{- fail "operatorConsole.contribute.tokenSecret cannot reach courier-console: the injected --contribute-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
+{{- end }}
+{{- /* Go stops flag parsing at a positional argument or --, and every
+  values-derived flag appended after the raw args lands behind that end, so
+  the console would start on its own defaults. The reachability guards above
+  already name the appended pair flags; this refuses the boundary for every
+  other values-derived injection the enabled console appends. */}}
+{{- if get $consoleArgScan "stopped" }}
+{{- fail "controllers.console.containers.console.args carry a positional argument or --: every values-derived flag the chart appends after the raw args rides behind where Go stops flag parsing, so courier-console never parses them and starts on its own defaults instead of the configured mode, credentials, and port" }}
+{{- end }}
+{{- /* The chart mounts the contribution token Secret at exactly one path,
+  so a raw token-file arg is only usable when it names that path: any other
+  value completes the flag pair but points the binary at a file that is never
+  mounted, and the console would exit at startup. An empty value names no
+  path at all, so the effective-pair guard below owns that case. */}}
+{{- if and $hasConsoleContributeTokenFile (not (empty $effectiveContributeTokenFilePath)) (ne $effectiveContributeTokenFilePath $contributeTokenPath) }}
+{{- fail (printf "operatorConsole.contribute: a raw --contribute-token-file arg must name the canonical path %s, the only path the chart mounts the contribution token Secret at" $contributeTokenPath) }}
+{{- end }}
+{{- /* The chart mounts the read API token Secret at exactly one path, so a
+  raw token-file arg is only usable when it names that path: any other value
+  points the binary at a file that is never mounted, and the console would
+  exit at startup. An empty value names no path either, so it fails here. */}}
+{{- if and $hasConsoleReadAPITokenFile (ne $effectiveReadAPITokenFilePath $readAPITokenPath) }}
+{{- fail (printf "operatorConsole.readAPITokenSecret: a raw --readapi-token-file arg must name the canonical path %s, the only path the chart mounts the read API token Secret at" $readAPITokenPath) }}
+{{- end }}
+{{- /* The chart mounts the read API token Secret only from
+  operatorConsole.readAPITokenSecret, so a raw readapi token-file arg needs
+  that Secret: without it the binary reads a file the chart never mounted and
+  exits at startup. */}}
+{{- if and $hasConsoleReadAPITokenFile (not (empty $effectiveReadAPITokenFilePath)) (empty $operatorConsole.readAPITokenSecret) }}
+{{- fail "operatorConsole.readAPITokenSecret must be set with a raw --readapi-token-file arg: the chart mounts the read API token only from that Secret" }}
 {{- end }}
 {{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") }}
 {{- fail (printf "operator console auth mode %q must be token or header (operatorConsole.auth.mode or a raw --auth-mode override)" $effectiveMode) }}
@@ -934,8 +907,8 @@ concurrent template rendering stays deterministic per failure class. */}}
 {{- end }}
 {{- if not $hasConsoleAuthMode }}{{- $consoleArgs = append $consoleArgs (printf "--auth-mode=%s" $effectiveMode) }}{{- end }}
 {{- if eq $effectiveMode "token" }}
-{{- if not $hasConsoleSessionKeyFile }}{{- $consoleArgs = append $consoleArgs "--session-key-file=/etc/courier/console/session-key" }}{{- end }}
-{{- if not $hasConsoleTokensFile }}{{- $consoleArgs = append $consoleArgs "--operator-tokens-file=/etc/courier/console/tokens" }}{{- end }}
+{{- if not $hasConsoleSessionKeyFile }}{{- $consoleArgs = append $consoleArgs (printf "--session-key-file=%s" $sessionKeyPath) }}{{- end }}
+{{- if not $hasConsoleTokensFile }}{{- $consoleArgs = append $consoleArgs (printf "--operator-tokens-file=%s" $operatorTokensPath) }}{{- end }}
 {{- else if not $hasConsoleTrustedHeader }}
 {{- $consoleArgs = append $consoleArgs (printf "--trusted-header=%s" $effectiveTrustedHeader) }}
 {{- end }}
@@ -955,8 +928,15 @@ instead of crash-looping the console. */}}
 {{- if and $effectiveContribute (eq $effectiveMode "header") }}
 {{- fail "operatorConsole.contribute requires token mode (operatorConsole.auth.mode)" }}
 {{- end }}
+{{- /* The chart mounts the contribution token Secret only from tokenSecret,
+  so a raw token-file arg needs that Secret: without it the binary reads a
+  file the chart never mounted and exits at startup. This guard follows the
+  effective-pair guard above, which owns the half-pair case. */}}
+{{- if and $hasConsoleContributeTokenFile (not (empty $effectiveContributeTokenFilePath)) (empty $consoleContributeValues.tokenSecret) }}
+{{- fail "operatorConsole.contribute.tokenSecret must be set with a raw --contribute-token-file arg: the chart mounts the contribution token only from that Secret" }}
+{{- end }}
 {{- if and $consoleContributeValues.url (not $hasConsoleContributeURL) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-url=%s" $consoleContributeValues.url) }}{{- end }}
-{{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $consoleArgs = append $consoleArgs "--contribute-token-file=/etc/courier/console/contribute-token" }}{{- end }}
+{{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-token-file=%s" $contributeTokenPath) }}{{- end }}
 {{- /* The effective contribution-status pair mirrors the binary's own startup
 rule: values and raw args both count, and half a pair fails the render
 instead of crash-looping the console. */}}
@@ -978,6 +958,17 @@ path instead of rendering an unstartable pairing. */}}
 {{- if and $hasConsoleContributeStatusTokenFile (ne $effectiveContributeStatusTokenFilePath $contributeStatusTokenPath) }}
 {{- fail (printf "operatorConsole.contributeStatus: a raw --contribute-status-token-file arg must name the canonical path %s, the only path the chart mounts the token Secret at" $contributeStatusTokenPath) }}
 {{- end }}
+{{- /* The chart mounts the session key and operator tokens Secrets at exactly
+  one path each, so a raw credential-file arg is only usable when it names
+  that path: any other value points the binary at a file that is never
+  mounted, and courier-console exits at startup reading it in token mode.
+  Force the canonical path instead, as for the status token file. */}}
+{{- if and $hasConsoleSessionKeyFile (ne $effectiveSessionKeyFilePath $sessionKeyPath) }}
+{{- fail (printf "operatorConsole.auth: a raw --session-key-file arg must name the canonical path %s, the only path the chart mounts the session key Secret at" $sessionKeyPath) }}
+{{- end }}
+{{- if and $hasConsoleTokensFile (ne $effectiveOperatorTokensFilePath $operatorTokensPath) }}
+{{- fail (printf "operatorConsole.auth: a raw --operator-tokens-file arg must name the canonical path %s, the only path the chart mounts the operator tokens Secret at" $operatorTokensPath) }}
+{{- end }}
 {{- if and $consoleContributeStatusValues.tokenSecret (hasKey $consoleContributeStatusValues "tokenSecretKey") (empty $consoleContributeStatusValues.tokenSecretKey) }}
 {{- fail "operatorConsole.contributeStatus.tokenSecretKey must name a Secret entry when tokenSecret is set" }}
 {{- end }}
@@ -987,7 +978,7 @@ path instead of rendering an unstartable pairing. */}}
 {{- if and $consoleContributeStatusValues.url (not $hasConsoleContributeStatusURL) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-status-url=%s" $consoleContributeStatusValues.url) }}{{- end }}
 {{- if and $consoleContributeStatusValues.tokenSecret (not $hasConsoleContributeStatusTokenFile) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-status-token-file=%s" $contributeStatusTokenPath) }}{{- end }}
 {{- if and $operatorConsole.readAPITokenSecret (not $hasConsoleReadAPITokenFile) }}
-{{- $consoleArgs = append $consoleArgs "--readapi-token-file=/etc/courier/console/readapi-token" }}
+{{- $consoleArgs = append $consoleArgs (printf "--readapi-token-file=%s" $readAPITokenPath) }}
 {{- end }}
 {{- if not $hasConsoleBind }}{{- $consoleArgs = append $consoleArgs (printf "--bind=:%d" (int $operatorConsole.port)) }}{{- end }}
 {{- /* cookie posture is explicit in the Deployment, so a reviewer sees the
@@ -1013,7 +1004,7 @@ Secure-cookie setting without reading defaults. */}}
   "type" "secret"
   "name" $consoleContributeValues.tokenSecret
   "items" (list (dict "key" $consoleContributeValues.tokenSecretKey "path" "contribute-token"))
-  "advancedMounts" (dict "console" (dict "console" (list (dict "path" "/etc/courier/console/contribute-token" "subPath" "contribute-token" "readOnly" true))))) }}
+  "advancedMounts" (dict "console" (dict "console" (list (dict "path" $contributeTokenPath "subPath" "contribute-token" "readOnly" true))))) }}
 {{- end }}
 {{- if eq $effectiveMode "token" }}
 {{- $_ := set $persistence "console-session-key" (dict
@@ -1032,7 +1023,7 @@ Secure-cookie setting without reading defaults. */}}
   "type" "secret"
   "name" $operatorConsole.readAPITokenSecret
   "items" (list (dict "key" $operatorConsole.readAPITokenSecretKey "path" "readapi-token"))
-  "advancedMounts" (dict "console" (dict "console" (list (dict "path" "/etc/courier/console/readapi-token" "subPath" "readapi-token" "readOnly" true))))) }}
+  "advancedMounts" (dict "console" (dict "console" (list (dict "path" $readAPITokenPath "subPath" "readapi-token" "readOnly" true))))) }}
 {{- end }}
 {{- if $consoleContributeStatusValues.tokenSecret }}
 {{- $_ := set $persistence "console-contribute-status-token" (dict
@@ -1123,23 +1114,31 @@ Secure-cookie setting without reading defaults. */}}
 {{- end }}
 {{- /* Mirror the operator's startup coupling (resolveOwnership) at render
   time so the boundary fails at upgrade instead of CrashLoopBackOff: secure
-  mode's runs live in secure.runNamespace, and discovery materializes runs
-  in the operator namespace (the release namespace). */}}
+  mode's runs live in the run namespace the manager actually parses — an
+  explicit --run-namespace arg wins over secure.runNamespace under the flag
+  package's parsing — and discovery materializes runs in the operator
+  namespace (the release namespace). */}}
 {{- $ownershipList := $explicitOwned }}
 {{- if not $hasExplicitOwned }}{{- $ownershipList = $valueOwned }}{{- end }}
 {{- $ownershipSource := "explicit --owned-namespace args" }}
 {{- if not $hasExplicitOwned }}{{- $ownershipSource = "ownership.namespaces" }}{{- end }}
+{{- $runNamespace := $secure.runNamespace }}
+{{- $runNamespaceSource := "secure.runNamespace" }}
+{{- if $hasExplicitRunNamespace }}{{- $runNamespace = $explicitRunNamespace }}{{- $runNamespaceSource = "the explicit --run-namespace arg" }}{{- end }}
 {{- $discoveryEnabled := or $dispatch.enabled $labelSource.enabled (ne (len ($cronSchedules | default (dict))) 0) }}
+{{- if and $secure.enabled (eq $runNamespace "") }}
+{{- fail "the effective run namespace is empty: secure mode requires a non-empty --run-namespace and the manager exits at startup without one" }}
+{{- end }}
 {{- if $ownershipList }}
-{{- if and $secure.enabled (not (has $secure.runNamespace $ownershipList)) }}
-{{- fail (printf "secure.runNamespace %q must appear in %s; a secure controller never reconciles runs outside its run namespace" $secure.runNamespace $ownershipSource) }}
+{{- if and $secure.enabled (not (has $runNamespace $ownershipList)) }}
+{{- fail (printf "%s %q must appear in %s; a secure controller never reconciles runs outside its run namespace" $runNamespaceSource $runNamespace $ownershipSource) }}
 {{- end }}
 {{- if and $discoveryEnabled (not (has .Release.Namespace $ownershipList)) }}
 {{- fail (printf "discovery sources materialize CoderRuns in the release namespace %q, which %s %v do not own; deploy this release inside an owned namespace or drop the boundary" .Release.Namespace $ownershipSource $ownershipList) }}
 {{- end }}
 {{- else }}
-{{- if and $secure.enabled $discoveryEnabled (ne .Release.Namespace $secure.runNamespace) }}
-{{- fail (printf "a secure release with discovery enabled derives an ownership boundary of just secure.runNamespace %q, so it must be deployed there (release namespace %q); list ownership.namespaces explicitly to choose otherwise" $secure.runNamespace .Release.Namespace) }}
+{{- if and $secure.enabled $discoveryEnabled (ne .Release.Namespace $runNamespace) }}
+{{- fail (printf "a secure release with discovery enabled derives an ownership boundary of just the run namespace %q, so it must be deployed there (release namespace %q); list ownership.namespaces explicitly to choose otherwise" $runNamespace .Release.Namespace) }}
 {{- end }}
 {{- end }}
 {{- $_ := set $container "args" $args }}

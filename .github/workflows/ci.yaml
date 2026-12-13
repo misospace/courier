@@ -23,7 +23,7 @@ jobs:
           go-version: "1.27.5"
           cache: true
 
-      - name: Staticcheck the clean package set
+      - name: Staticcheck all packages
         run: make staticcheck
 
   static:
@@ -31,12 +31,12 @@ jobs:
     needs: staticcheck
     if: ${{ !cancelled() }}
     steps:
-      - name: Require the scoped staticcheck
+      - name: Require the staticcheck job
         env:
           STATICCHECK_RESULT: ${{ needs.staticcheck.result }}
         run: |
           if [ "$STATICCHECK_RESULT" != "success" ]; then
-            echo "the scoped staticcheck finished with: $STATICCHECK_RESULT"
+            echo "the staticcheck job finished with: $STATICCHECK_RESULT"
             exit 1
           fi
 

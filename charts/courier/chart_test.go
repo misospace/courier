@@ -170,6 +170,47 @@ func TestChartLabelSourceAcceptsOperatorCredentialSeam(t *testing.T) {
 	}
 }
 
+// TestChartLabelSourceCredentialGuardFollowsManagerParsing pins the
+// credential guard's scan semantics against the manager's flag parser: a
+// later empty occurrence wins over an earlier non-empty one, and a
+// credential behind a positional argument stays invisible to the scan.
+// Both renders fail like the startup exit the manager's parser would cause
+// instead of shipping a manifest the manager would exit on.
+func TestChartLabelSourceCredentialGuardFollowsManagerParsing(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	emptyLast, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={--leader-elect,--observer-credential-secret,forge-creds,--observer-credential-secret=}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail when a trailing empty --observer-credential-secret= resolves last, but it succeeded:\n%s", emptyLast)
+	}
+	if !strings.Contains(emptyLast, "labelSource.enabled requires a non-empty") {
+		t.Fatalf("trailing empty credential did not reach the credential guard:\n%s", emptyLast)
+	}
+
+	behindPositional, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={run-positional,--observer-credential-secret=forge-creds}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail when the credential sits behind a positional argument, but it succeeded:\n%s", behindPositional)
+	}
+	if !strings.Contains(behindPositional, "labelSource.enabled requires a non-empty") {
+		t.Fatalf("credential behind a positional argument did not reach the credential guard:\n%s", behindPositional)
+	}
+}
+
 func TestRBACResourceNamesMatchCoderunCRD(t *testing.T) {
 	crd := mustReadChartFile(t, "crd-manifests/courier.misospace.dev_coderruns.yaml")
 	generated := mustReadRepositoryFile(t, "config/rbac/role.yaml")
@@ -698,6 +739,134 @@ func TestChartRendersLiteLLMDiscovery(t *testing.T) {
 	}
 	if !strings.Contains(out, "litellm.enabled requires litellm.operatorNamespaces") {
 		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+}
+
+// TestChartTwoTokenManagerArgsWinOverValues pins #1006 on the per-lane
+// manager args: a two-token value the old hasPrefix scan could not see must
+// win over the values-derived flag instead of being overridden by it, while
+// the inline form, valueless boolean flags, and repeated flags keep
+// rendering as they do today.
+func TestChartTwoTokenManagerArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	dispatchValues := []string{
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://values-dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.queueLane=queue-x",
+		"--set", "dispatch.laneProfile=lane-y",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+	}
+
+	twoTokenArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	twoTokenArgs = append(twoTokenArgs, "--set-string", "controllers.main.containers.main.args={--dispatch-base-url,https://user-dispatch.example.test}")
+	twoToken := runHelm(t, chartDir, twoTokenArgs...)
+	if count := strings.Count(twoToken, "--dispatch-base-url"); count != 1 {
+		t.Fatalf("two-token --dispatch-base-url produced %d flags, want exactly 1:\n%s", count, twoToken)
+	}
+	if count := strings.Count(twoToken, "https://user-dispatch.example.test"); count != 1 {
+		t.Fatalf("the user's --dispatch-base-url value rendered %d times, want exactly 1:\n%s", count, twoToken)
+	}
+	if strings.Contains(twoToken, "--dispatch-base-url=https://values-dispatch.example.test") {
+		t.Fatal("the values-derived --dispatch-base-url rode behind the user's explicit two-token arg")
+	}
+
+	repeatedArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	repeatedArgs = append(repeatedArgs, "--set-string", "controllers.main.containers.main.args={--dispatch-base-url,https://a.example,--dispatch-base-url,https://b.example}")
+	repeated := runHelm(t, chartDir, repeatedArgs...)
+	if count := strings.Count(repeated, "--dispatch-base-url"); count != 2 {
+		t.Fatalf("repeated --dispatch-base-url produced %d flags, want the user's two:\n%s", count, repeated)
+	}
+	if strings.Contains(repeated, "--dispatch-base-url=https://values-dispatch.example.test") {
+		t.Fatal("the values-derived --dispatch-base-url rode behind repeated explicit args")
+	}
+
+	bareBoolArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	bareBoolArgs = append(bareBoolArgs, "--set-string", "controllers.main.containers.main.args[0]=--dispatch-enabled")
+	bareBool := runHelm(t, chartDir, bareBoolArgs...)
+	if count := strings.Count(bareBool, "--dispatch-enabled"); count != 1 {
+		t.Fatalf("bare --dispatch-enabled produced %d mentions, want exactly the user's flag:\n%s", count, bareBool)
+	}
+}
+
+// TestChartTwoTokenSecureArgsWinOverValues pins #1006 on the credential and
+// image scans: a two-token --run-namespace wins over the values-derived
+// flag, and the label-source credential guard sees a two-token
+// --observer-credential-secret exactly as it sees the inline form.
+func TestChartTwoTokenSecureArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out := runHelm(t, chartDir, secureRenderArgs(
+		"--set-string", "controllers.main.containers.main.args={--run-namespace,user-runs-explicit}",
+	)...)
+	if count := strings.Count(out, "--run-namespace"); count != 1 {
+		t.Fatalf("two-token --run-namespace produced %d flags, want exactly 1:\n%s", count, out)
+	}
+	if count := strings.Count(out, "user-runs-explicit"); count != 1 {
+		t.Fatalf("the user's --run-namespace value rendered %d times, want exactly 1:\n%s", count, out)
+	}
+	if strings.Contains(out, "--run-namespace=courier-runs") {
+		t.Fatal("the values-derived --run-namespace rode behind the user's explicit two-token arg")
+	}
+
+	seam := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={--leader-elect,--observer-credential-secret,forge-creds}",
+	)
+	if count := strings.Count(seam, "--observer-credential-secret"); count != 1 {
+		t.Fatalf("two-token --observer-credential-secret produced %d mentions, want exactly 1:\n%s", count, seam)
+	}
+}
+
+// TestChartTwoTokenServiceArgsWinOverValues pins #1006 on the service
+// blocks: a two-token --evidence-intake-bind or --operator-api-bind wins
+// over the values-derived flag instead of being overridden by it.
+func TestChartTwoTokenServiceArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	evidence := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "evidence.enabled=true",
+		"--set", "evidence.keySecret=evidence-key",
+		"--set-string", "controllers.main.containers.main.args={--evidence-intake-bind,:9091}",
+	)
+	if count := strings.Count(evidence, "--evidence-intake-bind"); count != 1 {
+		t.Fatalf("two-token --evidence-intake-bind produced %d flags, want exactly 1:\n%s", count, evidence)
+	}
+	if strings.Contains(evidence, "--evidence-intake-bind=:8082") {
+		t.Fatal("the values-derived --evidence-intake-bind rode behind the user's explicit two-token arg")
+	}
+
+	operatorAPI := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "operatorAPI.enabled=true",
+		"--set", "operatorAPI.keySecret=action-token",
+		"--set-string", "controllers.main.containers.main.args={--operator-api-bind,:9095}",
+	)
+	if count := strings.Count(operatorAPI, "--operator-api-bind"); count != 1 {
+		t.Fatalf("two-token --operator-api-bind produced %d flags, want exactly 1:\n%s", count, operatorAPI)
+	}
+	if strings.Contains(operatorAPI, "--operator-api-bind=:8085") {
+		t.Fatal("the values-derived --operator-api-bind rode behind the user's explicit two-token arg")
 	}
 }
 
@@ -3145,6 +3314,44 @@ func TestChartRejectsOwnershipBoundaryThatStrandsRuns(t *testing.T) {
 		t.Fatalf("expected secure discovery outside secure.runNamespace to fail, err = %v:\n%s", err, out)
 	}
 
+	// An explicit --run-namespace arg is the run namespace the manager
+	// parses, inline or two-token, and the boundary must carry it.
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args[0]=--run-namespace=elsewhere",
+			"--set-string", "controllers.main.containers.main.args[1]=--owned-namespace=courier-runs")...)
+	if err == nil || !strings.Contains(out, "the explicit --run-namespace arg \"elsewhere\" must appear in explicit --owned-namespace args") {
+		t.Fatalf("expected an inline run namespace outside the boundary to fail, err = %v:\n%s", err, out)
+	}
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args={--run-namespace,elsewhere,--owned-namespace,courier-runs}")...)
+	if err == nil || !strings.Contains(out, "must appear in explicit --owned-namespace args") {
+		t.Fatalf("expected a two-token run namespace outside the boundary to fail, err = %v:\n%s", err, out)
+	}
+
+	// A boundary that carries the user's run namespace renders: the
+	// values-derived secure.runNamespace neither misfires the check nor
+	// rides behind the explicit arg.
+	alignedRun := runHelm(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args={--run-namespace,elsewhere,--owned-namespace,elsewhere}")...)
+	if count := strings.Count(alignedRun, "--run-namespace"); count != 1 {
+		t.Fatalf("aligned explicit run namespace produced %d run-namespace flags, want exactly 1:\n%s", count, alignedRun)
+	}
+	if strings.Contains(alignedRun, "--run-namespace=courier-runs") {
+		t.Fatal("the values-derived --run-namespace rode behind the aligned explicit arg")
+	}
+
+	// An explicit empty value leaves the manager without a run namespace,
+	// so the render fails instead of CrashLoopBackOff.
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args[0]=--run-namespace=")...)
+	if err == nil || !strings.Contains(out, "effective run namespace is empty") {
+		t.Fatalf("expected an explicit empty run namespace to fail, err = %v:\n%s", err, out)
+	}
+
 	// An owned namespace name that is not a DNS-1123 label fails at render.
 	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
 		"--set", "ownership.namespaces[0]=Bad_Name")
@@ -3898,13 +4105,14 @@ func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
 		t.Fatalf("single-dash trusted-header override dropped the raw arg or the boundary:\n%s", rawHeaderOnly)
 	}
 
-	// A single-dash session-key-file or operator-tokens-file suppresses the
-	// values-derived flag while the mode's Secret mounts stay: the binary
-	// reads the operator's paths, and the chart no longer appends a flag
-	// that would win over them.
+	// A single-dash session-key-file or operator-tokens-file at the
+	// canonical path suppresses the values-derived flag while the mode's
+	// Secret mounts stay: the chart no longer appends a flag that would win
+	// over the raw one. A non-canonical path fails the render instead; the
+	// canonical-path guard test owns that case.
 	customFiles := runHelm(t, chartDir, operatorConsoleRenderArgs(
-		"--set-string", "controllers.console.containers.console.args[0]=-session-key-file=/custom/session-key",
-		"--set-string", "controllers.console.containers.console.args[1]=-operator-tokens-file=/custom/tokens",
+		"--set-string", "controllers.console.containers.console.args[0]=-session-key-file=/etc/courier/console/session-key",
+		"--set-string", "controllers.console.containers.console.args[1]=-operator-tokens-file=/etc/courier/console/tokens",
 	)...)
 	customDeployment := findDocument(t, customFiles, "kind: Deployment", "name: courier-console")
 	for _, unwanted := range []string{
@@ -3916,8 +4124,8 @@ func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"-session-key-file=/custom/session-key",
-		"-operator-tokens-file=/custom/tokens",
+		"-session-key-file=/etc/courier/console/session-key",
+		"-operator-tokens-file=/etc/courier/console/tokens",
 		"secretName: courier-console-session",
 	} {
 		if !strings.Contains(customDeployment, want) {
@@ -3941,17 +4149,17 @@ func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
 		t.Fatalf("single-dash URL overrides are missing from the console args:\n%s", urlsDeployment)
 	}
 
-	// A single-dash readapi token file suppresses the values-derived flag
-	// the readAPITokenSecret injection would have added.
+	// A single-dash readapi token file at the canonical path suppresses the
+	// values-derived flag the readAPITokenSecret injection would have added.
 	readAPI := runHelm(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
-		"--set-string", "controllers.console.containers.console.args[0]=-readapi-token-file=/custom/readapi-token",
+		"--set-string", "controllers.console.containers.console.args[0]=-readapi-token-file=/etc/courier/console/readapi-token",
 	)...)
 	readAPIDeployment := findDocument(t, readAPI, "kind: Deployment", "name: courier-console")
 	if strings.Contains(readAPIDeployment, "--readapi-token-file=/etc/courier/console/readapi-token") {
 		t.Fatalf("single-dash readapi token file did not suppress the values-derived flag:\n%s", readAPIDeployment)
 	}
-	if !strings.Contains(readAPIDeployment, "-readapi-token-file=/custom/readapi-token") {
+	if !strings.Contains(readAPIDeployment, "-readapi-token-file=/etc/courier/console/readapi-token") {
 		t.Fatalf("single-dash readapi token file is missing from the console args:\n%s", readAPIDeployment)
 	}
 
@@ -3978,6 +4186,243 @@ func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
 		if strings.Contains(cookieSet, "--bind=:8084") {
 			t.Fatalf("bare boolean %q swallowed the next flag:\n%s", cookieArg, cookieSet)
 		}
+	}
+}
+
+// TestChartOperatorConsoleCredentialFileCanonicalPath covers the
+// render-time guard on raw credential-file args: the chart mounts the
+// session key and operator tokens Secrets at exactly one path each, so a
+// raw --session-key-file or --operator-tokens-file arg naming any other
+// path fails the render with the canonical path named, in both Go flag
+// spellings and in the split-value spelling, while the canonical path
+// renders and suppresses the values-derived flag.
+func TestChartOperatorConsoleCredentialFileCanonicalPath(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	for _, spelling := range []string{"-", "--"} {
+		out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"session-key-file=/custom/session-key",
+		)...)
+		if err == nil || !strings.Contains(out, "/etc/courier/console/session-key") {
+			t.Fatalf("raw %ssession-key-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"operator-tokens-file=/custom/tokens",
+		)...)
+		if err == nil || !strings.Contains(out, "/etc/courier/console/tokens") {
+			t.Fatalf("raw %soperator-tokens-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+	}
+
+	// The split-value spelling resolves the same way: the bare flag
+	// consumes the next argument whatever it looks like, and the parsed
+	// path fails the guard.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--session-key-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/custom/session-key",
+	)...)
+	if err == nil || !strings.Contains(out, "/etc/courier/console/session-key") {
+		t.Fatalf("split-value raw --session-key-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// An empty value names no path either: the flag parses, points the
+	// binary at nothing, and the guard names the canonical path.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--session-key-file=",
+	)...)
+	if err == nil || !strings.Contains(out, "/etc/courier/console/session-key") {
+		t.Fatalf("empty raw --session-key-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// The canonical path renders: the raw args stay, the values-derived
+	// duplicate is suppressed (exactly one occurrence of each flag), and
+	// the token-mode Secret mounts stay.
+	canonical := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--session-key-file=/etc/courier/console/session-key",
+		"--set-string", "controllers.console.containers.console.args[1]=--operator-tokens-file=/etc/courier/console/tokens",
+	)...)
+	deployment := findDocument(t, canonical, "kind: Deployment", "name: courier-console")
+	for _, want := range []string{
+		"--session-key-file=/etc/courier/console/session-key",
+		"--operator-tokens-file=/etc/courier/console/tokens",
+		"secretName: courier-console-session",
+		"secretName: courier-console-tokens",
+	} {
+		if !strings.Contains(deployment, want) {
+			t.Fatalf("canonical raw credential files did not render %q:\n%s", want, deployment)
+		}
+	}
+	for _, flag := range []string{"--session-key-file=", "--operator-tokens-file="} {
+		if n := strings.Count(deployment, flag); n != 1 {
+			t.Fatalf("canonical raw credential file rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate):\n%s", n, flag, deployment)
+		}
+	}
+}
+
+// TestChartOperatorConsoleTokenFileCanonicalPath covers the render-time
+// guard on raw token-file args: the chart mounts the contribution token and
+// the read API token Secrets at exactly one path each, so a raw
+// --contribute-token-file or --readapi-token-file arg naming any other path
+// fails the render with the canonical path named, in both Go flag spellings
+// and in the split-value spelling, while the canonical path renders and
+// suppresses the values-derived flag.
+func TestChartOperatorConsoleTokenFileCanonicalPath(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	contributeValues := []string{
+		"--set", "operatorConsole.contribute.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+	}
+	readAPIValues := []string{
+		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
+	}
+
+	for _, spelling := range []string{"-", "--"} {
+		out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, contributeValues...),
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"contribute-token-file=/custom/contribute-token")...)...)
+		if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/contribute-token") {
+			t.Fatalf("raw %scontribute-token-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"readapi-token-file=/custom/readapi-token")...)...)
+		if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+			t.Fatalf("raw %sreadapi-token-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+	}
+
+	// The split-value spelling resolves the same way: the bare flag
+	// consumes the next argument whatever it looks like, and the parsed
+	// path fails the guard.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, contributeValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/custom/contribute-token")...)...)
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/contribute-token") {
+		t.Fatalf("split-value raw --contribute-token-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/custom/readapi-token")...)...)
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+		t.Fatalf("split-value raw --readapi-token-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// The canonical paths render: the raw args stay, the values-derived
+	// duplicates are suppressed (exactly one occurrence of each flag), and
+	// the Secret mounts stay.
+	canonicalContribute := runHelm(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, contributeValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file=/etc/courier/console/contribute-token")...)...)
+	contributeDeployment := findDocument(t, canonicalContribute, "kind: Deployment", "name: courier-console")
+	for _, want := range []string{
+		"--contribute-token-file=/etc/courier/console/contribute-token",
+		"mountPath: /etc/courier/console/contribute-token",
+	} {
+		if !strings.Contains(contributeDeployment, want) {
+			t.Fatalf("canonical raw contribute token file did not render %q:\n%s", want, contributeDeployment)
+		}
+	}
+	if n := strings.Count(contributeDeployment, "--contribute-token-file="); n != 1 {
+		t.Fatalf("canonical raw contribute token file rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate):\n%s", n, "--contribute-token-file=", contributeDeployment)
+	}
+
+	canonicalReadAPI := runHelm(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file=/etc/courier/console/readapi-token")...)...)
+	readAPIDeployment := findDocument(t, canonicalReadAPI, "kind: Deployment", "name: courier-console")
+	for _, want := range []string{
+		"--readapi-token-file=/etc/courier/console/readapi-token",
+		"mountPath: /etc/courier/console/readapi-token",
+	} {
+		if !strings.Contains(readAPIDeployment, want) {
+			t.Fatalf("canonical raw read API token file did not render %q:\n%s", want, readAPIDeployment)
+		}
+	}
+	if n := strings.Count(readAPIDeployment, "--readapi-token-file="); n != 1 {
+		t.Fatalf("canonical raw read API token file rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate):\n%s", n, "--readapi-token-file=", readAPIDeployment)
+	}
+
+	// An empty value names no path: the flag parses, points the binary at
+	// nothing, and the guard names the canonical path.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file=",
+	)...)...)
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+		t.Fatalf("empty raw --readapi-token-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// The canonical path is the chart's mount path, so a raw token-file arg
+	// also needs the Secret the chart mounts it from: without it the binary
+	// reads a file the chart never mounted and exits at startup.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contribute.url=http://courier-contribute-api",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file=/etc/courier/console/contribute-token",
+	)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.contribute.tokenSecret must be set with a raw --contribute-token-file arg") {
+		t.Fatalf("canonical raw contribute token file without tokenSecret render error = %v, want the mount-availability guard:\n%s", err, out)
+	}
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file=/etc/courier/console/readapi-token",
+	)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.readAPITokenSecret must be set with a raw --readapi-token-file arg") {
+		t.Fatalf("canonical raw read API token file without readAPITokenSecret render error = %v, want the mount-availability guard:\n%s", err, out)
+	}
+}
+
+// TestChartOperatorConsoleRawArgParseBoundary covers the render-time guard
+// on parse boundaries in a values-enabled console's raw args: Go stops flag
+// parsing at a positional argument or --, so every values-derived flag the
+// chart appends lands behind where courier-console stops parsing, and the
+// render fails instead of shipping a console that starts on its own
+// defaults. A bare value-taking flag consumes its next argument whatever
+// it looks like, so a split value is not a boundary.
+func TestChartOperatorConsoleRawArgParseBoundary(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	for _, boundary := range []string{"positional", "--", "-"} {
+		out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+boundary,
+		)...)
+		if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+			t.Fatalf("console raw args ending at %q render error = %v, want the boundary guard:\n%s", boundary, err, out)
+		}
+	}
+
+	// The boundary fails the render wherever it sits: flags parsed before
+	// it do not make the flags appended after it reachable.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--cookie-secure=false",
+		"--set-string", "controllers.console.containers.console.args[1]=positional",
+	)...)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("console boundary after a parsed flag render error = %v, want the boundary guard:\n%s", err, out)
+	}
+
+	// A bare value-taking flag consumes the next argument, so --bind's
+	// value is not a boundary: the console parses the whole list and the
+	// render succeeds with the values-derived flags appended after it.
+	splitValue := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--bind",
+		"--set-string", "controllers.console.containers.console.args[1]=:9999",
+	)...)
+	splitDeployment := findDocument(t, splitValue, "kind: Deployment", "name: courier-console")
+	if !strings.Contains(splitDeployment, "- --bind") || !strings.Contains(splitDeployment, "- :9999") || !strings.Contains(splitDeployment, "--auth-mode=token") {
+		t.Fatalf("console split-value arg is not a boundary:\n%s", splitDeployment)
 	}
 }
 
@@ -4867,16 +5312,19 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	}
 
 	// The console's own boolean flag consumes nothing, so a positional
-	// argument behind --cookie-secure is a boundary the console binary
-	// honors: the status URL behind it is one the console never parses. The
-	// render succeeding is the proof — a parsed URL would fail the pair
-	// guard here (no tokenSecret) and then the read-surface guard. The raw
-	// args stay in the container untouched.
-	runHelm(t, chartDir, operatorConsoleRenderArgs(
+	// argument behind --cookie-secure is Go's parse boundary: the status
+	// URL behind it is one the console never parses, and every
+	// values-derived flag the chart appends lands behind the same boundary,
+	// so the render fails naming the boundary instead of starting a console
+	// on its own defaults.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set-string", "controllers.console.containers.console.args[0]=--cookie-secure",
 		"--set-string", "controllers.console.containers.console.args[1]=positional",
 		"--set-string", "controllers.console.containers.console.args[2]=--contribute-status-url=http://operator-override",
 	)...)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("console positional behind --cookie-secure render error = %v, want the boundary guard:\n%s", err, out)
+	}
 
 	// The boolean flag on its own still leaves the following flag parsed:
 	// the status URL right after --cookie-secure is effective and its
@@ -4936,14 +5384,15 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 
 	// The console's own scan stops at the same boundary: a raw status URL
 	// behind a positional argument is one the console binary never parses,
-	// so it triggers neither the pair guard nor the read-surface guard and
-	// the render succeeds with status reads unconfigured.
-	boundaryInertURL := runHelm(t, chartDir, operatorConsoleRenderArgs(
+	// and the values-derived flags the chart appends land behind it too, so
+	// the render fails naming the boundary instead of shipping a console
+	// that starts on its own defaults with status reads unconfigured.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set-string", "controllers.console.containers.console.args[0]=positional",
 		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-url=http://operator-override",
 	)...)
-	if !strings.Contains(boundaryInertURL, "name: courier-console") {
-		t.Fatalf("console behind a positional raw arg did not render:\n%s", boundaryInertURL)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("console positional before an inert status URL render error = %v, want the boundary guard:\n%s", err, out)
 	}
 
 	// The same boundary shields the values-derived flags, which ride after
@@ -4984,17 +5433,21 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("raw URL with boundary-hidden injected token-file render error = %v, want the token-file reachability guard:\n%s", err, out)
 	}
 
-	// Flags the raw scan resolves before any boundary need no injected flag,
-	// so the guard stays out and the render survives.
-	rawPairBeforeBoundary := runHelm(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
+	// Flags the raw scan resolves before a boundary need no injected flag,
+	// but the boundary still strands every other values-derived flag the
+	// enabled console appends — mode, credential files, bind, and cookie
+	// posture — behind where Go stops parsing: the console would start on
+	// its own defaults and exit reading credential files it never parses,
+	// so the render fails naming the boundary.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
 		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
 		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
 		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
 		"--set-string", "controllers.console.containers.console.args[2]=positional",
 	)...)...)
-	if !strings.Contains(rawPairBeforeBoundary, "--contribute-status-url=http://operator-override") {
-		t.Fatalf("raw status pair before a boundary did not render:\n%s", rawPairBeforeBoundary)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("raw status pair before a boundary render error = %v, want the boundary guard:\n%s", err, out)
 	}
 
 	// One Secret entry for both jobs makes validateContributeReadFlags exit
@@ -5358,17 +5811,33 @@ func TestChartOperatorConsoleReadAPIToken(t *testing.T) {
 	}
 
 	// A raw --readapi-token-file override wins over the default injection:
-	// the flag is never appended when one is already present. (The Secret
-	// volume itself stays mounted — it is driven by the value, not the args.)
+	// the flag is never appended when one is already present. It must name
+	// the canonical mount path, the only path the chart mounts the Secret
+	// at. (The Secret volume itself stays mounted — it is driven by the
+	// value, not the args.)
 	overridden := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
+		"--set", "controllers.console.containers.console.args[0]=--readapi-token-file=/etc/courier/console/readapi-token",
+	)...)
+	if !strings.Contains(overridden, "--readapi-token-file=/etc/courier/console/readapi-token") {
+		t.Fatal("raw --readapi-token-file override is missing from the render")
+	}
+	overriddenDeployment := findDocument(t, overridden, "kind: Deployment", "name: courier-console")
+	if n := strings.Count(overriddenDeployment, "--readapi-token-file="); n != 1 {
+		t.Fatalf("raw --readapi-token-file override rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate)", n, "--readapi-token-file=")
+	}
+	if !strings.Contains(overriddenDeployment, "mountPath: /etc/courier/console/readapi-token") {
+		t.Fatal("raw --readapi-token-file override dropped the read API token mount")
+	}
+
+	// A raw path the chart never mounts fails the render with the canonical
+	// path named.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
 		"--set", "controllers.console.containers.console.args[0]=--readapi-token-file=/custom/path",
 	)...)
-	if !strings.Contains(overridden, "--readapi-token-file=/custom/path") {
-		t.Fatal("raw --readapi-token-file override is missing from the render")
-	}
-	if strings.Contains(overridden, "--readapi-token-file=/etc/courier/console/readapi-token") {
-		t.Fatal("default --readapi-token-file was injected despite a raw override")
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+		t.Fatalf("raw --readapi-token-file=/custom/path render error = %v, want the canonical-path guard:\n%s", err, out)
 	}
 }
 

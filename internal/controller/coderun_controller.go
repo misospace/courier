@@ -626,7 +626,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			// start from the base delay again rather than inherit this
 			// failure's place in the schedule.
 			r.clearPreflightBackoffAfterLaunch(ctx, &run)
-			if result.Requeue || result.RequeueAfter > 0 {
+			if result.RequeueAfter > 0 {
 				// Provisioning is in flight; the run stays Claimed and the
 				// next reconcile resumes it.
 				return result, nil
@@ -970,7 +970,7 @@ func (r *CoderRunReconciler) resumeClaimed(ctx context.Context, run *courierv1al
 		// The launch succeeded, so the gate the previous failure recorded is
 		// spent: a later failure must start from the base delay again.
 		r.clearPreflightBackoffAfterLaunch(ctx, run)
-		if result.Requeue || result.RequeueAfter > 0 {
+		if result.RequeueAfter > 0 {
 			return result, nil
 		}
 	} else if err := r.Launch(ctx, run); err != nil {
@@ -1647,7 +1647,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 				return ctrl.Result{}, err
 			}
 			r.emitPhaseTransition(run, courierv1alpha1.PhaseVerifying, map[string]any{"exit_code": exitCode})
-			return ctrl.Result{Requeue: true}, nil
+			return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 		}
 		// An external-dependency block carries the coordinator's bounded
 		// reason into the source report, exactly like a declared question.
@@ -1729,6 +1729,10 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 					intent.diagnostic.ProviderResetAt = reset
 				}
 			}
+			// A decision or external-blocker ending may carry the executor's
+			// bounded notice-delivery receipt (#942). Copy it beside the cause;
+			// it never alters the phase, result, or category computed above.
+			intent.diagnostic.Notice = coordinatorHandoffNotice(pod)
 		}
 		result, err := r.transitionTerminal(ctx, run, phase, "", intent, terminationSummary)
 		if err == nil && noChangeHold {
@@ -1752,7 +1756,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 	// heartbeat's state — legacy pods never write one. The backstop covers
 	// both a missing coordinator and one the cache can only see as an
 	// unobservable dead object.
-	if result.RequeueAfter > 0 || result.Requeue {
+	if result.RequeueAfter > 0 {
 		return result, nil
 	}
 	if coordinator := coordinatorPodOf(pods.Items, run); coordinator == nil || coordinatorPodUnrecoverable(coordinator) {
@@ -2216,6 +2220,9 @@ func pendingLifecycleIntent(run *courierv1alpha1.CoderRun) terminalLifecycleInte
 		skipPRFixQueueMark: cond.Reason == lifecycleReportPendingBlockedReportParksPRFixReason,
 		ciFailure:          cond.Reason == lifecycleReportPendingExternalVerificationFailureReason,
 		error:              cond.Message,
+		// The durable diagnostic rides the report intent, so a retried
+		// report reproduces the same disposition and diagnostic.
+		diagnostic: run.Status.TerminalDiagnostic,
 	}
 }
 
@@ -2286,7 +2293,7 @@ func (r *CoderRunReconciler) publishTerminalLifecycle(ctx context.Context, run *
 }
 
 func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem, phase courierv1alpha1.Phase, intent terminalLifecycleIntent) error {
-	state := stateForTerminalPhase(phase, run.Spec.Mode, intent)
+	state := stateForTerminalPhase(phase)
 	legacyNoChange := phase == courierv1alpha1.PhaseAwaitingReview && run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR && !intent.alreadyAddressed
 	if legacyNoChange {
 		state = source.StateInProgress
@@ -2335,10 +2342,9 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 
 // stateForTerminalPhase is the source state published for a terminal phase.
 // Only phases reached through transitionTerminal carry a state; everything else
-// publishes none.
-func stateForTerminalPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode, intent terminalLifecycleIntent) source.State {
-	// Only a fix-pr external-check failure is retryable by its source. Other
-	// terminal failures are parked for human attention rather than left active.
+// publishes none. A human decision parks the item for a human; an operational
+// ending leaves it active and re-offerable under the source's own policy.
+func stateForTerminalPhase(phase courierv1alpha1.Phase) source.State {
 	switch phase {
 	case courierv1alpha1.PhaseAwaitingReview:
 		return source.StateInReview
@@ -2350,14 +2356,12 @@ func stateForTerminalPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.
 	case courierv1alpha1.PhaseNeedsHuman:
 		return source.StateNeedsHuman
 	case courierv1alpha1.PhaseFailed:
-		if (runMode == courierv1alpha1.ModeFixPR && intent.ciFailure) || runMode == courierv1alpha1.ModeRebase {
-			// A rebase Failed ending is writer contention or a mechanical
-			// verdict, retryable under the source's attempt cap — never a
-			// human park (#715). A rebase semantic conflict parks NeedsHuman
-			// instead, through the NeedsHuman case below.
-			return source.StateInProgress
-		}
-		return source.StateNeedsHuman
+		// Every Failed ending is operational: an external verification
+		// failure, a rebase attempt failure (#715), or a coordinator
+		// failure. The item stays active and re-offerable, and the source's
+		// own attempt policy governs it. A rebase semantic conflict parks
+		// NeedsHuman instead, through the NeedsHuman case below.
+		return source.StateInProgress
 	default:
 		return ""
 	}
@@ -2698,10 +2702,14 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 			lifecycle.Result = source.ResultFailed
 			lifecycle.Error = rebaseAttemptFailedReason
 		} else {
-			// Coordinator failures are not an external CI attempt. Park the
-			// source for human attention rather than triggering queue retries.
-			lifecycle.Result = source.ResultBlocked
-			lifecycle.Error = "coordinator failed"
+			// A coordinator failure is an operational ending, never a
+			// decision: it settles as the source-neutral failed result
+			// (Dispatch's "failed" outcome) and leaves the item active, so
+			// the source's own attempt policy governs the re-offer. The
+			// bounded diagnostic category and reason ride the report so the
+			// source can tell this ending apart from a genuine NeedsHuman.
+			lifecycle.Result = source.ResultFailed
+			lifecycle.Error = operationalFailureSummary(intent.diagnostic)
 		}
 	case courierv1alpha1.PhaseHandedOff:
 		lifecycle.Result = source.ResultHandedOff
@@ -2713,6 +2721,19 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 			lifecycle.Error = "run requires human intervention"
 		}
 		lifecycle.BlockedReportParksPRFix = intent.skipPRFixQueueMark
+		// The rebase semantic-conflict refusal rides the blocked report as
+		// bounded evidence for the source's episode transfer (#1077); the
+		// slice is copied so the lifecycle never aliases the durable status.
+		if intent.diagnostic != nil && intent.diagnostic.RebaseRefusal != nil {
+			refusal := intent.diagnostic.RebaseRefusal
+			lifecycle.RebaseRefusal = &source.RebaseRefusal{
+				Kind:               refusal.Kind,
+				ConflictingFiles:   slices.Clone(refusal.ConflictingFiles),
+				Explanation:        refusal.Explanation,
+				BaseRef:            refusal.BaseRef,
+				ExpectedRemoteHead: refusal.ExpectedRemoteHead,
+			}
+		}
 	case courierv1alpha1.PhaseBlockedExternal:
 		lifecycle.Result = source.ResultBlockedExternal
 		lifecycle.Error = intent.error
@@ -3112,11 +3133,19 @@ type terminationMessage struct {
 	Category        string                                   `json:"category,omitempty"`
 	Summary         *courierv1alpha1.RunTelemetry            `json:"summary"`
 	WorkspaceSafety *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspace_safety,omitempty"`
+	// RebaseRefusal is the executor's bounded structured refusal evidence for
+	// a rebase semantic conflict (#1077); absent on every other ending.
+	RebaseRefusal *courierv1alpha1.RebaseRefusalEvidence `json:"rebase_refusal,omitempty"`
 	// ProviderResetAfterSeconds is the producer-bounded (#866) quota-reset
 	// hint on a capacity_exhausted ending: seconds from the validated handoff
 	// until the exhausted allowance may return. Absent on every other ending,
 	// where it carries no meaning.
 	ProviderResetAfterSeconds int64 `json:"provider_reset_after_seconds,omitempty"`
+	// Notice is the executor's bounded receipt for delivering the human-attention
+	// notice on a needs-decision or external-blocker ending, carried apart from
+	// the work outcome (#942). It is copied onto the terminal diagnostic only
+	// after validation, and never read to decide the phase or result.
+	Notice *courierv1alpha1.NoticeDelivery `json:"notice,omitempty"`
 }
 
 func boundedWorkspaceSafety(in *courierv1alpha1.WorkspaceSafetyEvidence) *courierv1alpha1.WorkspaceSafetyEvidence {
@@ -3130,6 +3159,91 @@ func boundedWorkspaceSafety(in *courierv1alpha1.WorkspaceSafetyEvidence) *courie
 		return value
 	}
 	return &courierv1alpha1.WorkspaceSafetyEvidence{State: in.State, Branch: bound(in.Branch, 256), Head: bound(in.Head, 128), RemoteHead: bound(in.RemoteHead, 128)}
+}
+
+// boundedNoticeDelivery validates the notice receipt a validated handoff carried
+// (#942). Only a known delivery state survives; an unknown state or an
+// over-long identifier is dropped rather than persisted, so a malformed or
+// inflated handoff can never reach the durable status or the read model. The
+// receipt never changes the phase, result, or category — it is copied beside
+// them.
+func boundedNoticeDelivery(in *courierv1alpha1.NoticeDelivery) *courierv1alpha1.NoticeDelivery {
+	if in == nil {
+		return nil
+	}
+	switch in.State {
+	case courierv1alpha1.NoticeDeliveryNotAttempted,
+		courierv1alpha1.NoticeDeliveryPosted,
+		courierv1alpha1.NoticeDeliveryFailed,
+		courierv1alpha1.NoticeDeliveryUnknown:
+	default:
+		return nil
+	}
+	bound := func(value string, max int) string {
+		if len(value) > max {
+			return ""
+		}
+		return value
+	}
+	return &courierv1alpha1.NoticeDelivery{
+		State:     in.State,
+		NoticeID:  bound(in.NoticeID, 128),
+		CommentID: bound(in.CommentID, 128),
+	}
+}
+
+// boundedRebaseRefusal re-bounds the executor's refusal evidence before it
+// reaches the durable status (#1077): the executor already bounded it, but a
+// handoff this operator did not produce must never write an oversized or
+// control-character-bearing value onto the run.
+func boundedRebaseRefusal(in *courierv1alpha1.RebaseRefusalEvidence) *courierv1alpha1.RebaseRefusalEvidence {
+	if in == nil || strings.TrimSpace(in.Kind) == "" {
+		return nil
+	}
+	kind := strings.TrimSpace(in.Kind)
+	if utf8.RuneCountInString(kind) > 64 {
+		kind = string([]rune(kind)[:64])
+	}
+	files := make([]string, 0, len(in.ConflictingFiles))
+	for _, file := range in.ConflictingFiles {
+		file = strings.TrimSpace(file)
+		if file == "" || utf8.RuneCountInString(file) > 200 || hasControlChar(file) {
+			continue
+		}
+		files = append(files, file)
+		if len(files) == 20 {
+			break
+		}
+	}
+	explanation := terminalDiagnosticRedactor.Redact(strings.TrimSpace(in.Explanation))
+	if utf8.RuneCountInString(explanation) > 1000 {
+		explanation = string([]rune(explanation)[:1000])
+	}
+	baseRef := strings.TrimSpace(in.BaseRef)
+	if utf8.RuneCountInString(baseRef) > 200 {
+		baseRef = string([]rune(baseRef)[:200])
+	}
+	remoteHead := strings.TrimSpace(in.ExpectedRemoteHead)
+	if utf8.RuneCountInString(remoteHead) > 100 {
+		remoteHead = string([]rune(remoteHead)[:100])
+	}
+	return &courierv1alpha1.RebaseRefusalEvidence{
+		Kind:               kind,
+		ConflictingFiles:   files,
+		Explanation:        explanation,
+		BaseRef:            baseRef,
+		ExpectedRemoteHead: remoteHead,
+	}
+}
+
+// hasControlChar reports whether text carries a C0 control character or DEL.
+func hasControlChar(text string) bool {
+	for _, r := range text {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func validTerminationPhaseResult(exitCode int32, phase, result string) bool {
@@ -3226,6 +3340,18 @@ func providerResetDeadline(now time.Time, pod *corev1.Pod) (*metav1.Time, bool) 
 		return nil, false
 	}
 	return &metav1.Time{Time: now.UTC().Add(time.Duration(seconds) * time.Second)}, true
+}
+
+// coordinatorHandoffNotice reads the notice-delivery receipt a validated
+// termination handoff carried and returns it bounded and validated (#942). An
+// absent or invalid receipt yields nil; the read is advisory and never decides
+// the run's phase, result, or category.
+func coordinatorHandoffNotice(pod *corev1.Pod) *courierv1alpha1.NoticeDelivery {
+	message, valid := parseCoordinatorTermination(pod)
+	if !valid {
+		return nil
+	}
+	return boundedNoticeDelivery(message.Notice)
 }
 
 func coordinatorTermination(pod *corev1.Pod) (int32, string, string, *courierv1alpha1.RunTelemetry, bool) {
