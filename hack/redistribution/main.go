@@ -298,13 +298,15 @@ func run(args []string, stdout, stderr io.Writer, extractor imageExtractor) int 
 	}
 
 	report := spdxReport{}
+	var sbomDocument *spdxDocument
+	var modulePath string
 	if *sbomPath != "" {
 		document, err := loadSPDX(*sbomPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 2
 		}
-		modulePath, err := ownModulePath()
+		modulePath, err = ownModulePath()
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 2
@@ -312,6 +314,13 @@ func run(args []string, stdout, stderr io.Writer, extractor imageExtractor) int 
 		sbomViolations, sbomReport := checkSBOM(*target, entries, document, modulePath)
 		violations = append(violations, sbomViolations...)
 		report = sbomReport
+		sbomDocument = &document
+	}
+
+	if obligations := countArchiveObligations(entries); obligations > 0 && *manifestPath == "" {
+		violations = append(violations, violationLine(*target, "manifest",
+			fmt.Sprintf("the contract carries %d third-party-source-archive %s without an exception and the gate ran without --manifest", obligations, obligationNoun(obligations)),
+			"run the gate with --manifest pointing at the third-party source manifest"))
 	}
 
 	if *manifestPath != "" {
@@ -320,7 +329,11 @@ func run(args []string, stdout, stderr io.Writer, extractor imageExtractor) int 
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 2
 		}
-		violations = append(violations, checkManifest(*target, entries, manifest)...)
+		var packages []spdxPackage
+		if sbomDocument != nil {
+			packages = sbomDocument.Packages
+		}
+		violations = append(violations, checkManifest(*target, entries, manifest, packages, modulePath)...)
 	}
 
 	exceptions := openExceptions(entries)
@@ -768,18 +781,21 @@ func checkSBOM(target string, entries []contractEntry, document spdxDocument, mo
 				"update the pinned version in config/redistribution/requirements.json, or record an exception with the tracking issue"))
 			continue
 		}
-		if class != licenseCopyleft {
-			continue
-		}
 		if covering == nil {
 			covering = scopeCoverage(entries, scopeForPackage(pkg))
 		}
 		switch {
 		case covering == nil:
-			violations = append(violations, violationLine(target, pkg.Name,
-				fmt.Sprintf("%s is licensed %s and no contract entry covers it", describePackage(pkg), license),
-				"add an entry to config/redistribution/requirements.json with the source delivery, or record an exception with the tracking issue"))
-		case covering.Exception == nil && covering.Obligation == "notice":
+			if class == licenseCopyleft {
+				violations = append(violations, violationLine(target, pkg.Name,
+					fmt.Sprintf("%s is licensed %s and no contract entry covers it", describePackage(pkg), license),
+					"add an entry to config/redistribution/requirements.json with the source delivery, or record an exception with the tracking issue"))
+			} else {
+				violations = append(violations, violationLine(target, pkg.Name,
+					fmt.Sprintf("%s is licensed %s and no contract entry covers it", describePackage(pkg), license),
+					"add a notice entry to config/redistribution/requirements.json, or record an exception with the tracking issue"))
+			}
+		case class == licenseCopyleft && covering.Exception == nil && covering.Obligation == "notice":
 			violations = append(violations, violationLine(target, pkg.Name,
 				fmt.Sprintf("%s is licensed %s and its covering entry delivers a notice only", describePackage(pkg), license),
 				"add a corresponding-source entry for it to config/redistribution/requirements.json"))
@@ -864,28 +880,83 @@ func scopeForPurlType(purlType string) string {
 	}
 }
 
-func checkManifest(target string, entries []contractEntry, manifest sourceManifest) []string {
+func checkManifest(target string, entries []contractEntry, manifest sourceManifest, packages []spdxPackage, modulePath string) []string {
 	var violations []string
 	for _, entry := range entries {
 		if entry.Delivery != "third-party-source-archive" || entry.Exception != nil {
 			continue
 		}
 		label := entry.label()
-		covered := false
-		for _, component := range manifest.Components {
-			if !manifestCoversEntry(entry, component) {
+		if entry.Component != nil || len(packages) == 0 {
+			covered := false
+			for _, component := range manifest.Components {
+				if manifestCoversEntry(entry, component) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				violations = append(violations, violationLine(target, label,
+					fmt.Sprintf("the third-party source manifest has no entry for %s", label),
+					"add a manifest entry with pinned artifacts, see hack/package-third-party-source.py"))
+			}
+			continue
+		}
+		scope := *entry.Scope
+		for _, pkg := range packages {
+			if isOwnModule(pkg.Name, modulePath) {
 				continue
 			}
-			covered = true
-			break
-		}
-		if !covered {
-			violations = append(violations, violationLine(target, label,
-				fmt.Sprintf("the third-party source manifest has no entry for %s", label),
-				"add a manifest entry with pinned artifacts, see hack/package-third-party-source.py"))
+			class, _ := classifyLicense(pkg.LicenseConcluded, pkg.LicenseDeclared)
+			if class != licenseCopyleft || scopeForPackage(pkg) != scope {
+				continue
+			}
+			if covering, _ := componentCoverage(entries, pkg.Name, pkg.VersionInfo); covering != nil {
+				continue
+			}
+			if !manifestCoversPackage(scope, manifest, pkg) {
+				violations = append(violations, violationLine(target, label,
+					fmt.Sprintf("the third-party source manifest has no entry for %s", describePackage(pkg)),
+					"add a manifest entry with pinned artifacts, see hack/package-third-party-source.py"))
+			}
 		}
 	}
 	return violations
+}
+
+// manifestCoversPackage reports whether the manifest carries the component the
+// inventory package names: the same kind, name, and version.
+func manifestCoversPackage(scope string, manifest sourceManifest, pkg spdxPackage) bool {
+	for _, component := range manifest.Components {
+		if !scopeMatchesKind(scope, component.Kind) {
+			continue
+		}
+		if component.Name != pkg.Name {
+			continue
+		}
+		if component.Version != pkg.VersionInfo {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func countArchiveObligations(entries []contractEntry) int {
+	count := 0
+	for _, entry := range entries {
+		if entry.Delivery == "third-party-source-archive" && entry.Exception == nil {
+			count++
+		}
+	}
+	return count
+}
+
+func obligationNoun(count int) string {
+	if count == 1 {
+		return "obligation"
+	}
+	return "obligations"
 }
 
 // A component entry covers a manifest component with the same name. A scope

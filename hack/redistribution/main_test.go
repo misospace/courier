@@ -59,12 +59,12 @@ func buildPackage(name, version, license, purl string) string {
 	return fmt.Sprintf(`{"name": %q, "versionInfo": %q, "licenseConcluded": "NOASSERTION", "licenseDeclared": %q%s}`, name, version, license, refs)
 }
 
-// benignSPDX renders an inventory with one notice-only package that no
-// component entry names, so this input never adds a violation.
+// benignSPDX renders an inventory with one unclassified package, so this
+// input never adds a violation.
 func benignSPDX(t *testing.T) string {
 	t.Helper()
 	return writeFile(t, "benign.spdx.json", buildSPDX(
-		buildPackage("benign", "1.0.0", "MIT", "pkg:npm/benign@1.0.0")))
+		buildPackage("benign", "1.0.0", "NOASSERTION", "pkg:npm/benign@1.0.0")))
 }
 
 func runGate(t *testing.T, extractor imageExtractor, args ...string) (int, string, string) {
@@ -91,8 +91,14 @@ const noticeEntry = `{
   "evidence": [{"path": "/usr/share/doc/courier/third-party/go/go/LICENSE"}]
 }`
 
+const npmExceptionEntry = `{
+  "scope": "npm",
+  "obligation": "notice",
+  "exception": {"reason": "the npm set travels with the image", "tracked_by": ["https://github.com/misospace/courier/issues/994"]}
+}`
+
 func TestCompliantContractAndSPDXPass(t *testing.T) {
-	contract := writeFile(t, "requirements.json", buildContract(t, `[`+noticeEntry+`]`))
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+noticeEntry+`, `+npmExceptionEntry+`]`))
 	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
 		buildPackage("github.com/misospace/courier", "v0.0.0", "AGPL-3.0-only", "pkg:golang/github.com%2Fmisospace%2Fcourier@v0.0.0")+", "+
 			buildPackage("opencode-ai", "1.18.31", "MIT", "pkg:npm/opencode-ai@1.18.31")))
@@ -766,6 +772,60 @@ func TestMatchingPinForANoticeOnlyPackagePasses(t *testing.T) {
 	}
 }
 
+func TestNoticePackageWithoutCoverageIsAViolation(t *testing.T) {
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+noticeEntry+`]`))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libbar", "1.0.0", "MIT", "pkg:npm/libbar@1.0.0")))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom)
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 1 {
+		t.Fatalf("violations = %v, want exactly one", lines)
+	}
+	for _, want := range []string{"component=libbar", "MIT", "no contract entry covers it", "add a notice entry"} {
+		if !strings.Contains(lines[0], want) {
+			t.Fatalf("violation %q does not contain %q", lines[0], want)
+		}
+	}
+}
+
+func TestNoticePackageCoveredByScopeEntryPasses(t *testing.T) {
+	entry := `{
+  "scope": "npm",
+  "obligation": "notice",
+  "delivery": "in-image",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/npm/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libbar", "1.0.0", "MIT", "pkg:npm/libbar@1.0.0")))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0, stderr = %s", code, stderr)
+	}
+	if lines := violationLines(stderr); len(lines) != 0 {
+		t.Fatalf("violations = %v, want none", lines)
+	}
+}
+
+func TestNoticePackageCoveredByExceptionPasses(t *testing.T) {
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+npmExceptionEntry+`]`))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libbar", "1.0.0", "MIT", "pkg:npm/libbar@1.0.0")))
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0, stderr = %s", code, stderr)
+	}
+	if lines := violationLines(stderr); len(lines) != 0 {
+		t.Fatalf("violations = %v, want none", lines)
+	}
+}
+
 func TestStaleVersionEntryReportsEvenWhenAScopeCoversThePackage(t *testing.T) {
 	entries := `[
   {
@@ -1023,6 +1083,115 @@ func TestManifestCheckMatchesScopeByKind(t *testing.T) {
   {"name": "libstdc++6", "version": "12.2.0", "kind": "debian", "license": "GPL-3.0", "artifacts": []}
 ]}`)
 	code, _, stderr = runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--manifest", rightKind)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0, stderr = %s", code, stderr)
+	}
+	if lines := violationLines(stderr); len(lines) != 0 {
+		t.Fatalf("violations = %v, want none", lines)
+	}
+}
+
+func TestArchiveObligationWithoutManifestIsAViolation(t *testing.T) {
+	entry := `{
+  "component": "libfoo",
+  "version": "1.2.3",
+  "obligation": "corresponding-source",
+  "delivery": "third-party-source-archive",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/libfoo/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+	sbom := benignSPDX(t)
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom)
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 1 {
+		t.Fatalf("violations = %v, want exactly one", lines)
+	}
+	if !strings.Contains(lines[0], "ran without --manifest") {
+		t.Fatalf("violation %q does not name the missing manifest", lines[0])
+	}
+}
+
+func TestManifestScopeProofCoversInventoryPackages(t *testing.T) {
+	entry := `{
+  "scope": "debian",
+  "obligation": "corresponding-source",
+  "delivery": "third-party-source-archive",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/debian/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libstdc++6", "12.2.0", "GPL-3.0-with-GCC-exception", "pkg:deb/debian/libstdc++6@12.2.0")))
+	manifest := writeFile(t, "manifest.json",
+		`{"schema": "courier-third-party-source-manifest/v1", "release": "v1.0.0", "components": [
+  {"name": "libstdc++6", "version": "12.2.0", "kind": "debian", "license": "GPL-3.0", "artifacts": []}
+]}`)
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom, "--manifest", manifest)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0, stderr = %s", code, stderr)
+	}
+	if lines := violationLines(stderr); len(lines) != 0 {
+		t.Fatalf("violations = %v, want none", lines)
+	}
+}
+
+func TestManifestScopeProofRejectsUnrelatedComponent(t *testing.T) {
+	entry := `{
+  "scope": "debian",
+  "obligation": "corresponding-source",
+  "delivery": "third-party-source-archive",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/debian/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libstdc++6", "12.2.0", "GPL-3.0-with-GCC-exception", "pkg:deb/debian/libstdc++6@12.2.0")))
+	manifest := writeFile(t, "manifest.json",
+		`{"schema": "courier-third-party-source-manifest/v1", "release": "v1.0.0", "components": [
+  {"name": "libfoo", "version": "1.2.0", "kind": "debian", "license": "GPL-2.0", "artifacts": []}
+]}`)
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom, "--manifest", manifest)
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	lines := violationLines(stderr)
+	if len(lines) != 1 {
+		t.Fatalf("violations = %v, want exactly one", lines)
+	}
+	for _, want := range []string{"component=debian", "libstdc++6", "12.2.0"} {
+		if !strings.Contains(lines[0], want) {
+			t.Fatalf("violation %q does not contain %q", lines[0], want)
+		}
+	}
+}
+
+func TestManifestScopeProofSkipsComponentCoveredPackages(t *testing.T) {
+	entries := `[
+  {
+    "scope": "debian",
+    "obligation": "corresponding-source",
+    "delivery": "third-party-source-archive",
+    "evidence": [{"path": "/usr/share/doc/courier/third-party/debian/LICENSE"}]
+  },
+  {
+    "component": "libstdc++6",
+    "version": "12.2.0",
+    "obligation": "corresponding-source",
+    "delivery": "in-image",
+    "evidence": [{"path": "/usr/share/doc/courier/third-party/libstdc++6/LICENSE"}]
+  }
+]`
+	contract := writeFile(t, "requirements.json", buildContract(t, entries))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libstdc++6", "12.2.0", "GPL-3.0-with-GCC-exception", "pkg:deb/debian/libstdc++6@12.2.0")))
+	manifest := writeFile(t, "manifest.json",
+		`{"schema": "courier-third-party-source-manifest/v1", "release": "v1.0.0", "components": []}`)
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom, "--manifest", manifest)
 	if code != 0 {
 		t.Fatalf("code = %d, want 0, stderr = %s", code, stderr)
 	}

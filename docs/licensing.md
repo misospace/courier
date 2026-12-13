@@ -32,11 +32,11 @@ Run the gate from the repository root:
 go run ./hack/redistribution --requirements config/redistribution/requirements.json --target manager --sbom courier-manager.spdx.json --image courier:ci
 ```
 
-The gate takes an SPDX file and an image. Both inputs are optional. Without an image, the gate reads the SPDX file alone. Without an SPDX file, the gate verifies the evidence files in the image alone.
+The gate takes an SPDX file, an image, and a source manifest. All three inputs are optional. Without an image, the gate reads the SPDX file alone. Without an SPDX file, the gate verifies the evidence files in the image alone. When the contract carries a third-party-source-archive obligation without an exception, the gate requires the manifest. It reports a violation when the manifest is missing.
 
 The gate treats the GPL family, that is GPL, LGPL and AGPL, as copyleft. It treats every other license as notice-only.
 
-The gate reads the license of every package in the SPDX file. A package with a copyleft license needs its source. Such a package must be covered by an entry that delivers the source. An entry that delivers a notice only does not cover that package. An entry that records an exception covers the package, and the gate reports the exception as open. A package whose license is NOASSERTION never fails the gate. The gate also skips the Courier module itself, because the Courier source offer is a separate mechanism.
+The gate reads the license of every package in the SPDX file. A package with a copyleft license needs its source. Such a package must be covered by an entry that delivers the source. An entry that delivers a notice only does not cover that package. A package with a notice-only license must be covered by an entry of any obligation. A package that no entry covers fails the gate. An entry that records an exception covers the package, and the gate reports the exception as open. A package whose license is NOASSERTION never fails the gate. The gate also skips the Courier module itself, because the Courier source offer is a separate mechanism.
 
 The gate writes one line per violation to standard error:
 
@@ -86,6 +86,8 @@ The packages whose SPDX license is NOASSERTION are the fifth case. The gate coun
 The third-party corresponding-source archive delivers the source of the components whose licenses require it. The archive is the planned mechanism for that delivery. No manifest exists yet. The per-digest manifest lands with issue #994. The release publication of the archive lands with issue #996. The archive is separate from Courier's own AGPL source archive. It never contains the Courier repository tree.
 
 The script `hack/package-third-party-source.py` builds the archive. It reads a manifest and writes the archive. The manifest uses the schema `courier-third-party-source-manifest/v1`. It lists every component that needs source delivery. Each entry holds the name, the version, the kind, the license, and the pinned URL and sha256 of the source artifact.
+
+When the gate runs with a manifest, it proves the manifest against the contract. A component entry must appear in the manifest with the same name and version. A scope entry must cover every copyleft package of its scope in the SPDX inventory that no component entry covers. Each of those packages must appear in the manifest with the same kind, name, and version. Without an SPDX file, the gate accepts a scope entry when the manifest carries at least one component of the matching kind.
 
 The archive lays out each component in its own directory:
 
