@@ -248,6 +248,78 @@ jobs:
             bash hack/verify-image-licenses.sh "$image:$VERSION" go
           done
 
+      - name: Inventory published manager image licenses
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ env.MANAGER_IMAGE }}:${{ steps.version.outputs.version }}
+          syft-version: v1.57.2
+          format: spdx-json
+          artifact-name: courier-manager.spdx.json
+          output-file: courier-manager.spdx.json
+          upload-release-assets: false
+
+      - name: Inventory published coordinator image licenses
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ env.COORDINATOR_IMAGE }}:${{ steps.version.outputs.version }}
+          syft-version: v1.57.2
+          format: spdx-json
+          artifact-name: courier-coordinator.spdx.json
+          output-file: courier-coordinator.spdx.json
+          upload-release-assets: false
+
+      - name: Inventory published harness image licenses
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ env.HARNESS_IMAGE }}:${{ steps.version.outputs.version }}
+          syft-version: v1.57.2
+          format: spdx-json
+          artifact-name: courier-harness.spdx.json
+          output-file: courier-harness.spdx.json
+          upload-release-assets: false
+
+      - name: Inventory published harness-go image licenses
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ env.HARNESS_GO_IMAGE }}:${{ steps.version.outputs.version }}
+          syft-version: v1.57.2
+          format: spdx-json
+          artifact-name: courier-harness-go.spdx.json
+          output-file: courier-harness-go.spdx.json
+          upload-release-assets: false
+
+      - name: Inventory published coordinator-go image licenses
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ env.TOOLCHAIN_IMAGE }}:${{ steps.version.outputs.version }}
+          syft-version: v1.57.2
+          format: spdx-json
+          artifact-name: courier-coordinator-go.spdx.json
+          output-file: courier-coordinator-go.spdx.json
+          upload-release-assets: false
+
+      - name: Verify published redistribution compliance
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          failures=0
+          gates=(
+            "--target manager --sbom courier-manager.spdx.json --image $MANAGER_IMAGE:$VERSION"
+            "--target coordinator --sbom courier-coordinator.spdx.json --image $COORDINATOR_IMAGE:$VERSION"
+            "--target coordinator-go --sbom courier-coordinator-go.spdx.json --image $TOOLCHAIN_IMAGE:$VERSION"
+            "--target harness --sbom courier-harness.spdx.json --image $HARNESS_IMAGE:$VERSION"
+            "--target harness-go --sbom courier-harness-go.spdx.json --image $HARNESS_GO_IMAGE:$VERSION"
+          )
+          for gate in "${gates[@]}"; do
+            if ! go run ./hack/redistribution --requirements config/redistribution/requirements.json $gate; then
+              failures=$((failures + 1))
+            fi
+          done
+          if [ "$failures" -gt 0 ]; then
+            echo "$failures of the five published images failed the redistribution gate" >&2
+            exit 1
+          fi
+
       - name: Validate manager image
         run: docker run --rm ${{ env.MANAGER_IMAGE }}:${{ steps.version.outputs.version }} --help
 

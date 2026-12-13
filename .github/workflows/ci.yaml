@@ -297,7 +297,16 @@ jobs:
           syft-version: v1.57.2
           format: spdx-json
           artifact-name: courier-manager.spdx.json
+          output-file: courier-manager.spdx.json
           upload-release-assets: false
+
+      - name: Verify redistribution compliance
+        run: >-
+          go run ./hack/redistribution
+          --requirements config/redistribution/requirements.json
+          --target manager
+          --sbom courier-manager.spdx.json
+          --image courier:ci
 
       - name: Inventory manager image packages
         env:
@@ -383,7 +392,16 @@ jobs:
           syft-version: v1.57.2
           format: spdx-json
           artifact-name: courier-coordinator.spdx.json
+          output-file: courier-coordinator.spdx.json
           upload-release-assets: false
+
+      - name: Verify redistribution compliance
+        run: >-
+          go run ./hack/redistribution
+          --requirements config/redistribution/requirements.json
+          --target coordinator
+          --sbom courier-coordinator.spdx.json
+          --image courier-coordinator:ci
 
       - name: Inventory coordinator image packages
         env:
@@ -481,7 +499,16 @@ jobs:
           syft-version: v1.57.2
           format: spdx-json
           artifact-name: courier-harness.spdx.json
+          output-file: courier-harness.spdx.json
           upload-release-assets: false
+
+      - name: Verify redistribution compliance
+        run: >-
+          go run ./hack/redistribution
+          --requirements config/redistribution/requirements.json
+          --target harness
+          --sbom courier-harness.spdx.json
+          --image courier-harness:ci
 
       - name: Verify harness-go license files
         run: bash hack/verify-image-licenses.sh courier-harness-go:ci go
@@ -493,7 +520,16 @@ jobs:
           syft-version: v1.57.2
           format: spdx-json
           artifact-name: courier-harness-go.spdx.json
+          output-file: courier-harness-go.spdx.json
           upload-release-assets: false
+
+      - name: Verify redistribution compliance
+        run: >-
+          go run ./hack/redistribution
+          --requirements config/redistribution/requirements.json
+          --target harness-go
+          --sbom courier-harness-go.spdx.json
+          --image courier-harness-go:ci
 
       - name: Inventory harness images packages
         env:
@@ -626,7 +662,16 @@ jobs:
           syft-version: v1.57.2
           format: spdx-json
           artifact-name: courier-coordinator-go.spdx.json
+          output-file: courier-coordinator-go.spdx.json
           upload-release-assets: false
+
+      - name: Verify redistribution compliance
+        run: >-
+          go run ./hack/redistribution
+          --requirements config/redistribution/requirements.json
+          --target coordinator-go
+          --sbom courier-coordinator-go.spdx.json
+          --image courier-go:ci
 
       - name: Inventory coordinator-go image packages
         env:

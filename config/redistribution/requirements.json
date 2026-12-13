@@ -1,0 +1,452 @@
+{
+  "schema": "courier-redistribution-requirements/v1",
+  "targets": [
+    {
+      "target": "manager",
+      "entries": [
+        {
+          "scope": "golang",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/go/go/LICENSE"
+            },
+            {
+              "path": "/usr/share/doc/courier/third-party/go/go/PATENTS"
+            },
+            {
+              "glob": "/usr/share/doc/courier/third-party/go/modules/*"
+            }
+          ]
+        },
+        {
+          "scope": "debian",
+          "obligation": "corresponding-source",
+          "delivery": "third-party-source-archive",
+          "exception": {
+            "reason": "Debian OS package source is delivered by the third-party corresponding-source archive. The per-digest manifest (issue #994) and its release publication (issue #996) land separately.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994",
+              "https://github.com/misospace/courier/issues/996"
+            ]
+          }
+        },
+        {
+          "scope": "other",
+          "obligation": "notice",
+          "exception": {
+            "reason": "Components without a package manager identity are covered by the image notice contract in hack/verify-image-licenses.sh and by the per-digest inventory in issue #994.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "target": "coordinator",
+      "entries": [
+        {
+          "scope": "golang",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/go/go/LICENSE"
+            },
+            {
+              "path": "/usr/share/doc/courier/third-party/go/go/PATENTS"
+            },
+            {
+              "glob": "/usr/share/doc/courier/third-party/go/modules/*"
+            }
+          ]
+        },
+        {
+          "scope": "debian",
+          "obligation": "corresponding-source",
+          "delivery": "third-party-source-archive",
+          "exception": {
+            "reason": "Debian OS package source is delivered by the third-party corresponding-source archive. The per-digest manifest (issue #994) and its release publication (issue #996) land separately.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994",
+              "https://github.com/misospace/courier/issues/996"
+            ]
+          }
+        },
+        {
+          "scope": "npm",
+          "obligation": "notice",
+          "exception": {
+            "reason": "The npm packages of the pinned OpenCode build travel with their license and notice files in the image. The npm CLI of the node base image travels with that base image. The per-digest inventory of the npm set lands in issue #994.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994"
+            ]
+          }
+        },
+        {
+          "component": "opencode-ai",
+          "version": "1.18.31",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "glob": "/usr/share/doc/courier/third-party/opencode/*"
+            }
+          ]
+        },
+        {
+          "component": "git",
+          "version": "2.47.3",
+          "obligation": "corresponding-source",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz",
+              "sha256": "f61ffa245b9a353a8d32b1c6c22d92ccf9a888419edb850260ceb4ce1b2b3cae"
+            },
+            {
+              "path": "/usr/share/doc/courier/third-party/git/COPYING"
+            }
+          ]
+        },
+        {
+          "component": "mise",
+          "version": "v2026.10.17",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/mise/LICENSE"
+            }
+          ]
+        },
+        {
+          "scope": "other",
+          "obligation": "notice",
+          "exception": {
+            "reason": "Components without a package manager identity are covered by the image notice contract in hack/verify-image-licenses.sh and by the per-digest inventory in issue #994.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "target": "coordinator-go",
+      "entries": [
+        {
+          "scope": "golang",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/go/go/LICENSE"
+            },
+            {
+              "path": "/usr/share/doc/courier/third-party/go/go/PATENTS"
+            },
+            {
+              "glob": "/usr/share/doc/courier/third-party/go/modules/*"
+            }
+          ]
+        },
+        {
+          "scope": "debian",
+          "obligation": "corresponding-source",
+          "delivery": "third-party-source-archive",
+          "exception": {
+            "reason": "Debian OS package source is delivered by the third-party corresponding-source archive. The per-digest manifest (issue #994) and its release publication (issue #996) land separately.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994",
+              "https://github.com/misospace/courier/issues/996"
+            ]
+          }
+        },
+        {
+          "scope": "npm",
+          "obligation": "notice",
+          "exception": {
+            "reason": "The npm packages of the pinned OpenCode build travel with their license and notice files in the image. The npm CLI of the node base image travels with that base image. The per-digest inventory of the npm set lands in issue #994.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994"
+            ]
+          }
+        },
+        {
+          "component": "opencode-ai",
+          "version": "1.18.31",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "glob": "/usr/share/doc/courier/third-party/opencode/*"
+            }
+          ]
+        },
+        {
+          "component": "git",
+          "version": "2.47.3",
+          "obligation": "corresponding-source",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz",
+              "sha256": "f61ffa245b9a353a8d32b1c6c22d92ccf9a888419edb850260ceb4ce1b2b3cae"
+            },
+            {
+              "path": "/usr/share/doc/courier/third-party/git/COPYING"
+            }
+          ]
+        },
+        {
+          "component": "mise",
+          "version": "v2026.10.17",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/mise/LICENSE"
+            }
+          ]
+        },
+        {
+          "component": "controller-gen",
+          "version": "v0.16.5",
+          "obligation": "notice",
+          "exception": {
+            "reason": "The baked controller-gen and Helm license texts reach the images with issue #1071 (PR #1072). The Go dependency notices of both binaries are collected in issue #1074.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/1074"
+            ]
+          }
+        },
+        {
+          "component": "helm",
+          "version": "v3.18.6",
+          "obligation": "notice",
+          "exception": {
+            "reason": "The baked controller-gen and Helm license texts reach the images with issue #1071 (PR #1072). The Go dependency notices of both binaries are collected in issue #1074.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/1074"
+            ]
+          }
+        },
+        {
+          "scope": "other",
+          "obligation": "notice",
+          "exception": {
+            "reason": "Components without a package manager identity are covered by the image notice contract in hack/verify-image-licenses.sh and by the per-digest inventory in issue #994.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "target": "harness",
+      "entries": [
+        {
+          "scope": "golang",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/go/go/LICENSE"
+            },
+            {
+              "path": "/usr/share/doc/courier/third-party/go/go/PATENTS"
+            },
+            {
+              "glob": "/usr/share/doc/courier/third-party/go/modules/*"
+            }
+          ]
+        },
+        {
+          "scope": "debian",
+          "obligation": "corresponding-source",
+          "delivery": "third-party-source-archive",
+          "exception": {
+            "reason": "Debian OS package source is delivered by the third-party corresponding-source archive. The per-digest manifest (issue #994) and its release publication (issue #996) land separately.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994",
+              "https://github.com/misospace/courier/issues/996"
+            ]
+          }
+        },
+        {
+          "scope": "npm",
+          "obligation": "notice",
+          "exception": {
+            "reason": "The npm packages of the pinned OpenCode build travel with their license and notice files in the image. The npm CLI of the node base image travels with that base image. The per-digest inventory of the npm set lands in issue #994.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994"
+            ]
+          }
+        },
+        {
+          "component": "opencode-ai",
+          "version": "1.18.31",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "glob": "/usr/share/doc/courier/third-party/opencode/*"
+            }
+          ]
+        },
+        {
+          "component": "git",
+          "version": "2.47.3",
+          "obligation": "corresponding-source",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz",
+              "sha256": "f61ffa245b9a353a8d32b1c6c22d92ccf9a888419edb850260ceb4ce1b2b3cae"
+            },
+            {
+              "path": "/usr/share/doc/courier/third-party/git/COPYING"
+            }
+          ]
+        },
+        {
+          "component": "mise",
+          "version": "v2026.10.17",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/mise/LICENSE"
+            }
+          ]
+        },
+        {
+          "scope": "other",
+          "obligation": "notice",
+          "exception": {
+            "reason": "Components without a package manager identity are covered by the image notice contract in hack/verify-image-licenses.sh and by the per-digest inventory in issue #994.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "target": "harness-go",
+      "entries": [
+        {
+          "scope": "golang",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/go/go/LICENSE"
+            },
+            {
+              "path": "/usr/share/doc/courier/third-party/go/go/PATENTS"
+            },
+            {
+              "glob": "/usr/share/doc/courier/third-party/go/modules/*"
+            }
+          ]
+        },
+        {
+          "scope": "debian",
+          "obligation": "corresponding-source",
+          "delivery": "third-party-source-archive",
+          "exception": {
+            "reason": "Debian OS package source is delivered by the third-party corresponding-source archive. The per-digest manifest (issue #994) and its release publication (issue #996) land separately.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994",
+              "https://github.com/misospace/courier/issues/996"
+            ]
+          }
+        },
+        {
+          "scope": "npm",
+          "obligation": "notice",
+          "exception": {
+            "reason": "The npm packages of the pinned OpenCode build travel with their license and notice files in the image. The npm CLI of the node base image travels with that base image. The per-digest inventory of the npm set lands in issue #994.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994"
+            ]
+          }
+        },
+        {
+          "component": "opencode-ai",
+          "version": "1.18.31",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "glob": "/usr/share/doc/courier/third-party/opencode/*"
+            }
+          ]
+        },
+        {
+          "component": "git",
+          "version": "2.47.3",
+          "obligation": "corresponding-source",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz",
+              "sha256": "f61ffa245b9a353a8d32b1c6c22d92ccf9a888419edb850260ceb4ce1b2b3cae"
+            },
+            {
+              "path": "/usr/share/doc/courier/third-party/git/COPYING"
+            }
+          ]
+        },
+        {
+          "component": "mise",
+          "version": "v2026.10.17",
+          "obligation": "notice",
+          "delivery": "in-image",
+          "evidence": [
+            {
+              "path": "/usr/share/doc/courier/third-party/mise/LICENSE"
+            }
+          ]
+        },
+        {
+          "component": "controller-gen",
+          "version": "v0.16.5",
+          "obligation": "notice",
+          "exception": {
+            "reason": "The baked controller-gen and Helm license texts reach the images with issue #1071 (PR #1072). The Go dependency notices of both binaries are collected in issue #1074.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/1074"
+            ]
+          }
+        },
+        {
+          "component": "helm",
+          "version": "v3.18.6",
+          "obligation": "notice",
+          "exception": {
+            "reason": "The baked controller-gen and Helm license texts reach the images with issue #1071 (PR #1072). The Go dependency notices of both binaries are collected in issue #1074.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/1074"
+            ]
+          }
+        },
+        {
+          "scope": "other",
+          "obligation": "notice",
+          "exception": {
+            "reason": "Components without a package manager identity are covered by the image notice contract in hack/verify-image-licenses.sh and by the per-digest inventory in issue #994.",
+            "tracked_by": [
+              "https://github.com/misospace/courier/issues/994"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
