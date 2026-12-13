@@ -887,7 +887,7 @@ func checkManifest(target string, entries []contractEntry, manifest sourceManife
 			continue
 		}
 		label := entry.label()
-		if entry.Component != nil || len(packages) == 0 {
+		if entry.Component != nil {
 			covered := false
 			for _, component := range manifest.Components {
 				if manifestCoversEntry(entry, component) {
@@ -900,6 +900,12 @@ func checkManifest(target string, entries []contractEntry, manifest sourceManife
 					fmt.Sprintf("the third-party source manifest has no entry for %s", label),
 					"add a manifest entry with pinned artifacts, see hack/package-third-party-source.py"))
 			}
+			continue
+		}
+		if len(packages) == 0 {
+			violations = append(violations, violationLine(target, label,
+				fmt.Sprintf("the gate cannot prove the third-party source obligation of scope %s without an SPDX inventory", label),
+				"run the gate with --sbom pointing at the SPDX inventory of the image"))
 			continue
 		}
 		scope := *entry.Scope
@@ -959,19 +965,13 @@ func obligationNoun(count int) string {
 	return "obligations"
 }
 
-// A component entry covers a manifest component with the same name. A scope
-// entry covers a manifest component of the matching kind.
+// manifestCoversEntry reports whether the manifest carries the component the
+// entry names: the same name and, when the entry pins one, the same version.
 func manifestCoversEntry(entry contractEntry, component manifestComponent) bool {
-	if entry.Component != nil {
-		if *entry.Component != component.Name {
-			return false
-		}
-		return entry.Version == "" || entry.Version == component.Version
-	}
-	if entry.Scope == nil {
+	if entry.Component == nil {
 		return false
 	}
-	if !scopeMatchesKind(*entry.Scope, component.Kind) {
+	if *entry.Component != component.Name {
 		return false
 	}
 	return entry.Version == "" || entry.Version == component.Version

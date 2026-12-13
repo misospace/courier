@@ -1053,7 +1053,7 @@ func TestEmptyEvidenceFileIsAViolation(t *testing.T) {
 	}
 }
 
-func TestManifestCheckMatchesScopeByKind(t *testing.T) {
+func TestManifestScopeObligationFailsClosedWithoutInventory(t *testing.T) {
 	entry := `{
   "scope": "debian",
   "obligation": "corresponding-source",
@@ -1061,12 +1061,12 @@ func TestManifestCheckMatchesScopeByKind(t *testing.T) {
   "evidence": [{"path": "/usr/share/doc/courier/third-party/debian/LICENSE"}]
 }`
 	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
-
-	wrongKind := writeFile(t, "manifest.json",
+	manifest := writeFile(t, "manifest.json",
 		`{"schema": "courier-third-party-source-manifest/v1", "release": "v1.0.0", "components": [
-  {"name": "libfoo", "version": "1.2.3", "kind": "npm", "license": "GPL-2.0-only", "artifacts": []}
+  {"name": "libstdc++6", "version": "12.2.0", "kind": "debian", "license": "GPL-3.0", "artifacts": []}
 ]}`)
-	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--manifest", wrongKind)
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--manifest", manifest)
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
@@ -1074,20 +1074,40 @@ func TestManifestCheckMatchesScopeByKind(t *testing.T) {
 	if len(lines) != 1 {
 		t.Fatalf("violations = %v, want exactly one", lines)
 	}
-	if !strings.Contains(lines[0], "component=debian") {
-		t.Fatalf("violation %q does not name the scope", lines[0])
+	for _, want := range []string{"component=debian", "without an SPDX inventory", "--sbom"} {
+		if !strings.Contains(lines[0], want) {
+			t.Fatalf("violation %q does not contain %q", lines[0], want)
+		}
 	}
+}
 
-	rightKind := writeFile(t, "manifest.json",
+func TestManifestScopeProofRejectsWrongKind(t *testing.T) {
+	entry := `{
+  "scope": "debian",
+  "obligation": "corresponding-source",
+  "delivery": "third-party-source-archive",
+  "evidence": [{"path": "/usr/share/doc/courier/third-party/debian/LICENSE"}]
+}`
+	contract := writeFile(t, "requirements.json", buildContract(t, `[`+entry+`]`))
+	sbom := writeFile(t, "sbom.spdx.json", buildSPDX(
+		buildPackage("libstdc++6", "12.2.0", "GPL-3.0-with-GCC-exception", "pkg:deb/debian/libstdc++6@12.2.0")))
+	manifest := writeFile(t, "manifest.json",
 		`{"schema": "courier-third-party-source-manifest/v1", "release": "v1.0.0", "components": [
-  {"name": "libstdc++6", "version": "12.2.0", "kind": "debian", "license": "GPL-3.0", "artifacts": []}
+  {"name": "libstdc++6", "version": "12.2.0", "kind": "npm", "license": "GPL-3.0", "artifacts": []}
 ]}`)
-	code, _, stderr = runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--manifest", rightKind)
-	if code != 0 {
-		t.Fatalf("code = %d, want 0, stderr = %s", code, stderr)
+
+	code, _, stderr := runGate(t, fakeExtractor{}, "--requirements", contract, "--target", "manager", "--sbom", sbom, "--manifest", manifest)
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
 	}
-	if lines := violationLines(stderr); len(lines) != 0 {
-		t.Fatalf("violations = %v, want none", lines)
+	lines := violationLines(stderr)
+	if len(lines) != 1 {
+		t.Fatalf("violations = %v, want exactly one", lines)
+	}
+	for _, want := range []string{"component=debian", "libstdc++6", "12.2.0"} {
+		if !strings.Contains(lines[0], want) {
+			t.Fatalf("violation %q does not contain %q", lines[0], want)
+		}
 	}
 }
 

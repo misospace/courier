@@ -87,7 +87,7 @@ The third-party corresponding-source archive delivers the source of the componen
 
 The script `hack/package-third-party-source.py` builds the archive. It reads a manifest and writes the archive. The manifest uses the schema `courier-third-party-source-manifest/v1`. It lists every component that needs source delivery. Each entry holds the name, the version, the kind, the license, and the pinned URL and sha256 of the source artifact.
 
-When the gate runs with a manifest, it proves the manifest against the contract. A component entry must appear in the manifest with the same name and version. A scope entry must cover every copyleft package of its scope in the SPDX inventory that no component entry covers. Each of those packages must appear in the manifest with the same kind, name, and version. Without an SPDX file, the gate accepts a scope entry when the manifest carries at least one component of the matching kind.
+When the gate runs with a manifest, it proves the manifest against the contract. A component entry must appear in the manifest with the same name and version. A scope entry must cover every copyleft package of its scope in the SPDX inventory that no component entry covers. Each of those packages must appear in the manifest with the same kind, name, and version. Without an SPDX file, the gate cannot prove the coverage of a scope entry and reports a violation; run the gate with the SPDX inventory of the image. A component entry does not need the SPDX file: the manifest must carry the named component.
 
 The archive lays out each component in its own directory:
 
