@@ -80,12 +80,37 @@ baked_tool_no_symlink_component() {
   return 0
 }
 
+# A notice file must be a real file in the image's document tree: a symlink
+# would satisfy the check with content the image does not carry there.
+baked_tool_notice_file_ok() {
+  local image="$1" tool="$2" path="$3"
+  if [[ -L "$path" ]]; then
+    echo "$image: $tool: the notice file $path is a symlink" >&2
+    return 1
+  fi
+  if [[ ! -f "$path" ]]; then
+    echo "$image: $tool: no notice file at $path" >&2
+    return 1
+  fi
+  if [[ ! -s "$path" ]]; then
+    echo "$image: $tool: the notice file $path is empty" >&2
+    return 1
+  fi
+}
+
 check_baked_tool_notices() {
   local image="$1" root="$2" tool="$3"
   local manifest="$root/modules.txt" notices="$root/notices.txt"
   local line module file reason notice_path
   local -A listed=()
   local -A carried=()
+  # The tool's own notice tree must be a real directory inside the image's
+  # document tree: a symlinked root or a symlinked modules directory would
+  # carry content the image does not place there.
+  if [[ -L "$root" || -L "${root%/*}" || -L "$root/modules" ]]; then
+    echo "$image: $tool: the notice tree of $root lies behind a symlinked component" >&2
+    return 1
+  fi
   baked_tool_manifest_ok "$image" "$tool" module "$manifest" || return 1
   baked_tool_manifest_ok "$image" "$tool" notice "$notices" || return 1
   while read -r line || [[ -n "$line" ]]; do
@@ -164,7 +189,7 @@ verify_image_licenses() {
   local image="${1:?image required}"
   local kind="${2:?manager, toolchain, or go required}"
   local work container expected_license licenses_label
-  local tool manifest
+  local tool
   work=$(mktemp -d)
   container=$(docker create "$image")
   trap "docker rm '$container' >/dev/null; rm -rf '$work'" EXIT
@@ -193,10 +218,8 @@ verify_image_licenses() {
   fi
   if [[ "$kind" == go ]]; then
     for tool in controller-gen helm; do
-      test -s "$work/third-party/$tool/LICENSE"
-      manifest="$work/third-party/$tool/modules.txt"
-      test -s "$manifest"
-      check_baked_tool_notices "$image" "$work/third-party/$tool" "$tool"
+      baked_tool_notice_file_ok "$image" "$tool" "$work/third-party/$tool/LICENSE" || exit 1
+      check_baked_tool_notices "$image" "$work/third-party/$tool" "$tool" || exit 1
     done
   fi
 }

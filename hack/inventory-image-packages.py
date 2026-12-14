@@ -204,6 +204,29 @@ def walk_files(root, prefix=""):
     return entries
 
 
+def confined_file(root, relative):
+    """A plain regular file under root, and why it is not one.
+
+    The extractor copies symlinks as symlinks, so a file behind one would be
+    read from outside the extracted tree. The path is None when the file is
+    absent, and the reason says why when the file is present but is not a
+    plain file under root.
+    """
+    components = relative.split("/")
+    current = root
+    for index, component in enumerate(components):
+        current = os.path.join(current, component)
+        if os.path.islink(current):
+            if index == len(components) - 1:
+                return None, "is a symlink"
+            return None, "lies behind a symlinked component"
+    if not os.path.exists(current):
+        return None, ""
+    if not os.path.isfile(current):
+        return None, "is not a regular file"
+    return current, None
+
+
 # ---------------------------------------------------------------------------
 # Parsing
 # ---------------------------------------------------------------------------
@@ -739,13 +762,17 @@ def docker_extract(target, ref, work, manifest_digest=None):
                         installs.append(rel.replace(os.sep, "/"))
             toolchain["mise_installs"] = sorted(installs)
         for tool in BAKED_TOOLS:
-            tool_root = os.path.join(doc_root, "third-party", tool)
-            manifest = os.path.join(tool_root, BAKED_TOOL_MODULES_FILE)
-            if os.path.isfile(manifest):
+            tool_root = f"third-party/{tool}"
+            manifest, problem = confined_file(doc_root, f"{tool_root}/{BAKED_TOOL_MODULES_FILE}")
+            if problem:
+                copy_errors.append({"path": f"{DOC_DIR}/{tool_root}/{BAKED_TOOL_MODULES_FILE}", "error": f"the manifest {problem}"})
+            if manifest is not None:
                 with open(manifest, encoding="utf-8", errors="replace") as handle:
                     toolchain[BAKED_TOOL_MODULE_FIELDS[tool]] = parse_module_manifest(handle.read())
-            notices_manifest = os.path.join(tool_root, BAKED_TOOL_NOTICES_FILE)
-            if os.path.isfile(notices_manifest):
+            notices_manifest, problem = confined_file(doc_root, f"{tool_root}/{BAKED_TOOL_NOTICES_FILE}")
+            if problem:
+                copy_errors.append({"path": f"{DOC_DIR}/{tool_root}/{BAKED_TOOL_NOTICES_FILE}", "error": f"the manifest {problem}"})
+            if notices_manifest is not None:
                 with open(notices_manifest, encoding="utf-8", errors="replace") as handle:
                     toolchain[BAKED_TOOL_NOTICE_FIELDS[tool]] = parse_notice_manifest(handle.read())
         document["toolchain"] = toolchain

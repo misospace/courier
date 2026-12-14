@@ -494,6 +494,48 @@ mv "$tree/modules.txt" "$work/real-modules.txt"
 ln -s "$work/real-modules.txt" "$tree/modules.txt"
 check_notices "a symlinked modules.txt fails" 1 "$tree"
 
+tree="$work/notices-symlinked-tool-dir"
+mkdir -p "$work/notices-symlinked-tool-dir-parent"
+build_notice_tree "$work/outside-tool"
+ln -s "$work/outside-tool" "$work/notices-symlinked-tool-dir-parent/controller-gen"
+check_notices "a symlinked tool notice tree fails" 1 "$work/notices-symlinked-tool-dir-parent/controller-gen"
+
+tree="$work/notices-symlinked-tool-parent"
+mkdir -p "$tree"
+build_notice_tree "$work/outside-tool-parent"
+ln -s "$work/outside-tool-parent" "$tree/controller-gen"
+check_notices "a symlinked tool tree parent fails" 1 "$tree/controller-gen"
+
+tree="$work/notices-symlinked-modules-dir"
+build_notice_tree "$tree"
+mkdir -p "$work/outside-modules"
+printf 'outside notice\n' > "$work/outside-modules/LICENSE"
+rm -rf "$tree/modules"
+ln -s "$work/outside-modules" "$tree/modules"
+check_notices "a symlinked modules directory fails" 1 "$tree"
+
+# The tool's own license file is a notice file too: a symlink in its place
+# would satisfy the check with content the image does not carry there.
+check_notice_file() {
+  local desc="$1" expected="$2" path="$3"
+  local rc
+  case_n=$((case_n + 1))
+  baked_tool_notice_file_ok fixture controller-gen "$path" >/dev/null 2>&1 && rc=0 || rc=$?
+  if [ "$rc" -eq "$expected" ]; then
+    report PASS "notices: $desc"
+  else
+    report FAIL "notices: $desc" "rc=$rc want=$expected"
+  fi
+}
+
+printf 'controller-gen license\n' > "$work/tool-LICENSE"
+check_notice_file "a real tool license passes" 0 "$work/tool-LICENSE"
+check_notice_file "a missing tool license fails" 1 "$work/no-such-LICENSE"
+: > "$work/empty-LICENSE"
+check_notice_file "an empty tool license fails" 1 "$work/empty-LICENSE"
+ln -s "$work/tool-LICENSE" "$work/symlinked-LICENSE"
+check_notice_file "a symlinked tool license fails" 1 "$work/symlinked-LICENSE"
+
 # Mise pin drift (#768): the pinned launcher version must agree across
 # hack/bootstrap.sh, Dockerfile, and .mise/config.toml (the keep-together
 # contract in bootstrap.sh's bump comment), and the linux-x64 digest must

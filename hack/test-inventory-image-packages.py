@@ -1367,6 +1367,80 @@ err("fake docker: unsupported arguments " + " ".join(argv))
             problems,
         )
 
+    def test_extract_does_not_read_a_symlinked_module_manifest(self):
+        # docker cp copies a symlink as a symlink, so a manifest that is a
+        # symlink would be read from outside the tool's own notice tree. The
+        # manifest is not read, so the audit fails it as the missing manifest
+        # it effectively is.
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["manager"] = "manager"
+        del files["usr/share/doc/courier/third-party/controller-gen/modules.txt"]
+        links = {
+            "usr/share/doc/courier/third-party/controller-gen/modules.txt": "../helm/modules.txt",
+        }
+        document = self.extract("coordinator-go", files, links=links)
+
+        self.assertEqual(document["toolchain"]["controller_gen_modules"], [])
+        self.assertEqual(
+            document["toolchain"]["helm_modules"],
+            [{"module": "example.com/helm/dep", "version": "v2.0.0"}],
+        )
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no controller-gen modules recorded", problems)
+        self.assertIn(
+            {
+                "path": "/usr/share/doc/courier/third-party/controller-gen/modules.txt",
+                "error": "the manifest is a symlink",
+            },
+            document["copy_errors"],
+        )
+
+    def test_extract_does_not_read_a_symlinked_notice_manifest(self):
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["manager"] = "manager"
+        del files["usr/share/doc/courier/third-party/controller-gen/notices.txt"]
+        links = {
+            "usr/share/doc/courier/third-party/controller-gen/notices.txt": "../helm/notices.txt",
+        }
+        document = self.extract("coordinator-go", files, links=links)
+
+        self.assertEqual(document["toolchain"]["controller_gen_notices"], [])
+        self.assertEqual(
+            document["toolchain"]["helm_notices"],
+            [{"module": "example.com/helm/dep", "files": ["LICENSE"]}],
+        )
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no controller-gen notice manifest recorded", problems)
+
+    def test_extract_does_not_read_through_a_symlinked_tool_directory(self):
+        # The tool's own notice tree must be a real directory in the image, so
+        # a symlinked one does not hand another directory's manifest to the
+        # tool it stands in for.
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["manager"] = "manager"
+        for relative in list(files):
+            if relative.startswith("usr/share/doc/courier/third-party/controller-gen/"):
+                del files[relative]
+        links = {
+            "usr/share/doc/courier/third-party/controller-gen": "helm",
+        }
+        document = self.extract("coordinator-go", files, links=links)
+
+        self.assertEqual(document["toolchain"]["controller_gen_modules"], [])
+        self.assertEqual(document["toolchain"]["controller_gen_notices"], [])
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no controller-gen modules recorded", problems)
+        self.assertIn("no controller-gen notice manifest recorded", problems)
+
     def test_extract_reads_the_distroless_status_database(self):
         # The distroless manager image carries the dpkg database as per-package
         # control files under /var/lib/dpkg/status.d, with .md5sums sidecars
