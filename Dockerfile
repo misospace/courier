@@ -66,7 +66,10 @@ ARG HELM_VERSION=v3.18.6
 # build list so `go list -deps` enumerates exactly the modules baked into the
 # go install'd binary. install -D normalizes modes because the read-only module
 # cache directory, unlike go-notices' writable vendor tree, would otherwise
-# make cp --parents drop nested notice files.
+# make cp --parents drop nested notice files. Every module listed in
+# modules.txt must contribute at least one notice file, so the bake fails
+# closed if any single module's notices are absent, not only if the whole
+# tree is empty.
 RUN --mount=type=cache,target=/go/pkg/mod \
 	--mount=type=cache,target=/root/.cache/go-build \
 	set -eu; \
@@ -89,7 +92,11 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 			done \
 		); \
 		test -s "$notice/modules.txt"; \
-		test -n "$(find "$notice/modules" -type f -print -quit)"; \
+		while read -r mpath mver; do \
+			test -n "$mpath" || continue; \
+			test -n "$(find "$notice/modules/$mpath" -type f -print -quit 2>/dev/null)" \
+				|| { printf 'no license or notice file for module %s of %s\n' "$mpath" "$name" >&2; exit 1; }; \
+		done < "$notice/modules.txt"; \
 	}; \
 	bake_tool controller-gen sigs.k8s.io/controller-tools/cmd/controller-gen sigs.k8s.io/controller-tools "${CONTROLLER_TOOLS_VERSION}"; \
 	bake_tool helm helm.sh/helm/v3/cmd/helm helm.sh/helm/v3 "${HELM_VERSION}"

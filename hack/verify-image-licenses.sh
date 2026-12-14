@@ -30,10 +30,16 @@ if [[ "$kind" == toolchain || "$kind" == go ]]; then
   tar -xOzf "$git_dir/git-v2.47.3.tar.gz" git-2.47.3/COPYING | cmp - "$git_dir/COPYING"
 fi
 if [[ "$kind" == go ]]; then
-  test -s "$work/third-party/controller-gen/LICENSE"
-  test -s "$work/third-party/helm/LICENSE"
-  test -s "$work/third-party/controller-gen/modules.txt"
-  test -n "$(find "$work/third-party/controller-gen/modules" -type f -print -quit)"
-  test -s "$work/third-party/helm/modules.txt"
-  test -n "$(find "$work/third-party/helm/modules" -type f -print -quit)"
+  for tool in controller-gen helm; do
+    test -s "$work/third-party/$tool/LICENSE"
+    manifest="$work/third-party/$tool/modules.txt"
+    test -s "$manifest"
+    while read -r module _; do
+      [[ -n "$module" ]] || continue
+      if [[ -z "$(find "$work/third-party/$tool/modules/$module" -type f -print -quit 2>/dev/null)" ]]; then
+        echo "$image: no license or notice file for module $module under third-party/$tool/modules" >&2
+        exit 1
+      fi
+    done < "$manifest"
+  done
 fi

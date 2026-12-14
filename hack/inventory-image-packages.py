@@ -135,7 +135,8 @@ ENVTEST_BINARIES = ("etcd", "kube-apiserver", "kubectl")
 TOOL_PIN_NAMES = ("controller-gen", "setup-envtest")
 # Tools whose binary the go image bakes, and the manifest file under each tool's
 # notice directory that records the Go module set linked into that binary. The
-# go contract also requires a non-empty third-party/<tool>/modules notice tree.
+# go contract also requires at least one notice file under
+# third-party/<tool>/modules/<module>/ for every module the manifest lists.
 BAKED_TOOLS = ("controller-gen", "helm")
 BAKED_TOOL_MODULES_FILE = "modules.txt"
 BAKED_TOOL_MODULE_FIELDS = {
@@ -1001,14 +1002,23 @@ def audit_image(document):
     if kind == "go":
         toolchain = document.get("toolchain", {})
         for tool in BAKED_TOOLS:
-            tree = f"/usr/share/doc/courier/third-party/{tool}/modules/"
-            if not any(path.startswith(tree) for path in notices):
+            modules = toolchain.get(BAKED_TOOL_MODULE_FIELDS[tool], [])
+            if not modules:
                 violations.append(
                     (
-                        f"no {tool} module notice files",
-                        f"the go image contract requires the license and notice files of {tool}'s Go module dependencies under third-party/{tool}/modules; check the toolchain stage notice collection",
+                        f"no {tool} modules recorded",
+                        f"the go image contract requires third-party/{tool}/modules.txt to list the Go modules linked into the baked {tool} binary; check the toolchain stage notice collection",
                     )
                 )
+            tree = f"/usr/share/doc/courier/third-party/{tool}/modules/"
+            for module in sorted({entry["module"] for entry in modules}):
+                if not any(path.startswith(f"{tree}{module}/") for path in notices):
+                    violations.append(
+                        (
+                            f"no notice files for {tool} module {module}",
+                            f"the go image contract requires the license and notice files of {module} under {tree}{module}/; check the toolchain stage notice collection",
+                        )
+                    )
         if not toolchain.get("go_version"):
             violations.append(
                 ("no Go VERSION file", "the go image contract requires /usr/local/go/VERSION; check the toolchain stage copy")

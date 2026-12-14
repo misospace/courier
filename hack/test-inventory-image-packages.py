@@ -159,10 +159,10 @@ def image_document(target, packages=None, notices_extra=(), npm_packages=(), bin
             }
         )
     if kind == "go":
-        for tool in inv.BAKED_TOOLS:
+        for tool, module in (("controller-gen", "example.com/cg/dep"), ("helm", "example.com/helm/dep")):
             notices.append(
                 {
-                    "path": f"/usr/share/doc/courier/third-party/{tool}/modules/example.com/mod/LICENSE",
+                    "path": f"/usr/share/doc/courier/third-party/{tool}/modules/{module}/LICENSE",
                     "sha256": "0" * 64,
                     "size": 4,
                 }
@@ -793,13 +793,53 @@ class AuditTests(unittest.TestCase):
         document = image_document("coordinator-go")
         document["notices"] = [n for n in document["notices"] if "/third-party/controller-gen/modules/" not in n["path"]]
         violations = inv.audit_image(document)
-        self.assertTrue(any("controller-gen module notice" in problem for problem, _ in violations))
+        self.assertTrue(any("controller-gen module example.com/cg/dep" in problem for problem, _ in violations))
 
     def test_go_image_without_helm_module_tree_fails(self):
         document = image_document("harness-go")
         document["notices"] = [n for n in document["notices"] if "/third-party/helm/modules/" not in n["path"]]
         violations = inv.audit_image(document)
-        self.assertTrue(any("helm module notice" in problem for problem, _ in violations))
+        self.assertTrue(any("helm module example.com/helm/dep" in problem for problem, _ in violations))
+
+    def test_go_image_missing_one_module_notice_fails(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_modules"].append({"module": "example.com/cg/other", "version": "v1.1.0"})
+        document["notices"].append(
+            {
+                "path": "/usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/other/NOTICE",
+                "sha256": "0" * 64,
+                "size": 4,
+            }
+        )
+        document["notices"] = [
+            n for n in document["notices"] if "/third-party/controller-gen/modules/example.com/cg/dep/" not in n["path"]
+        ]
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertTrue(any("no notice files for controller-gen module example.com/cg/dep" in problem for problem in problems))
+        self.assertFalse(any("cg/other" in problem for problem in problems))
+
+    def test_go_image_module_prefix_does_not_satisfy_a_longer_module(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_modules"].append({"module": "example.com/cg/dep-extended", "version": "v1.1.0"})
+        document["notices"] = [
+            n for n in document["notices"] if "/third-party/controller-gen/modules/example.com/cg/dep/" not in n["path"]
+        ]
+        document["notices"].append(
+            {
+                "path": "/usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep-extended/LICENSE",
+                "sha256": "0" * 64,
+                "size": 4,
+            }
+        )
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no notice files for controller-gen module example.com/cg/dep", problems)
+
+    def test_go_image_without_recorded_modules_fails(self):
+        document = image_document("harness-go")
+        document["toolchain"]["helm_modules"] = []
+        document["notices"] = [n for n in document["notices"] if "/third-party/helm/modules/" not in n["path"]]
+        violations = inv.audit_image(document)
+        self.assertTrue(any("no helm modules recorded" in problem for problem, _ in violations))
 
     def test_missing_controller_gen_modules_manifest_fails(self):
         document = image_document("coordinator-go")
