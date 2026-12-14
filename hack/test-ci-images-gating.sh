@@ -202,6 +202,14 @@ if grep -Fqx '    if: ${{ !cancelled() }}' "$images_job"; then
 else
   report FAIL "workflow: aggregate retains cancellation semantics"
 fi
+inventory_job="$work/image-inventory-job.yaml"
+awk '/^  image-inventory:$/ {inside=1; next} inside && /^  [^[:space:]].*:/ {exit} inside {print}' "$workflow" > "$inventory_job"
+if grep -Fqx '    needs: [images-classify, image-manager, image-coordinator, image-coordinator-go, image-harness]' "$inventory_job" &&
+  grep -Fqx "    if: needs.images-classify.outputs.images_required == 'true'" "$inventory_job"; then
+  report PASS "workflow: image inventory uses the image classification gate"
+else
+  report FAIL "workflow: image inventory uses the image classification gate"
+fi
 awk '/^          bash hack\/ci-images-aggregate.sh/ {inside=1} inside && /^[[:space:]]*$/ {exit} inside {print}' "$images_job" > "$work/actual-command"
 cat > "$work/expected-command" <<'EOF'
           bash hack/ci-images-aggregate.sh \
