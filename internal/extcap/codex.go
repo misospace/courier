@@ -50,7 +50,7 @@ const (
 var (
 	// The initialize request declares no experimental capability:
 	// account/rateLimits/read is not experimental
-	// (codex-rs/app-server-protocol/src/protocol/v1.rs).
+	// (codex-rs/app-server-protocol/src/protocol/common.rs).
 	codexInitializeRequest = fmt.Sprintf(
 		`{"method":"initialize","id":%d,"params":{"clientInfo":{"name":"courier","title":"Courier","version":"%s"}}}`,
 		codexInitializeID, codexClientVersion)
@@ -125,7 +125,9 @@ type codexRateLimits struct {
 }
 
 // codexBucket is one metered limit: the short and long quota windows of a
-// single limit id.
+// single limit id. Upstream reports the spend cap in this bucket, in its
+// individualLimit snapshot and its spendControlReached flag
+// (codex-rs/app-server-protocol/src/protocol/v2/account.rs, RateLimitSnapshot).
 type codexBucket struct {
 	LimitID              string                `json:"limitId"`
 	LimitName            *string               `json:"limitName"`
@@ -138,7 +140,8 @@ type codexBucket struct {
 }
 
 // codexIndividualLimit is the spend-cap snapshot: the cap and how much of it
-// is left. An uncapped account reports the limit "unlimited" with 100 left.
+// is left. An uncapped account reports the limit "unlimited" with 100 left
+// (upstream's compatibility value).
 type codexIndividualLimit struct {
 	Limit            string   `json:"limit"`
 	RemainingPercent *float64 `json:"remainingPercent"`

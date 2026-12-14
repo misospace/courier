@@ -989,16 +989,28 @@ peer that answers without it fails closed. Courier's CI replays the handshake
 and the read against a pinned real app-server release with no ChatGPT sign-in
 (Makefile `CODEX_APP_SERVER_VERSION`), so the wire contract is qualified
 against upstream itself and not only against mocks; a live signed-in account
-is still external verification. The response carries a backward-compatible
-single bucket and an optional multi-bucket view keyed by metered feature, and
-each bucket carries its quota windows with the used percentage and the reset
-time in Unix seconds. The reading is bound to the account's Codex plan
-bucket: the lowest remaining percentage across that bucket's quota windows and
-its individual spend cap, so the binding constraint decides and unrelated
-metered features never gate the identity. A multi-bucket view with no
-provable Codex bucket fails closed. A used percentage above 100 is
-valid upstream and yields no remaining allowance. A negative or non-numeric
+is still external verification. The same replay reads a successful result too.
+A local fake ChatGPT backend serves the upstream usage payload to the pinned
+app-server, and the pinned build turns that payload into a real result. The
+test asserts the fields the adapter reads, and the handshake must name the
+pinned version, so the assumed response shape and the binary under test are
+both qualified against the pinned build. The response carries a
+backward-compatible single bucket and an optional multi-bucket view keyed by
+metered feature, and each bucket carries its quota windows with the used
+percentage and the reset time in Unix seconds. The reading is bound to the
+account's Codex plan bucket: the lowest remaining percentage across that
+bucket's quota windows and its individual spend cap, so the binding constraint
+decides and unrelated metered features never gate the identity. A multi-bucket
+view with no provable Codex bucket fails closed. A used percentage above 100
+is valid upstream and yields no remaining allowance. A negative or non-numeric
 used percentage is an invalid observation.
+
+Upstream reports the spend cap in the bucket's `individualLimit` snapshot. That
+snapshot carries the cap, the amount used, the percent left, and the reset
+time. The bucket carries the reached flag beside it as `spendControlReached`.
+A bucket can also carry a `credits` snapshot. It holds whether the account has
+credits, whether they are unlimited, and the balance. That snapshot carries no
+percentage of the plan allowance, so it never bounds the reading.
 
 The app-server states whether the account may use ordinary included usage, and
 the reading requires `ordinaryUsageAllowed: true`. A null statement means the

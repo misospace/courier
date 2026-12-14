@@ -904,6 +904,19 @@ bucket without one is not a ChatGPT-plan allowance and fails the check closed.
 A reached limit, a reached spend cap, and a spend cap with nothing left report
 no remaining allowance.
 
+Upstream reports the spend cap in the bucket's `individualLimit` snapshot. That
+snapshot carries the cap, the amount used, the percent left, and the reset
+time. The bucket carries the reached flag beside it as `spendControlReached`.
+A bucket can also carry a `credits` snapshot with the credit balance of the
+account. That snapshot carries no percent of the plan allowance, so it never
+lowers the reading.
+
+Courier's CI replays this read against a pinned Codex app-server release. The
+test starts the pinned app-server on a Unix socket and lets a local fake
+ChatGPT backend serve the upstream usage payload. The pinned build turns that
+payload into a real answer, and the test checks the fields Courier reads. No
+live ChatGPT account is needed.
+
 A quota window that reset more than a minute ago carries no current capacity,
 so the reading is stale and the identity fails closed until the next poll. The
 one-minute tolerance exists because the reset instant trails the live window
