@@ -57,6 +57,11 @@ baked_tool_manifest_ok() {
     echo "$image: $tool: the $kind manifest $path is empty" >&2
     return 1
   fi
+  # bash read drops NUL bytes, so a manifest carrying one would validate a path other than the recorded one.
+  if [[ "$(wc -c < "$path")" -ne "$(tr -d '\000' < "$path" | wc -c)" ]]; then
+    echo "$image: $tool: the $kind manifest $path contains a NUL byte" >&2
+    return 1
+  fi
 }
 
 # A symlinked directory inside the notice tree would carry content from outside it.

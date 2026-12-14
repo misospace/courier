@@ -456,6 +456,18 @@ build_notice_tree "$tree"
 printf 'example.com/li\tb v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$tree/modules.txt"
 check_notices "a module path containing whitespace fails" 1 "$tree"
 
+# bash read drops NUL bytes, so a manifest carrying one would validate a
+# path other than the recorded one; the manifest is rejected before parsing.
+tree="$work/notices-nul-module-manifest"
+build_notice_tree "$tree"
+{ printf 'example.com/li'; printf '\000'; printf 'b v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n'; } > "$tree/modules.txt"
+check_notices "a module manifest containing a NUL byte fails" 1 "$tree"
+
+tree="$work/notices-nul-notice-manifest"
+build_notice_tree "$tree"
+{ printf 'example.com/lib LIC'; printf '\000'; printf 'ENSE\nexample.com/lib/sub LICENSE\n'; } > "$tree/notices.txt"
+check_notices "a notice manifest containing a NUL byte fails" 1 "$tree"
+
 tree="$work/notices-escaping-file"
 build_notice_tree "$tree"
 printf 'example.com/lib LICENSE\nexample.com/lib ../../LICENSE\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
