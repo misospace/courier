@@ -371,6 +371,183 @@ else
   fi
 fi
 
+# The go image notice contract: every module a baked tool's module manifest
+# lists must carry the license and notice files the tool's notice manifest
+# records, and every recorded file must exist and be non-empty. The check
+# lives in a function so the contract is exercised here against fixture trees,
+# without building an image. The recorded paths are plain relative paths and
+# the recorded files are real files inside the tool's own notice tree, so a
+# manifest naming a path outside that tree, or standing a symlink in for a
+# notice file, fails the contract.
+# shellcheck source=hack/verify-image-licenses.sh
+source "$script_dir/verify-image-licenses.sh"
+
+build_notice_tree() {
+  local root="$1"
+  mkdir -p "$root/modules/example.com/lib/sub"
+  printf 'example.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$root/modules.txt"
+  printf 'example.com/lib LICENSE\nexample.com/lib/sub LICENSE\n' > "$root/notices.txt"
+  printf 'parent notice\n' > "$root/modules/example.com/lib/LICENSE"
+  printf 'child notice\n' > "$root/modules/example.com/lib/sub/LICENSE"
+}
+
+check_notices() {
+  local desc="$1" expected="$2" tree="$3"
+  local rc
+  case_n=$((case_n + 1))
+  check_baked_tool_notices fixture "$tree" controller-gen >/dev/null 2>&1 && rc=0 || rc=$?
+  if [ "$rc" -eq "$expected" ]; then
+    report PASS "notices: $desc"
+  else
+    report FAIL "notices: $desc" "rc=$rc want=$expected"
+  fi
+}
+
+tree="$work/notices-complete"
+build_notice_tree "$tree"
+check_notices "complete tree passes" 0 "$tree"
+
+tree="$work/notices-missing-file"
+build_notice_tree "$tree"
+rm "$tree/modules/example.com/lib/LICENSE"
+check_notices "missing expected file fails" 1 "$tree"
+
+tree="$work/notices-empty-file"
+build_notice_tree "$tree"
+: > "$tree/modules/example.com/lib/LICENSE"
+check_notices "empty expected file fails" 1 "$tree"
+
+tree="$work/notices-nested-module"
+build_notice_tree "$tree"
+printf 'example.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+rm "$tree/modules/example.com/lib/LICENSE"
+check_notices "nested child module files do not satisfy the parent module" 1 "$tree"
+
+tree="$work/notices-unlisted-module"
+build_notice_tree "$tree"
+printf 'example.com/lib LICENSE\nexample.com/lib/sub LICENSE\nexample.com/other LICENSE\n' > "$tree/notices.txt"
+check_notices "a module missing from modules.txt fails" 1 "$tree"
+
+tree="$work/notices-no-manifest"
+build_notice_tree "$tree"
+rm "$tree/notices.txt"
+check_notices "missing notices.txt fails" 1 "$tree"
+
+tree="$work/notices-dotdot-module"
+build_notice_tree "$tree"
+printf 'example.com/../evil v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$tree/modules.txt"
+printf 'example.com/../evil LICENSE\nexample.com/lib LICENSE\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+check_notices "a module path with a .. component fails" 1 "$tree"
+
+tree="$work/notices-absolute-module"
+build_notice_tree "$tree"
+printf '/etc/passwd v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$tree/modules.txt"
+printf '/etc/passwd LICENSE\nexample.com/lib LICENSE\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+check_notices "an absolute module path fails" 1 "$tree"
+
+tree="$work/notices-empty-component-module"
+build_notice_tree "$tree"
+printf 'example.com//lib v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$tree/modules.txt"
+printf 'example.com//lib LICENSE\nexample.com/lib LICENSE\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+check_notices "a module path with an empty component fails" 1 "$tree"
+
+tree="$work/notices-whitespace-module"
+build_notice_tree "$tree"
+printf 'example.com/li\tb v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$tree/modules.txt"
+check_notices "a module path containing whitespace fails" 1 "$tree"
+
+# bash read drops NUL bytes, so a manifest carrying one would validate a
+# path other than the recorded one; the manifest is rejected before parsing.
+tree="$work/notices-nul-module-manifest"
+build_notice_tree "$tree"
+{ printf 'example.com/li'; printf '\000'; printf 'b v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n'; } > "$tree/modules.txt"
+check_notices "a module manifest containing a NUL byte fails" 1 "$tree"
+
+tree="$work/notices-nul-notice-manifest"
+build_notice_tree "$tree"
+{ printf 'example.com/lib LIC'; printf '\000'; printf 'ENSE\nexample.com/lib/sub LICENSE\n'; } > "$tree/notices.txt"
+check_notices "a notice manifest containing a NUL byte fails" 1 "$tree"
+
+tree="$work/notices-escaping-file"
+build_notice_tree "$tree"
+printf 'example.com/lib LICENSE\nexample.com/lib ../../LICENSE\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+check_notices "a notice file path escaping the notice tree fails" 1 "$tree"
+
+tree="$work/notices-trailing-slash-file"
+build_notice_tree "$tree"
+printf 'example.com/lib LICENSE\nexample.com/lib sub/\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+check_notices "a notice file path with a trailing separator fails" 1 "$tree"
+
+tree="$work/notices-symlinked-file"
+build_notice_tree "$tree"
+printf 'outside notice\n' > "$work/outside-LICENSE"
+rm "$tree/modules/example.com/lib/LICENSE"
+ln -s "$work/outside-LICENSE" "$tree/modules/example.com/lib/LICENSE"
+check_notices "a symlinked notice file fails" 1 "$tree"
+
+tree="$work/notices-symlinked-module-dir"
+build_notice_tree "$tree"
+mkdir -p "$work/outside-lib/sub"
+printf 'outside notice\n' > "$work/outside-lib/LICENSE"
+printf 'outside child notice\n' > "$work/outside-lib/sub/LICENSE"
+rm -rf "$tree/modules/example.com/lib"
+ln -s "$work/outside-lib" "$tree/modules/example.com/lib"
+check_notices "a symlinked module directory fails" 1 "$tree"
+
+tree="$work/notices-symlinked-manifest"
+build_notice_tree "$tree"
+mv "$tree/notices.txt" "$work/real-notices.txt"
+ln -s "$work/real-notices.txt" "$tree/notices.txt"
+check_notices "a symlinked notices.txt fails" 1 "$tree"
+
+tree="$work/notices-symlinked-module-manifest"
+build_notice_tree "$tree"
+mv "$tree/modules.txt" "$work/real-modules.txt"
+ln -s "$work/real-modules.txt" "$tree/modules.txt"
+check_notices "a symlinked modules.txt fails" 1 "$tree"
+
+tree="$work/notices-symlinked-tool-dir"
+mkdir -p "$work/notices-symlinked-tool-dir-parent"
+build_notice_tree "$work/outside-tool"
+ln -s "$work/outside-tool" "$work/notices-symlinked-tool-dir-parent/controller-gen"
+check_notices "a symlinked tool notice tree fails" 1 "$work/notices-symlinked-tool-dir-parent/controller-gen"
+
+tree="$work/notices-symlinked-tool-parent"
+mkdir -p "$tree"
+build_notice_tree "$work/outside-tool-parent"
+ln -s "$work/outside-tool-parent" "$tree/controller-gen"
+check_notices "a symlinked tool tree parent fails" 1 "$tree/controller-gen"
+
+tree="$work/notices-symlinked-modules-dir"
+build_notice_tree "$tree"
+mkdir -p "$work/outside-modules"
+printf 'outside notice\n' > "$work/outside-modules/LICENSE"
+rm -rf "$tree/modules"
+ln -s "$work/outside-modules" "$tree/modules"
+check_notices "a symlinked modules directory fails" 1 "$tree"
+
+# The tool's own license file is a notice file too: a symlink in its place
+# would satisfy the check with content the image does not carry there.
+check_notice_file() {
+  local desc="$1" expected="$2" path="$3"
+  local rc
+  case_n=$((case_n + 1))
+  baked_tool_notice_file_ok fixture controller-gen "$path" >/dev/null 2>&1 && rc=0 || rc=$?
+  if [ "$rc" -eq "$expected" ]; then
+    report PASS "notices: $desc"
+  else
+    report FAIL "notices: $desc" "rc=$rc want=$expected"
+  fi
+}
+
+printf 'controller-gen license\n' > "$work/tool-LICENSE"
+check_notice_file "a real tool license passes" 0 "$work/tool-LICENSE"
+check_notice_file "a missing tool license fails" 1 "$work/no-such-LICENSE"
+: > "$work/empty-LICENSE"
+check_notice_file "an empty tool license fails" 1 "$work/empty-LICENSE"
+ln -s "$work/tool-LICENSE" "$work/symlinked-LICENSE"
+check_notice_file "a symlinked tool license fails" 1 "$work/symlinked-LICENSE"
+
 # Mise pin drift (#768): the pinned launcher version must agree across
 # hack/bootstrap.sh, Dockerfile, and .mise/config.toml (the keep-together
 # contract in bootstrap.sh's bump comment), and the linux-x64 digest must
