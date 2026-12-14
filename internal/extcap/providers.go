@@ -31,7 +31,11 @@ type providerSpec struct {
 	// no credential, so an unauthenticated in-cluster endpoint is reachable
 	// without ever sending a bearer in cleartext (#982).
 	allowInsecureBaseURL bool
-	newProvider          func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error)
+	// webSocketEndpoint marks a provider whose baseURL is a WebSocket origin
+	// rather than an HTTP one, so it is validated with the ws/wss rules
+	// instead of the http/https ones (#985).
+	webSocketEndpoint bool
+	newProvider       func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error)
 }
 
 var builtinProviders = map[string]providerSpec{
@@ -49,6 +53,13 @@ var builtinProviders = map[string]providerSpec{
 		allowInsecureBaseURL: true,
 		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
 			return newPrometheusProvider(cfg, client, lookup)
+		},
+	},
+	ProviderCodex: {
+		requiresCredential: true,
+		webSocketEndpoint:  true,
+		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
+			return newCodexProvider(cfg, client, lookup)
 		},
 	},
 }

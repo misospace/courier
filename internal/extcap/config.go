@@ -144,7 +144,11 @@ func ValidateCheck(cfg *CheckConfig) error {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = spec.defaultBaseURL
 	}
-	if err := validateBaseURL(name, cfg.BaseURL, !spec.allowInsecureBaseURL || hasCredential); err != nil {
+	if spec.webSocketEndpoint {
+		if err := validateWebSocketBaseURL(name, cfg.BaseURL); err != nil {
+			return err
+		}
+	} else if err := validateBaseURL(name, cfg.BaseURL, !spec.allowInsecureBaseURL || hasCredential); err != nil {
 		return err
 	}
 	switch {
@@ -212,6 +216,42 @@ func validateBaseURL(name, raw string, requireHTTPS bool) error {
 	}
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return fmt.Errorf("%s: baseURL must not carry a query or fragment", name)
+	}
+	return nil
+}
+
+// validateWebSocketBaseURL keeps a WebSocket endpoint a bare origin: the ws
+// or wss scheme, a host, and no userinfo, query, fragment, or path. Plain ws
+// is accepted because the credential is the app-server's own local capability
+// token — never a provider subscription credential — and the app-server is an
+// operator-run service inside the operator's own trust boundary; wss is
+// required once the endpoint leaves that boundary. Errors never quote the raw
+// URL: it may itself carry the credential the check was meant to keep in a
+// Secret (#985).
+func validateWebSocketBaseURL(name, raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("%s: baseURL is required", name)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s: baseURL is not a valid URL", name)
+	}
+	switch u.Scheme {
+	case "wss", "ws":
+	default:
+		return fmt.Errorf("%s: baseURL must use the ws or wss scheme", name)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s: baseURL must not carry userinfo; credentials belong in the credential Secret reference", name)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%s: baseURL must include a host", name)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("%s: baseURL must not carry a query or fragment", name)
+	}
+	if u.Path != "" && u.Path != "/" {
+		return fmt.Errorf("%s: baseURL must not carry a path", name)
 	}
 	return nil
 }

@@ -713,7 +713,7 @@ The cluster canary proves the kubelet's projection and the worker pod's read
 of an asset. The checkout canary proves the chain and the model's use of the
 instruction. Neither one replaces the other.
 
-## External capacity admission (#981, #982)
+## External capacity admission (#981, #982, #985)
 
 External capacity admission gates new work on a provider's reported
 remaining quota instead of cluster resources. When enabled, the manager
@@ -825,6 +825,65 @@ externalCapacity:
       resumeAtPercent: 25
       pollIntervalSeconds: 30
 ```
+
+A third provider, `codex`, gates a capacity identity on the remaining
+ChatGPT-plan allowance of a Codex account. The allowance belongs to the
+ChatGPT plan. It does not cover separately billed API usage.
+
+Courier does not sign in to ChatGPT. A Codex app-server that you run holds the
+ChatGPT sign-in. Courier reads the allowance from that app-server over a
+WebSocket connection. The app-server needs a bearer token, and you put that
+token in a Secret:
+
+```sh
+kubectl -n <operator-namespace> create secret generic courier-codex \
+  --from-literal=token=<app-server token>
+```
+
+The check points at the app-server:
+
+```yaml
+# charts/courier values: a codex check
+externalCapacity:
+  enabled: true
+  checks:
+    - capacityID: codex-plan
+      provider: codex
+      baseURL: wss://codex-appserver.example.com
+      credentialSecretName: courier-codex
+      credentialSecretKey: token
+      blockAtPercent: 20
+      resumeAtPercent: 40
+```
+
+The check needs `baseURL`, `credentialSecretName`, and `credentialSecretKey`.
+It has no `modelName`, no `query`, and no `maxSampleAgeSeconds`.
+
+`baseURL` must use the `ws://` or `wss://` scheme. Use `wss://` when the
+app-server sits outside your cluster. The manager checks the server certificate
+against the certificate authorities in the manager image. To use a private
+certificate authority, mount a certificate bundle and set `SSL_CERT_FILE` on
+the manager container.
+
+Start the app-server with WebSocket authentication, for example:
+
+```sh
+codex app-server --listen ws://0.0.0.0:4500 \
+  --ws-auth capability-token --ws-token-file /etc/codex/app-server-token
+```
+
+Courier sends three messages to the app-server. It initializes the connection,
+it acknowledges the initialization, and it reads the rate limits. The reading
+is the lowest remaining percentage across every quota window of every metered
+bucket. A quota window that already reset carries no current capacity, so the
+reading is stale and the identity fails closed until the next poll. An account
+that reached a limit reports no remaining allowance.
+
+If the app-server signs in with an API key, the rate-limit read fails. The
+identity then fails closed and blocks new work.
+
+OpenAI documents the WebSocket transport of the app-server as experimental and
+unsupported. The check stays opt-in, so you decide whether to use it.
 
 This admission is best-effort, not an atomic reservation shared with other
 clients: it does not coordinate with other agents, Dispatch, the router, or the

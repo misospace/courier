@@ -151,16 +151,16 @@ cron:
   # -- Cron discovery poll interval.
   pollInterval: 30s
 
-# -- External capacity admission (#981 minimax, #982 prometheus). Off by
-#    default. When enabled, the checks are written to a release ConfigMap,
+# -- External capacity admission (#981 minimax, #982 prometheus, #985 codex). Off
+#    by default. When enabled, the checks are written to a release ConfigMap,
 #    mounted into the manager, and read through --external-capacity-checks-file.
 #    The manager blocks new discovery and admission for a capacity identity
 #    while the provider reports remaining at or below blockAtPercent, and
 #    resumes only at or above resumeAtPercent. Unknown, stale, or invalid
 #    readings fail closed; runs already admitted finish. Each check sets
 #    capacityID (the LaneProfile capacity identity it gates) and provider
-#    (minimax or prometheus). Other fields depend on the provider, and the
-#    manager rejects a check that is missing one it needs:
+#    (minimax, prometheus, or codex). Other fields depend on the provider, and
+#    the manager rejects a check that is missing one it needs:
 #      minimax: modelName, credentialSecretName, and credentialSecretKey
 #        naming the Secret entry holding the subscription key. The file
 #        carries Secret references only, never token values.
@@ -174,6 +174,11 @@ cron:
 #        below does. baseURL is required, and a credential is optional: an
 #        unauthenticated in-cluster Prometheus may use plain http, but a check
 #        that carries a credential must use https or a loopback host.
+#      codex: baseURL (the Codex app-server WebSocket endpoint, ws:// or
+#        wss://) and credentialSecretName and credentialSecretKey naming the
+#        Secret entry that holds the app-server bearer token. The app-server
+#        holds the ChatGPT sign-in, so Courier never holds a ChatGPT
+#        credential. This provider has no model dimension.
 #    Optional fields fall back to manager defaults when omitted: blockAtPercent
 #    50, resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and
 #    maxAgeSeconds 2x the poll interval. The chart forwards these fields as
@@ -212,6 +217,17 @@ externalCapacity:
   #   blockAtPercent: 15        # block when usable headroom falls to or below this
   #   resumeAtPercent: 25       # resume only once this much headroom is back
   #   pollIntervalSeconds: 30
+  # A codex check (ChatGPT-plan allowance read from a Codex app-server).
+  # The app-server holds the ChatGPT sign-in. Courier reads the app-server
+  # over a WebSocket and presents the app-server bearer token from a Secret.
+  # - capacityID: codex-plan
+  #   provider: codex
+  #   baseURL: wss://codex-appserver.example.com
+  #   credentialSecretName: courier-codex
+  #   credentialSecretKey: token
+  #   blockAtPercent: 20        # block new work at or below this remaining percent
+  #   resumeAtPercent: 40       # resume only at or above this percent (hysteresis band)
+  #   pollIntervalSeconds: 60
 
 # -- Secure topology (HARNESS.md). Disabled by default: the legacy
 # single-pod coordinator remains explicitly insecure. When enabled, every

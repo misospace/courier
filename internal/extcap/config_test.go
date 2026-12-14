@@ -405,3 +405,118 @@ func TestValidateCheckMinimaxForbidsQueryAndSampleAge(t *testing.T) {
 		}
 	})
 }
+
+func codexConfig(baseURL string) CheckConfig {
+	return CheckConfig{
+		CapacityID:           "codex-pool",
+		ProviderName:         ProviderCodex,
+		CredentialSecretName: "courier-codex",
+		CredentialSecretKey:  "token",
+		BaseURL:              baseURL,
+	}
+}
+
+// TestValidateCheckCodex pins the codex check's validation contract: the
+// endpoint is a WebSocket origin, the credential Secret reference is
+// mandatory, and the provider has no model, query, or backend-sample
+// dimension (#985).
+func TestValidateCheckCodex(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     CheckConfig
+		wantErr string
+	}{
+		{"valid ws endpoint", codexConfig("ws://codex-appserver.svc:8080"), ""},
+		{"valid wss endpoint", codexConfig("wss://codex-appserver.example.com"), ""},
+		{"valid ws endpoint with trailing slash", codexConfig("ws://codex-appserver.svc:8080/"), ""},
+		{"missing baseURL", codexConfig(""), "baseURL is required"},
+		{"http rejected", codexConfig("http://codex-appserver.svc:8080"), "ws or wss"},
+		{"https rejected", codexConfig("https://codex-appserver.svc:8080"), "ws or wss"},
+		{"userinfo rejected", codexConfig("ws://user:SENTINEL-pa5sword@codex-appserver.svc"), "userinfo"},
+		{"query rejected", codexConfig("ws://codex-appserver.svc?token=SENTINEL-query"), "query or fragment"},
+		{"fragment rejected", codexConfig("ws://codex-appserver.svc#SENTINEL-fragment"), "query or fragment"},
+		{"path rejected", codexConfig("ws://codex-appserver.svc/v1"), "path"},
+		{"missing host rejected", codexConfig("ws://"), "host"},
+		{
+			"missing credential name",
+			func() CheckConfig {
+				c := codexConfig("ws://codex-appserver.svc:8080")
+				c.CredentialSecretName = ""
+				return c
+			}(),
+			"credentialSecretName is required",
+		},
+		{
+			"missing credential key",
+			func() CheckConfig {
+				c := codexConfig("ws://codex-appserver.svc:8080")
+				c.CredentialSecretKey = ""
+				return c
+			}(),
+			"credentialSecretKey is required",
+		},
+		{
+			"modelName rejected",
+			func() CheckConfig { c := codexConfig("ws://codex-appserver.svc:8080"); c.ModelName = "gpt-5"; return c }(),
+			"no model dimension",
+		},
+		{
+			"query expression rejected",
+			func() CheckConfig { c := codexConfig("ws://codex-appserver.svc:8080"); c.Query = "up"; return c }(),
+			"does not read a query expression",
+		},
+		{
+			"maxSampleAgeSeconds rejected",
+			func() CheckConfig {
+				c := codexConfig("ws://codex-appserver.svc:8080")
+				c.MaxSampleAgeSeconds = 60
+				return c
+			}(),
+			"maxSampleAgeSeconds is not supported",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			err := ValidateCheck(&cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateCheck: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateCheck error = %v, want containing %q", err, tc.wantErr)
+			}
+			if !strings.HasPrefix(err.Error(), "check ") {
+				t.Fatalf("error %q lacks check prefix", err)
+			}
+			if strings.Contains(err.Error(), "SENTINEL") {
+				t.Fatalf("error echoes credential material: %v", err)
+			}
+		})
+	}
+}
+
+// TestParseChecksCodex pins that a codex check parses with its WebSocket
+// endpoint and its credential reference, and that the provider has no model
+// dimension to default (#985).
+func TestParseChecksCodex(t *testing.T) {
+	const doc = `checks:
+  - capacityID: codex-pool
+    provider: codex
+    baseURL: ws://codex-appserver.svc:8080
+    credentialSecretName: courier-codex
+    credentialSecretKey: token
+`
+	checks, err := ParseChecks([]byte(doc))
+	if err != nil {
+		t.Fatalf("ParseChecks: %v", err)
+	}
+	if checks[0].BaseURL != "ws://codex-appserver.svc:8080" {
+		t.Fatalf("BaseURL = %q, want the WebSocket endpoint", checks[0].BaseURL)
+	}
+	if checks[0].ModelName != "" {
+		t.Fatalf("ModelName = %q, want none", checks[0].ModelName)
+	}
+}
