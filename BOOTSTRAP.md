@@ -880,9 +880,10 @@ codex app-server --listen ws://0.0.0.0:4500 \
 
 Courier sends three messages to the app-server. It initializes the connection,
 it acknowledges the initialization, and it reads the rate limits. The
-app-server's protocol is not JSON-RPC 2.0 — it neither sends nor expects a
-`jsonrpc` member — and the rate-limits read is not experimental, so Courier
-asks for no experimental capability. The acknowledgement carries no params.
+app-server's protocol is not JSON-RPC 2.0. The app-server neither sends nor
+expects a `jsonrpc` member. The rate-limits read is not experimental, so
+Courier asks for no experimental capability. The acknowledgement carries no
+params.
 
 The reading is the lowest remaining percentage across every quota window of
 every metered bucket and every individual spend cap. The app-server also says
