@@ -158,9 +158,28 @@ def image_document(target, packages=None, notices_extra=(), npm_packages=(), bin
                 "size": 7,
             }
         )
+    if kind == "go":
+        for tool, module in (("controller-gen", "example.com/cg/dep"), ("helm", "example.com/helm/dep")):
+            notices.append(
+                {
+                    "path": f"/usr/share/doc/courier/third-party/{tool}/modules/{module}/LICENSE",
+                    "sha256": "0" * 64,
+                    "size": 4,
+                }
+            )
     notices.extend(notices_extra)
     if toolchain is None:
-        toolchain = {"go_version": None, "tool_pins": {}, "envtest": [], "mise_installs": [], "repo_binaries": []}
+        toolchain = {
+            "go_version": None,
+            "tool_pins": {},
+            "envtest": [],
+            "mise_installs": [],
+            "repo_binaries": [],
+            "controller_gen_modules": [],
+            "helm_modules": [],
+            "controller_gen_notices": [],
+            "helm_notices": [],
+        }
         if kind == "go":
             toolchain = {
                 "go_version": "go1.27.5",
@@ -179,6 +198,10 @@ def image_document(target, packages=None, notices_extra=(), npm_packages=(), bin
                 ],
                 "mise_installs": ["go/1.27.5", "helm/4.3.3"],
                 "repo_binaries": [],
+                "controller_gen_modules": [{"module": "example.com/cg/dep", "version": "v1.0.0"}],
+                "helm_modules": [{"module": "example.com/helm/dep", "version": "v2.0.0"}],
+                "controller_gen_notices": [{"module": "example.com/cg/dep", "files": ["LICENSE"]}],
+                "helm_notices": [{"module": "example.com/helm/dep", "files": ["LICENSE"]}],
             }
     return {
         "schema": inv.SCHEMA_IMAGE,
@@ -322,6 +345,16 @@ class ParsingTests(unittest.TestCase):
     def test_tool_pins(self):
         pins = inv.parse_tool_pins("controller-gen v0.16.5\nsetup-envtest release-0.25\n")
         self.assertEqual(pins, {"controller-gen": "v0.16.5", "setup-envtest": "release-0.25"})
+
+    def test_module_manifest_parses_path_version(self):
+        text = "github.com/fatih/color v1.18.0\nhelm.sh/helm/v3 v3.18.6\n\nmalformed-line\n"
+        self.assertEqual(
+            inv.parse_module_manifest(text),
+            [
+                {"module": "github.com/fatih/color", "version": "v1.18.0"},
+                {"module": "helm.sh/helm/v3", "version": "v3.18.6"},
+            ],
+        )
 
     def test_strip_epoch(self):
         self.assertEqual(inv.strip_epoch("1:2.36-9"), "2.36-9")
@@ -768,6 +801,161 @@ class AuditTests(unittest.TestCase):
         violations = inv.audit_image(document)
         self.assertTrue(any("helm/LICENSE" in problem for problem, _ in violations))
 
+    def test_go_image_without_controller_gen_module_tree_fails(self):
+        document = image_document("coordinator-go")
+        document["notices"] = [n for n in document["notices"] if "/third-party/controller-gen/modules/" not in n["path"]]
+        violations = inv.audit_image(document)
+        self.assertTrue(
+            any("missing or empty notice file LICENSE for controller-gen module example.com/cg/dep" in problem for problem, _ in violations)
+        )
+
+    def test_go_image_without_helm_module_tree_fails(self):
+        document = image_document("harness-go")
+        document["notices"] = [n for n in document["notices"] if "/third-party/helm/modules/" not in n["path"]]
+        violations = inv.audit_image(document)
+        self.assertTrue(
+            any("missing or empty notice file LICENSE for helm module example.com/helm/dep" in problem for problem, _ in violations)
+        )
+
+    def test_go_image_missing_one_module_notice_fails(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_modules"].append({"module": "example.com/cg/other", "version": "v1.1.0"})
+        document["toolchain"]["controller_gen_notices"].append({"module": "example.com/cg/other", "files": ["NOTICE"]})
+        document["notices"].append(
+            {
+                "path": "/usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/other/NOTICE",
+                "sha256": "0" * 64,
+                "size": 4,
+            }
+        )
+        document["notices"] = [
+            n for n in document["notices"] if "/third-party/controller-gen/modules/example.com/cg/dep/" not in n["path"]
+        ]
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertTrue(
+            any("missing or empty notice file LICENSE for controller-gen module example.com/cg/dep" in problem for problem in problems)
+        )
+        self.assertFalse(any("cg/other" in problem for problem in problems))
+
+    def test_go_image_module_prefix_does_not_satisfy_a_longer_module(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_modules"].append({"module": "example.com/cg/dep-extended", "version": "v1.1.0"})
+        document["toolchain"]["controller_gen_notices"].append({"module": "example.com/cg/dep-extended", "files": ["LICENSE"]})
+        document["notices"] = [
+            n for n in document["notices"] if "/third-party/controller-gen/modules/example.com/cg/dep/" not in n["path"]
+        ]
+        document["notices"].append(
+            {
+                "path": "/usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep-extended/LICENSE",
+                "sha256": "0" * 64,
+                "size": 4,
+            }
+        )
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("missing or empty notice file LICENSE for controller-gen module example.com/cg/dep", problems)
+        self.assertFalse(any("dep-extended" in problem for problem in problems))
+
+    def test_go_image_nested_module_files_do_not_satisfy_the_parent_module(self):
+        # The notice files of example.com/lib/sub live under the parent
+        # module's directory, but they are the child's files: the parent
+        # module still carries no notice file of its own.
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_modules"] = [
+            {"module": "example.com/lib", "version": "v1.0.0"},
+            {"module": "example.com/lib/sub", "version": "v0.1.0"},
+        ]
+        document["toolchain"]["controller_gen_notices"] = [{"module": "example.com/lib/sub", "files": ["LICENSE"]}]
+        document["notices"] = [
+            n for n in document["notices"] if "/third-party/controller-gen/modules/example.com/cg/" not in n["path"]
+        ]
+        document["notices"].append(
+            {
+                "path": "/usr/share/doc/courier/third-party/controller-gen/modules/example.com/lib/sub/LICENSE",
+                "sha256": "0" * 64,
+                "size": 4,
+            }
+        )
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no license or notice file recorded for controller-gen module example.com/lib", problems)
+        self.assertFalse(any("example.com/lib/sub" in problem for problem in problems))
+
+    def test_go_image_module_without_expected_files_fails(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_notices"] = [{"module": "example.com/cg/dep", "files": []}]
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no license or notice file recorded for controller-gen module example.com/cg/dep", problems)
+
+    def test_go_image_notice_manifest_naming_an_unlisted_module_fails(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_notices"].append({"module": "example.com/cg/other", "files": ["LICENSE"]})
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn(
+            "the notice manifest names controller-gen module example.com/cg/other, which the module manifest does not list",
+            problems,
+        )
+
+    def test_go_image_module_path_with_a_parent_component_fails(self):
+        # A recorded module path that walks out of the tool's own notice tree
+        # would satisfy the contract with a module the tool does not carry.
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_modules"] = [{"module": "example.com/../evil", "version": "v1.0.0"}]
+        document["toolchain"]["controller_gen_notices"] = [{"module": "example.com/../evil", "files": ["LICENSE"]}]
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertTrue(any("invalid module path example.com/../evil" in problem for problem in problems))
+        self.assertTrue(any("the path has a .. component" in problem for problem in problems))
+
+    def test_go_image_notice_file_path_with_a_parent_component_fails(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_notices"] = [{"module": "example.com/cg/dep", "files": ["../../LICENSE"]}]
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertTrue(
+            any("invalid path ../../LICENSE for module example.com/cg/dep" in problem for problem in problems)
+        )
+        # the offending path is not counted as a carried notice file
+        self.assertIn("no license or notice file recorded for controller-gen module example.com/cg/dep", problems)
+
+    def test_walk_files_does_not_record_a_symlinked_file(self):
+        # A symlinked notice file can point at content outside the tree, so
+        # the walk never records it as a carried notice file.
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "LICENSE").write_text("notice\n", encoding="utf-8")
+            os.symlink(str(Path(root, "LICENSE")), str(Path(root, "COPYING")))
+            entries = inv.walk_files(root)
+        self.assertEqual([entry["path"] for entry in entries], ["LICENSE"])
+
+    def test_go_image_without_the_notice_manifest_fails(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_notices"] = []
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no controller-gen notice manifest recorded", problems)
+
+    def test_go_image_empty_expected_notice_file_fails(self):
+        document = image_document("coordinator-go")
+        for notice in document["notices"]:
+            if notice["path"].endswith("/third-party/controller-gen/modules/example.com/cg/dep/LICENSE"):
+                notice["size"] = 0
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("missing or empty notice file LICENSE for controller-gen module example.com/cg/dep", problems)
+
+    def test_go_image_without_recorded_modules_fails(self):
+        document = image_document("harness-go")
+        document["toolchain"]["helm_modules"] = []
+        document["notices"] = [n for n in document["notices"] if "/third-party/helm/modules/" not in n["path"]]
+        violations = inv.audit_image(document)
+        self.assertTrue(any("no helm modules recorded" in problem for problem, _ in violations))
+
+    def test_missing_controller_gen_modules_manifest_fails(self):
+        document = image_document("coordinator-go")
+        document["notices"] = [n for n in document["notices"] if not n["path"].endswith("controller-gen/modules.txt")]
+        violations = inv.audit_image(document)
+        self.assertTrue(any("controller-gen/modules.txt" in problem for problem, _ in violations))
+
+    def test_missing_helm_modules_manifest_fails(self):
+        document = image_document("harness-go")
+        document["notices"] = [n for n in document["notices"] if not n["path"].endswith("helm/modules.txt")]
+        violations = inv.audit_image(document)
+        self.assertTrue(any("helm/modules.txt" in problem for problem, _ in violations))
+
     def test_coordinator_contract_does_not_require_the_go_tool_notices(self):
         document = image_document("coordinator")
         self.assertEqual(inv.audit_image(document), [])
@@ -913,7 +1101,9 @@ class DockerExtractTests(unittest.TestCase):
     `--format '{{json .}}'` prints one bare object, so a regression to the
     template form fails here. It words a missing path differently for the
     directory and file forms, as docker does across versions and storage
-    backends, because the extractor must not read that wording.
+    backends, because the extractor must not read that wording. It copies
+    symlinks as symlinks, as docker cp does, so a symlinked notice file stays
+    a symlink in the extracted tree.
     """
 
     FAKE_DOCKER = r'''
@@ -958,11 +1148,11 @@ if argv[0] == "cp":
             err("Error: No such container:path: " + container + ":" + path)
         err("Error: Could not copy source path " + path)
     if contents:
-        shutil.copytree(source, dest, dirs_exist_ok=True)
+        shutil.copytree(source, dest, dirs_exist_ok=True, symlinks=True)
     elif os.path.isdir(source):
-        shutil.copytree(source, os.path.join(dest, os.path.basename(path)))
+        shutil.copytree(source, os.path.join(dest, os.path.basename(path)), symlinks=True)
     else:
-        shutil.copy(source, dest)
+        shutil.copy(source, dest, follow_symlinks=False)
     raise SystemExit(0)
 err("fake docker: unsupported arguments " + " ".join(argv))
 '''
@@ -999,7 +1189,13 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         "usr/share/doc/courier/third-party/git/COPYING": "git",
         "usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz": "tarball",
         "usr/share/doc/courier/third-party/controller-gen/LICENSE": "controller-gen",
+        "usr/share/doc/courier/third-party/controller-gen/modules.txt": "example.com/cg/dep v1.0.0\n",
+        "usr/share/doc/courier/third-party/controller-gen/notices.txt": "example.com/cg/dep LICENSE\n",
+        "usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep/LICENSE": "cg dep",
         "usr/share/doc/courier/third-party/helm/LICENSE": "helm",
+        "usr/share/doc/courier/third-party/helm/modules.txt": "example.com/helm/dep v2.0.0\n",
+        "usr/share/doc/courier/third-party/helm/notices.txt": "example.com/helm/dep LICENSE\n",
+        "usr/share/doc/courier/third-party/helm/modules/example.com/helm/dep/LICENSE": "helm dep",
     }
 
     MANIFEST_DIGEST = "sha256:" + "b" * 64
@@ -1020,11 +1216,15 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         self.log = self.root / "calls.log"
         self.invocations = []
 
-    def extract(self, target, files, manifest_digest=None):
+    def extract(self, target, files, manifest_digest=None, links=None):
         for relative, content in files.items():
             path = self.root / "rootfs" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
+        for relative, target_path in (links or {}).items():
+            path = self.root / "rootfs" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(target_path, path)
         self.state.write_text(
             json.dumps({"rootfs": str(self.root / "rootfs"), "inspect": self.IMAGE_INFO}),
             encoding="utf-8",
@@ -1115,8 +1315,159 @@ err("fake docker: unsupported arguments " + " ".join(argv))
             [entry["path"] for entry in document["toolchain"]["repo_binaries"]],
             ["/usr/local/share/courier/tools/bin/controller-gen"],
         )
+        self.assertEqual(
+            document["toolchain"]["controller_gen_modules"],
+            [{"module": "example.com/cg/dep", "version": "v1.0.0"}],
+        )
+        self.assertEqual(
+            document["toolchain"]["helm_modules"],
+            [{"module": "example.com/helm/dep", "version": "v2.0.0"}],
+        )
+        self.assertEqual(
+            document["toolchain"]["controller_gen_notices"],
+            [{"module": "example.com/cg/dep", "files": ["LICENSE"]}],
+        )
+        self.assertEqual(
+            document["toolchain"]["helm_notices"],
+            [{"module": "example.com/helm/dep", "files": ["LICENSE"]}],
+        )
+        notice_paths = {entry["path"] for entry in document["notices"]}
+        self.assertIn("/usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep/LICENSE", notice_paths)
+        self.assertIn("/usr/share/doc/courier/third-party/helm/modules/example.com/helm/dep/LICENSE", notice_paths)
         self.assertEqual(document["copy_errors"], [])
         self.assertEqual(inv.audit_image(document), [])
+
+    def test_extract_does_not_record_a_symlinked_notice_file(self):
+        # docker cp copies a symlink as a symlink, so a notice file that is a
+        # symlink stays out of the inventory and the audit fails it as the
+        # missing notice file it effectively is.
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["usr/share/doc/courier/third-party/controller-gen/notices.txt"] = (
+            "example.com/cg/dep LICENSE\nexample.com/cg/dep COPYING\n"
+        )
+        files["manager"] = "manager"
+        links = {
+            "usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep/COPYING": (
+                "/usr/share/doc/courier/LICENSE"
+            ),
+        }
+        document = self.extract("coordinator-go", files, links=links)
+
+        paths = {entry["path"] for entry in document["notices"]}
+        self.assertNotIn(
+            "/usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep/COPYING",
+            paths,
+        )
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn(
+            "missing or empty notice file COPYING for controller-gen module example.com/cg/dep",
+            problems,
+        )
+
+    def test_extract_does_not_read_a_symlinked_module_manifest(self):
+        # docker cp copies a symlink as a symlink, so a manifest that is a
+        # symlink would be read from outside the tool's own notice tree. The
+        # manifest is not read, so the audit fails it as the missing manifest
+        # it effectively is.
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["manager"] = "manager"
+        del files["usr/share/doc/courier/third-party/controller-gen/modules.txt"]
+        links = {
+            "usr/share/doc/courier/third-party/controller-gen/modules.txt": "../helm/modules.txt",
+        }
+        document = self.extract("coordinator-go", files, links=links)
+
+        self.assertEqual(document["toolchain"]["controller_gen_modules"], [])
+        self.assertEqual(
+            document["toolchain"]["helm_modules"],
+            [{"module": "example.com/helm/dep", "version": "v2.0.0"}],
+        )
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no controller-gen modules recorded", problems)
+        self.assertIn(
+            {
+                "path": "/usr/share/doc/courier/third-party/controller-gen/modules.txt",
+                "error": "the manifest is a symlink",
+            },
+            document["copy_errors"],
+        )
+
+    def test_extract_does_not_read_a_symlinked_notice_manifest(self):
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["manager"] = "manager"
+        del files["usr/share/doc/courier/third-party/controller-gen/notices.txt"]
+        links = {
+            "usr/share/doc/courier/third-party/controller-gen/notices.txt": "../helm/notices.txt",
+        }
+        document = self.extract("coordinator-go", files, links=links)
+
+        self.assertEqual(document["toolchain"]["controller_gen_notices"], [])
+        self.assertEqual(
+            document["toolchain"]["helm_notices"],
+            [{"module": "example.com/helm/dep", "files": ["LICENSE"]}],
+        )
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no controller-gen notice manifest recorded", problems)
+
+    def test_extract_does_not_read_through_a_symlinked_tool_directory(self):
+        # The tool's own notice tree must be a real directory in the image, so
+        # a symlinked one does not hand another directory's manifest to the
+        # tool it stands in for.
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["manager"] = "manager"
+        for relative in list(files):
+            if relative.startswith("usr/share/doc/courier/third-party/controller-gen/"):
+                del files[relative]
+        links = {
+            "usr/share/doc/courier/third-party/controller-gen": "helm",
+        }
+        document = self.extract("coordinator-go", files, links=links)
+
+        self.assertEqual(document["toolchain"]["controller_gen_modules"], [])
+        self.assertEqual(document["toolchain"]["controller_gen_notices"], [])
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no controller-gen modules recorded", problems)
+        self.assertIn("no controller-gen notice manifest recorded", problems)
+
+    def test_extract_records_a_non_directory_manifest_ancestor(self):
+        # A manifest under a parent component that is not a directory cannot
+        # resolve inside the document tree; the extractor records that as a
+        # confinement failure instead of an absent manifest with no reason.
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["manager"] = "manager"
+        for relative in list(files):
+            if relative.startswith("usr/share/doc/courier/third-party/controller-gen/"):
+                del files[relative]
+        files["usr/share/doc/courier/third-party/controller-gen"] = "not a directory"
+        document = self.extract("coordinator-go", files)
+
+        self.assertEqual(document["toolchain"]["controller_gen_modules"], [])
+        self.assertEqual(document["toolchain"]["controller_gen_notices"], [])
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no controller-gen modules recorded", problems)
+        self.assertIn("no controller-gen notice manifest recorded", problems)
+        self.assertIn(
+            {
+                "path": "/usr/share/doc/courier/third-party/controller-gen/modules.txt",
+                "error": "the manifest lies behind a non-directory component",
+            },
+            document["copy_errors"],
+        )
 
     def test_extract_reads_the_distroless_status_database(self):
         # The distroless manager image carries the dpkg database as per-package

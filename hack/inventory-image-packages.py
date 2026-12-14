@@ -11,7 +11,8 @@ extracted facts: the dpkg package database (the combined /var/lib/dpkg/status
 document, or the per-package control files under /var/lib/dpkg/status.d that
 the distroless manager image carries), the npm global tree, Courier's notice
 tree, the baked toolchain (Go VERSION, .tool-pins, envtest assets, mise
-installs), and sha256 digests of every binary under /usr/local/bin. It runs
+installs, and each baked tool's module and notice manifests), and sha256
+digests of every binary under /usr/local/bin. It runs
 where the image exists, so CI runs it inside each image job. A layout path an
 image does not carry (no node_modules in the manager image, for example) is
 recorded as absent with the copy error instead of failing: the notice and
@@ -125,12 +126,33 @@ DOC_CONTRACT = {
         "third-party/opencode/LICENSE",
         "third-party/git/COPYING",
         "third-party/controller-gen/LICENSE",
+        "third-party/controller-gen/modules.txt",
+        "third-party/controller-gen/notices.txt",
         "third-party/helm/LICENSE",
+        "third-party/helm/modules.txt",
+        "third-party/helm/notices.txt",
     ],
 }
 # Extra go-kind contract items checked outside the doc tree.
 ENVTEST_BINARIES = ("etcd", "kube-apiserver", "kubectl")
 TOOL_PIN_NAMES = ("controller-gen", "setup-envtest")
+# Tools whose binary the go image bakes, and the manifest files under each
+# tool's notice directory: the module manifest records the Go module set
+# linked into that binary, the notice manifest records the exact license and
+# notice files each of those modules carries. The go contract also requires
+# every module the module manifest lists to carry its recorded notice files
+# under third-party/<tool>/modules/<module>/.
+BAKED_TOOLS = ("controller-gen", "helm")
+BAKED_TOOL_MODULES_FILE = "modules.txt"
+BAKED_TOOL_NOTICES_FILE = "notices.txt"
+BAKED_TOOL_MODULE_FIELDS = {
+    "controller-gen": "controller_gen_modules",
+    "helm": "helm_modules",
+}
+BAKED_TOOL_NOTICE_FIELDS = {
+    "controller-gen": "controller_gen_notices",
+    "helm": "helm_notices",
+}
 LICENSE_FILE_RE = re.compile(r"^(license|licence|copying|notice|copyright|patents)([^/]*)$", re.IGNORECASE)
 
 
@@ -180,6 +202,31 @@ def walk_files(root, prefix=""):
                 }
             )
     return entries
+
+
+def confined_file(root, relative):
+    """A plain regular file under root, and why it is not one.
+
+    The extractor copies symlinks as symlinks, so a file behind one would be
+    read from outside the extracted tree. The path is None when the file is
+    absent, and the reason says why when the file is present but is not a
+    plain file under root, or when a parent component is not a directory.
+    """
+    components = relative.split("/")
+    current = root
+    for index, component in enumerate(components):
+        current = os.path.join(current, component)
+        if os.path.islink(current):
+            if index == len(components) - 1:
+                return None, "is a symlink"
+            return None, "lies behind a symlinked component"
+        if index < len(components) - 1 and os.path.exists(current) and not os.path.isdir(current):
+            return None, "lies behind a non-directory component"
+    if not os.path.exists(current):
+        return None, ""
+    if not os.path.isfile(current):
+        return None, "is not a regular file"
+    return current, None
 
 
 # ---------------------------------------------------------------------------
@@ -682,7 +729,17 @@ def docker_extract(target, ref, work, manifest_digest=None):
         else:
             document["notices"] = []
 
-        toolchain = {"go_version": None, "tool_pins": {}, "envtest": [], "mise_installs": [], "repo_binaries": []}
+        toolchain = {
+            "go_version": None,
+            "tool_pins": {},
+            "envtest": [],
+            "mise_installs": [],
+            "repo_binaries": [],
+            "controller_gen_modules": [],
+            "helm_modules": [],
+            "controller_gen_notices": [],
+            "helm_notices": [],
+        }
         go_version_path = os.path.join(work, "go-VERSION")
         if cp("/usr/local/go/VERSION", go_version_path, False):
             with open(go_version_path, encoding="utf-8", errors="replace") as handle:
@@ -706,6 +763,20 @@ def docker_extract(target, ref, work, manifest_digest=None):
                     if rel.count(os.sep) <= 1:
                         installs.append(rel.replace(os.sep, "/"))
             toolchain["mise_installs"] = sorted(installs)
+        for tool in BAKED_TOOLS:
+            tool_root = f"third-party/{tool}"
+            manifest, problem = confined_file(doc_root, f"{tool_root}/{BAKED_TOOL_MODULES_FILE}")
+            if problem:
+                copy_errors.append({"path": f"{DOC_DIR}/{tool_root}/{BAKED_TOOL_MODULES_FILE}", "error": f"the manifest {problem}"})
+            if manifest is not None:
+                with open(manifest, encoding="utf-8", errors="replace") as handle:
+                    toolchain[BAKED_TOOL_MODULE_FIELDS[tool]] = parse_module_manifest(handle.read())
+            notices_manifest, problem = confined_file(doc_root, f"{tool_root}/{BAKED_TOOL_NOTICES_FILE}")
+            if problem:
+                copy_errors.append({"path": f"{DOC_DIR}/{tool_root}/{BAKED_TOOL_NOTICES_FILE}", "error": f"the manifest {problem}"})
+            if notices_manifest is not None:
+                with open(notices_manifest, encoding="utf-8", errors="replace") as handle:
+                    toolchain[BAKED_TOOL_NOTICE_FIELDS[tool]] = parse_notice_manifest(handle.read())
         document["toolchain"] = toolchain
 
         bin_root = os.path.join(work, "usr-local-bin")
@@ -736,6 +807,38 @@ def parse_tool_pins(text):
         if name.strip() and version.strip():
             pins[name.strip()] = version.strip()
     return pins
+
+
+def parse_module_manifest(text):
+    """The Go module set of a baked tool: [{module, version}] from `path version` lines.
+
+    Lines are the build info of the baked binary written by the Dockerfile
+    toolchain stage. A line without both fields is skipped, so a stray header
+    or blank does not invent a module.
+    """
+    modules = []
+    for line in text.splitlines():
+        module, _, version = line.strip().partition(" ")
+        if module and version:
+            modules.append({"module": module, "version": version})
+    return modules
+
+
+def parse_notice_manifest(text):
+    """The notice files a baked tool carries: [{module, files}].
+
+    Lines are `<module path> <relative file path>` pairs, one per carried
+    license or notice file, written by the Dockerfile toolchain stage. A line
+    without both fields is skipped, so a stray header or blank does not
+    invent a notice file.
+    """
+    files = {}
+    for line in text.splitlines():
+        module, _, name = line.strip().partition(" ")
+        name = name.strip()
+        if module and name:
+            files.setdefault(module, []).append(name)
+    return [{"module": module, "files": sorted(files[module])} for module in sorted(files)]
 
 
 def parse_npm_root(root):
@@ -908,6 +1011,35 @@ def declared_pins(repo):
 # ---------------------------------------------------------------------------
 
 
+# The baked tool notice contract is plain relative paths: a recorded path that escapes the tool's own notice tree would satisfy the audit with content the tool does not carry.
+def notice_path_violation(path):
+    """Why a recorded path is not a plain relative path, or None."""
+    if not path:
+        return "the path is empty"
+    if path.startswith("/"):
+        return "the path is absolute"
+    for component in path.split("/"):
+        if not component:
+            return "the path has an empty component"
+        if component in (".", ".."):
+            return f"the path has a {component} component"
+    return None
+
+
+def module_path_violation(path):
+    """Why a recorded module path is unusable, or None.
+
+    A module path is also the first field of a space-separated manifest line,
+    so whitespace in it means the line does not parse as the manifest format.
+    """
+    reason = notice_path_violation(path)
+    if reason:
+        return reason
+    if any(character.isspace() for character in path):
+        return "the path contains whitespace"
+    return None
+
+
 def audit_image(document):
     """Contract violations for one image document, as (problem, action) rows."""
     target = document.get("target", "<unknown>")
@@ -961,6 +1093,86 @@ def audit_image(document):
             )
     if kind == "go":
         toolchain = document.get("toolchain", {})
+        for tool in BAKED_TOOLS:
+            modules = toolchain.get(BAKED_TOOL_MODULE_FIELDS[tool], [])
+            if not modules:
+                violations.append(
+                    (
+                        f"no {tool} modules recorded",
+                        f"the go image contract requires third-party/{tool}/modules.txt to list the Go modules linked into the baked {tool} binary; check the toolchain stage notice collection",
+                    )
+                )
+            recorded = toolchain.get(BAKED_TOOL_NOTICE_FIELDS[tool], [])
+            if not recorded:
+                violations.append(
+                    (
+                        f"no {tool} notice manifest recorded",
+                        f"the go image contract requires third-party/{tool}/notices.txt to list the license and notice files the modules of the baked {tool} binary carry; check the toolchain stage notice collection",
+                    )
+                )
+            tree = f"/usr/share/doc/courier/third-party/{tool}/modules/"
+            expected = {}
+            linked = set()
+            for entry in modules:
+                module = entry.get("module", "")
+                reason = module_path_violation(module)
+                if reason:
+                    violations.append(
+                        (
+                            f"the {tool} module manifest records the invalid module path {module} ({reason})",
+                            f"the go image contract requires third-party/{tool}/modules.txt to record plain relative module paths without whitespace; check the toolchain stage notice collection",
+                        )
+                    )
+                    continue
+                linked.add(module)
+            for entry in recorded:
+                module = entry.get("module", "")
+                reason = module_path_violation(module)
+                if reason:
+                    violations.append(
+                        (
+                            f"the {tool} notice manifest records the invalid module path {module} ({reason})",
+                            f"the go image contract requires third-party/{tool}/notices.txt to record plain relative module paths without whitespace; check the toolchain stage notice collection",
+                        )
+                    )
+                    continue
+                for name in entry.get("files", []):
+                    reason = notice_path_violation(name)
+                    if reason:
+                        violations.append(
+                            (
+                                f"the {tool} notice manifest records the invalid path {name} for module {module} ({reason})",
+                                f"the go image contract requires third-party/{tool}/notices.txt to record plain relative notice file paths; check the toolchain stage notice collection",
+                            )
+                        )
+                        continue
+                    expected.setdefault(module, []).append(name)
+            for module in sorted(linked):
+                files = expected.get(module, [])
+                if not files:
+                    violations.append(
+                        (
+                            f"no license or notice file recorded for {tool} module {module}",
+                            f"the go image contract requires the license and notice files of {module} under {tree}{module}/; check the toolchain stage notice collection",
+                        )
+                    )
+                    continue
+                for name in files:
+                    entry = notices.get(f"{tree}{module}/{name}")
+                    if entry is None or entry["size"] == 0:
+                        violations.append(
+                            (
+                                f"missing or empty notice file {name} for {tool} module {module}",
+                                f"the go image contract requires {tree}{module}/{name} to carry the notice file of {module}; check the toolchain stage notice collection",
+                            )
+                        )
+            for module in sorted(set(expected) - linked):
+                violations.append(
+                    (
+                        f"the notice manifest names {tool} module {module}, which the module manifest does not list",
+                        f"the go image contract requires third-party/{tool}/modules.txt to list every module third-party/{tool}/notices.txt names; check the toolchain stage notice collection",
+                    )
+                )
         if not toolchain.get("go_version"):
             violations.append(
                 ("no Go VERSION file", "the go image contract requires /usr/local/go/VERSION; check the toolchain stage copy")
