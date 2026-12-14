@@ -229,7 +229,7 @@ jobs:
 
       - name: Replay the protocol against the pinned app-server
         run: >
-          COURIER_CODEX_APP_SERVER_BIN=bin/codex-app-server
+          COURIER_CODEX_APP_SERVER_BIN="$GITHUB_WORKSPACE/bin/codex-app-server"
           go test -run TestCodexAppServerCompatibility ./internal/extcap/
           -count=1 -timeout 5m
 
