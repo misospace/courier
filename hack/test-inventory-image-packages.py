@@ -1441,6 +1441,34 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         self.assertIn("no controller-gen modules recorded", problems)
         self.assertIn("no controller-gen notice manifest recorded", problems)
 
+    def test_extract_records_a_non_directory_manifest_ancestor(self):
+        # A manifest under a parent component that is not a directory cannot
+        # resolve inside the document tree; the extractor records that as a
+        # confinement failure instead of an absent manifest with no reason.
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["manager"] = "manager"
+        for relative in list(files):
+            if relative.startswith("usr/share/doc/courier/third-party/controller-gen/"):
+                del files[relative]
+        files["usr/share/doc/courier/third-party/controller-gen"] = "not a directory"
+        document = self.extract("coordinator-go", files)
+
+        self.assertEqual(document["toolchain"]["controller_gen_modules"], [])
+        self.assertEqual(document["toolchain"]["controller_gen_notices"], [])
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no controller-gen modules recorded", problems)
+        self.assertIn("no controller-gen notice manifest recorded", problems)
+        self.assertIn(
+            {
+                "path": "/usr/share/doc/courier/third-party/controller-gen/modules.txt",
+                "error": "the manifest lies behind a non-directory component",
+            },
+            document["copy_errors"],
+        )
+
     def test_extract_reads_the_distroless_status_database(self):
         # The distroless manager image carries the dpkg database as per-package
         # control files under /var/lib/dpkg/status.d, with .md5sums sidecars

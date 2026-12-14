@@ -210,7 +210,7 @@ def confined_file(root, relative):
     The extractor copies symlinks as symlinks, so a file behind one would be
     read from outside the extracted tree. The path is None when the file is
     absent, and the reason says why when the file is present but is not a
-    plain file under root.
+    plain file under root, or when a parent component is not a directory.
     """
     components = relative.split("/")
     current = root
@@ -220,6 +220,8 @@ def confined_file(root, relative):
             if index == len(components) - 1:
                 return None, "is a symlink"
             return None, "lies behind a symlinked component"
+        if index < len(components) - 1 and os.path.exists(current) and not os.path.isdir(current):
+            return None, "lies behind a non-directory component"
     if not os.path.exists(current):
         return None, ""
     if not os.path.isfile(current):
