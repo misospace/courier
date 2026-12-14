@@ -169,7 +169,17 @@ def image_document(target, packages=None, notices_extra=(), npm_packages=(), bin
             )
     notices.extend(notices_extra)
     if toolchain is None:
-        toolchain = {"go_version": None, "tool_pins": {}, "envtest": [], "mise_installs": [], "repo_binaries": []}
+        toolchain = {
+            "go_version": None,
+            "tool_pins": {},
+            "envtest": [],
+            "mise_installs": [],
+            "repo_binaries": [],
+            "controller_gen_modules": [],
+            "helm_modules": [],
+            "controller_gen_notices": [],
+            "helm_notices": [],
+        }
         if kind == "go":
             toolchain = {
                 "go_version": "go1.27.5",
@@ -190,6 +200,8 @@ def image_document(target, packages=None, notices_extra=(), npm_packages=(), bin
                 "repo_binaries": [],
                 "controller_gen_modules": [{"module": "example.com/cg/dep", "version": "v1.0.0"}],
                 "helm_modules": [{"module": "example.com/helm/dep", "version": "v2.0.0"}],
+                "controller_gen_notices": [{"module": "example.com/cg/dep", "files": ["LICENSE"]}],
+                "helm_notices": [{"module": "example.com/helm/dep", "files": ["LICENSE"]}],
             }
     return {
         "schema": inv.SCHEMA_IMAGE,
@@ -793,17 +805,22 @@ class AuditTests(unittest.TestCase):
         document = image_document("coordinator-go")
         document["notices"] = [n for n in document["notices"] if "/third-party/controller-gen/modules/" not in n["path"]]
         violations = inv.audit_image(document)
-        self.assertTrue(any("controller-gen module example.com/cg/dep" in problem for problem, _ in violations))
+        self.assertTrue(
+            any("missing or empty notice file LICENSE for controller-gen module example.com/cg/dep" in problem for problem, _ in violations)
+        )
 
     def test_go_image_without_helm_module_tree_fails(self):
         document = image_document("harness-go")
         document["notices"] = [n for n in document["notices"] if "/third-party/helm/modules/" not in n["path"]]
         violations = inv.audit_image(document)
-        self.assertTrue(any("helm module example.com/helm/dep" in problem for problem, _ in violations))
+        self.assertTrue(
+            any("missing or empty notice file LICENSE for helm module example.com/helm/dep" in problem for problem, _ in violations)
+        )
 
     def test_go_image_missing_one_module_notice_fails(self):
         document = image_document("coordinator-go")
         document["toolchain"]["controller_gen_modules"].append({"module": "example.com/cg/other", "version": "v1.1.0"})
+        document["toolchain"]["controller_gen_notices"].append({"module": "example.com/cg/other", "files": ["NOTICE"]})
         document["notices"].append(
             {
                 "path": "/usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/other/NOTICE",
@@ -815,12 +832,15 @@ class AuditTests(unittest.TestCase):
             n for n in document["notices"] if "/third-party/controller-gen/modules/example.com/cg/dep/" not in n["path"]
         ]
         problems = [problem for problem, _ in inv.audit_image(document)]
-        self.assertTrue(any("no notice files for controller-gen module example.com/cg/dep" in problem for problem in problems))
+        self.assertTrue(
+            any("missing or empty notice file LICENSE for controller-gen module example.com/cg/dep" in problem for problem in problems)
+        )
         self.assertFalse(any("cg/other" in problem for problem in problems))
 
     def test_go_image_module_prefix_does_not_satisfy_a_longer_module(self):
         document = image_document("coordinator-go")
         document["toolchain"]["controller_gen_modules"].append({"module": "example.com/cg/dep-extended", "version": "v1.1.0"})
+        document["toolchain"]["controller_gen_notices"].append({"module": "example.com/cg/dep-extended", "files": ["LICENSE"]})
         document["notices"] = [
             n for n in document["notices"] if "/third-party/controller-gen/modules/example.com/cg/dep/" not in n["path"]
         ]
@@ -832,7 +852,61 @@ class AuditTests(unittest.TestCase):
             }
         )
         problems = [problem for problem, _ in inv.audit_image(document)]
-        self.assertIn("no notice files for controller-gen module example.com/cg/dep", problems)
+        self.assertIn("missing or empty notice file LICENSE for controller-gen module example.com/cg/dep", problems)
+        self.assertFalse(any("dep-extended" in problem for problem in problems))
+
+    def test_go_image_nested_module_files_do_not_satisfy_the_parent_module(self):
+        # The notice files of example.com/lib/sub live under the parent
+        # module's directory, but they are the child's files: the parent
+        # module still carries no notice file of its own.
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_modules"] = [
+            {"module": "example.com/lib", "version": "v1.0.0"},
+            {"module": "example.com/lib/sub", "version": "v0.1.0"},
+        ]
+        document["toolchain"]["controller_gen_notices"] = [{"module": "example.com/lib/sub", "files": ["LICENSE"]}]
+        document["notices"] = [
+            n for n in document["notices"] if "/third-party/controller-gen/modules/example.com/cg/" not in n["path"]
+        ]
+        document["notices"].append(
+            {
+                "path": "/usr/share/doc/courier/third-party/controller-gen/modules/example.com/lib/sub/LICENSE",
+                "sha256": "0" * 64,
+                "size": 4,
+            }
+        )
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no license or notice file recorded for controller-gen module example.com/lib", problems)
+        self.assertFalse(any("example.com/lib/sub" in problem for problem in problems))
+
+    def test_go_image_module_without_expected_files_fails(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_notices"] = [{"module": "example.com/cg/dep", "files": []}]
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no license or notice file recorded for controller-gen module example.com/cg/dep", problems)
+
+    def test_go_image_notice_manifest_naming_an_unlisted_module_fails(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_notices"].append({"module": "example.com/cg/other", "files": ["LICENSE"]})
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn(
+            "the notice manifest names controller-gen module example.com/cg/other, which the module manifest does not list",
+            problems,
+        )
+
+    def test_go_image_without_the_notice_manifest_fails(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_notices"] = []
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("no controller-gen notice manifest recorded", problems)
+
+    def test_go_image_empty_expected_notice_file_fails(self):
+        document = image_document("coordinator-go")
+        for notice in document["notices"]:
+            if notice["path"].endswith("/third-party/controller-gen/modules/example.com/cg/dep/LICENSE"):
+                notice["size"] = 0
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn("missing or empty notice file LICENSE for controller-gen module example.com/cg/dep", problems)
 
     def test_go_image_without_recorded_modules_fails(self):
         document = image_document("harness-go")
@@ -1085,9 +1159,11 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         "usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz": "tarball",
         "usr/share/doc/courier/third-party/controller-gen/LICENSE": "controller-gen",
         "usr/share/doc/courier/third-party/controller-gen/modules.txt": "example.com/cg/dep v1.0.0\n",
+        "usr/share/doc/courier/third-party/controller-gen/notices.txt": "example.com/cg/dep LICENSE\n",
         "usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep/LICENSE": "cg dep",
         "usr/share/doc/courier/third-party/helm/LICENSE": "helm",
         "usr/share/doc/courier/third-party/helm/modules.txt": "example.com/helm/dep v2.0.0\n",
+        "usr/share/doc/courier/third-party/helm/notices.txt": "example.com/helm/dep LICENSE\n",
         "usr/share/doc/courier/third-party/helm/modules/example.com/helm/dep/LICENSE": "helm dep",
     }
 
@@ -1211,6 +1287,14 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         self.assertEqual(
             document["toolchain"]["helm_modules"],
             [{"module": "example.com/helm/dep", "version": "v2.0.0"}],
+        )
+        self.assertEqual(
+            document["toolchain"]["controller_gen_notices"],
+            [{"module": "example.com/cg/dep", "files": ["LICENSE"]}],
+        )
+        self.assertEqual(
+            document["toolchain"]["helm_notices"],
+            [{"module": "example.com/helm/dep", "files": ["LICENSE"]}],
         )
         notice_paths = {entry["path"] for entry in document["notices"]}
         self.assertIn("/usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep/LICENSE", notice_paths)

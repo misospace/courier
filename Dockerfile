@@ -62,14 +62,18 @@ ARG HELM_VERSION=v3.18.6
 # the modules whose packages are linked into that binary) plus the license and
 # notice files of those modules under modules/, so the go image redistributes
 # the notices of the dependency graph inside the baked controller-gen and Helm,
-# not only the tools' own LICENSE. A throwaway module reproduces the tool's
-# build list so `go list -deps` enumerates exactly the modules baked into the
-# go install'd binary. install -D normalizes modes because the read-only module
-# cache directory, unlike go-notices' writable vendor tree, would otherwise
-# make cp --parents drop nested notice files. Every module listed in
-# modules.txt must contribute at least one notice file, so the bake fails
-# closed if any single module's notices are absent, not only if the whole
-# tree is empty.
+# not only the tools' own LICENSE. The module set is read from the build info
+# of the baked binary itself, so the manifest names the modules that are
+# actually linked in. A throwaway module reproduces the tool's build list to
+# locate the module source directories, and its resolution must agree with the
+# build info, so a version drift fails the bake. install -D normalizes modes
+# because the read-only module cache directory, unlike go-notices' writable
+# vendor tree, would otherwise make cp --parents drop nested notice files.
+# notices.txt records the exact files each module contributes, so the recorded
+# set and the copied tree cannot diverge. Every module listed in modules.txt
+# must contribute at least one notice file, and no two modules may write the
+# same notice path, so the bake fails closed if any single module's notices
+# are absent, not only if the whole tree is empty.
 RUN --mount=type=cache,target=/go/pkg/mod \
 	--mount=type=cache,target=/root/.cache/go-build \
 	set -eu; \
@@ -81,22 +85,41 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 		test -n "$own"; \
 		mkdir -p "$notice/modules"; \
 		install -m 0644 "$own" "$notice/LICENSE"; \
+		go version -m "/out/${name}" | awk 'BEGIN { FS = "\t" } \
+			$2 == "mod" { main_path = $3; main_version = $4; seen = "mod"; next } \
+			$2 == "dep" { count++; path[count] = $3; version[count] = $4; seen = "dep"; next } \
+			$2 == "=>" { if (seen == "dep" && $4 != "") { path[count] = $3; version[count] = $4 } else if (seen == "mod" && $4 != "") { main_path = $3; main_version = $4 }; next } \
+			{ seen = "" } \
+			END { if (main_path != "") print main_path " " main_version; for (i = 1; i <= count; i++) print path[i] " " version[i] }' | sort -u > "$notice/modules.txt"; \
+		test -s "$notice/modules.txt" || { printf 'the build info of %s names no module\n' "$name" >&2; exit 1; }; \
 		probe="/tmp/${name}-notice-mod"; rm -rf "$probe"; mkdir -p "$probe"; \
 		( cd "$probe" \
 			&& go mod init "courier/toolnotice/${name}" \
 			&& GOFLAGS=-mod=mod go get "${pkg}@${ver}" \
-			&& go list -deps -f '{{with .Module}}{{.Path}} {{.Version}}{{end}}' "${pkg}" | sort -u > "$notice/modules.txt" \
-			&& go list -deps -f '{{with .Module}}{{if .Dir}}{{.Path}} {{.Dir}}{{end}}{{end}}' "${pkg}" | sort -u | while read -r mpath mdir; do \
-				( cd "$mdir" && find . -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' -o -iname 'patents*' -o -iname 'authors*' -o -iname 'contributors*' -o -iname 'legal*' \) \
-					-exec install -Dm 0644 "{}" "$notice/modules/${mpath}/{}" \; ); \
-			done \
+			&& go list -deps -f '{{with .Module}}{{.Path}} {{.Version}}{{end}}' "${pkg}" | sort -u > "$probe/modules.txt" \
+			&& go list -deps -f '{{with .Module}}{{if .Dir}}{{.Path}} {{.Dir}}{{end}}{{end}}' "${pkg}" | sort -u > "$probe/dirs.txt" \
 		); \
-		test -s "$notice/modules.txt"; \
-		while read -r mpath mver; do \
+		awk -v name="$name" 'FILENAME == ARGV[1] { build[$0] = 1; next } \
+			{ resolution[$0] = 1 } \
+			END { \
+				for (module in build) if (!(module in resolution)) { printf "the module set linked into the %s binary disagrees with the resolution: %s is linked into the binary but not in the resolution\n", name, module; bad = 1 } \
+				for (module in resolution) if (!(module in build)) { printf "the module set linked into the %s binary disagrees with the resolution: %s is in the resolution but not linked into the binary\n", name, module; bad = 1 } \
+				exit bad }' "$notice/modules.txt" "$probe/modules.txt" >&2 || exit 1; \
+		: > "$notice/notices.txt"; \
+		while read -r mpath mdir; do \
 			test -n "$mpath" || continue; \
-			test -n "$(find "$notice/modules/$mpath" -type f -print -quit 2>/dev/null)" \
-				|| { printf 'no license or notice file for module %s of %s\n' "$mpath" "$name" >&2; exit 1; }; \
-		done < "$notice/modules.txt"; \
+			find "$mdir" -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' -o -iname 'patents*' -o -iname 'authors*' -o -iname 'contributors*' -o -iname 'legal*' \) -size +0c | sort > "$probe/files.txt"; \
+			while read -r path; do \
+				rel="${path#"$mdir"/}"; \
+				install -Dm 0644 "$path" "$notice/modules/${mpath}/${rel}"; \
+				printf '%s %s\n' "$mpath" "$rel" >> "$notice/notices.txt"; \
+			done < "$probe/files.txt"; \
+		done < "$probe/dirs.txt"; \
+		sort -u "$notice/notices.txt" > "$probe/notices.sorted" && mv "$probe/notices.sorted" "$notice/notices.txt"; \
+		awk -v name="$name" '{ sep = index($0, " "); if (sep == 0) next; module = substr($0, 1, sep - 1); path = module "/" substr($0, sep + 1); if (path in owner) { printf "the notice path %s of %s is written by module %s and by module %s\n", path, name, owner[path], module; exit 1 } owner[path] = module }' "$notice/notices.txt" >&2 || exit 1; \
+		awk -v name="$name" 'FILENAME == ARGV[1] { modules[$1] = 1; next } \
+			{ carried[$1] = 1 } \
+			END { for (module in modules) if (!(module in carried)) { printf "no license or notice file for module %s of %s\n", module, name; bad = 1 } exit bad }' "$notice/modules.txt" "$notice/notices.txt" >&2 || exit 1; \
 	}; \
 	bake_tool controller-gen sigs.k8s.io/controller-tools/cmd/controller-gen sigs.k8s.io/controller-tools "${CONTROLLER_TOOLS_VERSION}"; \
 	bake_tool helm helm.sh/helm/v3/cmd/helm helm.sh/helm/v3 "${HELM_VERSION}"

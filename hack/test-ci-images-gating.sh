@@ -371,6 +371,65 @@ else
   fi
 fi
 
+# The go image notice contract: every module a baked tool's module manifest
+# lists must carry the license and notice files the tool's notice manifest
+# records, and every recorded file must exist and be non-empty. The check
+# lives in a function so the contract is exercised here against fixture trees,
+# without building an image.
+# shellcheck source=hack/verify-image-licenses.sh
+source "$script_dir/verify-image-licenses.sh"
+
+build_notice_tree() {
+  local root="$1"
+  mkdir -p "$root/modules/example.com/lib/sub"
+  printf 'example.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$root/modules.txt"
+  printf 'example.com/lib LICENSE\nexample.com/lib/sub LICENSE\n' > "$root/notices.txt"
+  printf 'parent notice\n' > "$root/modules/example.com/lib/LICENSE"
+  printf 'child notice\n' > "$root/modules/example.com/lib/sub/LICENSE"
+}
+
+check_notices() {
+  local desc="$1" expected="$2" tree="$3"
+  local rc
+  case_n=$((case_n + 1))
+  check_baked_tool_notices fixture "$tree" controller-gen >/dev/null 2>&1 && rc=0 || rc=$?
+  if [ "$rc" -eq "$expected" ]; then
+    report PASS "notices: $desc"
+  else
+    report FAIL "notices: $desc" "rc=$rc want=$expected"
+  fi
+}
+
+tree="$work/notices-complete"
+build_notice_tree "$tree"
+check_notices "complete tree passes" 0 "$tree"
+
+tree="$work/notices-missing-file"
+build_notice_tree "$tree"
+rm "$tree/modules/example.com/lib/LICENSE"
+check_notices "missing expected file fails" 1 "$tree"
+
+tree="$work/notices-empty-file"
+build_notice_tree "$tree"
+: > "$tree/modules/example.com/lib/LICENSE"
+check_notices "empty expected file fails" 1 "$tree"
+
+tree="$work/notices-nested-module"
+build_notice_tree "$tree"
+printf 'example.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+rm "$tree/modules/example.com/lib/LICENSE"
+check_notices "nested child module files do not satisfy the parent module" 1 "$tree"
+
+tree="$work/notices-unlisted-module"
+build_notice_tree "$tree"
+printf 'example.com/lib LICENSE\nexample.com/lib/sub LICENSE\nexample.com/other LICENSE\n' > "$tree/notices.txt"
+check_notices "a module missing from modules.txt fails" 1 "$tree"
+
+tree="$work/notices-no-manifest"
+build_notice_tree "$tree"
+rm "$tree/notices.txt"
+check_notices "missing notices.txt fails" 1 "$tree"
+
 # Mise pin drift (#768): the pinned launcher version must agree across
 # hack/bootstrap.sh, Dockerfile, and .mise/config.toml (the keep-together
 # contract in bootstrap.sh's bump comment), and the linux-x64 digest must
