@@ -852,12 +852,18 @@ externalCapacity:
       baseURL: wss://codex-appserver.example.com
       credentialSecretName: courier-codex
       credentialSecretKey: token
+      accountId: acc_123          # optional: pin the account the reading must belong to
       blockAtPercent: 20
       resumeAtPercent: 40
 ```
 
 The check needs `baseURL`, `credentialSecretName`, and `credentialSecretKey`.
-It has no `modelName`, no `query`, and no `maxSampleAgeSeconds`.
+It has no `modelName`, no `query`, and no `maxSampleAgeSeconds`. It takes one
+optional field, `accountId`, that pins the account the reading must belong to.
+The app-server names the account in every rate-limits read, so set `accountId`
+to that id. A response that names no account,
+or names a different one, fails the check closed: a re-signed-in app-server
+then blocks the identity instead of gating it on another account's allowance.
 
 `baseURL` must use the `ws://` or `wss://` scheme. Use `wss://` when the
 app-server sits outside your cluster. The manager checks the server certificate
@@ -873,14 +879,29 @@ codex app-server --listen ws://0.0.0.0:4500 \
 ```
 
 Courier sends three messages to the app-server. It initializes the connection,
-it acknowledges the initialization, and it reads the rate limits. The reading
-is the lowest remaining percentage across every quota window of every metered
-bucket. A quota window that already reset carries no current capacity, so the
-reading is stale and the identity fails closed until the next poll. An account
-that reached a limit reports no remaining allowance.
+it acknowledges the initialization, and it reads the rate limits. The
+app-server's protocol is not JSON-RPC 2.0 — it neither sends nor expects a
+`jsonrpc` member — and the rate-limits read is not experimental, so Courier
+asks for no experimental capability. The acknowledgement carries no params.
 
-If the app-server signs in with an API key, the rate-limit read fails. The
-identity then fails closed and blocks new work.
+The reading is the lowest remaining percentage across every quota window of
+every metered bucket and every individual spend cap. The app-server also says
+whether the account may use ordinary included usage, and Courier needs that
+statement to be true: a missing statement is unknown, not permission, so the
+identity fails closed. Every metered bucket must name a known ChatGPT plan; a
+bucket without one is not a ChatGPT-plan allowance and fails the check closed.
+A reached limit, a reached spend cap, and a spend cap with nothing left report
+no remaining allowance.
+
+A quota window that reset more than a minute ago carries no current capacity,
+so the reading is stale and the identity fails closed until the next poll. The
+one-minute tolerance exists because the reset instant trails the live window
+by the app-server's own lag. The reset time in the response is a Unix
+timestamp in seconds.
+
+If the app-server signs in with an API key, it serves separately billed usage
+instead of a ChatGPT plan, and the app-server refuses the rate-limits read
+without a ChatGPT sign-in. The identity then fails closed and blocks new work.
 
 OpenAI documents the WebSocket transport of the app-server as experimental and
 unsupported. The check stays opt-in, so you decide whether to use it.

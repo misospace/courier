@@ -35,6 +35,10 @@ type providerSpec struct {
 	// rather than an HTTP one, so it is validated with the ws/wss rules
 	// instead of the http/https ones (#985).
 	webSocketEndpoint bool
+	// supportsAccountID marks a provider whose reading names the account it
+	// belongs to, so a check may pin that account and a reading for another
+	// account fails closed (#985).
+	supportsAccountID bool
 	newProvider       func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error)
 }
 
@@ -58,6 +62,7 @@ var builtinProviders = map[string]providerSpec{
 	ProviderCodex: {
 		requiresCredential: true,
 		webSocketEndpoint:  true,
+		supportsAccountID:  true,
 		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
 			return newCodexProvider(cfg, client, lookup)
 		},

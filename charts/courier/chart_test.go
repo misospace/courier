@@ -5887,11 +5887,11 @@ func TestChartOperatorConsoleForgeURL(t *testing.T) {
 // manager reads through --external-capacity-checks-file carrying Secret
 // references only, the read-only mount, and the flag; a prometheus check
 // renders with a query and a sample-freshness bound and no model or
-// credential; a codex check renders with a WebSocket app-server endpoint and
-// its credential reference; the chart forwards fields faithfully and requires
-// only capacityID and provider, since per-provider field requiredness is the
-// manager's single source of truth (internal/extcap); an explicit
-// --external-capacity-checks-file arg disables the transport.
+// credential; a codex check renders with a WebSocket app-server endpoint, its
+// credential reference, and the account it pins; the chart forwards fields
+// faithfully and requires only capacityID and provider, since per-provider
+// field requiredness is the manager's single source of truth (internal/extcap);
+// an explicit --external-capacity-checks-file arg disables the transport.
 func TestChartExternalCapacity(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -6043,10 +6043,10 @@ func TestChartExternalCapacity(t *testing.T) {
 		}
 	}
 
-	// A codex check (#985) carries a WebSocket app-server endpoint and the
-	// app-server credential reference, with no model, query, or backend
-	// sample bound; the chart forwards it faithfully and the manager
-	// validates it.
+	// A codex check (#985) carries a WebSocket app-server endpoint, the
+	// app-server credential reference, and the account the reading must
+	// belong to, with no model, query, or backend sample bound; the chart
+	// forwards it faithfully and the manager validates it.
 	codex := runHelm(t, chartDir, "template", "courier", ".",
 		"--set", "externalCapacity.enabled=true",
 		"--set", "externalCapacity.checks[0].capacityID=codex-plan",
@@ -6054,6 +6054,7 @@ func TestChartExternalCapacity(t *testing.T) {
 		"--set", "externalCapacity.checks[0].baseURL=wss://codex-appserver.example.com",
 		"--set", "externalCapacity.checks[0].credentialSecretName=courier-codex",
 		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "externalCapacity.checks[0].accountId=acc_123",
 		"--set", "externalCapacity.checks[0].blockAtPercent=20",
 		"--set", "externalCapacity.checks[0].resumeAtPercent=40",
 	)
@@ -6081,6 +6082,7 @@ func TestChartExternalCapacity(t *testing.T) {
 		"baseURL":              "wss://codex-appserver.example.com",
 		"credentialSecretName": "courier-codex",
 		"credentialSecretKey":  "token",
+		"accountId":            "acc_123",
 	} {
 		if got := fmt.Sprintf("%v", codexCheck[key]); got != want {
 			t.Fatalf("checks.yaml %s = %q, want %q:\n%s", key, got, want, codexConfig)

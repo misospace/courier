@@ -29,6 +29,7 @@ type codexFake struct {
 	gotAuth      string
 	gotOrigin    string
 	methods      []string
+	frames       []string
 }
 
 func newCodexFake(t *testing.T, frame string) *codexFake {
@@ -65,6 +66,13 @@ func (f *codexFake) seen() (connects int, auth, origin string, methods []string)
 	return f.connects, f.gotAuth, f.gotOrigin, append([]string(nil), f.methods...)
 }
 
+// sentFrames returns the raw frames the fake received, in order.
+func (f *codexFake) sentFrames() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.frames...)
+}
+
 func (f *codexFake) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.connects++
@@ -99,6 +107,7 @@ func (f *codexFake) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Lock()
 		f.methods = append(f.methods, request.Method)
+		f.frames = append(f.frames, string(frame))
 		f.mu.Unlock()
 		switch request.Method {
 		case "initialize":
@@ -140,23 +149,36 @@ func newCodexTestProvider(t *testing.T, fake *codexFake, lookup TokenFunc) *code
 	return p
 }
 
+// codexFrame renders one account/rateLimits/read result of a healthy
+// account with a single metered bucket, so a test can vary one member of the
+// upstream contract and leave the rest in place.
+func codexFrame(bucket string) string {
+	return codexFrameFor(`"accountId":"acc_123","ordinaryUsageAllowed":true`, bucket)
+}
+
+// codexFrameFor renders one result with the given top-level members, so a
+// test can drop or contradict the account and the usage permission.
+func codexFrameFor(top, bucket string) string {
+	return fmt.Sprintf(`{"id":2,"result":{%s,"rateLimits":{"limitId":"codex",%s}}}`, top, bucket)
+}
+
 // codexHealthyFrame renders a two-bucket reading whose binding window is the
 // 88.25% used primary window of the second bucket: the reading is 11.75.
 func codexHealthyFrame(t *testing.T) string {
 	t.Helper()
 	resets := time.Now().Add(time.Hour).Unix()
 	return fmt.Sprintf(`{"id":2,"result":{
+		"accountId": "acc_123",
 		"rateLimitsByLimitId": {
-			"codex": {"limitId":"codex","limitName":"Codex","planType":"chatgpt_plus",
+			"codex": {"limitId":"codex","limitName":"Codex","planType":"plus",
 				"primary":{"usedPercent":42.5,"windowDurationMins":300,"resetsAt":%d},
 				"secondary":{"usedPercent":10,"windowDurationMins":10080,"resetsAt":%d},
 				"rateLimitReachedType":null},
-			"codex_other": {"limitId":"codex_other","limitName":"Codex other","planType":"chatgpt_plus",
+			"codex_other": {"limitId":"codex_other","limitName":"Codex other","planType":"plus",
 				"primary":{"usedPercent":88.25,"windowDurationMins":300,"resetsAt":%d},
 				"secondary":null}
 		},
-		"ordinaryUsageAllowed": true,
-		"rateLimitReachedType": null
+		"ordinaryUsageAllowed": true
 	}}`, resets, resets, resets)
 }
 
@@ -173,7 +195,7 @@ func TestCodexHealthyReadTakesMinimumRemaining(t *testing.T) {
 }
 
 func TestCodexSingleBucketView(t *testing.T) {
-	fake := newCodexFake(t, `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":25},"secondary":null},"ordinaryUsageAllowed":true}}`)
+	fake := newCodexFake(t, codexFrame(`"planType":"plus","primary":{"usedPercent":25},"secondary":null`))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
 	got, err := p.Remaining(context.Background())
 	if err != nil {
@@ -190,16 +212,12 @@ func TestCodexExhaustedAccount(t *testing.T) {
 		frame string
 	}{
 		{
-			name:  "top level rate limit reached",
-			frame: `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":10},"secondary":null},"rateLimitReachedType":"primary"}}`,
-		},
-		{
 			name:  "bucket level rate limit reached",
-			frame: `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":10},"secondary":null,"rateLimitReachedType":"primary"},"ordinaryUsageAllowed":true}}`,
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":10},"secondary":null,"rateLimitReachedType":"primary"`),
 		},
 		{
 			name:  "ordinary usage not allowed",
-			frame: `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":10},"secondary":null},"ordinaryUsageAllowed":false}}`,
+			frame: codexFrameFor(`"accountId":"acc_123","ordinaryUsageAllowed":false`, `"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
 		},
 	}
 	for _, tc := range cases {
@@ -217,6 +235,282 @@ func TestCodexExhaustedAccount(t *testing.T) {
 	}
 }
 
+// TestCodexOrdinaryUsagePermission pins the upstream permission rule: the
+// app-server states whether ordinary usage is allowed, a null statement is an
+// unusable reading, and a denied permission leaves no allowance.
+func TestCodexOrdinaryUsagePermission(t *testing.T) {
+	cases := []struct {
+		name    string
+		frame   string
+		want    float64
+		wantErr bool
+	}{
+		{
+			name:    "permission not stated",
+			frame:   codexFrameFor(`"accountId":"acc_123"`, `"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
+			wantErr: true,
+		},
+		{
+			name:  "permission denied",
+			frame: codexFrameFor(`"accountId":"acc_123","ordinaryUsageAllowed":false`, `"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
+			want:  0,
+		},
+		{
+			name:  "permission granted",
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
+			want:  90,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCodexFake(t, tc.frame)
+			p := newCodexTestProvider(t, fake, staticToken("tok"))
+			got, err := p.Remaining(context.Background())
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalid) {
+					t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Remaining: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCodexSpendControlReached pins the spend-cap flag: a reached cap leaves
+// no allowance, and an unreached cap grants no permission on its own.
+func TestCodexSpendControlReached(t *testing.T) {
+	cases := []struct {
+		name  string
+		frame string
+		want  float64
+	}{
+		{
+			name:  "spend cap reached",
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":10},"secondary":null,"spendControlReached":true`),
+			want:  0,
+		},
+		{
+			name:  "spend cap not reached",
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":10},"secondary":null,"spendControlReached":false`),
+			want:  90,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCodexFake(t, tc.frame)
+			p := newCodexTestProvider(t, fake, staticToken("tok"))
+			got, err := p.Remaining(context.Background())
+			if err != nil {
+				t.Fatalf("Remaining: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCodexSpendCapRemainingPercent pins that the spend-cap snapshot bounds
+// the allowance, and that an uncapped account leaves the window minimum in
+// place.
+func TestCodexSpendCapRemainingPercent(t *testing.T) {
+	cases := []struct {
+		name  string
+		frame string
+		want  float64
+	}{
+		{
+			name:  "spend cap lowers the allowance",
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":40},"secondary":null,"individualLimit":{"limit":"1000","remainingPercent":5,"resetsAt":null}`),
+			want:  5,
+		},
+		{
+			name:  "unlimited spend cap leaves the window minimum",
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":40},"secondary":null,"individualLimit":{"limit":"unlimited","remainingPercent":100,"resetsAt":null}`),
+			want:  60,
+		},
+		{
+			name:  "spend cap without a remaining percent is ignored",
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":40},"secondary":null,"individualLimit":{"limit":"unlimited"}`),
+			want:  60,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCodexFake(t, tc.frame)
+			p := newCodexTestProvider(t, fake, staticToken("tok"))
+			got, err := p.Remaining(context.Background())
+			if err != nil {
+				t.Fatalf("Remaining: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCodexPlanType pins that only a ChatGPT plan reports a plan allowance: a
+// bucket without a plan type is the separately billed gateway path, and
+// "unknown" names a plan the protocol does not know.
+func TestCodexPlanType(t *testing.T) {
+	cases := []struct {
+		name    string
+		frame   string
+		want    float64
+		wantErr bool
+	}{
+		{
+			name:    "no plan type",
+			frame:   codexFrame(`"planType":null,"primary":{"usedPercent":10},"secondary":null`),
+			wantErr: true,
+		},
+		{
+			name:    "unknown plan type",
+			frame:   codexFrame(`"planType":"unknown","primary":{"usedPercent":10},"secondary":null`),
+			wantErr: true,
+		},
+		{
+			name:    "plan type outside the ChatGPT vocabulary",
+			frame:   codexFrame(`"planType":"gateway","primary":{"usedPercent":10},"secondary":null`),
+			wantErr: true,
+		},
+		{
+			name:  "known ChatGPT plan",
+			frame: codexFrame(`"planType":"pro","primary":{"usedPercent":10},"secondary":null`),
+			want:  90,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCodexFake(t, tc.frame)
+			p := newCodexTestProvider(t, fake, staticToken("tok"))
+			got, err := p.Remaining(context.Background())
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalid) {
+					t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Remaining: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCodexAccountBinding pins that a reading belongs to a named account, and
+// that a check may pin the account it expects.
+func TestCodexAccountBinding(t *testing.T) {
+	cases := []struct {
+		name      string
+		frame     string
+		accountID string
+		wantErr   bool
+	}{
+		{
+			name:    "response names no account",
+			frame:   codexFrameFor(`"ordinaryUsageAllowed":true`, `"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
+			wantErr: true,
+		},
+		{
+			name:      "response names another account",
+			frame:     codexFrame(`"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
+			accountID: "acc_other",
+			wantErr:   true,
+		},
+		{
+			name:      "response names the expected account",
+			frame:     codexFrame(`"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
+			accountID: "acc_123",
+		},
+		{
+			name:  "check pins no account",
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCodexFake(t, tc.frame)
+			cfg := codexCheck(fake.url)
+			cfg.AccountID = tc.accountID
+			p, err := newCodexProvider(cfg, NewHTTPClient(), staticToken("tok"))
+			if err != nil {
+				t.Fatalf("newCodexProvider: %v", err)
+			}
+			got, err := p.Remaining(context.Background())
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalid) {
+					t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Remaining: %v", err)
+			}
+			if got != 90 {
+				t.Fatalf("Remaining = %v, want 90", got)
+			}
+		})
+	}
+}
+
+// TestCodexUsedPercent pins that upstream allows a used percent above 100 —
+// it yields no remaining allowance — while a negative or non-numeric one
+// makes the reading unusable.
+func TestCodexUsedPercent(t *testing.T) {
+	cases := []struct {
+		name    string
+		frame   string
+		want    float64
+		wantErr bool
+	}{
+		{
+			name:  "used percent above 100",
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":140},"secondary":null`),
+			want:  0,
+		},
+		{
+			name:    "used percent below zero",
+			frame:   codexFrame(`"planType":"plus","primary":{"usedPercent":-1},"secondary":null`),
+			wantErr: true,
+		},
+		{
+			name:    "used percent not a number",
+			frame:   codexFrame(`"planType":"plus","primary":{"usedPercent":"lots"},"secondary":null`),
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCodexFake(t, tc.frame)
+			p := newCodexTestProvider(t, fake, staticToken("tok"))
+			got, err := p.Remaining(context.Background())
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalid) {
+					t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Remaining: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCodexInvalidObservations(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -224,31 +518,27 @@ func TestCodexInvalidObservations(t *testing.T) {
 	}{
 		{
 			name:  "no bucket at all",
-			frame: `{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimitReachedType":null}}`,
+			frame: `{"id":2,"result":{"accountId":"acc_123","ordinaryUsageAllowed":true}}`,
 		},
 		{
 			name:  "null bucket map and no single bucket",
-			frame: `{"id":2,"result":{"rateLimits":null,"rateLimitsByLimitId":null}}`,
+			frame: `{"id":2,"result":{"accountId":"acc_123","ordinaryUsageAllowed":true,"rateLimits":null,"rateLimitsByLimitId":null}}`,
 		},
 		{
 			name:  "bucket without a window",
-			frame: `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":null,"secondary":null}}}`,
-		},
-		{
-			name:  "used percent above 100",
-			frame: `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":101},"secondary":null}}}`,
+			frame: codexFrame(`"planType":"plus","primary":null,"secondary":null`),
 		},
 		{
 			name:  "used percent below zero",
-			frame: `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":-1},"secondary":null}}}`,
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":-1},"secondary":null`),
 		},
 		{
 			name:  "used percent absent",
-			frame: `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"windowDurationMins":300},"secondary":null}}}`,
+			frame: codexFrame(`"planType":"plus","primary":{"windowDurationMins":300},"secondary":null`),
 		},
 		{
 			name:  "used percent null",
-			frame: `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":null},"secondary":null}}}`,
+			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":null},"secondary":null`),
 		},
 		{
 			name:  "undecodable body",
@@ -273,7 +563,7 @@ func TestCodexInvalidObservations(t *testing.T) {
 
 func TestCodexStaleWindow(t *testing.T) {
 	resets := time.Now().Add(-10 * time.Minute).Unix()
-	fake := newCodexFake(t, fmt.Sprintf(`{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":10,"resetsAt":%d},"secondary":null},"ordinaryUsageAllowed":true}}`, resets))
+	fake := newCodexFake(t, codexFrame(fmt.Sprintf(`"planType":"plus","primary":{"usedPercent":10,"resetsAt":%d},"secondary":null`, resets)))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
 	_, err := p.Remaining(context.Background())
 	if !errors.Is(err, ErrStaleObservation) {
@@ -285,7 +575,23 @@ func TestCodexStaleWindow(t *testing.T) {
 // current capacity, not a stale observation.
 func TestCodexFreshWindowResetsInFuture(t *testing.T) {
 	resets := time.Now().Add(time.Hour).Unix()
-	fake := newCodexFake(t, fmt.Sprintf(`{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":10,"resetsAt":%d},"secondary":null},"ordinaryUsageAllowed":true}}`, resets))
+	fake := newCodexFake(t, codexFrame(fmt.Sprintf(`"planType":"plus","primary":{"usedPercent":10,"resetsAt":%d},"secondary":null`, resets)))
+	p := newCodexTestProvider(t, fake, staticToken("tok"))
+	got, err := p.Remaining(context.Background())
+	if err != nil {
+		t.Fatalf("Remaining: %v", err)
+	}
+	if got != 90 {
+		t.Fatalf("Remaining = %v, want 90", got)
+	}
+}
+
+// TestCodexWindowResetInsideTolerance pins that a window which reset moments
+// ago is still current capacity: the reset instant trails the live window by
+// the app-server's own lag.
+func TestCodexWindowResetInsideTolerance(t *testing.T) {
+	resets := time.Now().Add(-30 * time.Second).Unix()
+	fake := newCodexFake(t, codexFrame(fmt.Sprintf(`"planType":"plus","primary":{"usedPercent":10,"resetsAt":%d},"secondary":null`, resets)))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
 	got, err := p.Remaining(context.Background())
 	if err != nil {
@@ -348,6 +654,30 @@ func TestCodexHandshakeOrder(t *testing.T) {
 	}
 }
 
+// TestCodexInitializedNotificationCarriesNoParams pins the upstream wire
+// shape: the initialized notification carries no params member, and no
+// message carries a "jsonrpc" member because the app-server implements
+// neither.
+func TestCodexInitializedNotificationCarriesNoParams(t *testing.T) {
+	fake := newCodexFake(t, codexHealthyFrame(t))
+	p := newCodexTestProvider(t, fake, staticToken("tok"))
+	if _, err := p.Remaining(context.Background()); err != nil {
+		t.Fatalf("Remaining: %v", err)
+	}
+	frames := fake.sentFrames()
+	if len(frames) != 3 {
+		t.Fatalf("frames = %v, want initialize, initialized, and the rate-limits read", frames)
+	}
+	if want := `{"method":"initialized"}`; frames[1] != want {
+		t.Fatalf("initialized frame = %q, want %q", frames[1], want)
+	}
+	for _, frame := range frames {
+		if strings.Contains(frame, "jsonrpc") {
+			t.Fatalf("frame %q carries a jsonrpc member: the app-server implements neither JSON-RPC 2.0 nor its member", frame)
+		}
+	}
+}
+
 func TestCodexBearerAndNoOrigin(t *testing.T) {
 	fake := newCodexFake(t, codexHealthyFrame(t))
 	p := newCodexTestProvider(t, fake, staticToken("app-server-capability-token"))
@@ -391,8 +721,8 @@ func TestCodexCredentialResolutionFailureNeverLeaksSecret(t *testing.T) {
 // exhausted allowance blocks the identity, a healthy allowance releases it at
 // the configured thresholds.
 func TestCodexRegistryMovesBlockedThenAvailable(t *testing.T) {
-	exhausted := `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":100},"secondary":null},"ordinaryUsageAllowed":false}}`
-	healthy := `{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":20},"secondary":null},"ordinaryUsageAllowed":true}}`
+	exhausted := codexFrameFor(`"accountId":"acc_123","ordinaryUsageAllowed":false`, `"planType":"plus","primary":{"usedPercent":100},"secondary":null`)
+	healthy := codexFrame(`"planType":"plus","primary":{"usedPercent":20},"secondary":null`)
 	fake := newCodexFake(t, exhausted)
 
 	r, err := New([]CheckConfig{codexCheck(fake.url)}, Options{LookupToken: staticToken("tok")})

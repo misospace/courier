@@ -474,6 +474,33 @@ func TestValidateCheckCodex(t *testing.T) {
 			}(),
 			"maxSampleAgeSeconds is not supported",
 		},
+		{
+			"accountId accepted",
+			func() CheckConfig {
+				c := codexConfig("ws://codex-appserver.svc:8080")
+				c.AccountID = "acc_123"
+				return c
+			}(),
+			"",
+		},
+		{
+			"max-length accountId accepted",
+			func() CheckConfig {
+				c := codexConfig("ws://codex-appserver.svc:8080")
+				c.AccountID = strings.Repeat("x", 253)
+				return c
+			}(),
+			"",
+		},
+		{
+			"over-long accountId rejected",
+			func() CheckConfig {
+				c := codexConfig("ws://codex-appserver.svc:8080")
+				c.AccountID = strings.Repeat("x", 254)
+				return c
+			}(),
+			"accountId must not exceed 253",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -498,9 +525,35 @@ func TestValidateCheckCodex(t *testing.T) {
 	}
 }
 
+// TestValidateCheckAccountIDRefusedWithoutAccountReporting pins that a check
+// may pin an account only where the provider reports one: minimax and
+// prometheus name no account, so a set accountId is refused (#985).
+func TestValidateCheckAccountIDRefusedWithoutAccountReporting(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  CheckConfig
+	}{
+		{"minimax", testCheck("pool")},
+		{"prometheus", prometheusCheck()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			cfg.AccountID = "acc_123"
+			err := ValidateCheck(&cfg)
+			if err == nil || !strings.Contains(err.Error(), "does not report an account") {
+				t.Fatalf("ValidateCheck error = %v, want an account refusal", err)
+			}
+			if !strings.HasPrefix(err.Error(), "check ") {
+				t.Fatalf("error %q lacks check prefix", err)
+			}
+		})
+	}
+}
+
 // TestParseChecksCodex pins that a codex check parses with its WebSocket
-// endpoint and its credential reference, and that the provider has no model
-// dimension to default (#985).
+// endpoint, its credential reference, and the account it pins, and that the
+// provider has no model dimension to default (#985).
 func TestParseChecksCodex(t *testing.T) {
 	const doc = `checks:
   - capacityID: codex-pool
@@ -508,6 +561,7 @@ func TestParseChecksCodex(t *testing.T) {
     baseURL: ws://codex-appserver.svc:8080
     credentialSecretName: courier-codex
     credentialSecretKey: token
+    accountId: acc_123
 `
 	checks, err := ParseChecks([]byte(doc))
 	if err != nil {
@@ -515,6 +569,9 @@ func TestParseChecksCodex(t *testing.T) {
 	}
 	if checks[0].BaseURL != "ws://codex-appserver.svc:8080" {
 		t.Fatalf("BaseURL = %q, want the WebSocket endpoint", checks[0].BaseURL)
+	}
+	if checks[0].AccountID != "acc_123" {
+		t.Fatalf("AccountID = %q, want acc_123", checks[0].AccountID)
 	}
 	if checks[0].ModelName != "" {
 		t.Fatalf("ModelName = %q, want none", checks[0].ModelName)

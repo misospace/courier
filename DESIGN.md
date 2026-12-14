@@ -972,29 +972,52 @@ token, which it reads from a Secret and presents on the WebSocket handshake.
 Courier never holds a ChatGPT credential, and it never calls the app-server's
 private ChatGPT endpoint.
 
-The adapter speaks the documented app-server JSON-RPC protocol. It sends one
-`initialize` request, the `initialized` notification, and then
-`account/rateLimits/read`. The response carries one bucket per metered limit,
-and every bucket carries its quota windows with the used percentage and the
-reset time. The reading is the lowest remaining percentage across every window
-of every bucket, so the binding window decides. A quota window that already
-reset carries no current capacity, so the observation is stale. An account
-that reached a limit reports no remaining allowance. A missing bucket, a
-bucket without a window, and an out-of-range percentage are invalid
-observations. Every failure fails closed like the rest of the seam.
+The adapter speaks the documented app-server protocol. That protocol is not
+JSON-RPC 2.0 — the app-server neither sends nor expects a `jsonrpc` member —
+and `account/rateLimits/read` is not experimental, so the `initialize` request
+declares no experimental capability. The adapter sends one `initialize`
+request, the `initialized` notification (which carries no params upstream),
+and then `account/rateLimits/read`. The response carries one bucket per
+metered limit, and every bucket carries its quota windows with the used
+percentage and the reset time in Unix seconds. The reading is the lowest
+remaining percentage across every window of every bucket and every individual
+spend cap, so the binding constraint decides. A used percentage above 100 is
+valid upstream and yields no remaining allowance; a negative or non-numeric
+one is an invalid observation.
+
+The app-server states whether the account may use ordinary included usage, and
+the reading requires `ordinaryUsageAllowed: true`. A null statement means the
+backend did not say, so the observation is unavailable and fails closed rather
+than being read as permission. A reached limit, a reached spend cap, and a
+spend cap with nothing left report no remaining allowance. Every metered
+bucket must name a known ChatGPT plan: the separately billed gateway path
+reports no plan type at all, and a plan the protocol does not know fails the
+observation closed. The response must also name the account the reading
+belongs to, and the check's optional `accountId` pins that account — a reading
+for another account is an invalid observation.
+
+A quota window that reset more than a minute ago carries no current capacity,
+so the observation is stale; the one-minute tolerance exists because the reset
+instant trails the live window by the app-server's own lag. A missing bucket, a
+bucket without a window, and an unusable percentage are invalid observations.
+Every failure fails closed like the rest of the seam.
 
 Only a ChatGPT plan reports a plan allowance. An app-server that signs in with
-an API key serves separately billed usage instead, and the read fails, so the
-identity blocks. The upstream WebSocket transport is documented as
-experimental and unsupported, and the app-server is the operator's own
-service, so this check stays opt-in per capacity identity.
+an API key serves separately billed usage instead, and the app-server refuses
+the read without a ChatGPT sign-in, so the observation fails closed and the
+identity blocks. A gateway account that answers the read names no ChatGPT
+plan, and it fails closed for the same reason. The upstream
+WebSocket transport is documented as experimental and unsupported, and the
+app-server is the operator's own service, so this check stays opt-in per
+capacity identity.
 
 The `codex` check takes a `baseURL` that is a `ws://` or `wss://` app-server
 endpoint, and a credential Secret reference that holds the app-server bearer
 token. Plain `ws` is allowed because that credential is a local capability
 token inside the operator's own trust boundary, not a provider subscription
 credential. Use `wss` when the endpoint sits outside that boundary. The
-provider has no model dimension, no query, and no backend sample bound.
+provider has no model dimension, no query, and no backend sample bound, and it
+takes an optional `accountId` that pins the account a reading must belong to.
 
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or

@@ -225,6 +225,9 @@ externalCapacity:
   #   baseURL: wss://codex-appserver.example.com
   #   credentialSecretName: courier-codex
   #   credentialSecretKey: token
+  #   accountId: acc_123          # optional: pin the account the reading must
+  #                               # belong to; a reading for another account
+  #                               # fails the check closed
   #   blockAtPercent: 20        # block new work at or below this remaining percent
   #   resumeAtPercent: 40       # resume only at or above this percent (hysteresis band)
   #   pollIntervalSeconds: 60

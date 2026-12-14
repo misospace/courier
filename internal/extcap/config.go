@@ -81,6 +81,16 @@ func ValidateCheck(cfg *CheckConfig) error {
 	case spec.measuredModel == "" && !spec.requiresModel && cfg.ModelName != "":
 		return fmt.Errorf("%s: provider %q has no model dimension; modelName %q is not supported", name, cfg.ProviderName, cfg.ModelName)
 	}
+	cfg.AccountID = strings.TrimSpace(cfg.AccountID)
+	if cfg.AccountID != "" {
+		if !spec.supportsAccountID {
+			return fmt.Errorf("%s: provider %q does not report an account; accountId is not supported", name, cfg.ProviderName)
+		}
+		// Rune count, matching the CRD MaxLength semantics.
+		if n := utf8.RuneCountInString(cfg.AccountID); n > maxCapacityIDLength {
+			return fmt.Errorf("%s: accountId must not exceed %d characters; got %d", name, maxCapacityIDLength, n)
+		}
+	}
 	if cfg.BlockAtPercent == nil {
 		cfg.BlockAtPercent = percent(DefaultBlockAtPercent)
 	}
