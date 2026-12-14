@@ -185,26 +185,7 @@ func (p *codexProvider) Remaining(ctx context.Context) (float64, error) {
 	defer conn.CloseNow()
 	conn.SetReadLimit(maxCodexResponseBytes)
 
-	if err := codexWrite(ctx, conn, codexInitializeRequest); err != nil {
-		return 0, err
-	}
-	initialized, err := codexReadResponse(ctx, conn, codexInitializeID)
-	if err != nil {
-		return 0, err
-	}
-	if initialized.Error != nil {
-		return 0, fmt.Errorf("codex: app-server refused the initialize request (jsonrpc error code %d)", initialized.Error.Code)
-	}
-	if err := codexCheckInitializeResult(initialized.Result); err != nil {
-		return 0, err
-	}
-	if err := codexWrite(ctx, conn, codexInitializedNotification); err != nil {
-		return 0, err
-	}
-	if err := codexWrite(ctx, conn, codexRateLimitsRequest); err != nil {
-		return 0, err
-	}
-	limits, err := codexReadResponse(ctx, conn, codexRateLimitsID)
+	_, limits, err := codexExchange(ctx, conn)
 	if err != nil {
 		return 0, err
 	}
@@ -215,6 +196,35 @@ func (p *codexProvider) Remaining(ctx context.Context) (float64, error) {
 		return 0, fmt.Errorf("%w: the rate-limits response carries no result", ErrInvalid)
 	}
 	return codexRemaining(limits.Result, p.cfg.AccountID)
+}
+
+// codexExchange runs the handshake and the rate-limits read over one open
+// connection and returns both raw responses. An initialize refusal or an
+// unusable initialize result fails closed before the read is sent. The
+// pinned-binary compatibility test runs this same exchange, so the wire
+// sequence it qualifies stays the sequence the provider runs.
+func codexExchange(ctx context.Context, conn *websocket.Conn) (codexResponse, codexResponse, error) {
+	if err := codexWrite(ctx, conn, codexInitializeRequest); err != nil {
+		return codexResponse{}, codexResponse{}, err
+	}
+	initialized, err := codexReadResponse(ctx, conn, codexInitializeID)
+	if err != nil {
+		return codexResponse{}, codexResponse{}, err
+	}
+	if initialized.Error != nil {
+		return initialized, codexResponse{}, fmt.Errorf("codex: app-server refused the initialize request (jsonrpc error code %d)", initialized.Error.Code)
+	}
+	if err := codexCheckInitializeResult(initialized.Result); err != nil {
+		return initialized, codexResponse{}, err
+	}
+	if err := codexWrite(ctx, conn, codexInitializedNotification); err != nil {
+		return initialized, codexResponse{}, err
+	}
+	if err := codexWrite(ctx, conn, codexRateLimitsRequest); err != nil {
+		return initialized, codexResponse{}, err
+	}
+	limits, err := codexReadResponse(ctx, conn, codexRateLimitsID)
+	return initialized, limits, err
 }
 
 // codexCheckInitializeResult requires the handshake result to name its user
