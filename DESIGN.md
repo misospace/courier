@@ -1023,9 +1023,10 @@ protocol does not know fails the observation closed. The response must also
 name the account the reading belongs to, and the check's optional `accountId`
 pins that account. A reading for another account is an invalid observation.
 
-A quota window that reset more than a minute ago carries no current capacity,
-so the observation is stale; the one-minute tolerance exists because the reset
-instant trails the live window by the app-server's own lag. A missing bucket, a
+A quota window, or the individual spend cap's own reset time, that reset more
+than a minute ago carries no current capacity, so the observation is stale; the
+one-minute tolerance exists because the reset instant trails the live window by
+the app-server's own lag. A missing bucket, a
 bucket without a window, and an unusable percentage are invalid observations.
 Every failure fails closed like the rest of the seam.
 

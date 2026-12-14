@@ -456,6 +456,30 @@ func TestCodexSpendCapRemainingPercent(t *testing.T) {
 	}
 }
 
+// TestCodexStaleSpendCap pins that the freshness policy covers the spend cap
+// too: a cap snapshot whose reset instant already passed carries no current
+// capacity, so the reading is stale like a stale quota window.
+func TestCodexStaleSpendCap(t *testing.T) {
+	stale := time.Now().Add(-10 * time.Minute).Unix()
+	fake := newCodexFake(t, codexFrame(fmt.Sprintf(`"planType":"plus","primary":{"usedPercent":10},"secondary":null,"individualLimit":{"limit":"1000","remainingPercent":50,"resetsAt":%d}`, stale)))
+	p := newCodexTestProvider(t, fake, staticToken("tok"))
+	_, err := p.Remaining(context.Background())
+	if !errors.Is(err, ErrStaleObservation) {
+		t.Fatalf("Remaining error = %v, want ErrStaleObservation", err)
+	}
+
+	fresh := time.Now().Add(time.Hour).Unix()
+	fake = newCodexFake(t, codexFrame(fmt.Sprintf(`"planType":"plus","primary":{"usedPercent":10},"secondary":null,"individualLimit":{"limit":"1000","remainingPercent":50,"resetsAt":%d}`, fresh)))
+	p = newCodexTestProvider(t, fake, staticToken("tok"))
+	got, err := p.Remaining(context.Background())
+	if err != nil {
+		t.Fatalf("Remaining with a fresh cap reset: %v", err)
+	}
+	if got != 50 {
+		t.Fatalf("Remaining = %v, want 50: the fresh cap still bounds the reading", got)
+	}
+}
+
 // TestCodexPlanType pins that only a ChatGPT plan reports a plan allowance: a
 // bucket without a plan type is the separately billed gateway path, and
 // "unknown" names a plan the protocol does not know.
@@ -816,8 +840,9 @@ func TestCodexInitializeResult(t *testing.T) {
 
 // TestCodexNoBearerAndNoOrigin pins that the provider presents no credential:
 // the Unix socket file is the whole credential, so no Authorization header is
-// sent even when a token lookup exists, and no Origin header either — the
-// app-server's listener refuses any request that carries one.
+// sent even when a token lookup exists, and no Origin header either. Upstream
+// documents Origin rejection for the experimental TCP listener; the Unix path
+// needs no Origin, and the provider sends none.
 func TestCodexNoBearerAndNoOrigin(t *testing.T) {
 	fake := newCodexFake(t, codexHealthyFrame(t))
 	p := newCodexTestProvider(t, fake, staticToken("app-server-capability-token"))
@@ -829,7 +854,7 @@ func TestCodexNoBearerAndNoOrigin(t *testing.T) {
 		t.Fatalf("Authorization = %q, want none: the provider presents no bearer", auth)
 	}
 	if origin != "" {
-		t.Fatalf("Origin = %q, want none: the app-server rejects a request that carries one", origin)
+		t.Fatalf("Origin = %q, want none: the provider sends no Origin header", origin)
 	}
 }
 
@@ -868,6 +893,20 @@ func TestNewCodexProviderRequiresSocketPath(t *testing.T) {
 	}
 	if _, err := newCodexProvider(codexCheck("ws://127.0.0.1:1"), NewHTTPClient(), nil); err == nil {
 		t.Fatal("newCodexProvider with a non-unix baseURL = nil error, want rejection")
+	}
+	// The constructor reuses the check's full endpoint policy, so the shapes
+	// ValidateCheck refuses are refused here too.
+	long := "/run/" + strings.Repeat("a", maxUnixSocketPathLength)
+	for _, baseURL := range []string{
+		"unix://user@host/run/app-server.sock",
+		"unix:///run/app-server.sock?token=1",
+		"unix:///run/app-server.sock#frag",
+		"unix://relative/path.sock",
+		"unix://" + long,
+	} {
+		if _, err := newCodexProvider(codexCheck(baseURL), NewHTTPClient(), nil); err == nil {
+			t.Fatalf("newCodexProvider with %q = nil error, want rejection", baseURL)
+		}
 	}
 	// The socket file is the whole credential: construction needs no lookup.
 	if _, err := newCodexProvider(codexCheck("unix:///run/app-server/app-server.sock"), NewHTTPClient(), nil); err != nil {

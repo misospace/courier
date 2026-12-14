@@ -917,11 +917,11 @@ ChatGPT backend serve the upstream usage payload. The pinned build turns that
 payload into a real answer, and the test checks the fields Courier reads. No
 live ChatGPT account is needed.
 
-A quota window that reset more than a minute ago carries no current capacity,
-so the reading is stale and the identity fails closed until the next poll. The
-one-minute tolerance exists because the reset instant trails the live window
-by the app-server's own lag. The reset time in the response is a Unix
-timestamp in seconds.
+A quota window, or the individual spend cap's own reset time, that reset more
+than a minute ago carries no current capacity, so the reading is stale and the
+identity fails closed until the next poll. The one-minute tolerance exists
+because the reset instant trails the live window by the app-server's own lag.
+The reset time in the response is a Unix timestamp in seconds.
 
 If the app-server signs in with an API key, it serves separately billed usage
 instead of a ChatGPT plan, and the app-server refuses the rate-limits read

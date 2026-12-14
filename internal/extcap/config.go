@@ -235,35 +235,43 @@ const maxUnixSocketPathLength = 107
 // relative or ambient default is refused: the manager must reach exactly the
 // socket the operator named (#985).
 func validateUnixSocketBaseURL(name, raw string) error {
+	_, err := unixSocketPath(name, raw)
+	return err
+}
+
+// unixSocketPath applies the same full policy and returns the absolute socket
+// path, so a provider constructor reuses the check's validation instead of a
+// narrower duplicate.
+func unixSocketPath(name, raw string) (string, error) {
 	if raw == "" {
-		return fmt.Errorf("%s: baseURL is required", name)
+		return "", fmt.Errorf("%s: baseURL is required", name)
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("%s: baseURL is not a valid URL", name)
+		return "", fmt.Errorf("%s: baseURL is not a valid URL", name)
 	}
 	if u.Scheme != "unix" || !strings.HasPrefix(raw, "unix://") {
-		return fmt.Errorf("%s: baseURL must use the unix:// scheme", name)
+		return "", fmt.Errorf("%s: baseURL must use the unix:// scheme", name)
 	}
 	if u.Opaque != "" {
-		return fmt.Errorf("%s: baseURL must be a unix:// absolute socket path", name)
+		return "", fmt.Errorf("%s: baseURL must be a unix:// absolute socket path", name)
 	}
 	if u.User != nil {
-		return fmt.Errorf("%s: baseURL must not carry userinfo; the socket file itself is the credential", name)
+		return "", fmt.Errorf("%s: baseURL must not carry userinfo; the socket file itself is the credential", name)
 	}
 	if u.Host != "" {
-		return fmt.Errorf("%s: baseURL must not carry a host; the socket path follows unix://", name)
+		return "", fmt.Errorf("%s: baseURL must not carry a host; the socket path follows unix://", name)
 	}
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return fmt.Errorf("%s: baseURL must not carry a query or fragment", name)
+		return "", fmt.Errorf("%s: baseURL must not carry a query or fragment", name)
 	}
 	if !strings.HasPrefix(u.Path, "/") {
-		return fmt.Errorf("%s: baseURL must carry an absolute socket path", name)
+		return "", fmt.Errorf("%s: baseURL must carry an absolute socket path", name)
 	}
 	if len(u.Path) > maxUnixSocketPathLength {
-		return fmt.Errorf("%s: socket path must not exceed %d bytes; got %d", name, maxUnixSocketPathLength, len(u.Path))
+		return "", fmt.Errorf("%s: socket path must not exceed %d bytes; got %d", name, maxUnixSocketPathLength, len(u.Path))
 	}
-	return nil
+	return u.Path, nil
 }
 
 // hostIsLoopback reports whether a URL host names the loopback interface, by

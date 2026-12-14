@@ -8,7 +8,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -70,26 +69,18 @@ type codexProvider struct {
 	socketPath string
 }
 
-// newCodexProvider builds the adapter. The injected HTTP client and token
-// lookup are unused: the endpoint is a Unix-socket WebSocket, not an HTTP
-// origin, and the provider presents no credential.
+// newCodexProvider builds the adapter through the check's full socket
+// endpoint policy, so a caller that skipped ValidateCheck still cannot reach
+// a dial with a malformed endpoint. The injected HTTP client and token lookup
+// are unused: the endpoint is a Unix-socket WebSocket, not an HTTP origin,
+// and the provider presents no credential.
 func newCodexProvider(cfg CheckConfig, _ *http.Client, _ TokenFunc) (*codexProvider, error) {
-	socketPath, err := codexSocketPath(cfg.BaseURL)
+	name := fmt.Sprintf("check %q: provider %q", cfg.CapacityID, cfg.ProviderName)
+	socketPath, err := unixSocketPath(name, cfg.BaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("check %q: provider %q: %w", cfg.CapacityID, cfg.ProviderName, err)
+		return nil, err
 	}
 	return &codexProvider{cfg: cfg, socketPath: socketPath}, nil
-}
-
-// codexSocketPath extracts the absolute socket path from a unix:// endpoint.
-// The error names no path segment: a misconfigured value is quoted back only
-// to operators through configuration errors, never through provider errors.
-func codexSocketPath(raw string) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "unix" || !strings.HasPrefix(raw, "unix://") || !strings.HasPrefix(u.Path, "/") {
-		return "", errors.New("baseURL is not a unix:// absolute socket path")
-	}
-	return u.Path, nil
 }
 
 // codexResponse is one JSON-RPC frame from the app-server: a result or an
@@ -250,8 +241,8 @@ func codexCheckInitializeResult(raw json.RawMessage) error {
 
 // dial opens the WebSocket on the configured Unix socket. The app-server
 // checks no Authorization header on a Unix connection, so Courier presents
-// none, and no Origin header is sent: the listener refuses any request that
-// carries one.
+// none, and Courier sends no Origin header either; upstream documents Origin
+// rejection for the experimental TCP listener, not for this Unix path.
 func (p *codexProvider) dial(ctx context.Context) (*websocket.Conn, error) {
 	transport := &http.Transport{DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(dialCtx, "unix", p.socketPath)
@@ -363,6 +354,9 @@ func codexRemaining(raw json.RawMessage, expectedAccountID string) (float64, err
 		remaining = math.Min(remaining, capPercent)
 	}
 	cutoff := float64(time.Now().Add(-codexStaleTolerance).Unix())
+	if individual := bucket.IndividualLimit; individual != nil && individual.ResetsAt != nil && *individual.ResetsAt < cutoff {
+		return 0, fmt.Errorf("%w: the spend cap already reset and carries no current capacity", ErrStaleObservation)
+	}
 	for _, window := range windows {
 		if window.ResetsAt != nil && *window.ResetsAt < cutoff {
 			return 0, fmt.Errorf("%w: a quota window already reset and carries no current capacity", ErrStaleObservation)
