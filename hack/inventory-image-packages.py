@@ -982,6 +982,35 @@ def declared_pins(repo):
 # ---------------------------------------------------------------------------
 
 
+# The baked tool notice contract is plain relative paths: a recorded path that escapes the tool's own notice tree would satisfy the audit with content the tool does not carry.
+def notice_path_violation(path):
+    """Why a recorded path is not a plain relative path, or None."""
+    if not path:
+        return "the path is empty"
+    if path.startswith("/"):
+        return "the path is absolute"
+    for component in path.split("/"):
+        if not component:
+            return "the path has an empty component"
+        if component in (".", ".."):
+            return f"the path has a {component} component"
+    return None
+
+
+def module_path_violation(path):
+    """Why a recorded module path is unusable, or None.
+
+    A module path is also the first field of a space-separated manifest line,
+    so whitespace in it means the line does not parse as the manifest format.
+    """
+    reason = notice_path_violation(path)
+    if reason:
+        return reason
+    if any(character.isspace() for character in path):
+        return "the path contains whitespace"
+    return None
+
+
 def audit_image(document):
     """Contract violations for one image document, as (problem, action) rows."""
     target = document.get("target", "<unknown>")
@@ -1054,9 +1083,41 @@ def audit_image(document):
                 )
             tree = f"/usr/share/doc/courier/third-party/{tool}/modules/"
             expected = {}
+            linked = set()
+            for entry in modules:
+                module = entry.get("module", "")
+                reason = module_path_violation(module)
+                if reason:
+                    violations.append(
+                        (
+                            f"the {tool} module manifest records the invalid module path {module} ({reason})",
+                            f"the go image contract requires third-party/{tool}/modules.txt to record plain relative module paths without whitespace; check the toolchain stage notice collection",
+                        )
+                    )
+                    continue
+                linked.add(module)
             for entry in recorded:
-                expected.setdefault(entry["module"], []).extend(entry["files"])
-            linked = {entry["module"] for entry in modules}
+                module = entry.get("module", "")
+                reason = module_path_violation(module)
+                if reason:
+                    violations.append(
+                        (
+                            f"the {tool} notice manifest records the invalid module path {module} ({reason})",
+                            f"the go image contract requires third-party/{tool}/notices.txt to record plain relative module paths without whitespace; check the toolchain stage notice collection",
+                        )
+                    )
+                    continue
+                for name in entry.get("files", []):
+                    reason = notice_path_violation(name)
+                    if reason:
+                        violations.append(
+                            (
+                                f"the {tool} notice manifest records the invalid path {name} for module {module} ({reason})",
+                                f"the go image contract requires third-party/{tool}/notices.txt to record plain relative notice file paths; check the toolchain stage notice collection",
+                            )
+                        )
+                        continue
+                    expected.setdefault(module, []).append(name)
             for module in sorted(linked):
                 files = expected.get(module, [])
                 if not files:

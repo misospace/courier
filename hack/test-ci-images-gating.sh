@@ -375,7 +375,10 @@ fi
 # lists must carry the license and notice files the tool's notice manifest
 # records, and every recorded file must exist and be non-empty. The check
 # lives in a function so the contract is exercised here against fixture trees,
-# without building an image.
+# without building an image. The recorded paths are plain relative paths and
+# the recorded files are real files inside the tool's own notice tree, so a
+# manifest naming a path outside that tree, or standing a symlink in for a
+# notice file, fails the contract.
 # shellcheck source=hack/verify-image-licenses.sh
 source "$script_dir/verify-image-licenses.sh"
 
@@ -429,6 +432,67 @@ tree="$work/notices-no-manifest"
 build_notice_tree "$tree"
 rm "$tree/notices.txt"
 check_notices "missing notices.txt fails" 1 "$tree"
+
+tree="$work/notices-dotdot-module"
+build_notice_tree "$tree"
+printf 'example.com/../evil v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$tree/modules.txt"
+printf 'example.com/../evil LICENSE\nexample.com/lib LICENSE\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+check_notices "a module path with a .. component fails" 1 "$tree"
+
+tree="$work/notices-absolute-module"
+build_notice_tree "$tree"
+printf '/etc/passwd v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$tree/modules.txt"
+printf '/etc/passwd LICENSE\nexample.com/lib LICENSE\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+check_notices "an absolute module path fails" 1 "$tree"
+
+tree="$work/notices-empty-component-module"
+build_notice_tree "$tree"
+printf 'example.com//lib v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$tree/modules.txt"
+printf 'example.com//lib LICENSE\nexample.com/lib LICENSE\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+check_notices "a module path with an empty component fails" 1 "$tree"
+
+tree="$work/notices-whitespace-module"
+build_notice_tree "$tree"
+printf 'example.com/li\tb v1.0.0\nexample.com/lib v1.0.0\nexample.com/lib/sub v0.1.0\n' > "$tree/modules.txt"
+check_notices "a module path containing whitespace fails" 1 "$tree"
+
+tree="$work/notices-escaping-file"
+build_notice_tree "$tree"
+printf 'example.com/lib LICENSE\nexample.com/lib ../../LICENSE\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+check_notices "a notice file path escaping the notice tree fails" 1 "$tree"
+
+tree="$work/notices-trailing-slash-file"
+build_notice_tree "$tree"
+printf 'example.com/lib LICENSE\nexample.com/lib sub/\nexample.com/lib/sub LICENSE\n' > "$tree/notices.txt"
+check_notices "a notice file path with a trailing separator fails" 1 "$tree"
+
+tree="$work/notices-symlinked-file"
+build_notice_tree "$tree"
+printf 'outside notice\n' > "$work/outside-LICENSE"
+rm "$tree/modules/example.com/lib/LICENSE"
+ln -s "$work/outside-LICENSE" "$tree/modules/example.com/lib/LICENSE"
+check_notices "a symlinked notice file fails" 1 "$tree"
+
+tree="$work/notices-symlinked-module-dir"
+build_notice_tree "$tree"
+mkdir -p "$work/outside-lib/sub"
+printf 'outside notice\n' > "$work/outside-lib/LICENSE"
+printf 'outside child notice\n' > "$work/outside-lib/sub/LICENSE"
+rm -rf "$tree/modules/example.com/lib"
+ln -s "$work/outside-lib" "$tree/modules/example.com/lib"
+check_notices "a symlinked module directory fails" 1 "$tree"
+
+tree="$work/notices-symlinked-manifest"
+build_notice_tree "$tree"
+mv "$tree/notices.txt" "$work/real-notices.txt"
+ln -s "$work/real-notices.txt" "$tree/notices.txt"
+check_notices "a symlinked notices.txt fails" 1 "$tree"
+
+tree="$work/notices-symlinked-module-manifest"
+build_notice_tree "$tree"
+mv "$tree/modules.txt" "$work/real-modules.txt"
+ln -s "$work/real-modules.txt" "$tree/modules.txt"
+check_notices "a symlinked modules.txt fails" 1 "$tree"
 
 # Mise pin drift (#768): the pinned launcher version must agree across
 # hack/bootstrap.sh, Dockerfile, and .mise/config.toml (the keep-together

@@ -894,6 +894,35 @@ class AuditTests(unittest.TestCase):
             problems,
         )
 
+    def test_go_image_module_path_with_a_parent_component_fails(self):
+        # A recorded module path that walks out of the tool's own notice tree
+        # would satisfy the contract with a module the tool does not carry.
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_modules"] = [{"module": "example.com/../evil", "version": "v1.0.0"}]
+        document["toolchain"]["controller_gen_notices"] = [{"module": "example.com/../evil", "files": ["LICENSE"]}]
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertTrue(any("invalid module path example.com/../evil" in problem for problem in problems))
+        self.assertTrue(any("the path has a .. component" in problem for problem in problems))
+
+    def test_go_image_notice_file_path_with_a_parent_component_fails(self):
+        document = image_document("coordinator-go")
+        document["toolchain"]["controller_gen_notices"] = [{"module": "example.com/cg/dep", "files": ["../../LICENSE"]}]
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertTrue(
+            any("invalid path ../../LICENSE for module example.com/cg/dep" in problem for problem in problems)
+        )
+        # the offending path is not counted as a carried notice file
+        self.assertIn("no license or notice file recorded for controller-gen module example.com/cg/dep", problems)
+
+    def test_walk_files_does_not_record_a_symlinked_file(self):
+        # A symlinked notice file can point at content outside the tree, so
+        # the walk never records it as a carried notice file.
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "LICENSE").write_text("notice\n", encoding="utf-8")
+            os.symlink(str(Path(root, "LICENSE")), str(Path(root, "COPYING")))
+            entries = inv.walk_files(root)
+        self.assertEqual([entry["path"] for entry in entries], ["LICENSE"])
+
     def test_go_image_without_the_notice_manifest_fails(self):
         document = image_document("coordinator-go")
         document["toolchain"]["controller_gen_notices"] = []
@@ -1072,7 +1101,9 @@ class DockerExtractTests(unittest.TestCase):
     `--format '{{json .}}'` prints one bare object, so a regression to the
     template form fails here. It words a missing path differently for the
     directory and file forms, as docker does across versions and storage
-    backends, because the extractor must not read that wording.
+    backends, because the extractor must not read that wording. It copies
+    symlinks as symlinks, as docker cp does, so a symlinked notice file stays
+    a symlink in the extracted tree.
     """
 
     FAKE_DOCKER = r'''
@@ -1117,11 +1148,11 @@ if argv[0] == "cp":
             err("Error: No such container:path: " + container + ":" + path)
         err("Error: Could not copy source path " + path)
     if contents:
-        shutil.copytree(source, dest, dirs_exist_ok=True)
+        shutil.copytree(source, dest, dirs_exist_ok=True, symlinks=True)
     elif os.path.isdir(source):
-        shutil.copytree(source, os.path.join(dest, os.path.basename(path)))
+        shutil.copytree(source, os.path.join(dest, os.path.basename(path)), symlinks=True)
     else:
-        shutil.copy(source, dest)
+        shutil.copy(source, dest, follow_symlinks=False)
     raise SystemExit(0)
 err("fake docker: unsupported arguments " + " ".join(argv))
 '''
@@ -1185,11 +1216,15 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         self.log = self.root / "calls.log"
         self.invocations = []
 
-    def extract(self, target, files, manifest_digest=None):
+    def extract(self, target, files, manifest_digest=None, links=None):
         for relative, content in files.items():
             path = self.root / "rootfs" / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
+        for relative, target_path in (links or {}).items():
+            path = self.root / "rootfs" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(target_path, path)
         self.state.write_text(
             json.dumps({"rootfs": str(self.root / "rootfs"), "inspect": self.IMAGE_INFO}),
             encoding="utf-8",
@@ -1301,6 +1336,36 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         self.assertIn("/usr/share/doc/courier/third-party/helm/modules/example.com/helm/dep/LICENSE", notice_paths)
         self.assertEqual(document["copy_errors"], [])
         self.assertEqual(inv.audit_image(document), [])
+
+    def test_extract_does_not_record_a_symlinked_notice_file(self):
+        # docker cp copies a symlink as a symlink, so a notice file that is a
+        # symlink stays out of the inventory and the audit fails it as the
+        # missing notice file it effectively is.
+        files = dict(self.CONTRACT_DOCS)
+        files.update(self.GO_TOOLCHAIN)
+        files["var/lib/dpkg/status"] = DPKG_STATUS
+        files["etc/os-release"] = 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nVERSION_CODENAME=bookworm\n'
+        files["usr/share/doc/courier/third-party/controller-gen/notices.txt"] = (
+            "example.com/cg/dep LICENSE\nexample.com/cg/dep COPYING\n"
+        )
+        files["manager"] = "manager"
+        links = {
+            "usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep/COPYING": (
+                "/usr/share/doc/courier/LICENSE"
+            ),
+        }
+        document = self.extract("coordinator-go", files, links=links)
+
+        paths = {entry["path"] for entry in document["notices"]}
+        self.assertNotIn(
+            "/usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep/COPYING",
+            paths,
+        )
+        problems = [problem for problem, _ in inv.audit_image(document)]
+        self.assertIn(
+            "missing or empty notice file COPYING for controller-gen module example.com/cg/dep",
+            problems,
+        )
 
     def test_extract_reads_the_distroless_status_database(self):
         # The distroless manager image carries the dpkg database as per-package
