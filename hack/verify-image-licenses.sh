@@ -60,7 +60,7 @@ verify_image_licenses() {
   local tool manifest
   work=$(mktemp -d)
   container=$(docker create "$image")
-  trap 'docker rm "$container" >/dev/null; rm -rf "$work"' EXIT
+  trap "docker rm '$container' >/dev/null; rm -rf '$work'" EXIT
   expected_license=AGPL-3.0-only
   licenses_label=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.licenses" }}' "$image")
   if [[ "$licenses_label" == "<no value>" ]]; then
