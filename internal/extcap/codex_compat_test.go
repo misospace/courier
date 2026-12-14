@@ -102,6 +102,7 @@ func TestCodexAppServerCompatibility(t *testing.T) {
 	if strings.TrimSpace(handshake.UserAgent) == "" {
 		t.Fatalf("initialize result carries no user agent\n%s", serverOut.String())
 	}
+	codexAssertPinnedVersion(t, handshake.UserAgent, serverOut.String())
 	if limits.Error == nil {
 		t.Fatalf("rate-limits read = result, want the app-server's refusal\n%s", serverOut.String())
 	}
@@ -126,5 +127,21 @@ func waitForSocket(ctx context.Context, path string) error {
 			return ctx.Err()
 		case <-ticker.C:
 		}
+	}
+}
+
+// codexAssertPinnedVersion requires the handshake user agent to name the
+// app-server version this adapter is qualified against, so a binary that
+// drifts from the pinned release fails the compatibility test instead of
+// passing it. The check runs only when the pinned version is given, so a
+// local run against any build still exercises the protocol.
+func codexAssertPinnedVersion(t *testing.T, userAgent, out string) {
+	t.Helper()
+	version := strings.TrimPrefix(strings.TrimSpace(os.Getenv("COURIER_CODEX_APP_SERVER_VERSION")), "rust-v")
+	if version == "" {
+		return
+	}
+	if !strings.Contains(userAgent, version) {
+		t.Fatalf("app-server user agent %q does not name the pinned version %q\n%s", userAgent, version, out)
 	}
 }

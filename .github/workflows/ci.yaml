@@ -228,6 +228,8 @@ jobs:
           fi
 
       - name: Replay the protocol against the pinned app-server
+        env:
+          COURIER_CODEX_APP_SERVER_VERSION: ${{ steps.codex.outputs.version }}
         run: >
           COURIER_CODEX_APP_SERVER_BIN="$GITHUB_WORKSPACE/bin/codex-app-server"
           go test -run TestCodexAppServerCompatibility ./internal/extcap/
