@@ -1012,11 +1012,13 @@ own service, so this check stays opt-in per capacity identity.
 
 The `codex` check takes a `baseURL` that is a `ws://` or `wss://` app-server
 endpoint, and a credential Secret reference that holds the app-server bearer
-token. Plain `ws` is allowed because that credential is a local capability
-token inside the operator's own trust boundary, not a provider subscription
-credential. Use `wss` when the endpoint sits outside that boundary. The
-provider has no model dimension, no query, and no backend sample bound, and it
-takes an optional `accountId` that pins the account a reading must belong to.
+token. Because that bearer crosses the handshake, the manager accepts plain `ws`
+only for a loopback host — the local or SSH-forwarded case upstream itself
+endorses — and requires `wss` for any other host, so the #982 rule that a bearer
+never crosses in cleartext holds and a remote in-cluster host is not trusted by
+default. The provider has no model dimension, no query, and no backend sample
+bound, and it takes an optional `accountId` that pins the account a reading must
+belong to.
 
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or

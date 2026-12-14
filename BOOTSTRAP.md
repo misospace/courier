@@ -865,11 +865,13 @@ to that id. A response that names no account,
 or names a different one, fails the check closed: a re-signed-in app-server
 then blocks the identity instead of gating it on another account's allowance.
 
-`baseURL` must use the `ws://` or `wss://` scheme. Use `wss://` when the
-app-server sits outside your cluster. The manager checks the server certificate
-against the certificate authorities in the manager image. To use a private
-certificate authority, mount a certificate bundle and set `SSL_CERT_FILE` on
-the manager container.
+`baseURL` must use the `ws://` or `wss://` scheme. The manager sends the bearer
+token on the handshake, so it accepts plain `ws://` only when the host is
+loopback (`localhost`, `127.0.0.1`, or `::1`) — the case for a local app-server
+or an SSH port-forward. Any other host must use `wss://`. The manager checks the
+server certificate against the certificate authorities in the manager image. To
+use a private certificate authority, mount a certificate bundle and set
+`SSL_CERT_FILE` on the manager container.
 
 Start the app-server with WebSocket authentication, for example:
 

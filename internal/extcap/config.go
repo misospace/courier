@@ -211,15 +211,8 @@ func validateBaseURL(name, raw string, requireHTTPS bool) error {
 	switch u.Scheme {
 	case "https":
 	case "http":
-		if requireHTTPS {
-			host := u.Hostname()
-			if ip := net.ParseIP(host); ip != nil {
-				if !ip.IsLoopback() {
-					return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
-				}
-			} else if host != "localhost" {
-				return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
-			}
+		if requireHTTPS && !hostIsLoopback(u.Hostname()) {
+			return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
 		}
 	default:
 		return fmt.Errorf("%s: baseURL must use the https scheme (or http with a loopback host)", name)
@@ -230,14 +223,13 @@ func validateBaseURL(name, raw string, requireHTTPS bool) error {
 	return nil
 }
 
-// validateWebSocketBaseURL keeps a WebSocket endpoint a bare origin: the ws
-// or wss scheme, a host, and no userinfo, query, fragment, or path. Plain ws
-// is accepted because the credential is the app-server's own local capability
-// token — never a provider subscription credential — and the app-server is an
-// operator-run service inside the operator's own trust boundary; wss is
-// required once the endpoint leaves that boundary. Errors never quote the raw
-// URL: it may itself carry the credential the check was meant to keep in a
-// Secret (#985).
+// validateWebSocketBaseURL keeps a WebSocket endpoint a bare origin: the ws or
+// wss scheme, a host, and no userinfo, query, fragment, or path. The bearer is
+// sent on the handshake, so plain ws is accepted only for a loopback host — the
+// local or SSH-forwarded case upstream itself endorses — and wss is required for
+// any other host, so a bearer never crosses in cleartext (#982) and a remote
+// in-cluster host is not trusted by default. Errors never quote the raw URL: it
+// may itself carry the credential the check was meant to keep in a Secret (#985).
 func validateWebSocketBaseURL(name, raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return fmt.Errorf("%s: baseURL is required", name)
@@ -257,6 +249,9 @@ func validateWebSocketBaseURL(name, raw string) error {
 	if u.Host == "" {
 		return fmt.Errorf("%s: baseURL must include a host", name)
 	}
+	if u.Scheme == "ws" && !hostIsLoopback(u.Hostname()) {
+		return fmt.Errorf("%s: baseURL must use wss unless the host is loopback", name)
+	}
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return fmt.Errorf("%s: baseURL must not carry a query or fragment", name)
 	}
@@ -264,4 +259,17 @@ func validateWebSocketBaseURL(name, raw string) error {
 		return fmt.Errorf("%s: baseURL must not carry a path", name)
 	}
 	return nil
+}
+
+// hostIsLoopback reports whether a URL host names the loopback interface, by
+// name or by IP address, so a plaintext origin is only ever pointed at a host
+// the operator reaches locally.
+func hostIsLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }

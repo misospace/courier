@@ -176,7 +176,9 @@ cron:
 #        that carries a credential must use https or a loopback host.
 #      codex: baseURL (the Codex app-server WebSocket endpoint, ws:// or
 #        wss://) and credentialSecretName and credentialSecretKey naming the
-#        Secret entry that holds the app-server bearer token. The app-server
+#        Secret entry that holds the app-server bearer token. That bearer
+#        crosses the handshake, so plain ws:// is accepted only for a loopback
+#        host; any other host must use wss://. The app-server
 #        holds the ChatGPT sign-in, so Courier never holds a ChatGPT
 #        credential. This provider has no model dimension.
 #    Optional fields fall back to manager defaults when omitted: blockAtPercent
