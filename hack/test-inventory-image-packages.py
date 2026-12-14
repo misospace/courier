@@ -158,6 +158,15 @@ def image_document(target, packages=None, notices_extra=(), npm_packages=(), bin
                 "size": 7,
             }
         )
+    if kind == "go":
+        for tool in inv.BAKED_TOOLS:
+            notices.append(
+                {
+                    "path": f"/usr/share/doc/courier/third-party/{tool}/modules/example.com/mod/LICENSE",
+                    "sha256": "0" * 64,
+                    "size": 4,
+                }
+            )
     notices.extend(notices_extra)
     if toolchain is None:
         toolchain = {"go_version": None, "tool_pins": {}, "envtest": [], "mise_installs": [], "repo_binaries": []}
@@ -179,6 +188,8 @@ def image_document(target, packages=None, notices_extra=(), npm_packages=(), bin
                 ],
                 "mise_installs": ["go/1.27.5", "helm/4.3.3"],
                 "repo_binaries": [],
+                "controller_gen_modules": [{"module": "example.com/cg/dep", "version": "v1.0.0"}],
+                "helm_modules": [{"module": "example.com/helm/dep", "version": "v2.0.0"}],
             }
     return {
         "schema": inv.SCHEMA_IMAGE,
@@ -322,6 +333,16 @@ class ParsingTests(unittest.TestCase):
     def test_tool_pins(self):
         pins = inv.parse_tool_pins("controller-gen v0.16.5\nsetup-envtest release-0.25\n")
         self.assertEqual(pins, {"controller-gen": "v0.16.5", "setup-envtest": "release-0.25"})
+
+    def test_module_manifest_parses_path_version(self):
+        text = "github.com/fatih/color v1.18.0\nhelm.sh/helm/v3 v3.18.6\n\nmalformed-line\n"
+        self.assertEqual(
+            inv.parse_module_manifest(text),
+            [
+                {"module": "github.com/fatih/color", "version": "v1.18.0"},
+                {"module": "helm.sh/helm/v3", "version": "v3.18.6"},
+            ],
+        )
 
     def test_strip_epoch(self):
         self.assertEqual(inv.strip_epoch("1:2.36-9"), "2.36-9")
@@ -768,6 +789,30 @@ class AuditTests(unittest.TestCase):
         violations = inv.audit_image(document)
         self.assertTrue(any("helm/LICENSE" in problem for problem, _ in violations))
 
+    def test_go_image_without_controller_gen_module_tree_fails(self):
+        document = image_document("coordinator-go")
+        document["notices"] = [n for n in document["notices"] if "/third-party/controller-gen/modules/" not in n["path"]]
+        violations = inv.audit_image(document)
+        self.assertTrue(any("controller-gen module notice" in problem for problem, _ in violations))
+
+    def test_go_image_without_helm_module_tree_fails(self):
+        document = image_document("harness-go")
+        document["notices"] = [n for n in document["notices"] if "/third-party/helm/modules/" not in n["path"]]
+        violations = inv.audit_image(document)
+        self.assertTrue(any("helm module notice" in problem for problem, _ in violations))
+
+    def test_missing_controller_gen_modules_manifest_fails(self):
+        document = image_document("coordinator-go")
+        document["notices"] = [n for n in document["notices"] if not n["path"].endswith("controller-gen/modules.txt")]
+        violations = inv.audit_image(document)
+        self.assertTrue(any("controller-gen/modules.txt" in problem for problem, _ in violations))
+
+    def test_missing_helm_modules_manifest_fails(self):
+        document = image_document("harness-go")
+        document["notices"] = [n for n in document["notices"] if not n["path"].endswith("helm/modules.txt")]
+        violations = inv.audit_image(document)
+        self.assertTrue(any("helm/modules.txt" in problem for problem, _ in violations))
+
     def test_coordinator_contract_does_not_require_the_go_tool_notices(self):
         document = image_document("coordinator")
         self.assertEqual(inv.audit_image(document), [])
@@ -999,7 +1044,11 @@ err("fake docker: unsupported arguments " + " ".join(argv))
         "usr/share/doc/courier/third-party/git/COPYING": "git",
         "usr/share/doc/courier/third-party/git/git-v2.47.3.tar.gz": "tarball",
         "usr/share/doc/courier/third-party/controller-gen/LICENSE": "controller-gen",
+        "usr/share/doc/courier/third-party/controller-gen/modules.txt": "example.com/cg/dep v1.0.0\n",
+        "usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep/LICENSE": "cg dep",
         "usr/share/doc/courier/third-party/helm/LICENSE": "helm",
+        "usr/share/doc/courier/third-party/helm/modules.txt": "example.com/helm/dep v2.0.0\n",
+        "usr/share/doc/courier/third-party/helm/modules/example.com/helm/dep/LICENSE": "helm dep",
     }
 
     MANIFEST_DIGEST = "sha256:" + "b" * 64
@@ -1115,6 +1164,17 @@ err("fake docker: unsupported arguments " + " ".join(argv))
             [entry["path"] for entry in document["toolchain"]["repo_binaries"]],
             ["/usr/local/share/courier/tools/bin/controller-gen"],
         )
+        self.assertEqual(
+            document["toolchain"]["controller_gen_modules"],
+            [{"module": "example.com/cg/dep", "version": "v1.0.0"}],
+        )
+        self.assertEqual(
+            document["toolchain"]["helm_modules"],
+            [{"module": "example.com/helm/dep", "version": "v2.0.0"}],
+        )
+        notice_paths = {entry["path"] for entry in document["notices"]}
+        self.assertIn("/usr/share/doc/courier/third-party/controller-gen/modules/example.com/cg/dep/LICENSE", notice_paths)
+        self.assertIn("/usr/share/doc/courier/third-party/helm/modules/example.com/helm/dep/LICENSE", notice_paths)
         self.assertEqual(document["copy_errors"], [])
         self.assertEqual(inv.audit_image(document), [])
 

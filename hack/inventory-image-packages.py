@@ -125,12 +125,23 @@ DOC_CONTRACT = {
         "third-party/opencode/LICENSE",
         "third-party/git/COPYING",
         "third-party/controller-gen/LICENSE",
+        "third-party/controller-gen/modules.txt",
         "third-party/helm/LICENSE",
+        "third-party/helm/modules.txt",
     ],
 }
 # Extra go-kind contract items checked outside the doc tree.
 ENVTEST_BINARIES = ("etcd", "kube-apiserver", "kubectl")
 TOOL_PIN_NAMES = ("controller-gen", "setup-envtest")
+# Tools whose binary the go image bakes, and the manifest file under each tool's
+# notice directory that records the Go module set linked into that binary. The
+# go contract also requires a non-empty third-party/<tool>/modules notice tree.
+BAKED_TOOLS = ("controller-gen", "helm")
+BAKED_TOOL_MODULES_FILE = "modules.txt"
+BAKED_TOOL_MODULE_FIELDS = {
+    "controller-gen": "controller_gen_modules",
+    "helm": "helm_modules",
+}
 LICENSE_FILE_RE = re.compile(r"^(license|licence|copying|notice|copyright|patents)([^/]*)$", re.IGNORECASE)
 
 
@@ -682,7 +693,15 @@ def docker_extract(target, ref, work, manifest_digest=None):
         else:
             document["notices"] = []
 
-        toolchain = {"go_version": None, "tool_pins": {}, "envtest": [], "mise_installs": [], "repo_binaries": []}
+        toolchain = {
+            "go_version": None,
+            "tool_pins": {},
+            "envtest": [],
+            "mise_installs": [],
+            "repo_binaries": [],
+            "controller_gen_modules": [],
+            "helm_modules": [],
+        }
         go_version_path = os.path.join(work, "go-VERSION")
         if cp("/usr/local/go/VERSION", go_version_path, False):
             with open(go_version_path, encoding="utf-8", errors="replace") as handle:
@@ -706,6 +725,11 @@ def docker_extract(target, ref, work, manifest_digest=None):
                     if rel.count(os.sep) <= 1:
                         installs.append(rel.replace(os.sep, "/"))
             toolchain["mise_installs"] = sorted(installs)
+        for tool in BAKED_TOOLS:
+            manifest = os.path.join(doc_root, "third-party", tool, BAKED_TOOL_MODULES_FILE)
+            if os.path.isfile(manifest):
+                with open(manifest, encoding="utf-8", errors="replace") as handle:
+                    toolchain[BAKED_TOOL_MODULE_FIELDS[tool]] = parse_module_manifest(handle.read())
         document["toolchain"] = toolchain
 
         bin_root = os.path.join(work, "usr-local-bin")
@@ -736,6 +760,21 @@ def parse_tool_pins(text):
         if name.strip() and version.strip():
             pins[name.strip()] = version.strip()
     return pins
+
+
+def parse_module_manifest(text):
+    """The Go module set of a baked tool: [{module, version}] from `path version` lines.
+
+    Lines are the `go list -deps` output written by the Dockerfile toolchain
+    stage. A line without both fields is skipped, so a stray header or blank
+    does not invent a module.
+    """
+    modules = []
+    for line in text.splitlines():
+        module, _, version = line.strip().partition(" ")
+        if module and version:
+            modules.append({"module": module, "version": version})
+    return modules
 
 
 def parse_npm_root(root):
@@ -961,6 +1000,15 @@ def audit_image(document):
             )
     if kind == "go":
         toolchain = document.get("toolchain", {})
+        for tool in BAKED_TOOLS:
+            tree = f"/usr/share/doc/courier/third-party/{tool}/modules/"
+            if not any(path.startswith(tree) for path in notices):
+                violations.append(
+                    (
+                        f"no {tool} module notice files",
+                        f"the go image contract requires the license and notice files of {tool}'s Go module dependencies under third-party/{tool}/modules; check the toolchain stage notice collection",
+                    )
+                )
         if not toolchain.get("go_version"):
             violations.append(
                 ("no Go VERSION file", "the go image contract requires /usr/local/go/VERSION; check the toolchain stage copy")

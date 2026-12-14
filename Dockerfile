@@ -58,16 +58,41 @@ FROM golang:1.27.5@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f
 ARG CONTROLLER_TOOLS_VERSION=v0.16.5
 ARG HELM_VERSION=v3.18.6
 
+# Bake each tool binary and record its Go module dependency set (modules.txt:
+# the modules whose packages are linked into that binary) plus the license and
+# notice files of those modules under modules/, so the go image redistributes
+# the notices of the dependency graph inside the baked controller-gen and Helm,
+# not only the tools' own LICENSE. A throwaway module reproduces the tool's
+# build list so `go list -deps` enumerates exactly the modules baked into the
+# go install'd binary. install -D normalizes modes because the read-only module
+# cache directory, unlike go-notices' writable vendor tree, would otherwise
+# make cp --parents drop nested notice files.
 RUN --mount=type=cache,target=/go/pkg/mod \
 	--mount=type=cache,target=/root/.cache/go-build \
-	mkdir -p /out/notices/controller-gen /out/notices/helm && \
-	GOBIN=/out go install sigs.k8s.io/controller-tools/cmd/controller-gen@${CONTROLLER_TOOLS_VERSION} && \
-	GOBIN=/out go install helm.sh/helm/v3/cmd/helm@${HELM_VERSION} && \
-	controller_license="$(find "$(go env GOMODCACHE)/sigs.k8s.io/controller-tools@${CONTROLLER_TOOLS_VERSION}" -maxdepth 1 -iname 'LICENSE*' -print -quit)" && \
-	helm_license="$(find "$(go env GOMODCACHE)/helm.sh/helm/v3@${HELM_VERSION}" -maxdepth 1 -iname 'LICENSE*' -print -quit)" && \
-	test -n "$controller_license" && test -n "$helm_license" && \
-	install -m 0644 "$controller_license" /out/notices/controller-gen/LICENSE && \
-	install -m 0644 "$helm_license" /out/notices/helm/LICENSE
+	set -eu; \
+	bake_tool() { \
+		name="$1"; pkg="$2"; mod="$3"; ver="$4"; \
+		GOBIN=/out go install "${pkg}@${ver}"; \
+		notice="/out/notices/${name}"; \
+		own="$(find "$(go env GOMODCACHE)/${mod}@${ver}" -maxdepth 1 -iname 'LICENSE*' -print -quit)"; \
+		test -n "$own"; \
+		mkdir -p "$notice/modules"; \
+		install -m 0644 "$own" "$notice/LICENSE"; \
+		probe="/tmp/${name}-notice-mod"; rm -rf "$probe"; mkdir -p "$probe"; \
+		( cd "$probe" \
+			&& go mod init "courier/toolnotice/${name}" \
+			&& GOFLAGS=-mod=mod go get "${pkg}@${ver}" \
+			&& go list -deps -f '{{with .Module}}{{.Path}} {{.Version}}{{end}}' "${pkg}" | sort -u > "$notice/modules.txt" \
+			&& go list -deps -f '{{with .Module}}{{if .Dir}}{{.Path}} {{.Dir}}{{end}}{{end}}' "${pkg}" | sort -u | while read -r mpath mdir; do \
+				( cd "$mdir" && find . -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' -o -iname 'patents*' -o -iname 'authors*' -o -iname 'contributors*' -o -iname 'legal*' \) \
+					-exec install -Dm 0644 "{}" "$notice/modules/${mpath}/{}" \; ); \
+			done \
+		); \
+		test -s "$notice/modules.txt"; \
+		test -n "$(find "$notice/modules" -type f -print -quit)"; \
+	}; \
+	bake_tool controller-gen sigs.k8s.io/controller-tools/cmd/controller-gen sigs.k8s.io/controller-tools "${CONTROLLER_TOOLS_VERSION}"; \
+	bake_tool helm helm.sh/helm/v3/cmd/helm helm.sh/helm/v3 "${HELM_VERSION}"
 
 # Coordinator image: the bootstrap OpenCode runtime. The executor contract
 # (BOOTSTRAP.md) requires courier-executor, git, ssh (the remote-read

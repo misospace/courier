@@ -32,4 +32,8 @@ fi
 if [[ "$kind" == go ]]; then
   test -s "$work/third-party/controller-gen/LICENSE"
   test -s "$work/third-party/helm/LICENSE"
+  test -s "$work/third-party/controller-gen/modules.txt"
+  test -n "$(find "$work/third-party/controller-gen/modules" -type f -print -quit)"
+  test -s "$work/third-party/helm/modules.txt"
+  test -n "$(find "$work/third-party/helm/modules" -type f -print -quit)"
 fi
