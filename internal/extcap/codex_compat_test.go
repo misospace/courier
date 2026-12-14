@@ -44,7 +44,9 @@ func TestCodexAppServerCompatibility(t *testing.T) {
 
 	var serverOut bytes.Buffer
 	cmd := exec.CommandContext(ctx, bin, "--listen", "unix://"+socketPath)
-	cmd.Env = append(os.Environ(), "CODEX_HOME="+home)
+	// The replay asserts the refusal of an app-server with no ChatGPT
+	// sign-in, so the runner's own auth environment must not reach it.
+	cmd.Env = codexAppServerEnv(home)
 	cmd.Stdout = &serverOut
 	cmd.Stderr = &serverOut
 	if err := cmd.Start(); err != nil {

@@ -461,16 +461,43 @@ func codexWriteChatGPTConfig(t *testing.T, home, baseURL string) {
 	}
 }
 
+// codexAuthEnvVarNames are the environment variables that could sign an
+// app-server in from the runner environment: the credentials and the
+// workload-identity context upstream's own app-server test harness clears
+// before it starts a build (codex-rs/app-server/tests/common/lib.rs,
+// CLEARED_OPENAI_AUTH_ENV, at the pinned tag).
+var codexAuthEnvVarNames = []string{
+	"OPENAI_API_KEY",
+	"CODEX_API_KEY",
+	"CODEX_ACCESS_TOKEN",
+	"OPENAI_FEDERATION_RULE_ID",
+	"OPENAI_IDENTITY_TOKEN_FILE",
+	"OPENAI_IDENTITY_TOKEN_SOURCE",
+	"OPENAI_SPIFFE_AUDIENCE",
+	"OPENAI_SPIFFE_ID",
+	"OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+}
+
 // codexAppServerEnv builds the app-server environment: the CODEX_HOME under
-// test and no API key, so the app-server reads the ChatGPT login from the
-// auth store and not from the environment.
+// test and none of the upstream auth variables, so the app-server
+// authenticates only from the test's own auth store and never from the runner
+// environment.
 func codexAppServerEnv(home string) []string {
 	env := []string{"CODEX_HOME=" + home}
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "OPENAI_API_KEY=") || strings.HasPrefix(kv, "CODEX_HOME=") {
+		if codexIsStrippedEnv(kv) {
 			continue
 		}
 		env = append(env, kv)
 	}
 	return env
+}
+
+func codexIsStrippedEnv(kv string) bool {
+	for _, name := range codexAuthEnvVarNames {
+		if strings.HasPrefix(kv, name+"=") {
+			return true
+		}
+	}
+	return strings.HasPrefix(kv, "CODEX_HOME=")
 }
