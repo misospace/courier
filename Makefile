@@ -12,6 +12,10 @@ ENVTEST_VERSION ?= release-0.25
 ENVTEST_K8S_VERSION ?= 1.37.0
 GOVULNCHECK_VERSION ?= v1.10.0
 STATICCHECK_VERSION ?= v0.8.2
+# Pinned openai/codex app-server release replayed by the CI protocol
+# compatibility test (internal/extcap/codex_compat_test.go).
+CODEX_APP_SERVER_VERSION ?= rust-v0.177.4
+CODEX_APP_SERVER_SHA256 ?= bea52a00b5bc9964e476425c604df5eae39de9ab517c456e1b25fb3a4a64a671
 
 LOCALBIN ?= $(shell pwd)/bin
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen

@@ -154,14 +154,16 @@ func ValidateCheck(cfg *CheckConfig) error {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = spec.defaultBaseURL
 	}
-	if spec.webSocketEndpoint {
-		if err := validateWebSocketBaseURL(name, cfg.BaseURL); err != nil {
+	if spec.unixSocketEndpoint {
+		if err := validateUnixSocketBaseURL(name, cfg.BaseURL); err != nil {
 			return err
 		}
 	} else if err := validateBaseURL(name, cfg.BaseURL, !spec.allowInsecureBaseURL || hasCredential); err != nil {
 		return err
 	}
 	switch {
+	case spec.forbidsCredential && hasCredential:
+		return fmt.Errorf("%s: provider %q presents no bearer; credentialSecretName and credentialSecretKey are not supported", name, cfg.ProviderName)
 	case spec.requiresCredential && cfg.CredentialSecretName == "":
 		return fmt.Errorf("%s: credentialSecretName is required", name)
 	case spec.requiresCredential && cfg.CredentialSecretKey == "":
@@ -223,40 +225,43 @@ func validateBaseURL(name, raw string, requireHTTPS bool) error {
 	return nil
 }
 
-// validateWebSocketBaseURL keeps a WebSocket endpoint a bare origin: the ws or
-// wss scheme, a host, and no userinfo, query, fragment, or path. The bearer is
-// sent on the handshake, so plain ws is accepted only for a loopback host — the
-// local or SSH-forwarded case upstream itself endorses — and wss is required for
-// any other host, so a bearer never crosses in cleartext (#982) and a remote
-// in-cluster host is not trusted by default. Errors never quote the raw URL: it
-// may itself carry the credential the check was meant to keep in a Secret (#985).
-func validateWebSocketBaseURL(name, raw string) error {
-	if strings.TrimSpace(raw) == "" {
+// maxUnixSocketPathLength is the Linux sun_path limit: a socket path must fit
+// 107 bytes plus the NUL, so a longer path could never dial.
+const maxUnixSocketPathLength = 107
+
+// validateUnixSocketBaseURL keeps a socket endpoint an explicit, absolute
+// path: the unix scheme, no userinfo, host, query, or fragment, and a path a
+// connect() can address. The socket file itself is the credential, so a
+// relative or ambient default is refused: the manager must reach exactly the
+// socket the operator named (#985).
+func validateUnixSocketBaseURL(name, raw string) error {
+	if raw == "" {
 		return fmt.Errorf("%s: baseURL is required", name)
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("%s: baseURL is not a valid URL", name)
 	}
-	switch u.Scheme {
-	case "wss", "ws":
-	default:
-		return fmt.Errorf("%s: baseURL must use the ws or wss scheme", name)
+	if u.Scheme != "unix" || !strings.HasPrefix(raw, "unix://") {
+		return fmt.Errorf("%s: baseURL must use the unix:// scheme", name)
+	}
+	if u.Opaque != "" {
+		return fmt.Errorf("%s: baseURL must be a unix:// absolute socket path", name)
 	}
 	if u.User != nil {
-		return fmt.Errorf("%s: baseURL must not carry userinfo; credentials belong in the credential Secret reference", name)
+		return fmt.Errorf("%s: baseURL must not carry userinfo; the socket file itself is the credential", name)
 	}
-	if u.Host == "" {
-		return fmt.Errorf("%s: baseURL must include a host", name)
-	}
-	if u.Scheme == "ws" && !hostIsLoopback(u.Hostname()) {
-		return fmt.Errorf("%s: baseURL must use wss unless the host is loopback", name)
+	if u.Host != "" {
+		return fmt.Errorf("%s: baseURL must not carry a host; the socket path follows unix://", name)
 	}
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return fmt.Errorf("%s: baseURL must not carry a query or fragment", name)
 	}
-	if u.Path != "" && u.Path != "/" {
-		return fmt.Errorf("%s: baseURL must not carry a path", name)
+	if !strings.HasPrefix(u.Path, "/") {
+		return fmt.Errorf("%s: baseURL must carry an absolute socket path", name)
+	}
+	if len(u.Path) > maxUnixSocketPathLength {
+		return fmt.Errorf("%s: socket path must not exceed %d bytes; got %d", name, maxUnixSocketPathLength, len(u.Path))
 	}
 	return nil
 }

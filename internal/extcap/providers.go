@@ -31,10 +31,14 @@ type providerSpec struct {
 	// no credential, so an unauthenticated in-cluster endpoint is reachable
 	// without ever sending a bearer in cleartext (#982).
 	allowInsecureBaseURL bool
-	// webSocketEndpoint marks a provider whose baseURL is a WebSocket origin
-	// rather than an HTTP one, so it is validated with the ws/wss rules
-	// instead of the http/https ones (#985).
-	webSocketEndpoint bool
+	// unixSocketEndpoint marks a provider whose baseURL is an explicit
+	// unix:// socket path rather than an HTTP origin, so it is validated
+	// with the Unix-socket rules instead of the http/https ones (#985).
+	unixSocketEndpoint bool
+	// forbidsCredential rejects a credential Secret reference: the provider
+	// presents no bearer anywhere, so configuring one is a wiring mistake
+	// that would fake an authentication the transport never enforces (#985).
+	forbidsCredential bool
 	// supportsAccountID marks a provider whose reading names the account it
 	// belongs to, so a check may pin that account and a reading for another
 	// account fails closed (#985).
@@ -60,8 +64,8 @@ var builtinProviders = map[string]providerSpec{
 		},
 	},
 	ProviderCodex: {
-		requiresCredential: true,
-		webSocketEndpoint:  true,
+		unixSocketEndpoint: true,
+		forbidsCredential:  true,
 		supportsAccountID:  true,
 		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
 			return newCodexProvider(cfg, client, lookup)

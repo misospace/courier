@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
-	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,28 +17,41 @@ import (
 )
 
 // codexFake is a local stand-in for the Codex app-server: it upgrades to a
-// WebSocket, enforces the documented handshake order, and answers the
-// rate-limits read with a canned frame.
+// WebSocket on a Unix socket, enforces the documented handshake order, and
+// answers the rate-limits read with a canned frame.
 type codexFake struct {
-	server *httptest.Server
-	url    string
+	server     *http.Server
+	socketPath string
 
-	mu           sync.Mutex
-	frame        string
-	rejectStatus int
-	connects     int
-	gotAuth      string
-	gotOrigin    string
-	methods      []string
-	frames       []string
+	mu               sync.Mutex
+	frame            string
+	initializeResult string
+	rejectStatus     int
+	connects         int
+	gotAuth          string
+	gotOrigin        string
+	methods          []string
+	frames           []string
 }
 
 func newCodexFake(t *testing.T, frame string) *codexFake {
 	t.Helper()
-	f := &codexFake{frame: frame}
-	f.server = httptest.NewServer(http.HandlerFunc(f.handle))
-	t.Cleanup(f.server.Close)
-	f.url = "ws" + strings.TrimPrefix(f.server.URL, "http")
+	socketPath := filepath.Join(t.TempDir(), "s.sock")
+	if len(socketPath) > maxUnixSocketPathLength {
+		t.Skipf("socket path %q is %d bytes, over the %d-byte connect() limit", socketPath, len(socketPath), maxUnixSocketPathLength)
+	}
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix %q: %v", socketPath, err)
+	}
+	f := &codexFake{
+		frame:            frame,
+		initializeResult: `{"id":1,"result":{"userAgent":"codex-fake"}}`,
+		socketPath:       socketPath,
+	}
+	f.server = &http.Server{Handler: http.HandlerFunc(f.handle)}
+	go func() { _ = f.server.Serve(listener) }()
+	t.Cleanup(func() { _ = f.server.Close() })
 	return f
 }
 
@@ -45,6 +59,14 @@ func (f *codexFake) setFrame(frame string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.frame = frame
+}
+
+// setInitializeResult replaces the frame the fake answers the initialize
+// request with, so a test can vary the handshake result.
+func (f *codexFake) setInitializeResult(frame string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.initializeResult = frame
 }
 
 // rejectWith makes the fake refuse the handshake with an HTTP status.
@@ -111,7 +133,10 @@ func (f *codexFake) handle(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		switch request.Method {
 		case "initialize":
-			f.write(ctx, conn, `{"id":1,"result":{"userAgent":"codex-fake"}}`)
+			f.mu.Lock()
+			initializeResult := f.initializeResult
+			f.mu.Unlock()
+			f.write(ctx, conn, initializeResult)
 		case "initialized":
 			initialized = true
 		case "account/rateLimits/read":
@@ -132,17 +157,15 @@ func (f *codexFake) write(ctx context.Context, conn *websocket.Conn, frame strin
 
 func codexCheck(baseURL string) CheckConfig {
 	return CheckConfig{
-		CapacityID:           "codex-pool",
-		ProviderName:         ProviderCodex,
-		CredentialSecretName: "courier-codex",
-		CredentialSecretKey:  "token",
-		BaseURL:              baseURL,
+		CapacityID:   "codex-pool",
+		ProviderName: ProviderCodex,
+		BaseURL:      baseURL,
 	}
 }
 
 func newCodexTestProvider(t *testing.T, fake *codexFake, lookup TokenFunc) *codexProvider {
 	t.Helper()
-	p, err := newCodexProvider(codexCheck(fake.url), NewHTTPClient(), lookup)
+	p, err := newCodexProvider(codexCheck("unix://"+fake.socketPath), NewHTTPClient(), lookup)
 	if err != nil {
 		t.Fatalf("newCodexProvider: %v", err)
 	}
@@ -163,7 +186,8 @@ func codexFrameFor(top, bucket string) string {
 }
 
 // codexHealthyFrame renders a two-bucket reading whose binding window is the
-// 88.25% used primary window of the second bucket: the reading is 11.75.
+// 42.5% used primary window of the codex bucket: the reading is 57.5, and the
+// codex_other bucket's windows measure another surface and never gate it.
 func codexHealthyFrame(t *testing.T) string {
 	t.Helper()
 	resets := time.Now().Add(time.Hour).Unix()
@@ -182,6 +206,9 @@ func codexHealthyFrame(t *testing.T) string {
 	}}`, resets, resets, resets)
 }
 
+// TestCodexHealthyReadTakesMinimumRemaining pins that the reading is the
+// minimum across the codex bucket's own quota windows: the 88.25%-used
+// codex_other bucket measures another metered feature and is ignored.
 func TestCodexHealthyReadTakesMinimumRemaining(t *testing.T) {
 	fake := newCodexFake(t, codexHealthyFrame(t))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
@@ -189,8 +216,8 @@ func TestCodexHealthyReadTakesMinimumRemaining(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Remaining: %v", err)
 	}
-	if got != 11.75 {
-		t.Fatalf("Remaining = %v, want 11.75", got)
+	if got != 57.5 {
+		t.Fatalf("Remaining = %v, want 57.5", got)
 	}
 }
 
@@ -203,6 +230,79 @@ func TestCodexSingleBucketView(t *testing.T) {
 	}
 	if got != 75 {
 		t.Fatalf("Remaining = %v, want 75", got)
+	}
+}
+
+// TestCodexPlanBucketBinding pins the bucket binding: the multi-bucket view
+// is read from the codex entry alone, another metered feature never gates it,
+// a view without a provable codex entry fails closed, and the map wins over
+// the single view.
+func TestCodexPlanBucketBinding(t *testing.T) {
+	resets := time.Now().Add(time.Hour).Unix()
+	cases := []struct {
+		name    string
+		frame   string
+		want    float64
+		wantErr bool
+	}{
+		{
+			name: "unrelated reached feature does not gate",
+			frame: fmt.Sprintf(`{"id":2,"result":{
+				"accountId": "acc_123",
+				"ordinaryUsageAllowed": true,
+				"rateLimitsByLimitId": {
+					"codex": {"limitId":"codex","planType":"plus",
+						"primary":{"usedPercent":42.5,"windowDurationMins":300,"resetsAt":%d},
+						"secondary":null},
+					"codex_other": {"limitId":"codex_other","planType":"plus",
+						"primary":{"usedPercent":1,"windowDurationMins":300,"resetsAt":%d},
+						"secondary":null,"rateLimitReachedType":"rate_limit_reached"}
+				}
+			}}`, resets, resets),
+			want: 57.5,
+		},
+		{
+			name: "map without a codex bucket",
+			frame: fmt.Sprintf(`{"id":2,"result":{
+				"accountId": "acc_123",
+				"ordinaryUsageAllowed": true,
+				"rateLimitsByLimitId": {
+					"codex_other": {"limitId":"codex_other","planType":"plus",
+						"primary":{"usedPercent":42.5,"windowDurationMins":300,"resetsAt":%d},
+						"secondary":null}
+				}
+			}}`, resets),
+			wantErr: true,
+		},
+		{
+			name:    "null codex bucket",
+			frame:   `{"id":2,"result":{"accountId":"acc_123","ordinaryUsageAllowed":true,"rateLimitsByLimitId":{"codex":null}}}`,
+			wantErr: true,
+		},
+		{
+			name:  "map wins over the single view",
+			frame: `{"id":2,"result":{"accountId":"acc_123","ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":100},"secondary":null},"rateLimitsByLimitId":{"codex":{"limitId":"codex","planType":"plus","primary":{"usedPercent":25},"secondary":null}}}}`,
+			want:  75,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCodexFake(t, tc.frame)
+			p := newCodexTestProvider(t, fake, nil)
+			got, err := p.Remaining(context.Background())
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalid) {
+					t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Remaining: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -441,7 +541,7 @@ func TestCodexAccountBinding(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newCodexFake(t, tc.frame)
-			cfg := codexCheck(fake.url)
+			cfg := codexCheck("unix://" + fake.socketPath)
 			cfg.AccountID = tc.accountID
 			p, err := newCodexProvider(cfg, NewHTTPClient(), staticToken("tok"))
 			if err != nil {
@@ -678,42 +778,58 @@ func TestCodexInitializedNotificationCarriesNoParams(t *testing.T) {
 	}
 }
 
-func TestCodexBearerAndNoOrigin(t *testing.T) {
+// TestCodexInitializeResult pins the handshake check: the initialize result
+// must be present and name the app-server's user agent, the one handshake
+// field carrying its build version.
+func TestCodexInitializeResult(t *testing.T) {
+	cases := []struct {
+		name        string
+		frame       string
+		wantErrText string
+	}{
+		{
+			name:        "result without a user agent",
+			frame:       `{"id":1,"result":{}}`,
+			wantErrText: "no user agent",
+		},
+		{
+			name:        "response without a result",
+			frame:       `{"id":1}`,
+			wantErrText: "no result",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCodexFake(t, codexHealthyFrame(t))
+			fake.setInitializeResult(tc.frame)
+			p := newCodexTestProvider(t, fake, nil)
+			_, err := p.Remaining(context.Background())
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrText) {
+				t.Fatalf("Remaining error = %v, want containing %q", err, tc.wantErrText)
+			}
+		})
+	}
+}
+
+// TestCodexNoBearerAndNoOrigin pins that the provider presents no credential:
+// the Unix socket file is the whole credential, so no Authorization header is
+// sent even when a token lookup exists, and no Origin header either — the
+// app-server's listener refuses any request that carries one.
+func TestCodexNoBearerAndNoOrigin(t *testing.T) {
 	fake := newCodexFake(t, codexHealthyFrame(t))
 	p := newCodexTestProvider(t, fake, staticToken("app-server-capability-token"))
 	if _, err := p.Remaining(context.Background()); err != nil {
 		t.Fatalf("Remaining: %v", err)
 	}
 	_, auth, origin, _ := fake.seen()
-	if want := "Bearer app-server-capability-token"; auth != want {
-		t.Fatalf("Authorization = %q, want %q", auth, want)
+	if auth != "" {
+		t.Fatalf("Authorization = %q, want none: the provider presents no bearer", auth)
 	}
 	if origin != "" {
 		t.Fatalf("Origin = %q, want none: the app-server rejects a request that carries one", origin)
-	}
-}
-
-// TestCodexCredentialResolutionFailureNeverLeaksSecret pins that a failed
-// Secret lookup fails closed before the app-server is contacted.
-func TestCodexCredentialResolutionFailureNeverLeaksSecret(t *testing.T) {
-	secret := "sekrit-capability-token"
-	fake := newCodexFake(t, codexHealthyFrame(t))
-	lookup := func(ctx context.Context, secretName, secretKey string) (string, error) {
-		return secret, errors.New("lookup failed")
-	}
-	p := newCodexTestProvider(t, fake, lookup)
-	_, err := p.Remaining(context.Background())
-	if err == nil {
-		t.Fatal("Remaining error = nil, want lookup error")
-	}
-	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want plain provider error", err)
-	}
-	if strings.Contains(err.Error(), secret) {
-		t.Fatalf("error leaked the secret value: %v", err)
-	}
-	if connects, _, _, _ := fake.seen(); connects != 0 {
-		t.Fatalf("app-server was contacted %d times after a failed lookup", connects)
 	}
 }
 
@@ -725,7 +841,7 @@ func TestCodexRegistryMovesBlockedThenAvailable(t *testing.T) {
 	healthy := codexFrame(`"planType":"plus","primary":{"usedPercent":20},"secondary":null`)
 	fake := newCodexFake(t, exhausted)
 
-	r, err := New([]CheckConfig{codexCheck(fake.url)}, Options{LookupToken: staticToken("tok")})
+	r, err := New([]CheckConfig{codexCheck("unix://" + fake.socketPath)}, Options{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -746,22 +862,24 @@ func TestCodexRegistryMovesBlockedThenAvailable(t *testing.T) {
 	}
 }
 
-func TestNewCodexProviderRequiresBaseURLAndLookup(t *testing.T) {
-	cfg := codexCheck("")
-	if _, err := newCodexProvider(cfg, NewHTTPClient(), staticToken("tok")); err == nil {
+func TestNewCodexProviderRequiresSocketPath(t *testing.T) {
+	if _, err := newCodexProvider(codexCheck(""), NewHTTPClient(), nil); err == nil {
 		t.Fatal("newCodexProvider without baseURL = nil error, want rejection")
 	}
 	if _, err := newCodexProvider(codexCheck("ws://127.0.0.1:1"), NewHTTPClient(), nil); err == nil {
-		t.Fatal("newCodexProvider without lookup = nil error, want rejection")
+		t.Fatal("newCodexProvider with a non-unix baseURL = nil error, want rejection")
+	}
+	// The socket file is the whole credential: construction needs no lookup.
+	if _, err := newCodexProvider(codexCheck("unix:///run/app-server/app-server.sock"), NewHTTPClient(), nil); err != nil {
+		t.Fatalf("newCodexProvider with nil lookup: %v", err)
 	}
 }
 
-// TestCodexDialErrorQuotesNoURL pins that a transport failure names the bare
-// cause without repeating the request URL: an admin-set baseURL path may
-// itself carry routing secrets. 127.0.0.1:9 (discard) refuses connections
-// without hanging.
+// TestCodexDialErrorQuotesNoURL pins that a transport failure quotes neither
+// the scheme nor the socket path: the endpoint is operator routing state and
+// must never reach provider error text.
 func TestCodexDialErrorQuotesNoURL(t *testing.T) {
-	p, err := newCodexProvider(codexCheck("ws://127.0.0.1:9/secret-proxy-path"), NewHTTPClient(), staticToken("tok"))
+	p, err := newCodexProvider(codexCheck("unix:///nonexistent/secret-socket-path.sock"), NewHTTPClient(), nil)
 	if err != nil {
 		t.Fatalf("newCodexProvider: %v", err)
 	}
@@ -769,7 +887,7 @@ func TestCodexDialErrorQuotesNoURL(t *testing.T) {
 	if err == nil {
 		t.Fatal("Remaining error = nil, want transport error")
 	}
-	if strings.Contains(err.Error(), "secret-proxy-path") || strings.Contains(err.Error(), "ws://") {
-		t.Fatalf("transport error quoted the request URL: %v", err)
+	if strings.Contains(err.Error(), "secret-socket-path") || strings.Contains(err.Error(), "unix://") {
+		t.Fatalf("transport error quoted the socket endpoint: %v", err)
 	}
 }

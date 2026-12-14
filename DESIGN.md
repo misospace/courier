@@ -966,22 +966,37 @@ preserved while the common in-cluster case works.
 
 A third builtin provider, `codex`, observes the remaining ChatGPT-plan
 allowance of a Codex account (#985). It reads the allowance from a Codex
-app-server that the operator runs. The app-server holds the ChatGPT sign-in
-and the plan entitlement. Courier holds only the app-server's own bearer
-token, which it reads from a Secret and presents on the WebSocket handshake.
-Courier never holds a ChatGPT credential, and it never calls the app-server's
-private ChatGPT endpoint.
+app-server that the operator runs, over the app-server's supported Unix-socket
+transport: WebSocket framing on an explicitly configured socket path, which is
+the transport OpenAI documents as supported. The TCP WebSocket listener is
+documented experimental and unsupported, and Courier never connects to one.
+The app-server holds the ChatGPT sign-in and the plan entitlement. Courier
+holds no secret: the app-server checks no bearer on a Unix connection, so
+filesystem access to the socket is the whole capability. That access grants
+everything the app-server offers, far beyond the quota read, so the socket is
+mounted into the manager only, never into a coordinator pod, and its
+permissions belong to the operator's trust boundary. Courier never starts the
+app-server, never launches commands for it, and never copies its credentials.
 
 The adapter speaks the documented app-server protocol. That protocol is not
 JSON-RPC 2.0. The app-server neither sends nor expects a `jsonrpc` member, and
 `account/rateLimits/read` is not experimental, so the `initialize` request
 declares no experimental capability. The adapter sends one `initialize`
 request, the `initialized` notification (which carries no params upstream),
-and then `account/rateLimits/read`. The response carries one bucket per
-metered limit, and every bucket carries its quota windows with the used
-percentage and the reset time in Unix seconds. The reading is the lowest
-remaining percentage across every window of every bucket and every individual
-spend cap, so the binding constraint decides. A used percentage above 100 is
+and then `account/rateLimits/read`. The handshake result must name its user
+agent — the one handshake field carrying the app-server build version — so a
+peer that answers without it fails closed. Courier's CI replays the handshake
+and the read against a pinned real app-server release with no ChatGPT sign-in
+(Makefile `CODEX_APP_SERVER_VERSION`), so the wire contract is qualified
+against upstream itself and not only against mocks; a live signed-in account
+is still external verification. The response carries a backward-compatible
+single bucket and an optional multi-bucket view keyed by metered feature, and
+each bucket carries its quota windows with the used percentage and the reset
+time in Unix seconds. The reading is bound to the account's Codex plan
+bucket: the lowest remaining percentage across that bucket's quota windows and
+its individual spend cap, so the binding constraint decides and unrelated
+metered features never gate the identity. A multi-bucket view with no
+provable Codex bucket fails closed. A used percentage above 100 is
 valid upstream and yields no remaining allowance. A negative or non-numeric
 used percentage is an invalid observation.
 
@@ -990,7 +1005,7 @@ the reading requires `ordinaryUsageAllowed: true`. A null statement means the
 backend did not say, so the observation is unavailable and fails closed rather
 than being read as permission. A reached limit and a reached spend cap report
 no remaining allowance. A spend cap with nothing left also reports no
-remaining allowance. Every metered bucket must name a known ChatGPT plan: the
+remaining allowance. The Codex plan bucket must name a known ChatGPT plan: the
 separately billed gateway path reports no plan type at all, and a plan the
 protocol does not know fails the observation closed. The response must also
 name the account the reading belongs to, and the check's optional `accountId`
@@ -1006,17 +1021,15 @@ Only a ChatGPT plan reports a plan allowance. An app-server that signs in with
 an API key serves separately billed usage instead, and the app-server refuses
 the read without a ChatGPT sign-in, so the observation fails closed and the
 identity blocks. A gateway account that answers the read names no ChatGPT plan,
-and it fails closed for the same reason. The upstream WebSocket transport is
-documented as experimental and unsupported, and the app-server is the operator's
-own service, so this check stays opt-in per capacity identity.
+and it fails closed for the same reason. The check stays opt-in per capacity
+identity: it gates only the identity its operator writes.
 
-The `codex` check takes a `baseURL` that is a `ws://` or `wss://` app-server
-endpoint, and a credential Secret reference that holds the app-server bearer
-token. Because that bearer crosses the handshake, the manager accepts plain `ws`
-only for a loopback host — the local or SSH-forwarded case upstream itself
-endorses — and requires `wss` for any other host, so the #982 rule that a bearer
-never crosses in cleartext holds and a remote in-cluster host is not trusted by
-default. The provider has no model dimension, no query, and no backend sample
+The `codex` check takes a `baseURL` that is a `unix://` endpoint with an
+absolute socket path, and it rejects a credential Secret reference: the
+provider presents no bearer anywhere, so a configured credential would fake an
+authentication the transport never enforces. The operator mounts the socket
+into the manager only, and the socket file's permissions are the access
+control. The provider has no model dimension, no query, and no backend sample
 bound, and it takes an optional `accountId` that pins the account a reading must
 belong to.
 

@@ -831,16 +831,29 @@ ChatGPT-plan allowance of a Codex account. The allowance belongs to the
 ChatGPT plan. It does not cover separately billed API usage.
 
 Courier does not sign in to ChatGPT. A Codex app-server that you run holds the
-ChatGPT sign-in. Courier reads the allowance from that app-server over a
-WebSocket connection. The app-server needs a bearer token, and you put that
-token in a Secret:
+ChatGPT sign-in. Courier reads the allowance from that app-server over a Unix
+socket. The socket file is the whole capability: the app-server checks no
+bearer token on a Unix connection, so the check references no Secret and
+Courier sends no token.
+
+Run the app-server so that it listens on a Unix socket, for example:
 
 ```sh
-kubectl -n <operator-namespace> create secret generic courier-codex \
-  --from-literal=token=<app-server token>
+codex app-server --listen unix:///run/codex/app-server.sock
 ```
 
-The check points at the app-server:
+Mount the socket into the manager pod only. The chart mounts volumes through
+the common library's `persistence` values, for example a `hostPath` volume
+that a node-local app-server owns, with `advancedMounts` for the manager
+container and nothing else. Courier never mounts the socket into a coordinator
+pod, and no coordinator can reach it.
+
+Access to the socket grants everything the app-server offers, far more than
+the quota read. Keep the socket directory writable only by the account that
+runs the app-server, readable by the manager, and invisible to every other
+workload on the node.
+
+The check points at the socket:
 
 ```yaml
 # charts/courier values: a codex check
@@ -849,36 +862,28 @@ externalCapacity:
   checks:
     - capacityID: codex-plan
       provider: codex
-      baseURL: wss://codex-appserver.example.com
-      credentialSecretName: courier-codex
-      credentialSecretKey: token
+      baseURL: unix:///run/codex/app-server.sock
       accountId: acc_123          # optional: pin the account the reading must belong to
       blockAtPercent: 20
       resumeAtPercent: 40
 ```
 
-The check needs `baseURL`, `credentialSecretName`, and `credentialSecretKey`.
-It has no `modelName`, no `query`, and no `maxSampleAgeSeconds`. It takes one
-optional field, `accountId`, that pins the account the reading must belong to.
-The app-server names the account in every rate-limits read, so set `accountId`
+The check needs `baseURL`, and `baseURL` must use the `unix://` scheme with an
+absolute path. It has no `modelName`, no `query`, and no `maxSampleAgeSeconds`
+and it rejects `credentialSecretName` and `credentialSecretKey`: the provider
+presents no bearer anywhere, so a configured credential would fake an
+authentication that never happens. It takes one optional field, `accountId`,
+that pins the account the reading must belong to. The app-server names the
+account in every rate-limits read, so set `accountId`
 to that id. A response that names no account,
 or names a different one, fails the check closed: a re-signed-in app-server
 then blocks the identity instead of gating it on another account's allowance.
 
-`baseURL` must use the `ws://` or `wss://` scheme. The manager sends the bearer
-token on the handshake, so it accepts plain `ws://` only when the host is
-loopback (`localhost`, `127.0.0.1`, or `::1`) — the case for a local app-server
-or an SSH port-forward. Any other host must use `wss://`. The manager checks the
-server certificate against the certificate authorities in the manager image. To
-use a private certificate authority, mount a certificate bundle and set
-`SSL_CERT_FILE` on the manager container.
-
-Start the app-server with WebSocket authentication, for example:
-
-```sh
-codex app-server --listen ws://0.0.0.0:4500 \
-  --ws-auth capability-token --ws-token-file /etc/codex/app-server-token
-```
+The app-server refuses a WebSocket request that carries an `Origin` header,
+and a Go client sends none, so the handshake matches what the app-server
+expects. Courier's CI replays the handshake and the rate-limits read against a
+pinned real app-server release with no ChatGPT sign-in, so the wire contract
+is tested upstream and not only against mocks.
 
 Courier sends three messages to the app-server. It initializes the connection,
 it acknowledges the initialization, and it reads the rate limits. The
@@ -887,11 +892,14 @@ expects a `jsonrpc` member. The rate-limits read is not experimental, so
 Courier asks for no experimental capability. The acknowledgement carries no
 params.
 
-The reading is the lowest remaining percentage across every quota window of
-every metered bucket and every individual spend cap. The app-server also says
+The reading is the lowest remaining percentage across the Codex plan bucket's
+quota windows and its individual spend cap. The response can also carry other
+metered features, such as `codex_other`; their windows measure other surfaces
+and never gate this identity. A response that carries several buckets but no
+provable Codex plan bucket fails the check closed. The app-server also says
 whether the account may use ordinary included usage, and Courier needs that
 statement to be true: a missing statement is unknown, not permission, so the
-identity fails closed. Every metered bucket must name a known ChatGPT plan; a
+identity fails closed. The plan bucket must name a known ChatGPT plan; a
 bucket without one is not a ChatGPT-plan allowance and fails the check closed.
 A reached limit, a reached spend cap, and a spend cap with nothing left report
 no remaining allowance.
@@ -906,8 +914,10 @@ If the app-server signs in with an API key, it serves separately billed usage
 instead of a ChatGPT plan, and the app-server refuses the rate-limits read
 without a ChatGPT sign-in. The identity then fails closed and blocks new work.
 
-OpenAI documents the WebSocket transport of the app-server as experimental and
-unsupported. The check stays opt-in, so you decide whether to use it.
+OpenAI documents the app-server's Unix-socket WebSocket transport as
+supported, and documents its TCP WebSocket listener as experimental and
+unsupported. Courier uses only the Unix socket and never connects to a TCP
+listener. The check stays opt-in, so you decide whether to use it.
 
 This admission is best-effort, not an atomic reservation shared with other
 clients: it does not coordinate with other agents, Dispatch, the router, or the

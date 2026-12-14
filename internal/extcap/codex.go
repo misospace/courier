@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,8 +17,8 @@ import (
 
 // ProviderCodex names the builtin Codex adapter (#985). It observes the
 // remaining ChatGPT-plan allowance of a Codex account through an operator-run
-// Codex app-server: the app-server holds the ChatGPT login, Courier holds only
-// the app-server's own capability token.
+// Codex app-server: the app-server holds the ChatGPT login, and the socket
+// file the operator mounts into the manager is the only access Courier holds.
 const ProviderCodex = "codex"
 
 const (
@@ -36,6 +37,10 @@ const (
 	// uses; the responses echo them.
 	codexInitializeID = 1
 	codexRateLimitsID = 2
+	// codexLimitID names the metered ChatGPT Codex plan allowance. The
+	// multi-bucket view may carry other metered features, and their windows
+	// measure other surfaces, so they never gate this identity (#985).
+	codexLimitID = "codex"
 )
 
 // The app-server's wire contract: one message per WebSocket text frame. The
@@ -56,25 +61,35 @@ var (
 )
 
 // codexProvider observes a Codex account's remaining ChatGPT-plan allowance
-// through the Codex app-server's JSON-RPC-shaped protocol over a WebSocket.
-// The app-server's capability token is resolved per call so a rotated Secret
-// is picked up without a restart, and it never enters an error string or a log
-// line.
+// through the Codex app-server's JSON-RPC-shaped protocol over a WebSocket on
+// the operator-configured Unix socket. The app-server checks no bearer on a
+// Unix connection — filesystem access to the socket is the whole credential —
+// so the provider holds no secret and nothing it sends can carry one.
 type codexProvider struct {
-	cfg    CheckConfig
-	lookup TokenFunc
+	cfg        CheckConfig
+	socketPath string
 }
 
-// newCodexProvider builds the adapter. The injected HTTP client is unused:
-// the endpoint is a WebSocket, not an HTTP origin.
-func newCodexProvider(cfg CheckConfig, _ *http.Client, lookup TokenFunc) (*codexProvider, error) {
-	if strings.TrimSpace(cfg.BaseURL) == "" {
-		return nil, fmt.Errorf("check %q: provider %q requires a baseURL", cfg.CapacityID, cfg.ProviderName)
+// newCodexProvider builds the adapter. The injected HTTP client and token
+// lookup are unused: the endpoint is a Unix-socket WebSocket, not an HTTP
+// origin, and the provider presents no credential.
+func newCodexProvider(cfg CheckConfig, _ *http.Client, _ TokenFunc) (*codexProvider, error) {
+	socketPath, err := codexSocketPath(cfg.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("check %q: provider %q: %w", cfg.CapacityID, cfg.ProviderName, err)
 	}
-	if lookup == nil {
-		return nil, fmt.Errorf("check %q: provider %q requires a token lookup function", cfg.CapacityID, cfg.ProviderName)
+	return &codexProvider{cfg: cfg, socketPath: socketPath}, nil
+}
+
+// codexSocketPath extracts the absolute socket path from a unix:// endpoint.
+// The error names no path segment: a misconfigured value is quoted back only
+// to operators through configuration errors, never through provider errors.
+func codexSocketPath(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "unix" || !strings.HasPrefix(raw, "unix://") || !strings.HasPrefix(u.Path, "/") {
+		return "", errors.New("baseURL is not a unix:// absolute socket path")
 	}
-	return &codexProvider{cfg: cfg, lookup: lookup}, nil
+	return u.Path, nil
 }
 
 // codexResponse is one JSON-RPC frame from the app-server: a result or an
@@ -83,6 +98,14 @@ type codexResponse struct {
 	ID     *int64          `json:"id"`
 	Result json.RawMessage `json:"result"`
 	Error  *codexRPCError  `json:"error"`
+}
+
+// codexInitializeResult is the initialize handshake result. Its user agent
+// embeds the app-server build version, the handshake's only version surface;
+// the real-binary compatibility test pins the app-server version this adapter
+// is exercised against.
+type codexInitializeResult struct {
+	UserAgent string `json:"userAgent"`
 }
 
 // codexRPCError is the app-server's refusal. Its message is parsed but never
@@ -153,11 +176,7 @@ func codexChatGPTPlan(planType string) bool {
 // Remaining reads the account's rate limits and returns the remaining
 // allowance percentage.
 func (p *codexProvider) Remaining(ctx context.Context) (float64, error) {
-	token, err := p.lookup(ctx, p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey)
-	if err != nil {
-		return 0, fmt.Errorf("codex: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
-	}
-	conn, err := p.dial(ctx, token)
+	conn, err := p.dial(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -176,8 +195,8 @@ func (p *codexProvider) Remaining(ctx context.Context) (float64, error) {
 	if initialized.Error != nil {
 		return 0, fmt.Errorf("codex: app-server refused the initialize request (jsonrpc error code %d)", initialized.Error.Code)
 	}
-	if len(initialized.Result) == 0 {
-		return 0, fmt.Errorf("%w: the initialize response carries no result", ErrInvalid)
+	if err := codexCheckInitializeResult(initialized.Result); err != nil {
+		return 0, err
 	}
 	if err := codexWrite(ctx, conn, codexInitializedNotification); err != nil {
 		return 0, err
@@ -198,27 +217,43 @@ func (p *codexProvider) Remaining(ctx context.Context) (float64, error) {
 	return codexRemaining(limits.Result, p.cfg.AccountID)
 }
 
-// dial opens the app-server connection. The bearer is the app-server's own
-// capability token, presented once on the handshake; no Origin header is sent,
-// because the app-server rejects a request that carries one.
-func (p *codexProvider) dial(ctx context.Context, token string) (*websocket.Conn, error) {
-	header := http.Header{}
-	header.Set("Authorization", "Bearer "+token)
-	conn, resp, err := websocket.Dial(ctx, p.cfg.BaseURL, &websocket.DialOptions{
-		HTTPClient: NewHTTPClient(),
-		HTTPHeader: header,
-	})
+// codexCheckInitializeResult requires the handshake result to name its user
+// agent: the one handshake field that carries the app-server build version,
+// so a peer that answers without it is not the app-server this adapter was
+// qualified against.
+func codexCheckInitializeResult(raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return fmt.Errorf("%w: the initialize response carries no result", ErrInvalid)
+	}
+	var result codexInitializeResult
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return fmt.Errorf("%w: decode the initialize result: %w", ErrInvalid, err)
+	}
+	if strings.TrimSpace(result.UserAgent) == "" {
+		return fmt.Errorf("%w: the initialize response carries no user agent", ErrInvalid)
+	}
+	return nil
+}
+
+// dial opens the WebSocket on the configured Unix socket. The app-server
+// checks no Authorization header on a Unix connection, so Courier presents
+// none, and no Origin header is sent: the listener refuses any request that
+// carries one.
+func (p *codexProvider) dial(ctx context.Context) (*websocket.Conn, error) {
+	transport := &http.Transport{DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dialCtx, "unix", p.socketPath)
+	}}
+	client := NewHTTPClient()
+	client.Transport = transport
+	// The URL addresses the handshake for the library only; every byte
+	// crosses the Unix socket the transport dials.
+	conn, resp, err := websocket.Dial(ctx, "ws://unix/", &websocket.DialOptions{HTTPClient: client})
 	if err != nil {
 		if resp != nil {
 			return nil, fmt.Errorf("codex: handshake refused with status %d", resp.StatusCode)
 		}
-		// The bare dial cause names host:port; the url.Error wrapper quotes
-		// the whole URL, which an admin-set path could carry.
-		var targetErr *url.Error
-		if errors.As(err, &targetErr) {
-			return nil, fmt.Errorf("codex: dial failed: %w", targetErr.Err)
-		}
-		return nil, fmt.Errorf("codex: dial failed: %w", err)
+		// The cause quotes the socket path, so it stays out of the error.
+		return nil, errors.New("codex: dial failed")
 	}
 	return conn, nil
 }
@@ -254,22 +289,19 @@ func codexReadResponse(ctx context.Context, conn *websocket.Conn, id int64) (cod
 	return codexResponse{}, fmt.Errorf("%w: no JSON-RPC response with id %d", ErrInvalid, id)
 }
 
-// codexRemaining derives the remaining allowance and the verdict behind it:
-// the minimum remaining percentage across every quota window of every metered
-// bucket and every individual spend cap, so the binding constraint decides.
-// An unusable response fails closed; a confirmed exhaustion reports no
-// remaining allowance.
+// codexRemaining derives the remaining allowance and the verdict behind it.
+// The identity reflects the account's Codex plan: the binding constraint is
+// the minimum remaining percentage across the plan bucket's quota windows and
+// its individual spend cap. An unusable response fails closed; a confirmed
+// exhaustion reports no remaining allowance.
 func codexRemaining(raw json.RawMessage, expectedAccountID string) (float64, error) {
 	var limits codexRateLimits
 	if err := json.Unmarshal(raw, &limits); err != nil {
 		return 0, fmt.Errorf("%w: decode rate limits: %w", ErrInvalid, err)
 	}
-	buckets, err := codexBuckets(limits)
+	bucket, err := codexPlanBucket(limits)
 	if err != nil {
 		return 0, err
-	}
-	if len(buckets) == 0 {
-		return 0, fmt.Errorf("%w: the response carries no rate-limit bucket", ErrInvalid)
 	}
 	if err := codexAccountMatches(limits, expectedAccountID); err != nil {
 		return 0, err
@@ -282,42 +314,40 @@ func codexRemaining(raw json.RawMessage, expectedAccountID string) (float64, err
 	if !*limits.OrdinaryUsageAllowed {
 		return 0, nil
 	}
+	if err := codexPlanType(bucket); err != nil {
+		return 0, err
+	}
+	if codexExhausted(bucket) {
+		return 0, nil
+	}
 	remaining := 100.0
 	var windows []*codexWindow
-	for _, bucket := range buckets {
-		if err := codexPlanType(bucket); err != nil {
-			return 0, err
+	bucketWindows := 0
+	for _, window := range []*codexWindow{bucket.Primary, bucket.Secondary} {
+		if window == nil {
+			continue
 		}
-		if codexExhausted(bucket) {
-			return 0, nil
+		bucketWindows++
+		if window.UsedPercent == nil {
+			return 0, fmt.Errorf("%w: bucket %q has a window without usedPercent", ErrInvalid, bucket.LimitID)
 		}
-		bucketWindows := 0
-		for _, window := range []*codexWindow{bucket.Primary, bucket.Secondary} {
-			if window == nil {
-				continue
-			}
-			bucketWindows++
-			if window.UsedPercent == nil {
-				return 0, fmt.Errorf("%w: bucket %q has a window without usedPercent", ErrInvalid, bucket.LimitID)
-			}
-			used := *window.UsedPercent
-			// Upstream allows a used percent above 100; only an unusable one
-			// (NaN, Inf, or negative) invalidates the reading.
-			if math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
-				return 0, fmt.Errorf("%w: bucket %q used percent %v is not a usable percentage", ErrInvalid, bucket.LimitID, used)
-			}
-			windows = append(windows, window)
+		used := *window.UsedPercent
+		// Upstream allows a used percent above 100; only an unusable one
+		// (NaN, Inf, or negative) invalidates the reading.
+		if math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
+			return 0, fmt.Errorf("%w: bucket %q used percent %v is not a usable percentage", ErrInvalid, bucket.LimitID, used)
 		}
-		if bucketWindows == 0 {
-			return 0, fmt.Errorf("%w: bucket %q carries no rate-limit window", ErrInvalid, bucket.LimitID)
+		windows = append(windows, window)
+	}
+	if bucketWindows == 0 {
+		return 0, fmt.Errorf("%w: bucket %q carries no rate-limit window", ErrInvalid, bucket.LimitID)
+	}
+	if bucket.IndividualLimit != nil && bucket.IndividualLimit.RemainingPercent != nil {
+		capPercent := *bucket.IndividualLimit.RemainingPercent
+		if math.IsNaN(capPercent) || math.IsInf(capPercent, 0) || capPercent < 0 {
+			return 0, fmt.Errorf("%w: bucket %q spend cap remaining percent %v is not a usable percentage", ErrInvalid, bucket.LimitID, capPercent)
 		}
-		if bucket.IndividualLimit != nil && bucket.IndividualLimit.RemainingPercent != nil {
-			capPercent := *bucket.IndividualLimit.RemainingPercent
-			if math.IsNaN(capPercent) || math.IsInf(capPercent, 0) || capPercent < 0 {
-				return 0, fmt.Errorf("%w: bucket %q spend cap remaining percent %v is not a usable percentage", ErrInvalid, bucket.LimitID, capPercent)
-			}
-			remaining = math.Min(remaining, capPercent)
-		}
+		remaining = math.Min(remaining, capPercent)
 	}
 	cutoff := float64(time.Now().Add(-codexStaleTolerance).Unix())
 	for _, window := range windows {
@@ -329,6 +359,26 @@ func codexRemaining(raw json.RawMessage, expectedAccountID string) (float64, err
 		remaining = math.Min(remaining, 100-*window.UsedPercent)
 	}
 	return math.Max(0, math.Min(100, remaining)), nil
+}
+
+// codexPlanBucket picks the bucket bound to the account's ChatGPT Codex plan.
+// The multi-bucket view wins when present and must carry the codex entry; the
+// single view is upstream's documented mirror of that same bucket. A
+// multi-bucket view without a provable codex entry names nothing this
+// identity may consume, so it fails closed instead of guessing across other
+// metered features (#985).
+func codexPlanBucket(limits codexRateLimits) (codexBucket, error) {
+	if len(limits.RateLimitsByLimitID) > 0 {
+		bucket, ok := limits.RateLimitsByLimitID[codexLimitID]
+		if !ok || bucket == nil {
+			return codexBucket{}, fmt.Errorf("%w: the response carries no %q rate-limit bucket", ErrInvalid, codexLimitID)
+		}
+		return *bucket, nil
+	}
+	if limits.RateLimits == nil {
+		return codexBucket{}, fmt.Errorf("%w: the response carries no rate-limit bucket", ErrInvalid)
+	}
+	return *limits.RateLimits, nil
 }
 
 // codexAccountMatches pins the reading to the account it belongs to: the
@@ -355,26 +405,6 @@ func codexPlanType(bucket codexBucket) error {
 		return fmt.Errorf("%w: bucket %q reports plan type %q, which is not a ChatGPT plan", ErrInvalid, bucket.LimitID, *bucket.PlanType)
 	}
 	return nil
-}
-
-// codexBuckets normalizes the two documented bucket views into one list:
-// rateLimitsByLimitId when it carries entries, else the single rateLimits
-// bucket of the backward-compatible view.
-func codexBuckets(limits codexRateLimits) ([]codexBucket, error) {
-	if len(limits.RateLimitsByLimitID) == 0 {
-		if limits.RateLimits == nil {
-			return nil, nil
-		}
-		return []codexBucket{*limits.RateLimits}, nil
-	}
-	buckets := make([]codexBucket, 0, len(limits.RateLimitsByLimitID))
-	for id, bucket := range limits.RateLimitsByLimitID {
-		if bucket == nil {
-			return nil, fmt.Errorf("%w: bucket %q is null", ErrInvalid, id)
-		}
-		buckets = append(buckets, *bucket)
-	}
-	return buckets, nil
 }
 
 // codexExhausted reports the upstream verdict for one metered bucket: a

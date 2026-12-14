@@ -408,60 +408,71 @@ func TestValidateCheckMinimaxForbidsQueryAndSampleAge(t *testing.T) {
 
 func codexConfig(baseURL string) CheckConfig {
 	return CheckConfig{
-		CapacityID:           "codex-pool",
-		ProviderName:         ProviderCodex,
-		CredentialSecretName: "courier-codex",
-		CredentialSecretKey:  "token",
-		BaseURL:              baseURL,
+		CapacityID:   "codex-pool",
+		ProviderName: ProviderCodex,
+		BaseURL:      baseURL,
 	}
 }
 
 // TestValidateCheckCodex pins the codex check's validation contract: the
-// endpoint is a WebSocket origin, the credential Secret reference is
-// mandatory, and the provider has no model, query, or backend-sample
-// dimension (#985).
+// endpoint is an explicit absolute unix:// socket path, the provider presents
+// no bearer so a credential reference is refused, and the check has no model,
+// query, or backend-sample dimension (#985).
 func TestValidateCheckCodex(t *testing.T) {
 	cases := []struct {
 		name    string
 		cfg     CheckConfig
 		wantErr string
 	}{
-		{"valid wss endpoint", codexConfig("wss://codex-appserver.example.com"), ""},
-		{"valid wss endpoint with trailing slash", codexConfig("wss://codex-appserver.example.com/"), ""},
-		{"valid ws loopback endpoint", codexConfig("ws://127.0.0.1:8080"), ""},
-		{"valid ws localhost endpoint", codexConfig("ws://localhost:8080"), ""},
-		{"valid ws ipv6 loopback endpoint", codexConfig("ws://[::1]:8080"), ""},
-		{"plain ws non-loopback rejected", codexConfig("ws://codex-appserver.svc:8080"), "wss unless the host is loopback"},
-		{"missing baseURL", codexConfig(""), "baseURL is required"},
-		{"http rejected", codexConfig("http://codex-appserver.svc:8080"), "ws or wss"},
-		{"https rejected", codexConfig("https://codex-appserver.svc:8080"), "ws or wss"},
-		{"userinfo rejected", codexConfig("wss://user:SENTINEL-pa5sword@codex-appserver.svc"), "userinfo"},
-		{"query rejected", codexConfig("wss://codex-appserver.svc?token=SENTINEL-query"), "query or fragment"},
-		{"fragment rejected", codexConfig("wss://codex-appserver.svc#SENTINEL-fragment"), "query or fragment"},
-		{"path rejected", codexConfig("wss://codex-appserver.svc/v1"), "path"},
-		{"missing host rejected", codexConfig("ws://"), "host"},
+		{"valid socket accepted", codexConfig("unix:///run/app-server/app-server.sock"), ""},
+		{"triple-slash socket carries no userinfo", codexConfig("unix:///x.sock"), ""},
+		{"107-byte socket path accepted", codexConfig("unix:///s/" + strings.Repeat("a", 104)), ""},
 		{
-			"missing credential name",
+			"accountId pinned accepted",
 			func() CheckConfig {
-				c := codexConfig("wss://codex-appserver.svc:8080")
-				c.CredentialSecretName = ""
+				c := codexConfig("unix:///run/app-server/app-server.sock")
+				c.AccountID = "acc_123"
 				return c
 			}(),
-			"credentialSecretName is required",
+			"",
 		},
 		{
-			"missing credential key",
+			"108-byte socket path rejected",
+			codexConfig("unix:///s/" + strings.Repeat("a", 105)),
+			"must not exceed 107 bytes",
+		},
+		{"missing baseURL", codexConfig(""), "baseURL is required"},
+		{"ws scheme rejected", codexConfig("ws://127.0.0.1:8080"), "unix:// scheme"},
+		{"wss scheme rejected", codexConfig("wss://codex-appserver.svc:8080"), "unix:// scheme"},
+		{"http scheme rejected", codexConfig("http://codex-appserver.svc:8080"), "unix:// scheme"},
+		{"single-slash relative path rejected", codexConfig("unix:/relative.sock"), "unix:// scheme"},
+		{"opaque rejected", codexConfig("unix:sock.sock"), "unix:// scheme"},
+		{"host after unix rejected", codexConfig("unix://relative/path"), "host"},
+		{"hosted socket path rejected", codexConfig("unix://host/run/x.sock"), "host"},
+		{"query rejected", codexConfig("unix:///run/x.sock?token=SENTINEL-query"), "query or fragment"},
+		{"fragment rejected", codexConfig("unix:///run/x.sock#SENTINEL-fragment"), "query or fragment"},
+		{
+			"credential name and key rejected",
 			func() CheckConfig {
-				c := codexConfig("wss://codex-appserver.svc:8080")
-				c.CredentialSecretKey = ""
+				c := codexConfig("unix:///run/app-server/app-server.sock")
+				c.CredentialSecretName, c.CredentialSecretKey = "courier-codex", "token"
 				return c
 			}(),
-			"credentialSecretKey is required",
+			"presents no bearer",
+		},
+		{
+			"credential name only rejected",
+			func() CheckConfig {
+				c := codexConfig("unix:///run/app-server/app-server.sock")
+				c.CredentialSecretName = "courier-codex"
+				return c
+			}(),
+			"presents no bearer",
 		},
 		{
 			"modelName rejected",
 			func() CheckConfig {
-				c := codexConfig("wss://codex-appserver.svc:8080")
+				c := codexConfig("unix:///run/app-server/app-server.sock")
 				c.ModelName = "gpt-5"
 				return c
 			}(),
@@ -469,31 +480,26 @@ func TestValidateCheckCodex(t *testing.T) {
 		},
 		{
 			"query expression rejected",
-			func() CheckConfig { c := codexConfig("wss://codex-appserver.svc:8080"); c.Query = "up"; return c }(),
+			func() CheckConfig {
+				c := codexConfig("unix:///run/app-server/app-server.sock")
+				c.Query = "up"
+				return c
+			}(),
 			"does not read a query expression",
 		},
 		{
 			"maxSampleAgeSeconds rejected",
 			func() CheckConfig {
-				c := codexConfig("wss://codex-appserver.svc:8080")
+				c := codexConfig("unix:///run/app-server/app-server.sock")
 				c.MaxSampleAgeSeconds = 60
 				return c
 			}(),
 			"maxSampleAgeSeconds is not supported",
 		},
 		{
-			"accountId accepted",
-			func() CheckConfig {
-				c := codexConfig("wss://codex-appserver.svc:8080")
-				c.AccountID = "acc_123"
-				return c
-			}(),
-			"",
-		},
-		{
 			"max-length accountId accepted",
 			func() CheckConfig {
-				c := codexConfig("wss://codex-appserver.svc:8080")
+				c := codexConfig("unix:///run/app-server/app-server.sock")
 				c.AccountID = strings.Repeat("x", 253)
 				return c
 			}(),
@@ -502,7 +508,7 @@ func TestValidateCheckCodex(t *testing.T) {
 		{
 			"over-long accountId rejected",
 			func() CheckConfig {
-				c := codexConfig("wss://codex-appserver.svc:8080")
+				c := codexConfig("unix:///run/app-server/app-server.sock")
 				c.AccountID = strings.Repeat("x", 254)
 				return c
 			}(),
@@ -558,29 +564,30 @@ func TestValidateCheckAccountIDRefusedWithoutAccountReporting(t *testing.T) {
 	}
 }
 
-// TestParseChecksCodex pins that a codex check parses with its WebSocket
-// endpoint, its credential reference, and the account it pins, and that the
-// provider has no model dimension to default (#985).
+// TestParseChecksCodex pins that a codex check parses with its unix socket
+// endpoint and the account it pins, and that the provider carries no
+// credential reference and no model dimension to default (#985).
 func TestParseChecksCodex(t *testing.T) {
 	const doc = `checks:
   - capacityID: codex-pool
     provider: codex
-    baseURL: wss://codex-appserver.svc:8080
-    credentialSecretName: courier-codex
-    credentialSecretKey: token
+    baseURL: unix:///run/app-server/app-server.sock
     accountId: acc_123
 `
 	checks, err := ParseChecks([]byte(doc))
 	if err != nil {
 		t.Fatalf("ParseChecks: %v", err)
 	}
-	if checks[0].BaseURL != "wss://codex-appserver.svc:8080" {
-		t.Fatalf("BaseURL = %q, want the WebSocket endpoint", checks[0].BaseURL)
+	if checks[0].BaseURL != "unix:///run/app-server/app-server.sock" {
+		t.Fatalf("BaseURL = %q, want the unix socket endpoint", checks[0].BaseURL)
 	}
 	if checks[0].AccountID != "acc_123" {
 		t.Fatalf("AccountID = %q, want acc_123", checks[0].AccountID)
 	}
 	if checks[0].ModelName != "" {
 		t.Fatalf("ModelName = %q, want none", checks[0].ModelName)
+	}
+	if checks[0].CredentialSecretName != "" || checks[0].CredentialSecretKey != "" {
+		t.Fatalf("credential reference = %q/%q, want none: the provider presents no bearer", checks[0].CredentialSecretName, checks[0].CredentialSecretKey)
 	}
 }

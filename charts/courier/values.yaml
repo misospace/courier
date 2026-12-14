@@ -174,13 +174,13 @@ cron:
 #        below does. baseURL is required, and a credential is optional: an
 #        unauthenticated in-cluster Prometheus may use plain http, but a check
 #        that carries a credential must use https or a loopback host.
-#      codex: baseURL (the Codex app-server WebSocket endpoint, ws:// or
-#        wss://) and credentialSecretName and credentialSecretKey naming the
-#        Secret entry that holds the app-server bearer token. That bearer
-#        crosses the handshake, so plain ws:// is accepted only for a loopback
-#        host; any other host must use wss://. The app-server
-#        holds the ChatGPT sign-in, so Courier never holds a ChatGPT
-#        credential. This provider has no model dimension.
+#      codex: baseURL (a unix:// endpoint: the absolute path of a Codex
+#        app-server socket mounted into the manager pod). The app-server
+#        holds the ChatGPT sign-in, Courier holds no secret, and the socket
+#        file itself is the whole capability: mount it into the manager only,
+#        never into coordinator pods, and keep its permissions tight. This
+#        provider rejects credentialSecretName and credentialSecretKey, and
+#        has no model dimension.
 #    Optional fields fall back to manager defaults when omitted: blockAtPercent
 #    50, resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and
 #    maxAgeSeconds 2x the poll interval. The chart forwards these fields as
@@ -220,13 +220,12 @@ externalCapacity:
   #   resumeAtPercent: 25       # resume only once this much headroom is back
   #   pollIntervalSeconds: 30
   # A codex check (ChatGPT-plan allowance read from a Codex app-server).
-  # The app-server holds the ChatGPT sign-in. Courier reads the app-server
-  # over a WebSocket and presents the app-server bearer token from a Secret.
+  # The app-server holds the ChatGPT sign-in. Courier reads it over the
+  # mounted Unix socket and presents no credential; the socket file's
+  # permissions are the whole access control.
   # - capacityID: codex-plan
   #   provider: codex
-  #   baseURL: wss://codex-appserver.example.com
-  #   credentialSecretName: courier-codex
-  #   credentialSecretKey: token
+  #   baseURL: unix:///run/codex/app-server.sock
   #   accountId: acc_123          # optional: pin the account the reading must
   #                               # belong to; a reading for another account
   #                               # fails the check closed
