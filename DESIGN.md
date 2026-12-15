@@ -964,6 +964,31 @@ no credential; when a credential Secret is set the request sends
 the #981 rule that a subscription bearer never crosses in cleartext is
 preserved while the common in-cluster case works.
 
+A third builtin provider, `zai`, observes the remaining allowance of a Z.ai
+Coding Plan subscription (#983). The check names a capacity identity and a
+Secret key that holds a Coding Plan API key, and it takes no model name
+because the coding-plan prompt pool is shared across models. The adapter reads
+the quota endpoint at `/api/monitor/usage/quota/limit` and gates on the lower
+of two prompt windows: the 5-hour window and the weekly window. Z.ai reports
+the percent already used, so the remaining percent is `100` minus that value.
+Both windows must be present, and the lower remaining percent wins, so a fresh
+5-hour window never hides a depleted weekly window. The monthly tool-call pool
+meters tool calls rather than model capacity, so it never gates admission. The
+key reaches the endpoint verbatim in the `authorization` header. The endpoint
+refuses a `Bearer` prefix, so the adapter sends none.
+
+The Z.ai quota endpoint is not part of the public Z.ai OpenAPI. Its contract
+comes from the Z.ai client source `zai-org/ZCode`, and it carries no public
+service guarantee, so a shape change fails closed. A Team Plan needs extra
+organization and project headers, so this adapter covers individual plans only
+and a team response fails closed too. Z.ai documents the individual plan tiers
+as Lite, Pro, and Max. It also documents the reset rules: the 5-hour credits
+reset 5 hours after the first use in the window, and the weekly credits reset
+every 7 days from the order. The adapter reads the window that the endpoint
+reports and never computes a reset boundary itself. The global origin is
+`https://api.z.ai`, and a China-region account reaches its own host through the
+`baseURL` override.
+
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or
 terminating. A source may implement optional `CapacityRecoveryPreparer` and

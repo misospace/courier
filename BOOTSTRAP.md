@@ -826,6 +826,45 @@ externalCapacity:
       pollIntervalSeconds: 30
 ```
 
+The third provider, `zai`, gates a capacity identity on a Z.ai Coding Plan
+subscription. The Secret entry must hold a Coding Plan API key. The adapter
+reads the prompt-pool quota and gates on the lower of the 5-hour window and
+the weekly window, so a fresh 5-hour window never hides a depleted weekly
+window. It sends the key verbatim in the `authorization` header, without a
+`Bearer` prefix, because the endpoint refuses a prefixed key. The check takes
+no model name, because the coding-plan pool is shared across models.
+
+```sh
+kubectl -n <operator-namespace> create secret generic courier-zai \
+  --from-literal=token=<coding plan key>
+```
+
+```yaml
+# charts/courier values
+externalCapacity:
+  enabled: true
+  checks:
+    - capacityID: pool-zai
+      provider: zai
+      credentialSecretName: courier-zai
+      credentialSecretKey: token
+      blockAtPercent: 20
+      resumeAtPercent: 40
+```
+
+This provider covers individual plans only, and Z.ai documents the tiers as
+Lite, Pro, and Max. A Team Plan needs extra organization and project headers,
+and a team response fails closed, so the identity stays blocked.
+
+The quota endpoint is not part of the public Z.ai OpenAPI. Its contract comes
+from the Z.ai client source `zai-org/ZCode`, and it carries no public service
+guarantee, so a shape change fails closed as well.
+
+Z.ai resets the 5-hour credits 5 hours after the first use in the window, and
+it resets the weekly credits every 7 days from the order. The default origin is
+`https://api.z.ai`. A China-region account needs its own host, so set `baseURL`
+to `https://bigmodel.cn` for it.
+
 This admission is best-effort, not an atomic reservation shared with other
 clients: it does not coordinate with other agents, Dispatch, the router, or the
 inference server, and a residual race remains between an observation and a
