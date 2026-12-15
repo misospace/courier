@@ -713,7 +713,7 @@ The cluster canary proves the kubelet's projection and the worker pod's read
 of an asset. The checkout canary proves the chain and the model's use of the
 instruction. Neither one replaces the other.
 
-## External capacity admission (#981, #982)
+## External capacity admission (#981, #982, #985)
 
 External capacity admission gates new work on a provider's reported
 remaining quota instead of cluster resources. When enabled, the manager
@@ -825,6 +825,112 @@ externalCapacity:
       resumeAtPercent: 25
       pollIntervalSeconds: 30
 ```
+
+A third provider, `codex`, gates a capacity identity on the remaining
+ChatGPT-plan allowance of a Codex account. The allowance belongs to the
+ChatGPT plan. It does not cover separately billed API usage.
+
+Courier does not sign in to ChatGPT. A Codex app-server that you run holds the
+ChatGPT sign-in. Courier reads the allowance from that app-server over a Unix
+socket. The socket file is the whole capability: the app-server checks no
+bearer token on a Unix connection, so the check references no Secret and
+Courier sends no token.
+
+Run the app-server so that it listens on a Unix socket, for example:
+
+```sh
+codex app-server --listen unix:///run/codex/app-server.sock
+```
+
+Mount the socket into the manager pod only. The chart mounts volumes through
+the common library's `persistence` values, for example a `hostPath` volume
+that a node-local app-server owns, with `advancedMounts` for the manager
+container and nothing else. Courier never mounts the socket into a coordinator
+pod, and no coordinator can reach it.
+
+Access to the socket grants everything the app-server offers, far more than
+the quota read. Keep the socket directory writable only by the account that
+runs the app-server, readable by the manager, and invisible to every other
+workload on the node.
+
+The check points at the socket:
+
+```yaml
+# charts/courier values: a codex check
+externalCapacity:
+  enabled: true
+  checks:
+    - capacityID: codex-plan
+      provider: codex
+      baseURL: unix:///run/codex/app-server.sock
+      accountId: acc_123          # optional: pin the account the reading must belong to
+      blockAtPercent: 20
+      resumeAtPercent: 40
+```
+
+The check needs `baseURL`, and `baseURL` must use the `unix://` scheme with an
+absolute path. It has no `modelName`, no `query`, and no `maxSampleAgeSeconds`
+and it rejects `credentialSecretName` and `credentialSecretKey`: the provider
+presents no bearer anywhere, so a configured credential would fake an
+authentication that never happens. It takes one optional field, `accountId`,
+that pins the account the reading must belong to. The app-server names the
+account in every rate-limits read, so set `accountId`
+to that id. A response that names no account,
+or names a different one, fails the check closed: a re-signed-in app-server
+then blocks the identity instead of gating it on another account's allowance.
+
+The app-server refuses a WebSocket request that carries an `Origin` header,
+and a Go client sends none, so the handshake matches what the app-server
+expects. Courier's CI replays the handshake and the rate-limits read against a
+pinned real app-server release with no ChatGPT sign-in, so the wire contract
+is tested upstream and not only against mocks.
+
+Courier sends three messages to the app-server. It initializes the connection,
+it acknowledges the initialization, and it reads the rate limits. The
+app-server's protocol is not JSON-RPC 2.0. The app-server neither sends nor
+expects a `jsonrpc` member. The rate-limits read is not experimental, so
+Courier asks for no experimental capability. The acknowledgement carries no
+params.
+
+The reading is the lowest remaining percentage across the Codex plan bucket's
+quota windows and its individual spend cap. The response can also carry other
+metered features, such as `codex_other`; their windows measure other surfaces
+and never gate this identity. A response that carries several buckets but no
+provable Codex plan bucket fails the check closed. The app-server also says
+whether the account may use ordinary included usage, and Courier needs that
+statement to be true: a missing statement is unknown, not permission, so the
+identity fails closed. The plan bucket must name a known ChatGPT plan; a
+bucket without one is not a ChatGPT-plan allowance and fails the check closed.
+A reached limit, a reached spend cap, and a spend cap with nothing left report
+no remaining allowance.
+
+Upstream reports the spend cap in the bucket's `individualLimit` snapshot. That
+snapshot carries the cap, the amount used, the percent left, and the reset
+time. The bucket carries the reached flag beside it as `spendControlReached`.
+A bucket can also carry a `credits` snapshot with the credit balance of the
+account. That snapshot carries no percent of the plan allowance, so it never
+lowers the reading.
+
+Courier's CI replays this read against a pinned Codex app-server release. The
+test starts the pinned app-server on a Unix socket and lets a local fake
+ChatGPT backend serve the upstream usage payload. The pinned build turns that
+payload into a real answer, and the test checks the fields Courier reads. No
+live ChatGPT account is needed.
+
+A quota window, or the individual spend cap's own reset time, that reset more
+than a minute ago carries no current capacity, so the reading is stale and the
+identity fails closed until the next poll. The one-minute tolerance exists
+because the reset instant trails the live window by the app-server's own lag.
+The reset time in the response is a Unix timestamp in seconds.
+
+If the app-server signs in with an API key, it serves separately billed usage
+instead of a ChatGPT plan, and the app-server refuses the rate-limits read
+without a ChatGPT sign-in. The identity then fails closed and blocks new work.
+
+OpenAI documents the app-server's Unix-socket WebSocket transport as
+supported, and documents its TCP WebSocket listener as experimental and
+unsupported. Courier uses only the Unix socket and never connects to a TCP
+listener. The check stays opt-in, so you decide whether to use it.
 
 This admission is best-effort, not an atomic reservation shared with other
 clients: it does not coordinate with other agents, Dispatch, the router, or the

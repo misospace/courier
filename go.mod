@@ -3,6 +3,7 @@ module github.com/misospace/courier
 go 1.26.10
 
 require (
+	github.com/coder/websocket v1.8.16
 	github.com/go-logr/logr v1.4.4
 	github.com/hashicorp/cronexpr v1.1.3
 	github.com/modelcontextprotocol/go-sdk v1.9.1
