@@ -6115,3 +6115,82 @@ func TestChartExternalCapacity(t *testing.T) {
 		}
 	}
 }
+
+// TestChartExternalCapacityZai renders a zai check (#983): the chart forwards
+// the provider, the Secret reference, and the thresholds, and it renders no
+// model name because the coding-plan prompt pool is shared across models.
+func TestChartExternalCapacityZai(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=zai-pool",
+		"--set", "externalCapacity.checks[0].provider=zai",
+		"--set", "externalCapacity.checks[0].credentialSecretName=courier-zai",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "externalCapacity.checks[0].blockAtPercent=20",
+		"--set", "externalCapacity.checks[0].resumeAtPercent=40",
+	)
+	if !strings.Contains(out, "--external-capacity-checks-file=/etc/courier/external-capacity/checks.yaml") {
+		t.Fatalf("external-capacity chart output is missing the checks file flag:\n%s", out)
+	}
+
+	configMap := findDocument(t, out, "kind: ConfigMap", "name: courier-external-capacity-checks")
+	var rendered struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := yaml.Unmarshal([]byte(configMap), &rendered); err != nil {
+		t.Fatalf("parse rendered external-capacity ConfigMap: %v", err)
+	}
+	config, ok := rendered.Data["checks.yaml"]
+	if !ok {
+		t.Fatalf("external-capacity ConfigMap carries no checks.yaml key:\n%s", configMap)
+	}
+	var checksFile struct {
+		Checks []map[string]any `json:"checks"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &checksFile); err != nil {
+		t.Fatalf("parse rendered checks.yaml: %v", err)
+	}
+	if len(checksFile.Checks) != 1 {
+		t.Fatalf("checks.yaml carries %d checks, want 1:\n%s", len(checksFile.Checks), config)
+	}
+	check := checksFile.Checks[0]
+	for key, want := range map[string]string{
+		"capacityID":           "zai-pool",
+		"provider":             "zai",
+		"credentialSecretName": "courier-zai",
+		"credentialSecretKey":  "token",
+	} {
+		if got := fmt.Sprintf("%v", check[key]); got != want {
+			t.Fatalf("checks.yaml %s = %q, want %q:\n%s", key, got, want, config)
+		}
+	}
+	for key, want := range map[string]string{
+		"blockAtPercent":  "20",
+		"resumeAtPercent": "40",
+	} {
+		if got := fmt.Sprintf("%v", check[key]); got != want {
+			t.Fatalf("checks.yaml %s = %q, want %q:\n%s", key, got, want, config)
+		}
+	}
+	// The zai provider has no model dimension and no query, so the render
+	// carries neither.
+	for _, absent := range []string{"modelName", "query", "maxSampleAgeSeconds"} {
+		if _, ok := check[absent]; ok {
+			t.Fatalf("checks.yaml carries unsupported key %q:\n%s", absent, config)
+		}
+	}
+	// Secret references only: the render carries no API key value.
+	for _, unwanted := range []string{"Bearer ", "Authorization:", "zai-api-key-value"} {
+		if strings.Contains(out, unwanted) {
+			t.Fatalf("external-capacity chart output unexpectedly contains %q", unwanted)
+		}
+	}
+}
