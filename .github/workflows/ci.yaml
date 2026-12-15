@@ -204,11 +204,11 @@ jobs:
           test -n "$v"
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
-      - name: Cache the pinned app-server binary
+      - name: Cache the pinned app-server asset
         uses: actions/cache@v6.1.0
         with:
-          path: bin/codex-app-server
-          key: codex-app-server-${{ steps.codex.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+          path: bin/codex-app-server-x86_64-unknown-linux-musl.tar.gz
+          key: codex-app-server-asset-${{ steps.codex.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Fetch the pinned app-server binary
         env:
@@ -218,14 +218,14 @@ jobs:
           test -n "$sha"
           asset=codex-app-server-x86_64-unknown-linux-musl.tar.gz
           mkdir -p bin
-          if [ ! -x bin/codex-app-server ]; then
-            curl -fsSL -o "$RUNNER_TEMP/$asset" \
+          if [ ! -f "bin/$asset" ]; then
+            curl -fsSL -o "bin/$asset" \
               "https://github.com/openai/codex/releases/download/$VERSION/$asset"
-            echo "$sha  $RUNNER_TEMP/$asset" | sha256sum -c -
-            tar xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP"
-            mv "$RUNNER_TEMP/codex-app-server-x86_64-unknown-linux-musl" bin/codex-app-server
-            chmod +x bin/codex-app-server
           fi
+          echo "$sha  bin/$asset" | sha256sum -c -
+          tar xzf "bin/$asset" -C "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/codex-app-server-x86_64-unknown-linux-musl" bin/codex-app-server
+          chmod +x bin/codex-app-server
 
       - name: Replay the protocol against the pinned app-server
         env:
