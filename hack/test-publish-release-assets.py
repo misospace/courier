@@ -321,6 +321,27 @@ class PublishFlowTests(unittest.TestCase):
         self.assertEqual(self.run_publish(runner), 1)
         self.assertEqual(runner.uploads, [])
 
+    def test_null_byte_arguments_are_rejected_before_any_command(self):
+        runner = FakeRunner()
+        pairs = []
+        for pair in self.pairs:
+            pairs += ["--image", pair]
+        cases = [
+            ["--release", "v0.1.31\x00x", "--repo", "misospace/courier", *pairs],
+            ["--release", "v0.1.31", "--repo", "misospace/courier\x00x", *pairs],
+            ["--release", "v0.1.31", "--repo", "misospace/courier", "--image", "manager=ghcr.io/misospace/cou\x00rier", *pairs],
+            ["--release", "v0.1.31", "--repo", "misospace/courier", "--snapshot", "20260101T00\x0000Z", *pairs],
+            ["--release", "v0.1.31", "--repo", "misospace/courier", "--repo-dir", self.repo_dir + "\x00x", *pairs],
+            ["--release", "v0.1.31", "--repo", "misospace/courier", "--work-dir", os.path.join(self.work.name, "work") + "\x00x", *pairs],
+        ]
+        for argv in cases:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = pub.main(argv, runner=runner)
+            self.assertEqual(code, 1, argv)
+            self.assertIn("null byte", err.getvalue())
+            self.assertEqual(runner.commands, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,8 +8,10 @@ asset names and tag parsing of hack/publish-release-assets.py to this tool's,
 so the publisher and the verifier cannot drift apart.
 """
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -305,6 +307,46 @@ class CliOfflineTests(unittest.TestCase):
         result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
         self.assertEqual(result.returncode, 1)
         self.assertIn("cannot read the inventory asset", result.stderr)
+
+    def test_symlinked_inventory_asset_is_not_counted(self):
+        real = os.path.join(self.work.name, "real-inventory.json")
+        write_json(real, make_inventory())
+        os.symlink(real, os.path.join(self.assets, "courier-image-inventory-0.1.31.json"))
+        result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("courier-image-inventory-0.1.31.json is missing or empty", result.stderr)
+
+    def test_symlinked_archive_asset_is_not_counted(self):
+        self.seed_inventory()
+        real = os.path.join(self.work.name, "real-archive.tar.gz")
+        with open(real, "wb") as handle:
+            handle.write(b"fixture")
+        manifest = os.path.join(self.repo, "config", "third-party-source-manifest.json")
+        os.makedirs(os.path.dirname(manifest))
+        with open(manifest, "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        os.symlink(real, os.path.join(self.assets, "courier-third-party-source-0.1.31.tar.gz"))
+        result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("courier-third-party-source-0.1.31.tar.gz", result.stderr)
+        self.assertIn("manifest exists", result.stderr)
+
+    def test_null_byte_arguments_are_rejected_cleanly(self):
+        self.seed_inventory()
+        cases = [
+            ["--release", "v0.1.31\x00x", "--assets-dir", self.assets],
+            ["--release", "v0.1.31", "--repo", "misospace/courier\x00x"],
+            ["--release", "v0.1.31", "--assets-dir", self.assets + "\x00x"],
+            ["--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo + "\x00x"],
+            ["--release", "v0.1.31", "--assets-dir", self.assets, "--inventory", "inv\x00.json"],
+            ["--release", "v0.1.31", "--assets-dir", self.assets, "--archive", "arc\x00.gz"],
+        ]
+        for argv in cases:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = ver.main(argv)
+            self.assertEqual(code, 1, argv)
+            self.assertIn("null byte", err.getvalue())
 
 
 if __name__ == "__main__":

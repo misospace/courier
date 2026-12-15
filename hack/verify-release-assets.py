@@ -61,6 +61,10 @@ def require(condition, component, problem, action):
         fail(component, problem, action)
 
 
+def require_clean_argument(name, value):
+    require(value is None or "\x00" not in value, "input", f"{name} carries an embedded null byte", "pass an argument without an embedded null byte")
+
+
 def version_from_tag(tag):
     match = TAG_RE.match(tag or "")
     if not match:
@@ -194,6 +198,12 @@ def main(argv):
 
 
 def run(args):
+    require_clean_argument("--release", args.release)
+    require_clean_argument("--repo", args.repo)
+    require_clean_argument("--assets-dir", args.assets_dir)
+    require_clean_argument("--repo-dir", args.repo_dir)
+    require_clean_argument("--inventory", args.inventory)
+    require_clean_argument("--archive", args.archive)
     version = version_from_tag(args.release)
     default_inventory, default_archive = asset_names(version)
     inventory_name = args.inventory or default_inventory
@@ -222,7 +232,8 @@ def run(args):
                 fail("input", f"assets directory {assets_dir} does not exist", "pass a directory that stands in for the release assets")
             for name in os.listdir(assets_dir):
                 path = os.path.join(assets_dir, name)
-                asset_files[name] = os.path.isfile(path) and os.path.getsize(path) > 0
+                # A release asset is a regular file; a symlink standing in for one is not the asset.
+                asset_files[name] = not os.path.islink(path) and os.path.isfile(path) and os.path.getsize(path) > 0
             candidate = os.path.join(assets_dir, inventory_name)
             if asset_files.get(inventory_name):
                 inventory_path = candidate

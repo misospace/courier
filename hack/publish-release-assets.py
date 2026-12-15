@@ -63,6 +63,10 @@ def require(condition, component, problem, action):
         fail(component, problem, action)
 
 
+def require_clean_argument(name, value):
+    require(value is None or "\x00" not in value, "input", f"{name} carries an embedded null byte", "pass an argument without an embedded null byte")
+
+
 class CommandResult:
     def __init__(self, returncode, stdout, stderr):
         self.returncode = returncode
@@ -242,6 +246,13 @@ def main(argv, runner=default_runner):
     args = parser.parse_args(argv)
 
     try:
+        require_clean_argument("--release", args.release)
+        require_clean_argument("--repo", args.repo)
+        for pair in args.image:
+            require_clean_argument("--image", pair)
+        require_clean_argument("--snapshot", args.snapshot)
+        require_clean_argument("--repo-dir", args.repo_dir)
+        require_clean_argument("--work-dir", args.work_dir)
         version = version_from_tag(args.release)
         inventory_name, archive_name = asset_names(version)
         images = parse_images(args.image)
