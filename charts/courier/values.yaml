@@ -181,8 +181,9 @@ cron:
 #        and the weekly prompt window; both must be reported, so an account
 #        the endpoint returns no weekly row for fails closed. baseURL
 #        overrides the origin, and the default is https://api.z.ai.
-#        Individual plans only: a Team Plan needs extra organization and
-#        project headers, so a team account fails closed. The quota endpoint
+#        The prompt pool is named TOKENS_LIMIT on older plans and
+#        CREDIT_LIMIT on V3 plans and team accounts; both types are read
+#        and an unknown type fails closed. The quota endpoint
 #        is not part of the public Z.ai OpenAPI, so a shape change fails
 #        closed too.
 #    Optional fields fall back to manager defaults when omitted: blockAtPercent
@@ -225,7 +226,7 @@ externalCapacity:
   #   pollIntervalSeconds: 30
   # A Z.ai Coding Plan check (Secret-backed, https). The key reaches the
   # provider in the authorization header, verbatim and without a Bearer prefix.
-  # Individual plans only: a Team Plan needs extra headers and fails closed.
+  # The prompt pool is read under either reported type name; unknown types fail closed.
   # - capacityID: pool-zai
   #   provider: zai
   #   credentialSecretName: courier-zai

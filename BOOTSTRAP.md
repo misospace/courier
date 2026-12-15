@@ -852,9 +852,10 @@ externalCapacity:
       resumeAtPercent: 40
 ```
 
-This provider covers individual plans only, and Z.ai documents the tiers as
-Lite, Pro, and Max. A Team Plan needs extra organization and project headers,
-and a team response fails closed, so the identity stays blocked.
+The endpoint names the prompt pool `TOKENS_LIMIT` on older plans and
+`CREDIT_LIMIT` on V3 plans and on team accounts. The two types carry the same
+window semantics, so the adapter reads either and an unknown type fails
+closed. Z.ai documents the tiers as Lite, Pro, and Max.
 
 Both prompt windows must be reported. The endpoint omits the weekly prompt
 row for some accounts, and a response missing either window fails closed, so

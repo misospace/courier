@@ -54,10 +54,11 @@ func TestZaiRemaining(t *testing.T) {
 			want: 60,
 		},
 		{
-			name:        "a team plan credit limit fails closed",
-			body:        `{"code":200,"success":true,"data":{"limits":[{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":20},{"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":30}]}}`,
-			wantErr:     true,
-			wantInvalid: true,
+			name: "V3 credit rows read the lower remaining percent",
+			body: `{"code":200,"success":true,"data":{"level":"lite","limits":[
+				{"type":"CREDIT_LIMIT","unit":3,"number":5,"usage":2000,"currentValue":400,"remaining":1600,"percentage":20,"nextResetTime":1786624439633},
+				{"type":"CREDIT_LIMIT","unit":6,"number":1,"usage":10000,"currentValue":3000,"remaining":7000,"percentage":30,"nextResetTime":1787210351998}]}}`,
+			want: 70,
 		},
 		{
 			name: "the weekly window matches on its unit alone",
@@ -120,7 +121,7 @@ func TestZaiRemaining(t *testing.T) {
 			wantInvalid: true,
 		},
 		{
-			name:        "a team row mixed into an individual response fails closed",
+			name:        "a duplicate window across limit types fails closed",
 			body:        `{"code":200,"success":true,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":10},{"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":20}]}}`,
 			wantErr:     true,
 			wantInvalid: true,
@@ -438,13 +439,13 @@ func TestZaiEndpointPathAndRegistryIntegration(t *testing.T) {
 	}
 }
 
-// TestZaiDepletedWeeklyBlocksEndToEnd runs a depleted weekly window through
-// the full builtin pipeline and asserts the identity lands blocked.
+// TestZaiDepletedWeeklyBlocksEndToEnd runs a depleted V3 weekly window
+// through the full builtin pipeline and asserts the identity lands blocked.
 func TestZaiDepletedWeeklyBlocksEndToEnd(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"code":200,"success":true,"data":{"limits":[
-			{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":5},
-			{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":100}]}}`)
+			{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":5},
+			{"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":100}]}}`)
 	}))
 	defer srv.Close()
 	r, err := New([]CheckConfig{zaiConfig(srv.URL)}, Options{

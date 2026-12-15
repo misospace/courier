@@ -29,10 +29,11 @@ const (
 	zaiSuccessCode = 200
 )
 
-// The limit types the quota endpoint reports. TOKENS_LIMIT names the
-// individual prompt pool; the team backend reports that pool as CREDIT_LIMIT,
-// and a team-shaped response fails closed. TIME_LIMIT is a separate pool of
-// monthly tool calls that never gates admission.
+// The limit types the quota endpoint reports. TOKENS_LIMIT and CREDIT_LIMIT
+// name the same prompt pool: older plans report TOKENS_LIMIT, while V3 plans
+// and the team backend report CREDIT_LIMIT with identical unit and number
+// semantics. TIME_LIMIT is a separate pool of monthly tool calls that never
+// gates admission.
 const (
 	zaiLimitTypeTokens = "TOKENS_LIMIT"
 	zaiLimitTypeCredit = "CREDIT_LIMIT"
@@ -198,12 +199,8 @@ func zaiRemaining(limits []zaiQuotaLimit) (float64, error) {
 				return 0, fmt.Errorf("%w: a tool limit entry has an unrecognized window", ErrInvalid)
 			}
 			continue
-		case zaiLimitTypeTokens:
-			// The individual prompt pool.
-		case zaiLimitTypeCredit:
-			// The team backend names the prompt pool CREDIT_LIMIT, and
-			// this adapter covers individual plans only.
-			return 0, fmt.Errorf("%w: a team plan limit entry is not supported", ErrInvalid)
+		case zaiLimitTypeTokens, zaiLimitTypeCredit:
+			// The prompt pool, under either reported type name.
 		default:
 			return 0, fmt.Errorf("%w: a limit entry has an unknown type", ErrInvalid)
 		}
