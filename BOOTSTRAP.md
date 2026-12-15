@@ -864,8 +864,8 @@ The quota endpoint is not part of the public Z.ai OpenAPI. Its contract comes
 from the Z.ai client source `zai-org/ZCode`, and it carries no public service
 guarantee, so a shape change fails closed as well.
 
-Z.ai resets the 5-hour credits 5 hours after the first use in the window, and
-it resets the weekly credits every 7 days from the order. The default origin is
+Z.ai resets the 5-hour credits 5 hours after consumption, and it resets the
+weekly credits every 7 days from the order. The default origin is
 `https://api.z.ai`. A China-region account needs its own host, so set `baseURL`
 to `https://bigmodel.cn` for it.
 

@@ -983,11 +983,11 @@ service guarantee, so a shape change fails closed. A Team Plan needs extra
 organization and project headers, so this adapter covers individual plans only
 and a team response fails closed too. Z.ai documents the individual plan tiers
 as Lite, Pro, and Max. It also documents the reset rules: the 5-hour credits
-reset 5 hours after the first use in the window, and the weekly credits reset
-every 7 days from the order. The adapter reads the window that the endpoint
-reports and never computes a reset boundary itself. The global origin is
-`https://api.z.ai`, and a China-region account reaches its own host through the
-`baseURL` override.
+are dynamically refreshed and reset 5 hours after consumption, and the weekly
+credits reset every 7 days from the order. The adapter reads the window that
+the endpoint reports and never computes a reset boundary itself. The global
+origin is `https://api.z.ai`, and a China-region account reaches its own host
+through the `baseURL` override.
 
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or
