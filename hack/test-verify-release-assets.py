@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Hermetic tests for hack/verify-release-assets.py.
+
+No docker, no gh, no network: the offline --assets-dir mode stands in for the
+live release, the pure checks run against fixture inventory documents, and
+the CLI behavior is checked through subprocess runs. A cross-check pins the
+asset names and tag parsing of hack/publish-release-assets.py to this tool's,
+so the publisher and the verifier cannot drift apart.
+"""
+
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "hack" / "verify-release-assets.py"
+PUBLISH_SCRIPT = REPO / "hack" / "publish-release-assets.py"
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ver = load_module("verify_release_assets", SCRIPT)
+pub = load_module("publish_release_assets", PUBLISH_SCRIPT)
+
+TARGETS = ("manager", "coordinator", "coordinator-go", "harness", "harness-go")
+
+
+def digest_for(target):
+    return "sha256:" + hashlib.sha256(target.encode()).hexdigest()
+
+
+def image_entry(target, repo="ghcr.io/misospace/courier"):
+    digest = digest_for(target)
+    return {
+        "target": target,
+        "ref": f"{repo}:{digest[-8:]}",
+        "digest": digest,
+        "digest_kind": "manifest",
+        "config_digest": "sha256:" + "0" * 64,
+        "repo_digests": [f"{repo}@{digest}"],
+        "architecture": "amd64",
+    }
+
+
+def make_inventory(targets=TARGETS, audit_passed=True, schema=ver.SCHEMA_SET, mutate=None):
+    document = {
+        "schema": schema,
+        "generated_at": "2026-12-15T00:00:00Z",
+        "snapshot": {"timestamp": "20261215T000000Z"},
+        "images": [image_entry(target) for target in targets],
+        "packages": {"debian": [], "npm": [], "binaries": []},
+        "notices": [],
+        "audit": {
+            "passed": audit_passed,
+            "failures": [] if audit_passed else [{"target": "manager", "problem": "notice missing", "action": "add the file"}],
+            "warnings": [],
+        },
+    }
+    if mutate is not None:
+        mutate(document)
+    return document
+
+
+def write_json(path, document):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(document, handle)
+
+
+def run_cli(*args):
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+class HelperTests(unittest.TestCase):
+    def test_version_from_tag_accepts_v_semver(self):
+        self.assertEqual(ver.version_from_tag("v0.1.31"), "0.1.31")
+        self.assertEqual(ver.version_from_tag("v10.20.30"), "10.20.30")
+
+    def test_version_from_tag_rejects_other_shapes(self):
+        for tag in ("0.1.31", "v0.1", "v0.1.31-rc1", "release/v0.1.31", "", None):
+            with self.assertRaises(ver.Failure):
+                ver.version_from_tag(tag)
+
+    def test_asset_names_are_version_keyed(self):
+        self.assertEqual(
+            ver.asset_names("0.1.31"),
+            ("courier-image-inventory-0.1.31.json", "courier-third-party-source-0.1.31.tar.gz"),
+        )
+
+    def test_publish_and_verify_agree_on_names_and_tags(self):
+        for tag in ("v0.1.31", "v1.2.3"):
+            self.assertEqual(pub.version_from_tag(tag), ver.version_from_tag(tag))
+            version = ver.version_from_tag(tag)
+            self.assertEqual(pub.asset_names(version), ver.asset_names(version))
+
+    def test_publish_and_verify_agree_on_targets(self):
+        self.assertEqual(pub.REQUIRED_TARGETS, ver.REQUIRED_TARGETS)
+
+
+class InventoryViolationTests(unittest.TestCase):
+    def test_complete_inventory_has_no_violations(self):
+        self.assertEqual(ver.inventory_violations(make_inventory(), "inv.json"), [])
+
+    def test_missing_target_is_named(self):
+        document = make_inventory(targets=("manager", "coordinator", "harness"))
+        violations = ver.inventory_violations(document, "inv.json")
+        targets = [violation[0] for violation in violations]
+        self.assertIn("coordinator-go", targets)
+        self.assertIn("harness-go", targets)
+        self.assertTrue(any("missing from the inventory" in violation[2] for violation in violations))
+
+    def test_missing_digest_is_named(self):
+        def mutate(document):
+            document["images"][0]["digest"] = None
+
+        violations = ver.inventory_violations(make_inventory(mutate=mutate), "inv.json")
+        self.assertTrue(any(violation[0] == "manager" and "no sha256 manifest digest" in violation[2] for violation in violations))
+
+    def test_wrong_digest_shape_is_named(self):
+        def mutate(document):
+            document["images"][1]["digest"] = "sha256:abc"
+
+        violations = ver.inventory_violations(make_inventory(mutate=mutate), "inv.json")
+        self.assertTrue(any(violation[0] == "coordinator" for violation in violations))
+
+    def test_config_digest_kind_is_rejected(self):
+        def mutate(document):
+            document["images"][2]["digest_kind"] = "config"
+
+        violations = ver.inventory_violations(make_inventory(mutate=mutate), "inv.json")
+        self.assertTrue(any(violation[0] == "coordinator-go" and "digest kind" in violation[2] for violation in violations))
+
+    def test_digest_absent_from_repo_digests_is_rejected(self):
+        def mutate(document):
+            document["images"][3]["repo_digests"] = ["ghcr.io/misospace/courier@sha256:" + "f" * 64]
+
+        violations = ver.inventory_violations(make_inventory(mutate=mutate), "inv.json")
+        self.assertTrue(any(violation[0] == "harness" and "repo digests" in violation[2] for violation in violations))
+
+    def test_failed_audit_reports_each_failure(self):
+        document = make_inventory(audit_passed=False)
+        document["audit"]["failures"].append({"target": "coordinator", "problem": "package unresolved", "action": "map it"})
+        violations = ver.inventory_violations(document, "inv.json")
+        problems = " ".join(violation[2] for violation in violations)
+        self.assertIn("notice missing", problems)
+        self.assertIn("package unresolved", problems)
+
+    def test_audit_missing_is_a_violation(self):
+        def mutate(document):
+            document["audit"] = None
+
+        violations = ver.inventory_violations(make_inventory(mutate=mutate), "inv.json")
+        self.assertTrue(any("audit did not pass" in violation[2] for violation in violations))
+
+    def test_wrong_schema_is_a_violation(self):
+        violations = ver.inventory_violations(make_inventory(schema="courier-image-inventory/v1"), "inv.json")
+        self.assertTrue(any("inventory schema" in violation[2] for violation in violations))
+
+    def test_missing_images_list_is_a_violation(self):
+        def mutate(document):
+            document["images"] = None
+
+        violations = ver.inventory_violations(make_inventory(mutate=mutate), "inv.json")
+        self.assertTrue(any("no images list" in violation[2] for violation in violations))
+
+    def test_non_object_document_fails(self):
+        with self.assertRaises(ver.Failure):
+            ver.inventory_violations(["not", "an", "object"], "inv.json")
+
+
+class ReleaseAssetCheckTests(unittest.TestCase):
+    def test_missing_inventory_asset_is_reported(self):
+        violations = ver.check_release_assets({}, "/nonexistent/manifest.json", "inv-0.1.31.json", "arc-0.1.31.tar.gz")
+        self.assertTrue(any("missing or empty" in violation[2] for violation in violations))
+
+    def test_archive_required_only_when_manifest_exists(self):
+        with tempfile.TemporaryDirectory() as repo:
+            manifest = os.path.join(repo, "config", "third-party-source-manifest.json")
+            os.makedirs(os.path.dirname(manifest))
+            with open(manifest, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            violations = ver.check_release_assets(
+                {"inv-0.1.31.json": True}, manifest, "inv-0.1.31.json", "arc-0.1.31.tar.gz"
+            )
+            self.assertTrue(any("third-party source manifest exists" in violation[2] for violation in violations))
+
+    def test_archive_present_passes_with_manifest(self):
+        with tempfile.TemporaryDirectory() as repo:
+            manifest = os.path.join(repo, "config", "third-party-source-manifest.json")
+            os.makedirs(os.path.dirname(manifest))
+            with open(manifest, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            violations = ver.check_release_assets(
+                {"inv-0.1.31.json": True, "arc-0.1.31.tar.gz": True},
+                manifest,
+                "inv-0.1.31.json",
+                "arc-0.1.31.tar.gz",
+            )
+            self.assertEqual(violations, [])
+
+    def test_no_manifest_means_archive_not_required(self):
+        violations = ver.check_release_assets({"inv-0.1.31.json": True}, "/nonexistent/manifest.json", "inv-0.1.31.json", "arc-0.1.31.tar.gz")
+        self.assertEqual(violations, [])
+
+
+class CliOfflineTests(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        self.assets = os.path.join(self.work.name, "assets")
+        self.repo = os.path.join(self.work.name, "repo")
+        os.makedirs(self.assets)
+        os.makedirs(self.repo)
+
+    def seed_inventory(self, document=None):
+        write_json(os.path.join(self.assets, "courier-image-inventory-0.1.31.json"), document or make_inventory())
+
+    def test_complete_simulated_release_passes(self):
+        self.seed_inventory()
+        result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("archive asset is not required", result.stdout)
+
+    def test_missing_target_fails_with_specific_error(self):
+        self.seed_inventory(make_inventory(targets=("manager", "coordinator", "harness")))
+        result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("target=coordinator-go asset=courier-image-inventory-0.1.31.json", result.stderr)
+        self.assertIn("missing from the inventory", result.stderr)
+        self.assertIn("target=harness-go", result.stderr)
+
+    def test_missing_inventory_asset_fails(self):
+        result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("courier-image-inventory-0.1.31.json is missing or empty", result.stderr)
+
+    def test_empty_inventory_asset_fails(self):
+        open(os.path.join(self.assets, "courier-image-inventory-0.1.31.json"), "w").close()
+        result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("missing or empty", result.stderr)
+
+    def test_archive_required_when_manifest_present(self):
+        self.seed_inventory()
+        manifest = os.path.join(self.repo, "config", "third-party-source-manifest.json")
+        os.makedirs(os.path.dirname(manifest))
+        with open(manifest, "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("courier-third-party-source-0.1.31.tar.gz", result.stderr)
+        self.assertIn("manifest exists", result.stderr)
+
+    def test_archive_present_with_manifest_passes(self):
+        self.seed_inventory()
+        manifest = os.path.join(self.repo, "config", "third-party-source-manifest.json")
+        os.makedirs(os.path.dirname(manifest))
+        with open(manifest, "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        archive = os.path.join(self.assets, "courier-third-party-source-0.1.31.tar.gz")
+        with open(archive, "wb") as handle:
+            handle.write(b"fixture")
+        result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_bad_tag_fails_with_actionable_error(self):
+        self.seed_inventory()
+        result = run_cli("--release", "0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not a v-prefixed semver tag", result.stderr)
+
+    def test_both_repo_and_assets_dir_is_rejected(self):
+        self.seed_inventory()
+        result = run_cli("--release", "v0.1.31", "--repo", "misospace/courier", "--assets-dir", self.assets)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("exactly one of --repo or --assets-dir", result.stderr)
+
+    def test_neither_repo_nor_assets_dir_is_rejected(self):
+        result = run_cli("--release", "v0.1.31")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("exactly one of --repo or --assets-dir", result.stderr)
+
+    def test_missing_assets_dir_is_rejected(self):
+        result = run_cli("--release", "v0.1.31", "--assets-dir", os.path.join(self.work.name, "nope"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not exist", result.stderr)
+
+    def test_unparseable_inventory_fails(self):
+        with open(os.path.join(self.assets, "courier-image-inventory-0.1.31.json"), "w") as handle:
+            handle.write("{not json")
+        result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot read the inventory asset", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
