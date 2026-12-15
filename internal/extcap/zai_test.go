@@ -11,9 +11,9 @@ import (
 	"testing"
 )
 
-// zaiSuccessFixture is the documented quota envelope: a 5-hour prompt window
-// at 10 percent used, a weekly prompt window at 40 percent used, and a
-// monthly tool-call row that never gates admission.
+// zaiSuccessFixture is the documented individual-plan quota envelope: a 5-hour
+// prompt window at 10 percent used, a weekly prompt window at 40 percent used,
+// and a monthly tool-call row that never gates admission.
 const zaiSuccessFixture = `{
   "code":200,
   "success":true,
@@ -22,7 +22,7 @@ const zaiSuccessFixture = `{
     "level":"lite",
     "limits":[
       {"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":10,"nextResetTime":1778753640304},
-      {"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":40,"nextResetTime":1781345721976},
+      {"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":40,"nextResetTime":1781345721976},
       {"type":"TIME_LIMIT","unit":5,"number":1,"usage":100,"currentValue":0,"remaining":100,
        "percentage":0,"nextResetTime":1781345721976,"usageDetails":[{"modelCode":"search-prime","usage":0}]}
     ]
@@ -54,10 +54,23 @@ func TestZaiRemaining(t *testing.T) {
 			want: 60,
 		},
 		{
-			name: "the credit limit type names the same prompt pool",
-			body: `{"code":200,"success":true,"data":{"level":"lite","limits":[
-				{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":20},
-				{"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":30}]}}`,
+			name:        "a team plan credit limit fails closed",
+			body:        `{"code":200,"success":true,"data":{"limits":[{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":20},{"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":30}]}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
+			name: "the weekly window matches on its unit alone",
+			body: `{"code":200,"success":true,"data":{"limits":[
+				{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":10},
+				{"type":"TOKENS_LIMIT","unit":6,"number":2,"percentage":30}]}}`,
+			want: 70,
+		},
+		{
+			name: "the weekly window matches without a week count",
+			body: `{"code":200,"success":true,"data":{"limits":[
+				{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":10},
+				{"type":"TOKENS_LIMIT","unit":6,"percentage":30}]}}`,
 			want: 70,
 		},
 		{
@@ -83,6 +96,12 @@ func TestZaiRemaining(t *testing.T) {
 			want: 60,
 		},
 		{
+			name:        "a tool limit entry of another shape fails closed",
+			body:        `{"code":200,"success":true,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":10},{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":40},{"type":"TIME_LIMIT","unit":3,"number":5,"percentage":0}]}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
 			name:        "the weekly window is missing",
 			body:        `{"code":200,"success":true,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":10}]}}`,
 			wantErr:     true,
@@ -101,7 +120,7 @@ func TestZaiRemaining(t *testing.T) {
 			wantInvalid: true,
 		},
 		{
-			name:        "duplicate window across both prompt types",
+			name:        "a team row mixed into an individual response fails closed",
 			body:        `{"code":200,"success":true,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":6,"number":1,"percentage":10},{"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":20}]}}`,
 			wantErr:     true,
 			wantInvalid: true,

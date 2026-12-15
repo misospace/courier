@@ -178,11 +178,13 @@ cron:
 #        entry that holds a Z.ai Coding Plan API key. The key reaches the
 #        provider in the authorization header, verbatim and without a Bearer
 #        prefix. The adapter gates on the lower of the 5-hour prompt window
-#        and the weekly prompt window. baseURL overrides the origin, and the
-#        default is https://api.z.ai. Individual plans only: a Team Plan
-#        needs extra organization and project headers, so a team account
-#        fails closed. The quota endpoint is not part of the public Z.ai
-#        OpenAPI, so a shape change fails closed too.
+#        and the weekly prompt window; both must be reported, so an account
+#        the endpoint returns no weekly row for fails closed. baseURL
+#        overrides the origin, and the default is https://api.z.ai.
+#        Individual plans only: a Team Plan needs extra organization and
+#        project headers, so a team account fails closed. The quota endpoint
+#        is not part of the public Z.ai OpenAPI, so a shape change fails
+#        closed too.
 #    Optional fields fall back to manager defaults when omitted: blockAtPercent
 #    50, resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and
 #    maxAgeSeconds 2x the poll interval. The chart forwards these fields as

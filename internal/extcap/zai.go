@@ -29,24 +29,30 @@ const (
 	zaiSuccessCode = 200
 )
 
-// The limit types the quota endpoint reports. TOKENS_LIMIT and CREDIT_LIMIT
-// name one prompt pool, and the team backend reports that pool as
-// CREDIT_LIMIT. TIME_LIMIT is a separate pool of monthly tool calls that
-// never gates admission.
+// The limit types the quota endpoint reports. TOKENS_LIMIT names the
+// individual prompt pool; the team backend reports that pool as CREDIT_LIMIT,
+// and a team-shaped response fails closed. TIME_LIMIT is a separate pool of
+// monthly tool calls that never gates admission.
 const (
 	zaiLimitTypeTokens = "TOKENS_LIMIT"
 	zaiLimitTypeCredit = "CREDIT_LIMIT"
 	zaiLimitTypeTime   = "TIME_LIMIT"
 )
 
-// The prompt windows that gate admission, named by their unit and count. The
-// unit is the time unit (3 is an hour, 6 is a week) and the number is the
-// count of that unit.
+// The prompt windows that gate admission. The unit is the time unit: 3 is an
+// hour and 6 is a week. The 5-hour window is named by its unit and count; the
+// weekly window is named by its unit alone, as the upstream client matches it.
 const (
 	zaiWindowFiveHourUnit   = 3
 	zaiWindowFiveHourNumber = 5
 	zaiWindowWeeklyUnit     = 6
-	zaiWindowWeeklyNumber   = 1
+)
+
+// The monthly tool-call pool that never gates admission is reported as unit 5
+// (a month) with a count of 1.
+const (
+	zaiMonthlyToolUnit   = 5
+	zaiMonthlyToolNumber = 1
 )
 
 // zaiWindow names one metered prompt window.
@@ -185,11 +191,19 @@ func zaiRemaining(limits []zaiQuotaLimit) (float64, error) {
 	for _, limit := range limits {
 		switch limit.Type {
 		case zaiLimitTypeTime:
-			// The monthly tool-call pool meters tool calls, not model
-			// capacity, so it never gates admission.
+			// Only the known monthly tool shape is skipped; any other
+			// TIME_LIMIT shape fails closed.
+			if limit.Unit == nil || limit.Number == nil ||
+				*limit.Unit != zaiMonthlyToolUnit || *limit.Number != zaiMonthlyToolNumber {
+				return 0, fmt.Errorf("%w: a tool limit entry has an unrecognized window", ErrInvalid)
+			}
 			continue
-		case zaiLimitTypeTokens, zaiLimitTypeCredit:
-			// Both names cover the prompt pool.
+		case zaiLimitTypeTokens:
+			// The individual prompt pool.
+		case zaiLimitTypeCredit:
+			// The team backend names the prompt pool CREDIT_LIMIT, and
+			// this adapter covers individual plans only.
+			return 0, fmt.Errorf("%w: a team plan limit entry is not supported", ErrInvalid)
 		default:
 			return 0, fmt.Errorf("%w: a limit entry has an unknown type", ErrInvalid)
 		}
@@ -220,17 +234,20 @@ func zaiRemaining(limits []zaiQuotaLimit) (float64, error) {
 	return math.Min(fiveHour, weekly), nil
 }
 
-// zaiWindowOf names the window a prompt limit row meters. A row that names no
-// known window is invalid rather than ignored, because an ignored window can
-// be the depleted one.
+// zaiWindowOf names the window a prompt limit row meters. The 5-hour window
+// is named by its unit and count; the weekly window by its unit alone, as the
+// upstream client matches it. A row that names no known window is invalid
+// rather than ignored, because an ignored window can be the depleted one.
 func zaiWindowOf(limit zaiQuotaLimit) (zaiWindow, bool) {
-	if limit.Unit == nil || limit.Number == nil {
+	if limit.Unit == nil {
 		return zaiWindowNone, false
 	}
-	switch {
-	case *limit.Unit == zaiWindowFiveHourUnit && *limit.Number == zaiWindowFiveHourNumber:
-		return zaiWindowFiveHour, true
-	case *limit.Unit == zaiWindowWeeklyUnit && *limit.Number == zaiWindowWeeklyNumber:
+	switch *limit.Unit {
+	case zaiWindowFiveHourUnit:
+		if limit.Number != nil && *limit.Number == zaiWindowFiveHourNumber {
+			return zaiWindowFiveHour, true
+		}
+	case zaiWindowWeeklyUnit:
 		return zaiWindowWeekly, true
 	}
 	return zaiWindowNone, false

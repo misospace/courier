@@ -856,6 +856,10 @@ This provider covers individual plans only, and Z.ai documents the tiers as
 Lite, Pro, and Max. A Team Plan needs extra organization and project headers,
 and a team response fails closed, so the identity stays blocked.
 
+Both prompt windows must be reported. The endpoint omits the weekly prompt
+row for some accounts, and a response missing either window fails closed, so
+an identity on an account without a weekly row stays blocked.
+
 The quota endpoint is not part of the public Z.ai OpenAPI. Its contract comes
 from the Z.ai client source `zai-org/ZCode`, and it carries no public service
 guarantee, so a shape change fails closed as well.
