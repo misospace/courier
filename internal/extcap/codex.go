@@ -67,6 +67,8 @@ var (
 type codexProvider struct {
 	cfg        CheckConfig
 	socketPath string
+	// now is the time source for the reset cutoff; tests inject a fixed clock.
+	now func() time.Time
 }
 
 // newCodexProvider builds the adapter through the check's full socket
@@ -80,7 +82,7 @@ func newCodexProvider(cfg CheckConfig, _ *http.Client, _ TokenFunc) (*codexProvi
 	if err != nil {
 		return nil, err
 	}
-	return &codexProvider{cfg: cfg, socketPath: socketPath}, nil
+	return &codexProvider{cfg: cfg, socketPath: socketPath, now: time.Now}, nil
 }
 
 // codexResponse is one JSON-RPC frame from the app-server: a result or an
@@ -189,7 +191,7 @@ func (p *codexProvider) Remaining(ctx context.Context) (float64, error) {
 	if len(limits.Result) == 0 {
 		return 0, fmt.Errorf("%w: the rate-limits response carries no result", ErrInvalid)
 	}
-	return codexRemaining(limits.Result, p.cfg.AccountID)
+	return codexRemaining(limits.Result, p.cfg.AccountID, p.now())
 }
 
 // codexExchange runs the handshake and the rate-limits read over one open
@@ -298,7 +300,7 @@ func codexReadResponse(ctx context.Context, conn *websocket.Conn, id int64) (cod
 // the minimum remaining percentage across the plan bucket's quota windows and
 // its individual spend cap. An unusable response fails closed; a confirmed
 // exhaustion reports no remaining allowance.
-func codexRemaining(raw json.RawMessage, expectedAccountID string) (float64, error) {
+func codexRemaining(raw json.RawMessage, expectedAccountID string, now time.Time) (float64, error) {
 	var limits codexRateLimits
 	if err := json.Unmarshal(raw, &limits); err != nil {
 		return 0, fmt.Errorf("%w: decode rate limits: %w", ErrInvalid, err)
@@ -353,7 +355,7 @@ func codexRemaining(raw json.RawMessage, expectedAccountID string) (float64, err
 		}
 		remaining = math.Min(remaining, capPercent)
 	}
-	cutoff := float64(time.Now().Add(-codexStaleTolerance).Unix())
+	cutoff := float64(now.Add(-codexStaleTolerance).Unix())
 	if individual := bucket.IndividualLimit; individual != nil && individual.ResetsAt != nil && *individual.ResetsAt < cutoff {
 		return 0, fmt.Errorf("%w: the spend cap already reset and carries no current capacity", ErrStaleObservation)
 	}

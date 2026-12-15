@@ -726,6 +726,55 @@ func TestCodexWindowResetInsideTolerance(t *testing.T) {
 	}
 }
 
+// TestCodexStaleToleranceBoundary pins the one-minute tolerance exactly, on an
+// injected clock: a reset up to a minute ago is current capacity, and a reset
+// beyond it is stale, for both the quota window and the spend cap.
+func TestCodexStaleToleranceBoundary(t *testing.T) {
+	fixed := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		ago     time.Duration
+		stale   bool
+		capital bool
+	}{
+		{name: "window 59s ago", ago: 59 * time.Second},
+		{name: "window exactly a minute ago", ago: time.Minute},
+		{name: "window a minute and a second ago", ago: time.Minute + time.Second, stale: true},
+		{name: "cap 59s ago", ago: 59 * time.Second, capital: true},
+		{name: "cap exactly a minute ago", ago: time.Minute, capital: true},
+		{name: "cap a minute and a second ago", ago: time.Minute + time.Second, stale: true, capital: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resets := fixed.Add(-tc.ago).Unix()
+			bucket := `"planType":"plus","primary":{"usedPercent":10,"resetsAt":%d},"secondary":null`
+			if tc.capital {
+				bucket = `"planType":"plus","primary":{"usedPercent":10},"secondary":null,"individualLimit":{"limit":"1000","remainingPercent":50,"resetsAt":%d}`
+			}
+			fake := newCodexFake(t, codexFrame(fmt.Sprintf(bucket, resets)))
+			p := newCodexTestProvider(t, fake, staticToken("tok"))
+			p.now = func() time.Time { return fixed }
+			got, err := p.Remaining(context.Background())
+			if tc.stale {
+				if !errors.Is(err, ErrStaleObservation) {
+					t.Fatalf("Remaining error = %v, want ErrStaleObservation", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Remaining: %v", err)
+			}
+			want := 90.0
+			if tc.capital {
+				want = 50
+			}
+			if got != want {
+				t.Fatalf("Remaining = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestCodexRPCErrorIsProviderError(t *testing.T) {
 	fake := newCodexFake(t, `{"id":2,"error":{"code":-32000,"message":"chatgpt authentication required"}}`)
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
