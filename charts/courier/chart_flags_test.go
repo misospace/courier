@@ -191,7 +191,6 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 	// which model each watched flag follows.
 	managerWatch := []string{
 		"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key",
-		"litellm-proxy-selector", "litellm-operator-namespace",
 		"executor-image", "opencode-agent", "github-mcp-url", "context7-mcp-url", "metrics-mcp-url",
 		"dispatch-base-url", "dispatch-agent-name", "dispatch-queue-lane", "dispatch-lane", "dispatch-lane-binding",
 		"dispatch-rebase-executor", "dispatch-rebase-capable", "dispatch-rebase-lane", "dispatch-poll-interval", "dispatch-http-timeout",
