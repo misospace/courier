@@ -556,9 +556,10 @@ func TestChartRendersEvidenceIntake(t *testing.T) {
 
 // TestChartRendersNoLiteLLMDiscovery pins the removal of the LiteLLM operator
 // discovery integration (#959): no chart configuration renders a --litellm
-// flag or the discovery RBAC, leftover litellm.* values are inert, and the
-// ordinary secure deployment path still renders its deployment-supplied
-// model-gateway flags.
+// flag or the discovery RBAC, leftover litellm.* values are inert, a raw
+// discovery arg fails the render through the parser-exit guard instead of
+// reaching a manager that exits at startup, and the ordinary secure
+// deployment path still renders its deployment-supplied model-gateway flags.
 func TestChartRendersNoLiteLLMDiscovery(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -590,6 +591,17 @@ func TestChartRendersNoLiteLLMDiscovery(t *testing.T) {
 		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
 		"--set", "litellm.proxySelector=app=litellm",
 	))
+
+	// A raw discovery arg fails the render through the parser-exit guard:
+	// the manager no longer defines the flag, so an upgrade carrying it must
+	// fail at render time instead of booting a manager that exits at
+	// startup.
+	rawArg, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--litellm-operator-namespace=llm-a",
+	)
+	if err == nil || !strings.Contains(rawArg, "the manager exits at startup") {
+		t.Fatalf("chart output with a raw litellm arg render error = %v, want the parser-exit guard:\n%s", err, rawArg)
+	}
 
 	// The ordinary secure deployment path still renders: the deployment's
 	// model-gateway endpoint and key ride the manager args.
