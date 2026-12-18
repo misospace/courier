@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/misospace/courier/internal/httpserve"
 	"github.com/misospace/courier/internal/sourceoffer"
 )
 
@@ -162,8 +163,8 @@ func NewAdmissionServer(config AdmissionServerConfig) (*AdmissionServer, error) 
 func (s *AdmissionServer) NeedLeaderElection() bool { return false }
 
 // Start binds the listener and serves the admission API until the context
-// is done, then shuts down gracefully. The shape mirrors the evidence
-// intake's Start. The bind address is never empty (the constructor
+// is done, then shuts down gracefully through the shared
+// httpserve.ServeUntil. The bind address is never empty (the constructor
 // requires it), so there is no disabled mode to short-circuit.
 func (s *AdmissionServer) Start(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.bind)
@@ -186,23 +187,7 @@ func (s *AdmissionServer) Start(ctx context.Context) error {
 		IdleTimeout:       120 * time.Second,
 		Handler:           s.Handler(),
 	}
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ln) }()
-
-	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-		_ = ln.Close()
-		return nil
-	case err := <-errCh:
-		_ = ln.Close()
-		if err == http.ErrServerClosed {
-			return nil
-		}
-		return err
-	}
+	return httpserve.ServeUntil(ctx, srv, ln)
 }
 
 // Handler returns the server's HTTP handler: the single entry point for
