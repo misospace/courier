@@ -750,6 +750,154 @@ func TestChartTwoTokenServiceArgsWinOverValues(t *testing.T) {
 	}
 }
 
+// managerContainerArgs returns the manager Deployment's main container args:
+// the final argv cmd/main.go parses.
+func managerContainerArgs(t *testing.T, rendered string) []string {
+	t.Helper()
+	doc := findDocument(t, rendered, "kind: Deployment", "name: courier")
+	var deployment struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers []struct {
+						Name string   `json:"name"`
+						Args []string `json:"args"`
+					} `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
+		t.Fatalf("unmarshal manager Deployment: %v", err)
+	}
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name == "main" {
+			return container.Args
+		}
+	}
+	t.Fatal("manager Deployment has no main container")
+	return nil
+}
+
+// parseGoFlagArgs resolves args the way cmd/main.go's flag.Parse does:
+// parsing ends at the first positional argument or --, --flag=value and a
+// bare --flag value take the value, a bare boolean flag takes none, and the
+// last occurrence wins. The second result reports whether parsing reached
+// the end of the list.
+func parseGoFlagArgs(t *testing.T, args []string, bools map[string]bool) (map[string]string, bool) {
+	t.Helper()
+	resolved := map[string]string{}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if len(arg) < 2 || arg[0] != '-' {
+			return resolved, false
+		}
+		minuses := 1
+		if arg[1] == '-' {
+			minuses = 2
+			if len(arg) == 2 {
+				return resolved, false
+			}
+		}
+		name := arg[minuses:]
+		if name[0] == '-' || name[0] == '=' {
+			return resolved, false
+		}
+		value := ""
+		inline := false
+		if eq := strings.Index(name, "="); eq >= 0 {
+			value, name, inline = name[eq+1:], name[:eq], true
+		}
+		if name == "h" || name == "help" {
+			return resolved, false
+		}
+		if !inline {
+			if bools[name] {
+				resolved[name] = "true"
+				continue
+			}
+			if i+1 >= len(args) {
+				t.Fatalf("arg %q ends the list without the value the manager's parser would consume", arg)
+			}
+			i++
+			value = args[i]
+		}
+		resolved[name] = value
+	}
+	return resolved, true
+}
+
+// TestChartManagerRawArgParseBoundary covers the render-time guard on parse
+// boundaries in the manager's raw args: a values-enabled listener family the
+// chart still has to inject cannot reach a manager whose args stop at a
+// positional argument or --, so the render fails instead of shipping a manager
+// that never starts the configured listeners. A bare value-taking flag consumes
+// its next argument whatever it looks like, so a split value is not a boundary.
+func TestChartManagerRawArgParseBoundary(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// The #970 shape: a raw listener flag written behind a positional argument
+	// is one the manager never parses, and the values-derived flags the chart
+	// appends ride behind the same boundary.
+	for _, boundary := range []string{"positional", "--", "-"} {
+		out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+			"--set", "contributeAPI.enabled=true",
+			"--set", "contributeAPI.keySecret=admission-key",
+			"--set", "contributeAPI.readKeySecret=read-key",
+			"--set-string", "controllers.main.containers.main.args[0]="+boundary,
+			"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:9",
+		)
+		if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+			t.Fatalf("manager raw args with boundary %q render error = %v, want the boundary guard:\n%s", boundary, err, out)
+		}
+	}
+
+	// The boundary fails the render wherever it sits: flags parsed before it
+	// do not make the flags appended after it reachable.
+	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "evidence.enabled=true",
+		"--set", "evidence.keySecret=evidence-key",
+		"--set-string", "controllers.main.containers.main.args[0]=--leader-elect",
+		"--set-string", "controllers.main.containers.main.args[1]=positional",
+	)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("manager boundary after a parsed flag render error = %v, want the boundary guard:\n%s", err, out)
+	}
+
+	// A split value is not a boundary: --evidence-intake-bind consumes :9091
+	// whatever it looks like, the manager parses the whole list, and the
+	// values-derived flags appended after it land in the parsed region.
+	rendered := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "evidence.enabled=true",
+		"--set", "evidence.keySecret=evidence-key",
+		"--set-string", "controllers.main.containers.main.args={--evidence-intake-bind,:9091}",
+	)
+	args := managerContainerArgs(t, rendered)
+	resolved, reachedEnd := parseGoFlagArgs(t, args, map[string]bool{
+		"dispatch-enabled": true, "dispatch-pr-fix-exclusions": true,
+		"label-source-enabled": true, "leader-elect": true,
+		"rebase-model-assist": true, "secure-mode": true, "zap-devel": true,
+	})
+	if !reachedEnd {
+		t.Fatalf("manager args did not parse to the end of the list, want every flag parsed:\n%v", args)
+	}
+	if got := resolved["evidence-intake-bind"]; got != ":9091" {
+		t.Fatalf("parsed --evidence-intake-bind = %q, want the raw two-token value %q:\n%v", got, ":9091", args)
+	}
+	if got := resolved["evidence-intake-key-secret"]; got != "evidence-key" {
+		t.Fatalf("parsed --evidence-intake-key-secret = %q, want the values-derived %q:\n%v", got, "evidence-key", args)
+	}
+	if got := resolved["evidence-intake-service"]; got != "http://courier-evidence.default.svc" {
+		t.Fatalf("parsed --evidence-intake-service = %q, want the values-derived %q:\n%v", got, "http://courier-evidence.default.svc", args)
+	}
+}
+
 // TestChartRendersContributeAPIStatusReads checks the #819 read token:
 // the manager flag is rendered only when contributeAPI.readKeySecret is
 // set, and never on its own — reads ride the admission listener.
@@ -5202,7 +5350,8 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	// A registered boolean flag never consumes a separate value, so the
 	// boundary written right after --leader-elect is still Go's first
 	// non-flag argument: the values-injected read surface written behind it
-	// is one the manager never parses, and the render must fail.
+	// is one the manager never parses, and the render must fail — the
+	// boundary guard owns the case, the boundary being the root cause.
 	for _, boundaryArg := range []string{"--", "positional"} {
 		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 			"--set", "contributeAPI.enabled=true",
@@ -5213,8 +5362,8 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 			"--set-string", "controllers.main.containers.main.args[0]=--leader-elect",
 			"--set-string", "controllers.main.containers.main.args[1]="+boundaryArg,
 		)...)
-		if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
-			t.Fatalf("bool manager flag followed by boundary %q render error = %v, want the read-surface guard:\n%s", boundaryArg, err, out)
+		if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+			t.Fatalf("bool manager flag followed by boundary %q render error = %v, want the boundary guard:\n%s", boundaryArg, err, out)
 		}
 	}
 
