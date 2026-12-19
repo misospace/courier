@@ -496,9 +496,12 @@ on the run branch; the declaration never substitutes for that check (#169):
      result with the bounded evidence, which the source settles through its already-addressed path
       without a push claim. The trusted reviewer policy is deployment configuration: it names
       verified forge login identities per repository, never infers trust from review text, accepts
-      no unlisted bot, and never accepts self-approval — a trusted reviewer that is the pull
+      no unlisted bot, and never accepts self-approval on approvals the forge does not attribute
+      to a repository relationship: on the trusted path, a trusted reviewer that is the pull
       request's forge-reported author does not settle, and an author the forge does not report
-      cannot be ruled out and also fails closed. Trust is additive: it only adds identities that
+      cannot be ruled out and also fails closed. An approval the forge attributes to a repository
+      relationship keeps the unchanged human path, which settles even when the reviewer is the
+      author. Trust is additive: it only adds identities that
       may stand in for review authority, under the same head-correlation and newer-feedback fences,
       it never retires another reviewer's changes request, resolves a thread, or authorizes a merge,
       and repositories the policy does not name keep the human-only default. A pending already-addressed report is never republished against stored
@@ -513,8 +516,8 @@ on the run branch; the declaration never substitutes for that check (#169):
       a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
       comment-only, decisionless, bot-only approval outside the trust policy, an approval on a stale commit, an approval the
       forge does not attribute to a repository relationship, an approval from a reviewer the repository's trust policy does not
-      list, an approval by a trusted reviewer that is the pull request's own author, an approval whose independence cannot be
-      verified because the forge reported no author, or feedback
+      list, an approval on the trusted path by a reviewer that is the pull request's own author, an approval on the trusted path
+      whose independence cannot be verified because the forge reported no author, or feedback
       newer than the last head approval — and a read that could not be
       taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
       source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
@@ -3867,9 +3870,9 @@ legitimate cluster-wide Node List per launch pass.
     submitted against the observed head, no reviewer holding a changes-requested decision,
     no review or comment newer than that approval, and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
-    and bounded evidence. A trusted approval must be independent of the change: a trusted
-    reviewer that is the pull request's forge-reported author is self-approval, and an author
-    the forge does not report cannot be ruled out, so both fail closed. That result rides the settling phase alone: a run parked or failed for
+    and bounded evidence. An approval on the trusted path must be independent of the change: a
+    trusted reviewer that is the pull request's forge-reported author is self-approval, and an
+    author the forge does not report cannot be ruled out, so both fail closed. That result rides the settling phase alone: a run parked or failed for
     another reason keeps its own result even when it carries a pending already-addressed intent.
     A pending already-addressed report is never republished against stored
     evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
@@ -3885,7 +3888,7 @@ legitimate cluster-wide Node List per launch pass.
     commit does not certify the observed head, an approval without a repository attribution
     does not stand in for human review authority unless the deployment's trusted reviewer
     policy lists that reviewer for the repository, an approval by a trusted reviewer that is
-    the pull request's own author never stands in for it, and no bare declaration settles the attempt. A
+    the pull request's own author never stands in for it on the trusted path, and no bare declaration settles the attempt. A
   retained pre-migration AwaitingReview no-change report without an
   evidence-verified settlement also fails closed to `waiting-external` on
   replay, without claiming a push or bypassing the head guard; the

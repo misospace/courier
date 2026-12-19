@@ -298,7 +298,7 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 // trusted reviewer policy (#1117) to the forge-reported review and pull
 // request identities: a listed reviewer's head-correlated approval may settle
 // where a human-association approval would, but an approval by the pull
-// request's own author never does. Every listing must be complete and the head
+// request's own author never settles through the policy. Every listing must be complete and the head
 // current to decide: a listing that hit its page cap, or a pull request head
 // that no longer equals the observed head, is an error, so the caller fails
 // closed rather than certifying stale or partial evidence. Any other error —

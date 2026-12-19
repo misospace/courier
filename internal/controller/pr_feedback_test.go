@@ -406,11 +406,11 @@ func TestClassifyPRFeedbackBodiesNeverDecide(t *testing.T) {
 
 // The opt-in trusted reviewer policy (#1117): a reviewer the deployment lists
 // for the repository may settle a declared no-change reading with a
-// head-correlated approval, under the same fences as human review authority —
-// head correlation, newer feedback, and independence from the pull request's
-// author — and never beyond the repository it is listed under. A trusted
-// approval is evidence the reviewer can offer for its own superseded feedback;
-// it never clears an independent objection, and it never authorizes a push, a
+// head-correlated approval — under the head-correlation and newer-feedback
+// fences human review authority already carries, plus the trusted path's own
+// independence guard — and never beyond the repository it is listed under. A
+// trusted approval is evidence the reviewer can offer for its own superseded
+// feedback; it never clears an independent objection, and it never authorizes a push, a
 // thread resolution, or a merge.
 func TestClassifyPRFeedbackTrustedReviewers(t *testing.T) {
 	const (
@@ -484,6 +484,17 @@ func TestClassifyPRFeedbackTrustedReviewers(t *testing.T) {
 			headSHA:        testHead,
 			want:           PRFeedbackUnknown,
 			wantEvidenceIn: "approval from the pull request's own author",
+		},
+		{
+			// The guard fences the trusted path only: human attribution
+			// settles via the unchanged human path even as the author.
+			name:           "a listed reviewer with a human association settles as the author",
+			policySpecs:    []string{repo + "=" + "octocat"},
+			trustAuthor:    "octocat",
+			reviews:        []forge.Review{{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: testHead, AuthorAssociation: "OWNER"}},
+			headSHA:        testHead,
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
 		},
 		{
 			name:           "an unreported pull request author cannot be ruled out as self-approval",

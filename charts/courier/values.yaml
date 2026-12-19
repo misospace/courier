@@ -739,11 +739,11 @@ controllers:
         #                               shaped owner/repo=login: a forge
         #                               identity whose current-head approvals
         #                               may settle a declared no-change fix-pr
-        #                               attempt for exactly that repository. A
-        #                               trusted reviewer never approves its own
-        #                               pull request, and the human-association
-        #                               default is unchanged for repositories
-        #                               the policy does not name. Repeat the
+        #                               attempt for exactly that repository. The
+        #                               policy never accepts a trusted reviewer's
+        #                               approval of its own pull request, and the
+        #                               human-association default is unchanged
+        #                               for repositories the policy does not name. Repeat the
         #                               flag once per reviewer; empty disables
         #                               the policy.
         args:
