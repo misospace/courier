@@ -200,6 +200,8 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 		"evidence-intake-key-secret", "evidence-intake-bind", "evidence-intake-service",
 		"readapi-token-secret", "readapi-bind",
 		"operator-api-token-secret", "operator-api-bind",
+		"bootstrap-lane-profiles-file", "cron-schedules-file", "skill-bundles-file", "external-capacity-checks-file",
+		"done-retention", "failed-retention", "needs-human-retention", "terminal-audit-keep", "leader-election-id",
 	}
 	consoleWatch := []string{"auth-mode", "backend-url", "bind", "contribute-status-token-file", "contribute-status-url", "cookie-secure", "forge-base-url", "operator-tokens-file", "readapi-token-file", "session-key-file", "trusted-header"}
 	for _, name := range managerWatch {
