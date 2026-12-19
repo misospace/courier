@@ -18,18 +18,21 @@ that are still being distributed. One run:
   3. merges the documents into the per-digest inventory
      courier-image-inventory-<version>.json, pinning the snapshot.debian.org
      mapping to the release creation day so re-runs are deterministic;
-  4. attaches the inventory to the release; an existing asset whose
-     regenerated content differs is preserved and fails the run unless
-     --replace-assets is given, so a moved historical tag cannot
-     silently overwrite published evidence;
-  5. when config/third-party-source-manifest.json exists in the released
+  4. when config/third-party-source-manifest.json exists in the released
      revision's checkout, requires the manifest's release key to name the
      requested release tag, then builds courier-third-party-source-<version>.tar.gz
-     with hack/package-third-party-source.py and attaches it the same way;
-     without a manifest the archive is not required, because the redistribution
-     contract records the archive exceptions (docs/licensing.md);
+     with hack/package-third-party-source.py; without a manifest the archive
+     is not required, because the redistribution contract records the archive
+     exceptions (docs/licensing.md);
+  5. attaches both assets to the release, inventory first; an existing asset
+     whose regenerated content differs is preserved and fails the run unless
+     --replace-assets is given, so a moved historical tag cannot silently
+     overwrite published evidence;
   6. runs hack/verify-release-assets.py against the live release and
      propagates its result.
+
+Both assets are built before the first attach, so a build failure cannot
+leave a partial asset set on the release.
 
 --repo-dir names the trusted checkout that carries the hack tools.
 --released-dir names the released revision's checkout, which carries the
@@ -322,9 +325,7 @@ def main(argv, runner=default_runner):
         created_work = args.work_dir is None
         try:
             inventory_path = build_inventory(runner, repo_dir, released_dir, images, version, snapshot, work)
-            action = sync_asset(runner, args.release, args.repo, inventory_name, inventory_path, asset_sizes, inventories_equal, args.replace_assets)
-            print(f"{inventory_name}: {action}")
-
+            archive_path = None
             if os.path.isfile(manifest_path):
                 archive_path = os.path.join(work, archive_name)
                 assembler = os.path.join(repo_dir, "hack", "package-third-party-source.py")
@@ -334,6 +335,10 @@ def main(argv, runner=default_runner):
                     archive_name,
                     "fix the reported manifest or download problem and re-run",
                 )
+            action = sync_asset(runner, args.release, args.repo, inventory_name, inventory_path, asset_sizes, inventories_equal, args.replace_assets)
+            print(f"{inventory_name}: {action}")
+
+            if archive_path is not None:
                 action = sync_asset(runner, args.release, args.repo, archive_name, archive_path, asset_sizes, files_equal, args.replace_assets)
                 print(f"{archive_name}: {action}")
             else:

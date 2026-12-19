@@ -51,7 +51,7 @@ class CommandResult:
 class FakeRunner:
     """Records commands; answers docker/gh/python tool calls from fixtures."""
 
-    def __init__(self, release=None, existing_assets=None, merge_rc=0, merge_stderr="", verify_rc=0, verify_stderr="", repo_digests=None, inspect_outputs=None):
+    def __init__(self, release=None, existing_assets=None, merge_rc=0, merge_stderr="", verify_rc=0, verify_stderr="", repo_digests=None, inspect_outputs=None, assembler_rc=0, assembler_stderr=""):
         self.commands = []
         self.uploads = []
         self.release = release or {
@@ -66,6 +66,8 @@ class FakeRunner:
         self.verify_stderr = verify_stderr
         self.repo_digests = repo_digests or {}
         self.inspect_outputs = inspect_outputs or {}
+        self.assembler_rc = assembler_rc
+        self.assembler_stderr = assembler_stderr
 
     def __call__(self, command):
         self.commands.append(list(command))
@@ -121,6 +123,8 @@ class FakeRunner:
                     json.dump({"schema": "courier-image-inventory-set/v1", "generated_at": "2026-12-15T06:00:00Z", "images": [], "audit": {"passed": True}}, handle)
                 return CommandResult()
             if script == "package-third-party-source.py":
+                if self.assembler_rc != 0:
+                    return CommandResult(returncode=self.assembler_rc, stderr=self.assembler_stderr)
                 out = command[-1]
                 with open(out, "wb") as handle:
                     handle.write(b"fixture-archive")
@@ -322,6 +326,14 @@ class PublishFlowTests(unittest.TestCase):
         runner = FakeRunner()
         self.assertEqual(self.run_publish(runner), 0)
         self.assertEqual(runner.script_calls("package-third-party-source.py"), [])
+
+    def test_archive_build_failure_uploads_nothing(self):
+        self.write_manifest(self.repo_dir, "v0.1.31")
+        runner = FakeRunner(assembler_rc=1, assembler_stderr="error: pinned download failed")
+        self.assertEqual(self.run_publish(runner), 1)
+        self.assertEqual(len(runner.script_calls("package-third-party-source.py")), 1)
+        self.assertEqual(runner.uploads, [])
+        self.assertEqual(runner.script_calls("verify-release-assets.py"), [])
 
     def test_merge_reads_the_pins_from_the_released_revision(self):
         released = self.make_released_dir()
