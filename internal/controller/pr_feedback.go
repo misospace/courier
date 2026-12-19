@@ -287,7 +287,7 @@ func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, revi
 		// answered round. Any approval attempt, an unreported author, or a
 		// shape the forge cannot establish keeps the unknown verdict.
 		if selfApproval == 0 && otherCommit == 0 && unreportedAuthor == 0 && unattributed == 0 &&
-			answeredQuestions(reviews, issueComments, reviewComments, trust.Author) {
+			answeredQuestions(reviews, issueComments, reviewComments, trust.Author, headSHA) {
 			return PRFeedbackAnsweredQuestions, prFeedbackEvidenceAnsweredText(headSHA, total, comments)
 		}
 		reason := "no review decision"
@@ -324,27 +324,32 @@ func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, revi
 }
 
 // answeredQuestions reports whether the listing carries the #1118 shape: a
-// reviewer left questions as comment-only feedback — a COMMENTED review — and
-// the pull request's forge-reported author then published at least one
-// comment after the latest such review. The shape decides from structured
-// fields only: review state, forge-reported authorship, and comment creation
-// times.
+// reviewer left questions as comment-only feedback — a COMMENTED review
+// correlated to the observed head — and the pull request's forge-reported
+// author then published at least one comment after the latest such review. The
+// shape decides from structured fields only: review state, forge-reported
+// authorship, the review's reported commit, and comment creation times.
 //
 // Fail-closed boundaries: an unreported pull request author cannot attribute
 // the answers; the latest question review authored by the pull request's
 // author is a degenerate self-round, not a handed-back question; a COMMENTED
 // review the forge does not time cannot be ordered against the rest of the
-// listing; an answer must be created after the question, so editing an older
-// comment never passes it off as a later answer; and a Courier notice comment
-// posted under the author's identity is the operator's own write, never an
-// answer — its first-line marker is the only body text consulted here, and it
-// only ever deducts a comment from consideration.
-func answeredQuestions(reviews []forge.Review, issueComments, reviewComments []forge.Comment, author string) bool {
+// listing; a COMMENTED review the forge reports against a commit other than the
+// observed head proves nothing about this head — the same head correlation an
+// approval must satisfy before it settles — so questions left against an older
+// head do not hand a follow-up back on the current one; an answer must be
+// created after the question, so editing an older comment never passes it off
+// as a later answer; and a Courier notice comment posted under the author's
+// identity is the operator's own write, never an answer — its first-line marker
+// is the only body text consulted here, and it only ever deducts a comment from
+// consideration.
+func answeredQuestions(reviews []forge.Review, issueComments, reviewComments []forge.Comment, author, headSHA string) bool {
 	author = strings.TrimSpace(author)
-	if author == "" {
+	headSHA = strings.TrimSpace(headSHA)
+	if author == "" || headSHA == "" {
 		return false
 	}
-	latestQuestion, latestQuestionAuthor := "", ""
+	latestQuestion, latestQuestionAuthor, latestQuestionCommit := "", "", ""
 	for _, review := range reviews {
 		if strings.ToLower(strings.TrimSpace(review.State)) != "commented" {
 			continue
@@ -356,12 +361,16 @@ func answeredQuestions(reviews []forge.Review, issueComments, reviewComments []f
 		if at > latestQuestion {
 			latestQuestion = at
 			latestQuestionAuthor = strings.TrimSpace(review.Author)
+			latestQuestionCommit = strings.TrimSpace(review.Commit)
 		}
 	}
 	if latestQuestion == "" {
 		return false
 	}
 	if strings.EqualFold(latestQuestionAuthor, author) {
+		return false
+	}
+	if !strings.EqualFold(latestQuestionCommit, headSHA) {
 		return false
 	}
 	for _, set := range [][]forge.Comment{issueComments, reviewComments} {
