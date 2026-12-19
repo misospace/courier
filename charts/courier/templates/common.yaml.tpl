@@ -346,10 +346,9 @@
   CRD-ordering race stays structurally closed. */}}
 {{- $laneProfiles := .Values.laneProfiles | default (dict) }}
 {{- if $laneProfiles }}
-{{- $hasBootstrapLaneFile := false }}
-{{- range $arg := $args }}
-{{- if or (eq $arg "--bootstrap-lane-profiles-file") (hasPrefix "--bootstrap-lane-profiles-file=" $arg) }}{{- $hasBootstrapLaneFile = true }}{{- end }}
-{{- end }}
+{{- $bootstrapLaneFileScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "bootstrap-lane-profiles-file") "out" $bootstrapLaneFileScan) }}
+{{- $hasBootstrapLaneFile := hasKey $bootstrapLaneFileScan "bootstrap-lane-profiles-file.seen" }}
 {{- if not $hasBootstrapLaneFile }}
 {{- $profiles := list }}
 {{- range $name, $spec := $laneProfiles }}
@@ -391,10 +390,9 @@
   --cron-schedules-file arg takes precedence. */}}
 {{- $cronSchedules := dig "cron" "schedules" (dict) .Values }}
 {{- if $cronSchedules }}
-{{- $hasCronFile := false }}
-{{- range $arg := $args }}
-{{- if or (eq $arg "--cron-schedules-file") (hasPrefix "--cron-schedules-file=" $arg) }}{{- $hasCronFile = true }}{{- end }}
-{{- end }}
+{{- $cronFileScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "cron-schedules-file") "out" $cronFileScan) }}
+{{- $hasCronFile := hasKey $cronFileScan "cron-schedules-file.seen" }}
 {{- if not $hasCronFile }}
 {{- $entries := list }}
 {{- range $name, $spec := $cronSchedules }}
@@ -455,10 +453,9 @@
   not contain symlinks. */}}
 {{- $skillBundles := .Values.skillBundles | default (dict) }}
 {{- if $skillBundles }}
-{{- $hasSkillBundlesFile := false }}
-{{- range $arg := $args }}
-{{- if or (eq $arg "--skill-bundles-file") (hasPrefix "--skill-bundles-file=" $arg) }}{{- $hasSkillBundlesFile = true }}{{- end }}
-{{- end }}
+{{- $skillBundlesFileScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "skill-bundles-file") "out" $skillBundlesFileScan) }}
+{{- $hasSkillBundlesFile := hasKey $skillBundlesFileScan "skill-bundles-file.seen" }}
 {{- if not $hasSkillBundlesFile }}
 {{- $bundles := list }}
 {{- range $name, $spec := $skillBundles }}
@@ -496,10 +493,9 @@
 {{- end }}
 {{- $externalCapacity := .Values.externalCapacity | default (dict) }}
 {{- if $externalCapacity.enabled }}
-{{- $hasExternalCapacityFile := false }}
-{{- range $arg := $args }}
-{{- if or (eq $arg "--external-capacity-checks-file") (hasPrefix "--external-capacity-checks-file=" $arg) }}{{- $hasExternalCapacityFile = true }}{{- end }}
-{{- end }}
+{{- $externalCapacityFileScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "external-capacity-checks-file") "out" $externalCapacityFileScan) }}
+{{- $hasExternalCapacityFile := hasKey $externalCapacityFileScan "external-capacity-checks-file.seen" }}
 {{- if not $hasExternalCapacityFile }}
 {{- $checks := $externalCapacity.checks | default (list) }}
 {{- if not $checks }}
@@ -1018,16 +1014,12 @@ Secure-cookie setting without reading defaults. */}}
 {{- end }}
 {{- $retention := .Values.retention }}
 {{- if $retention }}
-{{- $hasDoneRetention := false }}
-{{- $hasFailedRetention := false }}
-{{- $hasNeedsHumanRetention := false }}
-{{- $hasAuditKeep := false }}
-{{- range $arg := $args }}
-{{- if hasPrefix "--done-retention=" $arg }}{{- $hasDoneRetention = true }}{{- end }}
-{{- if hasPrefix "--failed-retention=" $arg }}{{- $hasFailedRetention = true }}{{- end }}
-{{- if hasPrefix "--needs-human-retention=" $arg }}{{- $hasNeedsHumanRetention = true }}{{- end }}
-{{- if hasPrefix "--terminal-audit-keep=" $arg }}{{- $hasAuditKeep = true }}{{- end }}
-{{- end }}
+{{- $retentionScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "done-retention" "failed-retention" "needs-human-retention" "terminal-audit-keep") "out" $retentionScan) }}
+{{- $hasDoneRetention := hasKey $retentionScan "done-retention.seen" }}
+{{- $hasFailedRetention := hasKey $retentionScan "failed-retention.seen" }}
+{{- $hasNeedsHumanRetention := hasKey $retentionScan "needs-human-retention.seen" }}
+{{- $hasAuditKeep := hasKey $retentionScan "terminal-audit-keep.seen" }}
 {{- if and $retention.done (not $hasDoneRetention) }}{{- $args = append $args (printf "--done-retention=%s" $retention.done) }}{{- end }}
 {{- if and $retention.failed (not $hasFailedRetention) }}{{- $args = append $args (printf "--failed-retention=%s" $retention.failed) }}{{- end }}
 {{- if and $retention.needsHuman (not $hasNeedsHumanRetention) }}{{- $args = append $args (printf "--needs-human-retention=%s" $retention.needsHuman) }}{{- end }}
@@ -1035,12 +1027,13 @@ Secure-cookie setting without reading defaults. */}}
 {{- end }}
 {{- $ownership := .Values.ownership | default (dict) }}
 {{- $valueOwned := $ownership.namespaces | default (list) }}
-{{- $hasLeaderElectionID := false }}
+{{- $leaderElectionIDScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "leader-election-id") "out" $leaderElectionIDScan) }}
+{{- $hasLeaderElectionID := hasKey $leaderElectionIDScan "leader-election-id.seen" }}
 {{- $explicitOwned := list }}
 {{- $hasExplicitOwned := false }}
 {{- $argCount := len $args }}
 {{- range $i, $arg := $args }}
-{{- if hasPrefix "--leader-election-id=" $arg }}{{- $hasLeaderElectionID = true }}{{- end }}
 {{- if hasPrefix "--owned-namespace=" $arg }}
 {{- $hasExplicitOwned = true }}
 {{- $explicitOwned = append $explicitOwned (trimPrefix "--owned-namespace=" $arg) }}
