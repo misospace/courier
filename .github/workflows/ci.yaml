@@ -747,6 +747,10 @@ jobs:
         run: python3 hack/test-go-license-report.py
       - name: Test third-party source assembler
         run: python3 hack/test-package-third-party-source.py
+      - name: Test release asset publisher and verifier
+        run: |
+          python3 hack/test-publish-release-assets.py
+          python3 hack/test-verify-release-assets.py
       - name: Inventory linked Go licenses
         run: |
           GOBIN="$RUNNER_TEMP" go install github.com/google/go-licenses/v2@v2.0.1
