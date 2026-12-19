@@ -73,9 +73,14 @@ func TestNewTrustedReviewerPolicy(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "empty specification is rejected",
-			specs:   []string{"  "},
-			wantErr: true,
+			name:  "empty specification is ignored",
+			specs: []string{"  "},
+			want:  nil,
+		},
+		{
+			name:  "empty specification among valid ones is ignored",
+			specs: []string{"", "acme/widgets=bot-a", "  "},
+			want:  []string{"acme/widgets=bot-a"},
 		},
 		{
 			name:  "surrounding spaces are trimmed",

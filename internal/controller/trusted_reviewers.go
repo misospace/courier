@@ -29,15 +29,16 @@ type TrustedReviewerPolicy struct {
 // --trusted-reviewer specifications, each shaped "owner/repo=login": exactly
 // one repository identity of the form owner/name and exactly one forge login.
 // Specifications are matched case-insensitively; duplicate listings collapse.
-// An empty specification list yields a nil policy — trust disabled, the
-// human-only default. A malformed specification is an error: a trust policy
-// fails closed at startup rather than half-apply.
+// An empty specification carries no reviewer and is ignored; a list of only
+// empty specifications yields a nil policy — trust disabled, the human-only
+// default. A malformed specification is an error: a trust policy fails closed
+// at startup rather than half-apply.
 func NewTrustedReviewerPolicy(specs []string) (*TrustedReviewerPolicy, error) {
 	trimmed := make([]string, 0, len(specs))
 	for _, spec := range specs {
 		spec = strings.TrimSpace(spec)
 		if spec == "" {
-			return nil, fmt.Errorf("trusted reviewer: empty specification")
+			continue
 		}
 		trimmed = append(trimmed, spec)
 	}
