@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/forge"
 	"github.com/misospace/courier/internal/source"
 	"github.com/misospace/courier/internal/status"
 )
@@ -22,7 +24,7 @@ import (
 // and a reading that could not be taken (no resolver or a failed read) alike —
 // so unchanged evidence is never re-offered through the queue's cooldown.
 func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
-	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 2 review(s) observed"
+	const evidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head abc; 2 review(s) observed"
 	tests := []struct {
 		name         string
 		resolver     PRFeedbackResolver
@@ -182,7 +184,7 @@ func TestDeclaredNoChangeReofferOnUnchangedEvidenceParksForOperator(t *testing.T
 // that head's CI, then republishes the same already-addressed report, never a
 // push claim and never an unverified claim.
 func TestDeclaredNoChangeAlreadyAddressedReportRetriesWithSameEvidence(t *testing.T) {
-	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
+	const evidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
 	item := &admissionSource{reportErrors: []error{errors.New("transient report failure")}}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
 	run.Spec.Mode = courierv1alpha1.ModeFixPR
@@ -252,7 +254,7 @@ func TestDeclaredNoChangeAlreadyAddressedReportRetriesWithSameEvidence(t *testin
 // reading parks the run for an operator, and a reading that could not be taken
 // parks as well, never a recoverable re-offer (#1025).
 func TestDeclaredNoChangeAlreadyAddressedRetryReReadsForge(t *testing.T) {
-	const resolvedEvidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
+	const resolvedEvidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
 	tests := []struct {
 		name       string
 		reread     PRFeedbackEvidence
@@ -363,7 +365,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsForge(t *testing.T) {
 // its delayed retry falls back to the claim-time head rather than failing the
 // read outright, so the upgrade never strands an in-flight pending report.
 func TestDeclaredNoChangeAlreadyAddressedRetryFallsBackToClaimHead(t *testing.T) {
-	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head legacy-head; 1 review(s) observed"
+	const evidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head legacy-head; 1 review(s) observed"
 	item := &admissionSource{}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseAwaitingReview)
 	run.Spec.Mode = courierv1alpha1.ModeFixPR
@@ -418,7 +420,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryFallsBackToClaimHead(t *testing.T)
 // pending under the ordinary report-retry cadence; a merged pull request
 // republishes, because the work shipped (#1025).
 func TestDeclaredNoChangeAlreadyAddressedRetryRevalidatesCI(t *testing.T) {
-	const resolvedEvidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
+	const resolvedEvidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
 	pendingChecks := PRObservation{PR: "42", Head: "abc", Checks: []CheckObservation{{Name: "test", State: CheckStatePending}}}
 	tests := []struct {
 		name        string
@@ -542,7 +544,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryRevalidatesCI(t *testing.T) {
 // cannot re-verify the settled head's CI: the claim parks for an operator
 // instead of republishing unverified.
 func TestDeclaredNoChangeAlreadyAddressedRetryWithoutObserverParks(t *testing.T) {
-	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head legacy-head; 1 review(s) observed"
+	const evidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head legacy-head; 1 review(s) observed"
 	item := &admissionSource{}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseAwaitingReview)
 	run.Spec.Mode = courierv1alpha1.ModeFixPR
@@ -585,7 +587,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryWithoutObserverParks(t *testing.T)
 // still carries a pending already-addressed report intent publishes its own
 // blocked result, never a resolution claim.
 func TestAlreadyAddressedResultRidesOnlyTheSettlingPhase(t *testing.T) {
-	const evidence = "forge list-reviews: 1 human approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
+	const evidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head abc; 1 review(s) observed"
 	item := &admissionSource{}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseNeedsHuman)
 	run.Spec.Mode = courierv1alpha1.ModeFixPR
@@ -630,4 +632,152 @@ func (o *switchingWorldObserver) Observe(context.Context, string, HeadRef) (PROb
 		return o.settle, nil
 	}
 	return o.retry, o.retryErr
+}
+
+// The #1117 regression timeline, replayed at settlement: the trusted
+// reviewer's two earlier change requests were dismissed, the reviewer then
+// approved the observed head — its only new finding informational — GitHub's
+// aggregate review decision stayed empty, and nothing is newer than the
+// approval. With the deployment's opt-in trust policy for the repository and
+// stable green CI, the declared no-change attempt settles AwaitingReview with
+// the source's already-addressed result for the verified head; without the
+// policy the human-only default parks the run for an operator, exactly as
+// production did before the policy existed.
+func TestDeclaredNoChangeTrustedReviewerTimeline(t *testing.T) {
+	const (
+		timelineRepo = "misospace/musebridge"
+		timelineHead = "fc3552d514f9470305b7edb0e7eb8fc60a8ea4f4"
+		timelineBot  = "its-saffron[bot]"
+		// timelineAuthor is the pull request's forge-reported author: the
+		// run's own identity, which the trusted reviewer must not be.
+		timelineAuthor = "courier-local-fast[bot]"
+	)
+	reviews := []forge.Review{
+		// The older attempt baseline and the quoted change request, both
+		// later dismissed: GitHub rewrites a dismissed review's state in
+		// place, so the listing reports DISMISSED and the request holds no
+		// decision.
+		{ID: "1", Author: timelineBot, State: "DISMISSED", SubmittedAt: "2026-12-19T01:52:00Z", Commit: "9988776655443322110099887766554433221100", AuthorAssociation: "NONE"},
+		{ID: "2", Author: timelineBot, State: "DISMISSED", SubmittedAt: "2026-12-19T02:38:17Z", Commit: "16f56db691ad7fda08bcf89592040f65f9e38aae", AuthorAssociation: "NONE"},
+		// The same reviewer's APPROVED decision on the observed head,
+		// explaining why the original objection does not apply. The
+		// classifier reads no aggregate decision: the individual review is
+		// the evidence.
+		{ID: "3", Author: timelineBot, State: "APPROVED", SubmittedAt: "2026-12-19T03:44:20Z", Commit: timelineHead, AuthorAssociation: "NONE"},
+	}
+	issueComments := []forge.Comment{
+		// The worker reply disputing the premise before the approval: a
+		// reply alone never establishes resolution, and none is claimed.
+		{ID: "10", Author: timelineAuthor, CreatedAt: "2026-12-19T03:38:57Z"},
+	}
+	reviewComments := []forge.Comment{
+		// The old thread's inline comment and the approval's informational
+		// finding: both stay unresolved threads on GitHub, but the reading
+		// resolves no thread and neither is newer than the approval.
+		{ID: "20", Author: timelineBot, CreatedAt: "2026-12-19T02:40:00Z"},
+		{ID: "21", Author: timelineBot, CreatedAt: "2026-12-19T03:44:20Z"},
+	}
+	trustPolicy, err := NewTrustedReviewerPolicy([]string{timelineRepo + "=" + timelineBot})
+	if err != nil {
+		t.Fatalf("NewTrustedReviewerPolicy: %v", err)
+	}
+	tests := []struct {
+		name       string
+		policy     *TrustedReviewerPolicy
+		wantPhase  courierv1alpha1.Phase
+		wantResult source.Result
+		wantState  source.State
+		wantSettle bool
+	}{
+		{
+			name:       "trust enabled settles the timeline as already-addressed",
+			policy:     trustPolicy,
+			wantPhase:  courierv1alpha1.PhaseAwaitingReview,
+			wantResult: source.ResultAlreadyAddressed,
+			wantState:  source.StateInReview,
+			wantSettle: true,
+		},
+		{
+			name:       "trust disabled parks the timeline for an operator",
+			policy:     nil,
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var settledEvidence string
+			resolver := PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+				if repo != timelineRepo || number != 359 || headSHA != timelineHead {
+					t.Errorf("resolver read %q #%d head %q, want %q #359 head %s", repo, number, headSHA, timelineRepo, timelineHead)
+				}
+				verdict, evidence := ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, PRFeedbackTrust{Policy: tt.policy, Author: timelineAuthor})
+				settledEvidence = evidence
+				return PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
+			})
+			item := &admissionSource{}
+			run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+			run.Spec.Mode = courierv1alpha1.ModeFixPR
+			run.Spec.Repo = timelineRepo
+			run.Status.DeclaredNoChange = true
+			client := phaseClient(t, run)
+			reconciler := &CoderRunReconciler{
+				Client:       client,
+				Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+				StatusWriter: status.KubePatchWriter{Client: client},
+				Observer: fakeWorldObserver{observation: PRObservation{
+					PR:   "359",
+					Head: timelineHead,
+					Checks: []CheckObservation{
+						{Name: "build", State: CheckStatePassed},
+						{Name: "test", State: CheckStatePassed},
+						{Name: "lint", State: CheckStatePassed},
+					},
+				}},
+				PRFeedback: resolver,
+			}
+			if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+				t.Fatalf("first Reconcile() error = %v", err)
+			}
+			if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+				t.Fatalf("second Reconcile() error = %v", err)
+			}
+			var updated courierv1alpha1.CoderRun
+			if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			if updated.Status.Phase != tt.wantPhase {
+				t.Fatalf("phase = %q, want %s", updated.Status.Phase, tt.wantPhase)
+			}
+			if len(item.reports) != 1 {
+				t.Fatalf("reports = %#v, want exactly one", item.reports)
+			}
+			report := item.reports[0]
+			if report.Result != tt.wantResult {
+				t.Fatalf("report result = %q, want %q", report.Result, tt.wantResult)
+			}
+			if report.State != tt.wantState {
+				t.Fatalf("report state = %q, want %q", report.State, tt.wantState)
+			}
+			if report.PR != "359" {
+				t.Fatalf("report PR = %q, want the timeline PR 359", report.PR)
+			}
+			if tt.wantSettle && report.Evidence != settledEvidence {
+				t.Fatalf("report evidence = %q, want the resolver's reading %q", report.Evidence, settledEvidence)
+			}
+			if tt.wantSettle {
+				if !strings.Contains(settledEvidence, "1 approval(s)") || !strings.Contains(settledEvidence, timelineHead) {
+					t.Fatalf("settled evidence = %q, want it to name the approval count and the verified head", settledEvidence)
+				}
+				if updated.Status.NoChangeSettleHeadSHA != timelineHead {
+					t.Fatalf("NoChangeSettleHeadSHA = %q, want the verified head %s", updated.Status.NoChangeSettleHeadSHA, timelineHead)
+				}
+			}
+			cond := apimeta.FindStatusCondition(updated.Status.Conditions, lifecycleReportedCondition)
+			if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != lifecycleReportPublishedReason {
+				t.Fatalf("LifecycleReported = %#v, want True/Published after the successful report", cond)
+			}
+		})
+	}
 }

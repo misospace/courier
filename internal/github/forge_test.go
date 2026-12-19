@@ -299,6 +299,53 @@ func TestProviderForkIdentity(t *testing.T) {
 	}
 }
 
+// TestProviderReadPullRequestAuthor pins that the provider carries the pull
+// request's forge-reported author login across the boundary — the identity a
+// trusted reviewer must be independent of (#1117) — and that a response
+// without a reported user stays detectably empty.
+func TestProviderReadPullRequestAuthor(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "reported author crosses the boundary",
+			body: `{"number":7,"head":{"ref":"work","sha":"abc","repo":{"full_name":"acme/demo"}},"base":{"ref":"main","sha":"base123","repo":{"full_name":"acme/demo"}},"user":{"login":"courier-worker[bot]"}}`,
+			want: "courier-worker[bot]",
+		},
+		{
+			name: "a response without a user stays empty",
+			body: `{"number":7,"head":{"ref":"work","sha":"abc","repo":{"full_name":"acme/demo"}},"base":{"ref":"main","sha":"base123","repo":{"full_name":"acme/demo"}}}`,
+			want: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/repos/acme/demo/pulls/7" {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, "token")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL}, client)
+			got, err := p.ReadPullRequest(context.Background(), forge.PullRequestRef{Repo: "acme/demo", Number: 7})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Author != tt.want {
+				t.Fatalf("Author = %q, want %q", got.Author, tt.want)
+			}
+		})
+	}
+}
+
 // boolPtr is a test helper for expected Mergeable values.
 func boolPtr(b bool) *bool { return &b }
 

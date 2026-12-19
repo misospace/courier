@@ -208,6 +208,13 @@ type PullRequest struct {
 	Draft    bool
 	URL      string
 	Merged   bool
+	// Author is the forge-reported login of the account that opened the
+	// request, when the forge reports one. It is the forge-verified identity
+	// of the change's author, so a consumer that gates review authority on
+	// independence — a trusted reviewer must never approve its own pull
+	// request — reads it here. An empty value means the forge reported no
+	// author and the comparison cannot be established.
+	Author string
 	// Mergeable is the forge's current answer to whether the request's head
 	// can merge into its base ref. Nil means the forge gave no answer — the
 	// computation is still pending, or the provider does not report

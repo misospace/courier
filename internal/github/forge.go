@@ -617,5 +617,6 @@ func toForgePR(pr PullRequest) (forge.PullRequest, error) {
 		Merged:         pr.MergedAt != "",
 		Mergeable:      mergeable,
 		MergeableState: pr.MergeableState,
+		Author:         pr.User.Login,
 	}, nil
 }

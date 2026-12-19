@@ -163,6 +163,7 @@ func main() {
 	var prReviewerIdentity string
 	var runNamespace string
 	var ownedNamespaces stringSliceValue
+	var trustedReviewers stringSliceValue
 	var leaderElectionID string
 	var brokerTokenReviewClusterRole string
 	var harnessImage string
@@ -216,6 +217,7 @@ func main() {
 	flag.StringVar(&prReviewerIdentity, "pr-reviewer-identity", "", "Secure mode: forge login the pull-request reviewer posts its managed comment and review under; when set, a fix-pr launch reads that reviewer's machine-readable remediation handoff for the pinned head and feeds it to the coordinator as structured fix input (#755). Empty disables the read.")
 	flag.StringVar(&runNamespace, "run-namespace", "", "Secure mode: the namespace dedicated to run workloads.")
 	flag.Var(&ownedNamespaces, "owned-namespace", "Repeatable run namespace this deployment owns (#632); a run outside the owned set is a strict no-op. Empty keeps the single-controller default: secure mode owns --run-namespace, legacy mode owns every namespace.")
+	flag.Var(&trustedReviewers, "trusted-reviewer", "Repeatable opt-in trusted reviewer for no-change review settlement (#1117); shaped owner/repo=login, naming a forge identity whose current-head approvals may settle a declared no-change fix-pr attempt for exactly that repository. A trusted reviewer never approves its own pull request, and the human-association default is unchanged for repositories the policy does not name. Empty disables the policy.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Lease name for leader election. Two releases sharing an operator namespace need distinct IDs; separate operator namespaces do not (#632).")
 	flag.StringVar(&brokerTokenReviewClusterRole, "broker-tokenreview-cluster-role", defaultBrokerTokenReviewClusterRole, "Name of the chart-provided ClusterRole granting broker TokenReview creation; a side-by-side release renders a distinct name so the fixed cluster-scoped name never collides (#632).")
 	flag.StringVar(&harnessImage, "harness-image", defaultsHarnessImage, "Secure mode: image carrying courier-control, courier-worker, and courier-broker.")
@@ -319,6 +321,19 @@ func main() {
 		setupLog.Info("deployment ownership boundary configured",
 			"ownedNamespaces", strings.Join(ownedRunNamespaces, ","),
 			"watchedNamespaces", strings.Join(watchedNamespaces, ","))
+	}
+
+	// The trusted reviewer policy (#1117) fails closed at startup on a
+	// malformed specification rather than half-apply; no specification keeps
+	// the human-only default. Its log line carries only repository and login
+	// identities, never a credential.
+	trustedReviewerPolicy, err := controller.NewTrustedReviewerPolicy(trustedReviewers)
+	if err != nil {
+		setupLog.Error(err, "unable to configure the trusted reviewer policy")
+		os.Exit(1)
+	}
+	if trustedReviewerPolicy != nil {
+		setupLog.Info("trusted reviewer policy configured", "reviewers", strings.Join(trustedReviewerPolicy.Specs(), ","))
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
@@ -819,7 +834,9 @@ func main() {
 		setupLog.Error(err, "unable to configure the work-item comment identity")
 		os.Exit(1)
 	}
-	commentObserver, err := githubObserver(startupCtx, mgr.GetAPIReader(), os.Getenv("POD_NAMESPACE"), workItemCommentCredentialSecret, workItemCommentCredentialKey, forgeRegistry)
+	// The work-item comment identity never classifies review state, so it
+	// carries no trusted reviewer policy.
+	commentObserver, err := githubObserver(startupCtx, mgr.GetAPIReader(), os.Getenv("POD_NAMESPACE"), workItemCommentCredentialSecret, workItemCommentCredentialKey, forgeRegistry, nil)
 	if err != nil {
 		setupLog.Error(err, "unable to configure the work-item comment identity")
 		os.Exit(1)
@@ -831,9 +848,9 @@ func main() {
 	var worldObserver controller.WorldObserver
 	if appAuth != nil {
 		setupLog.Info("GitHub App read identity enabled", "owner", appAuth.Owner, "appID", appAuth.AppID, "installationID", appAuth.InstallationID)
-		worldObserver = couriergithub.Observer{Client: appClient, Registrations: forgeRegistry}
+		worldObserver = couriergithub.Observer{Client: appClient, Registrations: forgeRegistry, TrustedReviewers: trustedReviewerPolicy}
 	} else {
-		worldObserver, err = githubObserver(startupCtx, mgr.GetAPIReader(), os.Getenv("POD_NAMESPACE"), operatorCredentialSecret, operatorCredentialKey, forgeRegistry)
+		worldObserver, err = githubObserver(startupCtx, mgr.GetAPIReader(), os.Getenv("POD_NAMESPACE"), operatorCredentialSecret, operatorCredentialKey, forgeRegistry, trustedReviewerPolicy)
 	}
 	if err != nil {
 		setupLog.Error(err, "unable to configure GitHub observer")
@@ -1988,8 +2005,10 @@ func observerDisabled(observer controller.WorldObserver) bool {
 // read — post-review PR state, existing-PR head resolution, Dispatch PR state,
 // and merge observation — resolves its destination through the registration
 // serving the repository rather than the GitHub.com default (#377). The
-// credential pair is the one settled by resolveOperatorForgeCredential.
-func githubObserver(ctx context.Context, reader client.Reader, namespace, credentialSecret, credentialKey string, registry *forge.Registry) (controller.WorldObserver, error) {
+// trusted reviewer policy (nil keeps the human-only default) is carried for
+// the no-change review settlement reading (#1117). The credential pair is the
+// one settled by resolveOperatorForgeCredential.
+func githubObserver(ctx context.Context, reader client.Reader, namespace, credentialSecret, credentialKey string, registry *forge.Registry, trustedReviewers *controller.TrustedReviewerPolicy) (controller.WorldObserver, error) {
 	token, err := loadGitHubToken(ctx, reader, namespace, credentialSecret, credentialKey)
 	if err != nil {
 		return nil, err
@@ -2001,7 +2020,7 @@ func githubObserver(ctx context.Context, reader client.Reader, namespace, creden
 	if err != nil {
 		return nil, err
 	}
-	return couriergithub.Observer{Client: githubClient, Registrations: registry}, nil
+	return couriergithub.Observer{Client: githubClient, Registrations: registry, TrustedReviewers: trustedReviewers}, nil
 }
 
 // resolveOperatorForgeCredential settles the Secret name and key the trusted

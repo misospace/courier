@@ -356,7 +356,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			verdict, evidence := ClassifyPRFeedback(tc.reviews, tc.issueComments, tc.reviewComments, tc.headSHA)
+			verdict, evidence := ClassifyPRFeedback("acme/widgets", tc.reviews, tc.issueComments, tc.reviewComments, tc.headSHA, PRFeedbackTrust{})
 			if verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", verdict, tc.want)
 			}
@@ -396,9 +396,195 @@ func TestClassifyPRFeedbackBodiesNeverDecide(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			verdict, _ := ClassifyPRFeedback(tc.reviews, nil, nil, testHead)
+			verdict, _ := ClassifyPRFeedback("acme/widgets", tc.reviews, nil, nil, testHead, PRFeedbackTrust{})
 			if verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", verdict, tc.want)
+			}
+		})
+	}
+}
+
+// The opt-in trusted reviewer policy (#1117): a reviewer the deployment lists
+// for the repository may settle a declared no-change reading with a
+// head-correlated approval, under the same fences as human review authority —
+// head correlation, newer feedback, and independence from the pull request's
+// author — and never beyond the repository it is listed under. A trusted
+// approval is evidence the reviewer can offer for its own superseded feedback;
+// it never clears an independent objection, and it never authorizes a push, a
+// thread resolution, or a merge.
+func TestClassifyPRFeedbackTrustedReviewers(t *testing.T) {
+	const (
+		repo      = "acme/widgets"
+		bot       = "review-bot[bot]"
+		runAuthor = "courier-worker[bot]"
+		approveAt = "2026-02-03T04:05:06Z"
+	)
+	approval := forge.Review{Author: bot, State: "APPROVED", SubmittedAt: approveAt, Commit: testHead, AuthorAssociation: "NONE"}
+	tests := []struct {
+		name           string
+		policySpecs    []string
+		noPolicy       bool
+		trustAuthor    string
+		reviews        []forge.Review
+		issueComments  []forge.Comment
+		headSHA        string
+		want           PRFeedbackVerdict
+		wantEvidenceIn string
+	}{
+		{
+			name:           "trusted bot approval on the observed head is resolved",
+			policySpecs:    []string{repo + "=" + bot},
+			trustAuthor:    runAuthor,
+			reviews:        []forge.Review{approval},
+			headSHA:        testHead,
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
+		},
+		{
+			name:           "trust disabled keeps the human-only default",
+			noPolicy:       true,
+			trustAuthor:    runAuthor,
+			reviews:        []forge.Review{approval},
+			headSHA:        testHead,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval not attributable to a human reviewer",
+		},
+		{
+			name:           "a policy for another repository grants no trust here",
+			policySpecs:    []string{"other/repo=" + bot},
+			trustAuthor:    runAuthor,
+			reviews:        []forge.Review{approval},
+			headSHA:        testHead,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval not attributable to a human reviewer",
+		},
+		{
+			name:           "a reviewer the policy does not list is rejected as untrusted",
+			policySpecs:    []string{repo + "=other-bot"},
+			trustAuthor:    runAuthor,
+			reviews:        []forge.Review{approval},
+			headSHA:        testHead,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval from a reviewer not trusted for this repository",
+		},
+		{
+			name:           "a trusted reviewer approving its own pull request is self-approval",
+			policySpecs:    []string{repo + "=" + bot},
+			trustAuthor:    bot,
+			reviews:        []forge.Review{approval},
+			headSHA:        testHead,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval from the pull request's own author",
+		},
+		{
+			name:           "self-approval matching is case-insensitive",
+			policySpecs:    []string{repo + "=" + bot},
+			trustAuthor:    "REVIEW-BOT[BOT]",
+			reviews:        []forge.Review{approval},
+			headSHA:        testHead,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval from the pull request's own author",
+		},
+		{
+			name:           "an unreported pull request author cannot be ruled out as self-approval",
+			policySpecs:    []string{repo + "=" + bot},
+			trustAuthor:    "",
+			reviews:        []forge.Review{approval},
+			headSHA:        testHead,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "pull request author unreported",
+		},
+		{
+			name:           "a trusted approval pinned to another commit is unknown",
+			policySpecs:    []string{repo + "=" + bot},
+			trustAuthor:    runAuthor,
+			reviews:        []forge.Review{{Author: bot, State: "APPROVED", SubmittedAt: approveAt, Commit: "olderhead", AuthorAssociation: "NONE"}},
+			headSHA:        testHead,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval not on the observed head",
+		},
+		{
+			name:           "feedback newer than a trusted approval fails closed",
+			policySpecs:    []string{repo + "=" + bot},
+			trustAuthor:    runAuthor,
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: "someone", CreatedAt: "2026-02-03T05:00:00Z"}},
+			headSHA:        testHead,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:        "a trusted approval never retires an independent human changes request",
+			policySpecs: []string{repo + "=" + bot},
+			trustAuthor: runAuthor,
+			reviews: []forge.Review{
+				approval,
+				{Author: "octocat", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T03:00:00Z", Commit: "olderhead", AuthorAssociation: "MEMBER"},
+			},
+			headSHA:        testHead,
+			want:           PRFeedbackUnresolved,
+			wantEvidenceIn: "changes-requested",
+		},
+		{
+			name:        "a trusted reviewer's own later changes request blocks its approval",
+			policySpecs: []string{repo + "=" + bot},
+			trustAuthor: runAuthor,
+			reviews: []forge.Review{
+				approval,
+				{Author: bot, State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T05:00:00Z", Commit: testHead, AuthorAssociation: "NONE"},
+			},
+			headSHA:        testHead,
+			want:           PRFeedbackUnresolved,
+			wantEvidenceIn: "changes-requested",
+		},
+		{
+			name:        "a trusted reviewer's own later approval supersedes its earlier request",
+			policySpecs: []string{repo + "=" + bot},
+			trustAuthor: runAuthor,
+			reviews: []forge.Review{
+				{Author: bot, State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T03:00:00Z", Commit: "olderhead", AuthorAssociation: "NONE"},
+				approval,
+			},
+			headSHA:        testHead,
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
+		},
+		{
+			name:           "a trusted login mentioned in a review body grants no trust",
+			policySpecs:    []string{repo + "=" + bot},
+			trustAuthor:    runAuthor,
+			reviews:        []forge.Review{{Author: "someone", State: "APPROVED", Body: "review-bot[bot] approves this", SubmittedAt: approveAt, Commit: testHead, AuthorAssociation: "NONE"}},
+			headSHA:        testHead,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval from a reviewer not trusted for this repository",
+		},
+		{
+			name:        "an anonymous approval never settles even under a configured policy",
+			policySpecs: []string{repo + "=" + bot},
+			trustAuthor: runAuthor,
+			reviews: []forge.Review{
+				{Author: "", State: "APPROVED", SubmittedAt: approveAt, Commit: testHead, AuthorAssociation: "MEMBER"},
+			},
+			headSHA: testHead,
+			want:    PRFeedbackUnknown,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			trust := PRFeedbackTrust{Author: tc.trustAuthor}
+			if !tc.noPolicy {
+				policy, err := NewTrustedReviewerPolicy(tc.policySpecs)
+				if err != nil {
+					t.Fatalf("NewTrustedReviewerPolicy(%v) error = %v", tc.policySpecs, err)
+				}
+				trust.Policy = policy
+			}
+			verdict, evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, nil, tc.headSHA, trust)
+			if verdict != tc.want {
+				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", verdict, tc.want, evidence)
+			}
+			if tc.wantEvidenceIn != "" && !strings.Contains(evidence, tc.wantEvidenceIn) {
+				t.Fatalf("ClassifyPRFeedback() evidence = %q, want it to carry %q", evidence, tc.wantEvidenceIn)
 			}
 		})
 	}
