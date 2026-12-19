@@ -1184,6 +1184,10 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if count := strings.Count(terminalAuditKeep, "--terminal-audit-keep"); count != 1 {
 		t.Fatalf("two-token --terminal-audit-keep produced %d mentions, want exactly 1:\n%s", count, terminalAuditKeep)
 	}
+	// A numeric value renders as a quoted YAML scalar, unlike the bare duration values above.
+	if count := strings.Count(terminalAuditKeep, "\"5\""); count != 1 {
+		t.Fatalf("two-token --terminal-audit-keep value produced %d mentions, want exactly 1:\n%s", count, terminalAuditKeep)
+	}
 
 	// leader-election-id: same rule for the ownership value.
 	leaderElection := runHelm(t, chartDir, "template", "courier", ".",
