@@ -159,9 +159,10 @@ const (
 	// ResultAlreadyAddressed marks a fix-pr attempt whose declared no-change was
 	// verified against authoritative forge review state: a complete reading of
 	// the still-current head — reviews plus conversation and inline comments —
-	// carries a human-approved review decision submitted against that head, with
-	// no outstanding changes-requested decision and no newer human review or
-	// comment, so the queued feedback is accepted resolved without a push
+	// carries a review approval the forge attributes to a human reviewer or to
+	// the deployment's trusted reviewer policy (#1117), submitted against that
+	// head, with no outstanding changes-requested decision and no newer review
+	// or comment, so the queued feedback is accepted resolved without a push
 	// (#1025). Absence of a change request, a change request retired only by a
 	// new commit, or an approval pinned to another commit never settles. It
 	// settles the work item through the source's already-addressed path with

@@ -215,7 +215,8 @@ func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, revi
 			if !human {
 				// A trusted reviewer must be independent of the change it
 				// accepts: self-approval and an unreported author both fail
-				// closed.
+				// closed. The guard is author-scoped — it never compares
+				// against the deployment's own reviewer identity.
 				reportedAuthor := strings.TrimSpace(trust.Author)
 				if reportedAuthor == "" {
 					unreportedAuthor++

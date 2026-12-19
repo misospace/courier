@@ -499,7 +499,11 @@ on the run branch; the declaration never substitutes for that check (#169):
       no unlisted bot, and never accepts self-approval on approvals the forge does not attribute
       to a repository relationship: on the trusted path, a trusted reviewer that is the pull
       request's forge-reported author does not settle, and an author the forge does not report
-      cannot be ruled out and also fails closed. An approval the forge attributes to a repository
+      cannot be ruled out and also fails closed. The guard is author-scoped: it compares the
+      trusted reviewer only against the pull request's forge-reported author, never against the
+      deployment's own reviewer identity, so a deployment that lists its own reviewer identity in
+      the policy would still let it settle a human-authored pull request — operator
+      misconfiguration, not a policy guarantee. An approval the forge attributes to a repository
       relationship keeps the unchanged human path, which settles even when the reviewer is the
       author. Trust is additive: it only adds identities that
       may stand in for review authority, under the same head-correlation and newer-feedback fences,
@@ -3872,7 +3876,9 @@ legitimate cluster-wide Node List per launch pass.
     decision time — settles **AwaitingReview** with the source's already-addressed result
     and bounded evidence. An approval on the trusted path must be independent of the change: a
     trusted reviewer that is the pull request's forge-reported author is self-approval, and an
-    author the forge does not report cannot be ruled out, so both fail closed. That result rides the settling phase alone: a run parked or failed for
+    author the forge does not report cannot be ruled out, so both fail closed. The guard is
+    author-scoped: it never compares the trusted reviewer against the deployment's own reviewer
+    identity. That result rides the settling phase alone: a run parked or failed for
     another reason keeps its own result even when it carries a pending already-addressed intent.
     A pending already-addressed report is never republished against stored
     evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
