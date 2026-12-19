@@ -1039,6 +1039,84 @@ func TestWorkItemCommenterPostsThroughCommentCredential(t *testing.T) {
 	}
 }
 
+// TestReviewerFollowUpPosterWiring pins the #1118 write seam: the bounded
+// reviewer follow-up poster is built from the explicitly configured comment
+// identity and is nil when that identity is absent — never a fallback to the
+// read observer — and the notice posts through the comment capability the
+// resolved provider offers.
+func TestReviewerFollowUpPosterWiring(t *testing.T) {
+	commentClient, err := couriergithub.New("comment-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commentObserver := couriergithub.Observer{Client: commentClient}
+	clientlessObserver := couriergithub.Observer{}
+
+	if got := reviewerFollowUpPoster(commentObserver); got == nil {
+		t.Fatal("reviewerFollowUpPoster() = nil, want a poster for a configured identity")
+	}
+	if got := reviewerFollowUpPoster(nil); got != nil {
+		t.Fatalf("reviewerFollowUpPoster(nil) = %v, want nil", got)
+	}
+	if got := reviewerFollowUpPoster(observerWithHeadResolver{}); got != nil {
+		t.Fatalf("reviewerFollowUpPoster(non-GitHub observer) = %v, want nil", got)
+	}
+	if got := reviewerFollowUpPoster(clientlessObserver); got != nil {
+		t.Fatalf("reviewerFollowUpPoster(clientless observer) = %v, want nil", got)
+	}
+}
+
+// TestReviewerFollowUpPosterPostsThroughCommentCredential pins the #1118
+// identity separation end to end: the follow-up notice is a POST to the pull
+// request's comment endpoint authenticated with the comment credential — never
+// the read observer's token — and the write only happens because the resolved
+// provider offers the comment capability.
+func TestReviewerFollowUpPosterPostsThroughCommentCredential(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		verb     string
+		postedTo string
+		auth     string
+		payload  string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		verb = r.Method
+		postedTo = r.URL.Path
+		auth = r.Header.Get("Authorization")
+		payload = string(body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":12,"body":"posted"}`))
+	}))
+	defer server.Close()
+
+	client, err := couriergithub.NewClient(server.URL, "comment-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	poster := reviewerFollowUpPoster(couriergithub.Observer{Client: client})
+	if poster == nil {
+		t.Fatal("reviewerFollowUpPoster() = nil, want a poster")
+	}
+	if err := poster.PostReviewerFollowUp(context.Background(), "acme/demo", 42, "please re-review the answers"); err != nil {
+		t.Fatalf("PostReviewerFollowUp: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if verb != http.MethodPost || postedTo != "/repos/acme/demo/issues/42/comments" {
+		t.Fatalf("post = %s %s, want POST /repos/acme/demo/issues/42/comments", verb, postedTo)
+	}
+	if auth != "Bearer comment-token" {
+		t.Fatalf("Authorization = %q, want the comment credential, never the read token", auth)
+	}
+	if want := `{"body":"please re-review the answers"}`; payload != want {
+		t.Fatalf("payload = %s, want %s", payload, want)
+	}
+}
+
 // TestOperatorCredentialSeamResolvesSecureObserver pins the #638 fix at the
 // resolution layer: with the legacy credential flags cleared, the observer
 // seam alone resolves the one upstream credential Secret, and without a seam

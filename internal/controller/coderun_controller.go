@@ -159,6 +159,19 @@ type CoderRunReconciler struct {
 	// unchanged work is never re-offered through the queue's cooldown.
 	PRFeedback PRFeedbackResolver
 
+	// ReviewerFollowUp, when set, is the optional forge write seam the
+	// declared no-change settlement uses to hand answered reviewer questions
+	// back to the reviewer (#1118): one bounded follow-up notice per run,
+	// posted through the configured forge comment capability. Nil — or a failed
+	// post — leaves the answered round parked for an operator like every other
+	// unsettled reading.
+	ReviewerFollowUp ReviewerFollowUpPoster
+
+	// ReviewerFollowUpBound is how long a posted reviewer follow-up waits for
+	// a reviewer answer before the run parks for an operator (#1118). Zero
+	// uses the package default.
+	ReviewerFollowUpBound time.Duration
+
 	// WorkItemComments, when set, posts the bounded operator-authored
 	// notification to an already-done run's source work item once its
 	// evidence-gated close settles. It is a best-effort delivery seam through
@@ -2025,15 +2038,20 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 // positive, evidence-gated reading of the forge review state at the observed
 // head (#1025); any other reading parks for an operator via NeedsHuman rather
 // than replaying, since the source's cooldown re-offer would return the
-// unchanged declaration to a full, uncapped worker run.
+// unchanged declaration to a full, uncapped worker run. One reading is not
+// parked directly: the #1118 shape — comment-only reviewer questions the
+// run's author answered without a push — takes the run's one bounded reviewer
+// follow-up first, and the wait's every wake is decided by this same gate.
 func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
+	if run.Status.ReviewerFollowUp != nil {
+		return r.observeReviewerFollowUp(ctx, run, pr, headSHA)
+	}
 	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
 	if ok && evidence.Verdict == PRFeedbackResolved {
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
-			alreadyAddressed:   true,
-			evidence:           evidence.Evidence,
-			noChangeSettleHead: headSHA,
-		}, nil)
+		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
+	}
+	if ok && evidence.Verdict == PRFeedbackAnsweredQuestions {
+		return r.startReviewerFollowUp(ctx, run, pr, headSHA, evidence)
 	}
 	// Neither a definite non-resolution nor an unreadable reading is a
 	// transient: re-offering the same unchanged evidence would replay the
@@ -2048,6 +2066,101 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
 		error: reason,
 	}, nil)
+}
+
+// settleNoChangeResolved settles the already-addressed outcome on a positive
+// resolved reading: the run reaches AwaitingReview and the source receives the
+// bounded evidence, never a push claim (#1025). The human head-approval gate
+// behind this reading is unchanged by the #1118 follow-up route.
+func (r *CoderRunReconciler) settleNoChangeResolved(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string, evidence PRFeedbackEvidence) (ctrl.Result, error) {
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
+		alreadyAddressed:   true,
+		evidence:           evidence.Evidence,
+		noChangeSettleHead: headSHA,
+	}, nil)
+}
+
+// startReviewerFollowUp posts the one bounded reviewer follow-up for an
+// answered no-change round (#1118) and holds the run in its verification wait.
+// The notice posts exactly once: the durable record is written only after a
+// successful post, so a restart resumes the same wait instead of double-
+// posting. Every failure — no configured channel or a failed post — fails
+// closed to the operator park instead of replaying: one generation, no retry
+// loop.
+func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string, evidence PRFeedbackEvidence) (ctrl.Result, error) {
+	number, err := strconv.Atoi(strings.TrimSpace(pr))
+	if r.ReviewerFollowUp == nil || err != nil || number <= 0 {
+		log.FromContext(ctx).V(1).Info("answered no-change round has no reviewer follow-up channel; parking for an operator decision",
+			"run", run.Name)
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the reviewer follow-up channel is not configured, so the answered questions cannot be handed back",
+		}, nil)
+	}
+	body := reviewerFollowUpNotice(evidence, r.reviewerFollowUpBound())
+	if err := r.ReviewerFollowUp.PostReviewerFollowUp(ctx, run.Spec.Repo, number, body); err != nil {
+		log.FromContext(ctx).V(1).Info("reviewer follow-up post failed; parking for an operator decision",
+			"run", run.Name, "pr", pr, "error", err.Error())
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the reviewer follow-up notice could not be posted, so the answered questions were not handed back",
+		}, nil)
+	}
+	before := run.DeepCopy()
+	run.Status.ReviewerFollowUp = &courierv1alpha1.ReviewerFollowUpRecord{
+		At:      metav1.NewTime(r.clock().UTC()),
+		HeadSHA: headSHA,
+	}
+	if err := r.patchStatus(ctx, before, run); err != nil {
+		return ctrl.Result{}, err
+	}
+	log.FromContext(ctx).V(1).Info("answered no-change questions handed back to the reviewer; bounded follow-up wait started",
+		"run", run.Name, "pr", pr, "bound", r.reviewerFollowUpBound().String())
+	return ctrl.Result{RequeueAfter: reviewerFollowUpRequeueDelay}, nil
+}
+
+// observeReviewerFollowUp decides one wake of the bounded reviewer follow-up
+// wait (#1118). The wait re-reads the forge review state as fresh evidence on
+// every wake and applies the same settlement gate: a resolved reading settles
+// the already-addressed outcome — even one that lands after the bound —; a
+// definite non-resolution or an unreadable reading parks for an operator; a
+// still-answered round keeps waiting until the bound passes, then parks. The
+// follow-up is one generation, and no loop follows the park.
+func (r *CoderRunReconciler) observeReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
+	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
+	switch {
+	case !ok:
+		log.FromContext(ctx).V(1).Info("reviewer follow-up wake could not read the forge review state; parking for an operator decision",
+			"run", run.Name, "pr", pr)
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the forge review evidence could not be read, so resolution is not verified",
+		}, nil)
+	case evidence.Verdict == PRFeedbackResolved:
+		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
+	case evidence.Verdict == PRFeedbackAnsweredQuestions:
+		if !r.clock().Before(run.Status.ReviewerFollowUp.At.Time.Add(r.reviewerFollowUpBound())) {
+			log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed without an answer; parking for an operator decision",
+				"run", run.Name, "pr", pr)
+			return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+				error: fmt.Sprintf("no changes pushed; the reviewer did not answer the bounded follow-up within %s, so the questions remain open", r.reviewerFollowUpBound()),
+			}, nil)
+		}
+		// The reviewer has not answered yet: keep the bounded wait.
+		return ctrl.Result{RequeueAfter: reviewerFollowUpRequeueDelay}, nil
+	default:
+		log.FromContext(ctx).V(1).Info("reviewer follow-up wake read a non-settling state; parking for an operator decision",
+			"run", run.Name, "pr", pr, "verdict", string(evidence.Verdict))
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
+		}, nil)
+	}
+}
+
+// reviewerFollowUpBound returns the configured reviewer follow-up wait bound.
+// Zero falls back to the package default (#1118).
+func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
+	if r.ReviewerFollowUpBound > 0 {
+		return r.ReviewerFollowUpBound
+	}
+	return defaultReviewerFollowUpBound
 }
 
 // readNoChangeEvidence reads the forge review state for a declared no-change
@@ -2791,6 +2904,11 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 	if before.Status.NoChangeSettleHeadSHA != after.Status.NoChangeSettleHeadSHA {
 		settleHead := after.Status.NoChangeSettleHeadSHA
 		fields.NoChangeSettleHeadSHA = &settleHead
+	}
+	// ReviewerFollowUp is set once: the one bounded follow-up record is
+	// emitted on the nil-to-set transition and never cleared (#1118).
+	if before.Status.ReviewerFollowUp == nil && after.Status.ReviewerFollowUp != nil {
+		fields.ReviewerFollowUp = after.Status.ReviewerFollowUp
 	}
 	if before.Status.PR != after.Status.PR {
 		fields.PR = after.Status.PR

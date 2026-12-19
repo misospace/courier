@@ -88,9 +88,15 @@ type OperatorPatch struct {
 	// settlement's evidence reading observed, recorded at settlement so a
 	// delayed report retry re-reads the forge against the certified head.
 	// Emitted only when set, so a patch never clears a recorded settle head.
-	NoChangeSettleHeadSHA *string                                  `json:"noChangeSettleHeadSHA,omitempty"`
-	PR                    string                                   `json:"pr,omitempty"`
-	WorkspaceSafety       *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
+	NoChangeSettleHeadSHA *string `json:"noChangeSettleHeadSHA,omitempty"`
+	// ReviewerFollowUp is the durable record of the one bounded reviewer
+	// follow-up a declared no-change run posted for answered reviewer
+	// questions (#1118). It is set once — the follow-up posts exactly once —
+	// and never cleared, so a patch can never make the wait re-post.
+	// +optional
+	ReviewerFollowUp *courierv1alpha1.ReviewerFollowUpRecord  `json:"reviewerFollowUp,omitempty"`
+	PR               string                                   `json:"pr,omitempty"`
+	WorkspaceSafety  *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
 	// SourceReceipt is replaceable: a re-claim rotates the source fencing
 	// token and the caller re-emits the changed value so settlement fences
 	// against the live claim (#388). It is emitted only when non-empty, so a

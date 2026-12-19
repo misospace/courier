@@ -927,6 +927,24 @@ type NoChangeClose struct {
 	At metav1.Time `json:"at"`
 }
 
+// ReviewerFollowUpRecord is the durable record of the one bounded reviewer
+// follow-up a declared no-change fix-pr run posted after the forge reading
+// showed a reviewer's questions answered without a push (#1118). It is the
+// run's wait marker: one record per run, written only after the follow-up
+// notice published, so the follow-up never posts twice and a controller
+// restart resumes the same bounded wait.
+type ReviewerFollowUpRecord struct {
+	// At is when the follow-up notice published on the pull request. It
+	// bounds the wait: the run parks for an operator once the follow-up
+	// bound passes without a reviewer answer.
+	At metav1.Time `json:"at"`
+	// HeadSHA is the pull request head the follow-up was posted against. The
+	// wait re-reads the forge review state as fresh evidence on every wake;
+	// this records the head the single notice was published against.
+	// +optional
+	HeadSHA string `json:"headSHA,omitempty"`
+}
+
 // ActiveOperation is one concurrently dispatched tool/subagent operation in
 // the run's active-operation set. It is dispatch evidence for liveness
 // suppression — not liveness itself, not a checkpoint — and only a heartbeat
@@ -1229,6 +1247,17 @@ type CoderRunStatus struct {
 	// change was pushed rather than claim a fix was pushed.
 	// +optional
 	DeclaredNoChange bool `json:"declaredNoChange,omitempty"`
+
+	// ReviewerFollowUp records the one bounded reviewer follow-up a declared
+	// no-change fix-pr run posted after the forge reading showed a reviewer's
+	// questions answered by the run's own author without a push (#1118). The
+	// follow-up posts exactly once; the record's posted time bounds the wait:
+	// each wake re-reads the forge review state as fresh evidence under the
+	// same settlement gate, and a reviewer that never answers parks the run
+	// for an operator once the bound passes. Nil means no follow-up was
+	// posted.
+	// +optional
+	ReviewerFollowUp *ReviewerFollowUpRecord `json:"reviewerFollowUp,omitempty"`
 
 	// NoChange is the durable, incarnation-fenced record of a resolve-issue
 	// run's grounded no-change conclusion (#720): the ask was declared
