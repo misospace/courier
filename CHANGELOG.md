@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.1.31](https://github.com/misospace/courier/compare/v0.1.30...v0.1.31) (2026-12-19)
+
+
+### Features
+
+* **capacity:** observe Z.ai Coding Plan allowance ([#1103](https://github.com/misospace/courier/issues/1103)) ([dde4fe6](https://github.com/misospace/courier/commit/dde4fe67fbff0dfdcd8f456376d38e995886a578))
+* **ci:** add per-digest image package inventory with Debian source mapping ([#1070](https://github.com/misospace/courier/issues/1070)) ([f7f9049](https://github.com/misospace/courier/commit/f7f9049b714d3165c99549faf3631e4fee07f2a8))
+* **ci:** gate the five images on third-party redistribution compliance ([#1093](https://github.com/misospace/courier/issues/1093)) ([d4656b1](https://github.com/misospace/courier/commit/d4656b1b603d508f42af8ddc7d5e9caa22827409))
+* **notices:** carry controller-gen and Helm Go dependency notices in the go images ([#1098](https://github.com/misospace/courier/issues/1098)) ([9bc7c46](https://github.com/misospace/courier/commit/9bc7c46f816ca8062dfa53ecde00b39502333d64))
+* **release:** publish per-digest inventory with release-asset verification ([#1104](https://github.com/misospace/courier/issues/1104)) ([cc85340](https://github.com/misospace/courier/commit/cc853401fb7c3776a2ac5039d48996314b1bbeeb))
+* **release:** verify redistribution assets before publishing a release ([#1121](https://github.com/misospace/courier/issues/1121)) ([388e422](https://github.com/misospace/courier/commit/388e4227480b91bb7f561aa283146d46d04b57ee))
+
+
+### Bug Fixes
+
+* **chart:** detect two-token args in the remaining scans ([#1058](https://github.com/misospace/courier/issues/1058)) ([06d287e](https://github.com/misospace/courier/commit/06d287ea324fb0d43adce8e434de85439c4254bb))
+* **controller:** hand answered no-change questions back to the reviewer ([#1122](https://github.com/misospace/courier/issues/1122)) ([c01fa59](https://github.com/misospace/courier/commit/c01fa59fd73808cb571344e04e9e7cab70af2bd2))
+* **controller:** honor trusted reviewer approvals on no-change PR fixes ([#1119](https://github.com/misospace/courier/issues/1119)) ([8bb1821](https://github.com/misospace/courier/commit/8bb1821434d0f0cf6700c0b234a827f1569c4b85))
+* **controller:** require the answered-questions review to match the observed head ([#1123](https://github.com/misospace/courier/issues/1123)) ([a1e3f11](https://github.com/misospace/courier/commit/a1e3f116c77322c7c24d39c8a00727412ab62059))
+* **deps:** update dependency astro (7.5.1 → 7.5.2) ([#1106](https://github.com/misospace/courier/issues/1106)) ([dfe914c](https://github.com/misospace/courier/commit/dfe914cb0d0facf627e89b8f5e733ae2646f622e))
+* **source:** surface a PR-fix run stuck between Verifying and the queue ([#1017](https://github.com/misospace/courier/issues/1017)) ([#1062](https://github.com/misospace/courier/issues/1062)) ([300a80a](https://github.com/misospace/courier/commit/300a80aa5d63b6609802cfd4ed5e650434116e02))
+
+
+### Chores
+
+* **ci:** migrate Kanmon to v4 ([#1116](https://github.com/misospace/courier/issues/1116)) ([c29f68d](https://github.com/misospace/courier/commit/c29f68dc7f686303223d8b1568338b75963df1ab))
+* **container:** update image busybox (a46257e → 850f8d5) ([#1114](https://github.com/misospace/courier/issues/1114)) ([439ecb4](https://github.com/misospace/courier/commit/439ecb4eca9726aeb6569d7d01420c9a8fac4c01))
+* **container:** update image golang (6db9523 → 69a6673) ([#1100](https://github.com/misospace/courier/issues/1100)) ([1ba72af](https://github.com/misospace/courier/commit/1ba72afb50f033936a95e612974074d8b9620bd5))
+* **deps:** lock file maintenance ([#1099](https://github.com/misospace/courier/issues/1099)) ([63ab524](https://github.com/misospace/courier/commit/63ab524539e120f5a2f23f632c5039a816095c91))
+
+
+### Refactors
+
+* **inference:** remove LiteLLM operator coupling ([#1107](https://github.com/misospace/courier/issues/1107)) ([7d2c68a](https://github.com/misospace/courier/commit/7d2c68acd0ef57f3270245a93558926e5b28ace6))
+
 ## [0.1.30](https://github.com/misospace/courier/compare/v0.1.29...v0.1.30) (2026-12-12)
 
 
