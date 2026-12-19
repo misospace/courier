@@ -308,6 +308,10 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          manifest_args=()
+          if [ -f config/third-party-source-manifest.json ]; then
+            manifest_args=(--manifest config/third-party-source-manifest.json)
+          fi
           failures=0
           gates=(
             "--target manager --sbom courier-manager.spdx.json --image $MANAGER_IMAGE:$VERSION"
@@ -317,7 +321,7 @@ jobs:
             "--target harness-go --sbom courier-harness-go.spdx.json --image $HARNESS_GO_IMAGE:$VERSION"
           )
           for gate in "${gates[@]}"; do
-            if ! go run ./hack/redistribution --requirements config/redistribution/requirements.json $gate; then
+            if ! go run ./hack/redistribution --requirements config/redistribution/requirements.json "${manifest_args[@]}" $gate; then
               failures=$((failures + 1))
             fi
           done

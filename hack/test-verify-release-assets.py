@@ -5,7 +5,9 @@ No docker, no gh, no network: the offline --assets-dir mode stands in for the
 live release, the pure checks run against fixture inventory documents, and
 the CLI behavior is checked through subprocess runs. A cross-check pins the
 asset names and tag parsing of hack/publish-release-assets.py to this tool's,
-so the publisher and the verifier cannot drift apart.
+and pins the shared target list to the redistribution contract and the
+release workflow's gate list, so the publisher and the verifier cannot drift
+apart.
 """
 
 import contextlib
@@ -14,6 +16,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -111,6 +114,17 @@ class HelperTests(unittest.TestCase):
 
     def test_publish_and_verify_agree_on_targets(self):
         self.assertEqual(pub.REQUIRED_TARGETS, ver.REQUIRED_TARGETS)
+
+    def test_targets_match_the_redistribution_contract(self):
+        requirements = json.loads((REPO / "config" / "redistribution" / "requirements.json").read_text(encoding="utf-8"))
+        contract = tuple(entry["target"] for entry in requirements["targets"])
+        self.assertEqual(pub.REQUIRED_TARGETS, contract)
+        self.assertEqual(ver.REQUIRED_TARGETS, contract)
+
+    def test_targets_match_the_release_workflow_gate_list(self):
+        workflow = (REPO / ".github" / "workflows" / "release.yaml").read_text(encoding="utf-8")
+        gated = set(re.findall(r'"--target ([a-z0-9-]+) ', workflow))
+        self.assertEqual(gated, set(pub.REQUIRED_TARGETS))
 
 
 class InventoryViolationTests(unittest.TestCase):

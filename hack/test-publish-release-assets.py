@@ -267,15 +267,45 @@ class PublishFlowTests(unittest.TestCase):
         self.assertEqual(self.run_publish(runner), 0)
         self.assertEqual(runner.uploads, [])
 
-    def test_existing_different_inventory_is_replaced(self):
+    def test_existing_different_inventory_is_preserved_unless_replace_assets(self):
         different = {"schema": "courier-image-inventory-set/v1", "generated_at": "2026-12-14T06:00:00Z", "images": [{"target": "stale"}], "audit": {"passed": True}}
         runner = FakeRunner(
             release={"isDraft": False, "createdAt": "2026-12-15T05:56:44Z", "assets": [{"name": "courier-image-inventory-0.1.31.json", "size": 10}]},
             existing_assets={"courier-image-inventory-0.1.31.json": json.dumps(different)},
         )
-        self.assertEqual(self.run_publish(runner), 0)
+        self.assertEqual(self.run_publish(runner), 1)
+        self.assertEqual(runner.uploads, [])
+        self.assertEqual(runner.script_calls("verify-release-assets.py"), [])
+
+    def test_replace_assets_replaces_a_different_inventory(self):
+        different = {"schema": "courier-image-inventory-set/v1", "generated_at": "2026-12-14T06:00:00Z", "images": [{"target": "stale"}], "audit": {"passed": True}}
+        runner = FakeRunner(
+            release={"isDraft": False, "createdAt": "2026-12-15T05:56:44Z", "assets": [{"name": "courier-image-inventory-0.1.31.json", "size": 10}]},
+            existing_assets={"courier-image-inventory-0.1.31.json": json.dumps(different)},
+        )
+        self.assertEqual(self.run_publish(runner, extra=["--replace-assets"]), 0)
         self.assertEqual(len(runner.uploads), 1)
         self.assertTrue(runner.uploads[0]["clobber"])
+
+    def test_existing_different_archive_is_preserved_unless_replace_assets(self):
+        self.write_manifest(self.repo_dir, "v0.1.31")
+        runner = FakeRunner(
+            release={"isDraft": False, "createdAt": "2026-12-15T05:56:44Z", "assets": [{"name": "courier-third-party-source-0.1.31.tar.gz", "size": 7}]},
+            existing_assets={"courier-third-party-source-0.1.31.tar.gz": b"older-archive"},
+        )
+        self.assertEqual(self.run_publish(runner), 1)
+        self.assertEqual([upload["name"] for upload in runner.uploads], ["courier-image-inventory-0.1.31.json"])
+        self.assertEqual(runner.script_calls("verify-release-assets.py"), [])
+
+    def test_replace_assets_replaces_a_different_archive(self):
+        self.write_manifest(self.repo_dir, "v0.1.31")
+        runner = FakeRunner(
+            release={"isDraft": False, "createdAt": "2026-12-15T05:56:44Z", "assets": [{"name": "courier-third-party-source-0.1.31.tar.gz", "size": 7}]},
+            existing_assets={"courier-third-party-source-0.1.31.tar.gz": b"older-archive"},
+        )
+        self.assertEqual(self.run_publish(runner, extra=["--replace-assets"]), 0)
+        archive_upload = next(upload for upload in runner.uploads if upload["name"] == "courier-third-party-source-0.1.31.tar.gz")
+        self.assertTrue(archive_upload["clobber"])
 
     def test_manifest_builds_and_uploads_archive(self):
         manifest = os.path.join(self.repo_dir, "config", "third-party-source-manifest.json")

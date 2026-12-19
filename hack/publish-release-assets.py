@@ -18,8 +18,10 @@ that are still being distributed. One run:
   3. merges the documents into the per-digest inventory
      courier-image-inventory-<version>.json, pinning the snapshot.debian.org
      mapping to the release creation day so re-runs are deterministic;
-  4. attaches the inventory to the release, replacing it only when the
-     existing asset differs once generated_at is ignored;
+  4. attaches the inventory to the release; an existing asset whose
+     regenerated content differs is preserved and fails the run unless
+     --replace-assets is given, so a moved historical tag cannot
+     silently overwrite published evidence;
   5. when config/third-party-source-manifest.json exists in the released
      revision's checkout, requires the manifest's release key to name the
      requested release tag, then builds courier-third-party-source-<version>.tar.gz
@@ -176,7 +178,7 @@ def files_equal(path_a, path_b):
                 return True
 
 
-def sync_asset(runner, release, repo, name, local_path, asset_sizes, compare):
+def sync_asset(runner, release, repo, name, local_path, asset_sizes, compare, replace):
     """Attach local_path to the release under name. Return the action taken."""
     if name not in asset_sizes:
         run_command(
@@ -197,6 +199,12 @@ def sync_asset(runner, release, repo, name, local_path, asset_sizes, compare):
         downloaded = os.path.join(work, name)
         if compare(local_path, downloaded):
             return "unchanged"
+        if not replace:
+            fail(
+                name,
+                f"the release already carries {name} and the regenerated content differs; a historical release tag may have moved since publication",
+                "re-run with --replace-assets to correct the asset explicitly after confirming the correction is intended",
+            )
         run_command(
             runner,
             ["gh", "release", "upload", release, local_path, "--repo", repo, "--clobber"],
@@ -270,6 +278,7 @@ def main(argv, runner=default_runner):
     parser.add_argument("--repo-dir", help="repository checkout with the hack tools (default: the checkout containing this script)")
     parser.add_argument("--released-dir", help="checkout of the released revision that carries the release-specific inputs: the declared build pins for the inventory provenance and config/third-party-source-manifest.json (default: --repo-dir)")
     parser.add_argument("--work-dir", help="working directory for the generated assets (default: a temporary directory)")
+    parser.add_argument("--replace-assets", action="store_true", help="replace an existing release asset whose regenerated content differs; without it a differing asset is preserved and the run fails")
     args = parser.parse_args(argv)
 
     try:
@@ -313,7 +322,7 @@ def main(argv, runner=default_runner):
         created_work = args.work_dir is None
         try:
             inventory_path = build_inventory(runner, repo_dir, released_dir, images, version, snapshot, work)
-            action = sync_asset(runner, args.release, args.repo, inventory_name, inventory_path, asset_sizes, inventories_equal)
+            action = sync_asset(runner, args.release, args.repo, inventory_name, inventory_path, asset_sizes, inventories_equal, args.replace_assets)
             print(f"{inventory_name}: {action}")
 
             if os.path.isfile(manifest_path):
@@ -325,7 +334,7 @@ def main(argv, runner=default_runner):
                     archive_name,
                     "fix the reported manifest or download problem and re-run",
                 )
-                action = sync_asset(runner, args.release, args.repo, archive_name, archive_path, asset_sizes, files_equal)
+                action = sync_asset(runner, args.release, args.repo, archive_name, archive_path, asset_sizes, files_equal, args.replace_assets)
                 print(f"{archive_name}: {action}")
             else:
                 print(f"{archive_name}: skipped, no third-party source manifest in {released_dir} while the redistribution contract records the archive exception")
