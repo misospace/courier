@@ -30,7 +30,8 @@ The checks:
 
 Every violation is one line on standard error naming the target, the asset,
 the problem, and the action that fixes it. The exit code is 0 when the
-release passes, 1 when a check fails, and 2 when an input is wrong.
+release passes, 1 on any failure it reports, including wrong inputs, and 2
+on an argparse usage error.
 """
 
 import argparse

@@ -298,7 +298,22 @@ class PublishFlowTests(unittest.TestCase):
             existing_assets={"courier-third-party-source-0.1.31.tar.gz": b"older-archive"},
         )
         self.assertEqual(self.run_publish(runner), 1)
-        self.assertEqual([upload["name"] for upload in runner.uploads], ["courier-image-inventory-0.1.31.json"])
+        self.assertEqual(runner.uploads, [])
+        downloads = [command for command in runner.commands if command[:3] == ["gh", "release", "download"]]
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual(runner.script_calls("verify-release-assets.py"), [])
+
+    def test_two_differing_assets_are_refused_before_any_upload(self):
+        self.write_manifest(self.repo_dir, "v0.1.31")
+        different = {"schema": "courier-image-inventory-set/v1", "generated_at": "2026-12-14T06:00:00Z", "images": [{"target": "stale"}], "audit": {"passed": True}}
+        runner = FakeRunner(
+            release={"isDraft": False, "createdAt": "2026-12-15T05:56:44Z", "assets": [{"name": "courier-image-inventory-0.1.31.json", "size": 10}, {"name": "courier-third-party-source-0.1.31.tar.gz", "size": 7}]},
+            existing_assets={"courier-image-inventory-0.1.31.json": json.dumps(different), "courier-third-party-source-0.1.31.tar.gz": b"older-archive"},
+        )
+        self.assertEqual(self.run_publish(runner), 1)
+        self.assertEqual(runner.uploads, [])
+        downloads = [command for command in runner.commands if command[:3] == ["gh", "release", "download"]]
+        self.assertEqual(len(downloads), 1)
         self.assertEqual(runner.script_calls("verify-release-assets.py"), [])
 
     def test_replace_assets_replaces_a_different_archive(self):

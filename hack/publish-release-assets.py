@@ -31,8 +31,9 @@ that are still being distributed. One run:
   6. runs hack/verify-release-assets.py against the live release and
      propagates its result.
 
-Both assets are built before the first attach, so a build failure cannot
-leave a partial asset set on the release.
+Both assets are built, and every existing asset is reconciled against its
+regenerated content, before the first attach, so neither a build failure nor
+a preservation failure can leave a partial or mixed asset set on the release.
 
 --repo-dir names the trusted checkout that carries the hack tools.
 --released-dir names the released revision's checkout, which carries the
@@ -181,15 +182,9 @@ def files_equal(path_a, path_b):
                 return True
 
 
-def sync_asset(runner, release, repo, name, local_path, asset_sizes, compare, replace):
-    """Attach local_path to the release under name. Return the action taken."""
+def plan_asset(runner, release, repo, name, local_path, asset_sizes, compare, replace):
+    """Decide the attach action for local_path without changing the release."""
     if name not in asset_sizes:
-        run_command(
-            runner,
-            ["gh", "release", "upload", release, local_path, "--repo", repo],
-            name,
-            f"check the repository token can upload assets to release {release}",
-        )
         return "uploaded"
     work = tempfile.mkdtemp(prefix="courier-release-asset-")
     try:
@@ -202,21 +197,33 @@ def sync_asset(runner, release, repo, name, local_path, asset_sizes, compare, re
         downloaded = os.path.join(work, name)
         if compare(local_path, downloaded):
             return "unchanged"
-        if not replace:
-            fail(
-                name,
-                f"the release already carries {name} and the regenerated content differs; a historical release tag may have moved since publication",
-                "re-run with --replace-assets to correct the asset explicitly after confirming the correction is intended",
-            )
+        require(
+            replace,
+            name,
+            f"the release already carries {name} and the regenerated content differs; a historical release tag may have moved since publication",
+            "re-run with --replace-assets to correct the asset explicitly after confirming the correction is intended",
+        )
+        return "replaced"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def apply_asset(runner, release, repo, name, local_path, action):
+    """Carry out the action plan_asset decided; never re-decides it."""
+    if action == "uploaded":
+        run_command(
+            runner,
+            ["gh", "release", "upload", release, local_path, "--repo", repo],
+            name,
+            f"check the repository token can upload assets to release {release}",
+        )
+    elif action == "replaced":
         run_command(
             runner,
             ["gh", "release", "upload", release, local_path, "--repo", repo, "--clobber"],
             name,
             f"check the repository token can replace assets on release {release}",
         )
-        return "replaced"
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
 
 
 def parse_images(pairs):
@@ -335,12 +342,16 @@ def main(argv, runner=default_runner):
                     archive_name,
                     "fix the reported manifest or download problem and re-run",
                 )
-            action = sync_asset(runner, args.release, args.repo, inventory_name, inventory_path, asset_sizes, inventories_equal, args.replace_assets)
-            print(f"{inventory_name}: {action}")
+            inventory_action = plan_asset(runner, args.release, args.repo, inventory_name, inventory_path, asset_sizes, inventories_equal, args.replace_assets)
+            archive_action = None
+            if archive_path is not None:
+                archive_action = plan_asset(runner, args.release, args.repo, archive_name, archive_path, asset_sizes, files_equal, args.replace_assets)
+            apply_asset(runner, args.release, args.repo, inventory_name, inventory_path, inventory_action)
+            print(f"{inventory_name}: {inventory_action}")
 
             if archive_path is not None:
-                action = sync_asset(runner, args.release, args.repo, archive_name, archive_path, asset_sizes, files_equal, args.replace_assets)
-                print(f"{archive_name}: {action}")
+                apply_asset(runner, args.release, args.repo, archive_name, archive_path, archive_action)
+                print(f"{archive_name}: {archive_action}")
             else:
                 print(f"{archive_name}: skipped, no third-party source manifest in {released_dir} while the redistribution contract records the archive exception")
 
