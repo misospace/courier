@@ -82,6 +82,36 @@ def write_json(path, document):
         json.dump(document, handle)
 
 
+class CommandResult:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class FakeRunner:
+    """Answers gh release view and download from fixtures."""
+
+    def __init__(self, is_draft, assets, downloads=None):
+        self.commands = []
+        self.release = {"isDraft": is_draft, "assets": assets}
+        self.downloads = downloads or {}
+
+    def __call__(self, command):
+        self.commands.append(list(command))
+        if command[:3] == ["gh", "release", "view"]:
+            return CommandResult(stdout=json.dumps(self.release))
+        if command[:3] == ["gh", "release", "download"]:
+            name = command[command.index("--pattern") + 1]
+            payload = self.downloads.get(name)
+            if payload is None:
+                return CommandResult(returncode=1, stderr="asset not found")
+            dest = os.path.join(command[command.index("--dir") + 1], name)
+            write_json(dest, payload)
+            return CommandResult()
+        return CommandResult(returncode=127, stderr=f"fake runner cannot handle {command}")
+
+
 def run_cli(*args):
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args],
@@ -131,6 +161,17 @@ class HelperTests(unittest.TestCase):
         self.assertIn("replace_assets:", workflow)
         self.assertIn("github.event.inputs.replace_assets", workflow)
         self.assertIn("--replace-assets", workflow)
+
+    def test_release_trigger_is_the_tag_push_and_the_draft_publish_is_last(self):
+        workflow = (REPO / ".github" / "workflows" / "release.yaml").read_text(encoding="utf-8")
+        self.assertRegex(workflow, r"(?m)^  push:\n    tags: \[\"v\[0-9\]\*\"\]\n")
+        self.assertNotRegex(workflow, r"(?m)^  release:\s*$")
+        self.assertIn("github.event_name == 'push'", workflow)
+        self.assertIn("name: Wait for the release to exist", workflow)
+        self.assertLess(
+            workflow.index("Wait for the release to exist"),
+            workflow.index("Publish the draft release"),
+        )
 
 
 class InventoryViolationTests(unittest.TestCase):
@@ -421,6 +462,47 @@ class CliOfflineTests(unittest.TestCase):
                 code = ver.main(argv)
             self.assertEqual(code, 1, argv)
             self.assertIn("null byte", err.getvalue())
+
+
+class CliLiveTests(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        self.repo_dir = os.path.join(self.work.name, "repo")
+        os.makedirs(self.repo_dir)
+
+    def run_live(self, runner, release="v0.1.31"):
+        argv = ["--release", release, "--repo", "misospace/courier", "--repo-dir", self.repo_dir]
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = ver.main(argv, runner=runner)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_draft_release_with_complete_inventory_passes(self):
+        runner = FakeRunner(
+            is_draft=True,
+            assets=[{"name": "courier-image-inventory-0.1.31.json", "size": 10}],
+            downloads={"courier-image-inventory-0.1.31.json": make_inventory()},
+        )
+        code, out, err = self.run_live(runner)
+        self.assertEqual(code, 0, err)
+        self.assertIn("archive asset is not required", out)
+
+    def test_published_release_with_complete_inventory_passes(self):
+        runner = FakeRunner(
+            is_draft=False,
+            assets=[{"name": "courier-image-inventory-0.1.31.json", "size": 10}],
+            downloads={"courier-image-inventory-0.1.31.json": make_inventory()},
+        )
+        code, out, err = self.run_live(runner)
+        self.assertEqual(code, 0, err)
+
+    def test_draft_release_missing_inventory_asset_fails(self):
+        runner = FakeRunner(is_draft=True, assets=[])
+        code, out, err = self.run_live(runner)
+        self.assertEqual(code, 1)
+        self.assertIn("courier-image-inventory-0.1.31.json is missing or empty", err)
 
 
 if __name__ == "__main__":

@@ -255,10 +255,11 @@ class PublishFlowTests(unittest.TestCase):
         self.assertFalse(runner.uploads[0]["clobber"])
         self.assertEqual(len(runner.script_calls("verify-release-assets.py")), 1)
 
-    def test_draft_release_is_refused(self):
+    def test_draft_release_receives_its_assets(self):
         runner = FakeRunner(release={"isDraft": True, "createdAt": "2026-12-15T05:56:44Z", "assets": []})
-        self.assertEqual(self.run_publish(runner), 1)
-        self.assertEqual(runner.uploads, [])
+        self.assertEqual(self.run_publish(runner), 0)
+        self.assertEqual([upload["name"] for upload in runner.uploads], ["courier-image-inventory-0.1.31.json"])
+        self.assertEqual(len(runner.script_calls("verify-release-assets.py")), 1)
 
     def test_existing_identical_inventory_is_left_unchanged(self):
         local_document = {"schema": "courier-image-inventory-set/v1", "generated_at": "2026-12-15T06:00:00Z", "images": [], "audit": {"passed": True}}

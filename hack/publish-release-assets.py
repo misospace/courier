@@ -10,7 +10,9 @@ The release workflow runs this after the published images pass the
 redistribution gate, and the backfill job runs it for historical releases
 that are still being distributed. One run:
 
-  1. requires the release to be published (not a draft);
+  1. reads the release in draft or published state, because the draft-first
+     workflow attaches its assets before publication and the backfill job
+     targets published releases;
   2. pulls each of the five images (manager, coordinator, coordinator-go,
      harness, harness-go) by its release tag, reads the manifest digest the
      registry serves for it from the image's repo digests, and extracts a
@@ -320,8 +322,6 @@ def main(argv, runner=default_runner):
             release = json.loads(view.stdout)
         except ValueError as exc:
             fail("release", f"cannot parse the gh release view output: {exc}", "re-run the publish")
-        if release.get("isDraft"):
-            fail("release", f"release {args.release} is a draft", "publish the release before attaching its redistribution assets")
         asset_sizes = {}
         for asset in release.get("assets", []):
             if isinstance(asset, dict) and asset.get("name"):
