@@ -1,12 +1,12 @@
 name: Release
 
 on:
-  release:
-    types: [created]
+  push:
+    tags: ["v[0-9]*"]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Published release tag to (re)publish its redistribution assets for (backfill for historical releases). With the input empty the workflow instead re-runs the full release publish for the dispatched ref, so dispatch it against a published release tag: from a branch the run fails the release-version check, and from a tag it rebuilds and re-pushes the images. A full re-publish refuses to run when the release already carries its redistribution assets; use this input to re-publish the assets for a published release without rebuilding its images."
+        description: "Release tag to (re)publish its redistribution assets for (backfill for historical releases). With the input empty the workflow instead re-runs the full release publish for the dispatched ref, so dispatch it against a release tag, draft or published: from a branch the run fails the release-version check, and from a tag it rebuilds and re-pushes the images. A full re-publish refuses to run when the release already carries its redistribution assets; use this input to re-publish the assets for a release without rebuilding its images."
         required: false
         type: string
       replace_assets:
@@ -33,7 +33,7 @@ env:
 
 jobs:
   publish:
-    if: github.event_name == 'release' || github.event.inputs.release_tag == ''
+    if: github.event_name == 'push' || github.event.inputs.release_tag == ''
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -68,6 +68,21 @@ jobs:
             echo "Chart.yaml version=$chart_version appVersion=$app_version does not match tag=$VERSION"
             exit 1
           fi
+
+      - name: Wait for the release to exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in $(seq 1 60); do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "no release exists for tag $GITHUB_REF_NAME after 5 minutes" >&2
+          echo "release-please creates the tag just before it saves the draft release, so check the Release Please workflow run for a failure after tagging" >&2
+          echo "if the tag was created outside release-please, create the release for the tag first, then dispatch this workflow against the tag to run the pipeline" >&2
+          exit 1
 
       - name: Refuse re-publish over published redistribution assets
         env:

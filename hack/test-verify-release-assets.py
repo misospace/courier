@@ -162,6 +162,17 @@ class HelperTests(unittest.TestCase):
         self.assertIn("github.event.inputs.replace_assets", workflow)
         self.assertIn("--replace-assets", workflow)
 
+    def test_release_trigger_is_the_tag_push_and_the_draft_publish_is_last(self):
+        workflow = (REPO / ".github" / "workflows" / "release.yaml").read_text(encoding="utf-8")
+        self.assertRegex(workflow, r"(?m)^  push:\n    tags: \[\"v\[0-9\]\*\"\]\n")
+        self.assertNotRegex(workflow, r"(?m)^  release:\s*$")
+        self.assertIn("github.event_name == 'push'", workflow)
+        self.assertIn("name: Wait for the release to exist", workflow)
+        self.assertLess(
+            workflow.index("Wait for the release to exist"),
+            workflow.index("Publish the draft release"),
+        )
+
 
 class InventoryViolationTests(unittest.TestCase):
     def test_complete_inventory_has_no_violations(self):
