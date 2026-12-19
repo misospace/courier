@@ -19,6 +19,8 @@ import (
 	courierlog "github.com/misospace/courier/internal/log"
 )
 
+const noticeMarkerToken = "courier-notice"
+
 func TestComputeNoticeIDIsDeterministic(t *testing.T) {
 	base := computeNoticeID("run-1", "uid-1", outcomeNeedsDecision, "acme/widgets", 7)
 	if got := computeNoticeID("run-1", "uid-1", outcomeNeedsDecision, "acme/widgets", 7); got != base {

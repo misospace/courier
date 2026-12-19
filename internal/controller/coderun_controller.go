@@ -2031,6 +2031,13 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 		}
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{}, nil)
 	}
+	// A run holding a posted reviewer follow-up decides its wall-clock bound
+	// on every wake, not only on a settled-green one: a check set that never
+	// settles green delays this wake's decision, never the park the bound
+	// promised (#1118).
+	if r.reviewerFollowUpBoundPassed(run) {
+		return r.parkReviewerFollowUpExpired(ctx, run, pr)
+	}
 	return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 }
 
@@ -2082,11 +2089,13 @@ func (r *CoderRunReconciler) settleNoChangeResolved(ctx context.Context, run *co
 
 // startReviewerFollowUp posts the one bounded reviewer follow-up for an
 // answered no-change round (#1118) and holds the run in its verification wait.
-// The notice posts exactly once: the durable record is written only after a
-// successful post, so a restart resumes the same wait instead of double-
-// posting. Every failure — no configured channel or a failed post — fails
-// closed to the operator park instead of replaying: one generation, no retry
-// loop.
+// The durable record is written before the post, so the notice can never post
+// twice: a failed status patch leaves nothing posted, and a controller restart
+// after the record resumes the same wait instead of posting again. If the
+// record lands and the post is then lost, the recorded wait expires to the
+// operator park rather than risk a second notice. Every failure — no
+// configured channel or a refused post — fails closed to the operator park
+// instead of replaying: one generation, no retry loop.
 func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string, evidence PRFeedbackEvidence) (ctrl.Result, error) {
 	number, err := strconv.Atoi(strings.TrimSpace(pr))
 	if r.ReviewerFollowUp == nil || err != nil || number <= 0 {
@@ -2096,14 +2105,6 @@ func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *cou
 			error: "no changes pushed; the reviewer follow-up channel is not configured, so the answered questions cannot be handed back",
 		}, nil)
 	}
-	body := reviewerFollowUpNotice(evidence, r.reviewerFollowUpBound())
-	if err := r.ReviewerFollowUp.PostReviewerFollowUp(ctx, run.Spec.Repo, number, body); err != nil {
-		log.FromContext(ctx).V(1).Info("reviewer follow-up post failed; parking for an operator decision",
-			"run", run.Name, "pr", pr, "error", err.Error())
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-			error: "no changes pushed; the reviewer follow-up notice could not be posted, so the answered questions were not handed back",
-		}, nil)
-	}
 	before := run.DeepCopy()
 	run.Status.ReviewerFollowUp = &courierv1alpha1.ReviewerFollowUpRecord{
 		At:      metav1.NewTime(r.clock().UTC()),
@@ -2111,6 +2112,14 @@ func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *cou
 	}
 	if err := r.patchStatus(ctx, before, run); err != nil {
 		return ctrl.Result{}, err
+	}
+	body := reviewerFollowUpNotice(evidence, r.reviewerFollowUpBound())
+	if err := r.ReviewerFollowUp.PostReviewerFollowUp(ctx, run.Spec.Repo, number, body); err != nil {
+		log.FromContext(ctx).V(1).Info("reviewer follow-up post failed; parking for an operator decision",
+			"run", run.Name, "pr", pr, "error", err.Error())
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the reviewer follow-up notice could not be posted, so the answered questions were not handed back",
+		}, nil)
 	}
 	log.FromContext(ctx).V(1).Info("answered no-change questions handed back to the reviewer; bounded follow-up wait started",
 		"run", run.Name, "pr", pr, "bound", r.reviewerFollowUpBound().String())
@@ -2136,12 +2145,8 @@ func (r *CoderRunReconciler) observeReviewerFollowUp(ctx context.Context, run *c
 	case evidence.Verdict == PRFeedbackResolved:
 		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
 	case evidence.Verdict == PRFeedbackAnsweredQuestions:
-		if !r.clock().Before(run.Status.ReviewerFollowUp.At.Time.Add(r.reviewerFollowUpBound())) {
-			log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed without an answer; parking for an operator decision",
-				"run", run.Name, "pr", pr)
-			return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-				error: fmt.Sprintf("no changes pushed; the reviewer did not answer the bounded follow-up within %s, so the questions remain open", r.reviewerFollowUpBound()),
-			}, nil)
+		if r.reviewerFollowUpBoundPassed(run) {
+			return r.parkReviewerFollowUpExpired(ctx, run, pr)
 		}
 		// The reviewer has not answered yet: keep the bounded wait.
 		return ctrl.Result{RequeueAfter: reviewerFollowUpRequeueDelay}, nil
@@ -2152,6 +2157,24 @@ func (r *CoderRunReconciler) observeReviewerFollowUp(ctx context.Context, run *c
 			error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
 		}, nil)
 	}
+}
+
+// reviewerFollowUpBoundPassed reports whether a posted reviewer follow-up's
+// wait bound has elapsed (#1118).
+func (r *CoderRunReconciler) reviewerFollowUpBoundPassed(run *courierv1alpha1.CoderRun) bool {
+	return run.Status.ReviewerFollowUp != nil &&
+		!r.clock().Before(run.Status.ReviewerFollowUp.At.Time.Add(r.reviewerFollowUpBound()))
+}
+
+// parkReviewerFollowUpExpired parks a run whose reviewer follow-up wait passed
+// its bound without a settling reading (#1118): the reviewer never answered,
+// so the open questions go to an operator.
+func (r *CoderRunReconciler) parkReviewerFollowUpExpired(ctx context.Context, run *courierv1alpha1.CoderRun, pr string) (ctrl.Result, error) {
+	log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed without an answer; parking for an operator decision",
+		"run", run.Name, "pr", pr)
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+		error: fmt.Sprintf("no changes pushed; the reviewer did not answer the bounded follow-up within %s, so the questions remain open", r.reviewerFollowUpBound()),
+	}, nil)
 }
 
 // reviewerFollowUpBound returns the configured reviewer follow-up wait bound.

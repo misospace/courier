@@ -930,13 +930,13 @@ type NoChangeClose struct {
 // ReviewerFollowUpRecord is the durable record of the one bounded reviewer
 // follow-up a declared no-change fix-pr run posted after the forge reading
 // showed a reviewer's questions answered without a push (#1118). It is the
-// run's wait marker: one record per run, written only after the follow-up
-// notice published, so the follow-up never posts twice and a controller
-// restart resumes the same bounded wait.
+// run's wait marker: one record per run, written before the follow-up notice
+// posts, so a status-patch failure or controller restart never posts a second
+// notice; a post lost after the record ends in the bound's park, not a replay.
 type ReviewerFollowUpRecord struct {
-	// At is when the follow-up notice published on the pull request. It
-	// bounds the wait: the run parks for an operator once the follow-up
-	// bound passes without a reviewer answer.
+	// At is when the follow-up wait was recorded: the record lands first and
+	// the notice posts with it. It bounds the wait: the run parks for an
+	// operator once the follow-up bound passes without a reviewer answer.
 	At metav1.Time `json:"at"`
 	// HeadSHA is the pull request head the follow-up was posted against. The
 	// wait re-reads the forge review state as fresh evidence on every wake;
@@ -1251,11 +1251,12 @@ type CoderRunStatus struct {
 	// ReviewerFollowUp records the one bounded reviewer follow-up a declared
 	// no-change fix-pr run posted after the forge reading showed a reviewer's
 	// questions answered by the run's own author without a push (#1118). The
-	// follow-up posts exactly once; the record's posted time bounds the wait:
-	// each wake re-reads the forge review state as fresh evidence under the
-	// same settlement gate, and a reviewer that never answers parks the run
-	// for an operator once the bound passes. Nil means no follow-up was
-	// posted.
+	// follow-up posts exactly once: the record is written before the post, so
+	// no restart or failed patch posts it twice. The record's time bounds the
+	// wait: each wake re-reads the forge review state as fresh evidence under
+	// the same settlement gate, and a reviewer that never answers parks the
+	// run for an operator once the bound passes. Nil means no follow-up was
+	// started.
 	// +optional
 	ReviewerFollowUp *ReviewerFollowUpRecord `json:"reviewerFollowUp,omitempty"`
 

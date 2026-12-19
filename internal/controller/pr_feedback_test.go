@@ -605,7 +605,9 @@ func TestClassifyPRFeedbackTrustedReviewers(t *testing.T) {
 // forge-reported author answered without a push classify as answered-questions
 // and route to the bounded reviewer follow-up. Every boundary fails closed to
 // the ordinary unknown verdict: an unanswered round, an unreported author, a
-// self-round, a listing the forge does not time, and any standing decision.
+// self-round, a listing the forge does not time, an edit to a comment older
+// than the question, Courier's own notice comments under the author's
+// identity, and any standing decision.
 func TestClassifyPRFeedbackAnsweredQuestions(t *testing.T) {
 	const (
 		repo      = "acme/widgets"
@@ -631,7 +633,7 @@ func TestClassifyPRFeedbackAnsweredQuestions(t *testing.T) {
 			issueComments:  []forge.Comment{answered},
 			author:         runAuthor,
 			want:           PRFeedbackAnsweredQuestions,
-			wantEvidenceIn: "answered by the pull request's author",
+			wantEvidenceIn: "followed by a comment from the pull request's author",
 		},
 		{
 			name:    "an inline answer counts",
@@ -664,6 +666,42 @@ func TestClassifyPRFeedbackAnsweredQuestions(t *testing.T) {
 			},
 			author: runAuthor,
 			want:   PRFeedbackUnknown,
+		},
+		{
+			name:    "editing a comment older than the question does not make it an answer",
+			reviews: []forge.Review{asked},
+			issueComments: []forge.Comment{
+				{Author: runAuthor, CreatedAt: "2026-02-03T03:00:00Z", UpdatedAt: answerAt},
+			},
+			author: runAuthor,
+			want:   PRFeedbackUnknown,
+		},
+		{
+			name:    "the executor's own notice under the author identity does not answer",
+			reviews: []forge.Review{asked},
+			issueComments: []forge.Comment{
+				{Author: runAuthor, Body: forge.CourierNoticeMarkerPrefix + "0123456789abcdef -->\n\nneeds a decision", CreatedAt: answerAt},
+			},
+			author: runAuthor,
+			want:   PRFeedbackUnknown,
+		},
+		{
+			name:    "an earlier reviewer follow-up notice does not answer",
+			reviews: []forge.Review{asked},
+			issueComments: []forge.Comment{
+				{Author: runAuthor, Body: reviewerFollowUpNoticeMarker + "\n\n" + "Courier: a comment followed the feedback", CreatedAt: answerAt},
+			},
+			author: runAuthor,
+			want:   PRFeedbackUnknown,
+		},
+		{
+			name:    "a marker outside the first line does not hide an answer",
+			reviews: []forge.Review{asked},
+			issueComments: []forge.Comment{
+				{Author: runAuthor, Body: "answered inline, quoting " + forge.CourierNoticeMarkerPrefix + "x -->", CreatedAt: answerAt},
+			},
+			author: runAuthor,
+			want:   PRFeedbackAnsweredQuestions,
 		},
 		{
 			name:    "an answer at exactly the question time does not count",

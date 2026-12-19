@@ -1053,17 +1053,18 @@ spec:
                   ReviewerFollowUp records the one bounded reviewer follow-up a declared
                   no-change fix-pr run posted after the forge reading showed a reviewer's
                   questions answered by the run's own author without a push (#1118). The
-                  follow-up posts exactly once; the record's posted time bounds the wait:
-                  each wake re-reads the forge review state as fresh evidence under the
-                  same settlement gate, and a reviewer that never answers parks the run
-                  for an operator once the bound passes. Nil means no follow-up was
-                  posted.
+                  follow-up posts exactly once: the record is written before the post, so
+                  no restart or failed patch posts it twice. The record's time bounds the
+                  wait: each wake re-reads the forge review state as fresh evidence under
+                  the same settlement gate, and a reviewer that never answers parks the
+                  run for an operator once the bound passes. Nil means no follow-up was
+                  started.
                 properties:
                   at:
                     description: |-
-                      At is when the follow-up notice published on the pull request. It
-                      bounds the wait: the run parks for an operator once the follow-up
-                      bound passes without a reviewer answer.
+                      At is when the follow-up wait was recorded: the record lands first and
+                      the notice posts with it. It bounds the wait: the run parks for an
+                      operator once the follow-up bound passes without a reviewer answer.
                     format: date-time
                     type: string
                   headSHA:

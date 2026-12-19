@@ -51,13 +51,13 @@ const (
 	PRFeedbackUnknown PRFeedbackVerdict = "unknown"
 	// PRFeedbackAnsweredQuestions means the comment-only shape of #1118: a
 	// reviewer left questions as comment-only feedback (a COMMENTED review),
-	// and the pull request's forge-reported author answered them with comments
-	// without a push, on the observed head. It is not a resolution — no review
-	// acceptance exists — and it never settles the already-addressed gate; it
-	// routes the declared no-change settlement to its one bounded reviewer
-	// follow-up instead of parking the answered round for an operator. An
-	// unanswered round, a standing changes-requested decision, and any reading
-	// the forge cannot establish stay unknown or unresolved as before.
+	// and the pull request's forge-reported author then commented after that
+	// review without a push, on the observed head. It is not a resolution — no
+	// review acceptance exists — and it never settles the already-addressed
+	// gate; it routes the declared no-change settlement to its one bounded
+	// reviewer follow-up instead of parking the answered round for an operator.
+	// An unanswered round, a standing changes-requested decision, and any
+	// reading the forge cannot establish stay unknown or unresolved as before.
 	PRFeedbackAnsweredQuestions PRFeedbackVerdict = "answered-questions"
 )
 
@@ -137,7 +137,9 @@ type reviewerDecision struct {
 // decision on a dismissal's strength would hide a standing request the
 // dismissal never touched. Only the structured review state, author identity
 // and its forge attribution, submission order, review commit, and comment
-// timestamps decide; review and comment bodies never do.
+// timestamps decide; review and comment bodies never do. The one body text
+// consulted is Courier's own notice marker, which only ever removes the
+// operator's own notice comments from consideration and never grants a shape.
 //
 //   - any reviewer whose current decision requests changes is unresolved, on
 //     any commit — a review request is never retired by a different commit,
@@ -168,10 +170,11 @@ type reviewerDecision struct {
 // human — is unaddressed feedback that fails closed: an actionable automated
 // review or comment may itself be the trigger for the handed-out item, so
 // authorship never certifies it as addressed. One comment-only state is
-// classified apart (#1118): reviewer questions answered by the pull request's
-// forge-reported author without a push are answered-questions, routing the
-// settlement to its bounded reviewer follow-up instead of a direct park. The
-// returned evidence is bounded and rendered only from trusted fields.
+// classified apart (#1118): reviewer questions that the pull request's
+// forge-reported author followed with comments, without a push, are
+// answered-questions, routing the settlement to its bounded reviewer
+// follow-up instead of a direct park. The returned evidence is bounded and
+// rendered only from trusted fields.
 func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string, trust PRFeedbackTrust) (PRFeedbackVerdict, string) {
 	headSHA = strings.TrimSpace(headSHA)
 	total := len(reviews)
@@ -322,16 +325,20 @@ func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, revi
 
 // answeredQuestions reports whether the listing carries the #1118 shape: a
 // reviewer left questions as comment-only feedback — a COMMENTED review — and
-// the pull request's forge-reported author then answered with at least one
-// comment published after the latest such review. The shape decides from
-// structured fields only: review state, forge-reported authorship, and
-// publication times. Review and comment bodies never do.
+// the pull request's forge-reported author then published at least one
+// comment after the latest such review. The shape decides from structured
+// fields only: review state, forge-reported authorship, and comment creation
+// times.
 //
 // Fail-closed boundaries: an unreported pull request author cannot attribute
 // the answers; the latest question review authored by the pull request's
-// author is a degenerate self-round, not a handed-back question; and a
-// COMMENTED review or an answer comment the forge does not time cannot be
-// ordered against the rest of the listing.
+// author is a degenerate self-round, not a handed-back question; a COMMENTED
+// review the forge does not time cannot be ordered against the rest of the
+// listing; an answer must be created after the question, so editing an older
+// comment never passes it off as a later answer; and a Courier notice comment
+// posted under the author's identity is the operator's own write, never an
+// answer — its first-line marker is the only body text consulted here, and it
+// only ever deducts a comment from consideration.
 func answeredQuestions(reviews []forge.Review, issueComments, reviewComments []forge.Comment, author string) bool {
 	author = strings.TrimSpace(author)
 	if author == "" {
@@ -362,16 +369,23 @@ func answeredQuestions(reviews []forge.Review, issueComments, reviewComments []f
 			if !strings.EqualFold(strings.TrimSpace(comment.Author), author) {
 				continue
 			}
-			published := strings.TrimSpace(comment.CreatedAt)
-			if updated := strings.TrimSpace(comment.UpdatedAt); updated > published {
-				published = updated
+			if isCourierNotice(comment.Body) {
+				continue
 			}
-			if published != "" && published > latestQuestion {
+			if published := strings.TrimSpace(comment.CreatedAt); published != "" && published > latestQuestion {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// isCourierNotice reports whether a comment carries Courier's own notice
+// marker on its first line. The marker is machine-written identity text, so
+// recognizing it never reads model-authored content.
+func isCourierNotice(body string) bool {
+	line, _, _ := strings.Cut(body, "\n")
+	return strings.HasPrefix(strings.TrimSuffix(line, "\r"), forge.CourierNoticeMarkerPrefix)
 }
 
 // humanReviewAssociation reports whether a forge-reported author association
@@ -446,7 +460,7 @@ func prFeedbackEvidenceUnknownText(headSHA string, total int, comments int, reas
 }
 
 func prFeedbackEvidenceAnsweredText(headSHA string, total int, comments int) string {
-	text := fmt.Sprintf("forge list-reviews: comment-only reviewer questions answered by the pull request's author without a push on head %s; %d review(s) and %d comment(s) observed; the answers await a reviewer decision", headSHA, total, comments)
+	text := fmt.Sprintf("forge list-reviews: comment-only reviewer feedback followed by a comment from the pull request's author without a push on head %s; %d review(s) and %d comment(s) observed; a reviewer decision on the questions is pending", headSHA, total, comments)
 	return boundPRFeedbackEvidence(prFeedbackRedactor.Redact(text))
 }
 

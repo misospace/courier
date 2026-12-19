@@ -518,19 +518,26 @@ on the run branch; the declaration never substitutes for that check (#169):
       an approval pinned to another commit is not proof for the observed head.
       One reading is not parked directly: the #1118 shape — comment-only reviewer
       questions (a COMMENTED review) that the pull request's forge-reported author
-      answered with comments without a push — takes the run's one bounded reviewer
-      follow-up first. The follow-up is a single notice posted through the
-      configured forge comment capability under the explicitly configured comment
-      identity (#727), rendered only from trusted fields; it hands the answered
-      questions back to the reviewer and asks for one re-review. The run holds its
-      verification wait, re-reading the forge review state as fresh evidence on
-      every wake under the same settlement gate: a resolved reading settles the
-      already-addressed outcome, a definite non-resolution or an unreadable reading
-      parks, and once the reviewer bound passes without an answer the run parks for
-      an operator. The follow-up is one generation — no retry loop, no second
-      notice — and every failure of the route fails closed to the ordinary park: no
-      configured comment identity (no follow-up channel), a failed post, an
-      unanswered round, an unreported pull request author, a self-round, or a
+      then followed with a comment created after the review, without a push — takes
+      the run's one bounded reviewer follow-up first; an edit to an older comment is
+      not a later answer, and Courier's own notice comments carry a first-line
+      marker that keeps them from counting as author answers. The follow-up is a
+      single notice posted through the configured forge comment capability under the
+      explicitly configured comment identity (#727), rendered only from trusted
+      fields and worded to the shape the reading established, never claiming the
+      questions were answered; it hands the round back for one re-review. The
+      durable wait record is written before the post, so a failed patch or a
+      controller restart never posts a second notice, and a post lost after the
+      record ends in the bound's park, not a replay. The run holds its verification
+      wait, re-reading the forge review state as fresh evidence on every wake under
+      the same settlement gate: a resolved reading settles the already-addressed
+      outcome, a definite non-resolution or an unreadable reading parks, and once
+      the wall-clock bound passes without an answer the run parks for an operator —
+      the bound is evaluated on every wake, including wakes whose check set is
+      pending or flapping. The follow-up is one generation — no retry loop, no
+      second notice — and every failure of the route fails closed to the ordinary
+      park: no configured comment identity (no follow-up channel), a refused post,
+      an unanswered round, an unreported pull request author, a self-round, or a
       listing the forge does not time. The human head-approval settlement gate is
       unchanged: the follow-up never settles without an approval and never retires
       a changes request. Every other non-settling

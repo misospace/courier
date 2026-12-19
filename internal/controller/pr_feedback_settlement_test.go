@@ -783,16 +783,22 @@ func TestDeclaredNoChangeTrustedReviewerTimeline(t *testing.T) {
 }
 
 // fakeReviewerFollowUp records the bounded reviewer follow-up posts a
-// declared no-change run makes through the forge write seam (#1118).
+// declared no-change run makes through the forge write seam (#1118). postHook,
+// when set, runs inside the post so a test can read durable state at the
+// moment the notice is written.
 type fakeReviewerFollowUp struct {
-	posts  int
-	bodies []string
-	err    error
+	posts    int
+	bodies   []string
+	err      error
+	postHook func()
 }
 
 func (f *fakeReviewerFollowUp) PostReviewerFollowUp(_ context.Context, _ string, _ int, body string) error {
 	f.posts++
 	f.bodies = append(f.bodies, body)
+	if f.postHook != nil {
+		f.postHook()
+	}
 	return f.err
 }
 
@@ -803,7 +809,7 @@ func (f *fakeReviewerFollowUp) PostReviewerFollowUp(_ context.Context, _ string,
 // unsettled outcome — no channel, a failed post, a non-settling wake — fails
 // closed to the operator park.
 func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing.T) {
-	const answeredEvidence = "forge list-reviews: comment-only reviewer questions answered by the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; the answers await a reviewer decision"
+	const answeredEvidence = "forge list-reviews: comment-only reviewer feedback followed by a comment from the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; a reviewer decision on the questions is pending"
 	newRun := func() *courierv1alpha1.CoderRun {
 		run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
 		run.Spec.Mode = courierv1alpha1.ModeFixPR
@@ -871,14 +877,53 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 		if updated.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
 			t.Fatalf("phase = %q, want the operator park after a failed post", updated.Status.Phase)
 		}
-		if updated.Status.ReviewerFollowUp != nil {
-			t.Fatalf("ReviewerFollowUp = %#v, want no record for a follow-up that never posted", updated.Status.ReviewerFollowUp)
+		if updated.Status.ReviewerFollowUp == nil || updated.Status.ReviewerFollowUp.HeadSHA != "abc" {
+			t.Fatalf("ReviewerFollowUp = %#v, want the record written before the post to stand with the park", updated.Status.ReviewerFollowUp)
+		}
+		if followUp.posts != 1 {
+			t.Fatalf("follow-up posts = %d, want one attempt and no replay after the park", followUp.posts)
 		}
 		if len(item.reports) != 1 || item.reports[0].Result != source.ResultBlocked {
 			t.Fatalf("reports = %#v, want one blocked park report", item.reports)
 		}
 		if !strings.Contains(item.reports[0].Error, "could not be posted") {
 			t.Fatalf("report error = %q, want it to name the failed post", item.reports[0].Error)
+		}
+	})
+
+	t.Run("the durable record lands before the notice posts", func(t *testing.T) {
+		item := &admissionSource{}
+		run := newRun()
+		client := phaseClient(t, run)
+		var recordBeforePost []bool
+		followUp := &fakeReviewerFollowUp{postHook: func() {
+			var current courierv1alpha1.CoderRun
+			if err := client.Get(context.Background(), admissionKey("run"), &current); err != nil {
+				t.Errorf("get run during post: %v", err)
+				return
+			}
+			recordBeforePost = append(recordBeforePost, current.Status.ReviewerFollowUp != nil)
+		}}
+		reconciler := &CoderRunReconciler{
+			Client:       client,
+			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+			StatusWriter: status.KubePatchWriter{Client: client},
+			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+				return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
+			}),
+			ReviewerFollowUp: followUp,
+		}
+		for pass := 0; pass < 2; pass++ {
+			if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+				t.Fatalf("Reconcile() pass %d error = %v", pass, err)
+			}
+		}
+		if len(recordBeforePost) != 1 {
+			t.Fatalf("posts = %d, want exactly one", len(recordBeforePost))
+		}
+		if !recordBeforePost[0] {
+			t.Fatal("the notice posted before the durable record was visible: a restart could post a second notice")
 		}
 	})
 
@@ -923,6 +968,12 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 		body := followUp.bodies[0]
 		if !strings.Contains(body, "abc") || !strings.Contains(body, answeredEvidence) {
 			t.Fatalf("notice body = %q, want it rendered from the trusted fields (head and evidence)", body)
+		}
+		if firstLine, _, _ := strings.Cut(body, "\n"); firstLine != reviewerFollowUpNoticeMarker {
+			t.Fatalf("notice first line = %q, want the Courier notice marker %q", firstLine, reviewerFollowUpNoticeMarker)
+		}
+		if strings.Contains(body, "the worker answered") {
+			t.Fatalf("notice body = %q, want the claim kept to the evidence shape, never that the questions were answered", body)
 		}
 		if len(body) > reviewerFollowUpNoticeMax {
 			t.Fatalf("notice body is %d bytes, want at most %d", len(body), reviewerFollowUpNoticeMax)
@@ -1054,7 +1105,7 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 // passes: the follow-up is one generation, the park happens once, and no loop
 // follows (#1118).
 func TestDeclaredNoChangeReviewerFollowUpBoundParksForOperator(t *testing.T) {
-	const answeredEvidence = "forge list-reviews: comment-only reviewer questions answered by the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; the answers await a reviewer decision"
+	const answeredEvidence = "forge list-reviews: comment-only reviewer feedback followed by a comment from the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; a reviewer decision on the questions is pending"
 	item := &admissionSource{}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
 	run.Spec.Mode = courierv1alpha1.ModeFixPR
@@ -1121,7 +1172,7 @@ func TestDeclaredNoChangeReviewerFollowUpBoundParksForOperator(t *testing.T) {
 // fully-gated resolution (#1118).
 func TestDeclaredNoChangeReviewerFollowUpSettlesResolvedWakeAfterBound(t *testing.T) {
 	const (
-		answeredEvidence = "forge list-reviews: comment-only reviewer questions answered by the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; the answers await a reviewer decision"
+		answeredEvidence = "forge list-reviews: comment-only reviewer feedback followed by a comment from the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; a reviewer decision on the questions is pending"
 		resolvedEvidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head abc; 2 review(s) observed"
 	)
 	item := &admissionSource{}
@@ -1166,5 +1217,91 @@ func TestDeclaredNoChangeReviewerFollowUpSettlesResolvedWakeAfterBound(t *testin
 	}
 	if len(item.reports) != 1 || item.reports[0].Result != source.ResultAlreadyAddressed || item.reports[0].Evidence != resolvedEvidence {
 		t.Fatalf("reports = %#v, want one already-addressed report carrying the fresh evidence", item.reports)
+	}
+}
+
+// A posted follow-up parks on its wall-clock bound even when the check set
+// never settles green: a pending observation delays the decision to the next
+// wake and never defers the park the bound promised (#1118).
+func TestDeclaredNoChangeReviewerFollowUpBoundParksWithUnsettledChecks(t *testing.T) {
+	tests := []struct {
+		name      string
+		held      time.Duration
+		wantPhase courierv1alpha1.Phase
+	}{
+		{
+			name:      "bound passed parks without a settled-green observation",
+			held:      defaultReviewerFollowUpBound,
+			wantPhase: courierv1alpha1.PhaseNeedsHuman,
+		},
+		{
+			name:      "open bound keeps waiting on pending checks",
+			held:      defaultReviewerFollowUpBound / 2,
+			wantPhase: courierv1alpha1.PhaseVerifying,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			item := &admissionSource{}
+			started := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+			run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+			run.Spec.Mode = courierv1alpha1.ModeFixPR
+			run.Status.DeclaredNoChange = true
+			run.Status.ReviewerFollowUp = &courierv1alpha1.ReviewerFollowUpRecord{
+				At:      metav1.NewTime(started),
+				HeadSHA: "abc",
+			}
+			client := phaseClient(t, run)
+			reads := 0
+			followUp := &fakeReviewerFollowUp{}
+			reconciler := &CoderRunReconciler{
+				Client:       client,
+				Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+				StatusWriter: status.KubePatchWriter{Client: client},
+				Observer: fakeWorldObserver{observation: PRObservation{
+					PR:     "42",
+					Head:   "abc",
+					Checks: []CheckObservation{{Name: "check-a", State: CheckStatePending}},
+				}},
+				PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+					reads++
+					return PRFeedbackEvidence{}, nil
+				}),
+				ReviewerFollowUp: followUp,
+				Now:              func() time.Time { return started.Add(tt.held) },
+			}
+			result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
+			if err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+			var updated courierv1alpha1.CoderRun
+			if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			if updated.Status.Phase != tt.wantPhase {
+				t.Fatalf("phase = %q, want %s", updated.Status.Phase, tt.wantPhase)
+			}
+			if reads != 0 {
+				t.Fatalf("resolver reads = %d, want the bound decision to need no forge read", reads)
+			}
+			if followUp.posts != 0 {
+				t.Fatalf("follow-up posts = %d, want no second notice", followUp.posts)
+			}
+			if tt.wantPhase == courierv1alpha1.PhaseNeedsHuman {
+				if len(item.reports) != 1 || item.reports[0].Result != source.ResultBlocked {
+					t.Fatalf("reports = %#v, want one blocked park report", item.reports)
+				}
+				if !strings.Contains(item.reports[0].Error, "bounded follow-up") {
+					t.Fatalf("report error = %q, want it to name the expired bound", item.reports[0].Error)
+				}
+				return
+			}
+			if result.RequeueAfter != observationRequeueDelay {
+				t.Fatalf("RequeueAfter = %v, want %v", result.RequeueAfter, observationRequeueDelay)
+			}
+			if len(item.reports) != 0 {
+				t.Fatalf("reports = %#v, want none while the wait holds", item.reports)
+			}
+		})
 	}
 }
