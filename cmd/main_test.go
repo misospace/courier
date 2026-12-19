@@ -1071,7 +1071,7 @@ func TestOperatorCredentialSeamResolvesSecureObserver(t *testing.T) {
 	if token != "single-secret-token" {
 		t.Fatalf("seam credential = %q, want the single upstream credential", token)
 	}
-	observer, err := githubObserver(ctx, reader, "courier-system", secret, key, nil)
+	observer, err := githubObserver(ctx, reader, "courier-system", secret, key, nil, nil)
 	if err != nil {
 		t.Fatalf("githubObserver: %v", err)
 	}
@@ -1439,7 +1439,11 @@ func TestGithubObserverCarriesRegistry(t *testing.T) {
 		Data:       map[string][]byte{"token": []byte("operator-read-token")},
 	}).Build()
 
-	observer, err := githubObserver(context.Background(), reader, "courier-system", "courier-github", "", registry)
+	trusted, err := controller.NewTrustedReviewerPolicy([]string{"acme/widgets=review-bot[bot]"})
+	if err != nil {
+		t.Fatalf("NewTrustedReviewerPolicy: %v", err)
+	}
+	observer, err := githubObserver(context.Background(), reader, "courier-system", "courier-github", "", registry, trusted)
 	if err != nil {
 		t.Fatalf("githubObserver() error = %v", err)
 	}
@@ -1449,6 +1453,9 @@ func TestGithubObserverCarriesRegistry(t *testing.T) {
 	}
 	if got.Registrations != registry {
 		t.Fatal("githubObserver() did not carry the loaded registry onto the observer")
+	}
+	if got.TrustedReviewers != trusted {
+		t.Fatal("githubObserver() did not carry the trusted reviewer policy onto the observer")
 	}
 	if _, err := got.ClientForRepository("acme/widgets"); err != nil {
 		t.Fatalf("ClientForRepository() error = %v, want the observer to route through the registry", err)
@@ -1700,7 +1707,7 @@ func TestStartupReadsSurfaceDeadlineErrors(t *testing.T) {
 	t.Run("GitHub observer read", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 		defer cancel()
-		_, err := githubObserver(ctx, reader, "courier-system", "courier-github", "", nil)
+		_, err := githubObserver(ctx, reader, "courier-system", "courier-github", "", nil, nil)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("githubObserver() error = %v, want a deadline-exceeded error", err)
 		}

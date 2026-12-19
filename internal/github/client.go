@@ -142,6 +142,9 @@ type PullRequest struct {
 	MergedAt       string `json:"merged_at"`
 	Head           Ref    `json:"head"`
 	Base           Ref    `json:"base"`
+	User           struct {
+		Login string `json:"login"`
+	} `json:"user"`
 }
 
 // Ref identifies a branch and its current commit in a pull request response.

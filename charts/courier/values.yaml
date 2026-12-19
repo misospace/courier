@@ -734,6 +734,18 @@ controllers:
         #                               for the pinned head and feeds it to the
         #                               coordinator as structured fix input
         #                               (#755). Empty disables the read.
+        #   --trusted-reviewer          Repeatable opt-in trusted reviewer for
+        #                               no-change review settlement (#1117),
+        #                               shaped owner/repo=login: a forge
+        #                               identity whose current-head approvals
+        #                               may settle a declared no-change fix-pr
+        #                               attempt for exactly that repository. The
+        #                               policy never accepts a trusted reviewer's
+        #                               approval of its own pull request, and the
+        #                               human-association default is unchanged
+        #                               for repositories the policy does not name. Repeat the
+        #                               flag once per reviewer; empty disables
+        #                               the policy.
         args:
           - --leader-elect
           - --git-remote-template=https://github.com/%s.git
@@ -743,6 +755,7 @@ controllers:
           # - --github-token-key=token
           # - --git-author-name=bot
           # - --git-author-email=123456+bot@users.noreply.github.com
+          # - --trusted-reviewer=acme/widgets=review-bot[bot]
         probes:
           liveness:
             enabled: true

@@ -26,15 +26,17 @@ const (
 	// was submitted against never retires its request — a different commit is
 	// not proof a human request was addressed.
 	PRFeedbackUnresolved PRFeedbackVerdict = "unresolved"
-	// PRFeedbackResolved means the review state positively records human
-	// review acceptance of the observed head: at least one reviewer's
-	// current decision is an approval attributable to a human reviewer — a
-	// non-bot account the forge attributes to a repository relationship — and
-	// submitted against the observed head, no reviewer's current decision
-	// requests changes, and no review or comment is more recent than
-	// that approval. Absence of a changes-requested review proves nothing on its
-	// own; an approval against another commit does not certify this head; only
-	// an accepted, head-correlated decision with no newer feedback settles.
+	// PRFeedbackResolved means the review state positively records review
+	// acceptance of the observed head: at least one reviewer's current
+	// decision is an approval attributable to a human reviewer — a non-bot
+	// account the forge attributes to a repository relationship — or listed
+	// by the deployment's opt-in trusted reviewer policy for the repository
+	// and independent of the pull request's author (#1117) — and submitted
+	// against the observed head, no reviewer's current decision requests
+	// changes, and no review or comment is more recent than that approval.
+	// Absence of a changes-requested review proves nothing on its own; an
+	// approval against another commit does not certify this head; only an
+	// accepted, head-correlated decision with no newer feedback settles.
 	PRFeedbackResolved PRFeedbackVerdict = "resolved"
 	// PRFeedbackUnknown means the reading carries no established, current
 	// review acceptance of the observed head — comment-only or decisionless,
@@ -82,6 +84,17 @@ func (f PRFeedbackResolverFunc) PRFeedback(ctx context.Context, repo string, num
 	return f(ctx, repo, number, headSHA)
 }
 
+// PRFeedbackTrust carries the opt-in trusted reviewer posture for one
+// classification (#1117). Policy is the deployment's repository-scoped trust
+// policy; Author is the forge-reported login of the pull request's author, so
+// a trusted approval can be checked for independence. The zero value keeps the
+// human-only default: no approval settles on trust alone, and a policy never
+// widens trust beyond the repository it names.
+type PRFeedbackTrust struct {
+	Policy *TrustedReviewerPolicy
+	Author string
+}
+
 // prFeedbackEvidenceMax bounds one evidence string. The bound is well below
 // the source's own cap so a bounded reading can never be refused as
 // oversized downstream.
@@ -123,19 +136,27 @@ type reviewerDecision struct {
 //     holding a changes-requested decision and no review or comment more
 //     recent than that approval, is resolved — the positive, current
 //     review-state record that queued feedback was accepted without a push;
+//   - a bot can hold a changes-requested decision that blocks a settlement,
+//     but it can grant one only under the deployment's opt-in trust policy:
+//     an approval from a reviewer the policy lists for this repository
+//     (#1117) stands in for human review authority when it is submitted
+//     against the observed head by an account independent of the pull
+//     request's author — an approval by the author itself is self-approval,
+//     and an author the forge does not report cannot be ruled out, so both
+//     fail closed;
 //   - anything else — no decision, an approval attributable only to a forge
-//     bot, an anonymous author, or an account with no attributed repository
-//     relationship, an approval pinned to another commit, feedback newer
-//     than the last head approval, reviews the forge does not order, or
-//     a review state outside the known vocabulary — is unknown.
+//     bot the policy does not list, an anonymous author, or an account with
+//     no attributed repository relationship, an approval pinned to another
+//     commit, feedback newer than the last head approval, reviews the forge
+//     does not order, or a review state outside the known vocabulary — is
+//     unknown.
 //
-// A bot can hold a changes-requested decision that blocks a settlement, but it
-// can never grant one. Any review or comment newer than the last head approval
-// — bot-authored or human — is unaddressed feedback that fails closed: an
-// actionable automated review or comment may itself be the trigger for the
-// handed-out item, so authorship never certifies it as addressed. The returned
-// evidence is bounded and rendered only from trusted fields.
-func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string) (PRFeedbackVerdict, string) {
+// Any review or comment newer than the last head approval — bot-authored or
+// human — is unaddressed feedback that fails closed: an actionable automated
+// review or comment may itself be the trigger for the handed-out item, so
+// authorship never certifies it as addressed. The returned evidence is bounded
+// and rendered only from trusted fields.
+func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string, trust PRFeedbackTrust) (PRFeedbackVerdict, string) {
 	headSHA = strings.TrimSpace(headSHA)
 	total := len(reviews)
 	comments := len(issueComments) + len(reviewComments)
@@ -173,19 +194,38 @@ func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []
 		}
 	}
 	blocking := 0
-	headApprovals, otherCommit, unattributed := 0, 0, 0
+	headApprovals, otherCommit, unattributed, selfApproval, unreportedAuthor := 0, 0, 0, 0, 0
 	latestHeadApproval := ""
 	for author, decision := range decisions {
 		switch decision.state {
 		case "changes_requested":
 			blocking++
 		case "approved":
-			// Human review authority settles: a forge bot, an anonymous
-			// author, or an account the forge does not attribute to a
-			// repository relationship never stands in for it.
-			if author == "" || strings.HasSuffix(strings.ToLower(author), "[bot]") || !humanReviewAssociation(decision.association) {
+			// Human review authority settles; the deployment's opt-in trust
+			// policy (#1117) is the only exception: a reviewer it lists for
+			// this repository stands in for human authority under the same
+			// fences and the independence guard below.
+			human := author != "" &&
+				!strings.HasSuffix(strings.ToLower(author), "[bot]") &&
+				humanReviewAssociation(decision.association)
+			if !human && !trust.Policy.Trusts(repo, author) {
 				unattributed++
 				continue
+			}
+			if !human {
+				// A trusted reviewer must be independent of the change it
+				// accepts: self-approval and an unreported author both fail
+				// closed. The guard is author-scoped — it never compares
+				// against the deployment's own reviewer identity.
+				reportedAuthor := strings.TrimSpace(trust.Author)
+				if reportedAuthor == "" {
+					unreportedAuthor++
+					continue
+				}
+				if strings.EqualFold(author, reportedAuthor) {
+					selfApproval++
+					continue
+				}
 			}
 			if decision.at == "" {
 				unordered = true
@@ -224,19 +264,26 @@ func ClassifyPRFeedback(reviews []forge.Review, issueComments, reviewComments []
 	case headApprovals == 0:
 		reason := "no review decision"
 		switch {
+		case selfApproval > 0:
+			reason = "approval from the pull request's own author"
 		case otherCommit > 0:
 			reason = "approval not on the observed head"
+		case unreportedAuthor > 0:
+			reason = "pull request author unreported; trusted approval not verifiable"
 		case unattributed > 0:
 			reason = "approval not attributable to a human reviewer"
+			if trust.Policy.Configured(repo) {
+				reason = "approval from a reviewer not trusted for this repository"
+			}
 		case total == 0:
 			reason = "no reviews"
 		}
 		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, reason)
 	}
-	// A head-correlated human approval is the settlement candidate. Any review
-	// or comment activity newer than the last such approval is feedback that
-	// approval did not address, so the reading establishes no accepted
-	// resolution of the current head.
+	// A head-correlated approval — human or trusted — is the settlement
+	// candidate. Any review or comment activity newer than the last such
+	// approval is feedback that approval did not address, so the reading
+	// establishes no accepted resolution of the current head.
 	newer, timeMissing := hasNewerFeedback(reviews, issueComments, reviewComments, latestHeadApproval)
 	switch {
 	case timeMissing:
@@ -303,7 +350,7 @@ func prFeedbackEvidenceText(verdict PRFeedbackVerdict, headSHA string, total int
 	if verdict == PRFeedbackUnresolved {
 		text = fmt.Sprintf("forge list-reviews: %d reviewer(s) hold a changes-requested decision on head %s; %d review(s) observed", blocking, headSHA, total)
 	} else {
-		text = fmt.Sprintf("forge list-reviews: %d human approval(s) and no outstanding changes-requested decision on head %s; %d review(s) observed", approving, headSHA, total)
+		text = fmt.Sprintf("forge list-reviews: %d approval(s) and no outstanding changes-requested decision on head %s; %d review(s) observed", approving, headSHA, total)
 	}
 	if comments > 0 {
 		text = fmt.Sprintf("%s; %d comment(s) observed", text, comments)

@@ -488,11 +488,27 @@ on the run branch; the declaration never substitutes for that check (#169):
      and inline-comment listings, the pull request head still current at decision time: a resolved
      reading — a review approval the forge attributes to a repository relationship (a non-bot
      account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER
-     association) submitted against the observed head, no reviewer
+     association), or an approval from a reviewer the deployment's opt-in trusted reviewer policy
+     (`--trusted-reviewer`, repeatable `owner/repo=login`) lists for exactly that repository (#1117) —
+     submitted against the observed head, no reviewer
      holding a changes-requested decision, and no review or comment more recent than that
      approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
      result with the bounded evidence, which the source settles through its already-addressed path
-      without a push claim. A pending already-addressed report is never republished against stored
+      without a push claim. The trusted reviewer policy is deployment configuration: it names
+      verified forge login identities per repository, never infers trust from review text, accepts
+      no unlisted bot, and never accepts self-approval on approvals the forge does not attribute
+      to a repository relationship: on the trusted path, a trusted reviewer that is the pull
+      request's forge-reported author does not settle, and an author the forge does not report
+      cannot be ruled out and also fails closed. The guard is author-scoped: it compares the
+      trusted reviewer only against the pull request's forge-reported author, never against the
+      deployment's own reviewer identity, so a deployment that lists its own reviewer identity in
+      the policy would still let it settle a human-authored pull request — operator
+      misconfiguration, not a policy guarantee. An approval the forge attributes to a repository
+      relationship keeps the unchanged human path, which settles even when the reviewer is the
+      author. Trust is additive: it only adds identities that
+      may stand in for review authority, under the same head-correlation and newer-feedback fences,
+      it never retires another reviewer's changes request, resolves a thread, or authorizes a merge,
+      and repositories the policy does not name keep the human-only default. A pending already-addressed report is never republished against stored
       evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
       that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
       pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
@@ -502,8 +518,10 @@ on the run branch; the declaration never substitutes for that check (#169):
       an approval pinned to another commit is not proof for the observed head. Every non-settling
       outcome parks for an operator via **NeedsHuman** so an unchanged run never silently replays:
       a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
-      comment-only, decisionless, bot-only approval, an approval on a stale commit, an approval the
-      forge does not attribute to a repository relationship, or feedback
+      comment-only, decisionless, bot-only approval outside the trust policy, an approval on a stale commit, an approval the
+      forge does not attribute to a repository relationship, an approval from a reviewer the repository's trust policy does not
+      list, an approval on the trusted path by a reviewer that is the pull request's own author, an approval on the trusted path
+      whose independence cannot be verified because the forge reported no author, or feedback
       newer than the last head approval — and a read that could not be
       taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
       source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
@@ -3850,11 +3868,17 @@ legitimate cluster-wide Node List per launch pass.
     through the evidence-gated review-state read over the complete review, conversation,
     and inline-comment listings: a resolved reading — a review approval the forge attributes to a
     repository relationship (a non-bot account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR,
-    FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER association)
+    FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER association), or an approval from a reviewer the
+    deployment's opt-in trusted reviewer policy (`--trusted-reviewer`, repository-scoped
+    `owner/repo=login` identities) lists for exactly that repository (#1117) —
     submitted against the observed head, no reviewer holding a changes-requested decision,
     no review or comment newer than that approval, and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
-    and bounded evidence. That result rides the settling phase alone: a run parked or failed for
+    and bounded evidence. An approval on the trusted path must be independent of the change: a
+    trusted reviewer that is the pull request's forge-reported author is self-approval, and an
+    author the forge does not report cannot be ruled out, so both fail closed. The guard is
+    author-scoped: it never compares the trusted reviewer against the deployment's own reviewer
+    identity. That result rides the settling phase alone: a run parked or failed for
     another reason keeps its own result even when it carries a pending already-addressed intent.
     A pending already-addressed report is never republished against stored
     evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
@@ -3867,8 +3891,10 @@ legitimate cluster-wide Node List per launch pass.
     wait reactivation re-offers the item to a full worker run without new evidence. Neither CI nor a clean workspace alone
     proves review feedback was addressed, absence of a change request is not proof of
     resolution, a change request is never retired by a new commit, an approval on another
-    commit does not certify the observed head, an approval without a repository attribution does
-    not stand in for human review authority, and no bare declaration settles the attempt. A
+    commit does not certify the observed head, an approval without a repository attribution
+    does not stand in for human review authority unless the deployment's trusted reviewer
+    policy lists that reviewer for the repository, an approval by a trusted reviewer that is
+    the pull request's own author never stands in for it on the trusted path, and no bare declaration settles the attempt. A
   retained pre-migration AwaitingReview no-change report without an
   evidence-verified settlement also fails closed to `waiting-external` on
   replay, without claiming a push or bypassing the head guard; the
