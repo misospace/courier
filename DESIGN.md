@@ -964,6 +964,32 @@ no credential; when a credential Secret is set the request sends
 the #981 rule that a subscription bearer never crosses in cleartext is
 preserved while the common in-cluster case works.
 
+A third builtin provider, `zai`, observes the remaining allowance of a Z.ai
+Coding Plan subscription (#983). The check names a capacity identity and a
+Secret key that holds a Coding Plan API key, and it takes no model name
+because the coding-plan prompt pool is shared across models. The adapter reads
+the quota endpoint at `/api/monitor/usage/quota/limit` and gates on the lower
+of two prompt windows: the 5-hour window and the weekly window. Z.ai reports
+the percent already used, so the remaining percent is `100` minus that value.
+Both windows must be present, and the lower remaining percent wins, so a fresh
+5-hour window never hides a depleted weekly window. The monthly tool-call pool
+meters tool calls rather than model capacity, so it never gates admission. The
+key reaches the endpoint verbatim in the `authorization` header. The endpoint
+refuses a `Bearer` prefix, so the adapter sends none.
+
+The Z.ai quota endpoint is not part of the public Z.ai OpenAPI. Its contract
+comes from the Z.ai client source `zai-org/ZCode`, and it carries no public
+service guarantee, so a shape change fails closed. The endpoint names the
+prompt pool `TOKENS_LIMIT` on older plans and `CREDIT_LIMIT` on V3 plans and
+the team backend, and the two types carry identical window semantics, so the
+adapter reads either and an unknown type fails closed. Z.ai documents the
+plan tiers as Lite, Pro, and Max. It also documents the reset rules: the
+5-hour credits are dynamically refreshed and reset 5 hours after consumption,
+and the weekly credits reset every 7 days from the order. The adapter reads
+the window that the endpoint reports and never computes a reset boundary
+itself. The global origin is `https://api.z.ai`, and a China-region account
+reaches its own host through the `baseURL` override.
+
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or
 terminating. A source may implement optional `CapacityRecoveryPreparer` and
@@ -2748,47 +2774,14 @@ design records the #286 exclusion-overflow outage as the
 motivating case while leaving the overflow *strategy* to #286 and retention to
 #287; #290 owns the source-health semantics and #292 the views this layer feeds.
 
-**Opt-in LiteLLM operator discovery (#958).**
-With `--litellm-operator-namespace` set (repeatable), the manager runs
-in-process passes over the listed namespaces, listing the LiteLLM operator's
-`LiteLLMProxy` and `LiteLLMModel` resources through a dynamic unstructured
-client: no operator types are vendored, and the reads use their own client so
-the cached-client informer boundary is untouched. Each List is paged under a
-hard item cap. Each pass classifies bounded findings — CRDs absent, Forbidden,
-ambiguous bindings, pins confirmed dangling, pins to unobservable targets,
-proxies not `Ready`, Ready proxies no discovered model can bind to, empty
-inventory — and reports them as the `litellm` connector's `discovery`
-capability state and availability in the connector diagnostics vocabulary:
-absent CRDs are unsupported; a pass that could not be completed at all — a
-transport failure, a read truncated at the item cap, or every listed namespace
-refused — is unreachable; a subset of namespaces refused, or any other
-configuration finding (ambiguous binding, dangling pin, proxy not `Ready`, empty
-inventory), is degraded, matching the connector vocabulary where `degraded`
-means reachable-but-failing-a-subset and `unreachable` means not reachable at
-all; otherwise available. Diagnostics are honest
-about their scope: only the listed namespaces and selector are observed, so a
-pin into an unobserved or selector-filtered target is an informational
-out-of-scope finding, `Dangling` fires only where the target namespace's proxy
-inventory was complete, and `Unserved` only where every listed namespace's
-model inventory was read and the proxy's own `status.observedModels` reports
-no folded model, since an unreadable or unlisted namespace could hold a
-serving pin that upstream's count already vouches for.
-Readiness means reconciled-CR evidence, not gateway inference health: a
-`Ready=True` condition stamped with an older `observedGeneration` counts as not
-ready, as the current spec is unreconciled.
-The aggregate state reaches the connector's metric half while the counts and
-capped name samples ride the redacted, debug-gated log half of the same
-diagnostic; nothing beyond them is retained, and no finding is a silent
-fallback. Unset flags build and list nothing: the chart renders neither
-flags nor RBAC, so the default deployment is identical to one without the
-feature. The chart's `litellm` values block renders the flags plus a namespaced
-read-only Role/RoleBinding pair per operator namespace for the operator
-ServiceAccount — never cluster-scoped rules — so a namespace passed directly
-to the manager flags instead of `litellm.operatorNamespaces` needs
-operator-managed RBAC. That grant reads `LiteLLMModel` specs, whose params may
-carry provider keys, so namespace selection should account for that read
-surface. Virtual-key lifecycle, secret binding, and per-run credential minting
-are out of scope; discovery is read-only observation.
+**Model-gateway integration is deployment-supplied.** Courier reaches a model
+gateway only through the deployment's own endpoint and key configuration — the
+chart's `secure.modelGateway` values (URL, key Secret, optional egress pin) or
+the manager's `--model-gateway-url`/`--model-gateway-key-secret` flags — and
+the operator copies the key per run into trusted control only. Courier does not
+discover or manage LiteLLM operator custom resources: an installation that
+previously set the LiteLLM discovery flags or chart values returns to this
+configuration by removing them, and the default deployment never rendered them.
 
 **Portable views and alerts (#292).**
 [docs/observability-dashboards-and-alerts.md](./docs/observability-dashboards-and-alerts.md)

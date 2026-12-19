@@ -23,7 +23,7 @@
   registrations plus the five zap.Options.BindFlags flags and the kubeconfig
   flag controller-runtime's client/config init registers.
   TestGoFlagRegistriesMatchBinaries pins this list to that source. */}}
-{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "litellm-operator-namespace" "litellm-proxy-selector" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
+{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
 {{- /* Explicit args win under Go flag-package semantics, so a two-token
   value counts like the inline form and the chart never appends its own
   value behind it (#1006). The boolean dispatch-enabled and
@@ -557,33 +557,6 @@
 {{- if not $hasEvidenceKeySecret }}{{- $args = append $args (printf "--evidence-intake-key-secret=%s" $evidence.keySecret) }}{{- end }}
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
 {{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
-{{- end }}
-{{- $litellm := .Values.litellm }}
-{{- if $litellm.enabled }}
-{{- if not $litellm.operatorNamespaces }}
-{{- fail "litellm.enabled requires litellm.operatorNamespaces" }}
-{{- end }}
-{{- /* Explicit args win, resolved with Go flag-package semantics so any
-  form (--flag, -flag, --flag value, --flag=value) counts and the manager's
-  own last-occurrence rule decides between it and the rendered value. The
-  repeatable namespace flag accumulates instead of replacing: the chart
-  renders RBAC from litellm.operatorNamespaces, so an explicit namespace
-  adds a flag whose RBAC the operator must provide. A scan the manager
-  would exit on, or a bare watched flag that swallows a following chart
-  flag as its value, fails the render instead. */}}
-{{- $litellmScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "litellm-proxy-selector" "litellm-operator-namespace") "out" $litellmScan) }}
-{{- if get $litellmScan "broken" }}
-{{- fail "controllers.main.containers.main.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag the manager does not define: the manager exits at startup, so litellm discovery cannot render usable flags" }}
-{{- end }}
-{{- if or (hasPrefix "-" (default "" (get $litellmScan "litellm-operator-namespace"))) (hasPrefix "-" (default "" (get $litellmScan "litellm-proxy-selector"))) }}
-{{- fail "a bare --litellm-operator-namespace or --litellm-proxy-selector in controllers.main.containers.main.args takes the next argument as its value, and that argument is a chart-injected flag the manager validates as an invalid namespace or selector: the manager exits at startup" }}
-{{- end }}
-{{- range $ns := $litellm.operatorNamespaces }}
-{{- $flag := printf "--litellm-operator-namespace=%s" $ns }}
-{{- if and (not (has $flag $args)) (ne $ns (get $litellmScan "litellm-operator-namespace")) }}{{- $args = append $args $flag }}{{- end }}
-{{- end }}
-{{- if and $litellm.proxySelector (not (get $litellmScan "litellm-proxy-selector.seen")) }}{{- $args = append $args (printf "--litellm-proxy-selector=%s" $litellm.proxySelector) }}{{- end }}
 {{- end }}
 {{- $contributeAPI := .Values.contributeAPI }}
 {{- if $contributeAPI.enabled }}

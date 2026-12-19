@@ -45,6 +45,7 @@ import (
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/evidence"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/httpserve"
 	"github.com/misospace/courier/internal/topology"
 )
 
@@ -163,23 +164,7 @@ func (i *EvidenceIntake) Start(ctx context.Context) error {
 		IdleTimeout:       120 * time.Second,
 		Handler:           i.Handler(),
 	}
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ln) }()
-
-	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-		_ = ln.Close()
-		return nil
-	case err := <-errCh:
-		_ = ln.Close()
-		if err == http.ErrServerClosed {
-			return nil
-		}
-		return err
-	}
+	return httpserve.ServeUntil(ctx, srv, ln)
 }
 
 // Handler returns the intake's HTTP handler. It is the single entry point for
