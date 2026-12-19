@@ -48,7 +48,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
         run: |
           if [[ "$REF_TYPE" != tag ]]; then
-            echo "dispatch this workflow against a published release tag" >&2
+            echo "dispatch this workflow against a release tag" >&2
             exit 1
           fi
           version="${TAG#v}"
