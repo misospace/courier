@@ -541,6 +541,7 @@
 {{- end }}
 {{- end }}
 {{- $evidence := .Values.evidence }}
+{{- $pendingListenerArg := false }}
 {{- if $evidence.enabled }}
 {{- if not $evidence.keySecret }}
 {{- fail "evidence.enabled requires evidence.keySecret" }}
@@ -550,6 +551,7 @@
 {{- $hasEvidenceKeySecret := hasKey $evidenceScan "evidence-intake-key-secret.seen" }}
 {{- $hasEvidenceBind := hasKey $evidenceScan "evidence-intake-bind.seen" }}
 {{- $hasEvidenceService := hasKey $evidenceScan "evidence-intake-service.seen" }}
+{{- if or (not $hasEvidenceKeySecret) (not $hasEvidenceBind) (not $hasEvidenceService) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasEvidenceKeySecret }}{{- $args = append $args (printf "--evidence-intake-key-secret=%s" $evidence.keySecret) }}{{- end }}
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
 {{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
@@ -564,6 +566,7 @@
 {{- $hasAdmissionKeySecret := hasKey $contributeScan "contribute-admission-key-secret.seen" }}
 {{- $hasAdmissionBind := hasKey $contributeScan "contribute-admission-bind.seen" }}
 {{- $hasReadKeySecret := hasKey $contributeScan "contribute-read-key-secret.seen" }}
+{{- if or (not $hasAdmissionKeySecret) (not $hasAdmissionBind) (and $contributeAPI.readKeySecret (not $hasReadKeySecret)) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasAdmissionKeySecret }}{{- $args = append $args (printf "--contribute-admission-key-secret=%s" $contributeAPI.keySecret) }}{{- end }}
 {{- if not $hasAdmissionBind }}{{- $args = append $args (printf "--contribute-admission-bind=:%d" (int $contributeAPI.port)) }}{{- end }}
 {{- if and $contributeAPI.readKeySecret (not $hasReadKeySecret) }}{{- $args = append $args (printf "--contribute-read-key-secret=%s" $contributeAPI.readKeySecret) }}{{- end }}
@@ -577,6 +580,7 @@
 {{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "readapi-token-secret" "readapi-bind") "out" $readAPIScan) }}
 {{- $hasReadAPITokenSecret := hasKey $readAPIScan "readapi-token-secret.seen" }}
 {{- $hasReadAPIBind := hasKey $readAPIScan "readapi-bind.seen" }}
+{{- if or (not $hasReadAPITokenSecret) (not $hasReadAPIBind) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasReadAPITokenSecret }}{{- $args = append $args (printf "--readapi-token-secret=%s" $readAPI.keySecret) }}{{- end }}
 {{- if not $hasReadAPIBind }}{{- $args = append $args (printf "--readapi-bind=:%d" (int $readAPI.port)) }}{{- end }}
 {{- end }}
@@ -589,6 +593,7 @@
 {{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "operator-api-token-secret" "operator-api-bind") "out" $operatorAPIScan) }}
 {{- $hasOperatorAPITokenSecret := hasKey $operatorAPIScan "operator-api-token-secret.seen" }}
 {{- $hasOperatorAPIBind := hasKey $operatorAPIScan "operator-api-bind.seen" }}
+{{- if or (not $hasOperatorAPITokenSecret) (not $hasOperatorAPIBind) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasOperatorAPITokenSecret }}{{- $args = append $args (printf "--operator-api-token-secret=%s" $operatorAPI.keySecret) }}{{- end }}
 {{- if not $hasOperatorAPIBind }}{{- $args = append $args (printf "--operator-api-bind=:%d" (int $operatorAPI.port)) }}{{- end }}
 {{- end }}
@@ -648,6 +653,13 @@
 {{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "contribute-read-key-secret" "contribute-admission-bind" "contribute-admission-key-secret" "contribute-read-key" "contribute-admission-key") "out" $statusRead) }}
 {{- if get $statusRead "broken" }}
 {{- fail "controllers.main.containers.main.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag the manager does not define: the manager exits at startup, so the release cannot render a manager that runs" }}
+{{- end }}
+{{- /* A values-enabled listener family the chart still has to inject cannot
+  reach a manager whose raw args stop at a positional argument or --: the
+  appended flags ride behind the boundary and the listener stays silently
+  off, so refuse the boundary instead. */}}
+{{- if and $pendingListenerArg (get $statusRead "stopped") }}
+{{- fail "controllers.main.containers.main.args carry a positional argument or --: the values-derived flags the chart appends for the enabled listeners ride behind where Go stops flag parsing, so the manager never parses them and the configured listeners never start" }}
 {{- end }}
 {{- $effectiveReadKeySecret := trim (default "" (get $statusRead "contribute-read-key-secret")) }}
 {{- $effectiveAdmissionKeySecret := trim (default "" (get $statusRead "contribute-admission-key-secret")) }}
