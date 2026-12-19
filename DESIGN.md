@@ -537,11 +537,11 @@ on the run branch; the declaration never substitutes for that check (#169):
       the bound is evaluated on every wake, including wakes whose check set is
       pending or flapping. The follow-up is one generation — no retry loop, no
       second notice — and every failure of the route fails closed to the ordinary
-       park: no configured comment identity (no follow-up channel), a refused post,
-       an unanswered round, an unreported pull request author, a self-round, a
-       comment-only review the forge reports against a commit other than the observed
-       head, or a listing the forge does not time. The human head-approval settlement
-       gate is
+      park: no configured comment identity (no follow-up channel), a refused post,
+      an unanswered round, an unreported pull request author, a self-round, a
+      comment-only review the forge reports against a commit other than the observed
+      head, or a listing the forge does not time. The human head-approval settlement
+      gate is
       unchanged: the follow-up never settles without an approval and never retires
       a changes request. Every other non-settling
       outcome parks for an operator via **NeedsHuman** so an unchanged run never silently replays:
