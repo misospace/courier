@@ -196,8 +196,8 @@ def download_inventory(release, repo, inventory_name, work, runner):
 
 
 def release_asset_view(release, repo, runner):
-    """Return (is_draft, asset name to size) for the live release via gh."""
-    command = ["gh", "release", "view", release, "--repo", repo, "--json", "isDraft,assets"]
+    """Return the asset name to size map for the live release via gh."""
+    command = ["gh", "release", "view", release, "--repo", repo, "--json", "assets"]
     result = runner(command)
     if result.returncode != 0:
         fail("release", f"gh release view failed: {result.stderr.strip() or result.stdout.strip()}", f"check that release {release} exists in {repo}")
@@ -209,7 +209,7 @@ def release_asset_view(release, repo, runner):
     for asset in view.get("assets", []):
         if isinstance(asset, dict) and asset.get("name"):
             sizes[asset["name"]] = asset.get("size") or 0
-    return bool(view.get("isDraft")), sizes
+    return sizes
 
 
 def main(argv, runner=default_runner):
@@ -250,7 +250,7 @@ def run(args, runner):
     work = None
     try:
         if args.repo:
-            _, sizes = release_asset_view(args.release, args.repo, runner)
+            sizes = release_asset_view(args.release, args.repo, runner)
             asset_files = {name: size > 0 for name, size in sizes.items()}
             if asset_files.get(inventory_name):
                 work = tempfile.mkdtemp(prefix="courier-release-assets-")
