@@ -549,3 +549,66 @@ func TestObserverPRFeedbackTrustedReviewerTimeline(t *testing.T) {
 		})
 	}
 }
+
+// The #1118 shape through the observer's read: comment-only reviewer questions
+// answered by the pull request's forge-reported author classify as
+// answered-questions, and the reading routes the declared no-change settlement
+// to its bounded reviewer follow-up. An unanswered round keeps the unknown
+// verdict.
+func TestObserverPRFeedbackAnsweredQuestions(t *testing.T) {
+	const runAuthor = "courier-worker[bot]"
+	reviews := `[{"id":1,"state":"COMMENTED","body":"does the settlement deferral window stay bounded?","submitted_at":"2026-02-01T04:05:06Z","commit_id":"` + feedbackHead + `","author_association":"NONE","user":{"login":"pr-reviewer[bot]"}}]`
+	answers, err := json.Marshal([]map[string]any{feedbackComment(1, runAuthor, "2026-02-02T04:05:06Z")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pull := `{"number":7,"state":"open","head":{"sha":"` + feedbackHead + `","ref":"agent/run","repo":{"full_name":"acme/widgets"}},"base":{"repo":{"full_name":"acme/widgets"},"ref":"main"},"user":{"login":"` + runAuthor + `"}}`
+	serve := func(issueComments string) (Observer, *httptest.Server) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
+				fmt.Fprint(w, reviews)
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/issues/7/comments":
+				fmt.Fprint(w, issueComments)
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/comments":
+				fmt.Fprint(w, `[]`)
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7":
+				fmt.Fprint(w, pull)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		client, err := NewClient(server.URL, "token")
+		if err != nil {
+			server.Close()
+			t.Fatalf("build client: %v", err)
+		}
+		return Observer{Client: client}, server
+	}
+
+	t.Run("questions answered by the author are answered-questions", func(t *testing.T) {
+		observer, server := serve(string(answers))
+		defer server.Close()
+		evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+		if err != nil {
+			t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+		}
+		if evidence.Verdict != controller.PRFeedbackAnsweredQuestions {
+			t.Fatalf("Verdict = %q, want %q (evidence: %s)", evidence.Verdict, controller.PRFeedbackAnsweredQuestions, evidence.Evidence)
+		}
+	})
+
+	t.Run("unanswered questions stay unknown", func(t *testing.T) {
+		observer, server := serve(`[]`)
+		defer server.Close()
+		evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+		if err != nil {
+			t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+		}
+		if evidence.Verdict != controller.PRFeedbackUnknown {
+			t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackUnknown)
+		}
+	})
+}

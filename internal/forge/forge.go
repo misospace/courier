@@ -260,6 +260,13 @@ type Review struct {
 	AuthorAssociation string
 }
 
+// CourierNoticeMarkerPrefix is the first-line prefix of every Courier-authored
+// notice comment: Courier writes it as the body's exact first line, never as
+// model text and never carrying a secret. A consumer that must not read
+// Courier's own writes as fresh participant feedback matches this prefix; the
+// identity suffix after it is producer-defined.
+const CourierNoticeMarkerPrefix = "<!-- courier-notice:"
+
 // Comment is a provider-neutral comment on a pull request or work item.
 type Comment struct {
 	ID     string

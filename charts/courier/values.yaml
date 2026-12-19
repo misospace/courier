@@ -704,11 +704,15 @@ controllers:
         #                               --git-token-key, or token
         #   --work-item-comment-credential-secret
         #                               Secret carrying the operator's own
-        #                               forge write credential for work-item
-        #                               close announcements; configured
-        #                               explicitly, never falls back to the
-        #                               observer/read credential; empty
-        #                               disables the announcement (#727)
+        #                               forge write credential for
+        #                               operator-authored forge comments
+        #                               (work-item close announcements and
+        #                               bounded reviewer follow-up notices);
+        #                               configured explicitly, never falls
+        #                               back to the observer/read credential;
+        #                               empty disables the announcements and
+        #                               the reviewer follow-up channel
+        #                               (#727/#1118)
         #   --work-item-comment-credential-key
         #                               Optional key within it; requires
         #                               --work-item-comment-credential-secret

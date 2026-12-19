@@ -201,7 +201,7 @@ func main() {
 	flag.StringVar(&githubAppPrivateKeySecret, "github-app-private-key-secret", "", "Operator-namespace Secret containing a GitHub App PEM private key; never passed to run pods.")
 	flag.StringVar(&githubAppPrivateKeyName, "github-app-private-key-name", "private-key.pem", "Key in --github-app-private-key-secret containing the GitHub App PEM private key.")
 	flag.StringVar(&githubAppEndpoint, "github-app-endpoint", "https://api.github.com/", "GitHub REST API endpoint used for App installation token exchange and operator observation.")
-	flag.StringVar(&workItemCommentCredentialSecret, "work-item-comment-credential-secret", "", "Secret carrying the operator's own forge WRITE credential for work-item close announcements; must be configured explicitly — never falls back to the observer/read credential; empty disables the announcement entirely (#727).")
+	flag.StringVar(&workItemCommentCredentialSecret, "work-item-comment-credential-secret", "", "Secret carrying the operator's own forge WRITE credential for operator-authored forge comments (work-item close announcements and bounded reviewer follow-up notices); must be configured explicitly — never falls back to the observer/read credential; empty disables the announcements and the reviewer follow-up channel entirely (#727/#1118).")
 	flag.StringVar(&workItemCommentCredentialKey, "work-item-comment-credential-key", "", "Optional key in the work-item comment credential Secret; requires --work-item-comment-credential-secret.")
 	flag.StringVar(&executorEnvironmentSecret, "executor-environment-secret", "", "Optional Secret exposed as coordinator environment variables for model/provider configuration.")
 	flag.StringVar(&gitAuthorName, "git-author-name", defaults.Git.AuthorName, "Git author name rendered into operator-created coordinator pods; empty falls back to the explicit default. Separate from any forge authentication identity (#317).")
@@ -842,7 +842,7 @@ func main() {
 		os.Exit(1)
 	}
 	if observerDisabled(commentObserver) {
-		setupLog.Info("work-item close announcements disabled; no --work-item-comment-credential-secret configured")
+		setupLog.Info("work-item close announcements and reviewer follow-up disabled; no --work-item-comment-credential-secret configured")
 	}
 
 	var worldObserver controller.WorldObserver
@@ -1184,6 +1184,7 @@ func main() {
 		Observer:                   worldObserver,
 		PullRequests:               pullRequestReader(worldObserver),
 		PRFeedback:                 prFeedbackResolver(worldObserver),
+		ReviewerFollowUp:           reviewerFollowUpPoster(commentObserver),
 		WorkItemComments:           workItemCommenter(commentObserver),
 		WorkItemLinks:              workItemLinker(commentObserver),
 		Events:                     runEvents,
@@ -1361,6 +1362,49 @@ func workItemCommenter(observer controller.WorldObserver) controller.WorkItemCom
 		return nil
 	}
 	return alreadyDoneCommenter{observer: githubObserver}
+}
+
+// reviewerFollowUpPoster gives the reconciler the optional reviewer follow-up
+// write seam (#1118): the explicitly configured forge comment identity's
+// repository-selected provider, checked for the comment capability at the
+// seam. A deployment without the write identity has no follow-up channel, so
+// this returns nil and the answered no-change round fails closed to the
+// operator park like every other unsettled reading.
+func reviewerFollowUpPoster(observer controller.WorldObserver) controller.ReviewerFollowUpPoster {
+	githubObserver, ok := observer.(couriergithub.Observer)
+	if !ok || githubObserver.Client == nil {
+		return nil
+	}
+	return reviewerFollowUpCommenter{observer: githubObserver}
+}
+
+// reviewerFollowUpCommenter posts a declared no-change run's one bounded
+// reviewer follow-up notice (#1118) through the explicitly configured comment
+// identity's repository-selected forge provider. The write is attempted only
+// when the resolved provider explicitly offers the comment capability, so the
+// capability is checked at the seam rather than assumed.
+type reviewerFollowUpCommenter struct {
+	observer couriergithub.Observer
+}
+
+var _ controller.ReviewerFollowUpPoster = reviewerFollowUpCommenter{}
+
+func (c reviewerFollowUpCommenter) PostReviewerFollowUp(ctx context.Context, repo string, number int, body string) error {
+	if repo == "" {
+		return fmt.Errorf("reviewer follow-up: run has no repository")
+	}
+	if number <= 0 {
+		return fmt.Errorf("reviewer follow-up: invalid pull request number %d", number)
+	}
+	provider, err := c.observer.ProviderForRepository(repo)
+	if err != nil {
+		return fmt.Errorf("reviewer follow-up: %w", err)
+	}
+	if !provider.Capabilities().Available(forge.CapabilityComment).Available {
+		return fmt.Errorf("reviewer follow-up: provider for %s does not offer the comment capability", repo)
+	}
+	_, err = provider.CommentPullRequest(ctx, forge.PullRequestRef{Repo: repo, Number: number}, body)
+	return err
 }
 
 // workItemLinker gives the reconciler the forge-web link renderer the
