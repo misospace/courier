@@ -1133,11 +1133,13 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if strings.Contains(retention, "--done-retention=15m") {
 		t.Fatal("two-token --done-retention arg did not win over the retention.done value")
 	}
-	if count := strings.Count(retention, "--done-retention"); count != 1 {
-		t.Fatalf("two-token --done-retention produced %d mentions, want exactly 1:\n%s", count, retention)
+	// Counts anchor to the manager Deployment so unrelated documents can't trip them.
+	retentionDoc := findDocument(t, retention, "kind: Deployment", "name: courier")
+	if count := strings.Count(retentionDoc, "--done-retention"); count != 1 {
+		t.Fatalf("two-token --done-retention produced %d mentions, want exactly 1:\n%s", count, retentionDoc)
 	}
-	if count := strings.Count(retention, "5m"); count != 1 {
-		t.Fatalf("two-token --done-retention value produced %d mentions, want exactly 1:\n%s", count, retention)
+	if count := strings.Count(retentionDoc, "5m"); count != 1 {
+		t.Fatalf("two-token --done-retention value produced %d mentions, want exactly 1:\n%s", count, retentionDoc)
 	}
 
 	// failed-retention: the values-derived flag must not ride behind the
@@ -1149,11 +1151,12 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if strings.Contains(failedRetention, "--failed-retention=72h") {
 		t.Fatal("two-token --failed-retention arg did not win over the retention.failed value")
 	}
-	if count := strings.Count(failedRetention, "--failed-retention"); count != 1 {
-		t.Fatalf("two-token --failed-retention produced %d mentions, want exactly 1:\n%s", count, failedRetention)
+	failedRetentionDoc := findDocument(t, failedRetention, "kind: Deployment", "name: courier")
+	if count := strings.Count(failedRetentionDoc, "--failed-retention"); count != 1 {
+		t.Fatalf("two-token --failed-retention produced %d mentions, want exactly 1:\n%s", count, failedRetentionDoc)
 	}
-	if count := strings.Count(failedRetention, "48h"); count != 1 {
-		t.Fatalf("two-token --failed-retention value produced %d mentions, want exactly 1:\n%s", count, failedRetention)
+	if count := strings.Count(failedRetentionDoc, "48h"); count != 1 {
+		t.Fatalf("two-token --failed-retention value produced %d mentions, want exactly 1:\n%s", count, failedRetentionDoc)
 	}
 
 	// needs-human-retention: the values-derived flag must not ride behind the
@@ -1165,11 +1168,12 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if strings.Contains(needsHumanRetention, "--needs-human-retention=240h") {
 		t.Fatal("two-token --needs-human-retention arg did not win over the retention.needsHuman value")
 	}
-	if count := strings.Count(needsHumanRetention, "--needs-human-retention"); count != 1 {
-		t.Fatalf("two-token --needs-human-retention produced %d mentions, want exactly 1:\n%s", count, needsHumanRetention)
+	needsHumanRetentionDoc := findDocument(t, needsHumanRetention, "kind: Deployment", "name: courier")
+	if count := strings.Count(needsHumanRetentionDoc, "--needs-human-retention"); count != 1 {
+		t.Fatalf("two-token --needs-human-retention produced %d mentions, want exactly 1:\n%s", count, needsHumanRetentionDoc)
 	}
-	if count := strings.Count(needsHumanRetention, "120h"); count != 1 {
-		t.Fatalf("two-token --needs-human-retention value produced %d mentions, want exactly 1:\n%s", count, needsHumanRetention)
+	if count := strings.Count(needsHumanRetentionDoc, "120h"); count != 1 {
+		t.Fatalf("two-token --needs-human-retention value produced %d mentions, want exactly 1:\n%s", count, needsHumanRetentionDoc)
 	}
 
 	// terminal-audit-keep: a chart-appended --terminal-audit-keep=9 behind the
@@ -1181,12 +1185,13 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if strings.Contains(terminalAuditKeep, "--terminal-audit-keep=9") {
 		t.Fatal("two-token --terminal-audit-keep arg did not win over the retention.auditKeep value")
 	}
-	if count := strings.Count(terminalAuditKeep, "--terminal-audit-keep"); count != 1 {
-		t.Fatalf("two-token --terminal-audit-keep produced %d mentions, want exactly 1:\n%s", count, terminalAuditKeep)
+	terminalAuditKeepDoc := findDocument(t, terminalAuditKeep, "kind: Deployment", "name: courier")
+	if count := strings.Count(terminalAuditKeepDoc, "--terminal-audit-keep"); count != 1 {
+		t.Fatalf("two-token --terminal-audit-keep produced %d mentions, want exactly 1:\n%s", count, terminalAuditKeepDoc)
 	}
 	// A numeric value renders as a quoted YAML scalar, unlike the bare duration values above.
-	if count := strings.Count(terminalAuditKeep, "\"5\""); count != 1 {
-		t.Fatalf("two-token --terminal-audit-keep value produced %d mentions, want exactly 1:\n%s", count, terminalAuditKeep)
+	if count := strings.Count(terminalAuditKeepDoc, "\"5\""); count != 1 {
+		t.Fatalf("two-token --terminal-audit-keep value produced %d mentions, want exactly 1:\n%s", count, terminalAuditKeepDoc)
 	}
 
 	// leader-election-id: same rule for the ownership value.
