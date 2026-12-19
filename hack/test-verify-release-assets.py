@@ -186,37 +186,81 @@ class InventoryViolationTests(unittest.TestCase):
 
 class ReleaseAssetCheckTests(unittest.TestCase):
     def test_missing_inventory_asset_is_reported(self):
-        violations = ver.check_release_assets({}, "/nonexistent/manifest.json", "inv-0.1.31.json", "arc-0.1.31.tar.gz")
+        violations = ver.check_release_assets({}, "/nonexistent/manifest.json", "inv-0.1.31.json", "arc-0.1.31.tar.gz", "v0.1.31")
         self.assertTrue(any("missing or empty" in violation[2] for violation in violations))
 
     def test_archive_required_only_when_manifest_exists(self):
         with tempfile.TemporaryDirectory() as repo:
-            manifest = os.path.join(repo, "config", "third-party-source-manifest.json")
-            os.makedirs(os.path.dirname(manifest))
-            with open(manifest, "w", encoding="utf-8") as handle:
-                handle.write("{}")
+            manifest = self.write_manifest(repo, "v0.1.31")
             violations = ver.check_release_assets(
-                {"inv-0.1.31.json": True}, manifest, "inv-0.1.31.json", "arc-0.1.31.tar.gz"
+                {"inv-0.1.31.json": True}, manifest, "inv-0.1.31.json", "arc-0.1.31.tar.gz", "v0.1.31"
             )
             self.assertTrue(any("third-party source manifest exists" in violation[2] for violation in violations))
 
     def test_archive_present_passes_with_manifest(self):
         with tempfile.TemporaryDirectory() as repo:
-            manifest = os.path.join(repo, "config", "third-party-source-manifest.json")
-            os.makedirs(os.path.dirname(manifest))
-            with open(manifest, "w", encoding="utf-8") as handle:
-                handle.write("{}")
+            manifest = self.write_manifest(repo, "v0.1.31")
             violations = ver.check_release_assets(
                 {"inv-0.1.31.json": True, "arc-0.1.31.tar.gz": True},
                 manifest,
                 "inv-0.1.31.json",
                 "arc-0.1.31.tar.gz",
+                "v0.1.31",
             )
             self.assertEqual(violations, [])
 
     def test_no_manifest_means_archive_not_required(self):
-        violations = ver.check_release_assets({"inv-0.1.31.json": True}, "/nonexistent/manifest.json", "inv-0.1.31.json", "arc-0.1.31.tar.gz")
+        violations = ver.check_release_assets({"inv-0.1.31.json": True}, "/nonexistent/manifest.json", "inv-0.1.31.json", "arc-0.1.31.tar.gz", "v0.1.31")
         self.assertEqual(violations, [])
+
+    def write_manifest(self, repo, release):
+        manifest = os.path.join(repo, "config", "third-party-source-manifest.json")
+        os.makedirs(os.path.dirname(manifest))
+        with open(manifest, "w", encoding="utf-8") as handle:
+            json.dump({"release": release}, handle)
+        return manifest
+
+
+class ManifestBindingTests(unittest.TestCase):
+    def test_manifest_for_another_release_is_a_violation_and_does_not_require_the_archive(self):
+        with tempfile.TemporaryDirectory() as repo:
+            manifest = os.path.join(repo, "config", "third-party-source-manifest.json")
+            os.makedirs(os.path.dirname(manifest))
+            with open(manifest, "w", encoding="utf-8") as handle:
+                json.dump({"release": "v0.2.0"}, handle)
+            violations = ver.check_release_assets(
+                {"inv-0.1.31.json": True}, manifest, "inv-0.1.31.json", "arc-0.1.31.tar.gz", "v0.1.31"
+            )
+            self.assertEqual(len(violations), 1)
+            target, asset, problem, action = violations[0]
+            self.assertEqual(target, "release")
+            self.assertEqual(asset, ver.MANIFEST_RELATIVE_PATH)
+            self.assertIn("keyed to release 'v0.2.0', not v0.1.31", problem)
+            self.assertIn("v0.1.31", action)
+
+    def test_manifest_without_a_release_key_is_a_violation(self):
+        with tempfile.TemporaryDirectory() as repo:
+            manifest = os.path.join(repo, "config", "third-party-source-manifest.json")
+            os.makedirs(os.path.dirname(manifest))
+            with open(manifest, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            violations = ver.check_release_assets(
+                {"inv-0.1.31.json": True, "arc-0.1.31.tar.gz": True}, manifest, "inv-0.1.31.json", "arc-0.1.31.tar.gz", "v0.1.31"
+            )
+            self.assertEqual(len(violations), 1)
+            self.assertIn("keyed to release None", violations[0][2])
+
+    def test_unparseable_manifest_is_a_violation(self):
+        with tempfile.TemporaryDirectory() as repo:
+            manifest = os.path.join(repo, "config", "third-party-source-manifest.json")
+            os.makedirs(os.path.dirname(manifest))
+            with open(manifest, "w", encoding="utf-8") as handle:
+                handle.write("{not json")
+            violations = ver.check_release_assets(
+                {"inv-0.1.31.json": True}, manifest, "inv-0.1.31.json", "arc-0.1.31.tar.gz", "v0.1.31"
+            )
+            self.assertEqual(len(violations), 1)
+            self.assertIn("cannot be read", violations[0][2])
 
 
 class CliOfflineTests(unittest.TestCase):
@@ -261,7 +305,7 @@ class CliOfflineTests(unittest.TestCase):
         manifest = os.path.join(self.repo, "config", "third-party-source-manifest.json")
         os.makedirs(os.path.dirname(manifest))
         with open(manifest, "w", encoding="utf-8") as handle:
-            handle.write("{}")
+            json.dump({"release": "v0.1.31"}, handle)
         result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
         self.assertEqual(result.returncode, 1)
         self.assertIn("courier-third-party-source-0.1.31.tar.gz", result.stderr)
@@ -272,12 +316,22 @@ class CliOfflineTests(unittest.TestCase):
         manifest = os.path.join(self.repo, "config", "third-party-source-manifest.json")
         os.makedirs(os.path.dirname(manifest))
         with open(manifest, "w", encoding="utf-8") as handle:
-            handle.write("{}")
+            json.dump({"release": "v0.1.31"}, handle)
         archive = os.path.join(self.assets, "courier-third-party-source-0.1.31.tar.gz")
         with open(archive, "wb") as handle:
             handle.write(b"fixture")
         result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_manifest_keyed_to_another_release_fails(self):
+        self.seed_inventory()
+        manifest = os.path.join(self.repo, "config", "third-party-source-manifest.json")
+        os.makedirs(os.path.dirname(manifest))
+        with open(manifest, "w", encoding="utf-8") as handle:
+            json.dump({"release": "v0.2.0"}, handle)
+        result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("keyed to release 'v0.2.0', not v0.1.31", result.stderr)
 
     def test_bad_tag_fails_with_actionable_error(self):
         self.seed_inventory()
@@ -324,7 +378,7 @@ class CliOfflineTests(unittest.TestCase):
         manifest = os.path.join(self.repo, "config", "third-party-source-manifest.json")
         os.makedirs(os.path.dirname(manifest))
         with open(manifest, "w", encoding="utf-8") as handle:
-            handle.write("{}")
+            json.dump({"release": "v0.1.31"}, handle)
         os.symlink(real, os.path.join(self.assets, "courier-third-party-source-0.1.31.tar.gz"))
         result = run_cli("--release", "v0.1.31", "--assets-dir", self.assets, "--repo-dir", self.repo)
         self.assertEqual(result.returncode, 1)

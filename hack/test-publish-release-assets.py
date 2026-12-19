@@ -121,7 +121,7 @@ class FakeRunner:
                     json.dump({"schema": "courier-image-inventory-set/v1", "generated_at": "2026-12-15T06:00:00Z", "images": [], "audit": {"passed": True}}, handle)
                 return CommandResult()
             if script == "package-third-party-source.py":
-                out = command[2]
+                out = command[-1]
                 with open(out, "wb") as handle:
                     handle.write(b"fixture-archive")
                 return CommandResult()
@@ -224,6 +224,18 @@ class PublishFlowTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return pub.main(argv, runner=runner)
 
+    def make_released_dir(self):
+        released = os.path.join(self.work.name, "released")
+        os.makedirs(released, exist_ok=True)
+        return released
+
+    def write_manifest(self, directory, release):
+        manifest = os.path.join(directory, "config", "third-party-source-manifest.json")
+        os.makedirs(os.path.dirname(manifest), exist_ok=True)
+        with open(manifest, "w", encoding="utf-8") as handle:
+            json.dump({"schema": "courier-third-party-source-manifest/v1", "release": release, "components": []}, handle)
+        return manifest
+
     def test_happy_path_uploads_inventory_and_verifies(self):
         runner = FakeRunner()
         self.assertEqual(self.run_publish(runner), 0)
@@ -281,6 +293,76 @@ class PublishFlowTests(unittest.TestCase):
         self.assertEqual(self.run_publish(runner), 0)
         self.assertEqual(runner.script_calls("package-third-party-source.py"), [])
 
+    def test_merge_reads_the_pins_from_the_released_revision(self):
+        released = self.make_released_dir()
+        runner = FakeRunner()
+        self.assertEqual(self.run_publish(runner, extra=["--released-dir", released]), 0)
+        extracts = runner.script_calls("inventory-image-packages.py")
+        merge = next(command for command in extracts if "merge" in command)
+        self.assertEqual(merge[merge.index("--repo") + 1], released)
+        for command in extracts:
+            self.assertEqual(os.path.dirname(os.path.dirname(command[1])), self.repo_dir)
+
+    def test_merge_reads_the_pins_from_the_repo_dir_when_no_released_dir_is_given(self):
+        runner = FakeRunner()
+        self.assertEqual(self.run_publish(runner), 0)
+        merge = next(command for command in runner.script_calls("inventory-image-packages.py") if "merge" in command)
+        self.assertEqual(merge[merge.index("--repo") + 1], self.repo_dir)
+
+    def test_manifest_comes_from_the_released_revision(self):
+        released = self.make_released_dir()
+        manifest = self.write_manifest(released, "v0.1.31")
+        runner = FakeRunner()
+        self.assertEqual(self.run_publish(runner, extra=["--released-dir", released]), 0)
+        assembler_call = runner.script_calls("package-third-party-source.py")[0]
+        self.assertEqual(assembler_call[2], manifest)
+        self.assertIn("courier-third-party-source-0.1.31.tar.gz", [upload["name"] for upload in runner.uploads])
+
+    def test_manifest_in_the_tools_checkout_does_not_attach_to_a_historical_release(self):
+        self.write_manifest(self.repo_dir, "v0.1.31")
+        released = self.make_released_dir()
+        runner = FakeRunner()
+        self.assertEqual(self.run_publish(runner, extra=["--released-dir", released]), 0)
+        self.assertEqual(runner.script_calls("package-third-party-source.py"), [])
+        self.assertEqual([upload["name"] for upload in runner.uploads], ["courier-image-inventory-0.1.31.json"])
+
+    def test_manifest_keyed_to_another_release_is_refused_before_any_command(self):
+        self.write_manifest(self.repo_dir, "v0.2.0")
+        runner = FakeRunner()
+        self.assertEqual(self.run_publish(runner), 1)
+        self.assertEqual(runner.commands, [])
+        self.assertEqual(runner.uploads, [])
+
+    def test_manifest_without_a_release_key_is_refused_before_any_command(self):
+        manifest = os.path.join(self.repo_dir, "config", "third-party-source-manifest.json")
+        os.makedirs(os.path.dirname(manifest))
+        with open(manifest, "w", encoding="utf-8") as handle:
+            json.dump({"schema": "courier-third-party-source-manifest/v1", "components": []}, handle)
+        runner = FakeRunner()
+        self.assertEqual(self.run_publish(runner), 1)
+        self.assertEqual(runner.commands, [])
+
+    def test_unparseable_manifest_is_refused_before_any_command(self):
+        manifest = os.path.join(self.repo_dir, "config", "third-party-source-manifest.json")
+        os.makedirs(os.path.dirname(manifest))
+        with open(manifest, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        runner = FakeRunner()
+        self.assertEqual(self.run_publish(runner), 1)
+        self.assertEqual(runner.commands, [])
+
+    def test_verifier_receives_the_released_revision_dir(self):
+        released = self.make_released_dir()
+        runner = FakeRunner()
+        self.assertEqual(self.run_publish(runner, extra=["--released-dir", released]), 0)
+        verify = runner.script_calls("verify-release-assets.py")[0]
+        self.assertEqual(verify[verify.index("--repo-dir") + 1], released)
+
+    def test_missing_released_dir_is_refused_before_any_command(self):
+        runner = FakeRunner()
+        self.assertEqual(self.run_publish(runner, extra=["--released-dir", os.path.join(self.work.name, "nope")]), 1)
+        self.assertEqual(runner.commands, [])
+
     def test_merge_failure_propagates(self):
         runner = FakeRunner(merge_rc=1, merge_stderr="error: inventory: Debian package bash has no exact source version; map it")
         self.assertEqual(self.run_publish(runner), 1)
@@ -332,6 +414,7 @@ class PublishFlowTests(unittest.TestCase):
             ["--release", "v0.1.31", "--repo", "misospace/courier", "--image", "manager=ghcr.io/misospace/cou\x00rier", *pairs],
             ["--release", "v0.1.31", "--repo", "misospace/courier", "--snapshot", "20260101T00\x0000Z", *pairs],
             ["--release", "v0.1.31", "--repo", "misospace/courier", "--repo-dir", self.repo_dir + "\x00x", *pairs],
+            ["--release", "v0.1.31", "--repo", "misospace/courier", "--released-dir", self.repo_dir + "\x00x", *pairs],
             ["--release", "v0.1.31", "--repo", "misospace/courier", "--work-dir", os.path.join(self.work.name, "work") + "\x00x", *pairs],
         ]
         for argv in cases:

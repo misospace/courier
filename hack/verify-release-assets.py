@@ -22,9 +22,10 @@ The checks:
     of kind "manifest" that the entry's own repo digests also carry;
   - the inventory audit passed; every audit failure is reported with its
     target, problem, and action;
-  - when <repo-dir>/config/third-party-source-manifest.json exists, the
-    archive asset courier-third-party-source-<version>.tar.gz is present and
-    non-empty; without a manifest the archive is not required, because the
+  - when <repo-dir>/config/third-party-source-manifest.json exists, its
+    release key must name the release being verified, and the archive asset
+    courier-third-party-source-<version>.tar.gz is present and non-empty;
+    without a manifest the archive is not required, because the
     redistribution contract records the archive exceptions (docs/licensing.md).
 
 Every violation is one line on standard error naming the target, the asset,
@@ -127,7 +128,20 @@ def inventory_violations(document, inventory_name):
     return violations
 
 
-def check_release_assets(asset_files, manifest_path, inventory_name, archive_name):
+def manifest_binding_violation(manifest_path, release):
+    """The (target, asset, problem, action) tuple for a manifest not keyed to release, or None."""
+    try:
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return ("release", MANIFEST_RELATIVE_PATH, f"the third-party source manifest cannot be read: {exc}", "fix the manifest so the check can bind it to the release")
+    declared = manifest.get("release") if isinstance(manifest, dict) else None
+    if declared != release:
+        return ("release", MANIFEST_RELATIVE_PATH, f"the third-party source manifest is keyed to release {declared!r}, not {release}", f"verify against the released revision's checkout, or curate the manifest for {release}")
+    return None
+
+
+def check_release_assets(asset_files, manifest_path, inventory_name, archive_name, release):
     """Return one (target, asset, problem, action) tuple per release-asset violation.
 
     asset_files maps asset name to whether the asset is present and non-empty.
@@ -137,10 +151,14 @@ def check_release_assets(asset_files, manifest_path, inventory_name, archive_nam
         violations.append(
             ("release", inventory_name, f"the inventory asset {inventory_name} is missing or empty from the release", "run hack/publish-release-assets.py for this release tag")
         )
-    if os.path.isfile(manifest_path) and not asset_files.get(archive_name):
-        violations.append(
-            ("release", archive_name, "the third-party source manifest exists but the archive asset is missing or empty from the release", "run hack/package-third-party-source.py with the manifest and upload the archive to the release")
-        )
+    if os.path.isfile(manifest_path):
+        binding = manifest_binding_violation(manifest_path, release)
+        if binding is not None:
+            violations.append(binding)
+        elif not asset_files.get(archive_name):
+            violations.append(
+                ("release", archive_name, "the third-party source manifest exists but the archive asset is missing or empty from the release", "run hack/package-third-party-source.py with the manifest and upload the archive to the release")
+            )
     return violations
 
 
@@ -186,7 +204,7 @@ def main(argv):
     parser.add_argument("--release", required=True, help="release tag, for example v0.1.31")
     parser.add_argument("--repo", help="repository OWNER/NAME; read the live release through gh")
     parser.add_argument("--assets-dir", help="directory of files standing in for the release assets (offline check)")
-    parser.add_argument("--repo-dir", help="repository checkout that carries config/third-party-source-manifest.json (default: the checkout containing this script)")
+    parser.add_argument("--repo-dir", help="repository checkout that carries config/third-party-source-manifest.json for the release being verified; for a historical release, the released revision's checkout (default: the checkout containing this script)")
     parser.add_argument("--inventory", help="inventory asset name (default: courier-image-inventory-<version>.json)")
     parser.add_argument("--archive", help="archive asset name (default: courier-third-party-source-<version>.tar.gz)")
     args = parser.parse_args(argv)
@@ -238,7 +256,7 @@ def run(args):
             if asset_files.get(inventory_name):
                 inventory_path = candidate
 
-        violations = check_release_assets(asset_files, manifest_path, inventory_name, archive_name)
+        violations = check_release_assets(asset_files, manifest_path, inventory_name, archive_name, args.release)
         if inventory_path is not None:
             document = load_inventory(inventory_path, inventory_name)
             violations.extend(inventory_violations(document, inventory_name))

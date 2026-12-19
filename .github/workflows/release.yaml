@@ -407,6 +407,12 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
 
+      - name: Checkout released revision
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.inputs.release_tag }}
+          path: released-source
+
       - name: Log in to GHCR
         uses: docker/login-action@v4.8.0
         with:
@@ -422,6 +428,7 @@ jobs:
           python3 hack/publish-release-assets.py \
             --release "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
+            --released-dir released-source \
             --image "manager=$MANAGER_IMAGE" \
             --image "coordinator=$COORDINATOR_IMAGE" \
             --image "coordinator-go=$TOOLCHAIN_IMAGE" \

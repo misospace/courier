@@ -4,7 +4,7 @@
 Usage:
   publish-release-assets.py --release TAG --repo OWNER/NAME
       --image TARGET=REPO [--image ...] [--snapshot TS] [--repo-dir DIR]
-      [--work-dir DIR]
+      [--released-dir DIR] [--work-dir DIR]
 
 The release workflow runs this after the published images pass the
 redistribution gate, and the backfill job runs it for historical releases
@@ -20,13 +20,23 @@ that are still being distributed. One run:
      mapping to the release creation day so re-runs are deterministic;
   4. attaches the inventory to the release, replacing it only when the
      existing asset differs once generated_at is ignored;
-  5. when config/third-party-source-manifest.json exists in the checkout,
-     builds courier-third-party-source-<version>.tar.gz with
-     hack/package-third-party-source.py and attaches it the same way; without
-     a manifest the archive is not required, because the redistribution
+  5. when config/third-party-source-manifest.json exists in the released
+     revision's checkout, requires the manifest's release key to name the
+     requested release tag, then builds courier-third-party-source-<version>.tar.gz
+     with hack/package-third-party-source.py and attaches it the same way;
+     without a manifest the archive is not required, because the redistribution
      contract records the archive exceptions (docs/licensing.md);
   6. runs hack/verify-release-assets.py against the live release and
      propagates its result.
+
+--repo-dir names the trusted checkout that carries the hack tools.
+--released-dir names the released revision's checkout, which carries the
+release-specific inputs: the declared build pins the inventory records as
+provenance and the third-party source manifest. The two are the same
+checkout for a normal release. The backfill job checks the published tag
+out alongside the default branch, so a historical inventory never records
+current pins as its provenance and a manifest keyed to another release
+cannot be attached under this release's asset name.
 
 Merge and the gate stay the enforcement points for completeness: merge fails
 with the package, the component, and the required action when an image
@@ -92,6 +102,22 @@ def version_from_tag(tag):
     if not match:
         fail("release", f"tag {tag!r} is not a v-prefixed semver tag", "pass the release tag, for example v0.1.31")
     return match.group(1)
+
+
+def require_manifest_release(manifest_path, release):
+    """The archive manifest must be keyed to the release it is attached to."""
+    try:
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, UnicodeError, ValueError) as exc:
+        fail("manifest", f"cannot read {manifest_path}: {exc}", "fix the third-party source manifest and re-run")
+    declared = manifest.get("release") if isinstance(manifest, dict) else None
+    require(
+        declared == release,
+        "manifest",
+        f"the manifest is keyed to release {declared!r}, not {release}",
+        f"curate config/third-party-source-manifest.json for {release}",
+    )
 
 
 def asset_names(version):
@@ -195,7 +221,7 @@ def parse_images(pairs):
     return images
 
 
-def build_inventory(runner, repo_dir, images, version, snapshot, work):
+def build_inventory(runner, repo_dir, released_dir, images, version, snapshot, work):
     inv_script = os.path.join(repo_dir, "hack", "inventory-image-packages.py")
     inventory_name, _ = asset_names(version)
     documents_dir = os.path.join(work, "documents")
@@ -226,7 +252,7 @@ def build_inventory(runner, repo_dir, images, version, snapshot, work):
             "--in", documents_dir,
             "--require", ",".join(REQUIRED_TARGETS),
             "--snapshot", snapshot,
-            "--repo", repo_dir,
+            "--repo", released_dir,
             "--out", out,
         ],
         "inventory",
@@ -241,7 +267,8 @@ def main(argv, runner=default_runner):
     parser.add_argument("--repo", required=True, help="repository OWNER/NAME")
     parser.add_argument("--image", action="append", default=[], metavar="TARGET=REPO", help=f"image repository per target (repeatable, one for each of {', '.join(REQUIRED_TARGETS)})")
     parser.add_argument("--snapshot", help="snapshot.debian.org timestamp (default: the release creation day)")
-    parser.add_argument("--repo-dir", help="repository checkout with the hack tools and the source manifest (default: the checkout containing this script)")
+    parser.add_argument("--repo-dir", help="repository checkout with the hack tools (default: the checkout containing this script)")
+    parser.add_argument("--released-dir", help="checkout of the released revision that carries the release-specific inputs: the declared build pins for the inventory provenance and config/third-party-source-manifest.json (default: --repo-dir)")
     parser.add_argument("--work-dir", help="working directory for the generated assets (default: a temporary directory)")
     args = parser.parse_args(argv)
 
@@ -252,12 +279,17 @@ def main(argv, runner=default_runner):
             require_clean_argument("--image", pair)
         require_clean_argument("--snapshot", args.snapshot)
         require_clean_argument("--repo-dir", args.repo_dir)
+        require_clean_argument("--released-dir", args.released_dir)
         require_clean_argument("--work-dir", args.work_dir)
         version = version_from_tag(args.release)
         inventory_name, archive_name = asset_names(version)
         images = parse_images(args.image)
         repo_dir = args.repo_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        manifest_path = os.path.join(repo_dir, MANIFEST_RELATIVE_PATH)
+        released_dir = args.released_dir or repo_dir
+        require(os.path.isdir(released_dir), "input", f"the released revision directory {released_dir!r} does not exist", "check out the release tag, or pass --released-dir pointing at the released revision")
+        manifest_path = os.path.join(released_dir, MANIFEST_RELATIVE_PATH)
+        if os.path.isfile(manifest_path):
+            require_manifest_release(manifest_path, args.release)
 
         view = run_command(
             runner,
@@ -280,7 +312,7 @@ def main(argv, runner=default_runner):
         work = args.work_dir or tempfile.mkdtemp(prefix="courier-release-assets-")
         created_work = args.work_dir is None
         try:
-            inventory_path = build_inventory(runner, repo_dir, images, version, snapshot, work)
+            inventory_path = build_inventory(runner, repo_dir, released_dir, images, version, snapshot, work)
             action = sync_asset(runner, args.release, args.repo, inventory_name, inventory_path, asset_sizes, inventories_equal)
             print(f"{inventory_name}: {action}")
 
@@ -296,7 +328,7 @@ def main(argv, runner=default_runner):
                 action = sync_asset(runner, args.release, args.repo, archive_name, archive_path, asset_sizes, files_equal)
                 print(f"{archive_name}: {action}")
             else:
-                print(f"{archive_name}: skipped, no third-party source manifest in {repo_dir} while the redistribution contract records the archive exception")
+                print(f"{archive_name}: skipped, no third-party source manifest in {released_dir} while the redistribution contract records the archive exception")
 
             verify = runner(
                 [
@@ -304,7 +336,7 @@ def main(argv, runner=default_runner):
                     os.path.join(repo_dir, "hack", "verify-release-assets.py"),
                     "--release", args.release,
                     "--repo", args.repo,
-                    "--repo-dir", repo_dir,
+                    "--repo-dir", released_dir,
                 ]
             )
             if verify.stdout:
