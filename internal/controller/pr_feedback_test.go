@@ -757,6 +757,24 @@ func TestClassifyPRFeedbackAnsweredQuestions(t *testing.T) {
 			want:          PRFeedbackUnknown,
 		},
 		{
+			name: "a question review against an older head than the observed one fails closed",
+			reviews: []forge.Review{
+				{Author: reviewer, State: "COMMENTED", SubmittedAt: question, Commit: "olderhead"},
+			},
+			issueComments: []forge.Comment{answered},
+			author:        runAuthor,
+			want:          PRFeedbackUnknown,
+		},
+		{
+			name: "a question review the forge does not pin to a commit fails closed",
+			reviews: []forge.Review{
+				{Author: reviewer, State: "COMMENTED", SubmittedAt: question},
+			},
+			issueComments: []forge.Comment{answered},
+			author:        runAuthor,
+			want:          PRFeedbackUnknown,
+		},
+		{
 			name: "a standing changes request outranks the answered shape",
 			reviews: []forge.Review{
 				asked,
