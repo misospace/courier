@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Published release tag to (re)publish its redistribution assets for (backfill for historical releases). With the input empty the workflow instead re-runs the full release publish, so dispatch it against a published release tag."
+        description: "Published release tag to (re)publish its redistribution assets for (backfill for historical releases). With the input empty the workflow instead re-runs the full release publish, so dispatch it against a published release tag. A full re-publish refuses to run when the release already carries its redistribution assets; use this input to re-publish the assets for a published release without rebuilding its images."
         required: false
         type: string
 
@@ -64,6 +64,20 @@ jobs:
             echo "Chart.yaml version=$chart_version appVersion=$app_version does not match tag=$VERSION"
             exit 1
           fi
+
+      - name: Refuse re-publish over published redistribution assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          published=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for asset in "courier-image-inventory-$VERSION.json" "courier-third-party-source-$VERSION.tar.gz"; do
+            if echo "$published" | grep -Fxq "$asset"; then
+              echo "release $GITHUB_REF_NAME already carries $asset; a full re-publish rebuilds the images and would move the tag past the published evidence" >&2
+              echo "re-publish the assets for the published tag with the release_tag input, or remove the published assets first when the images must be rebuilt" >&2
+              exit 1
+            fi
+          done
 
       - name: Set up Go
         uses: actions/setup-go@v7.1.0
