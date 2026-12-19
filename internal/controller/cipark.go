@@ -796,12 +796,9 @@ func (r *CoderRunReconciler) settleCIParkGreen(ctx context.Context, run *courier
 		}
 	}
 	if run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR {
-		// A no-change attempt on an open pull request waits for
-		// authoritative resolution instead of claiming a push.
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseBlockedExternal, observation.PR, terminalLifecycleIntent{
-			error:      "no changes pushed; queued feedback resolution is not verified",
-			diagnostic: buildTerminalDiagnostic(r.clock(), nil, "", "", "", false, nil, ""),
-		}, nil)
+		// A no-change attempt on an open pull request settles only on an
+		// evidence-gated reading of the forge review state (#1025).
+		return r.settleDeclaredNoChange(ctx, run, observation.PR, observation.Head)
 	}
 	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, observation.PR, terminalLifecycleIntent{}, nil)
 }

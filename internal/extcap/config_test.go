@@ -3,6 +3,7 @@ package extcap
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const minimalChecks = `
@@ -26,8 +27,8 @@ func TestParseChecksAppliesDefaults(t *testing.T) {
 	if *got.BlockAtPercent != DefaultBlockAtPercent || *got.ResumeAtPercent != DefaultResumeAtPercent {
 		t.Fatalf("thresholds = %v/%v, want %v/%v", got.BlockAtPercent, got.ResumeAtPercent, DefaultBlockAtPercent, DefaultResumeAtPercent)
 	}
-	if got.PollIntervalSeconds != 60 || got.TimeoutSeconds != 10 {
-		t.Fatalf("interval/timeout = %d/%d, want 60/10", got.PollIntervalSeconds, got.TimeoutSeconds)
+	if *got.PollIntervalSeconds != 60 || *got.TimeoutSeconds != 10 {
+		t.Fatalf("interval/timeout = %d/%d, want 60/10", *got.PollIntervalSeconds, *got.TimeoutSeconds)
 	}
 	if got.BaseURL != miniMaxDefaultBaseURL {
 		t.Fatalf("BaseURL = %q, want %q", got.BaseURL, miniMaxDefaultBaseURL)
@@ -64,6 +65,43 @@ func TestParseChecksPercentExplicitValues(t *testing.T) {
 			}
 			if *checks[0].BlockAtPercent != DefaultBlockAtPercent || *checks[0].ResumeAtPercent != DefaultResumeAtPercent {
 				t.Fatalf("thresholds = %v/%v, want defaults", *checks[0].BlockAtPercent, *checks[0].ResumeAtPercent)
+			}
+		})
+	}
+}
+
+func TestParseChecksSecondsExplicitValues(t *testing.T) {
+	const base = `checks:
+  - capacityID: minimax-pool
+    provider: minimax
+    modelName: general
+    credentialSecretName: courier-minimax
+    credentialSecretKey: token
+`
+	for _, tc := range []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"interval zero rejected", "    pollIntervalSeconds: 0\n", "pollIntervalSeconds"},
+		{"interval negative rejected", "    pollIntervalSeconds: -5\n", "pollIntervalSeconds"},
+		{"timeout zero rejected", "    timeoutSeconds: 0\n", "timeoutSeconds"},
+		{"timeout negative rejected", "    timeoutSeconds: -5\n", "timeoutSeconds"},
+		{"explicit null takes default", "    pollIntervalSeconds: null\n    timeoutSeconds: null\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checks, err := ParseChecks([]byte(base + tc.extra))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseChecks error = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseChecks: %v", err)
+			}
+			if *checks[0].PollIntervalSeconds != int(DefaultPollInterval/time.Second) || *checks[0].TimeoutSeconds != int(DefaultTimeout/time.Second) {
+				t.Fatalf("interval/timeout = %v/%v, want defaults", *checks[0].PollIntervalSeconds, *checks[0].TimeoutSeconds)
 			}
 		})
 	}
@@ -162,13 +200,16 @@ func TestValidateCheck(t *testing.T) {
 		{"percent negative", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(-1), percent(60) }), "blockAtPercent"},
 		{"block explicit zero rejected", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(0), percent(60) }), "blockAtPercent"},
 		{"resume explicit zero rejected", mutate(func(c *CheckConfig) { c.BlockAtPercent, c.ResumeAtPercent = percent(30), percent(0) }), "resumeAtPercent"},
-		{"interval too small", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = 4 }), "pollIntervalSeconds"},
-		{"interval too large", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = 3601 }), "pollIntervalSeconds"},
-		{"timeout too small", mutate(func(c *CheckConfig) { c.TimeoutSeconds = -1 }), "timeoutSeconds"},
-		{"timeout too large", mutate(func(c *CheckConfig) { c.TimeoutSeconds = 121 }), "timeoutSeconds"},
+		{"interval too small", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(4) }), "pollIntervalSeconds"},
+		{"interval too large", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(3601) }), "pollIntervalSeconds"},
+		{"interval explicit zero rejected", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(0) }), "pollIntervalSeconds"},
+		{"interval negative rejected", mutate(func(c *CheckConfig) { c.PollIntervalSeconds = seconds(-1) }), "pollIntervalSeconds"},
+		{"timeout too small", mutate(func(c *CheckConfig) { c.TimeoutSeconds = seconds(-1) }), "timeoutSeconds"},
+		{"timeout too large", mutate(func(c *CheckConfig) { c.TimeoutSeconds = seconds(121) }), "timeoutSeconds"},
+		{"timeout explicit zero rejected", mutate(func(c *CheckConfig) { c.TimeoutSeconds = seconds(0) }), "timeoutSeconds"},
 		{"freshness below floor", mutate(func(c *CheckConfig) { c.MaxAgeSeconds = 4 }), "maxAgeSeconds"},
 		{"freshness above cap", mutate(func(c *CheckConfig) { c.MaxAgeSeconds = 86401 }), "maxAgeSeconds"},
-		{"freshness below poll interval", mutate(func(c *CheckConfig) { c.PollIntervalSeconds, c.MaxAgeSeconds = 120, 60 }), "must cover at least one poll interval"},
+		{"freshness below poll interval", mutate(func(c *CheckConfig) { c.PollIntervalSeconds, c.MaxAgeSeconds = seconds(120), 60 }), "must cover at least one poll interval"},
 		{"missing secret name", mutate(func(c *CheckConfig) { c.CredentialSecretName = "" }), "credentialSecretName is required"},
 		{"invalid secret name", mutate(func(c *CheckConfig) { c.CredentialSecretName = "Bad Name" }), "DNS-1123 subdomain"},
 		{"missing secret key", mutate(func(c *CheckConfig) { c.CredentialSecretKey = "" }), "credentialSecretKey is required"},
@@ -363,4 +404,77 @@ func TestValidateCheckMinimaxForbidsQueryAndSampleAge(t *testing.T) {
 			t.Fatalf("ValidateCheck error = %v, want credentialSecretKey required", err)
 		}
 	})
+}
+
+func zaiCheck() CheckConfig {
+	return CheckConfig{
+		CapacityID:           "zai-pool",
+		ProviderName:         ProviderZai,
+		CredentialSecretName: "courier-zai",
+		CredentialSecretKey:  "token",
+	}
+}
+
+// TestValidateCheckZai pins the zai check's validation contract: the coding
+// plan key reference is mandatory, the shared prompt pool takes no modelName,
+// the provider has no query or backend-sample dimension, and the origin stays
+// on https unless the host is loopback (#983).
+func TestValidateCheckZai(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     CheckConfig
+		wantErr string
+	}{
+		{"valid", zaiCheck(), ""},
+		{"modelName rejected", func() CheckConfig { c := zaiCheck(); c.ModelName = "glm-4.6"; return c }(), "no model dimension"},
+		{"query rejected", func() CheckConfig { c := zaiCheck(); c.Query = "up"; return c }(), "does not read a query expression"},
+		{"maxSampleAgeSeconds rejected", func() CheckConfig { c := zaiCheck(); c.MaxSampleAgeSeconds = 60; return c }(), "maxSampleAgeSeconds is not supported"},
+		{"missing credential secret name", func() CheckConfig { c := zaiCheck(); c.CredentialSecretName = ""; return c }(), "credentialSecretName is required"},
+		{"missing credential secret key", func() CheckConfig { c := zaiCheck(); c.CredentialSecretKey = ""; return c }(), "credentialSecretKey is required"},
+		{"http origin rejected", func() CheckConfig { c := zaiCheck(); c.BaseURL = "http://api.z.ai"; return c }(), "https"},
+		{"china region origin accepted", func() CheckConfig { c := zaiCheck(); c.BaseURL = "https://bigmodel.cn"; return c }(), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			err := ValidateCheck(&cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateCheck: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateCheck error = %v, want containing %q", err, tc.wantErr)
+			}
+			if !strings.HasPrefix(err.Error(), "check ") {
+				t.Fatalf("error %q lacks check prefix", err)
+			}
+		})
+	}
+}
+
+// TestParseChecksZaiAppliesDefaults pins that a zai check takes the global
+// origin and no model name, because the coding plan prompt pool is shared
+// across models (#983).
+func TestParseChecksZaiAppliesDefaults(t *testing.T) {
+	const doc = `checks:
+  - capacityID: zai-pool
+    provider: zai
+    credentialSecretName: courier-zai
+    credentialSecretKey: token
+`
+	checks, err := ParseChecks([]byte(doc))
+	if err != nil {
+		t.Fatalf("ParseChecks: %v", err)
+	}
+	if checks[0].BaseURL != zaiDefaultBaseURL {
+		t.Fatalf("BaseURL = %q, want %q", checks[0].BaseURL, zaiDefaultBaseURL)
+	}
+	if checks[0].ModelName != "" {
+		t.Fatalf("ModelName = %q, want empty", checks[0].ModelName)
+	}
+	if _, err := ParseChecks([]byte(doc + "    modelName: glm-4.6\n")); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("ParseChecks(modelName) error = %v, want not supported", err)
+	}
 }

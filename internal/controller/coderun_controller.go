@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +60,7 @@ const (
 	provisioningCollisionStuckTerminatingReason             = "StuckTerminatingPod"
 	lifecycleReportSupportedCondition                       = "LifecycleReportSupported"
 	lifecycleReportPendingReason                            = "Pending"
+	lifecycleReportPendingAlreadyAddressedReason            = "PendingAlreadyAddressed"
 	lifecycleReportPendingBlockedReportParksPRFixReason     = "PendingBlockedReportParksPRFix"
 	lifecycleReportPendingWithErrorReason                   = "PendingWithError"
 	lifecycleReportPendingExternalVerificationFailureReason = "PendingExternalVerificationFailure"
@@ -87,6 +89,19 @@ type terminalLifecycleIntent struct {
 	// transition atomically with it (for example a closed-unmerged pull
 	// request settling AwaitingReview as NeedsHuman, #277).
 	conditions []metav1.Condition
+	// alreadyAddressed marks the evidence-verified no-change settlement
+	// (#1025): the run settles AwaitingReview and the source receives the
+	// already-addressed result with bounded evidence, never a push claim.
+	alreadyAddressed bool
+	// evidence is the bounded reading that supports an already-addressed
+	// settlement. Meaningful only with alreadyAddressed.
+	evidence string
+	// noChangeSettleHead is the PR head the resolved evidence reading
+	// observed at an already-addressed settlement. The transition records it
+	// on the run so a delayed report retry re-reads the forge against the
+	// certified head, not the claim-time head. Meaningful only with
+	// alreadyAddressed.
+	noChangeSettleHead string
 }
 
 // CoderRunReconciler reconciles a CoderRun object.
@@ -135,6 +150,27 @@ type CoderRunReconciler struct {
 	// Nil means post-review merges are never observed, so the run keeps the
 	// watch-only behavior of a deployment without a forge read path.
 	PullRequests PullRequestReader
+
+	// PRFeedback, when set, reads the authoritative review state of a pull
+	// request through the configured forge capability at a declared no-change
+	// settlement (#1025): only a positive resolved reading may settle the run
+	// as AwaitingReview with the source's already-addressed result. Nil — or
+	// any failed or unresolved reading — fails closed to an operator park, so
+	// unchanged work is never re-offered through the queue's cooldown.
+	PRFeedback PRFeedbackResolver
+
+	// ReviewerFollowUp, when set, is the optional forge write seam the
+	// declared no-change settlement uses to hand answered reviewer questions
+	// back to the reviewer (#1118): one bounded follow-up notice per run,
+	// posted through the configured forge comment capability. Nil — or a failed
+	// post — leaves the answered round parked for an operator like every other
+	// unsettled reading.
+	ReviewerFollowUp ReviewerFollowUpPoster
+
+	// ReviewerFollowUpBound is how long a posted reviewer follow-up waits for
+	// a reviewer answer before the run parks for an operator (#1118). Zero
+	// uses the package default.
+	ReviewerFollowUpBound time.Duration
 
 	// WorkItemComments, when set, posts the bounded operator-authored
 	// notification to an already-done run's source work item once its
@@ -603,7 +639,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			// start from the base delay again rather than inherit this
 			// failure's place in the schedule.
 			r.clearPreflightBackoffAfterLaunch(ctx, &run)
-			if result.Requeue || result.RequeueAfter > 0 {
+			if result.RequeueAfter > 0 {
 				// Provisioning is in flight; the run stays Claimed and the
 				// next reconcile resumes it.
 				return result, nil
@@ -947,7 +983,7 @@ func (r *CoderRunReconciler) resumeClaimed(ctx context.Context, run *courierv1al
 		// The launch succeeded, so the gate the previous failure recorded is
 		// spent: a later failure must start from the base delay again.
 		r.clearPreflightBackoffAfterLaunch(ctx, run)
-		if result.Requeue || result.RequeueAfter > 0 {
+		if result.RequeueAfter > 0 {
 			return result, nil
 		}
 	} else if err := r.Launch(ctx, run); err != nil {
@@ -1624,7 +1660,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 				return ctrl.Result{}, err
 			}
 			r.emitPhaseTransition(run, courierv1alpha1.PhaseVerifying, map[string]any{"exit_code": exitCode})
-			return ctrl.Result{Requeue: true}, nil
+			return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 		}
 		// An external-dependency block carries the coordinator's bounded
 		// reason into the source report, exactly like a declared question.
@@ -1706,6 +1742,10 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 					intent.diagnostic.ProviderResetAt = reset
 				}
 			}
+			// A decision or external-blocker ending may carry the executor's
+			// bounded notice-delivery receipt (#942). Copy it beside the cause;
+			// it never alters the phase, result, or category computed above.
+			intent.diagnostic.Notice = coordinatorHandoffNotice(pod)
 		}
 		result, err := r.transitionTerminal(ctx, run, phase, "", intent, terminationSummary)
 		if err == nil && noChangeHold {
@@ -1729,7 +1769,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 	// heartbeat's state — legacy pods never write one. The backstop covers
 	// both a missing coordinator and one the cache can only see as an
 	// unobservable dead object.
-	if result.RequeueAfter > 0 || result.Requeue {
+	if result.RequeueAfter > 0 {
 		return result, nil
 	}
 	if coordinator := coordinatorPodOf(pods.Items, run); coordinator == nil || coordinatorPodUnrecoverable(coordinator) {
@@ -1984,17 +2024,187 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	}
 	if settled {
 		// Green CI does not prove queued review feedback was addressed. A
-		// no-change attempt on an open PR waits for authoritative resolution
-		// instead of claiming a push or authorizing already-addressed settlement.
+		// no-change attempt on an open PR settles only on an evidence-gated
+		// reading of the forge review state; everything else waits (#1025).
 		if run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR {
-			return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseBlockedExternal, pr, terminalLifecycleIntent{
-				error:      "no changes pushed; queued feedback resolution is not verified",
-				diagnostic: buildTerminalDiagnostic(r.clock(), nil, "", "", "", false, nil, ""),
-			}, nil)
+			return r.settleDeclaredNoChange(ctx, run, pr, observation.Head)
 		}
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{}, nil)
 	}
+	// A run holding a posted reviewer follow-up decides its wall-clock bound
+	// on every wake, not only on a settled-green one: a check set that never
+	// settles green delays this wake's decision, never the park the bound
+	// promised (#1118).
+	if r.reviewerFollowUpBoundPassed(run) {
+		return r.parkReviewerFollowUpExpired(ctx, run, pr)
+	}
 	return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
+}
+
+// settleDeclaredNoChange settles a declared no-change fix-pr run only on a
+// positive, evidence-gated reading of the forge review state at the observed
+// head (#1025); any other reading parks for an operator via NeedsHuman rather
+// than replaying, since the source's cooldown re-offer would return the
+// unchanged declaration to a full, uncapped worker run. One reading is not
+// parked directly: the #1118 shape — comment-only reviewer questions the
+// run's author answered without a push — takes the run's one bounded reviewer
+// follow-up first, and the wait's every wake is decided by this same gate.
+func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
+	if run.Status.ReviewerFollowUp != nil {
+		return r.observeReviewerFollowUp(ctx, run, pr, headSHA)
+	}
+	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
+	if ok && evidence.Verdict == PRFeedbackResolved {
+		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
+	}
+	if ok && evidence.Verdict == PRFeedbackAnsweredQuestions {
+		return r.startReviewerFollowUp(ctx, run, pr, headSHA, evidence)
+	}
+	// Neither a definite non-resolution nor an unreadable reading is a
+	// transient: re-offering the same unchanged evidence would replay the
+	// no-change attempt against worker capacity forever. Park for an explicit
+	// operator decision.
+	reason := "no changes pushed; forge review evidence does not confirm the queued feedback is resolved"
+	if !ok {
+		reason = "no changes pushed; the forge review evidence could not be read, so resolution is not verified"
+	}
+	log.FromContext(ctx).V(1).Info("no-change settlement lacks a positive resolution; parking for an operator decision",
+		"run", run.Name, "readable", ok, "verdict", string(evidence.Verdict))
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+		error: reason,
+	}, nil)
+}
+
+// settleNoChangeResolved settles the already-addressed outcome on a positive
+// resolved reading: the run reaches AwaitingReview and the source receives the
+// bounded evidence, never a push claim (#1025). The human head-approval gate
+// behind this reading is unchanged by the #1118 follow-up route.
+func (r *CoderRunReconciler) settleNoChangeResolved(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string, evidence PRFeedbackEvidence) (ctrl.Result, error) {
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
+		alreadyAddressed:   true,
+		evidence:           evidence.Evidence,
+		noChangeSettleHead: headSHA,
+	}, nil)
+}
+
+// startReviewerFollowUp posts the one bounded reviewer follow-up for an
+// answered no-change round (#1118) and holds the run in its verification wait.
+// The durable record is written before the post, so the notice can never post
+// twice: a failed status patch leaves nothing posted, and a controller restart
+// after the record resumes the same wait instead of posting again. If the
+// record lands and the post is then lost, the recorded wait expires to the
+// operator park rather than risk a second notice. Every failure — no
+// configured channel or a refused post — fails closed to the operator park
+// instead of replaying: one generation, no retry loop.
+func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string, evidence PRFeedbackEvidence) (ctrl.Result, error) {
+	number, err := strconv.Atoi(strings.TrimSpace(pr))
+	if r.ReviewerFollowUp == nil || err != nil || number <= 0 {
+		log.FromContext(ctx).V(1).Info("answered no-change round has no reviewer follow-up channel; parking for an operator decision",
+			"run", run.Name)
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the reviewer follow-up channel is not configured, so the answered questions cannot be handed back",
+		}, nil)
+	}
+	before := run.DeepCopy()
+	run.Status.ReviewerFollowUp = &courierv1alpha1.ReviewerFollowUpRecord{
+		At:      metav1.NewTime(r.clock().UTC()),
+		HeadSHA: headSHA,
+	}
+	if err := r.patchStatus(ctx, before, run); err != nil {
+		return ctrl.Result{}, err
+	}
+	body := reviewerFollowUpNotice(evidence, r.reviewerFollowUpBound())
+	if err := r.ReviewerFollowUp.PostReviewerFollowUp(ctx, run.Spec.Repo, number, body); err != nil {
+		log.FromContext(ctx).V(1).Info("reviewer follow-up post failed; parking for an operator decision",
+			"run", run.Name, "pr", pr, "error", err.Error())
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the reviewer follow-up notice could not be posted, so the answered questions were not handed back",
+		}, nil)
+	}
+	log.FromContext(ctx).V(1).Info("answered no-change questions handed back to the reviewer; bounded follow-up wait started",
+		"run", run.Name, "pr", pr, "bound", r.reviewerFollowUpBound().String())
+	return ctrl.Result{RequeueAfter: reviewerFollowUpRequeueDelay}, nil
+}
+
+// observeReviewerFollowUp decides one wake of the bounded reviewer follow-up
+// wait (#1118). The wait re-reads the forge review state as fresh evidence on
+// every wake and applies the same settlement gate: a resolved reading settles
+// the already-addressed outcome — even one that lands after the bound —; a
+// definite non-resolution or an unreadable reading parks for an operator; a
+// still-answered round keeps waiting until the bound passes, then parks. The
+// follow-up is one generation, and no loop follows the park.
+func (r *CoderRunReconciler) observeReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
+	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
+	switch {
+	case !ok:
+		log.FromContext(ctx).V(1).Info("reviewer follow-up wake could not read the forge review state; parking for an operator decision",
+			"run", run.Name, "pr", pr)
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the forge review evidence could not be read, so resolution is not verified",
+		}, nil)
+	case evidence.Verdict == PRFeedbackResolved:
+		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
+	case evidence.Verdict == PRFeedbackAnsweredQuestions:
+		if r.reviewerFollowUpBoundPassed(run) {
+			return r.parkReviewerFollowUpExpired(ctx, run, pr)
+		}
+		// The reviewer has not answered yet: keep the bounded wait.
+		return ctrl.Result{RequeueAfter: reviewerFollowUpRequeueDelay}, nil
+	default:
+		log.FromContext(ctx).V(1).Info("reviewer follow-up wake read a non-settling state; parking for an operator decision",
+			"run", run.Name, "pr", pr, "verdict", string(evidence.Verdict))
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
+		}, nil)
+	}
+}
+
+// reviewerFollowUpBoundPassed reports whether a posted reviewer follow-up's
+// wait bound has elapsed (#1118).
+func (r *CoderRunReconciler) reviewerFollowUpBoundPassed(run *courierv1alpha1.CoderRun) bool {
+	return run.Status.ReviewerFollowUp != nil &&
+		!r.clock().Before(run.Status.ReviewerFollowUp.At.Time.Add(r.reviewerFollowUpBound()))
+}
+
+// parkReviewerFollowUpExpired parks a run whose reviewer follow-up wait passed
+// its bound without a settling reading (#1118): the reviewer never answered,
+// so the open questions go to an operator.
+func (r *CoderRunReconciler) parkReviewerFollowUpExpired(ctx context.Context, run *courierv1alpha1.CoderRun, pr string) (ctrl.Result, error) {
+	log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed without an answer; parking for an operator decision",
+		"run", run.Name, "pr", pr)
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+		error: fmt.Sprintf("no changes pushed; the reviewer did not answer the bounded follow-up within %s, so the questions remain open", r.reviewerFollowUpBound()),
+	}, nil)
+}
+
+// reviewerFollowUpBound returns the configured reviewer follow-up wait bound.
+// Zero falls back to the package default (#1118).
+func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
+	if r.ReviewerFollowUpBound > 0 {
+		return r.ReviewerFollowUpBound
+	}
+	return defaultReviewerFollowUpBound
+}
+
+// readNoChangeEvidence reads the forge review state for a declared no-change
+// attempt. It reports false when the reading could not be taken at all — no
+// resolver, an unparseable PR identity, or a failed read — so the caller fails
+// closed rather than infer a verdict.
+func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, bool) {
+	if r.PRFeedback == nil {
+		return PRFeedbackEvidence{}, false
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(pr))
+	if err != nil || number <= 0 {
+		return PRFeedbackEvidence{}, false
+	}
+	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA)
+	if err != nil {
+		log.FromContext(ctx).V(1).Info("no-change feedback evidence unavailable; failing closed",
+			"run", run.Name, "error", err.Error())
+		return PRFeedbackEvidence{}, false
+	}
+	return evidence, true
 }
 
 // enrichTerminalPR best-effort refreshes the observed PR for a run that
@@ -2035,6 +2245,12 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	// absence marks this reconcile as the one that records the run's metrics.
 	firstTerminal := run.Status.FinishedAt == nil
 	before := run.DeepCopy()
+	// Record the head the settlement's evidence reading observed so a delayed
+	// report retry re-reads the forge against the certified head, not the
+	// claim-time head. Set after the before-copy so the status patch carries it.
+	if intent.noChangeSettleHead != "" {
+		run.Status.NoChangeSettleHeadSHA = intent.noChangeSettleHead
+	}
 	// The run's control request is void once it is torn down: clear it and its
 	// acknowledgement so the terminal state carries no live request (#238).
 	run.Status.ControlRequest = nil
@@ -2071,12 +2287,12 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 		}
 		// Persist report intent with the phase so retries can reproduce the same
 		// lifecycle without extending the CRD status schema.
-		r.setLifecycleReport(run, false, pendingLifecycleReason(intent), intent.error)
+		r.setLifecycleReport(run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent))
 	}
 	// Write the terminal phase first so the run stops holding lane capacity
 	// regardless of whether the source lifecycle report below succeeds. The
 	// run's own terminalization must never depend on the source.
-	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
+	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || run.Status.NoChangeSettleHeadSHA != before.Status.NoChangeSettleHeadSHA || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
 		if err := r.patchStatus(ctx, before, run); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -2103,6 +2319,9 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 // pendingLifecycleReason stores retry intent in the standard condition reason;
 // its message preserves a coordinator explanation across report retries.
 func pendingLifecycleReason(intent terminalLifecycleIntent) string {
+	if intent.alreadyAddressed {
+		return lifecycleReportPendingAlreadyAddressedReason
+	}
 	if intent.ciFailure {
 		return lifecycleReportPendingExternalVerificationFailureReason
 	}
@@ -2115,15 +2334,31 @@ func pendingLifecycleReason(intent terminalLifecycleIntent) string {
 	return lifecycleReportPendingReason
 }
 
+// pendingLifecycleMessage is the condition message that reproduces a
+// pending report: the bounded evidence for an already-addressed
+// settlement, the report error otherwise.
+func pendingLifecycleMessage(intent terminalLifecycleIntent) string {
+	if intent.alreadyAddressed {
+		return intent.evidence
+	}
+	return intent.error
+}
+
 func pendingLifecycleIntent(run *courierv1alpha1.CoderRun) terminalLifecycleIntent {
 	cond := apimeta.FindStatusCondition(run.Status.Conditions, lifecycleReportedCondition)
 	if cond == nil || cond.Status != metav1.ConditionFalse {
 		return terminalLifecycleIntent{}
 	}
+	if cond.Reason == lifecycleReportPendingAlreadyAddressedReason {
+		return terminalLifecycleIntent{alreadyAddressed: true, evidence: cond.Message}
+	}
 	return terminalLifecycleIntent{
 		skipPRFixQueueMark: cond.Reason == lifecycleReportPendingBlockedReportParksPRFixReason,
 		ciFailure:          cond.Reason == lifecycleReportPendingExternalVerificationFailureReason,
 		error:              cond.Message,
+		// The durable diagnostic rides the report intent, so a retried
+		// report reproduces the same disposition and diagnostic.
+		diagnostic: run.Status.TerminalDiagnostic,
 	}
 }
 
@@ -2170,7 +2405,7 @@ func (r *CoderRunReconciler) publishTerminalLifecycle(ctx context.Context, run *
 	case errors.Is(err, source.ErrUnsupportedOutcome):
 		log.FromContext(ctx).Info("source does not support terminal lifecycle outcome; awaiting explicit retry",
 			"run", run.Name, "phase", phase, "error", err.Error())
-		return ctrl.Result{}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), intent.error, retryToken, lifecycleReportUnsupportedOutcomeReason)
+		return ctrl.Result{}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent), retryToken, lifecycleReportUnsupportedOutcomeReason)
 	case errors.Is(err, source.ErrPermanentRefusal):
 		// The source refused the report for a durable reason — a closed
 		// target or a worker identity that no longer owns the work — and
@@ -2189,13 +2424,13 @@ func (r *CoderRunReconciler) publishTerminalLifecycle(ctx context.Context, run *
 		if retryToken == "" && lifecycleReportUnsupported(run) && lifecycleReportRetryRequested(run) {
 			retryToken = run.Annotations[retryLifecycleReportAnnotation]
 		}
-		return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), intent.error, retryToken, lifecycleReportRetryableReason)
+		return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, r.markLifecycleReportOutcome(ctx, run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent), retryToken, lifecycleReportRetryableReason)
 	}
 }
 
 func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem, phase courierv1alpha1.Phase, intent terminalLifecycleIntent) error {
-	state := stateForTerminalPhase(phase, run.Spec.Mode, intent)
-	legacyNoChange := phase == courierv1alpha1.PhaseAwaitingReview && run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR
+	state := stateForTerminalPhase(phase)
+	legacyNoChange := phase == courierv1alpha1.PhaseAwaitingReview && run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR && !intent.alreadyAddressed
 	if legacyNoChange {
 		state = source.StateInProgress
 	}
@@ -2219,8 +2454,15 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 		startedAt = &t
 	}
 	lifecycle := lifecycleForPhase(phase, run.Spec.Mode, state, run.Status.PR, startedAt, intent)
-	// Fail closed for retained AwaitingReview runs written before the
-	// no-change verification gate: replay must not certify unresolved feedback.
+	// The already-addressed result is a settlement claim, so it rides only the
+	// phase that settled it; a parked or failed phase keeps its own result.
+	if intent.alreadyAddressed && phase == courierv1alpha1.PhaseAwaitingReview {
+		lifecycle.Result = source.ResultAlreadyAddressed
+		lifecycle.Evidence = intent.evidence
+	}
+	// Fail closed for retained pre-migration AwaitingReview no-change reports
+	// that carry no evidence-verified settlement: replay must not certify
+	// unresolved feedback.
 	if legacyNoChange {
 		lifecycle.Result = source.ResultBlockedExternal
 		lifecycle.Error = "no changes pushed; queued feedback resolution is not verified"
@@ -2236,10 +2478,9 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 
 // stateForTerminalPhase is the source state published for a terminal phase.
 // Only phases reached through transitionTerminal carry a state; everything else
-// publishes none.
-func stateForTerminalPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode, intent terminalLifecycleIntent) source.State {
-	// Only a fix-pr external-check failure is retryable by its source. Other
-	// terminal failures are parked for human attention rather than left active.
+// publishes none. A human decision parks the item for a human; an operational
+// ending leaves it active and re-offerable under the source's own policy.
+func stateForTerminalPhase(phase courierv1alpha1.Phase) source.State {
 	switch phase {
 	case courierv1alpha1.PhaseAwaitingReview:
 		return source.StateInReview
@@ -2251,14 +2492,12 @@ func stateForTerminalPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.
 	case courierv1alpha1.PhaseNeedsHuman:
 		return source.StateNeedsHuman
 	case courierv1alpha1.PhaseFailed:
-		if (runMode == courierv1alpha1.ModeFixPR && intent.ciFailure) || runMode == courierv1alpha1.ModeRebase {
-			// A rebase Failed ending is writer contention or a mechanical
-			// verdict, retryable under the source's attempt cap — never a
-			// human park (#715). A rebase semantic conflict parks NeedsHuman
-			// instead, through the NeedsHuman case below.
-			return source.StateInProgress
-		}
-		return source.StateNeedsHuman
+		// Every Failed ending is operational: an external verification
+		// failure, a rebase attempt failure (#715), or a coordinator
+		// failure. The item stays active and re-offerable, and the source's
+		// own attempt policy governs it. A rebase semantic conflict parks
+		// NeedsHuman instead, through the NeedsHuman case below.
+		return source.StateInProgress
 	default:
 		return ""
 	}
@@ -2466,14 +2705,85 @@ func (r *CoderRunReconciler) setEvidenceCaptured(run *courierv1alpha1.CoderRun) 
 }
 
 // retryTerminalLifecycle re-attempts a terminal run's pending source report on
-// a later reconcile. The phase is already durable, so this only ever touches the
-// report and its condition.
+// a later reconcile. The phase is already durable, so this only ever touches
+// the report and its condition — except a pending already-addressed no-change
+// settlement, which must re-read the forge and re-verify the settled head's CI
+// before it may republish (retryAlreadyAddressedNoChange).
 func (r *CoderRunReconciler) retryTerminalLifecycle(ctx context.Context, run *courierv1alpha1.CoderRun) (ctrl.Result, error) {
 	adapter, item, err := r.adapterAndWorkItem(run)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, pendingLifecycleIntent(run))
+	intent := pendingLifecycleIntent(run)
+	if intent.alreadyAddressed && run.Status.Phase == courierv1alpha1.PhaseAwaitingReview {
+		return r.retryAlreadyAddressedNoChange(ctx, run, adapter, item)
+	}
+	return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, intent)
+}
+
+// retryAlreadyAddressedNoChange republishes a pending already-addressed
+// no-change report only after re-reading the forge review state and
+// re-verifying CI on the head the settlement observed (#1025). Replaying the
+// evidence stored at settle time would suppress a change request, comment, or
+// red check that arrived after the settle, so a fresh reading decides.
+func (r *CoderRunReconciler) retryAlreadyAddressedNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem) (ctrl.Result, error) {
+	pr := run.Status.PR
+	settleHead := run.Status.NoChangeSettleHeadSHA
+	if settleHead == "" {
+		// A run settled before the field existed carries no recorded settle
+		// head; the claim-time head is the best available reading target.
+		settleHead = run.Status.HeadSHA
+	}
+	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, settleHead)
+	if !ok {
+		log.FromContext(ctx).V(1).Info("pending already-addressed report re-read could not be taken; parking for an operator decision",
+			"run", run.Name)
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the forge review evidence could not be re-read, so the claim cannot be republished",
+		}, nil)
+	}
+	if evidence.Verdict != PRFeedbackResolved {
+		log.FromContext(ctx).V(1).Info("pending already-addressed report re-read is not a positive resolution; parking for an operator decision",
+			"run", run.Name, "verdict", string(evidence.Verdict))
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
+		}, nil)
+	}
+	// The settlement was certified on a green head: re-verify the CI premise
+	// before republishing, so a check that turned red on that head is not
+	// suppressed by the stale claim.
+	if r.Observer == nil {
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; CI re-verification is unavailable, so the claim cannot be republished",
+		}, nil)
+	}
+	observation, err := r.Observer.Observe(ctx, run.Spec.Repo, controllerHeadRef(run))
+	if err != nil {
+		// Transient read failure: keep the report pending under the
+		// report-retry cadence; never publish the claim unverified.
+		return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, nil
+	}
+	switch state := observeState(observation); {
+	case state == observationMerged:
+		// The pull request shipped: the claim stands, and the merge observation
+		// settles the run Done once the report is published.
+	case state == observationPending:
+		// Checks are still resolving on the head: keep the report pending and
+		// retry; never publish the claim unverified.
+		return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, nil
+	case state == observationPassed && settleHead != "" && strings.EqualFold(observation.Head, settleHead):
+		// Still green on the head the settlement observed.
+	default:
+		log.FromContext(ctx).V(1).Info("pending already-addressed report CI re-verification is not green on the settled head; parking for an operator decision",
+			"run", run.Name, "state", string(state))
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; CI is no longer verified green on the settled head, so the claim cannot be republished",
+		}, nil)
+	}
+	return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, terminalLifecycleIntent{
+		alreadyAddressed: true,
+		evidence:         evidence.Evidence,
+	})
 }
 
 // lifecycleIdempotencyKey derives the publication identity from the run's
@@ -2528,10 +2838,14 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 			lifecycle.Result = source.ResultFailed
 			lifecycle.Error = rebaseAttemptFailedReason
 		} else {
-			// Coordinator failures are not an external CI attempt. Park the
-			// source for human attention rather than triggering queue retries.
-			lifecycle.Result = source.ResultBlocked
-			lifecycle.Error = "coordinator failed"
+			// A coordinator failure is an operational ending, never a
+			// decision: it settles as the source-neutral failed result
+			// (Dispatch's "failed" outcome) and leaves the item active, so
+			// the source's own attempt policy governs the re-offer. The
+			// bounded diagnostic category and reason ride the report so the
+			// source can tell this ending apart from a genuine NeedsHuman.
+			lifecycle.Result = source.ResultFailed
+			lifecycle.Error = operationalFailureSummary(intent.diagnostic)
 		}
 	case courierv1alpha1.PhaseHandedOff:
 		lifecycle.Result = source.ResultHandedOff
@@ -2543,6 +2857,19 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 			lifecycle.Error = "run requires human intervention"
 		}
 		lifecycle.BlockedReportParksPRFix = intent.skipPRFixQueueMark
+		// The rebase semantic-conflict refusal rides the blocked report as
+		// bounded evidence for the source's episode transfer (#1077); the
+		// slice is copied so the lifecycle never aliases the durable status.
+		if intent.diagnostic != nil && intent.diagnostic.RebaseRefusal != nil {
+			refusal := intent.diagnostic.RebaseRefusal
+			lifecycle.RebaseRefusal = &source.RebaseRefusal{
+				Kind:               refusal.Kind,
+				ConflictingFiles:   slices.Clone(refusal.ConflictingFiles),
+				Explanation:        refusal.Explanation,
+				BaseRef:            refusal.BaseRef,
+				ExpectedRemoteHead: refusal.ExpectedRemoteHead,
+			}
+		}
 	case courierv1alpha1.PhaseBlockedExternal:
 		lifecycle.Result = source.ResultBlockedExternal
 		lifecycle.Error = intent.error
@@ -2596,6 +2923,15 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 	if before.Status.HeadSHA != after.Status.HeadSHA {
 		headSHA := after.Status.HeadSHA
 		fields.HeadSHA = &headSHA
+	}
+	if before.Status.NoChangeSettleHeadSHA != after.Status.NoChangeSettleHeadSHA {
+		settleHead := after.Status.NoChangeSettleHeadSHA
+		fields.NoChangeSettleHeadSHA = &settleHead
+	}
+	// ReviewerFollowUp is set once: the one bounded follow-up record is
+	// emitted on the nil-to-set transition and never cleared (#1118).
+	if before.Status.ReviewerFollowUp == nil && after.Status.ReviewerFollowUp != nil {
+		fields.ReviewerFollowUp = after.Status.ReviewerFollowUp
 	}
 	if before.Status.PR != after.Status.PR {
 		fields.PR = after.Status.PR
@@ -2938,11 +3274,19 @@ type terminationMessage struct {
 	Category        string                                   `json:"category,omitempty"`
 	Summary         *courierv1alpha1.RunTelemetry            `json:"summary"`
 	WorkspaceSafety *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspace_safety,omitempty"`
+	// RebaseRefusal is the executor's bounded structured refusal evidence for
+	// a rebase semantic conflict (#1077); absent on every other ending.
+	RebaseRefusal *courierv1alpha1.RebaseRefusalEvidence `json:"rebase_refusal,omitempty"`
 	// ProviderResetAfterSeconds is the producer-bounded (#866) quota-reset
 	// hint on a capacity_exhausted ending: seconds from the validated handoff
 	// until the exhausted allowance may return. Absent on every other ending,
 	// where it carries no meaning.
 	ProviderResetAfterSeconds int64 `json:"provider_reset_after_seconds,omitempty"`
+	// Notice is the executor's bounded receipt for delivering the human-attention
+	// notice on a needs-decision or external-blocker ending, carried apart from
+	// the work outcome (#942). It is copied onto the terminal diagnostic only
+	// after validation, and never read to decide the phase or result.
+	Notice *courierv1alpha1.NoticeDelivery `json:"notice,omitempty"`
 }
 
 func boundedWorkspaceSafety(in *courierv1alpha1.WorkspaceSafetyEvidence) *courierv1alpha1.WorkspaceSafetyEvidence {
@@ -2956,6 +3300,91 @@ func boundedWorkspaceSafety(in *courierv1alpha1.WorkspaceSafetyEvidence) *courie
 		return value
 	}
 	return &courierv1alpha1.WorkspaceSafetyEvidence{State: in.State, Branch: bound(in.Branch, 256), Head: bound(in.Head, 128), RemoteHead: bound(in.RemoteHead, 128)}
+}
+
+// boundedNoticeDelivery validates the notice receipt a validated handoff carried
+// (#942). Only a known delivery state survives; an unknown state or an
+// over-long identifier is dropped rather than persisted, so a malformed or
+// inflated handoff can never reach the durable status or the read model. The
+// receipt never changes the phase, result, or category — it is copied beside
+// them.
+func boundedNoticeDelivery(in *courierv1alpha1.NoticeDelivery) *courierv1alpha1.NoticeDelivery {
+	if in == nil {
+		return nil
+	}
+	switch in.State {
+	case courierv1alpha1.NoticeDeliveryNotAttempted,
+		courierv1alpha1.NoticeDeliveryPosted,
+		courierv1alpha1.NoticeDeliveryFailed,
+		courierv1alpha1.NoticeDeliveryUnknown:
+	default:
+		return nil
+	}
+	bound := func(value string, max int) string {
+		if len(value) > max {
+			return ""
+		}
+		return value
+	}
+	return &courierv1alpha1.NoticeDelivery{
+		State:     in.State,
+		NoticeID:  bound(in.NoticeID, 128),
+		CommentID: bound(in.CommentID, 128),
+	}
+}
+
+// boundedRebaseRefusal re-bounds the executor's refusal evidence before it
+// reaches the durable status (#1077): the executor already bounded it, but a
+// handoff this operator did not produce must never write an oversized or
+// control-character-bearing value onto the run.
+func boundedRebaseRefusal(in *courierv1alpha1.RebaseRefusalEvidence) *courierv1alpha1.RebaseRefusalEvidence {
+	if in == nil || strings.TrimSpace(in.Kind) == "" {
+		return nil
+	}
+	kind := strings.TrimSpace(in.Kind)
+	if utf8.RuneCountInString(kind) > 64 {
+		kind = string([]rune(kind)[:64])
+	}
+	files := make([]string, 0, len(in.ConflictingFiles))
+	for _, file := range in.ConflictingFiles {
+		file = strings.TrimSpace(file)
+		if file == "" || utf8.RuneCountInString(file) > 200 || hasControlChar(file) {
+			continue
+		}
+		files = append(files, file)
+		if len(files) == 20 {
+			break
+		}
+	}
+	explanation := terminalDiagnosticRedactor.Redact(strings.TrimSpace(in.Explanation))
+	if utf8.RuneCountInString(explanation) > 1000 {
+		explanation = string([]rune(explanation)[:1000])
+	}
+	baseRef := strings.TrimSpace(in.BaseRef)
+	if utf8.RuneCountInString(baseRef) > 200 {
+		baseRef = string([]rune(baseRef)[:200])
+	}
+	remoteHead := strings.TrimSpace(in.ExpectedRemoteHead)
+	if utf8.RuneCountInString(remoteHead) > 100 {
+		remoteHead = string([]rune(remoteHead)[:100])
+	}
+	return &courierv1alpha1.RebaseRefusalEvidence{
+		Kind:               kind,
+		ConflictingFiles:   files,
+		Explanation:        explanation,
+		BaseRef:            baseRef,
+		ExpectedRemoteHead: remoteHead,
+	}
+}
+
+// hasControlChar reports whether text carries a C0 control character or DEL.
+func hasControlChar(text string) bool {
+	for _, r := range text {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func validTerminationPhaseResult(exitCode int32, phase, result string) bool {
@@ -3052,6 +3481,18 @@ func providerResetDeadline(now time.Time, pod *corev1.Pod) (*metav1.Time, bool) 
 		return nil, false
 	}
 	return &metav1.Time{Time: now.UTC().Add(time.Duration(seconds) * time.Second)}, true
+}
+
+// coordinatorHandoffNotice reads the notice-delivery receipt a validated
+// termination handoff carried and returns it bounded and validated (#942). An
+// absent or invalid receipt yields nil; the read is advisory and never decides
+// the run's phase, result, or category.
+func coordinatorHandoffNotice(pod *corev1.Pod) *courierv1alpha1.NoticeDelivery {
+	message, valid := parseCoordinatorTermination(pod)
+	if !valid {
+		return nil
+	}
+	return boundedNoticeDelivery(message.Notice)
 }
 
 func coordinatorTermination(pod *corev1.Pod) (int32, string, string, *courierv1alpha1.RunTelemetry, bool) {

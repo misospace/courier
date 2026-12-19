@@ -650,7 +650,7 @@ func (r *CoderRunReconciler) relaunchAfterInfraLoss(ctx context.Context, run *co
 		detail["reason"] = eventReason
 	}
 	r.emitPhaseTransition(run, courierv1alpha1.PhaseClaimed, detail)
-	return ctrl.Result{Requeue: true}, nil
+	return ctrl.Result{RequeueAfter: provisioningInFlightRequeueDelay}, nil
 }
 
 // chargeRelaunch applies the state mutation every relaunch path shares: it

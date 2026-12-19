@@ -96,25 +96,25 @@ func ValidateCheck(cfg *CheckConfig) error {
 	if *cfg.BlockAtPercent > *cfg.ResumeAtPercent {
 		return fmt.Errorf("%s: blockAtPercent %v must not exceed resumeAtPercent %v", name, *cfg.BlockAtPercent, *cfg.ResumeAtPercent)
 	}
-	if cfg.PollIntervalSeconds == 0 {
-		cfg.PollIntervalSeconds = int(DefaultPollInterval / time.Second)
+	if cfg.PollIntervalSeconds == nil {
+		cfg.PollIntervalSeconds = seconds(int(DefaultPollInterval / time.Second))
 	}
-	if d := time.Duration(cfg.PollIntervalSeconds) * time.Second; d < MinPollInterval || d > MaxPollInterval {
-		return fmt.Errorf("%s: pollIntervalSeconds %d is outside [%d,%d]", name, cfg.PollIntervalSeconds, int(MinPollInterval/time.Second), int(MaxPollInterval/time.Second))
+	if d := time.Duration(*cfg.PollIntervalSeconds) * time.Second; d < MinPollInterval || d > MaxPollInterval {
+		return fmt.Errorf("%s: pollIntervalSeconds %d is outside [%d,%d]", name, *cfg.PollIntervalSeconds, int(MinPollInterval/time.Second), int(MaxPollInterval/time.Second))
 	}
-	if cfg.TimeoutSeconds == 0 {
-		cfg.TimeoutSeconds = int(DefaultTimeout / time.Second)
+	if cfg.TimeoutSeconds == nil {
+		cfg.TimeoutSeconds = seconds(int(DefaultTimeout / time.Second))
 	}
-	if d := time.Duration(cfg.TimeoutSeconds) * time.Second; d < MinTimeout || d > MaxTimeout {
-		return fmt.Errorf("%s: timeoutSeconds %d is outside [%d,%d]", name, cfg.TimeoutSeconds, int(MinTimeout/time.Second), int(MaxTimeout/time.Second))
+	if d := time.Duration(*cfg.TimeoutSeconds) * time.Second; d < MinTimeout || d > MaxTimeout {
+		return fmt.Errorf("%s: timeoutSeconds %d is outside [%d,%d]", name, *cfg.TimeoutSeconds, int(MinTimeout/time.Second), int(MaxTimeout/time.Second))
 	}
 	if cfg.MaxAgeSeconds != 0 {
 		d := time.Duration(cfg.MaxAgeSeconds) * time.Second
 		if d < MinFreshness || d > MaxFreshness {
 			return fmt.Errorf("%s: maxAgeSeconds %d is outside [%d,%d]", name, cfg.MaxAgeSeconds, int(MinFreshness/time.Second), int(MaxFreshness/time.Second))
 		}
-		if poll := time.Duration(cfg.PollIntervalSeconds) * time.Second; d < poll {
-			return fmt.Errorf("%s: maxAgeSeconds %d must cover at least one poll interval (%ds)", name, cfg.MaxAgeSeconds, cfg.PollIntervalSeconds)
+		if poll := time.Duration(*cfg.PollIntervalSeconds) * time.Second; d < poll {
+			return fmt.Errorf("%s: maxAgeSeconds %d must cover at least one poll interval (%ds)", name, cfg.MaxAgeSeconds, *cfg.PollIntervalSeconds)
 		}
 	}
 	cfg.Query = strings.TrimSpace(cfg.Query)
@@ -167,6 +167,8 @@ func ValidateCheck(cfg *CheckConfig) error {
 }
 
 func percent(v float64) *float64 { return &v }
+
+func seconds(v int) *int { return &v }
 
 // maxCapacityIDLength matches the LaneProfile name and capacityGroup ceiling
 // (MaxLength 253, counted in runes), the vocabulary a check's capacityID

@@ -25,15 +25,14 @@ wire, not the network position.
 */}}
 {{- $operatorConsole := .Values.operatorConsole }}
 {{- /* The boundary follows the mode the binary will actually run, not only
-operatorConsole.auth.mode: a raw --auth-mode/--trusted-header override in
-controllers.console args wins, resolved with the same courier.scanGoFlags model
-common.yaml.tpl uses so both templates settle the effective mode identically,
-including Go's first-non-flag boundary (a positional or -- stops parsing).
-controllers.console.enabled without an operatorConsole block still starts
-console pods. The effective mode drives the guards and the policy.
+operatorConsole.auth.mode: a raw -auth-mode/--auth-mode override in
+controllers.console args wins through courier.scanConsoleArgs (common.yaml.tpl
+resolves the same flags with the same scan and skips the matching injected
+flag), and controllers.console.enabled without an operatorConsole block still
+starts console pods. The effective mode drives the guards and the policy.
 cookieSecure is type-checked here with the same message common.yaml.tpl uses,
-so a header-mode console can never render without the check whichever template
-fails first. */}}
+so a header-mode console can never render without the check whichever
+template fails first. */}}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
 {{- $effectiveTrustedHeader := $operatorConsole.auth.trustedHeader }}
 {{- $consoleController := dict }}
@@ -48,11 +47,12 @@ fails first. */}}
 {{- $namedContainer := index $containers "console" }}
 {{- if $namedContainer }}{{- $rawArgs = default (list) (index $namedContainer "args") }}{{- end }}
 {{- end }}
-{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
+{{- /* common.yaml.tpl already fails a live console's broken arg list before
+this template renders, so the scan's broken outcome needs no guard here. */}}
 {{- $modeScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $rawArgs "boolFlags" $consoleBoolFlags "watch" (list "auth-mode" "trusted-header") "out" $modeScan) }}
-{{- if get $modeScan "auth-mode.seen" }}{{- $effectiveMode = get $modeScan "auth-mode" }}{{- end }}
-{{- if get $modeScan "trusted-header.seen" }}{{- $effectiveTrustedHeader = get $modeScan "trusted-header" }}{{- end }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" $rawArgs "watch" (list "auth-mode" "trusted-header") "out" $modeScan) }}
+{{- if hasKey $modeScan "auth-mode" }}{{- $effectiveMode = get $modeScan "auth-mode" }}{{- end }}
+{{- if hasKey $modeScan "trusted-header" }}{{- $effectiveTrustedHeader = get $modeScan "trusted-header" }}{{- end }}
 {{- $consoleControllerEnabled := false }}
 {{- $enabledRaw := index $consoleController "enabled" }}
 {{- if eq (toString $enabledRaw) "true" }}{{- $consoleControllerEnabled = true }}{{- end }}
