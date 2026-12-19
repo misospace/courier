@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the redistribution release assets of a published Courier release.
+"""Verify the redistribution release assets of a Courier release.
 
 Usage:
   verify-release-assets.py --release TAG --repo OWNER/NAME [--repo-dir DIR]
@@ -8,8 +8,8 @@ Usage:
 The release workflow calls this after hack/publish-release-assets.py has
 uploaded the per-digest inventory and, when a third-party source manifest
 exists, the third-party corresponding-source archive. With --repo the tool
-reads the live release through the gh CLI: it requires the release to be
-published, downloads the inventory asset, and checks the assets it expects.
+reads the live release, draft or published, through the gh CLI, downloads the
+inventory asset, and checks the assets it expects.
 With --assets-dir the tool verifies a directory of files as if they were the
 release assets, which is how the hermetic tests exercise the checks offline.
 
@@ -65,6 +65,18 @@ def require(condition, component, problem, action):
 
 def require_clean_argument(name, value):
     require(value is None or "\x00" not in value, "input", f"{name} carries an embedded null byte", "pass an argument without an embedded null byte")
+
+
+class CommandResult:
+    def __init__(self, returncode, stdout, stderr):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def default_runner(command):
+    result = subprocess.run(command, capture_output=True, text=True)
+    return CommandResult(result.returncode, result.stdout, result.stderr)
 
 
 def version_from_tag(tag):
@@ -172,9 +184,9 @@ def load_inventory(path, inventory_name):
     return document
 
 
-def download_inventory(release, repo, inventory_name, work):
+def download_inventory(release, repo, inventory_name, work, runner):
     command = ["gh", "release", "download", release, "--repo", repo, "--pattern", inventory_name, "--dir", work]
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = runner(command)
     if result.returncode != 0:
         fail(inventory_name, f"gh release download failed: {result.stderr.strip() or result.stdout.strip()}", f"check that {inventory_name} is attached to release {release}")
     path = os.path.join(work, inventory_name)
@@ -183,10 +195,10 @@ def download_inventory(release, repo, inventory_name, work):
     return path
 
 
-def release_asset_view(release, repo):
+def release_asset_view(release, repo, runner):
     """Return (is_draft, asset name to size) for the live release via gh."""
     command = ["gh", "release", "view", release, "--repo", repo, "--json", "isDraft,assets"]
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = runner(command)
     if result.returncode != 0:
         fail("release", f"gh release view failed: {result.stderr.strip() or result.stdout.strip()}", f"check that release {release} exists in {repo}")
     try:
@@ -200,7 +212,7 @@ def release_asset_view(release, repo):
     return bool(view.get("isDraft")), sizes
 
 
-def main(argv):
+def main(argv, runner=default_runner):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--release", required=True, help="release tag, for example v0.1.31")
     parser.add_argument("--repo", help="repository OWNER/NAME; read the live release through gh")
@@ -210,13 +222,13 @@ def main(argv):
     parser.add_argument("--archive", help="archive asset name (default: courier-third-party-source-<version>.tar.gz)")
     args = parser.parse_args(argv)
     try:
-        return run(args)
+        return run(args, runner)
     except Failure as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
 
-def run(args):
+def run(args, runner):
     require_clean_argument("--release", args.release)
     require_clean_argument("--repo", args.repo)
     require_clean_argument("--assets-dir", args.assets_dir)
@@ -238,13 +250,11 @@ def run(args):
     work = None
     try:
         if args.repo:
-            is_draft, sizes = release_asset_view(args.release, args.repo)
-            if is_draft:
-                fail("release", f"release {args.release} is a draft", "publish the release before verifying its assets")
+            _, sizes = release_asset_view(args.release, args.repo, runner)
             asset_files = {name: size > 0 for name, size in sizes.items()}
             if asset_files.get(inventory_name):
                 work = tempfile.mkdtemp(prefix="courier-release-assets-")
-                inventory_path = download_inventory(args.release, args.repo, inventory_name, work)
+                inventory_path = download_inventory(args.release, args.repo, inventory_name, work, runner)
         else:
             assets_dir = args.assets_dir
             if not os.path.isdir(assets_dir):
