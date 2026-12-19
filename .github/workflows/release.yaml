@@ -348,19 +348,6 @@ jobs:
             exit 1
           fi
 
-      - name: Publish and verify redistribution release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 hack/publish-release-assets.py \
-            --release "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --image "manager=$MANAGER_IMAGE" \
-            --image "coordinator=$COORDINATOR_IMAGE" \
-            --image "coordinator-go=$TOOLCHAIN_IMAGE" \
-            --image "harness=$HARNESS_IMAGE" \
-            --image "harness-go=$HARNESS_GO_IMAGE"
-
       - name: Validate manager image
         run: docker run --rm ${{ env.MANAGER_IMAGE }}:${{ steps.version.outputs.version }} --help
 
@@ -416,6 +403,19 @@ jobs:
 
       - name: Push chart
         run: helm push .release/courier-*.tgz "${CHART_REGISTRY}"
+
+      - name: Publish and verify redistribution release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 hack/publish-release-assets.py \
+            --release "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --image "manager=$MANAGER_IMAGE" \
+            --image "coordinator=$COORDINATOR_IMAGE" \
+            --image "coordinator-go=$TOOLCHAIN_IMAGE" \
+            --image "harness=$HARNESS_IMAGE" \
+            --image "harness-go=$HARNESS_GO_IMAGE"
 
   backfill-redistribution-assets:
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != ''
