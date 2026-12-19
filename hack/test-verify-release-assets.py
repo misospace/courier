@@ -126,6 +126,12 @@ class HelperTests(unittest.TestCase):
         gated = set(re.findall(r'"--target ([a-z0-9-]+) ', workflow))
         self.assertEqual(gated, set(pub.REQUIRED_TARGETS))
 
+    def test_backfill_wires_the_replace_assets_correction_path(self):
+        workflow = (REPO / ".github" / "workflows" / "release.yaml").read_text(encoding="utf-8")
+        self.assertIn("replace_assets:", workflow)
+        self.assertIn("github.event.inputs.replace_assets", workflow)
+        self.assertIn("--replace-assets", workflow)
+
 
 class InventoryViolationTests(unittest.TestCase):
     def test_complete_inventory_has_no_violations(self):
