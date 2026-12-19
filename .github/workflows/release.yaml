@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Published release tag to (re)publish its redistribution assets for (backfill for historical releases). With the input empty the workflow instead re-runs the full release publish, so dispatch it against a published release tag. A full re-publish refuses to run when the release already carries its redistribution assets; use this input to re-publish the assets for a published release without rebuilding its images."
+        description: "Published release tag to (re)publish its redistribution assets for (backfill for historical releases). With the input empty the workflow instead re-runs the full release publish for the dispatched ref, so dispatch it against a published release tag: from a branch the run fails the release-version check, and from a tag it rebuilds and re-pushes the images. A full re-publish refuses to run when the release already carries its redistribution assets; use this input to re-publish the assets for a published release without rebuilding its images."
         required: false
         type: string
       replace_assets:
