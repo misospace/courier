@@ -4316,19 +4316,23 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 		t.Fatalf("two-token URL overrides are missing from the console args:\n%s", urlsDeployment)
 	}
 
-	// bind: a two-token --bind suppresses the port-derived flag.
+	// bind: a two-token --bind suppresses the port-derived flag. The chart
+	// derives the Service targetPort and probes from operatorConsole.port, so
+	// set it to the same value and the render stays internally consistent.
 	bindOverride := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.port=9999",
 		"--set-string", "controllers.console.containers.console.args[0]=--bind",
 		"--set-string", "controllers.console.containers.console.args[1]=:9999",
 	)...)
-	if strings.Contains(bindOverride, "--bind=:8084") {
+	if strings.Contains(bindOverride, "--bind=:9999") {
 		t.Fatalf("two-token bind override did not suppress the port-derived flag:\n%s", bindOverride)
 	}
-	if count := strings.Count(bindOverride, "--bind"); count != 1 {
-		t.Fatalf("two-token --bind produced %d mentions, want exactly 1:\n%s", count, bindOverride)
+	bindDeployment := findDocument(t, bindOverride, "kind: Deployment", "name: courier-console")
+	if count := strings.Count(bindDeployment, "--bind"); count != 1 {
+		t.Fatalf("two-token --bind produced %d mentions in the console Deployment, want exactly 1:\n%s", count, bindDeployment)
 	}
-	if !strings.Contains(bindOverride, ":9999") {
-		t.Fatalf("two-token --bind value is missing from the console args:\n%s", bindOverride)
+	if !nextArgTokenIs(bindDeployment, "--bind", ":9999") {
+		t.Fatalf("two-token --bind value token :9999 does not follow the flag:\n%s", bindOverride)
 	}
 
 	// session-key-file and operator-tokens-file at the canonical paths in the
