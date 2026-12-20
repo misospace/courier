@@ -84,10 +84,23 @@ type observationRetry struct {
 // holds every attempt for the source — fresh attempts and cold-start
 // re-publications included — until it passes, and a successful report does not
 // erase it: a later accepted report does not lift the server's guidance.
+//
+// probing and probeStartedAt reserve the single in-flight probe for an
+// unknown source: after a restart the map is empty, so every retained run's
+// first attempt is fresh, and without a reservation they would all reach the
+// endpoint before any response returns — the unbounded cold-start burst the
+// aggregate gate exists to prevent. The first attempt reserves the slot under
+// the mutex before its I/O; concurrent attempts for the source wait out the
+// probe instead. The slot resolves within executionObservationTimeout (the
+// attempt's own deadline), so a held attempt's wake is bounded. A source that
+// accepts a report keeps a known-healthy entry — the slot is not re-probed on
+// every later attempt — while an unexpired rate-limit deadline still holds.
 type observationThrottle struct {
 	failing        bool
 	notBefore      time.Time
 	rateLimitUntil time.Time
+	probing        bool
+	probeStartedAt time.Time
 }
 
 // executionObservationState maps a run phase to the execution-observation
@@ -126,8 +139,10 @@ func executionObservationState(phase courierv1alpha1.Phase) (source.ExecutionSta
 //     observability. A report failure, rejection, or absence must never gate
 //     discovery, claim/admission, launch, status updates, publication,
 //     settlement, recovery, capacity release, or retention: this function
-//     never returns an error and never requeues, and no outcome changes what
-//     Reconcile does next.
+//     never returns an error and never blocks a lifecycle outcome. Its only
+//     effect on Reconcile is the bounded observation-only wake it reports
+//     for quiet-phase runs (capObsWake), which never lengthens an existing
+//     wake and never holds retention or settlement.
 //   - Telemetry is bounded, not free: a failed report costs at most one
 //     bounded attempt per run per cooldown window, each attempt carrying its
 //     own executionObservationTimeout deadline, and the per-run window never
@@ -153,23 +168,33 @@ func executionObservationState(phase courierv1alpha1.Phase) (source.ExecutionSta
 // process restart re-reconciles every run and re-publishes the current
 // observation, which converges server-side because reports are idempotent
 // current-state upserts. A restart's re-publication is paced by the shared
-// source gate once the source has failed, so the re-publish cannot become a
-// retry storm; the run's latest state is delivered on its next wake, since
-// every publish reads the run's current phase.
-func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, run *courierv1alpha1.CoderRun) {
+// source gate once the source has failed, and a source no attempt has probed
+// yet admits a single in-flight probe, so the re-publish cannot become a retry
+// storm. The run's latest state is delivered on its next wake: a quiet-phase
+// reconcile whose observation is still pending schedules one bounded
+// observation-only requeue at the earliest delivery time (capObsWake), so a
+// suppressed or probe-held report is not stranded behind a lifecycle cadence
+// that may be days out — or absent — while retention and settlement keep their
+// own schedule.
+//
+// The return value is the earliest time this run's next observation attempt
+// may start, or the zero time when nothing is pending (delivered, deduped,
+// degraded, no feed, or no observation state). Callers use it to bound a
+// quiet-phase wake; it never gates the reconcile's lifecycle outcome.
+func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, run *courierv1alpha1.CoderRun) time.Time {
 	state, ok := executionObservationState(run.Status.Phase)
 	if !ok {
-		return
+		return time.Time{}
 	}
 	adapter, item, err := r.adapterAndWorkItem(run)
 	if err != nil {
 		// Runs without a registered source adapter have no execution feed;
 		// absence means unknown coverage, not an error.
-		return
+		return time.Time{}
 	}
 	observer, ok := adapter.(source.ExecutionObserver)
 	if !ok {
-		return
+		return time.Time{}
 	}
 
 	key := observationKey(run.Namespace, run.Name)
@@ -198,13 +223,53 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 	// merely on the run the hint arrived for. A successful report clears the
 	// failure posture (but not an unexpired rate-limit deadline), so recovery
 	// is never paced.
-	throttle := r.obsThrottle[run.Spec.Source]
+	throttle, sourceKnown := r.obsThrottle[run.Spec.Source]
 	holdUntil := throttle.rateLimitUntil
 	if throttle.failing && throttle.notBefore.After(holdUntil) {
 		holdUntil = throttle.notBefore
 	}
 	suppressed := now.Before(holdUntil)
 	proceed := !degraded && !deduped && !cooldown && !suppressed
+	// pending is the earliest time this run's next attempt may start; zero
+	// means nothing is owed (delivered, deduped, degraded, or no feed).
+	pending := time.Time{}
+	probe := false
+	switch {
+	case !proceed:
+		if degraded || deduped {
+			// A latched-unsupported source is never re-probed in this
+			// process, and a deduped state is already delivered: neither
+			// owes a wake.
+		} else {
+			if throttle.probing && throttle.probeStartedAt.Add(executionObservationTimeout).After(pending) {
+				pending = throttle.probeStartedAt.Add(executionObservationTimeout)
+			}
+			if cooldown && retry.notBefore.After(pending) {
+				pending = retry.notBefore
+			}
+			if holdUntil.After(pending) {
+				pending = holdUntil
+			}
+		}
+	case throttle.probing:
+		// Another attempt is probing this source right now: hold this
+		// attempt so concurrent cold-start attempts serialize to one
+		// in-flight probe instead of all racing before any response. The
+		// probe carries its own deadline, so the hold is bounded.
+		proceed = false
+		pending = throttle.probeStartedAt.Add(executionObservationTimeout)
+	case !sourceKnown:
+		// Unknown source (a restart emptied the map): reserve the single
+		// probe slot under the mutex before any I/O, so the first burst
+		// admits one attempt and holds the rest.
+		throttle.probing = true
+		throttle.probeStartedAt = now
+		if r.obsThrottle == nil {
+			r.obsThrottle = make(map[string]observationThrottle)
+		}
+		r.obsThrottle[run.Spec.Source] = throttle
+		probe = true
+	}
 	// Reserve this attempt's pacing slot atomically before any I/O, so
 	// concurrent attempts for the same source serialize to one per window
 	// instead of all racing through when the window elapses. A run held by its
@@ -219,7 +284,7 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 	}
 	r.obsMu.Unlock()
 	if !proceed {
-		return
+		return pending
 	}
 
 	workIdentity := item.ID
@@ -250,20 +315,21 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 		r.obsLast[key] = observationMarker{uid: runUID, state: state}
 		delete(r.obsRetry, key)
 		// The source accepted a report: clear its failure posture so later
-		// attempts are no longer paced by the aggregate gate. An unexpired
-		// server rate-limit deadline survives the clear — a later accepted
-		// report does not lift the source's retry guidance.
+		// attempts are no longer paced by the aggregate gate, and release
+		// the probe slot this attempt may have reserved. The entry is kept
+		// as a known-healthy marker, so later attempts do not re-probe an
+		// endpoint that just accepted one. An unexpired server rate-limit
+		// deadline survives the clear — a later accepted report does not
+		// lift the source's retry guidance.
 		if throttle, ok := r.obsThrottle[run.Spec.Source]; ok {
 			throttle.failing = false
 			throttle.notBefore = time.Time{}
-			if throttle.rateLimitUntil.IsZero() || !throttle.rateLimitUntil.After(time.Now()) {
-				delete(r.obsThrottle, run.Spec.Source)
-			} else {
-				r.obsThrottle[run.Spec.Source] = throttle
-			}
+			throttle.probing = false
+			throttle.probeStartedAt = time.Time{}
+			r.obsThrottle[run.Spec.Source] = throttle
 		}
 		r.obsMu.Unlock()
-		return
+		return time.Time{}
 	}
 	if errors.Is(err, source.ErrUnsupportedExecutionObservations) {
 		r.obsMu.Lock()
@@ -274,6 +340,16 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 			}
 			r.obsDegraded[run.Spec.Source] = true
 		}
+		if probe {
+			// Release the probe slot this attempt reserved: the source
+			// is degraded for the process, so it will never be probed
+			// again, and a held slot would strand later attempts.
+			if throttle, ok := r.obsThrottle[run.Spec.Source]; ok {
+				throttle.probing = false
+				throttle.probeStartedAt = time.Time{}
+				r.obsThrottle[run.Spec.Source] = throttle
+			}
+		}
 		r.obsMu.Unlock()
 		if !alreadyDegraded {
 			// Latched for the process; re-probed by the next operator
@@ -282,7 +358,7 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 				"source", run.Spec.Source,
 				"run", key)
 		}
-		return
+		return time.Time{}
 	}
 	// Classify the failure so the per-run cooldown matches its class: a
 	// permanent payload rejection backs off far longer than a transient
@@ -318,12 +394,15 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 	// Enter (or keep) the source's failure posture so the aggregate gate paces
 	// the next attempts across every retained run, not just this one. A
 	// rate-limit hint also sets the shared gate's deadline, so every run's
-	// next attempt — fresh or retry — waits out the server's guidance.
+	// next attempt — fresh or retry — waits out the server's guidance. The
+	// probe slot this attempt reserved resolves with its failure.
 	if r.obsThrottle == nil {
 		r.obsThrottle = make(map[string]observationThrottle)
 	}
 	posture := r.obsThrottle[run.Spec.Source]
 	posture.failing = true
+	posture.probing = false
+	posture.probeStartedAt = time.Time{}
 	if !posture.notBefore.After(failedAt) {
 		posture.notBefore = failedAt.Add(observationRetryPacing)
 	}
@@ -333,10 +412,20 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 		}
 	}
 	r.obsThrottle[run.Spec.Source] = posture
+	// The earliest this run may try again is the latest of its own cooldown,
+	// the source's pacing window, and any server rate-limit guidance.
+	pending = failedAt.Add(backoff)
+	if posture.notBefore.After(pending) {
+		pending = posture.notBefore
+	}
+	if posture.rateLimitUntil.After(pending) {
+		pending = posture.rateLimitUntil
+	}
 	r.obsMu.Unlock()
 	log.FromContext(ctx).V(1).Info("execution observation report failed; retrying after cooldown",
 		"run", key, "state", string(state),
 		"cooldown", backoff.String(), "failure", observationFailureClass(err))
+	return pending
 }
 
 // observationFailureClass renders a bounded, payload-free failure class for

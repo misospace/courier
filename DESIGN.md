@@ -4850,26 +4850,27 @@ run identity — the report is an upsert, and the wire's idempotency key only
 deduplicates byte-identical deliveries), under a per-attempt deadline and a
 per-run failure cooldown, with no queue, timer, or storage beyond a
 process-local last-reported marker bounded by the live-run set. A failure
-re-attempts on a later reconcile once its cooldown passes; it never requeues on
-its own. The cooldown length follows the failure class so a wedged endpoint is
-not hammered and a broken payload is not retried at the transient rate forever:
-a permanent payload rejection (a 400/403 the same payload trips again) waits
-out a long permanent window, an authoritative Retry-After hint from the source
-is honored as the cooldown, and a transient failure (5xx, transport) waits out
-the short transient window. Cooldowns are measured from response receipt, not
-from the pre-request clock. A terminal run that settles quietly may therefore
-miss a retry of a failed terminal observation — accepted under best-effort
-semantics; the source ages the last accepted state rather than treating absence
-as false.
+re-attempts on a later reconcile once its cooldown passes; the report never
+gates a lifecycle outcome. The cooldown length follows the failure class so a
+wedged endpoint is not hammered and a broken payload is not retried at the
+transient rate forever: a permanent payload rejection (a 400/403 the same
+payload trips again) waits out a long permanent window, an authoritative
+Retry-After hint from the source is honored as the cooldown, and a transient
+failure (5xx, transport) waits out the short transient window. Cooldowns are
+measured from response receipt, not from the pre-request clock.
 
 Retry traffic is bounded across the connector, not only per run. While a source
 is in a failure posture — it has rejected a recent report — every observation
 attempt for that source, fresh attempts and cold-start re-publications
 included, is paced to at most one bounded attempt per pacing window, reserved
 atomically before any I/O so concurrent attempts serialize to one per window.
-A restart therefore cannot re-fire the whole retained set at once, and many
-retained runs retrying a failing endpoint cannot recreate the retry storm that
-trips source rate limits. The per-run rejection cooldown still names only the
+A source no attempt has probed yet — the map a restart leaves behind — admits a
+single in-flight probe instead: the first attempt reserves the probe slot
+before its I/O and concurrent first attempts wait out the probe's deadline
+rather than all racing through, so a restart cannot re-fire the whole retained
+set at once either. Many retained runs retrying a failing endpoint cannot
+recreate the retry storm that trips source rate limits. The per-run rejection
+cooldown still names only the
 failed run/state pair, so a genuine state change is never held by that
 cooldown; the aggregate source bound does hold it, paced, so a corrected
 payload or a relevant state change is delivered on the next wake rather than
@@ -4879,11 +4880,16 @@ attempt for the source waits it out, and a successful report clears the failure
 posture without erasing an unexpired rate-limit deadline — a later accepted
 report does not lift the server's guidance. The posture clears as soon as the
 source accepts a report, so recovery is not paced, and each publish reads the
-run's current phase, so suppressed states coalesce to the latest eligible state
-delivered on the run's next existing wake (the Verifying poll, the
-awaiting-review merge cadence, or the terminal retention cadence). The posture
-and the per-run marker stay process-local and bounded by the live-run set and
-the source count; nothing is queued, persisted, or requeued on their account.
+run's current phase, so suppressed states coalesce to the latest eligible
+state. That state is delivered on the earliest of the run's existing wakes —
+the Verifying poll, the awaiting-review merge cadence, the terminal retention
+cadence — or, for a quiet-phase run with no closer wake, one bounded
+observation-only wake the reconcile schedules at the pending delivery time:
+the cap never lengthens an existing cadence and never holds retention or
+settlement, which keep their own schedule on every wake. The posture and the
+per-run marker stay process-local and bounded by the live-run set and the
+source count; nothing is queued or persisted, and the only requeue on an
+observation's account is that bounded wake.
 
 Mixed versions are negotiated, not lockstepped. A bare 404/405/501 on the
 observations route is proven version skew: the client latches the feature

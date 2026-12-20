@@ -598,8 +598,10 @@ func TestPublishExecutionObservationFields(t *testing.T) {
 // with no settled LifecycleReported condition deterministically returns no
 // result and no error. The only difference between the two setups is the
 // adapter's ExecutionObserver capability — the failing setup pays the bounded
-// telemetry attempt — and its Reconcile outcome must equal the no-observer
-// setup's.
+// telemetry attempt. The lifecycle outcome must equal the no-observer setup's:
+// the run stays parked, no error appears, and the failing setup's only
+// permitted difference is the bounded observation-only wake its pending
+// report schedules (#1018).
 func TestReconcileOutcomeInvarianceUnderExecutionObservationFailure(t *testing.T) {
 	ctx := context.Background()
 	name := "obs-invariant-run"
@@ -625,15 +627,34 @@ func TestReconcileOutcomeInvarianceUnderExecutionObservationFailure(t *testing.T
 		t.Fatalf("failing observer attempted %d times, want 1 (the failure path must be exercised)",
 			failing.count())
 	}
-	if !reflect.DeepEqual(plainResult, failingResult) {
-		t.Fatalf("Reconcile result changed with a failing observer: %v vs %v",
-			plainResult, failingResult)
-	}
 	if plainErr != nil || failingErr != nil {
 		t.Fatalf("Reconcile returned errors: plain=%v, failing=%v", plainErr, failingErr)
 	}
 	if plainResult != (ctrl.Result{}) {
 		t.Fatalf("parked awaiting-review run reconciled to %+v, want no result", plainResult)
+	}
+	// The failing setup may add exactly one bounded observation-only wake;
+	// it never changes the requeue flag and never exceeds the observation
+	// retry bound.
+	if plainResult.Requeue != failingResult.Requeue {
+		t.Fatalf("Reconcile requeue flag changed with a failing observer: %+v vs %+v",
+			plainResult, failingResult)
+	}
+	if failingResult.RequeueAfter > executionObservationRetryDelay {
+		t.Fatalf("failing observer woke at %+v, later than the observation retry bound %v",
+			failingResult, executionObservationRetryDelay)
+	}
+	// The lifecycle outcome is identical: both runs stay parked.
+	var plainStored, failingStored courierv1alpha1.CoderRun
+	if err := plainReconciler.Get(ctx, admissionKey(name), &plainStored); err != nil {
+		t.Fatalf("Get() plain run: %v", err)
+	}
+	if err := failingReconciler.Get(ctx, admissionKey(name), &failingStored); err != nil {
+		t.Fatalf("Get() failing run: %v", err)
+	}
+	if plainStored.Status.Phase != failingStored.Status.Phase {
+		t.Fatalf("phase changed with a failing observer: %q vs %q",
+			plainStored.Status.Phase, failingStored.Status.Phase)
 	}
 }
 
@@ -834,35 +855,111 @@ func TestPublishExecutionObservationRestartBoundsRepublishBurst(t *testing.T) {
 	}
 }
 
+// coldStartProbeAdapter blocks the first report it receives until released
+// and records every report that reaches it, so a test can hold a cold-start
+// probe in flight against an empty throttle map and count how many concurrent
+// first attempts pass the gate before any response returns.
+type coldStartProbeAdapter struct {
+	observationBase
+	mu           sync.Mutex
+	started      int
+	observations []source.ExecutionObservation
+	entered      chan struct{}
+	release      chan struct{}
+}
+
+func (s *coldStartProbeAdapter) ReportExecution(ctx context.Context, obs source.ExecutionObservation) error {
+	s.mu.Lock()
+	s.started++
+	first := s.started == 1
+	s.mu.Unlock()
+	if first {
+		s.entered <- struct{}{}
+		<-s.release
+	}
+	s.mu.Lock()
+	s.observations = append(s.observations, obs)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *coldStartProbeAdapter) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.observations)
+}
+
+func (s *coldStartProbeAdapter) startedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started
+}
+
 // TestPublishExecutionObservationConcurrentColdStartSerializes pins the
-// atomic reservation: when the pacing window elapses and several attempts for
-// the same source are due at once, the gate reserves the slot before any I/O,
-// so exactly one attempt proceeds per window instead of all racing through.
+// cold-start bound against a real cold start (#1018): the process has
+// restarted, the throttle map is empty, and every retained run's first
+// attempt races for a source nothing has probed yet. The single probe slot
+// reserves before any I/O, so exactly one attempt is in flight while the
+// probe is blocked; the rest are held without I/O, each with a bounded wake,
+// and a held run's next publish proceeds once the source is known-healthy.
 func TestPublishExecutionObservationConcurrentColdStartSerializes(t *testing.T) {
-	adapter := &syncObservationRecorder{err: errors.New("source unavailable")}
-	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
 	ctx := context.Background()
-
-	// Establish the failure posture, then let the pacing window elapse.
-	r.publishExecutionObservation(ctx, observationRun("run0", "default", courierv1alpha1.PhaseRunning))
-	r.expireObservationGates(observationKey("default", "run0"), "obs")
-
 	const attempts = 8
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	for i := 1; i <= attempts; i++ {
-		wg.Add(1)
+	adapter := &coldStartProbeAdapter{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+
+	// All attempts start against the empty map; which goroutine wins the
+	// probe slot is not deterministic, so every attempt is a first attempt.
+	wakes := make([]time.Time, attempts)
+	ends := make([]time.Time, attempts)
+	finished := make(chan struct{}, attempts)
+	for i := 0; i < attempts; i++ {
 		go func(i int) {
-			defer wg.Done()
-			<-start
-			r.publishExecutionObservation(ctx, observationRun(fmt.Sprintf("run%d", i), "default", courierv1alpha1.PhaseRunning))
+			wakes[i] = r.publishExecutionObservation(ctx, observationRun(fmt.Sprintf("run%d", i), "default", courierv1alpha1.PhaseRunning))
+			ends[i] = time.Now()
+			finished <- struct{}{}
 		}(i)
 	}
-	close(start)
-	wg.Wait()
 
-	if adapter.count() != 2 {
-		t.Fatalf("concurrent attempts = %d, want 2 (one established + one reserved per window)", adapter.count())
+	// The probe is in flight. Every other attempt must have returned without
+	// reaching the endpoint: under the old gate they would all race through
+	// before the probe's response, which is the burst this bound prevents.
+	<-adapter.entered
+	for i := 1; i < attempts; i++ {
+		select {
+		case <-finished:
+		case <-time.After(10 * time.Second):
+			t.Fatal("an attempt did not return while the cold-start probe was in flight")
+		}
+	}
+	if got := adapter.startedCount(); got != 1 {
+		t.Fatalf("attempts reaching the endpoint while the probe is in flight = %d, want 1", got)
+	}
+
+	// Release the probe: it delivered, so exactly one attempt reached the
+	// endpoint and the other seven were held with bounded wakes.
+	close(adapter.release)
+	<-finished
+	if got := adapter.count(); got != 1 {
+		t.Fatalf("attempts after the probe resolved = %d, want 1", got)
+	}
+	for i := 0; i < attempts; i++ {
+		if wakes[i].IsZero() {
+			continue // the probe delivered: nothing pending
+		}
+		if wakes[i].After(ends[i].Add(executionObservationTimeout)) {
+			t.Fatalf("held attempt %d woke at %v, later than the probe's bound %v", i, wakes[i], ends[i].Add(executionObservationTimeout))
+		}
+	}
+
+	// A held run's next publish proceeds: the source is known-healthy, so
+	// the probe slot is not re-taken and delivery converges.
+	r.publishExecutionObservation(ctx, observationRun("run8", "default", courierv1alpha1.PhaseRunning))
+	if got := adapter.count(); got != 2 {
+		t.Fatalf("attempts after a held run re-publishes = %d, want 2", got)
 	}
 }
 
@@ -913,6 +1010,15 @@ func TestPublishExecutionObservationSuccessPreservesRateLimitDeadline(t *testing
 	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
 	ctx := context.Background()
 
+	// Establish the source as known-healthy first: the cold-start probe slot
+	// serializes first attempts for an unprobed source, so the in-flight
+	// success below starts from a proven-reachable source, exactly as it
+	// would mid-session.
+	r.publishExecutionObservation(ctx, observationRun("run0", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 1 {
+		t.Fatalf("attempts = %d, want 1 (the establishing report)", adapter.count())
+	}
+
 	// runB's report is in flight (past its gate check) when runA's rate limit
 	// lands: the success must not erase the unexpired deadline.
 	done := make(chan struct{})
@@ -927,21 +1033,21 @@ func TestPublishExecutionObservationSuccessPreservesRateLimitDeadline(t *testing
 		RetryAfter: hint,
 	}
 	r.publishExecutionObservation(ctx, observationRun("runA", "default", courierv1alpha1.PhaseRunning))
-	if adapter.count() != 1 {
-		t.Fatalf("attempts = %d, want 1 (runA's rate-limited failure)", adapter.count())
+	if adapter.count() != 2 {
+		t.Fatalf("attempts = %d, want 2 (runA's rate-limited failure)", adapter.count())
 	}
 
 	close(adapter.release)
 	<-done
-	if adapter.count() != 2 {
-		t.Fatalf("attempts = %d, want 2 (runB's in-flight success)", adapter.count())
+	if adapter.count() != 3 {
+		t.Fatalf("attempts = %d, want 3 (runB's in-flight success)", adapter.count())
 	}
 
 	// The success cleared the failure posture but preserved the unexpired
 	// rate-limit deadline: the next fresh run still waits it out.
 	r.publishExecutionObservation(ctx, observationRun("runC", "default", courierv1alpha1.PhaseRunning))
-	if adapter.count() != 2 {
-		t.Fatalf("attempts after the preserved deadline = %d, want 2 (the success did not erase the rate limit)", adapter.count())
+	if adapter.count() != 3 {
+		t.Fatalf("attempts after the preserved deadline = %d, want 3 (the success did not erase the rate limit)", adapter.count())
 	}
 }
 
@@ -1003,12 +1109,14 @@ func TestPublishExecutionObservationMixedRecoveryDeliversLatestState(t *testing.
 	}
 }
 
-// TestReconcileDeliversLatestObservationAfterSuppression verifies eventual
-// latest-eligible-state delivery through the existing reconcile path: a run
-// whose observation was suppressed during an outage keeps its phase (no
-// lifecycle gate, no retention hold), and a later reconcile wake — the shape
-// the run's existing bounded cadence produces — delivers the run's current
-// state through the real Reconcile, not a hand-called publish.
+// TestReconcileDeliversLatestObservationAfterSuppression proves the
+// production wake for a suppressed observation on a quiet AwaitingReview run:
+// the rate-limited report sets the source's shared guidance deadline, and the
+// reconcile's own result schedules one bounded observation-only wake at it —
+// the run has no other wake until a human merges the PR or its lifecycle
+// cadence acts. When the guidance elapses and the source recovers, that wake
+// delivers the run's latest state through the real Reconcile, not a
+// hand-called publish, and the delivered state ends the wake.
 func TestReconcileDeliversLatestObservationAfterSuppression(t *testing.T) {
 	ctx := context.Background()
 	name := "obs-suppressed-run"
@@ -1018,26 +1126,43 @@ func TestReconcileDeliversLatestObservationAfterSuppression(t *testing.T) {
 		return run
 	}
 
-	adapter := &observationRecorder{err: errors.New("observation endpoint wedged")}
+	hint := 2 * time.Minute
+	adapter := &observationRecorder{err: &source.ObservationRetryAfter{
+		Err:        errors.New("dispatch: rate limited"),
+		RetryAfter: hint,
+	}}
 	client := phaseClient(t, mkRun())
 	reconciler := observationReconciler(map[string]source.Adapter{"test": adapter})
 	reconciler.Client = client
 
-	// First wake: the observation fails; the run stays AwaitingReview with no
-	// error and no result — observations never gate the lifecycle.
-	if _, err := reconciler.Reconcile(ctx, admissionRequest(name)); err != nil {
+	// First wake: the report is rate-limited, so the run's observation is
+	// suppressed by the server's guidance. Reconcile still succeeds —
+	// observations never gate the lifecycle — but its result is the
+	// production wake: one bounded requeue no later than the guidance.
+	result, err := reconciler.Reconcile(ctx, admissionRequest(name))
+	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
 	if adapter.count() != 1 {
 		t.Fatalf("observation attempts = %d, want 1", adapter.count())
 	}
+	if result.RequeueAfter <= 0 || result.RequeueAfter > hint {
+		t.Fatalf("quiet run with a rate-limited observation reconciled to %+v, want a bounded observation wake no later than the %v guidance", result, hint)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Get(ctx, admissionKey(name), &stored); err != nil {
+		t.Fatalf("Get() after the suppressed wake: %v", err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
+		t.Fatalf("phase = %q, want awaiting-review (the wake is observation-only)", stored.Status.Phase)
+	}
 
-	// The source recovers and the cooldown elapses (the run's existing wake
-	// cadence outlasts it): the next reconcile delivers the run's current
-	// state.
+	// The guidance elapses and the source recovers; the scheduled wake fires
+	// and delivers the run's current state through the real reconcile path.
 	adapter.err = nil
-	reconciler.expireObservationGates(observationKey("default", name), "test")
-	if _, err := reconciler.Reconcile(ctx, admissionRequest(name)); err != nil {
+	reconciler.expireObservationGates(observationKey(admissionNamespace, name), "test")
+	result, err = reconciler.Reconcile(ctx, admissionRequest(name))
+	if err != nil {
 		t.Fatalf("Reconcile() after recovery: %v", err)
 	}
 	if adapter.count() != 2 {
@@ -1046,14 +1171,73 @@ func TestReconcileDeliversLatestObservationAfterSuppression(t *testing.T) {
 	if got := adapter.observations[1].State; got != source.ExecutionAwaitingReview {
 		t.Fatalf("re-published state = %q, want awaiting-review", got)
 	}
+	// The delivered state is deduped, so nothing is pending and the
+	// observation adds no further wake.
+	if result.RequeueAfter != 0 {
+		t.Fatalf("reconciled to %+v after delivery, want no observation wake", result)
+	}
+}
+
+// TestReconcileSchedulesBoundedObservationWakePerQuietPhase proves the
+// production wake exists for every retained quiet phase (#1018): a quiet run
+// has no lifecycle work left, so its only wake would be retention's remainder
+// — days out for NeedsHuman — or no timer at all for HandedOff and
+// BlockedExternal. With a pending observation the reconcile schedules one
+// bounded observation-only wake instead, and the run's phase is unchanged:
+// the wake delivers observations, it never holds the lifecycle.
+func TestReconcileSchedulesBoundedObservationWakePerQuietPhase(t *testing.T) {
+	ctx := context.Background()
+	phases := []courierv1alpha1.Phase{
+		courierv1alpha1.PhaseAwaitingReview,
+		courierv1alpha1.PhaseHandedOff,
+		courierv1alpha1.PhaseNeedsHuman,
+		courierv1alpha1.PhaseFailed,
+		courierv1alpha1.PhaseBlockedExternal,
+		courierv1alpha1.PhaseDone,
+	}
+	for i, phase := range phases {
+		t.Run(fmt.Sprintf("phase_%d", i), func(t *testing.T) {
+			name := fmt.Sprintf("obs-wake-phase-%d", i)
+			mkRun := func() *courierv1alpha1.CoderRun {
+				run := admissionRun(name, "lane", phase)
+				run.UID = types.UID(fmt.Sprintf("uid-obs-wake-%d", i))
+				return run
+			}
+
+			adapter := &observationRecorder{err: errors.New("observation endpoint wedged")}
+			client := phaseClient(t, mkRun())
+			reconciler := observationReconciler(map[string]source.Adapter{"test": adapter})
+			reconciler.Client = client
+
+			result, err := reconciler.Reconcile(ctx, admissionRequest(name))
+			if err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+			if adapter.count() != 1 {
+				t.Fatalf("observation attempts = %d, want 1 (the failure path must be exercised)", adapter.count())
+			}
+			if result.RequeueAfter <= 0 || result.RequeueAfter > executionObservationRetryDelay {
+				t.Fatalf("quiet %s run with a pending observation reconciled to %+v, want a bounded observation wake", phase, result)
+			}
+			var stored courierv1alpha1.CoderRun
+			if err := reconciler.Get(ctx, admissionKey(name), &stored); err != nil {
+				t.Fatalf("Get() after the wake: %v", err)
+			}
+			if stored.Status.Phase != phase {
+				t.Fatalf("phase = %q, want %q (the wake is observation-only)", stored.Status.Phase, phase)
+			}
+		})
+	}
 }
 
 // TestReconcileOutcomeInvarianceAcrossPhases extends the invariance property
 // across the phases that carry an execution observation. A failing observation
-// endpoint never changes what Reconcile does next, so it never blocks claim,
+// endpoint never changes the lifecycle outcome, so it never blocks claim,
 // source settlement, active work, or safe retention (misospace/courier#1018):
-// observation is published ahead of every other Reconcile step and is
-// fire-and-forget — it returns nothing, mutates no run, and requeues nothing.
+// the run stays in its phase, the requeue flag and error presence are
+// unchanged, and the only permitted difference is the bounded
+// observation-only wake a quiet phase's pending report schedules — which never
+// lengthens an existing wake.
 func TestReconcileOutcomeInvarianceAcrossPhases(t *testing.T) {
 	ctx := context.Background()
 	phases := []courierv1alpha1.Phase{
@@ -1086,23 +1270,33 @@ func TestReconcileOutcomeInvarianceAcrossPhases(t *testing.T) {
 			if failing.count() != 1 {
 				t.Fatalf("failing observer attempted %d times, want 1 (the failure path must be exercised)", failing.count())
 			}
-			// The two Reconciles run sequentially against independent clients, so
-			// a time-based requeue can differ by wall-clock noise. A real
-			// observation-induced change would alter the requeue decision itself,
-			// not just its sub-second timing, so compare the decision with a
-			// generous tolerance.
 			if plainResult.Requeue != failingResult.Requeue {
 				t.Fatalf("Reconcile requeue flag changed with a failing observer: %+v vs %+v", plainResult, failingResult)
 			}
-			drift := plainResult.RequeueAfter - failingResult.RequeueAfter
-			if drift < 0 {
-				drift = -drift
-			}
-			if drift > 5*time.Second {
-				t.Fatalf("Reconcile result changed with a failing observer: %+v vs %+v", plainResult, failingResult)
+			// The observation wake never lengthens a wake: where the plain
+			// setup asked for a timer, the failing setup's is no later;
+			// where it asked for none, the only permitted addition is a
+			// bounded observation-only wake.
+			if plainResult.RequeueAfter == 0 {
+				if failingResult.RequeueAfter > executionObservationRetryDelay {
+					t.Fatalf("failing observer woke at %+v beyond the observation bound, plain result %+v", failingResult, plainResult)
+				}
+			} else if failingResult.RequeueAfter > plainResult.RequeueAfter {
+				t.Fatalf("Reconcile requeue lengthened with a failing observer: %+v vs %+v", plainResult, failingResult)
 			}
 			if (plainErr == nil) != (failingErr == nil) {
 				t.Fatalf("Reconcile error presence changed with a failing observer: %v vs %v", plainErr, failingErr)
+			}
+			// The lifecycle outcome is identical: both runs keep their phase.
+			var plainStored, failingStored courierv1alpha1.CoderRun
+			if err := plainReconciler.Get(ctx, admissionKey(name), &plainStored); err != nil {
+				t.Fatalf("Get() plain run: %v", err)
+			}
+			if err := failingReconciler.Get(ctx, admissionKey(name), &failingStored); err != nil {
+				t.Fatalf("Get() failing run: %v", err)
+			}
+			if plainStored.Status.Phase != failingStored.Status.Phase {
+				t.Fatalf("phase changed with a failing observer: %q vs %q", plainStored.Status.Phase, failingStored.Status.Phase)
 			}
 		})
 	}
