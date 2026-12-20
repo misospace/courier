@@ -364,6 +364,7 @@ func (w fakeStatusWriter) PatchStatus(ctx context.Context, name types.Namespaced
 			// explicit null, so presence must be distinguished from absence.
 			CIRepair     json.RawMessage `json:"ciRepair"`
 			CISettlement json.RawMessage `json:"ciSettlement"`
+			Escalation   json.RawMessage `json:"escalation"`
 		} `json:"status"`
 	}
 	if err := json.Unmarshal(patch, &document); err != nil {
@@ -464,6 +465,17 @@ func (w fakeStatusWriter) PatchStatus(ctx context.Context, name types.Namespaced
 				return err
 			}
 			run.Status.CISettlement = settlement
+		}
+	}
+	if document.Status.Escalation != nil {
+		if string(document.Status.Escalation) == "null" {
+			run.Status.Escalation = nil
+		} else {
+			record := &courierv1alpha1.Escalation{}
+			if err := json.Unmarshal(document.Status.Escalation, record); err != nil {
+				return err
+			}
+			run.Status.Escalation = record
 		}
 	}
 	return w.client.Status().Update(ctx, &run)
