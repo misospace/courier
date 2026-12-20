@@ -366,8 +366,9 @@ func run(ctx context.Context, directory string, args ...string) ([]byte, error) 
 }
 
 // runWithEnv is run with extra environment variables layered over the
-// process environment. Only trusted, fixed values pass through it — the
-// editor pin for a scripted rebase continue — never interpolated content.
+// process environment. Only trusted values pass through it — the editor pin
+// for a scripted rebase continue, a locally created temporary index path —
+// never repository-controlled content.
 func runWithEnv(ctx context.Context, directory string, env []string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -895,9 +896,11 @@ func (w *Workspace) CommitCount(ctx context.Context, from, to string) (int, erro
 // compares the two sides' symmetric difference, so a twin head already
 // contains is never listed.
 //
-// The answer is what lets a caller reconcile a changed commit count: a replay
-// that lost a commit is correct when that commit's patch is already upstream,
-// and lost work otherwise.
+// The equivalence is a match against upstream's whole history, not against the
+// upstream tip's state: a change upstream added and later reverted still reads
+// as carried. A caller that permits a replay to drop one of these commits must
+// separately prove the tip still carries its change (see
+// CarriesCommitChange); a drop the tip no longer proves loses the change.
 func (w *Workspace) UpstreamEquivalentCommits(ctx context.Context, upstreamRef, head string) ([]string, error) {
 	out, err := run(ctx, w.Directory, "cherry", upstreamRef, head)
 	if err != nil {
@@ -923,6 +926,86 @@ func (w *Workspace) UpstreamEquivalentCommits(ctx context.Context, upstreamRef, 
 		}
 	}
 	return oids, nil
+}
+
+// MergeCommits returns the OIDs of the merge commits in the range from..to.
+// The replay flattens every merge it replays: a merge commit's own edit — the
+// resolution made only in the merge — is carried by no replayed commit, so a
+// caller that must account for every commit the replay dropped needs the
+// range's merges named separately.
+func (w *Workspace) MergeCommits(ctx context.Context, from, to string) ([]string, error) {
+	out, err := run(ctx, w.Directory, "rev-list", "--merges", from+".."+to)
+	if err != nil {
+		return nil, err
+	}
+	var oids []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		oid, ok := canonicalOID(line)
+		if !ok {
+			return nil, fmt.Errorf("git rev-list --merges: unexpected output %q", line)
+		}
+		oids = append(oids, oid)
+	}
+	return oids, nil
+}
+
+// CarriesCommitChange reports whether the tree at ref still carries the change
+// commit makes: the commit's own patch reverse-applies cleanly against ref.
+// git's patch equivalence matches a patch against the whole upstream history,
+// not against the tip's state, so a change upstream added and later reverted
+// still reads as carried; a replay drops such a commit as previously applied
+// and the change would be lost from the published branch. This check is what
+// tells that drop from one the tip still proves.
+//
+// An empty commit carries no change and always reports true: dropping one
+// cannot lose work. A patch that no longer applies against ref reports false;
+// a check that could not run reports the error, never a guess.
+func (w *Workspace) CarriesCommitChange(ctx context.Context, ref, commit string) (bool, error) {
+	patch, err := run(ctx, w.Directory, "show", "--format=", commit)
+	if err != nil {
+		return false, err
+	}
+	if len(bytes.TrimSpace(patch)) == 0 {
+		return true, nil
+	}
+	patchFile, err := os.CreateTemp("", "courier-carries-patch-")
+	if err != nil {
+		return false, err
+	}
+	patchPath := patchFile.Name()
+	defer os.Remove(patchPath)
+	if _, err := patchFile.Write(patch); err != nil {
+		patchFile.Close()
+		return false, err
+	}
+	if err := patchFile.Close(); err != nil {
+		return false, err
+	}
+	// The check reads ref's tree through a temporary index, so it never
+	// disturbs the workspace's own index or checkout.
+	indexFile, err := os.CreateTemp("", "courier-carries-index-")
+	if err != nil {
+		return false, err
+	}
+	index := indexFile.Name()
+	indexFile.Close()
+	defer os.Remove(index)
+	env := []string{"GIT_INDEX_FILE=" + index}
+	if _, err := runWithEnv(ctx, w.Directory, env, "read-tree", ref); err != nil {
+		return false, err
+	}
+	if _, err := runWithEnv(ctx, w.Directory, env, "apply", "--cached", "--check", "--reverse", patchPath); err != nil {
+		// git apply exits 1 when the patch does not apply — the definitive
+		// "not carried" verdict. Any other failure could not run the check.
+		if exitCode(err) == 1 {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // RebaseConflictError reports a rebase that stopped on conflicting paths. It

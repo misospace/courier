@@ -1079,6 +1079,113 @@ func TestUpstreamEquivalentCommitsNamesOnlyUpstreamCarriedPatches(t *testing.T) 
 	}
 }
 
+// MergeCommits must name exactly the merge commits of the range: the replay
+// flattens them, and a merge's own edit is carried by no replayed commit, so a
+// caller reconciling dropped commits needs the merges named separately.
+func TestMergeCommitsNamesOnlyMerges(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	commit(t, root, "base: initial")
+	base, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "side")
+	writeFile(t, filepath.Join(root, "side.txt"), "side\n")
+	commit(t, root, "side: change")
+	git(t, root, "checkout", "-b", "feature/work", base)
+	writeFile(t, filepath.Join(root, "work.txt"), "work\n")
+	commit(t, root, "work: change")
+	git(t, root, "merge", "--no-edit", "side")
+	merge, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "after.txt"), "after\n")
+	commit(t, root, "work: after the merge")
+
+	workspace := &Workspace{Directory: root}
+	oids, err := workspace.MergeCommits(ctx, base, "feature/work")
+	if err != nil {
+		t.Fatalf("MergeCommits: %v", err)
+	}
+	if len(oids) != 1 || oids[0] != merge {
+		t.Fatalf("MergeCommits = %v, want only the merge commit %q", oids, merge)
+	}
+	// A range without merges answers empty, never an error.
+	none, err := workspace.MergeCommits(ctx, base, "side")
+	if err != nil {
+		t.Fatalf("MergeCommits: %v", err)
+	}
+	if len(none) != 0 {
+		t.Fatalf("MergeCommits = %v, want no merges", none)
+	}
+}
+
+// CarriesCommitChange must prove the tip still carries the change: true when
+// the tip holds the commit's post-image, false when upstream added the change
+// and later reverted it, and true for an empty commit — dropping one cannot
+// lose work. The check must never disturb the workspace's own index.
+func TestCarriesCommitChange(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\n")
+	commit(t, root, "base: initial")
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "work: dependency bump")
+	bump, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream takes the same bump, then reverts it: the tip no longer carries
+	// the change even though the bump's patch is in the tip's history.
+	git(t, root, "checkout", "-b", "upstream-reverted", "feature/work~1")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "upstream: dependency bump")
+	git(t, root, "revert", "--no-edit", "HEAD")
+	// Upstream takes the bump and keeps it.
+	git(t, root, "checkout", "-b", "upstream-carried", "feature/work~1")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "upstream: dependency bump")
+	git(t, root, "checkout", "-b", "empty-work")
+	git(t, root, "commit", "--allow-empty", "-m", "empty change")
+	empty, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	workspace := &Workspace{Directory: root}
+	carried, err := workspace.CarriesCommitChange(ctx, "upstream-carried", bump)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesCommitChange = false, want the change the tip carries")
+	}
+	carried, err = workspace.CarriesCommitChange(ctx, "upstream-reverted", bump)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesCommitChange = true, want the reverted change refused")
+	}
+	carried, err = workspace.CarriesCommitChange(ctx, "empty-work", empty)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesCommitChange = false, want an empty commit to carry nothing and always pass")
+	}
+	if dirty, err := gitOutput(root, "status", "--porcelain"); err != nil || len(dirty) != 0 {
+		t.Fatalf("workspace status after the check = %q (%v), want untouched", dirty, err)
+	}
+}
+
 func initBare(t *testing.T, directory string) {
 	t.Helper()
 	git(t, filepath.Dir(directory), "init", "--bare", directory)
