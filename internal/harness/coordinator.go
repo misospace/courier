@@ -137,6 +137,11 @@ type Coordinator struct {
 	// environment for every subsequent model-influenced task.
 	bootstrapEnv   []string
 	bootstrapEnvMu sync.Mutex
+
+	// completionAdvisory is the advisory independent completion check
+	// (#935): nil is the disabled baseline — the check never runs and the
+	// run's behavior is exactly the pre-#935 behavior.
+	completionAdvisory *completionAdvisory
 }
 
 // recordDeferredAvailability keeps the first deferred provider-availability
@@ -317,6 +322,17 @@ type CoordinatorConfig struct {
 	// path — the skill tool — full instructions are served through. Nil is
 	// a skillless run: no section, no tool, no behavior change.
 	Skills *SkillSet
+	// CompletionAdvisory is the deployment's optional decision-model
+	// binding (#935): the mode and model of the advisory independent
+	// completion check. Nil, or mode off, is the disabled baseline: the
+	// check never runs and the run behaves exactly as it did before #935.
+	// Construction fails closed on an unknown mode.
+	CompletionAdvisory *CompletionAdvisoryConfig
+	// CompletionAdvisoryTelemetry optionally receives one event per
+	// evaluation of the check (#935). Emission is best-effort and
+	// observability only: a failing sink never changes the check, the
+	// continuation, or the run.
+	CompletionAdvisoryTelemetry CompletionAdvisorySink
 }
 
 // NewCoordinator fails closed on an unusable model configuration: without a
@@ -347,6 +363,15 @@ func NewCoordinator(config CoordinatorConfig) (*Coordinator, error) {
 	if config.Budget.declares() {
 		runBudget = newRunBudgetLedger(config.Budget, time.Now, config.BudgetExhausted, config.BudgetNearLimit)
 	}
+	// The advisory independent completion check (#935) is the deployment's
+	// optional decision-model binding: nil or mode off is the disabled
+	// baseline, and an unknown mode fails construction closed here — the
+	// one point that can still refuse a misconfigured deployment before a
+	// single model request.
+	adviser, err := newCompletionAdvisory(config.CompletionAdvisory, config.Transport, config.Telemetry, config.CompletionAdvisoryTelemetry)
+	if err != nil {
+		return nil, err
+	}
 	return &Coordinator{
 		gateway:                 config.Transport,
 		bindings:                config.Bindings,
@@ -367,6 +392,7 @@ func NewCoordinator(config CoordinatorConfig) (*Coordinator, error) {
 		workRefBeyondAnchor:     config.WorkRefBeyondAnchor,
 		capacityWorkspaceSafety: config.CapacityWorkspaceSafety,
 		skills:                  config.Skills,
+		completionAdvisory:      adviser,
 	}, nil
 }
 
@@ -628,6 +654,22 @@ func (c *Coordinator) Run(ctx context.Context, inv executor.Invocation) executor
 				// undeclared-ending workload failure.
 				return c.budgetEnding(ctx, budgetGraceTurnsUsed)
 			}
+			// The advisory independent completion check (#935): the
+			// declaration-less stop is the one place the harness consults
+			// the deployment's decision model. The check is advisory: only
+			// its continue verdict in act mode automates anything, and the
+			// automated continuation is the harness's own clarification
+			// turn — the judge's text never rides the transcript, and every
+			// other verdict, failure, or the disabled baseline leaves the
+			// run on the existing behavior below.
+			if c.completionAdvisory != nil {
+				state, evidence := c.advisoryAssessment(turn, inv, parseErr, budgetNoteInjected)
+				if c.completionAdvisory.assess(ctx, state, evidence) {
+					clarifications++
+					session.Append(Message{Role: "user", Content: outcomeClarification(inv.Mode)})
+					continue
+				}
+			}
 			if clarifications < maxOutcomeClarifications {
 				clarifications++
 				session.Append(Message{Role: "user", Content: outcomeClarification(inv.Mode)})
@@ -645,6 +687,44 @@ func (c *Coordinator) Run(ctx context.Context, inv executor.Invocation) executor
 			budgetGraceTurnsUsed++
 		}
 	}
+}
+
+// advisoryAssessment snapshots the #935 decision point: the deterministic
+// trigger state and the bounded evidence summary for one ended turn whose
+// declaration failed to parse. The structural guards (soft-stop, the
+// prerequisite latch, stream failure, budget grace) have already ended the
+// run before this point on every path that reaches the check; the snapshot
+// re-states them so the pure trigger policy stays correct if the loop order
+// ever changes, and the policy — never the call site — decides eligibility.
+func (c *Coordinator) advisoryAssessment(turn turnResult, inv executor.Invocation, parseErr error, budgetGrace bool) (advisoryTriggerState, advisoryEvidenceInput) {
+	state := advisoryTriggerState{
+		TurnFinal:          turn.final,
+		DeclarationInvalid: parseErr != nil,
+		StreamFailed:       turn.streamErr != nil,
+		TerminalLatched:    c.prerequisite.peek() != nil,
+		SoftStopped:        c.control.Stopped(),
+		BudgetGrace:        budgetGrace,
+		InFlightBriefs:     c.briefs.HasInFlight(),
+		AdvisoriesUsed:     c.completionAdvisory.used,
+		StopSignature:      stopSignature(turn.text),
+		LastStopSignature:  c.completionAdvisory.lastStopSignature,
+	}
+	parseDetail := ""
+	if parseErr != nil {
+		parseDetail = advisoryParseClass(parseErr)
+	}
+	evidence := advisoryEvidenceInput{
+		Mode:            inv.Mode,
+		Goal:            inv.Goal,
+		LastMessage:     turn.text,
+		ParseDetail:     parseDetail,
+		BriefsTotal:     len(c.briefs.BriefIDs()),
+		BriefsCompleted: len(c.briefs.CompletedBriefs()),
+		InFlightBriefs:  c.briefs.HasInFlight(),
+		Consumption:     c.runBudget.consumption(),
+		BudgetDeclared:  c.runBudget != nil,
+	}
+	return state, evidence
 }
 
 // availabilityEnding maps a deferred model-provider availability failure — a
@@ -1761,10 +1841,10 @@ func (c *Coordinator) runBrief(ctx context.Context, brief Brief) (summary string
 	if c.skills != nil {
 		session.Pin(Message{Role: "system", Content: c.skills.Section()})
 	}
+	// The brief is the delegate's task turn and its settled state's only
+	// carrier: compaction never digests pinned messages, so the pinned brief
+	// keeps the decisions the delegate must apply exactly, in task authority.
 	session.Pin(Message{Role: "user", Content: briefText(brief)})
-	// The brief's settled state is re-injected verbatim into every digest:
-	// a delegate that loses its decisions mid-brief must not re-derive them.
-	session.Settle(settledStateBlock(brief))
 	for {
 		// Trusted control's own conditions gate the brief at every model
 		// boundary (#737): before the request, so a latch already tripped

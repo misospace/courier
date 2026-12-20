@@ -48,11 +48,51 @@ standalone: one data-source template variable (`DS_PROMETHEUS`, matching
 Prometheus or VictoriaMetrics data sources), no plugins, no folder
 assumptions, and no dependence on any other dashboard.
 
+### Through the Helm chart
+
+The `courier` chart packages these same assets as opt-in resources. Every new
+value defaults to off, so an existing install renders nothing new. Enable each
+asset on its own:
+
+```yaml
+serviceMonitor:
+  enabled: true
+grafanaDashboards:
+  enabled: true
+  labels:
+    grafana_dashboard: "1"
+prometheusRule:
+  enabled: true
+```
+
+`grafanaDashboards.enabled` renders a release-named ConfigMap
+(`<release>-grafana-dashboards`) that holds this dashboard under the key
+`courier-overview.json`. The build copies the JSON from this directory into the
+chart, and the chart reads it back verbatim. It never rewrites the
+`${DS_PROMETHEUS}` datasource variable or the panel `{{ }}` legend tokens. Point
+a Grafana sidecar at the ConfigMap with a discovery label such as
+`grafana_dashboard: "1"` shown above. A Grafana Operator `GrafanaDashboard` can
+instead reference the ConfigMap with `configMapRef` and set its own selector and
+datasource. Neither path makes the chart install a Grafana instance.
+
+`prometheusRule.enabled` renders a namespaced `PrometheusRule`
+(`<release>-prometheus-rules`). It carries the eight rules from
+`rules/courier-alerts.yml` unchanged. Every expression, threshold, and severity
+matches this file. The chart rewrites one thing: the A8 `CourierControllerDown`
+matcher. See the next section.
+
 ## The one deployment-specific knob
 
 `CourierControllerDown` (A8) matches scrape targets with
 `up{job=~".*courier.*"}`. Adjust that job matcher to your scrape
 configuration. Nothing else in these assets is deployment-specific.
+
+The Helm chart scopes this matcher per release instead. A Prometheus scrape
+labels every target with its Service name and namespace. Those are unique per
+release, while the job label is not. The rendered rule matches
+`up{service="<release>-metrics",namespace="<release namespace>"}`. Set
+`prometheusRule.scrapeService` to match a different Service, or set
+`prometheusRule.controllerDownMatcher` to replace the whole `up{...}` matcher.
 
 ## Missing state is rendered per identity
 
@@ -184,6 +224,10 @@ and the per-identity missing-state targets are evaluated against recorded
 metrics, so the semantics above (a quantile comparison that fires on a rising
 tail, a missing state emitted as its own series next to a healthy peer) are
 checked, not just documented.
+
+The Helm chart packages these two files verbatim. Its chart tests fail when the
+packaged copy drifts from the files here, and the chart release job compares the
+files inside the packaged OCI chart against this directory.
 
 ## Gaps the dashboard cannot paper over
 

@@ -70,7 +70,10 @@ func TestDispatchTasksReportContractGuard(t *testing.T) {
 			var captured map[string]any
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/api/pr-fix-queue/mark" {
-					if pair.result == source.ResultHandedOff {
+					// Only a human decision parks the queue: a handed-off and a
+					// failed report both leave the item to the source's own
+					// attempt policy (#1061).
+					if pair.result == source.ResultHandedOff || pair.result == source.ResultFailed {
 						t.Errorf("%s report unexpectedly settled PR-fix queue", pair.result)
 					}
 					w.WriteHeader(http.StatusNoContent)

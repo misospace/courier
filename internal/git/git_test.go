@@ -2417,3 +2417,47 @@ func TestRebaseContinueClassifiesNextConflictStop(t *testing.T) {
 		t.Fatalf("RebaseContinue with no rebase in progress: %v, want a plain error", err)
 	}
 }
+
+// writeGitShim puts an executable fake git first on PATH whose body is the
+// given shell script, so capture-bound tests never depend on the real git.
+func writeGitShim(t *testing.T, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
+func TestRunStdoutOverCaptureLimitFails(t *testing.T) {
+	writeGitShim(t, "dd if=/dev/zero bs=1048576 count=33 2>/dev/null\nexit 0\n")
+	if _, err := run(context.Background(), "", "status"); !errors.Is(err, errOutputTooLarge) {
+		t.Fatalf("run err = %v, want errOutputTooLarge", err)
+	}
+}
+
+func TestRunStderrOverCaptureLimitStaysBounded(t *testing.T) {
+	writeGitShim(t, "dd if=/dev/zero bs=1048576 count=2 2>/dev/null >&2\nexit 1\n")
+	_, err := run(context.Background(), "", "status")
+	var cmdErr *CommandError
+	if !errors.As(err, &cmdErr) {
+		t.Fatalf("run err = %v, want a CommandError", err)
+	}
+	if !cmdErr.started {
+		t.Fatal("CommandError.started = false, want the process classified as started and failed")
+	}
+	if len(cmdErr.Stderr) > maxStderrBytes {
+		t.Fatalf("retained stderr = %d bytes, want at most %d", len(cmdErr.Stderr), maxStderrBytes)
+	}
+}
+
+func TestRunSmallOutputReturnedIntact(t *testing.T) {
+	writeGitShim(t, "printf 'refs/heads/main\\n'\nexit 0\n")
+	out, err := run(context.Background(), "", "status")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if string(out) != "refs/heads/main\n" {
+		t.Fatalf("run output = %q, want the small output intact", out)
+	}
+}

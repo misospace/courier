@@ -238,10 +238,14 @@ func surfaceCoordinatorNotices(t *testing.T, c *Coordinator, skillful bool) []su
 	sections := []surfaceSection{
 		{owner: "notice: injected control turn (controlTurnText)", text: controlTurnText},
 		{owner: "notice: outcome clarification (outcomeClarification)", text: outcomeClarification(surfaceSurfaceMode)},
-		{owner: "notice: step-boundary compaction digest (compactDigest)", text: compactDigest(2, "", []Message{
+		{owner: "notice: step-boundary compaction digest (compactDigest)", text: compactDigest(2, []Message{
 			{Role: "user", Content: "earlier directive"},
 			{Role: "tool", Content: "earlier tool output"},
-		}).Content},
+		})[0].Content},
+		{owner: "notice: compaction quote digest (compactDigest)", text: compactDigest(2, []Message{
+			{Role: "user", Content: "earlier directive"},
+			{Role: "tool", Content: "earlier tool output"},
+		})[1].Content},
 		{owner: "notice: shell without a worker (runShell)", text: surfaceCall(c, toolShell, `{"command":"true"}`, "").Content},
 		{owner: "notice: check without a worker (runCheck)", text: surfaceCall(c, toolCheck, `{"command":"true"}`, "").Content},
 		{owner: "notice: delegate with malformed arguments (runDelegate)", text: surfaceCall(c, toolDelegate, `{`, "").Content},
@@ -403,6 +407,7 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 				// as prefix plus the ID.
 				prefixPinned := []struct{ slug, prefix string }{
 					{"compaction.header", fmt.Sprintf(noticeCompactedFmt, 2)},
+					{"compaction.evidence", noticeCompactedEvidence},
 					{"brief.unknown", noticeBriefUnknown},
 					{"brief.duplicate", noticeBriefDuplicate},
 					{"brief.cancelled-ledger", noticeBriefCancelledLedger},

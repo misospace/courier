@@ -7,17 +7,11 @@ import (
 	"github.com/misospace/courier/internal/extcap"
 )
 
-// CapacityPosturer answers the external capacity posture for one durable
-// capacity identity (#981); *extcap.Registry implements it.
-type CapacityPosturer interface {
-	Posture(capacityID string) (extcap.Posture, bool)
-}
-
 // externalCapacityBlocks reports whether observed external capacity withholds
 // admission for a capacity identity. An identity with no configured check is
 // unrestricted; a configured one passes only while available — blocked and
 // unknown (never observed, failed, stale, invalid) both fail closed.
-func externalCapacityBlocks(gate CapacityPosturer, capacityID string) (extcap.Posture, bool) {
+func externalCapacityBlocks(gate extcap.CapacityPosturer, capacityID string) (extcap.Posture, bool) {
 	if gate == nil {
 		return extcap.Posture{}, false
 	}

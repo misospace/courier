@@ -8,11 +8,10 @@ import (
 	"errors"
 	"fmt"
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
-	"github.com/misospace/courier/internal/broker"
 	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/git"
-	"github.com/misospace/courier/internal/github"
 	courierlog "github.com/misospace/courier/internal/log"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -44,6 +43,11 @@ const (
 	outcomeBlockedExternal = "blocked_external"
 )
 
+// maxOutcomeBytes bounds the outcome declaration the executor will buffer:
+// the file is model-written, so a declaration past the bound fails closed
+// instead of being read whole.
+const maxOutcomeBytes = 64 << 10
+
 // outcomeDeclaration is the coordinator's declared run ending, read from the
 // per-run scratch file outside the checkout. Only the field matching the
 // outcome kind is required; the executor validates that per kind.
@@ -61,12 +65,22 @@ type outcomeDeclaration struct {
 // unknown outcome kind, returns the parsed declaration with (decl, true, err)
 // describing the invalid declaration.
 func readOutcome(path string) (outcomeDeclaration, bool, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return outcomeDeclaration{}, false, nil
 	}
 	if err != nil {
 		return outcomeDeclaration{}, true, err
+	}
+	defer f.Close()
+	// Read one byte past the bound so an over-bound file is refused, never
+	// truncated into a plausible declaration.
+	data, err := io.ReadAll(io.LimitReader(f, maxOutcomeBytes+1))
+	if err != nil {
+		return outcomeDeclaration{}, true, err
+	}
+	if len(data) > maxOutcomeBytes {
+		return outcomeDeclaration{}, true, fmt.Errorf("outcome declaration exceeds the %d-byte bound", maxOutcomeBytes)
 	}
 	var decl outcomeDeclaration
 	if err := json.Unmarshal(data, &decl); err != nil {
@@ -186,12 +200,16 @@ func (r reporter) classifyDeclared(ctx context.Context, workspace *git.Workspace
 		return termination{Phase: "NoChangeNeeded", Result: "success", ExitCode: exitNoChangeNeeded, Reason: "opencode declared no change needed: " + decl.Evidence, Outcome: outcomeNoChangeNeeded}
 	case outcomeNeedsDecision:
 		r.emitOutcomeDeclared(outcomeNeedsDecision)
-		r.postOutcomeComment(ctx, "**Courier needs a decision** (run "+r.cfg.RunID+")\n\n"+decl.Question)
-		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator needs a decision: " + decl.Question, Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision}
+		// The decision question is a human-attention notice: deliver it
+		// through the forge capability and keep its bounded delivery receipt
+		// separate from the NeedsHuman ending, which stands on the
+		// declaration alone (#942).
+		notice := r.postOutcomeNotice(ctx, "**Courier needs a decision** (run "+r.cfg.RunID+")\n\n"+decl.Question, outcomeNeedsDecision)
+		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator needs a decision: " + decl.Question, Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision, Notice: notice}
 	case outcomeBlockedExternal:
 		r.emitOutcomeDeclared(outcomeBlockedExternal)
-		r.postOutcomeComment(ctx, "**Courier is blocked on an external prerequisite** (run "+r.cfg.RunID+")\n\n"+decl.Missing)
-		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator is blocked on an external prerequisite: " + decl.Missing, Outcome: outcomeBlockedExternal, Category: terminalCategoryBlockedExternal}
+		notice := r.postOutcomeNotice(ctx, "**Courier is blocked on an external prerequisite** (run "+r.cfg.RunID+")\n\n"+decl.Missing, outcomeBlockedExternal)
+		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator is blocked on an external prerequisite: " + decl.Missing, Outcome: outcomeBlockedExternal, Category: terminalCategoryBlockedExternal, Notice: notice}
 	}
 	// Unreachable: readOutcome rejects any unknown outcome kind above.
 	return failedWith("opencode wrote an invalid outcome declaration: unknown outcome", terminalCategoryUnknown)
@@ -249,44 +267,6 @@ func (r reporter) emitOutcomeDeclared(kind string) {
 		status = courierlog.StatusNeedsHuman
 	}
 	r.event(courierlog.EventOutcomeDeclared, status, map[string]any{"outcome": kind})
-}
-
-// postOutcomeComment posts a terminal outcome's explanation onto the run's
-// issue or pull request. It is best-effort: a failure is recorded as an
-// outcome.comment error event and never changes the run's ending. The body is
-// model-authored and passes through the redactor before it leaves the
-// process, like every other external path.
-//
-// Publication contract (#474): declared-outcome comments carry human-attention
-// requests the executor can authoritatively stand behind — needs_decision and
-// blocked_external, whose claims match the run's NeedsHuman/BlockedExternal
-// lifecycle. A success claim (no_change_needed) is never published here: the
-// controller settles it against the world, and a generic terminal comment
-// would duplicate the coordinator's detailed handoff or contradict the final
-// lifecycle state. The criterion-coverage handoff comment (Verifying path) is
-// a separate publication: it restates validator-derived verdict data, not a
-// declared-outcome claim.
-func (r reporter) postOutcomeComment(ctx context.Context, body string) {
-	if r.cfg.Ref < 1 {
-		r.event(courierlog.EventOutcomeComment, courierlog.StatusError, map[string]any{"status": "error", "reason": "no issue/PR reference to comment on"})
-		return
-	}
-	body = r.red.Redact(body)
-	owner, name, ok := broker.SplitOwnerRepo(r.cfg.Repo)
-	if !ok {
-		r.event(courierlog.EventOutcomeComment, courierlog.StatusError, map[string]any{"status": "error", "reason": "no owner/repo to comment on"})
-		return
-	}
-	client, err := github.NewClient(r.cfg.GitHubAPIBase, r.cfg.GitHubToken)
-	if err != nil {
-		r.event(courierlog.EventOutcomeComment, courierlog.StatusError, map[string]any{"status": "error", "reason": err.Error()})
-		return
-	}
-	if err := client.CreateComment(ctx, owner, name, r.cfg.Ref, body); err != nil {
-		r.event(courierlog.EventOutcomeComment, courierlog.StatusError, map[string]any{"status": "error", "reason": err.Error()})
-		return
-	}
-	r.event(courierlog.EventOutcomeComment, courierlog.StatusOK, map[string]any{"status": "ok"})
 }
 
 // maxConflictNotePaths bounds how many conflicted paths the goal lists.

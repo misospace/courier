@@ -1,0 +1,583 @@
+package operatorapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/validation"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+)
+
+// The closed outcome vocabulary every action response reports in `result`. A
+// caller branches on these, never on prose. refused carries a bounded reason in
+// `reason` and maps to a 4xx status.
+const (
+	resultRequested        = "requested"
+	resultAlreadyRequested = "already-requested"
+	resultSuperseding      = "superseding"
+	resultRefused          = "refused"
+)
+
+// The action verbs, reported in the response's `action` field and the audit log.
+const (
+	actionRetry    = "retry"
+	actionSoftStop = "soft-stop"
+)
+
+// Endpoint-level refusal reasons. The retry reasons reuse the controller's
+// closed vocabulary (courierv1alpha1.RetryRefusal*) so an authoritative
+// frontend refusal and the durable record a controller later writes can never
+// disagree. Soft-stop has no CRD refusal set, so its reason is local.
+const (
+	reasonNotRetryablePhase        = courierv1alpha1.RetryRefusalNotRetryablePhase
+	reasonAutomaticRecoveryChannel = courierv1alpha1.RetryRefusalAutomaticRecoveryChannel
+	reasonAlreadyRequeued          = courierv1alpha1.RetryRefusalAlreadyRequeued
+	reasonNotRunningPhase          = "not-running-phase"
+)
+
+// actionRequest is the JSON body of one action POST. RequestID is the opaque,
+// bounded value the server writes onto the CoderRun annotation: the same value
+// the kubectl path would set, so a repeated RequestID is an idempotent replay
+// (the controller keys its durable intent on it). Namespace is optional and
+// defaults to the server's default; a namespace outside the owned set is
+// refused before any cluster contact. Reason and Actor are untrusted audit
+// context: they ride only into the server's audit log, never into the
+// annotation, the run, or a response echo.
+type actionRequest struct {
+	Namespace string `json:"namespace,omitempty"`
+	RequestID string `json:"requestId"`
+	Reason    string `json:"reason,omitempty"`
+	Actor     string `json:"actor,omitempty"`
+}
+
+// ActionResult is one action's response. It reports what the server did with
+// the request and the controller-owned record as currently observed — never a
+// claim that the retry requeued or the stop completed. The projected records
+// omit source receipts (the redaction invariant), carrying only bounded,
+// already-public status.
+type ActionResult struct {
+	Action    string        `json:"action"`
+	Namespace string        `json:"namespace"`
+	Run       string        `json:"run"`
+	RequestID string        `json:"requestId"`
+	Phase     string        `json:"phase"`
+	Result    string        `json:"result"`
+	Reason    string        `json:"reason,omitempty"`
+	Retry     *RetryState   `json:"retry,omitempty"`
+	Control   *ControlState `json:"control,omitempty"`
+}
+
+// RetryState projects status.retryRequest for a response: the durable state and
+// its bounded timing/reason. The source attempt identity is deliberately
+// omitted — the read model and console never expose it either.
+type RetryState struct {
+	State       string `json:"state"`
+	Reason      string `json:"reason,omitempty"`
+	RequestedAt string `json:"requestedAt,omitempty"`
+	SettledAt   string `json:"settledAt,omitempty"`
+}
+
+// ControlState projects status.controlRequest and its acknowledgement for a
+// soft-stop response.
+type ControlState struct {
+	Requested    bool   `json:"requested"`
+	Acknowledged bool   `json:"acknowledged"`
+	RequestedAt  string `json:"requestedAt,omitempty"`
+}
+
+// handleRetry records an explicit retry request on a terminal Failed/NeedsHuman
+// run. It runs the same pipeline for every action: bounding, decode,
+// namespace authorization, an authoritative read, cheap eligibility checks, an
+// optimistic single-annotation write, and audit. Everything past the annotation —
+// validation against the source, the fenced requeue, and the four-state record —
+// is the controller's.
+func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
+	if !s.checkName(w, r) {
+		return
+	}
+	req, ok := s.decode(w, r, actionRetry)
+	if !ok {
+		return
+	}
+	namespace, ok := s.authorizeNamespace(w, req.Namespace)
+	if !ok {
+		return
+	}
+	release, ok := s.acquire()
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, busyMessage)
+		return
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(r.Context(), actionTimeout)
+	defer cancel()
+
+	name := r.PathValue("name")
+	run, code, msg := s.readRun(ctx, namespace, name)
+	if run == nil {
+		writeError(w, code, msg)
+		return
+	}
+
+	// Phase eligibility, decided before any write. A retry of a non-terminal or
+	// non-retryable run is refused authoritatively here; the annotation would
+	// otherwise ride unconsumed and mislead the operator.
+	if refusal, refuse := retryPhaseRefusal(run); refuse {
+		s.respond(w, r, actionRetry, namespace, name, req, run, resultRefused, refusal)
+		return
+	}
+
+	// The durable record decides replay before the annotation: a settled record
+	// carrying this exact request ID is the request that already produced it,
+	// and the controller no-ops on it, so honor the record and answer
+	// idempotently without a rewrite — even when the annotation was removed
+	// externally. A settled Requeued record is terminal for the predecessor's
+	// whole lifetime: any other value cannot launch a second replacement.
+	if rec := run.Status.RetryRequest; rec != nil {
+		if rec.ID == req.RequestID && rec.State != courierv1alpha1.RetryRequestStateRequested {
+			s.respond(w, r, actionRetry, namespace, name, req, run, resultAlreadyRequested, "")
+			return
+		}
+		if rec.State == courierv1alpha1.RetryRequestStateRequeued {
+			s.respond(w, r, actionRetry, namespace, name, req, run, resultRefused, reasonAlreadyRequeued)
+			return
+		}
+	}
+
+	// A pending request that already carries this exact request ID is an
+	// idempotent replay: the annotation is set, so nothing is rewritten.
+	if run.Annotations[courierv1alpha1.RetryAnnotation] == req.RequestID {
+		s.respond(w, r, actionRetry, namespace, name, req, run, resultAlreadyRequested, "")
+		return
+	}
+
+	// Otherwise record (or replace) the request annotation under optimistic
+	// concurrency. A settled Refused/Moot record is superseded by a fresh value
+	// (the operator fixed the blocker and asks again); a Requested record of a
+	// different value is superseded too — the controller resolves the outstanding
+	// request before honoring the new one.
+	result := resultRequested
+	if rec := run.Status.RetryRequest; rec != nil && rec.ID != req.RequestID {
+		result = resultSuperseding
+	}
+	if err := s.writeAnnotation(ctx, run, courierv1alpha1.RetryAnnotation, req.RequestID); err != nil {
+		s.writeWriteError(w, r, actionRetry, namespace, name, req, err)
+		return
+	}
+	s.respond(w, r, actionRetry, namespace, name, req, run, result, "")
+}
+
+// handleSoftStop records a cooperative soft-stop request on a Running run. Like
+// retry it writes only the annotation; the controller fences it to the live
+// coordinator and the harness serves it. It never fabricates progress: the
+// response reports the control record the controller writes, not a stop that
+// has happened.
+func (s *Server) handleSoftStop(w http.ResponseWriter, r *http.Request) {
+	if !s.checkName(w, r) {
+		return
+	}
+	req, ok := s.decode(w, r, actionSoftStop)
+	if !ok {
+		return
+	}
+	namespace, ok := s.authorizeNamespace(w, req.Namespace)
+	if !ok {
+		return
+	}
+	release, ok := s.acquire()
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, busyMessage)
+		return
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(r.Context(), actionTimeout)
+	defer cancel()
+
+	name := r.PathValue("name")
+	run, code, msg := s.readRun(ctx, namespace, name)
+	if run == nil {
+		writeError(w, code, msg)
+		return
+	}
+
+	// A soft-stop addresses the running coordinator; there is nothing to stop on
+	// any other phase, and an annotation there would never be translated.
+	if run.Status.Phase != courierv1alpha1.PhaseRunning {
+		s.respond(w, r, actionSoftStop, namespace, name, req, run, resultRefused, reasonNotRunningPhase)
+		return
+	}
+
+	// The pending request already carries this exact ID: idempotent replay.
+	if run.Annotations[courierv1alpha1.SoftStopAnnotation] == req.RequestID {
+		s.respond(w, r, actionSoftStop, namespace, name, req, run, resultAlreadyRequested, "")
+		return
+	}
+
+	// Record (or replace) the request annotation under optimistic concurrency. A
+	// changed value replaces the control request; the controller clears the prior
+	// request's unacknowledged-observation as it does for a kubectl edit.
+	result := resultRequested
+	if rec := run.Status.ControlRequest; rec != nil && rec.ID != req.RequestID {
+		result = resultSuperseding
+	}
+	if err := s.writeAnnotation(ctx, run, courierv1alpha1.SoftStopAnnotation, req.RequestID); err != nil {
+		s.writeWriteError(w, r, actionSoftStop, namespace, name, req, err)
+		return
+	}
+	s.respond(w, r, actionSoftStop, namespace, name, req, run, result, "")
+}
+
+// checkName validates the {name} path segment as a DNS subdomain before it is
+// composed into a lookup. An invalid name is answered 404 without a Get, so a
+// hostile segment cannot probe the cluster.
+func (s *Server) checkName(w http.ResponseWriter, r *http.Request) bool {
+	if len(validation.IsDNS1123Subdomain(r.PathValue("name"))) > 0 {
+		writeError(w, http.StatusNotFound, "no such run")
+		return false
+	}
+	return true
+}
+
+// decode enforces the media type, body bound, and strict single-object JSON,
+// then validates the request fields. The requestId bound is per action, so
+// decode takes the action: each action must refuse a value its own controller
+// stamp would never record. On any failure it writes the mapped error and
+// reports false. Reason and Actor are validated for shape but never echoed.
+func (s *Server) decode(w http.ResponseWriter, r *http.Request, action string) (actionRequest, bool) {
+	if mediaType(r) != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, contentTypeMessage)
+		return actionRequest{}, false
+	}
+	if r.ContentLength > maxActionBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, bodyTooLargeMessage)
+		return actionRequest{}, false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxActionBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	var req actionRequest
+	if err := dec.Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, bodyTooLargeMessage)
+		} else {
+			writeError(w, http.StatusBadRequest, "operator action requires exactly one JSON object with the expected fields")
+		}
+		return actionRequest{}, false
+	}
+	// Exactly one JSON object: decoding stops after the first value, and a
+	// trailing unmatched closing delimiter would make More() report false, so
+	// decode a second value and require io.EOF — any other tail is malformed
+	// and must be rejected before any mutation.
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, bodyTooLargeMessage)
+		} else {
+			writeError(w, http.StatusBadRequest, "operator action requires exactly one JSON object with the expected fields")
+		}
+		return actionRequest{}, false
+	}
+	if ok, msg := validActionRequestID(action, req.RequestID); !ok {
+		writeError(w, http.StatusBadRequest, msg)
+		return actionRequest{}, false
+	}
+	if !withinBound(req.Reason, maxReasonRunes) || !withinBound(req.Actor, maxActorRunes) {
+		writeError(w, http.StatusBadRequest, "operator action reason and actor are optional bounded fields")
+		return actionRequest{}, false
+	}
+	return req, true
+}
+
+// authorizeNamespace resolves the request namespace against the default and the
+// owned-namespaces boundary. A namespace outside the owned set is refused with
+// 403 before any cluster contact, so a cross-namespace action never reads or
+// writes another namespace's run. A malformed namespace is a shape refusal
+// (400) rather than a cluster error.
+func (s *Server) authorizeNamespace(w http.ResponseWriter, requested string) (string, bool) {
+	namespace := strings.TrimSpace(requested)
+	if namespace == "" {
+		namespace = s.defaultNamespace
+	}
+	if namespace == "" {
+		writeError(w, http.StatusBadRequest, "operator action requires a namespace")
+		return "", false
+	}
+	if len(validation.IsDNS1123Label(namespace)) > 0 {
+		writeError(w, http.StatusBadRequest, "operator action requires a valid namespace")
+		return "", false
+	}
+	if len(s.ownedNamespaces) > 0 && !containsNamespace(s.ownedNamespaces, namespace) {
+		writeError(w, http.StatusForbidden, namespaceMessage)
+		return "", false
+	}
+	return namespace, true
+}
+
+// readRun fetches the target authoritatively (through the uncached reader). A
+// missing run is 404 with a message naming only the namespace; any other read
+// failure is a timeout (503) or an internal failure (500) with a fixed message,
+// so arbitrary cluster error text never reaches the caller.
+func (s *Server) readRun(ctx context.Context, namespace, name string) (*courierv1alpha1.CoderRun, int, string) {
+	var run courierv1alpha1.CoderRun
+	if err := s.reader.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: name}, &run); err != nil {
+		switch {
+		case k8serrors.IsNotFound(err):
+			return nil, http.StatusNotFound, "no such run in namespace " + namespace
+		case errors.Is(err, context.DeadlineExceeded):
+			return nil, http.StatusServiceUnavailable, timeoutMessage
+		default:
+			return nil, http.StatusInternalServerError, internalMessage
+		}
+	}
+	return &run, 0, ""
+}
+
+// writeAnnotation sets exactly one annotation under optimistic concurrency: the
+// merge patch touches only that annotation and asserts the resource version this
+// read observed, so a concurrent change to the object — status, spec, or another
+// annotation — makes the write conflict instead of clobbering it. The caller
+// maps the resulting conflict to a 409.
+func (s *Server) writeAnnotation(ctx context.Context, run *courierv1alpha1.CoderRun, key, value string) error {
+	base := run.DeepCopy()
+	if run.Annotations == nil {
+		run.Annotations = map[string]string{}
+	}
+	run.Annotations[key] = value
+	patch := ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{})
+	return s.writer.Patch(ctx, run, patch)
+}
+
+// writeWriteError maps an annotation-write failure: a conflict is an honest race
+// the caller can retry, a deadline is a 503, and anything else is an internal
+// failure whose bounded classification stays in the audit log rather than the
+// response. The raw API-server error is never echoed: it can carry request
+// bodies, URLs, and internal detail.
+func (s *Server) writeWriteError(w http.ResponseWriter, r *http.Request, action, namespace, name string, req actionRequest, err error) {
+	switch {
+	case k8serrors.IsConflict(err):
+		// The run changed since the authoritative read. Report the race and let
+		// the caller retry; a same-request-ID retry converges because the write
+		// is idempotent, and nothing was clobbered.
+		s.respond(w, r, action, namespace, name, req, nil, resultRefused, "conflict")
+	case errors.Is(err, context.DeadlineExceeded):
+		s.audit(action, namespace, name, req, http.StatusServiceUnavailable, timeoutMessage)
+		writeError(w, http.StatusServiceUnavailable, timeoutMessage)
+	default:
+		s.audit(action, namespace, name, req, http.StatusInternalServerError, writeFailureDetail(err))
+		writeError(w, http.StatusInternalServerError, internalMessage)
+	}
+}
+
+// writeFailureDetail classifies an annotation-write failure into a bounded audit
+// token. Only the known Kubernetes error kinds are named; anything unrecognized
+// collapses to a generic token so no raw error text reaches the log.
+func writeFailureDetail(err error) string {
+	switch {
+	case k8serrors.IsNotFound(err):
+		return "write-failed:not-found"
+	case k8serrors.IsInvalid(err):
+		return "write-failed:invalid"
+	case k8serrors.IsBadRequest(err):
+		return "write-failed:bad-request"
+	case k8serrors.IsUnauthorized(err):
+		return "write-failed:unauthorized"
+	case k8serrors.IsForbidden(err):
+		return "write-failed:forbidden"
+	default:
+		return "write-failed"
+	}
+}
+
+// respond writes a successful (or authoritative-refusal) action response and
+// records the audit line. run may be nil (a write conflict, where the object is
+// no longer the one observed); the response then carries no phase or record.
+func (s *Server) respond(w http.ResponseWriter, r *http.Request, action, namespace, name string, req actionRequest, run *courierv1alpha1.CoderRun, result, reason string) {
+	code := actionStatusCode(result)
+	resp := ActionResult{
+		Action:    action,
+		Namespace: namespace,
+		Run:       name,
+		RequestID: req.RequestID,
+		Result:    result,
+		Reason:    reason,
+	}
+	if run != nil {
+		resp.Phase = string(run.Status.Phase)
+		switch action {
+		case actionRetry:
+			resp.Retry = projectRetry(run.Status.RetryRequest)
+		case actionSoftStop:
+			resp.Control = projectControl(run)
+		}
+	}
+	s.audit(action, namespace, name, req, code, auditDetail(result, reason))
+	writeJSON(w, code, resp)
+}
+
+// actionStatusCode maps a result/reason pair to the HTTP status the response
+// carries: a refused request is a client-side refusal (409 for an eligibility or
+// race refusal, since the target state, not the request shape, caused it), and
+// every accepted or idempotent outcome is a 200/202.
+func actionStatusCode(result string) int {
+	switch result {
+	case resultRefused:
+		// Every refusal here is an eligibility or concurrency refusal: the
+		// target's state, not the request's shape, caused it, so 409 Conflict
+		// is the honest answer (a shape error would be a 400 from decode).
+		return http.StatusConflict
+	case resultAlreadyRequested:
+		return http.StatusOK
+	default: // requested, superseding
+		return http.StatusAccepted
+	}
+}
+
+// auditPrincipal identifies the authenticated principal on every audit line.
+// The API's only principal is its shared bearer token, so the caller-supplied
+// actor is unverified attribution context, not an identity the server proved;
+// per-person attribution is a deployment concern (token issuance and rotation).
+const auditPrincipal = "operator-api-bearer"
+
+// audit writes one structured line describing the action's outcome. The
+// caller-supplied requestId, Actor, and reason are untrusted free text, so
+// they ride only through the redactor (which registers the server's own bearer
+// token and strips credential shapes): a credential sent as the requestId is
+// stripped like any other, while a legitimate ID passes through unchanged and
+// keeps correlating. The principal is the authenticated shared bearer, kept
+// distinct from the caller-asserted actor. This is the actor/action/request-
+// identity audit the contract requires.
+func (s *Server) audit(action, namespace, name string, req actionRequest, status int, detail string) {
+	s.logger.Info("operator action",
+		"action", action,
+		"namespace", namespace,
+		"run", name,
+		"principal", auditPrincipal,
+		"requestId", s.redactor.Redact(req.RequestID),
+		"actor", s.redactor.Redact(req.Actor),
+		"reason", s.redactor.Redact(req.Reason),
+		"httpStatus", status,
+		"detail", s.redactor.Redact(detail),
+	)
+}
+
+// projectRetry projects the durable retry record, omitting the source attempt
+// identity per the redaction invariant.
+func projectRetry(rec *courierv1alpha1.RetryRequest) *RetryState {
+	if rec == nil {
+		return nil
+	}
+	out := &RetryState{State: string(rec.State), Reason: rec.Reason}
+	if !rec.RequestedAt.IsZero() {
+		out.RequestedAt = rec.RequestedAt.UTC().Format(time.RFC3339)
+	}
+	if rec.SettledAt != nil && !rec.SettledAt.IsZero() {
+		out.SettledAt = rec.SettledAt.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+// projectControl projects the control request and whether it has been
+// acknowledged. An acknowledgement without a live request (a settled value
+// kept as memory) projects as not requested.
+func projectControl(run *courierv1alpha1.CoderRun) *ControlState {
+	rec := run.Status.ControlRequest
+	if rec == nil {
+		return nil
+	}
+	out := &ControlState{Requested: true, Acknowledged: run.Status.ControlRequestAck != nil && run.Status.ControlRequestAck.ID == rec.ID}
+	if !rec.RequestedAt.IsZero() {
+		out.RequestedAt = rec.RequestedAt.UTC().Format(time.RFC3339)
+	}
+	return out
+}
+
+// retryPhaseRefusal mirrors the controller's core, source-agnostic phase gate:
+// Failed and NeedsHuman are retryable; BlockedExternal belongs to the automatic
+// recovery channel; every other phase (including the other terminal and the
+// execution phases) is not a retryable terminal failure.
+func retryPhaseRefusal(run *courierv1alpha1.CoderRun) (string, bool) {
+	switch run.Status.Phase {
+	case courierv1alpha1.PhaseFailed, courierv1alpha1.PhaseNeedsHuman:
+		return "", false
+	case courierv1alpha1.PhaseBlockedExternal:
+		return reasonAutomaticRecoveryChannel, true
+	default:
+		return reasonNotRetryablePhase, true
+	}
+}
+
+// validActionRequestID reports whether an action's requestId fits the bound its
+// controller stamp enforces, so ingress never writes a value the controller
+// would silently skip: retry mirrors validRetryRequestID's 128 Unicode code
+// points, and soft-stop mirrors the 128-byte length gate syncSoftStop applies
+// before stamping. Both require non-empty, valid UTF-8.
+func validActionRequestID(action, id string) (bool, string) {
+	switch action {
+	case actionRetry:
+		if id != "" && utf8.ValidString(id) && utf8.RuneCountInString(id) <= maxRetryRequestIDRunes {
+			return true, ""
+		}
+		return false, "operator action requires a non-empty requestId of at most 128 characters"
+	default:
+		if id != "" && utf8.ValidString(id) && len(id) <= maxSoftStopRequestIDBytes {
+			return true, ""
+		}
+		return false, "operator action requires a non-empty requestId of at most 128 bytes"
+	}
+}
+
+// withinBound reports whether an optional untrusted field is empty or, when set,
+// valid UTF-8 within the rune bound.
+func withinBound(s string, max int) bool {
+	return s == "" || (utf8.ValidString(s) && utf8.RuneCountInString(s) <= max)
+}
+
+func containsNamespace(namespaces []string, want string) bool {
+	for _, ns := range namespaces {
+		if strings.TrimSpace(ns) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// mediaType returns the request's lowercased media type without parameters; an
+// unparseable header maps to an empty string, which never matches.
+func mediaType(r *http.Request) string {
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(media)
+}
+
+func auditDetail(result, reason string) string {
+	if reason == "" {
+		return result
+	}
+	return result + ":" + reason
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func writeJSON(w http.ResponseWriter, code int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(body)
+}

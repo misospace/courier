@@ -170,6 +170,47 @@ func TestChartLabelSourceAcceptsOperatorCredentialSeam(t *testing.T) {
 	}
 }
 
+// TestChartLabelSourceCredentialGuardFollowsManagerParsing pins the
+// credential guard's scan semantics against the manager's flag parser: a
+// later empty occurrence wins over an earlier non-empty one, and a
+// credential behind a positional argument stays invisible to the scan.
+// Both renders fail like the startup exit the manager's parser would cause
+// instead of shipping a manifest the manager would exit on.
+func TestChartLabelSourceCredentialGuardFollowsManagerParsing(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	emptyLast, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={--leader-elect,--observer-credential-secret,forge-creds,--observer-credential-secret=}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail when a trailing empty --observer-credential-secret= resolves last, but it succeeded:\n%s", emptyLast)
+	}
+	if !strings.Contains(emptyLast, "labelSource.enabled requires a non-empty") {
+		t.Fatalf("trailing empty credential did not reach the credential guard:\n%s", emptyLast)
+	}
+
+	behindPositional, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={run-positional,--observer-credential-secret=forge-creds}",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail when the credential sits behind a positional argument, but it succeeded:\n%s", behindPositional)
+	}
+	if !strings.Contains(behindPositional, "labelSource.enabled requires a non-empty") {
+		t.Fatalf("credential behind a positional argument did not reach the credential guard:\n%s", behindPositional)
+	}
+}
+
 func TestRBACResourceNamesMatchCoderunCRD(t *testing.T) {
 	crd := mustReadChartFile(t, "crd-manifests/courier.misospace.dev_coderruns.yaml")
 	generated := mustReadRepositoryFile(t, "config/rbac/role.yaml")
@@ -513,15 +554,13 @@ func TestChartRendersEvidenceIntake(t *testing.T) {
 	}
 }
 
-// TestChartRendersLiteLLMDiscovery checks the #958 opt-in: the default render
-// carries no litellm argument and no discovery RBAC at all; enabling it
-// renders exactly one Role and RoleBinding pair per operatorNamespaces entry,
-// scoped to the LiteLLM operator API group and bound to the operator's main
-// ServiceAccount, plus the repeatable namespace flags and the optional proxy
-// selector, with explicit manager args winning; enabling without any
-// operator namespace fails the render, as does raw manager args the manager
-// would exit at startup on.
-func TestChartRendersLiteLLMDiscovery(t *testing.T) {
+// TestChartRendersNoLiteLLMDiscovery pins the removal of the LiteLLM operator
+// discovery integration (#959): no chart configuration renders a --litellm
+// flag or the discovery RBAC, leftover litellm.* values are inert, a raw
+// discovery arg fails the render through the parser-exit guard instead of
+// reaching a manager that exits at startup, and the ordinary secure
+// deployment path still renders its deployment-supplied model-gateway flags.
+func TestChartRendersNoLiteLLMDiscovery(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
 	}
@@ -530,174 +569,332 @@ func TestChartRendersLiteLLMDiscovery(t *testing.T) {
 	configureChartRepository(t)
 	runHelm(t, chartDir, "dependency", "build")
 
-	// Off by default: no discovery flags and no discovery RBAC.
-	disabled := runHelm(t, chartDir, "template", "courier", ".")
-	if strings.Contains(disabled, "--litellm") {
-		t.Fatal("default chart output unexpectedly renders litellm discovery flags")
-	}
-	for _, kind := range []string{"kind: Role", "kind: RoleBinding"} {
-		for _, doc := range missingDocuments(disabled, kind, "name: courier-litellm-discovery") {
-			t.Fatalf("default chart output rendered a document with %q and %q:\n%s", kind, "name: courier-litellm-discovery", doc)
+	assertNoDiscovery := func(what, rendered string) {
+		t.Helper()
+		if strings.Contains(rendered, "--litellm") {
+			t.Fatalf("%s unexpectedly renders a litellm flag:\n%s", what, rendered)
+		}
+		for _, kind := range []string{"kind: Role", "kind: RoleBinding"} {
+			for _, doc := range missingDocuments(rendered, kind, "name: courier-litellm-discovery") {
+				t.Fatalf("%s rendered a document with %q and %q:\n%s", what, kind, "name: courier-litellm-discovery", doc)
+			}
 		}
 	}
 
-	// Enabled: the flags and one Role + RoleBinding pair per namespace.
-	enabled := runHelm(t, chartDir, "template", "courier", ".",
+	assertNoDiscovery("default chart output", runHelm(t, chartDir, "template", "courier", "."))
+
+	// Leftover litellm.* values are inert: the manager no longer defines the
+	// discovery flags, so the chart renders neither the flags nor the
+	// namespaced RBAC they needed.
+	assertNoDiscovery("chart output with leftover litellm values", runHelm(t, chartDir, "template", "courier", ".",
 		"--set", "litellm.enabled=true",
 		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
 		"--set", "litellm.proxySelector=app=litellm",
+	))
+
+	// A raw discovery arg fails the render through the parser-exit guard:
+	// the manager no longer defines the flag, so an upgrade carrying it must
+	// fail at render time instead of booting a manager that exits at
+	// startup.
+	rawArg, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--litellm-operator-namespace=llm-a",
 	)
+	if err == nil || !strings.Contains(rawArg, "the manager exits at startup") {
+		t.Fatalf("chart output with a raw litellm arg render error = %v, want the parser-exit guard:\n%s", err, rawArg)
+	}
+
+	// The ordinary secure deployment path still renders: the deployment's
+	// model-gateway endpoint and key ride the manager args.
+	secure := runHelm(t, chartDir, secureRenderArgs(
+		"--set", "secure.modelGateway.url=http://litellm:4000/v1",
+		"--set", "secure.modelGateway.keySecret=model-gateway-key",
+	)...)
 	for _, want := range []string{
-		"--litellm-operator-namespace=llm-a",
-		"--litellm-operator-namespace=llm-b",
-		"--litellm-proxy-selector=app=litellm",
+		"--secure-mode=true",
+		"--run-namespace=courier-runs",
+		"--model-gateway-url=http://litellm:4000/v1",
+		"--model-gateway-key-secret=model-gateway-key",
 	} {
-		if !strings.Contains(enabled, want) {
-			t.Fatalf("litellm-enabled chart output is missing %q", want)
+		if !strings.Contains(secure, want) {
+			t.Fatalf("ordinary secure chart output is missing %q:\n%s", want, secure)
 		}
+	}
+	assertNoDiscovery("ordinary secure chart output", secure)
+}
+
+// TestChartTwoTokenManagerArgsWinOverValues pins #1006 on the per-lane
+// manager args: a two-token value the old hasPrefix scan could not see must
+// win over the values-derived flag instead of being overridden by it, while
+// the inline form, valueless boolean flags, and repeated flags keep
+// rendering as they do today.
+func TestChartTwoTokenManagerArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
 	}
 
-	// Every object named courier-litellm-discovery is counted by kind and
-	// namespace: exactly two namespaced Roles and two RoleBindings, no
-	// cluster-scoped object of that name.
-	counts := map[string]int{}
-	for _, doc := range strings.Split(enabled, "\n---") {
-		var discovery struct {
-			Kind     string `json:"kind"`
-			Metadata struct {
-				Name      string `json:"name"`
-				Namespace string `json:"namespace"`
-			} `json:"metadata"`
-			RoleRef struct {
-				APIGroup string `json:"apiGroup"`
-				Kind     string `json:"kind"`
-				Name     string `json:"name"`
-			} `json:"roleRef"`
-			Subjects []struct {
-				Kind      string `json:"kind"`
-				Name      string `json:"name"`
-				Namespace string `json:"namespace"`
-			} `json:"subjects"`
-		}
-		if err := yaml.Unmarshal([]byte(doc), &discovery); err != nil {
-			continue
-		}
-		if discovery.Metadata.Name != "courier-litellm-discovery" {
-			continue
-		}
-		counts[discovery.Kind+"/"+discovery.Metadata.Namespace]++
-		switch discovery.Kind {
-		case "Role":
-			for _, want := range []string{
-				`apiGroups: ["litellm.home-operations.com"]`,
-				`resources: ["litellmproxies", "litellmmodels"]`,
-				`verbs: ["get", "list", "watch"]`,
-			} {
-				if !strings.Contains(doc, want) {
-					t.Fatalf("litellm discovery Role is missing %q:\n%s", want, doc)
-				}
-			}
-		case "RoleBinding":
-			if discovery.RoleRef.Kind != "Role" || discovery.RoleRef.Name != "courier-litellm-discovery" {
-				t.Fatalf("litellm discovery RoleBinding roleRef = %+v, want the local Role:\n%s", discovery.RoleRef, doc)
-			}
-			// The operator's main ServiceAccount lives in the release
-			// namespace; helm template without --namespace renders "default".
-			wantSubject := []struct {
-				Kind      string `json:"kind"`
-				Name      string `json:"name"`
-				Namespace string `json:"namespace"`
-			}{{Kind: "ServiceAccount", Name: "courier", Namespace: "default"}}
-			if !reflect.DeepEqual(discovery.Subjects, wantSubject) {
-				t.Fatalf("litellm discovery RoleBinding subjects = %+v, want the operator ServiceAccount:\n%s", discovery.Subjects, doc)
-			}
-		}
-	}
-	wantCounts := map[string]int{
-		"Role/llm-a":        1,
-		"Role/llm-b":        1,
-		"RoleBinding/llm-a": 1,
-		"RoleBinding/llm-b": 1,
-	}
-	if !reflect.DeepEqual(counts, wantCounts) {
-		t.Fatalf("litellm discovery RBAC objects = %v, want %v", counts, wantCounts)
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	dispatchValues := []string{
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://values-dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.queueLane=queue-x",
+		"--set", "dispatch.laneProfile=lane-y",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
 	}
 
-	// Explicit manager args win, per flag occurrence.
-	overridden := runHelm(t, chartDir, "template", "courier", ".",
-		"--set", "litellm.enabled=true",
-		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
-		"--set", "litellm.proxySelector=app=litellm",
-		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace=llm-a,--litellm-proxy-selector=user-chosen}",
+	twoTokenArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	twoTokenArgs = append(twoTokenArgs, "--set-string", "controllers.main.containers.main.args={--dispatch-base-url,https://user-dispatch.example.test}")
+	twoToken := runHelm(t, chartDir, twoTokenArgs...)
+	if count := strings.Count(twoToken, "--dispatch-base-url"); count != 1 {
+		t.Fatalf("two-token --dispatch-base-url produced %d flags, want exactly 1:\n%s", count, twoToken)
+	}
+	if count := strings.Count(twoToken, "https://user-dispatch.example.test"); count != 1 {
+		t.Fatalf("the user's --dispatch-base-url value rendered %d times, want exactly 1:\n%s", count, twoToken)
+	}
+	if strings.Contains(twoToken, "--dispatch-base-url=https://values-dispatch.example.test") {
+		t.Fatal("the values-derived --dispatch-base-url rode behind the user's explicit two-token arg")
+	}
+
+	repeatedArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	repeatedArgs = append(repeatedArgs, "--set-string", "controllers.main.containers.main.args={--dispatch-base-url,https://a.example,--dispatch-base-url,https://b.example}")
+	repeated := runHelm(t, chartDir, repeatedArgs...)
+	if count := strings.Count(repeated, "--dispatch-base-url"); count != 2 {
+		t.Fatalf("repeated --dispatch-base-url produced %d flags, want the user's two:\n%s", count, repeated)
+	}
+	if strings.Contains(repeated, "--dispatch-base-url=https://values-dispatch.example.test") {
+		t.Fatal("the values-derived --dispatch-base-url rode behind repeated explicit args")
+	}
+
+	bareBoolArgs := append([]string{"template", "courier", "."}, dispatchValues...)
+	bareBoolArgs = append(bareBoolArgs, "--set-string", "controllers.main.containers.main.args[0]=--dispatch-enabled")
+	bareBool := runHelm(t, chartDir, bareBoolArgs...)
+	if count := strings.Count(bareBool, "--dispatch-enabled"); count != 1 {
+		t.Fatalf("bare --dispatch-enabled produced %d mentions, want exactly the user's flag:\n%s", count, bareBool)
+	}
+}
+
+// TestChartTwoTokenSecureArgsWinOverValues pins #1006 on the credential and
+// image scans: a two-token --run-namespace wins over the values-derived
+// flag, and the label-source credential guard sees a two-token
+// --observer-credential-secret exactly as it sees the inline form.
+func TestChartTwoTokenSecureArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out := runHelm(t, chartDir, secureRenderArgs(
+		"--set-string", "controllers.main.containers.main.args={--run-namespace,user-runs-explicit}",
+	)...)
+	if count := strings.Count(out, "--run-namespace"); count != 1 {
+		t.Fatalf("two-token --run-namespace produced %d flags, want exactly 1:\n%s", count, out)
+	}
+	if count := strings.Count(out, "user-runs-explicit"); count != 1 {
+		t.Fatalf("the user's --run-namespace value rendered %d times, want exactly 1:\n%s", count, out)
+	}
+	if strings.Contains(out, "--run-namespace=courier-runs") {
+		t.Fatal("the values-derived --run-namespace rode behind the user's explicit two-token arg")
+	}
+
+	seam := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "labelSource.enabled=true",
+		"--set", "labelSource.repos={owner/one}",
+		"--set", "labelSource.lane=lane-y",
+		"--set-string", "controllers.main.containers.main.args={--leader-elect,--observer-credential-secret,forge-creds}",
 	)
-	if count := strings.Count(overridden, "--litellm-operator-namespace=llm-a"); count != 1 {
-		t.Fatalf("explicit --litellm-operator-namespace=llm-a produced %d flags, want exactly 1", count)
+	if count := strings.Count(seam, "--observer-credential-secret"); count != 1 {
+		t.Fatalf("two-token --observer-credential-secret produced %d mentions, want exactly 1:\n%s", count, seam)
 	}
-	if !strings.Contains(overridden, "--litellm-operator-namespace=llm-b") {
-		t.Fatal("chart dropped the operator namespace that had no explicit flag")
-	}
-	if strings.Contains(overridden, "--litellm-proxy-selector=app=litellm") {
-		t.Fatal("explicit --litellm-proxy-selector arg did not win over the value")
-	}
-	if !strings.Contains(overridden, "--litellm-proxy-selector=user-chosen") {
-		t.Fatal("explicit --litellm-proxy-selector arg missing from output")
+}
+
+// TestChartTwoTokenServiceArgsWinOverValues pins #1006 on the service
+// blocks: a two-token --evidence-intake-bind or --operator-api-bind wins
+// over the values-derived flag instead of being overridden by it.
+func TestChartTwoTokenServiceArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
 	}
 
-	// The same holds for the two-token form the Go flag package accepts:
-	// the chart must see it and stay out of the manager's last-occurrence way.
-	twoToken := runHelm(t, chartDir, "template", "courier", ".",
-		"--set", "litellm.enabled=true",
-		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
-		"--set", "litellm.proxySelector=app=litellm",
-		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace,llm-a,--litellm-proxy-selector,user-chosen}",
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	evidence := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "evidence.enabled=true",
+		"--set", "evidence.keySecret=evidence-key",
+		"--set-string", "controllers.main.containers.main.args={--evidence-intake-bind,:9091}",
 	)
-	if count := strings.Count(twoToken, "litellm-proxy-selector"); count != 1 {
-		t.Fatalf("explicit two-token --litellm-proxy-selector produced %d mentions, want exactly 1:\n%s", count, twoToken)
+	if count := strings.Count(evidence, "--evidence-intake-bind"); count != 1 {
+		t.Fatalf("two-token --evidence-intake-bind produced %d flags, want exactly 1:\n%s", count, evidence)
 	}
-	if count := strings.Count(twoToken, "litellm-operator-namespace"); count != 2 {
-		t.Fatalf("explicit two-token --litellm-operator-namespace llm-a with value llm-b produced %d mentions, want exactly 2:\n%s", count, twoToken)
-	}
-	if !strings.Contains(twoToken, "--litellm-operator-namespace=llm-b") {
-		t.Fatal("chart dropped the operator namespace that had no explicit flag")
+	if strings.Contains(evidence, "--evidence-intake-bind=:8082") {
+		t.Fatal("the values-derived --evidence-intake-bind rode behind the user's explicit two-token arg")
 	}
 
-	// A bare watched flag whose value is the next argument swallows the
-	// chart-injected flag that follows it; the manager rejects that value as
-	// an invalid namespace, so the render fails instead.
+	operatorAPI := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "operatorAPI.enabled=true",
+		"--set", "operatorAPI.keySecret=action-token",
+		"--set-string", "controllers.main.containers.main.args={--operator-api-bind,:9095}",
+	)
+	if count := strings.Count(operatorAPI, "--operator-api-bind"); count != 1 {
+		t.Fatalf("two-token --operator-api-bind produced %d flags, want exactly 1:\n%s", count, operatorAPI)
+	}
+	if strings.Contains(operatorAPI, "--operator-api-bind=:8085") {
+		t.Fatal("the values-derived --operator-api-bind rode behind the user's explicit two-token arg")
+	}
+}
+
+// managerContainerArgs returns the manager Deployment's main container args:
+// the final argv cmd/main.go parses.
+func managerContainerArgs(t *testing.T, rendered string) []string {
+	t.Helper()
+	doc := findDocument(t, rendered, "kind: Deployment", "name: courier")
+	var deployment struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers []struct {
+						Name string   `json:"name"`
+						Args []string `json:"args"`
+					} `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
+		t.Fatalf("unmarshal manager Deployment: %v", err)
+	}
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name == "main" {
+			return container.Args
+		}
+	}
+	t.Fatal("manager Deployment has no main container")
+	return nil
+}
+
+// parseGoFlagArgs resolves args the way cmd/main.go's flag.Parse does:
+// parsing ends at the first positional argument or --, --flag=value and a
+// bare --flag value take the value, a bare boolean flag takes none, and the
+// last occurrence wins. The second result reports whether parsing reached
+// the end of the list.
+func parseGoFlagArgs(t *testing.T, args []string, bools map[string]bool) (map[string]string, bool) {
+	t.Helper()
+	resolved := map[string]string{}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if len(arg) < 2 || arg[0] != '-' {
+			return resolved, false
+		}
+		minuses := 1
+		if arg[1] == '-' {
+			minuses = 2
+			if len(arg) == 2 {
+				return resolved, false
+			}
+		}
+		name := arg[minuses:]
+		if name[0] == '-' || name[0] == '=' {
+			return resolved, false
+		}
+		value := ""
+		inline := false
+		if eq := strings.Index(name, "="); eq >= 0 {
+			value, name, inline = name[eq+1:], name[:eq], true
+		}
+		if name == "h" || name == "help" {
+			return resolved, false
+		}
+		if !inline {
+			if bools[name] {
+				resolved[name] = "true"
+				continue
+			}
+			if i+1 >= len(args) {
+				t.Fatalf("arg %q ends the list without the value the manager's parser would consume", arg)
+			}
+			i++
+			value = args[i]
+		}
+		resolved[name] = value
+	}
+	return resolved, true
+}
+
+// TestChartManagerRawArgParseBoundary covers the render-time guard on parse
+// boundaries in the manager's raw args: a values-enabled listener family the
+// chart still has to inject cannot reach a manager whose args stop at a
+// positional argument or --, so the render fails instead of shipping a manager
+// that never starts the configured listeners. A bare value-taking flag consumes
+// its next argument whatever it looks like, so a split value is not a boundary.
+func TestChartManagerRawArgParseBoundary(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// The #970 shape: a raw listener flag written behind a positional argument
+	// is one the manager never parses, and the values-derived flags the chart
+	// appends ride behind the same boundary.
+	for _, boundary := range []string{"positional", "--", "-"} {
+		out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+			"--set", "contributeAPI.enabled=true",
+			"--set", "contributeAPI.keySecret=admission-key",
+			"--set", "contributeAPI.readKeySecret=read-key",
+			"--set-string", "controllers.main.containers.main.args[0]="+boundary,
+			"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:9",
+		)
+		if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+			t.Fatalf("manager raw args with boundary %q render error = %v, want the boundary guard:\n%s", boundary, err, out)
+		}
+	}
+
+	// The boundary fails the render wherever it sits: flags parsed before it
+	// do not make the flags appended after it reachable.
 	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
-		"--set", "litellm.enabled=true",
-		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
-		"--set", "controllers.main.containers.main.args={--leader-elect,--litellm-operator-namespace}",
+		"--set", "evidence.enabled=true",
+		"--set", "evidence.keySecret=evidence-key",
+		"--set-string", "controllers.main.containers.main.args[0]=--leader-elect",
+		"--set-string", "controllers.main.containers.main.args[1]=positional",
 	)
-	if err == nil {
-		t.Fatalf("expected helm template to fail on a bare --litellm-operator-namespace, but it succeeded:\n%s", out)
-	}
-	if !strings.Contains(out, "invalid namespace or selector") {
-		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("manager boundary after a parsed flag render error = %v, want the boundary guard:\n%s", err, out)
 	}
 
-	// A scan the manager would exit on fails the render too.
-	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
-		"--set", "litellm.enabled=true",
-		"--set", "litellm.operatorNamespaces={llm-a,llm-b}",
-		"--set", "controllers.main.containers.main.args={--help}",
+	// A split value is not a boundary: --evidence-intake-bind consumes :9091
+	// whatever it looks like, the manager parses the whole list, and the
+	// values-derived flags appended after it land in the parsed region.
+	rendered := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "evidence.enabled=true",
+		"--set", "evidence.keySecret=evidence-key",
+		"--set-string", "controllers.main.containers.main.args={--evidence-intake-bind,:9091}",
 	)
-	if err == nil {
-		t.Fatalf("expected helm template to fail on --help in manager args, but it succeeded:\n%s", out)
+	args := managerContainerArgs(t, rendered)
+	resolved, reachedEnd := parseGoFlagArgs(t, args, map[string]bool{
+		"dispatch-enabled": true, "dispatch-pr-fix-exclusions": true,
+		"label-source-enabled": true, "leader-elect": true,
+		"rebase-model-assist": true, "secure-mode": true, "zap-devel": true,
+	})
+	if !reachedEnd {
+		t.Fatalf("manager args did not parse to the end of the list, want every flag parsed:\n%v", args)
 	}
-	if !strings.Contains(out, "the manager exits at startup") {
-		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	if got := resolved["evidence-intake-bind"]; got != ":9091" {
+		t.Fatalf("parsed --evidence-intake-bind = %q, want the raw two-token value %q:\n%v", got, ":9091", args)
 	}
-
-	// Enabled without any operator namespace fails the render.
-	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
-		"--set", "litellm.enabled=true",
-	)
-	if err == nil {
-		t.Fatalf("expected helm template to fail without litellm.operatorNamespaces, but it succeeded:\n%s", out)
+	if got := resolved["evidence-intake-key-secret"]; got != "evidence-key" {
+		t.Fatalf("parsed --evidence-intake-key-secret = %q, want the values-derived %q:\n%v", got, "evidence-key", args)
 	}
-	if !strings.Contains(out, "litellm.enabled requires litellm.operatorNamespaces") {
-		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	if got := resolved["evidence-intake-service"]; got != "http://courier-evidence.default.svc" {
+		t.Fatalf("parsed --evidence-intake-service = %q, want the values-derived %q:\n%v", got, "http://courier-evidence.default.svc", args)
 	}
 }
 
@@ -801,6 +998,75 @@ func TestChartRendersReadAPI(t *testing.T) {
 	}
 }
 
+// TestChartRendersOperatorAPI checks the operator action API chart wiring: the
+// manager flags and the ClusterIP Service appear only when operatorAPI.enabled
+// is set, the bearer-token Secret name and bind port are passed through, and
+// enabling without a key Secret fails the render instead of serving an
+// unauthenticated API.
+func TestChartRendersOperatorAPI(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// Off by default: no operator action API flags and no Service.
+	disabled := runHelm(t, chartDir, "template", "courier", ".")
+	if strings.Contains(disabled, "--operator-api-") {
+		t.Fatal("default chart output unexpectedly renders operator action API flags")
+	}
+	if strings.Contains(disabled, "courier-operator-api") {
+		t.Fatal("default chart output unexpectedly renders the operator action API Service")
+	}
+
+	// Enabled without a key Secret fails the render.
+	out, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "operatorAPI.enabled=true",
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail without operatorAPI.keySecret, but it succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "operatorAPI.enabled requires operatorAPI.keySecret") {
+		t.Fatalf("helm template failed without the expected message:\n%s", out)
+	}
+
+	// Enabled with a key Secret: the flags and the Service are rendered.
+	enabled := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "operatorAPI.enabled=true",
+		"--set", "operatorAPI.keySecret=action-token",
+	)
+	for _, want := range []string{
+		"--operator-api-token-secret=action-token",
+		"--operator-api-bind=:8085",
+	} {
+		if !strings.Contains(enabled, want) {
+			t.Fatalf("operator action API chart output is missing %q", want)
+		}
+	}
+	service := chartDoc(t, enabled, "Service", "courier-operator-api")
+	for _, want := range []string{"type: ClusterIP", "port: 80", "targetPort: 8085"} {
+		if !strings.Contains(service, want) {
+			t.Errorf("operator action API Service is missing %q:\n%s", want, service)
+		}
+	}
+
+	// A non-default port drives both the bind arg and the Service targetPort.
+	custom := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "operatorAPI.enabled=true",
+		"--set", "operatorAPI.keySecret=action-token",
+		"--set", "operatorAPI.port=9091",
+	)
+	if !strings.Contains(custom, "--operator-api-bind=:9091") {
+		t.Fatal("operator action API chart output is missing --operator-api-bind=:9091")
+	}
+	service = chartDoc(t, custom, "Service", "courier-operator-api")
+	if !strings.Contains(service, "targetPort: 9091") {
+		t.Errorf("operator action API Service is missing targetPort: 9091:\n%s", service)
+	}
+}
+
 // TestChartRendersRetentionConfiguration checks the #287 retention block is
 // rendered as the matching manager flags, and that an explicit args override
 // wins over the value.
@@ -840,6 +1106,77 @@ func TestChartRendersRetentionConfiguration(t *testing.T) {
 	}
 	if !strings.Contains(overridden, "--done-retention=1m") {
 		t.Fatalf("explicit --done-retention arg missing from output")
+	}
+}
+
+// TestChartTwoTokenExplicitArgsWin pins #1054: the chart's remaining manager
+// scans (file, retention, leader-election) resolve explicit operator args
+// with Go flag-package semantics, so the two-token spelling (--flag value)
+// suppresses the values-derived flag the same way the inline spelling does —
+// the binary runs the operator's value and the chart never appends its own
+// past it.
+func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// Retention flags: the values-derived --done-retention must not ride
+	// behind the operator's two-token override.
+	retention := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "retention.done=15m",
+		"--set", "controllers.main.containers.main.args={--done-retention,5m}",
+	)
+	if strings.Contains(retention, "--done-retention=15m") {
+		t.Fatal("two-token --done-retention arg did not win over the retention.done value")
+	}
+	if count := strings.Count(retention, "--done-retention"); count != 1 {
+		t.Fatalf("two-token --done-retention produced %d mentions, want exactly 1:\n%s", count, retention)
+	}
+	if count := strings.Count(retention, "5m"); count != 1 {
+		t.Fatalf("two-token --done-retention value produced %d mentions, want exactly 1:\n%s", count, retention)
+	}
+
+	// leader-election-id: same rule for the ownership value.
+	leaderElection := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "ownership.leaderElectionID=chart-id",
+		"--set", "controllers.main.containers.main.args={--leader-election-id,user-id}",
+	)
+	if strings.Contains(leaderElection, "chart-id") {
+		t.Fatal("two-token --leader-election-id arg did not win over the ownership.leaderElectionID value")
+	}
+	if !strings.Contains(leaderElection, "user-id") {
+		t.Fatal("two-token --leader-election-id value missing from output")
+	}
+
+	// Manager file flags: an explicit --bootstrap-lane-profiles-file arg
+	// suppresses the whole ConfigMap + mount + flag injection.
+	valuesFile := filepath.Join(chartDir, "values-lanes.yaml")
+	values := `laneProfiles:
+  bootstrap:
+    runtimeImage: ghcr.io/misospace/courier-go:0.1.0
+    concurrency: 2
+    roles:
+      coordinator: litellm/qwen3.8-27b
+`
+	if err := os.WriteFile(valuesFile, []byte(values), 0o600); err != nil {
+		t.Fatalf("write lane values: %v", err)
+	}
+	lanes := runHelm(t, chartDir, "template", "courier", ".",
+		"--values", "values-lanes.yaml",
+		"--set", "controllers.main.containers.main.args={--bootstrap-lane-profiles-file,/custom/profiles.yaml}",
+	)
+	if !strings.Contains(lanes, "/custom/profiles.yaml") {
+		t.Fatal("two-token --bootstrap-lane-profiles-file arg missing from output")
+	}
+	if strings.Contains(lanes, "/etc/courier/lane-profiles/profiles.yaml") {
+		t.Fatal("two-token --bootstrap-lane-profiles-file arg did not win over the chart-injected path")
+	}
+	if strings.Contains(lanes, "courier-bootstrap-lane-profiles") {
+		t.Fatal("explicit --bootstrap-lane-profiles-file arg still rendered the chart ConfigMap")
 	}
 }
 
@@ -1466,6 +1803,109 @@ func modelGatewayPolicyArgs() []string {
 	}
 }
 
+// TestChartRendersCompletionAdvisory pins the #935 chart contract: the
+// advisory independent completion check is deployment configuration that
+// renders into the manager args only when configured, in the harness's mode
+// vocabulary, and a half-configured block fails the render instead of
+// reaching a manager that would park runs.
+func TestChartRendersCompletionAdvisory(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	for _, mode := range []string{"observe", "act"} {
+		args := secureRenderArgs(
+			"--set", "secure.modelGateway.url=http://litellm:4000/v1",
+			"--set", "secure.completionAdvisory.mode="+mode,
+			"--set", "secure.completionAdvisory.model=judge-model",
+		)
+		out := runHelm(t, chartDir, args...)
+		if !strings.Contains(out, "--completion-advisory-mode="+mode) {
+			t.Fatalf("mode %q: chart output is missing the advisory mode flag:\n%s", mode, out)
+		}
+		if !strings.Contains(out, "--completion-advisory-model=judge-model") {
+			t.Fatalf("mode %q: chart output is missing the advisory model flag:\n%s", mode, out)
+		}
+	}
+
+	// The disabled baseline renders no advisory flags at all.
+	baseline := runHelm(t, chartDir, secureRenderArgs()...)
+	for _, unwanted := range []string{"--completion-advisory-mode", "--completion-advisory-model"} {
+		if strings.Contains(baseline, unwanted) {
+			t.Fatalf("baseline chart output unexpectedly contains %q", unwanted)
+		}
+	}
+
+	// The advisory is secure-mode configuration: a configured block on a
+	// non-secure install stays inert, like every other secure.* block,
+	// instead of rendering args whose manager exits at startup without
+	// --secure-mode.
+	inert := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "secure.completionAdvisory.mode=observe",
+		"--set", "secure.completionAdvisory.model=judge-model",
+	)
+	for _, unwanted := range []string{"--completion-advisory-mode", "--completion-advisory-model"} {
+		if strings.Contains(inert, unwanted) {
+			t.Fatalf("non-secure chart output unexpectedly contains %q", unwanted)
+		}
+	}
+
+	rejects := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "observe without a decision model",
+			args: secureRenderArgs(
+				"--set", "secure.modelGateway.url=http://litellm:4000/v1",
+				"--set", "secure.completionAdvisory.mode=observe",
+			),
+			want: "requires secure.completionAdvisory.model",
+		},
+		{
+			name: "act without a gateway",
+			args: secureRenderArgs(
+				"--set", "secure.completionAdvisory.mode=act",
+				"--set", "secure.completionAdvisory.model=judge-model",
+			),
+			want: "requires secure.modelGateway.url",
+		},
+		{
+			name: "off with a decision model",
+			args: secureRenderArgs(
+				"--set", "secure.completionAdvisory.mode=off",
+				"--set", "secure.completionAdvisory.model=judge-model",
+			),
+			want: "the disabled baseline carries no decision model",
+		},
+		{
+			name: "unknown mode",
+			args: secureRenderArgs(
+				"--set", "secure.modelGateway.url=http://litellm:4000/v1",
+				"--set", "secure.completionAdvisory.mode=shadow",
+				"--set", "secure.completionAdvisory.model=judge-model",
+			),
+			want: "not a valid completion-advisory mode",
+		},
+	}
+	for _, reject := range rejects {
+		t.Run(reject.name, func(t *testing.T) {
+			out, err := runHelmOutput(t, chartDir, reject.args...)
+			if err == nil {
+				t.Fatalf("expected helm template to fail for %s, but it succeeded:\n%s", reject.name, out)
+			}
+			if !strings.Contains(out, reject.want) {
+				t.Fatalf("helm template failed without the expected message for %s:\n%s", reject.name, out)
+			}
+		})
+	}
+}
+
 // renderedNetworkPolicy is the subset of a rendered NetworkPolicy the
 // model-gateway policy tests assert on.
 type renderedNetworkPolicy struct {
@@ -2079,6 +2519,81 @@ func TestChartRendersBootstrapLaneProfiles(t *testing.T) {
 		if !strings.Contains(combined, want) {
 			t.Fatalf("dispatch-plus-lanes chart output is missing %q", want)
 		}
+	}
+}
+
+// TestChartValidatesBootstrapLaneSuspension pins the #987 chart contract:
+// an explicit suspended boolean survives serialization into the rendered
+// bootstrap ConfigMap and through the manager's own parser — including
+// false, which must not be dropped — and a non-boolean value fails rendering
+// instead of silently managing or ignoring the suspend annotation.
+func TestChartValidatesBootstrapLaneSuspension(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	valuesFile := filepath.Join(chartDir, "values-suspend.yaml")
+	values := `laneProfiles:
+   paused:
+     concurrency: 1
+     suspended: true
+     roles:
+       coordinator: litellm/qwen3.8-27b
+     framing: paused lane
+   live:
+     concurrency: 1
+     suspended: false
+     roles:
+       coordinator: litellm/qwen3.8-27b
+     framing: live lane
+`
+	if err := os.WriteFile(valuesFile, []byte(values), 0o600); err != nil {
+		t.Fatalf("write suspend lane values: %v", err)
+	}
+
+	out := runHelm(t, chartDir, "template", "courier", ".", "--values", "values-suspend.yaml")
+	configMap := findDocument(t, out, "kind: ConfigMap", "name: courier-bootstrap-lane-profiles")
+	var rendered struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := yaml.Unmarshal([]byte(configMap), &rendered); err != nil {
+		t.Fatalf("parse rendered bootstrap ConfigMap: %v", err)
+	}
+	config, ok := rendered.Data["profiles.yaml"]
+	if !ok {
+		t.Fatalf("bootstrap ConfigMap carries no profiles.yaml key:\n%s", configMap)
+	}
+	if !strings.Contains(config, "suspended: false") {
+		t.Fatalf("explicit suspended: false did not survive serialization:\n%s", config)
+	}
+	profiles, err := bootstrap.Parse([]byte(config))
+	if err != nil {
+		t.Fatalf("manager parser rejected the rendered bootstrap config: %v", err)
+	}
+	managed := map[string]*bool{}
+	for _, profile := range profiles {
+		managed[profile.Name] = profile.Suspended
+	}
+	if managed["paused"] == nil || *managed["paused"] != true {
+		t.Fatalf("lane paused lost suspended: true through the round-trip: %#v", managed)
+	}
+	if managed["live"] == nil || *managed["live"] != false {
+		t.Fatalf("lane live lost suspended: false through the round-trip: %#v", managed)
+	}
+
+	invalidOut, err := runHelmOutput(t, chartDir, "template", "courier", ".",
+		"--set", "laneProfiles.local.roles.coordinator=litellm/qwen3.8-27b",
+		"--set", `laneProfiles.local.suspended="no"`,
+	)
+	if err == nil {
+		t.Fatalf("expected helm template to fail on a non-boolean suspended value, but it succeeded:\n%s", invalidOut)
+	}
+	if !strings.Contains(invalidOut, "suspended must be a boolean") {
+		t.Fatalf("helm template failed without the expected message:\n%s", invalidOut)
 	}
 }
 
@@ -2898,6 +3413,44 @@ func TestChartRejectsOwnershipBoundaryThatStrandsRuns(t *testing.T) {
 		t.Fatalf("expected secure discovery outside secure.runNamespace to fail, err = %v:\n%s", err, out)
 	}
 
+	// An explicit --run-namespace arg is the run namespace the manager
+	// parses, inline or two-token, and the boundary must carry it.
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args[0]=--run-namespace=elsewhere",
+			"--set-string", "controllers.main.containers.main.args[1]=--owned-namespace=courier-runs")...)
+	if err == nil || !strings.Contains(out, "the explicit --run-namespace arg \"elsewhere\" must appear in explicit --owned-namespace args") {
+		t.Fatalf("expected an inline run namespace outside the boundary to fail, err = %v:\n%s", err, out)
+	}
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args={--run-namespace,elsewhere,--owned-namespace,courier-runs}")...)
+	if err == nil || !strings.Contains(out, "must appear in explicit --owned-namespace args") {
+		t.Fatalf("expected a two-token run namespace outside the boundary to fail, err = %v:\n%s", err, out)
+	}
+
+	// A boundary that carries the user's run namespace renders: the
+	// values-derived secure.runNamespace neither misfires the check nor
+	// rides behind the explicit arg.
+	alignedRun := runHelm(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args={--run-namespace,elsewhere,--owned-namespace,elsewhere}")...)
+	if count := strings.Count(alignedRun, "--run-namespace"); count != 1 {
+		t.Fatalf("aligned explicit run namespace produced %d run-namespace flags, want exactly 1:\n%s", count, alignedRun)
+	}
+	if strings.Contains(alignedRun, "--run-namespace=courier-runs") {
+		t.Fatal("the values-derived --run-namespace rode behind the aligned explicit arg")
+	}
+
+	// An explicit empty value leaves the manager without a run namespace,
+	// so the render fails instead of CrashLoopBackOff.
+	out, err = runHelmOutput(t, chartDir,
+		append(append([]string{"template", "courier", "."}, secureBase...),
+			"--set-string", "controllers.main.containers.main.args[0]=--run-namespace=")...)
+	if err == nil || !strings.Contains(out, "effective run namespace is empty") {
+		t.Fatalf("expected an explicit empty run namespace to fail, err = %v:\n%s", err, out)
+	}
+
 	// An owned namespace name that is not a DNS-1123 label fails at render.
 	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
 		"--set", "ownership.namespaces[0]=Bad_Name")
@@ -3535,6 +4088,443 @@ func TestChartOperatorConsoleHeaderToTokenArgsOverride(t *testing.T) {
 	}
 }
 
+// TestChartOperatorConsoleSingleDashRawArgOverrides covers the single-dash
+// spellings Go's flag parser accepts for every raw console flag the enabled
+// path resolves: auth-mode, trusted-header, session-key-file,
+// operator-tokens-file, backend-url, forge-base-url, readapi-token-file,
+// bind, and cookie-secure. A -flag, -flag=value, or bare -flag that consumes
+// the next argument must drive the mode guards, injection suppression, and
+// Secret mounts exactly as the --flag spellings do, mirroring the single-dash
+// cases the contribute pairs earned in #968 and #969.
+func TestChartOperatorConsoleSingleDashRawArgOverrides(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	peers := []string{"--set-json", `operatorConsole.auth.headerAllowedPeers=[{"podSelector":{"app.kubernetes.io/name":"oauth2-proxy"}}]`}
+
+	// A single-dash -auth-mode=header override on a values token-mode console
+	// renders the header console: no session-key or operator-tokens flags or
+	// Secret mounts, no injected --auth-mode= or --trusted-header= because
+	// the raw args already carry both, and the header-ingress NetworkPolicy
+	// the effective mode requires.
+	headerForced := runHelm(t, chartDir, operatorConsoleRenderArgs(append([]string{
+		"--set-string", "controllers.console.containers.console.args[0]=-auth-mode=header",
+		"--set-string", "controllers.console.containers.console.args[1]=-trusted-header=X-Lab-User",
+	}, peers...)...)...)
+	for _, unwanted := range []string{
+		"--auth-mode=",
+		"--trusted-header=",
+		"--session-key-file",
+		"--operator-tokens-file",
+		"secretName: courier-console-session",
+		"secretName: courier-console-tokens",
+	} {
+		if strings.Contains(headerForced, unwanted) {
+			t.Fatalf("single-dash header-override console unexpectedly contains %q:\n%s", unwanted, headerForced)
+		}
+	}
+	if !strings.Contains(headerForced, "name: courier-console-header-ingress") {
+		t.Fatalf("single-dash header-override console rendered no header-ingress boundary:\n%s", headerForced)
+	}
+
+	// The boundary follows the single-dash mode: without peers the same
+	// override fails the render, even though operatorConsole.auth.mode in
+	// values still says token.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=-auth-mode=header",
+		"--set-string", "controllers.console.containers.console.args[1]=-trusted-header=X-Lab-User",
+	)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.auth.headerAllowedPeers") {
+		t.Fatalf("single-dash header override without peers render error = %v, want the headerAllowedPeers guard:\n%s", err, out)
+	}
+
+	// A bare -auth-mode consumes the next argument as its value, so the two
+	// argument spelling runs the same header console the = spelling does.
+	bareHeader := runHelm(t, chartDir, operatorConsoleRenderArgs(append([]string{
+		"--set-string", "controllers.console.containers.console.args[0]=-auth-mode",
+		"--set-string", "controllers.console.containers.console.args[1]=header",
+		"--set-string", "controllers.console.containers.console.args[2]=-trusted-header=X-Lab-User",
+	}, peers...)...)...)
+	if strings.Contains(bareHeader, "--session-key-file") || !strings.Contains(bareHeader, "name: courier-console-header-ingress") {
+		t.Fatalf("bare single-dash -auth-mode did not render the header console:\n%s", bareHeader)
+	}
+
+	// Last occurrence wins across spellings: a single-dash -auth-mode=token
+	// behind a double-dash --auth-mode=header override runs the token
+	// console, so the chart mounts the token Secrets and renders no policy.
+	lastWins := runHelm(t, chartDir, operatorConsoleHeaderRenderArgs(
+		"--set", "operatorConsole.auth.sessionKeySecret=courier-console-session",
+		"--set", "operatorConsole.auth.operatorTokensSecret=courier-console-tokens",
+		"--set-string", "controllers.console.containers.console.args[0]=--auth-mode=header",
+		"--set-string", "controllers.console.containers.console.args[1]=-auth-mode=token",
+	)...)
+	for _, want := range []string{
+		"--session-key-file=/etc/courier/console/session-key",
+		"--operator-tokens-file=/etc/courier/console/tokens",
+		"secretName: courier-console-session",
+	} {
+		if !strings.Contains(lastWins, want) {
+			t.Fatalf("single-dash last-wins token override is missing %q:\n%s", want, lastWins)
+		}
+	}
+	if strings.Contains(lastWins, "kind: NetworkPolicy") {
+		t.Fatalf("single-dash last-wins token override still rendered the header boundary:\n%s", lastWins)
+	}
+
+	// A bare -auth-mode consumes the next argument whatever it looks like,
+	// so a following dash-prefixed flag becomes its value and the mode is
+	// the invalid string the binary would exit on: fail the render.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=-auth-mode",
+		"--set-string", "controllers.console.containers.console.args[1]=-trusted-header=X-Lab-User",
+	)...)
+	if err == nil || !strings.Contains(out, "must be token or header") {
+		t.Fatalf("bare -auth-mode swallowing a dash-prefixed flag render error = %v, want the mode guard:\n%s", err, out)
+	}
+
+	// The blocking configuration: values header mode without a
+	// trustedHeader, the header supplied only by a single-dash raw arg. The
+	// binary runs this configuration, so the render must succeed and let the
+	// raw arg carry the header instead of injecting one.
+	rawHeaderOnly := runHelm(t, chartDir, append([]string{
+		"template", "courier", ".",
+		"--set", "operatorConsole.enabled=true",
+		"--set", "operatorConsole.auth.mode=header",
+		"--set-string", "controllers.console.containers.console.args[0]=-trusted-header=X-Proxy-User",
+	}, peers...)...)
+	if strings.Contains(rawHeaderOnly, "--trusted-header=") || strings.Contains(rawHeaderOnly, "--session-key-file") {
+		t.Fatalf("single-dash trusted-header override did not clear the header-mode guard:\n%s", rawHeaderOnly)
+	}
+	if !strings.Contains(rawHeaderOnly, "-trusted-header=X-Proxy-User") || !strings.Contains(rawHeaderOnly, "name: courier-console-header-ingress") {
+		t.Fatalf("single-dash trusted-header override dropped the raw arg or the boundary:\n%s", rawHeaderOnly)
+	}
+
+	// A single-dash session-key-file or operator-tokens-file at the
+	// canonical path suppresses the values-derived flag while the mode's
+	// Secret mounts stay: the chart no longer appends a flag that would win
+	// over the raw one. A non-canonical path fails the render instead; the
+	// canonical-path guard test owns that case.
+	customFiles := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=-session-key-file=/etc/courier/console/session-key",
+		"--set-string", "controllers.console.containers.console.args[1]=-operator-tokens-file=/etc/courier/console/tokens",
+	)...)
+	customDeployment := findDocument(t, customFiles, "kind: Deployment", "name: courier-console")
+	for _, unwanted := range []string{
+		"--session-key-file=/etc/courier/console/session-key",
+		"--operator-tokens-file=/etc/courier/console/tokens",
+	} {
+		if strings.Contains(customDeployment, unwanted) {
+			t.Fatalf("single-dash file override did not suppress %q:\n%s", unwanted, customDeployment)
+		}
+	}
+	for _, want := range []string{
+		"-session-key-file=/etc/courier/console/session-key",
+		"-operator-tokens-file=/etc/courier/console/tokens",
+		"secretName: courier-console-session",
+	} {
+		if !strings.Contains(customDeployment, want) {
+			t.Fatalf("single-dash file override is missing %q:\n%s", want, customDeployment)
+		}
+	}
+
+	// Single-dash backend and forge URL overrides beat the values-derived
+	// flags instead of being shadowed by appended chart flags.
+	urlsOverridden := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.backendURL=http://courier-main.ns.svc",
+		"--set", "operatorConsole.forgeURL=http://forge.internal",
+		"--set-string", "controllers.console.containers.console.args[0]=-backend-url=http://raw-backend",
+		"--set-string", "controllers.console.containers.console.args[1]=-forge-base-url=http://raw-forge",
+	)...)
+	urlsDeployment := findDocument(t, urlsOverridden, "kind: Deployment", "name: courier-console")
+	if strings.Contains(urlsDeployment, "--backend-url=http://courier-main.ns.svc") || strings.Contains(urlsDeployment, "--forge-base-url=http://forge.internal") {
+		t.Fatalf("single-dash URL overrides did not suppress the values-derived flags:\n%s", urlsDeployment)
+	}
+	if !strings.Contains(urlsDeployment, "-backend-url=http://raw-backend") || !strings.Contains(urlsDeployment, "-forge-base-url=http://raw-forge") {
+		t.Fatalf("single-dash URL overrides are missing from the console args:\n%s", urlsDeployment)
+	}
+
+	// A single-dash readapi token file at the canonical path suppresses the
+	// values-derived flag the readAPITokenSecret injection would have added.
+	readAPI := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
+		"--set-string", "controllers.console.containers.console.args[0]=-readapi-token-file=/etc/courier/console/readapi-token",
+	)...)
+	readAPIDeployment := findDocument(t, readAPI, "kind: Deployment", "name: courier-console")
+	if strings.Contains(readAPIDeployment, "--readapi-token-file=/etc/courier/console/readapi-token") {
+		t.Fatalf("single-dash readapi token file did not suppress the values-derived flag:\n%s", readAPIDeployment)
+	}
+	if !strings.Contains(readAPIDeployment, "-readapi-token-file=/etc/courier/console/readapi-token") {
+		t.Fatalf("single-dash readapi token file is missing from the console args:\n%s", readAPIDeployment)
+	}
+
+	// A single-dash bind suppresses the port-derived flag: the binary binds
+	// the operator's address, not the appended default.
+	bindOverride := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=-bind=:9999",
+	)...)
+	if strings.Contains(bindOverride, "--bind=:8084") || !strings.Contains(bindOverride, "-bind=:9999") {
+		t.Fatalf("single-dash bind override did not suppress the port-derived flag:\n%s", bindOverride)
+	}
+
+	// cookie-secure is a boolean: a bare -cookie-secure records a value and
+	// consumes nothing, so it suppresses the derived --cookie-secure= flag
+	// without swallowing the next flag, and the = spelling suppresses too.
+	for _, cookieArg := range []string{"-cookie-secure", "-cookie-secure=false"} {
+		cookieSet := runHelm(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+cookieArg,
+			"--set-string", "controllers.console.containers.console.args[1]=-bind=:9999",
+		)...)
+		if strings.Contains(cookieSet, "--cookie-secure") {
+			t.Fatalf("raw %q did not suppress the derived --cookie-secure flag:\n%s", cookieArg, cookieSet)
+		}
+		if strings.Contains(cookieSet, "--bind=:8084") {
+			t.Fatalf("bare boolean %q swallowed the next flag:\n%s", cookieArg, cookieSet)
+		}
+	}
+}
+
+// TestChartOperatorConsoleCredentialFileCanonicalPath covers the
+// render-time guard on raw credential-file args: the chart mounts the
+// session key and operator tokens Secrets at exactly one path each, so a
+// raw --session-key-file or --operator-tokens-file arg naming any other
+// path fails the render with the canonical path named, in both Go flag
+// spellings and in the split-value spelling, while the canonical path
+// renders and suppresses the values-derived flag.
+func TestChartOperatorConsoleCredentialFileCanonicalPath(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	for _, spelling := range []string{"-", "--"} {
+		out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"session-key-file=/custom/session-key",
+		)...)
+		if err == nil || !strings.Contains(out, "/etc/courier/console/session-key") {
+			t.Fatalf("raw %ssession-key-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"operator-tokens-file=/custom/tokens",
+		)...)
+		if err == nil || !strings.Contains(out, "/etc/courier/console/tokens") {
+			t.Fatalf("raw %soperator-tokens-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+	}
+
+	// The split-value spelling resolves the same way: the bare flag
+	// consumes the next argument whatever it looks like, and the parsed
+	// path fails the guard.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--session-key-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/custom/session-key",
+	)...)
+	if err == nil || !strings.Contains(out, "/etc/courier/console/session-key") {
+		t.Fatalf("split-value raw --session-key-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// An empty value names no path either: the flag parses, points the
+	// binary at nothing, and the guard names the canonical path.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--session-key-file=",
+	)...)
+	if err == nil || !strings.Contains(out, "/etc/courier/console/session-key") {
+		t.Fatalf("empty raw --session-key-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// The canonical path renders: the raw args stay, the values-derived
+	// duplicate is suppressed (exactly one occurrence of each flag), and
+	// the token-mode Secret mounts stay.
+	canonical := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--session-key-file=/etc/courier/console/session-key",
+		"--set-string", "controllers.console.containers.console.args[1]=--operator-tokens-file=/etc/courier/console/tokens",
+	)...)
+	deployment := findDocument(t, canonical, "kind: Deployment", "name: courier-console")
+	for _, want := range []string{
+		"--session-key-file=/etc/courier/console/session-key",
+		"--operator-tokens-file=/etc/courier/console/tokens",
+		"secretName: courier-console-session",
+		"secretName: courier-console-tokens",
+	} {
+		if !strings.Contains(deployment, want) {
+			t.Fatalf("canonical raw credential files did not render %q:\n%s", want, deployment)
+		}
+	}
+	for _, flag := range []string{"--session-key-file=", "--operator-tokens-file="} {
+		if n := strings.Count(deployment, flag); n != 1 {
+			t.Fatalf("canonical raw credential file rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate):\n%s", n, flag, deployment)
+		}
+	}
+}
+
+// TestChartOperatorConsoleTokenFileCanonicalPath covers the render-time
+// guard on raw token-file args: the chart mounts the contribution token and
+// the read API token Secrets at exactly one path each, so a raw
+// --contribute-token-file or --readapi-token-file arg naming any other path
+// fails the render with the canonical path named, in both Go flag spellings
+// and in the split-value spelling, while the canonical path renders and
+// suppresses the values-derived flag.
+func TestChartOperatorConsoleTokenFileCanonicalPath(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	contributeValues := []string{
+		"--set", "operatorConsole.contribute.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+	}
+	readAPIValues := []string{
+		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
+	}
+
+	for _, spelling := range []string{"-", "--"} {
+		out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, contributeValues...),
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"contribute-token-file=/custom/contribute-token")...)...)
+		if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/contribute-token") {
+			t.Fatalf("raw %scontribute-token-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+			"--set-string", "controllers.console.containers.console.args[0]="+spelling+"readapi-token-file=/custom/readapi-token")...)...)
+		if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+			t.Fatalf("raw %sreadapi-token-file=/custom render error = %v, want the canonical-path guard:\n%s", spelling, err, out)
+		}
+	}
+
+	// The split-value spelling resolves the same way: the bare flag
+	// consumes the next argument whatever it looks like, and the parsed
+	// path fails the guard.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, contributeValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/custom/contribute-token")...)...)
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/contribute-token") {
+		t.Fatalf("split-value raw --contribute-token-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/custom/readapi-token")...)...)
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+		t.Fatalf("split-value raw --readapi-token-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// The canonical paths render: the raw args stay, the values-derived
+	// duplicates are suppressed (exactly one occurrence of each flag), and
+	// the Secret mounts stay.
+	canonicalContribute := runHelm(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, contributeValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file=/etc/courier/console/contribute-token")...)...)
+	contributeDeployment := findDocument(t, canonicalContribute, "kind: Deployment", "name: courier-console")
+	for _, want := range []string{
+		"--contribute-token-file=/etc/courier/console/contribute-token",
+		"mountPath: /etc/courier/console/contribute-token",
+	} {
+		if !strings.Contains(contributeDeployment, want) {
+			t.Fatalf("canonical raw contribute token file did not render %q:\n%s", want, contributeDeployment)
+		}
+	}
+	if n := strings.Count(contributeDeployment, "--contribute-token-file="); n != 1 {
+		t.Fatalf("canonical raw contribute token file rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate):\n%s", n, "--contribute-token-file=", contributeDeployment)
+	}
+
+	canonicalReadAPI := runHelm(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file=/etc/courier/console/readapi-token")...)...)
+	readAPIDeployment := findDocument(t, canonicalReadAPI, "kind: Deployment", "name: courier-console")
+	for _, want := range []string{
+		"--readapi-token-file=/etc/courier/console/readapi-token",
+		"mountPath: /etc/courier/console/readapi-token",
+	} {
+		if !strings.Contains(readAPIDeployment, want) {
+			t.Fatalf("canonical raw read API token file did not render %q:\n%s", want, readAPIDeployment)
+		}
+	}
+	if n := strings.Count(readAPIDeployment, "--readapi-token-file="); n != 1 {
+		t.Fatalf("canonical raw read API token file rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate):\n%s", n, "--readapi-token-file=", readAPIDeployment)
+	}
+
+	// An empty value names no path: the flag parses, points the binary at
+	// nothing, and the guard names the canonical path.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(append([]string{}, readAPIValues...),
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file=",
+	)...)...)
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+		t.Fatalf("empty raw --readapi-token-file render error = %v, want the canonical-path guard:\n%s", err, out)
+	}
+
+	// The canonical path is the chart's mount path, so a raw token-file arg
+	// also needs the Secret the chart mounts it from: without it the binary
+	// reads a file the chart never mounted and exits at startup.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contribute.url=http://courier-contribute-api",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file=/etc/courier/console/contribute-token",
+	)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.contribute.tokenSecret must be set with a raw --contribute-token-file arg") {
+		t.Fatalf("canonical raw contribute token file without tokenSecret render error = %v, want the mount-availability guard:\n%s", err, out)
+	}
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file=/etc/courier/console/readapi-token",
+	)...)
+	if err == nil || !strings.Contains(out, "operatorConsole.readAPITokenSecret must be set with a raw --readapi-token-file arg") {
+		t.Fatalf("canonical raw read API token file without readAPITokenSecret render error = %v, want the mount-availability guard:\n%s", err, out)
+	}
+}
+
+// TestChartOperatorConsoleRawArgParseBoundary covers the render-time guard
+// on parse boundaries in a values-enabled console's raw args: Go stops flag
+// parsing at a positional argument or --, so every values-derived flag the
+// chart appends lands behind where courier-console stops parsing, and the
+// render fails instead of shipping a console that starts on its own
+// defaults. A bare value-taking flag consumes its next argument whatever
+// it looks like, so a split value is not a boundary.
+func TestChartOperatorConsoleRawArgParseBoundary(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	for _, boundary := range []string{"positional", "--", "-"} {
+		out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+boundary,
+		)...)
+		if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+			t.Fatalf("console raw args ending at %q render error = %v, want the boundary guard:\n%s", boundary, err, out)
+		}
+	}
+
+	// The boundary fails the render wherever it sits: flags parsed before
+	// it do not make the flags appended after it reachable.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--cookie-secure=false",
+		"--set-string", "controllers.console.containers.console.args[1]=positional",
+	)...)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("console boundary after a parsed flag render error = %v, want the boundary guard:\n%s", err, out)
+	}
+
+	// A bare value-taking flag consumes the next argument, so --bind's
+	// value is not a boundary: the console parses the whole list and the
+	// render succeeds with the values-derived flags appended after it.
+	splitValue := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--bind",
+		"--set-string", "controllers.console.containers.console.args[1]=:9999",
+	)...)
+	splitDeployment := findDocument(t, splitValue, "kind: Deployment", "name: courier-console")
+	if !strings.Contains(splitDeployment, "- --bind") || !strings.Contains(splitDeployment, "- :9999") || !strings.Contains(splitDeployment, "--auth-mode=token") {
+		t.Fatalf("console split-value arg is not a boundary:\n%s", splitDeployment)
+	}
+}
+
 // TestChartOperatorConsoleRejectsIncompleteConfiguration covers the
 // render-time guards: an enabled console without the required secret
 // references for its chosen auth mode fails the render naming the missing
@@ -3803,6 +4793,110 @@ func TestChartRendersConsoleContributeForm(t *testing.T) {
 	)...)
 	if !strings.Contains(bareWithValue, "--contribute-token-file=/etc/courier/console/contribute-token") {
 		t.Fatal("bare raw URL with a values token did not render the canonical token-file flag")
+	}
+
+	// The single-dash spelling is accepted by courier-console's flag parser,
+	// so a raw -contribute-url counts toward the effective pair exactly as
+	// --contribute-url does: a URL with no token fails the pair guard, so the
+	// chart never renders a console the binary would start unpaired.
+	for _, urlArg := range []string{
+		"--contribute-url=http://operator-override",
+		"-contribute-url=http://operator-override",
+	} {
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]="+urlArg,
+		)...)
+		if err == nil || !strings.Contains(out, "must be set together") ||
+			!strings.Contains(out, "operatorConsole.contribute.url") ||
+			!strings.Contains(out, "operatorConsole.contribute.tokenSecret") {
+			t.Fatalf("enabled console with %q and no token render error = %v, want the effective-pair message:\n%s", urlArg, err, out)
+		}
+	}
+
+	// A raw single-dash -contribute-url overrides the values-derived URL the
+	// same way the double-dash form does, and because the scan sees it the
+	// chart injects no duplicate --contribute-url that Go's last-wins parser
+	// would use to drop the operator's value.
+	singleDashOverride := runHelm(t, chartDir, operatorConsoleRenderArgs(append(configured,
+		"--set-string", "controllers.console.containers.console.args[0]=-contribute-url=http://operator-override")...)...)
+	if !strings.Contains(singleDashOverride, "-contribute-url=http://operator-override") {
+		t.Fatal("console output is missing the single-dash operator-supplied contribution URL")
+	}
+	if strings.Contains(singleDashOverride, "--contribute-url=http://courier-contribute-api") {
+		t.Fatal("single-dash contribution URL did not suppress the values-derived flag")
+	}
+
+	// A bare single-dash -contribute-url consumes the next argument as its
+	// value whatever it looks like, so a dash-prefixed next argument is not a
+	// token file: the pair is incomplete and the guard fails, exactly as the
+	// binary would run it.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=-contribute-url",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-token-file=/etc/courier/console/contribute-token",
+	)...)
+	if err == nil || !strings.Contains(out, "must be set together") {
+		t.Fatalf("bare single-dash contribution URL consuming a dash-prefixed arg render error = %v, want the effective-pair message:\n%s", err, out)
+	}
+
+	// A bare single-dash -contribute-url with a following value completes the
+	// pair with a values tokenSecret, and the canonical token-file flag rides
+	// the render.
+	bareSingleDash := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+		"--set-string", "controllers.console.containers.console.args[0]=-contribute-url",
+		"--set-string", "controllers.console.containers.console.args[1]=http://operator-override",
+	)...)
+	if !strings.Contains(bareSingleDash, "--contribute-token-file=/etc/courier/console/contribute-token") {
+		t.Fatal("bare single-dash contribution URL with a values token did not render the canonical token-file flag")
+	}
+
+	// The half pair fails in both directions: a raw token-file with no URL
+	// anywhere fails the pair guard exactly as a URL without a token does.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file=/etc/courier/console/contribute-token",
+	)...)
+	if err == nil || !strings.Contains(out, "must be set together") {
+		t.Fatalf("raw token-file without URL render error = %v, want effective-pair message:\n%s", err, out)
+	}
+
+	// Go's last-wins parser leaves the final occurrence as the effective value,
+	// so a trailing empty token-file is what courier-console parses: it does not
+	// count as a token, the pair stays half, and the render fails — a values
+	// tokenSecret does not mask the explicit empty final value.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-url=http://operator-override",
+		"--set-string", "controllers.console.containers.console.args[1]=--contribute-token-file=/etc/courier/console/contribute-token",
+		"--set-string", "controllers.console.containers.console.args[2]=--contribute-token-file=",
+	)...)
+	if err == nil || !strings.Contains(out, "must be set together") {
+		t.Fatalf("last-wins empty token-file render error = %v, want effective-pair message:\n%s", err, out)
+	}
+
+	// The values-derived flags ride behind the raw args, so a positional
+	// argument or -- in the raw args leaves an injected flag past where Go
+	// stops parsing: the render fails instead of shipping a console the binary
+	// would run as a half pair.
+	for _, boundary := range []string{"operator-positional", "--"} {
+		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+			"--set-string", "controllers.console.containers.console.args[0]=-contribute-url=http://example",
+			"--set-string", "controllers.console.containers.console.args[1]="+boundary,
+		)...)
+		if err == nil || !strings.Contains(out, "cannot reach courier-console") || !strings.Contains(out, "operatorConsole.contribute.tokenSecret") {
+			t.Fatalf("raw URL before %q with values token render error = %v, want reachability message:\n%s", boundary, err, out)
+		}
+	}
+
+	// The same boundary guards the values-derived URL itself: behind a
+	// positional argument neither injected flag is reachable.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contribute.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+		"--set-string", "controllers.console.containers.console.args[0]=operator-positional",
+	)...)
+	if err == nil || !strings.Contains(out, "cannot reach courier-console") || !strings.Contains(out, "operatorConsole.contribute.url") {
+		t.Fatalf("values pair behind a positional argument render error = %v, want reachability message:\n%s", err, out)
 	}
 
 	// A values override that omits the contribute block entirely must render
@@ -4256,7 +5350,8 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	// A registered boolean flag never consumes a separate value, so the
 	// boundary written right after --leader-elect is still Go's first
 	// non-flag argument: the values-injected read surface written behind it
-	// is one the manager never parses, and the render must fail.
+	// is one the manager never parses, and the render must fail — the
+	// boundary guard owns the case, the boundary being the root cause.
 	for _, boundaryArg := range []string{"--", "positional"} {
 		out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 			"--set", "contributeAPI.enabled=true",
@@ -4267,8 +5362,8 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 			"--set-string", "controllers.main.containers.main.args[0]=--leader-elect",
 			"--set-string", "controllers.main.containers.main.args[1]="+boundaryArg,
 		)...)
-		if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
-			t.Fatalf("bool manager flag followed by boundary %q render error = %v, want the read-surface guard:\n%s", boundaryArg, err, out)
+		if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+			t.Fatalf("bool manager flag followed by boundary %q render error = %v, want the boundary guard:\n%s", boundaryArg, err, out)
 		}
 	}
 
@@ -4301,8 +5396,9 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("read key swallowed as --git-author-name's value render error = %v, want the read-surface guard:\n%s", err, out)
 	}
 
-	// -h/--help makes the manager print usage and exit, so even a complete
-	// raw credential trio behind it never serves reads.
+	// -h/--help makes the manager print usage and exit: the parser-exit
+	// guard fails the render on every release, before the console's status
+	// checks, even with a complete raw credential trio behind it.
 	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
@@ -4311,21 +5407,24 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:8083",
 		"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key-secret=courier-admission-key",
 	)...)
-	if err == nil || !strings.Contains(out, "requires the manager to serve status reads") {
-		t.Fatalf("--help before the raw credential trio render error = %v, want the read-surface guard:\n%s", err, out)
+	if err == nil || !strings.Contains(out, "the manager exits at startup") {
+		t.Fatalf("--help before the raw credential trio render error = %v, want the parser-exit guard:\n%s", err, out)
 	}
 
 	// The console's own boolean flag consumes nothing, so a positional
-	// argument behind --cookie-secure is a boundary the console binary
-	// honors: the status URL behind it is one the console never parses. The
-	// render succeeding is the proof — a parsed URL would fail the pair
-	// guard here (no tokenSecret) and then the read-surface guard. The raw
-	// args stay in the container untouched.
-	runHelm(t, chartDir, operatorConsoleRenderArgs(
+	// argument behind --cookie-secure is Go's parse boundary: the status
+	// URL behind it is one the console never parses, and every
+	// values-derived flag the chart appends lands behind the same boundary,
+	// so the render fails naming the boundary instead of starting a console
+	// on its own defaults.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set-string", "controllers.console.containers.console.args[0]=--cookie-secure",
 		"--set-string", "controllers.console.containers.console.args[1]=positional",
 		"--set-string", "controllers.console.containers.console.args[2]=--contribute-status-url=http://operator-override",
 	)...)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("console positional behind --cookie-secure render error = %v, want the boundary guard:\n%s", err, out)
+	}
 
 	// The boolean flag on its own still leaves the following flag parsed:
 	// the status URL right after --cookie-secure is effective and its
@@ -4385,14 +5484,15 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 
 	// The console's own scan stops at the same boundary: a raw status URL
 	// behind a positional argument is one the console binary never parses,
-	// so it triggers neither the pair guard nor the read-surface guard and
-	// the render succeeds with status reads unconfigured.
-	boundaryInertURL := runHelm(t, chartDir, operatorConsoleRenderArgs(
+	// and the values-derived flags the chart appends land behind it too, so
+	// the render fails naming the boundary instead of shipping a console
+	// that starts on its own defaults with status reads unconfigured.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set-string", "controllers.console.containers.console.args[0]=positional",
 		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-url=http://operator-override",
 	)...)
-	if !strings.Contains(boundaryInertURL, "name: courier-console") {
-		t.Fatalf("console behind a positional raw arg did not render:\n%s", boundaryInertURL)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("console positional before an inert status URL render error = %v, want the boundary guard:\n%s", err, out)
 	}
 
 	// The same boundary shields the values-derived flags, which ride after
@@ -4433,17 +5533,21 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 		t.Fatalf("raw URL with boundary-hidden injected token-file render error = %v, want the token-file reachability guard:\n%s", err, out)
 	}
 
-	// Flags the raw scan resolves before any boundary need no injected flag,
-	// so the guard stays out and the render survives.
-	rawPairBeforeBoundary := runHelm(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
+	// Flags the raw scan resolves before a boundary need no injected flag,
+	// but the boundary still strands every other values-derived flag the
+	// enabled console appends — mode, credential files, bind, and cookie
+	// posture — behind where Go stops parsing: the console would start on
+	// its own defaults and exit reading credential files it never parses,
+	// so the render fails naming the boundary.
+	out, err = runHelmOutput(t, chartDir, operatorConsoleRenderArgs(append(statusReadKey,
 		"--set", "operatorConsole.contributeStatus.url=http://courier-contribute-api",
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
 		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
 		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
 		"--set-string", "controllers.console.containers.console.args[2]=positional",
 	)...)...)
-	if !strings.Contains(rawPairBeforeBoundary, "--contribute-status-url=http://operator-override") {
-		t.Fatalf("raw status pair before a boundary did not render:\n%s", rawPairBeforeBoundary)
+	if err == nil || !strings.Contains(out, "carry a positional argument or --") {
+		t.Fatalf("raw status pair before a boundary render error = %v, want the boundary guard:\n%s", err, out)
 	}
 
 	// One Secret entry for both jobs makes validateContributeReadFlags exit
@@ -4502,6 +5606,151 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 	}
 }
 
+// TestChartContributeSharedEntryGuardWithoutConsole closes the manager-only
+// gap on the shared-entry guard: with no live console, a release whose
+// contributeAPI.readKeySecret names the same Secret entry as
+// contributeAPI.keySecret still crash-loops validateContributeReadFlags
+// (cmd/main.go), so the render must fail with operatorConsole.enabled=false.
+func TestChartContributeSharedEntryGuardWithoutConsole(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// The values path with the default token key on both sides names one
+	// entry for both jobs, and nothing rescues it when no console is live.
+	out, err := runHelmOutput(t, chartDir,
+		"template", "courier", ".",
+		"--set", "operatorConsole.enabled=false",
+		"--set", "contributeAPI.enabled=true",
+		"--set", "contributeAPI.keySecret=contribute-admission-key",
+		"--set", "contributeAPI.readKeySecret=contribute-admission-key")
+	if err == nil || !strings.Contains(out, "same Secret entry") {
+		t.Fatalf("manager-only shared read/admission entry render error = %v, want the shared-entry guard:\n%s", err, out)
+	}
+
+	// Raw manager args collide the same way with no console, and the guard
+	// keeps the Go-flag resolution model: last occurrence wins and the key
+	// defaults to token on both sides.
+	out, err = runHelmOutput(t, chartDir,
+		"template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-admission-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-key-secret=courier-admission-key",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-read-key-secret=courier-admission-key")
+	if err == nil || !strings.Contains(out, "same Secret entry") {
+		t.Fatalf("manager-only raw shared read/admission entry render error = %v, want the shared-entry guard:\n%s", err, out)
+	}
+
+	// The manager check only rejects one entry serving both jobs, so the
+	// same Secret with distinct effective entry names stays valid and the
+	// raw --contribute-read-key/--contribute-admission-key names render.
+	managerOnlySplitEntries := runHelm(t, chartDir,
+		"template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-contribute-key",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-key-secret=courier-contribute-key",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-read-key=status-token",
+		"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key=admission-token")
+	if !strings.Contains(managerOnlySplitEntries, "--contribute-read-key=status-token") ||
+		!strings.Contains(managerOnlySplitEntries, "--contribute-admission-key=admission-token") {
+		t.Fatalf("manager-only shared Secret with distinct entry names did not render:\n%s", managerOnlySplitEntries)
+	}
+}
+
+// TestChartManagerArgsParserExitGuardWithoutConsole closes the manager-only
+// gap on the manager-args scan's broken outcome: a bare trailing flag, a
+// malformed flag, -h/--help, or a flag the manager does not define makes
+// flag.Parse (cmd/main.go) exit the manager at startup, so every release must
+// fail the render instead of rendering a Deployment that crash-loops — with
+// no live console to consume the scan's broken outcome first.
+func TestChartManagerArgsParserExitGuardWithoutConsole(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// operatorConsole.enabled is false by default and litellm is off, so
+	// nothing else consumes the scan's broken outcome: each manager args
+	// list the manager would exit on must fail the render.
+	brokenLists := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "help flag",
+			args: []string{"template", "courier", ".",
+				"--set-string", "controllers.main.containers.main.args[0]=--help"},
+		},
+		{
+			name: "malformed flag",
+			args: []string{"template", "courier", ".",
+				"--set", "controllers.main.containers.main.args={--=malformed}"},
+		},
+		{
+			name: "unknown inline flag",
+			args: []string{"template", "courier", ".",
+				"--set-string", "controllers.main.containers.main.args[0]=--not-a-flag=x"},
+		},
+		{
+			name: "unknown bare flag",
+			args: []string{"template", "courier", ".",
+				"--set-string", "controllers.main.containers.main.args[0]=--not-a-flag",
+				"--set-string", "controllers.main.containers.main.args[1]=value"},
+		},
+		{
+			// The chart's own flag injections follow raw args, so the raw
+			// list carries its own executor image and empties every other
+			// injection for the bare flag to end the list.
+			name: "bare trailing flag",
+			args: []string{
+				"template", "courier", ".",
+				"--set", "controllers.main.containers.main.args={--executor-image=ghcr.io/misospace/courier-opencode:v0.0.0,--done-retention}",
+				"--set", "executor.openCode.agent=",
+				"--set", "retention.done=",
+				"--set", "retention.failed=",
+				"--set", "retention.needsHuman=",
+				"--set", "retention.auditKeep=",
+			},
+		},
+	}
+	for _, tc := range brokenLists {
+		out, err := runHelmOutput(t, chartDir, tc.args...)
+		if err == nil || !strings.Contains(out, "the manager exits at startup") {
+			t.Fatalf("%s: manager-only render error = %v, want the parser-exit guard:\n%s", tc.name, err, out)
+		}
+	}
+
+	// A known flag the scan does not watch still renders: the guard refuses
+	// only flags the manager does not define, not flags outside the watch
+	// list.
+	knownUnwatched := runHelm(t, chartDir, "template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--metrics-bind-address=:9090")
+	if !strings.Contains(knownUnwatched, "--metrics-bind-address=:9090") {
+		t.Fatalf("known unwatched manager flag did not render:\n%s", knownUnwatched)
+	}
+
+	// A live console does not soften the guard: the manager still exits at
+	// startup, and the render fails before the console's status checks run.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.main.containers.main.args[0]=--help")...)
+	if err == nil || !strings.Contains(out, "the manager exits at startup") {
+		t.Fatalf("live console with broken manager args render error = %v, want the parser-exit guard:\n%s", err, out)
+	}
+
+	// A bare flag that consumes the next argument is not broken: the
+	// two-token form the manager parses still renders.
+	twoToken := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "controllers.main.containers.main.args={--done-retention,5m}")
+	if !strings.Contains(twoToken, "--done-retention") {
+		t.Fatalf("two-token manager args did not render:\n%s", twoToken)
+	}
+}
+
 // TestChartOperatorConsoleRawEnabledContributeStatus closes the same
 // deployment-boundary bypass on the read-surface guard: a console started
 // only by raw controllers.console.enabled=true takes its
@@ -4552,6 +5801,14 @@ func TestChartOperatorConsoleRawEnabledContributeStatus(t *testing.T) {
 		"--set-string", "controllers.console.containers.console.args[1]=--trusted-proxy")...)
 	if err == nil || !strings.Contains(out, "courier-console exits at startup") {
 		t.Fatalf("trailing bare console flag render error = %v, want the parser-exit guard:\n%s", err, out)
+	}
+
+	// A flag courier-console does not define is one its parser exits on too,
+	// inline or bare, so the render fails for the same reason.
+	out, err = runHelmOutput(t, chartDir, append(append([]string{}, rawConsole...),
+		"--set-string", "controllers.console.containers.console.args[0]=--not-a-flag=x")...)
+	if err == nil || !strings.Contains(out, "courier-console exits at startup") {
+		t.Fatalf("unknown inline console flag render error = %v, want the parser-exit guard:\n%s", err, out)
 	}
 
 	// The same render succeeds once the manager resolves the bind, admission
@@ -4654,17 +5911,33 @@ func TestChartOperatorConsoleReadAPIToken(t *testing.T) {
 	}
 
 	// A raw --readapi-token-file override wins over the default injection:
-	// the flag is never appended when one is already present. (The Secret
-	// volume itself stays mounted — it is driven by the value, not the args.)
+	// the flag is never appended when one is already present. It must name
+	// the canonical mount path, the only path the chart mounts the Secret
+	// at. (The Secret volume itself stays mounted — it is driven by the
+	// value, not the args.)
 	overridden := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
+		"--set", "controllers.console.containers.console.args[0]=--readapi-token-file=/etc/courier/console/readapi-token",
+	)...)
+	if !strings.Contains(overridden, "--readapi-token-file=/etc/courier/console/readapi-token") {
+		t.Fatal("raw --readapi-token-file override is missing from the render")
+	}
+	overriddenDeployment := findDocument(t, overridden, "kind: Deployment", "name: courier-console")
+	if n := strings.Count(overriddenDeployment, "--readapi-token-file="); n != 1 {
+		t.Fatalf("raw --readapi-token-file override rendered %d occurrences of %q, want exactly 1 (no values-derived duplicate)", n, "--readapi-token-file=")
+	}
+	if !strings.Contains(overriddenDeployment, "mountPath: /etc/courier/console/readapi-token") {
+		t.Fatal("raw --readapi-token-file override dropped the read API token mount")
+	}
+
+	// A raw path the chart never mounts fails the render with the canonical
+	// path named.
+	out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
 		"--set", "controllers.console.containers.console.args[0]=--readapi-token-file=/custom/path",
 	)...)
-	if !strings.Contains(overridden, "--readapi-token-file=/custom/path") {
-		t.Fatal("raw --readapi-token-file override is missing from the render")
-	}
-	if strings.Contains(overridden, "--readapi-token-file=/etc/courier/console/readapi-token") {
-		t.Fatal("default --readapi-token-file was injected despite a raw override")
+	if err == nil || !strings.Contains(out, "canonical path /etc/courier/console/readapi-token") {
+		t.Fatalf("raw --readapi-token-file=/custom/path render error = %v, want the canonical-path guard:\n%s", err, out)
 	}
 }
 
@@ -4708,13 +5981,15 @@ func TestChartOperatorConsoleForgeURL(t *testing.T) {
 	}
 }
 
-// TestChartExternalCapacity checks the #981 externalCapacity checks
-// transport: off by default renders no flag, ConfigMap, or mount; one
-// minimax check renders the checks.yaml ConfigMap the manager reads through
-// the --external-capacity-checks-file seam carrying Secret references only,
-// the read-only mount, and the flag; a half-configured check or an empty
-// list fails the render; and an explicit --external-capacity-checks-file arg
-// disables the transport.
+// TestChartExternalCapacity checks the externalCapacity checks transport
+// (#981 minimax, #982 prometheus): off by default renders no flag, ConfigMap,
+// or mount; a minimax check renders the checks.yaml ConfigMap the manager reads
+// through --external-capacity-checks-file carrying Secret references only, the
+// read-only mount, and the flag; a prometheus check renders with a query and a
+// sample-freshness bound and no model or credential; the chart forwards fields
+// faithfully and requires only capacityID and provider, since per-provider field
+// requiredness is the manager's single source of truth (internal/extcap); an
+// explicit --external-capacity-checks-file arg disables the transport.
 func TestChartExternalCapacity(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -4817,6 +6092,55 @@ func TestChartExternalCapacity(t *testing.T) {
 		}
 	}
 
+	// A prometheus check (#982) carries a query, a backend sample freshness
+	// bound, and an http in-cluster origin, with no model and no credential
+	// reference; the chart forwards it faithfully and the manager validates.
+	prom := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=local-pool",
+		"--set", "externalCapacity.checks[0].provider=prometheus",
+		"--set", "externalCapacity.checks[0].baseURL=http://prometheus-operated.monitoring.svc:9090",
+		"--set", "externalCapacity.checks[0].query=pool_remaining_percent",
+		"--set", "externalCapacity.checks[0].maxSampleAgeSeconds=90",
+		"--set", "externalCapacity.checks[0].pollIntervalSeconds=30",
+	)
+	promConfigMap := findDocument(t, prom, "kind: ConfigMap", "name: courier-external-capacity-checks")
+	var promRendered struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := yaml.Unmarshal([]byte(promConfigMap), &promRendered); err != nil {
+		t.Fatalf("parse rendered external-capacity ConfigMap: %v", err)
+	}
+	promConfig := promRendered.Data["checks.yaml"]
+	var promChecksFile struct {
+		Checks []map[string]any `json:"checks"`
+	}
+	if err := yaml.Unmarshal([]byte(promConfig), &promChecksFile); err != nil {
+		t.Fatalf("parse rendered prometheus checks.yaml: %v", err)
+	}
+	if len(promChecksFile.Checks) != 1 {
+		t.Fatalf("checks.yaml carries %d prometheus checks, want 1:\n%s", len(promChecksFile.Checks), promConfig)
+	}
+	promCheck := promChecksFile.Checks[0]
+	for key, want := range map[string]string{
+		"capacityID": "local-pool",
+		"provider":   "prometheus",
+		"query":      "pool_remaining_percent",
+		"baseURL":    "http://prometheus-operated.monitoring.svc:9090",
+	} {
+		if got := fmt.Sprintf("%v", promCheck[key]); got != want {
+			t.Fatalf("checks.yaml %s = %q, want %q:\n%s", key, got, want, promConfig)
+		}
+	}
+	if got := fmt.Sprintf("%v", promCheck["maxSampleAgeSeconds"]); got != "90" {
+		t.Fatalf("checks.yaml maxSampleAgeSeconds = %s, want 90:\n%s", got, promConfig)
+	}
+	for _, absent := range []string{"modelName", "credentialSecretName", "credentialSecretKey"} {
+		if _, ok := promCheck[absent]; ok {
+			t.Fatalf("prometheus checks.yaml carries model/credential key %q:\n%s", absent, promConfig)
+		}
+	}
+
 	// An explicit zero threshold is passed through for the manager to
 	// reject, never dropped as falsy into a silent default.
 	zeroed := runHelm(t, chartDir, "template", "courier", ".",
@@ -4827,10 +6151,19 @@ func TestChartExternalCapacity(t *testing.T) {
 		"--set", "externalCapacity.checks[0].credentialSecretName=courier-minimax",
 		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
 		"--set", "externalCapacity.checks[0].blockAtPercent=0",
+		"--set", "externalCapacity.checks[0].pollIntervalSeconds=0",
+		"--set", "externalCapacity.checks[0].timeoutSeconds=0",
+		"--set", "externalCapacity.checks[1].capacityID=local-pool",
+		"--set", "externalCapacity.checks[1].provider=prometheus",
+		"--set", "externalCapacity.checks[1].baseURL=http://prometheus-operated.monitoring.svc:9090",
+		"--set", "externalCapacity.checks[1].query=pool_remaining_percent",
+		"--set", "externalCapacity.checks[1].maxSampleAgeSeconds=0",
 	)
 	zeroConfigMap := findDocument(t, zeroed, "kind: ConfigMap", "name: courier-external-capacity-checks")
-	if !strings.Contains(zeroConfigMap, "blockAtPercent: 0") {
-		t.Fatalf("explicit blockAtPercent=0 was dropped from the rendered checks:\n%s", zeroConfigMap)
+	for _, explicitZero := range []string{"blockAtPercent: 0", "maxSampleAgeSeconds: 0", "pollIntervalSeconds: 0", "timeoutSeconds: 0"} {
+		if !strings.Contains(zeroConfigMap, explicitZero) {
+			t.Fatalf("explicit %s was dropped from the rendered checks:\n%s", explicitZero, zeroConfigMap)
+		}
 	}
 
 	// Enabled with no checks fails the render.
@@ -4844,18 +6177,17 @@ func TestChartExternalCapacity(t *testing.T) {
 		t.Fatalf("helm template failed without the expected checks message:\n%s", out)
 	}
 
-	// A check missing a credential reference fails the render.
+	// A check missing the provider always fails the render. Per-provider field
+	// requiredness (a minimax credential, a prometheus query) is validated by
+	// the manager, the single source of truth across providers (#982).
 	out, err = runHelmOutput(t, chartDir, "template", "courier", ".",
 		"--set", "externalCapacity.enabled=true",
-		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
-		"--set", "externalCapacity.checks[0].provider=minimax",
-		"--set", "externalCapacity.checks[0].modelName=general",
-		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "externalCapacity.checks[0].capacityID=pool-a",
 	)
 	if err == nil {
-		t.Fatalf("expected helm template to fail for a check without credentialSecretName, but it succeeded:\n%s", out)
+		t.Fatalf("expected helm template to fail for a check without provider, but it succeeded:\n%s", out)
 	}
-	if !strings.Contains(out, "requires each check to set capacityID, provider, modelName, credentialSecretName, and credentialSecretKey") {
+	if !strings.Contains(out, "requires each check to set capacityID and provider") {
 		t.Fatalf("helm template failed without the expected per-check message:\n%s", out)
 	}
 
@@ -4880,6 +6212,85 @@ func TestChartExternalCapacity(t *testing.T) {
 	} {
 		if strings.Contains(overridden, unwanted) {
 			t.Fatalf("explicit file arg did not disable the externalCapacity transport: output contains %q", unwanted)
+		}
+	}
+}
+
+// TestChartExternalCapacityZai renders a zai check (#983): the chart forwards
+// the provider, the Secret reference, and the thresholds, and it renders no
+// model name because the coding-plan prompt pool is shared across models.
+func TestChartExternalCapacityZai(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=zai-pool",
+		"--set", "externalCapacity.checks[0].provider=zai",
+		"--set", "externalCapacity.checks[0].credentialSecretName=courier-zai",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "externalCapacity.checks[0].blockAtPercent=20",
+		"--set", "externalCapacity.checks[0].resumeAtPercent=40",
+	)
+	if !strings.Contains(out, "--external-capacity-checks-file=/etc/courier/external-capacity/checks.yaml") {
+		t.Fatalf("external-capacity chart output is missing the checks file flag:\n%s", out)
+	}
+
+	configMap := findDocument(t, out, "kind: ConfigMap", "name: courier-external-capacity-checks")
+	var rendered struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := yaml.Unmarshal([]byte(configMap), &rendered); err != nil {
+		t.Fatalf("parse rendered external-capacity ConfigMap: %v", err)
+	}
+	config, ok := rendered.Data["checks.yaml"]
+	if !ok {
+		t.Fatalf("external-capacity ConfigMap carries no checks.yaml key:\n%s", configMap)
+	}
+	var checksFile struct {
+		Checks []map[string]any `json:"checks"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &checksFile); err != nil {
+		t.Fatalf("parse rendered checks.yaml: %v", err)
+	}
+	if len(checksFile.Checks) != 1 {
+		t.Fatalf("checks.yaml carries %d checks, want 1:\n%s", len(checksFile.Checks), config)
+	}
+	check := checksFile.Checks[0]
+	for key, want := range map[string]string{
+		"capacityID":           "zai-pool",
+		"provider":             "zai",
+		"credentialSecretName": "courier-zai",
+		"credentialSecretKey":  "token",
+	} {
+		if got := fmt.Sprintf("%v", check[key]); got != want {
+			t.Fatalf("checks.yaml %s = %q, want %q:\n%s", key, got, want, config)
+		}
+	}
+	for key, want := range map[string]string{
+		"blockAtPercent":  "20",
+		"resumeAtPercent": "40",
+	} {
+		if got := fmt.Sprintf("%v", check[key]); got != want {
+			t.Fatalf("checks.yaml %s = %q, want %q:\n%s", key, got, want, config)
+		}
+	}
+	// The zai provider has no model dimension and no query, so the render
+	// carries neither.
+	for _, absent := range []string{"modelName", "query", "maxSampleAgeSeconds"} {
+		if _, ok := check[absent]; ok {
+			t.Fatalf("checks.yaml carries unsupported key %q:\n%s", absent, config)
+		}
+	}
+	// Secret references only: the render carries no API key value.
+	for _, unwanted := range []string{"Bearer ", "Authorization:", "zai-api-key-value"} {
+		if strings.Contains(out, unwanted) {
+			t.Fatalf("external-capacity chart output unexpectedly contains %q", unwanted)
 		}
 	}
 }

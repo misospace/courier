@@ -918,6 +918,14 @@ type ControlInputs struct {
 	Resources             corev1.ResourceRequirements
 	Skills                []SkillMount
 	SkillBundlesConfigMap string
+	// CompletionAdvisoryMode and CompletionAdvisoryModel carry the
+	// deployment's advisory independent completion check (#935): the mode
+	// and the decision model the deployment's gateway serves the judge
+	// under. Both empty (or mode off) renders no advisory environment and
+	// leaves the control pod on its disabled baseline; a mode other than
+	// off without a model fails the render closed.
+	CompletionAdvisoryMode  string
+	CompletionAdvisoryModel string
 }
 
 // ControlPod renders the trusted control pod. Its container is named
@@ -1011,6 +1019,30 @@ func ControlPod(run *courier.CoderRun, in ControlInputs) (*corev1.Pod, error) {
 		// An unauthenticated gateway is a deployment choice: the URL is
 		// still rendered, no key material exists.
 		env = append(env, corev1.EnvVar{Name: EnvGatewayURL, Value: in.GatewayURL})
+	}
+	// The advisory independent completion check (#935): the deployment's
+	// decision-model binding renders into the control pod only when the
+	// check is configured. The mode vocabulary is the harness's (#935):
+	// off and the empty baseline render nothing, observe and act require
+	// the decision model, and a contradictory or unknown pair fails the
+	// render closed rather than reaching a pod that would park the run.
+	advisoryMode := strings.ToLower(strings.TrimSpace(in.CompletionAdvisoryMode))
+	advisoryModel := strings.TrimSpace(in.CompletionAdvisoryModel)
+	switch advisoryMode {
+	case "", "off":
+		if advisoryMode == "off" && advisoryModel != "" {
+			return nil, errors.New("topology: control pod renders an off completion advisory with a decision model")
+		}
+	case "observe", "act":
+		if advisoryModel == "" {
+			return nil, errors.New("topology: control pod renders a completion advisory mode without a decision model")
+		}
+		env = append(env,
+			corev1.EnvVar{Name: EnvCompletionAdvisoryMode, Value: advisoryMode},
+			corev1.EnvVar{Name: EnvCompletionAdvisoryModel, Value: advisoryModel},
+		)
+	default:
+		return nil, fmt.Errorf("topology: control pod renders an unknown completion advisory mode %q", in.CompletionAdvisoryMode)
 	}
 	for _, runEnv := range executor.RunContextEnvironment(in.Run) {
 		env = append(env, corev1.EnvVar{Name: runEnv.Name, Value: runEnv.Value})

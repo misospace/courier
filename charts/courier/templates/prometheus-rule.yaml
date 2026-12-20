@@ -1,0 +1,39 @@
+{{- /*
+  Optional namespaced PrometheusRule. Off by default. It renders the canonical
+  observability/rules/courier-alerts.yml verbatim from the packaged chart file
+  via .Files.Get, so Helm never interpolates the rules' own Prometheus
+  templating ({{ $labels.* }}) and every expression, threshold and severity is
+  preserved. The single exception is CourierControllerDown (A8): the canonical
+  file's up{job=~".*courier.*"} is the documented deployment-specific knob, and
+  the job label is not release-unique, so the chart replaces it with a matcher
+  scoped to this release's metrics Service (which Prometheus labels with its
+  Service name and namespace). Set controllerDownMatcher to override for a
+  scrape configuration the chart does not own.
+*/}}
+{{- if .Values.prometheusRule.enabled }}
+{{- include "bjw-s.common.loader.init" . }}
+{{- $name := printf "%s-prometheus-rules" .Release.Name }}
+{{- $rules := required (printf "packaged rule file %s is missing from the chart" "observability/rules/courier-alerts.yml") (.Files.Get "observability/rules/courier-alerts.yml") }}
+{{- $svc := .Values.prometheusRule.scrapeService | default (printf "%s-metrics" .Release.Name) }}
+{{- $down := .Values.prometheusRule.controllerDownMatcher | default (printf "up{service=%q,namespace=%q}" $svc .Release.Namespace) }}
+{{- $rules = replace "up{job=~\".*courier.*\"}" $down $rules }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: prometheus-rule
+    {{- include "bjw-s.common.lib.metadata.allLabels" . | trim | nindent 4 }}
+    {{- range $key, $value := .Values.prometheusRule.labels | default (dict) }}
+    {{ $key }}: {{ $value | quote }}
+    {{- end }}
+  {{- with .Values.prometheusRule.annotations }}
+  annotations:
+    {{- range $key, $value := . }}
+    {{ $key }}: {{ $value | quote }}
+    {{- end }}
+  {{- end }}
+spec:
+{{ $rules | trim | nindent 2 }}
+{{- end }}

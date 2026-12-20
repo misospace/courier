@@ -196,6 +196,18 @@ const (
 	// reach the log store at info level on every finished run that computed
 	// them, like run.summary.
 	EventRunSurface = "run.surface"
+	// EventCompletionAdvisory reports one evaluation of the advisory
+	// independent completion check (#935): the configured mode, the trigger
+	// outcome (the deterministic decline reason when the judge was not
+	// asked), the judge's verdict when it gave one, what the harness did
+	// with it (continued, observed, degraded, or skipped), a bounded
+	// reason, the request's elapsed milliseconds, and the usage the
+	// provider reported when it did. The judge's reason is model-authored
+	// text and rides only here, bounded and redacted — never as an
+	// instruction, a status claim, or a completion assertion. The event is
+	// Verbose so the evaluations reach the log store at info level on
+	// every run that configured the check, like session.budget_exhausted.
+	EventCompletionAdvisory = "run.completion_advisory"
 )
 
 // Status values for the status field.

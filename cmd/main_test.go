@@ -1039,6 +1039,84 @@ func TestWorkItemCommenterPostsThroughCommentCredential(t *testing.T) {
 	}
 }
 
+// TestReviewerFollowUpPosterWiring pins the #1118 write seam: the bounded
+// reviewer follow-up poster is built from the explicitly configured comment
+// identity and is nil when that identity is absent — never a fallback to the
+// read observer — and the notice posts through the comment capability the
+// resolved provider offers.
+func TestReviewerFollowUpPosterWiring(t *testing.T) {
+	commentClient, err := couriergithub.New("comment-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commentObserver := couriergithub.Observer{Client: commentClient}
+	clientlessObserver := couriergithub.Observer{}
+
+	if got := reviewerFollowUpPoster(commentObserver); got == nil {
+		t.Fatal("reviewerFollowUpPoster() = nil, want a poster for a configured identity")
+	}
+	if got := reviewerFollowUpPoster(nil); got != nil {
+		t.Fatalf("reviewerFollowUpPoster(nil) = %v, want nil", got)
+	}
+	if got := reviewerFollowUpPoster(observerWithHeadResolver{}); got != nil {
+		t.Fatalf("reviewerFollowUpPoster(non-GitHub observer) = %v, want nil", got)
+	}
+	if got := reviewerFollowUpPoster(clientlessObserver); got != nil {
+		t.Fatalf("reviewerFollowUpPoster(clientless observer) = %v, want nil", got)
+	}
+}
+
+// TestReviewerFollowUpPosterPostsThroughCommentCredential pins the #1118
+// identity separation end to end: the follow-up notice is a POST to the pull
+// request's comment endpoint authenticated with the comment credential — never
+// the read observer's token — and the write only happens because the resolved
+// provider offers the comment capability.
+func TestReviewerFollowUpPosterPostsThroughCommentCredential(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		verb     string
+		postedTo string
+		auth     string
+		payload  string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		verb = r.Method
+		postedTo = r.URL.Path
+		auth = r.Header.Get("Authorization")
+		payload = string(body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":12,"body":"posted"}`))
+	}))
+	defer server.Close()
+
+	client, err := couriergithub.NewClient(server.URL, "comment-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	poster := reviewerFollowUpPoster(couriergithub.Observer{Client: client})
+	if poster == nil {
+		t.Fatal("reviewerFollowUpPoster() = nil, want a poster")
+	}
+	if err := poster.PostReviewerFollowUp(context.Background(), "acme/demo", 42, "please re-review the answers"); err != nil {
+		t.Fatalf("PostReviewerFollowUp: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if verb != http.MethodPost || postedTo != "/repos/acme/demo/issues/42/comments" {
+		t.Fatalf("post = %s %s, want POST /repos/acme/demo/issues/42/comments", verb, postedTo)
+	}
+	if auth != "Bearer comment-token" {
+		t.Fatalf("Authorization = %q, want the comment credential, never the read token", auth)
+	}
+	if want := `{"body":"please re-review the answers"}`; payload != want {
+		t.Fatalf("payload = %s, want %s", payload, want)
+	}
+}
+
 // TestOperatorCredentialSeamResolvesSecureObserver pins the #638 fix at the
 // resolution layer: with the legacy credential flags cleared, the observer
 // seam alone resolves the one upstream credential Secret, and without a seam
@@ -1071,7 +1149,7 @@ func TestOperatorCredentialSeamResolvesSecureObserver(t *testing.T) {
 	if token != "single-secret-token" {
 		t.Fatalf("seam credential = %q, want the single upstream credential", token)
 	}
-	observer, err := githubObserver(ctx, reader, "courier-system", secret, key, nil)
+	observer, err := githubObserver(ctx, reader, "courier-system", secret, key, nil, nil)
 	if err != nil {
 		t.Fatalf("githubObserver: %v", err)
 	}
@@ -1439,7 +1517,11 @@ func TestGithubObserverCarriesRegistry(t *testing.T) {
 		Data:       map[string][]byte{"token": []byte("operator-read-token")},
 	}).Build()
 
-	observer, err := githubObserver(context.Background(), reader, "courier-system", "courier-github", "", registry)
+	trusted, err := controller.NewTrustedReviewerPolicy([]string{"acme/widgets=review-bot[bot]"})
+	if err != nil {
+		t.Fatalf("NewTrustedReviewerPolicy: %v", err)
+	}
+	observer, err := githubObserver(context.Background(), reader, "courier-system", "courier-github", "", registry, trusted)
 	if err != nil {
 		t.Fatalf("githubObserver() error = %v", err)
 	}
@@ -1449,6 +1531,9 @@ func TestGithubObserverCarriesRegistry(t *testing.T) {
 	}
 	if got.Registrations != registry {
 		t.Fatal("githubObserver() did not carry the loaded registry onto the observer")
+	}
+	if got.TrustedReviewers != trusted {
+		t.Fatal("githubObserver() did not carry the trusted reviewer policy onto the observer")
 	}
 	if _, err := got.ClientForRepository("acme/widgets"); err != nil {
 		t.Fatalf("ClientForRepository() error = %v, want the observer to route through the registry", err)
@@ -1700,7 +1785,7 @@ func TestStartupReadsSurfaceDeadlineErrors(t *testing.T) {
 	t.Run("GitHub observer read", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 		defer cancel()
-		_, err := githubObserver(ctx, reader, "courier-system", "courier-github", "", nil)
+		_, err := githubObserver(ctx, reader, "courier-system", "courier-github", "", nil, nil)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("githubObserver() error = %v, want a deadline-exceeded error", err)
 		}
@@ -2514,65 +2599,83 @@ func TestBuildSecureControlPreservesLaneRuntimeImageEmptiness(t *testing.T) {
 	})
 }
 
-func TestResolveLiteLLMDiscovery(t *testing.T) {
+// TestValidateCompletionAdvisoryFlags pins the #935 startup fail-fast: the
+// advisory declaration is the harness's own vocabulary, and a mode without
+// its decision model, its transport, or secure mode stops startup instead
+// of parking runs later.
+func TestValidateCompletionAdvisoryFlags(t *testing.T) {
 	tests := []struct {
 		name       string
-		namespaces []string
-		selector   string
-		wantNS     []string
-		wantSel    string
-		wantErr    string
+		mode       string
+		model      string
+		gatewayURL string
+		secureMode bool
+		wantErr    string // substring required in the error; empty means no error
 	}{
-		{name: "unset disables the subsystem"},
+		{name: "default off needs nothing"},
+		{name: "explicit off needs nothing", mode: "off"},
 		{
-			name:       "namespaces are trimmed and deduplicated",
-			namespaces: []string{" llm-a ", "llm-a", "", "llm-b"},
-			wantNS:     []string{"llm-a", "llm-b"},
+			name:       "observe with model and gateway in secure mode",
+			mode:       "observe",
+			model:      "judge-model",
+			gatewayURL: "http://gateway:4000/v1",
+			secureMode: true,
 		},
 		{
-			name:       "selector parses",
-			namespaces: []string{"llm-a"},
-			selector:   "app=litellm,tier in (a,b)",
-			wantNS:     []string{"llm-a"},
-			wantSel:    "app=litellm,tier in (a,b)",
+			name:       "act with model and gateway in secure mode",
+			mode:       "act",
+			model:      "judge-model",
+			gatewayURL: "http://gateway:4000/v1",
+			secureMode: true,
 		},
 		{
-			name:     "a selector without a namespace is refused",
-			selector: "app=litellm",
-			wantErr:  "would never run",
+			name:    "observe without a model",
+			mode:    "observe",
+			wantErr: "requires a decision model",
 		},
 		{
-			name:       "an unparsable selector is refused",
-			namespaces: []string{"llm-a"},
-			selector:   "app~x",
-			wantErr:    "invalid --litellm-proxy-selector",
+			name:    "act without a model",
+			mode:    "act",
+			wantErr: "requires a decision model",
 		},
 		{
-			name:       "an invalid namespace name is refused",
-			namespaces: []string{"LLM_A"},
-			wantErr:    "invalid --litellm-operator-namespace",
+			name:    "observe without secure mode",
+			mode:    "observe",
+			model:   "judge-model",
+			wantErr: "requires --secure-mode",
+		},
+		{
+			name:       "act without a gateway",
+			mode:       "act",
+			model:      "judge-model",
+			secureMode: true,
+			wantErr:    "requires --model-gateway-url",
+		},
+		{
+			name:       "off with a model is contradictory",
+			mode:       "off",
+			model:      "judge-model",
+			secureMode: true,
+			wantErr:    "off but a decision model is configured",
+		},
+		{
+			name:    "unknown mode",
+			mode:    "shadow",
+			model:   "judge-model",
+			wantErr: "unknown completion advisory mode",
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			namespaces, selector, err := resolveLiteLLMDiscovery(stringSliceValue(test.namespaces), test.selector)
-			if test.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
-					t.Fatalf("err = %v, want it to contain %q", err, test.wantErr)
+			err := validateCompletionAdvisoryFlags(test.mode, test.model, test.gatewayURL, test.secureMode)
+			if test.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateCompletionAdvisoryFlags() error = %v, want nil", err)
 				}
 				return
 			}
-			if err != nil {
-				t.Fatalf("resolveLiteLLMDiscovery: %v", err)
-			}
-			if !reflect.DeepEqual(namespaces, test.wantNS) {
-				t.Fatalf("namespaces = %v, want %v", namespaces, test.wantNS)
-			}
-			switch {
-			case test.wantSel == "" && selector != nil:
-				t.Fatalf("selector = %v, want nil", selector)
-			case test.wantSel != "" && (selector == nil || selector.String() != test.wantSel):
-				t.Fatalf("selector = %v, want %q", selector, test.wantSel)
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("validateCompletionAdvisoryFlags() error = %v, want it to contain %q", err, test.wantErr)
 			}
 		})
 	}

@@ -54,8 +54,9 @@ const (
 	// model set: a missing or duplicate configured model, or a missing or
 	// out-of-range remaining percentage.
 	ReasonInvalid = "invalid-observation"
-	// ReasonStale: the latest successful observation is older than the
-	// check's staleness TTL.
+	// ReasonStale: the latest reading is too old to trust — either the
+	// latest successful observation aged past the check's staleness TTL, or
+	// the latest fetch reported a well-formed but too-old backend reading.
 	ReasonStale = "stale"
 )
 
@@ -77,6 +78,15 @@ type Posture struct {
 	BlockedSince time.Time
 }
 
+// CapacityPosturer is the admission seam between a Registry and its
+// consumers (#981): ok=false means no check is configured for the identity
+// and gates treat it as unrestricted. *Registry implements it, and the
+// controller's admission gate, the source runner's discovery pause, and the
+// wiring binding the registry to both share this one declaration.
+type CapacityPosturer interface {
+	Posture(capacityID string) (Posture, bool)
+}
+
 // CheckConfig is one opt-in external capacity check pinned to a durable
 // capacity identity.
 type CheckConfig struct {
@@ -93,24 +103,42 @@ type CheckConfig struct {
 	// distinguishable from an unset key: unset takes the default, while an
 	// explicit value (0 included) is validated and rejected when outside
 	// [1,100].
-	BlockAtPercent      *float64 `json:"blockAtPercent,omitempty" yaml:"blockAtPercent,omitempty"`
-	ResumeAtPercent     *float64 `json:"resumeAtPercent,omitempty" yaml:"resumeAtPercent,omitempty"`
-	PollIntervalSeconds int      `json:"pollIntervalSeconds,omitempty" yaml:"pollIntervalSeconds,omitempty"`
-	TimeoutSeconds      int      `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
+	BlockAtPercent  *float64 `json:"blockAtPercent,omitempty" yaml:"blockAtPercent,omitempty"`
+	ResumeAtPercent *float64 `json:"resumeAtPercent,omitempty" yaml:"resumeAtPercent,omitempty"`
+	// PollIntervalSeconds and TimeoutSeconds are pointers so an explicit 0 or
+	// negative is distinguishable from an unset key: unset takes the default,
+	// while an explicit value is range-checked and rejected when out of bounds.
+	PollIntervalSeconds *int `json:"pollIntervalSeconds,omitempty" yaml:"pollIntervalSeconds,omitempty"`
+	TimeoutSeconds      *int `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
 	// MaxAgeSeconds bounds how old a successful observation may be before
 	// the identity fails closed as stale. Zero defaults to twice the poll
 	// interval (one missed poll tolerated); a set value must be at least the
 	// poll interval, so an identity never staleness-flaps between polls.
 	MaxAgeSeconds int `json:"maxAgeSeconds,omitempty" yaml:"maxAgeSeconds,omitempty"`
+	// Query is a provider-specific observation expression. The prometheus
+	// adapter runs it as an instant query against its baseURL; providers with
+	// no query dimension reject a set value (#982).
+	Query string `json:"query,omitempty" yaml:"query,omitempty"`
+	// MaxSampleAgeSeconds bounds how old a prometheus query result may be:
+	// the adapter fails a reading closed as stale once the result's own
+	// timestamp is older than this (#982). Prometheus stamps that timestamp
+	// with the query's evaluation time, so the bound catches a cached or
+	// replayed response document, not an aged source sample: the query must
+	// drop its own output when its inputs go stale. Distinct from
+	// MaxAgeSeconds, which bounds Courier's own time since the last
+	// successful fetch. Providers without a backend sample reject a set value.
+	MaxSampleAgeSeconds int `json:"maxSampleAgeSeconds,omitempty" yaml:"maxSampleAgeSeconds,omitempty"`
 	// BaseURL overrides the provider endpoint origin. It must be https
 	// unless the host is loopback, so a subscription token never leaves the
-	// cluster in plaintext.
+	// cluster in plaintext. A provider that allows an insecure origin may
+	// use plain http only when the check carries no credential.
 	BaseURL string `json:"baseURL,omitempty" yaml:"baseURL,omitempty"`
 	// CredentialSecretRef names the Kubernetes Secret key carrying the
 	// provider subscription token. Inline token values do not exist in
-	// this configuration surface.
-	CredentialSecretName string `json:"credentialSecretName" yaml:"credentialSecretName"`
-	CredentialSecretKey  string `json:"credentialSecretKey" yaml:"credentialSecretKey"`
+	// this configuration surface. A provider that needs no credential (an
+	// unauthenticated in-cluster endpoint) may omit both.
+	CredentialSecretName string `json:"credentialSecretName,omitempty" yaml:"credentialSecretName,omitempty"`
+	CredentialSecretKey  string `json:"credentialSecretKey,omitempty" yaml:"credentialSecretKey,omitempty"`
 }
 
 // Defaults for a CheckConfig. Block at 50% or below, resume only at 60% or

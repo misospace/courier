@@ -771,6 +771,22 @@ func projectDiagnosticSummary(run *courierv1alpha1.CoderRun, opts Options) *Term
 		ExitCode:   diag.ExitCode,
 		ObservedAt: diag.ObservedAt.DeepCopy(),
 		Freshness:  freshnessFor(diag.ObservedAt, opts),
+		Notice:     projectNoticeDelivery(diag.Notice),
+	}
+}
+
+// projectNoticeDelivery projects the bounded human-attention notice-delivery
+// receipt (#942): only the closed state and the bounded identifiers, never any
+// notice text. A nil receipt projects to nil so absence is never read as a
+// delivered notice.
+func projectNoticeDelivery(in *courierv1alpha1.NoticeDelivery) *NoticeDeliveryView {
+	if in == nil {
+		return nil
+	}
+	return &NoticeDeliveryView{
+		State:     string(in.State),
+		NoticeID:  bound(in.NoticeID),
+		CommentID: bound(in.CommentID),
 	}
 }
 
@@ -892,6 +908,7 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 			ObservedAt:      diag.ObservedAt.DeepCopy(),
 			Freshness:       freshnessFor(diag.ObservedAt, opts),
 			ProviderResetAt: diag.ProviderResetAt.DeepCopy(),
+			Notice:          projectNoticeDelivery(diag.Notice),
 		}
 		if diag.Container != nil {
 			redacted.Container = &ContainerIdentity{

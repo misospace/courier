@@ -44,6 +44,16 @@ const (
 	// report; that is a known cross-repo gap tracked alongside #267.
 	outcomeWaitingExternal = "waiting-external"
 
+	// outcomeAlreadyAddressed is the Dispatch task-report outcome Courier
+	// sends for an evidence-verified no-change settlement
+	// (source.ResultAlreadyAddressed, #1025). Dispatch re-verifies the PR
+	// merge state and fails closed itself; the report settles the issued
+	// attempt without a push claim.
+	outcomeAlreadyAddressed = "already_addressed"
+	// outcomeAlreadyAddressedEvidenceMax is the Courier-side bound on the
+	// already-addressed evidence, well under Dispatch's 2000-char cap.
+	outcomeAlreadyAddressedEvidenceMax = 500
+
 	// outcomeAlreadyDone is the Dispatch task-report outcome Courier sends
 	// for a grounded already-done close proposal
 	// (source.ResultAlreadyDone, #720). Dispatch requires the outcome on an
@@ -1311,7 +1321,7 @@ func (c *HTTPClient) markPRFixStale(ctx context.Context, pullRequest *PullReques
 	}, nil))
 }
 
-func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, outcome, failure, observedPR, idempotencyKey string, telemetry json.RawMessage, startedAt *time.Time) error {
+func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, outcome, failure, observedPR, idempotencyKey string, telemetry json.RawMessage, startedAt *time.Time, rebaseRefusal *source.RebaseRefusal) error {
 	body := map[string]any{
 		"taskType":     d.Type,
 		"outcome":      outcome,
@@ -1366,6 +1376,18 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 	if len(telemetry) > 0 {
 		body["telemetry"] = telemetry
 	}
+	// The rebase semantic-conflict refusal rides the blocked report as
+	// bounded evidence for Dispatch's episode transfer (#1077); every other
+	// outcome — and a refusal this client cannot render — keeps the ordinary
+	// blocked body byte-identical.
+	if rebaseRefusal != nil && outcome == "blocked" {
+		if refusal := rebaseRefusalBody(rebaseRefusal); refusal != nil {
+			// A rendered refusal classifies the block as a human decision, so
+			// the queue item ends BLOCKED and needs-human, not a bare give-up.
+			body["blockReason"] = "human_decision"
+			body["rebaseRefusal"] = refusal
+		}
+	}
 	err := c.do(ctx, http.MethodPost, "/api/agents/"+url.PathEscape(c.agentName)+"/tasks/report", body, nil)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && isInvalidOutcomeResponse(apiErr.Message) {
@@ -1379,6 +1401,95 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 	return err
 }
 
+// rebaseRefusalBody renders the bounded structured refusal for Dispatch's
+// transfer contract (misospace/dispatch, blob 5d786341). It fails closed to
+// nil — the ordinary blocked body — when the kind is missing, and bounds
+// every value defensively so an oversized or control-character-bearing field
+// can never 400 the report: the receiver measures string length in UTF-16
+// code units (JavaScript string length), so the bounds count UTF-16 units,
+// not Go runes.
+func rebaseRefusalBody(refusal *source.RebaseRefusal) map[string]any {
+	if refusal == nil {
+		return nil
+	}
+	kind := strings.TrimSpace(refusal.Kind)
+	if kind == "" {
+		return nil
+	}
+	files := make([]string, 0, len(refusal.ConflictingFiles))
+	for _, file := range refusal.ConflictingFiles {
+		file = strings.TrimSpace(file)
+		if file == "" || utf16Len(file) > 200 || hasControlChars(file) {
+			continue
+		}
+		files = append(files, file)
+		if len(files) == 20 {
+			break
+		}
+	}
+	body := map[string]any{
+		"kind":             boundRefusalText(kind, 64),
+		"conflictingFiles": files,
+	}
+	if explanation := boundRefusalText(strings.TrimSpace(refusal.Explanation), 1000); explanation != "" {
+		body["explanation"] = explanation
+	}
+	if baseRef := boundRefusalText(strings.TrimSpace(refusal.BaseRef), 200); baseRef != "" {
+		body["baseRef"] = baseRef
+	}
+	if head := boundRefusalText(strings.TrimSpace(refusal.ExpectedRemoteHead), 100); head != "" {
+		body["expectedRemoteHead"] = head
+	}
+	return body
+}
+
+// boundRefusalText cuts text to at most max UTF-16 code units on a rune
+// boundary: Dispatch's parser measures with JavaScript string length, which
+// counts UTF-16 code units, so a Go rune count can exceed the receiver's
+// bound and 400 the report.
+func boundRefusalText(text string, max int) string {
+	if utf16Len(text) <= max {
+		return text
+	}
+	units := 0
+	for i, r := range text {
+		width := 1
+		if r >= 0x10000 {
+			width = 2
+		}
+		if units+width > max {
+			return text[:i]
+		}
+		units += width
+	}
+	return text
+}
+
+// utf16Len counts text's UTF-16 code units — the length JavaScript's .length
+// reports for the string.
+func utf16Len(text string) int {
+	units := 0
+	for _, r := range text {
+		if r >= 0x10000 {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return units
+}
+
+// hasControlChars reports whether text carries a C0 control character or DEL,
+// which Dispatch rejects in a conflicting-file entry.
+func hasControlChars(text string) bool {
+	for _, r := range text {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func isInvalidOutcomeResponse(message string) bool {
 	var response struct {
 		Error string `json:"error"`
@@ -1387,6 +1498,63 @@ func isInvalidOutcomeResponse(message string) bool {
 		return false
 	}
 	return strings.HasPrefix(strings.TrimSpace(response.Error), "Invalid outcome. Must be one of:")
+}
+
+// reportAlreadyAddressed settles the issued attempt through Dispatch's
+// already-addressed path with the bounded evidence; version-skew refusals
+// classify as unsupported outcomes like every other task report.
+func (c *HTTPClient) reportAlreadyAddressed(ctx context.Context, d workDescriptor, lifecycle source.Lifecycle) error {
+	body := map[string]any{
+		"taskType":     d.Type,
+		"outcome":      outcomeAlreadyAddressed,
+		"repoFullName": d.Repo,
+	}
+	if lifecycle.IdempotencyKey != "" && c.reportIdempotencyEnabled {
+		body["idempotencyKey"] = lifecycle.IdempotencyKey
+	}
+	if lifecycle.StartedAt != nil {
+		body["startedAt"] = *lifecycle.StartedAt
+	}
+	if d.Type == "followup-pr" {
+		body["pullRequestNumber"] = d.Number
+		if d.PRURL != "" {
+			body["pullRequestUrl"] = d.PRURL
+		}
+	} else if d.Number > 0 {
+		body["issueNumber"] = d.Number
+	}
+	if d.Type == "followup-pr" && d.IssueNumber > 0 {
+		body["issueNumber"] = d.IssueNumber
+	}
+	if d.Type == "followup-pr" && d.PRFixID != "" {
+		body["prFixItem"] = map[string]any{"id": d.PRFixID, "generation": d.Generation}
+		if d.HandoutToken != "" {
+			body["prFixItem"].(map[string]any)["handoutToken"] = d.HandoutToken
+		}
+	}
+	// The observed pull request carries the settlement's identity: when the
+	// run observed a canonical number or URL, it overrides the descriptor's,
+	// exactly as every other task report does.
+	if number, rawURL := parsePullRequest(lifecycle.PR); number > 0 {
+		body["pullRequestNumber"] = number
+		if rawURL != "" {
+			body["pullRequestUrl"] = rawURL
+		}
+	}
+	if evidence := boundString(strings.TrimSpace(lifecycle.Evidence), outcomeAlreadyAddressedEvidenceMax); evidence != "" {
+		body["evidence"] = evidence
+	}
+	if len(lifecycle.Telemetry) > 0 {
+		body["telemetry"] = lifecycle.Telemetry
+	}
+	err := c.do(ctx, http.MethodPost, "/api/agents/"+url.PathEscape(c.agentName)+"/tasks/report", body, nil)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && isInvalidOutcomeResponse(apiErr.Message) {
+		c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonUnsupportedTaskType)
+		absorbExchange(err)
+		return fmt.Errorf("%w: %w", source.ErrUnsupportedOutcome, apiErr)
+	}
+	return err
 }
 
 // reportClose is the already_done sibling of reportTaskWithPR: valid only
@@ -1548,10 +1716,18 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 		if d.Type == "implement" {
 			outcome = "pr_opened"
 		}
-		final = c.reportTaskWithPR(ctx, d, outcome, "", lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt)
+		final = c.reportTaskWithPR(ctx, d, outcome, "", lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, nil)
 	case source.ResultBlocked:
-		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt)
-		if lifecycle.BlockedReportParksPRFix {
+		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, lifecycle.RebaseRefusal)
+		if lifecycle.BlockedReportParksPRFix || rebaseRefusalBody(lifecycle.RebaseRefusal) != nil {
+			// A valid structured refusal settles the queue item exclusively
+			// through the report: Dispatch transfers the episode — which
+			// requires the row QUEUED with the exact live receipt — or marks
+			// the row itself in the same settlement. An independent BLOCKED
+			// mark landing after a failed or ambiguous report would park the
+			// same live generation and clear that receipt, making the transfer
+			// impossible; the report's idempotency-keyed retry is the safe
+			// settlement path. Nil-refusal reports keep the report+mark pair.
 			final = reportErr
 		} else {
 			final = errors.Join(reportErr, c.markPRFixBlocked(ctx, d, lifecycle.Error))
@@ -1569,22 +1745,28 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 		// advancement, no human park). See DESIGN.md §267 for the cross-repo
 		// contract this depends on and the failure modes each signal rules
 		// out.
-		reportErr := c.reportTaskWithPR(ctx, d, outcomeWaitingExternal, lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt)
+		reportErr := c.reportTaskWithPR(ctx, d, outcomeWaitingExternal, lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, nil)
 		final = errors.Join(reportErr, c.markPRFixWaitingExternal(ctx, d, lifecycle.Error))
 	case source.ResultFailed:
 		// Dispatch's failed report requeues eligible PR-fix work under its
 		// existing attempt cap. A separate BLOCKED mark can target a stale
 		// generation after the report advances the queue item.
-		final = c.reportTaskWithPR(ctx, d, "failed", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt)
+		final = c.reportTaskWithPR(ctx, d, "failed", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, nil)
 	case source.ResultHandedOff:
 		// This is truthful, non-parking evidence; Dispatch discovers red checks
 		// through its own PR-followup sync. It must not be Ready (green) or
 		// BLOCKED (which parks the issue).
-		final = c.reportTaskWithPR(ctx, d, "handed-off", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt)
+		final = c.reportTaskWithPR(ctx, d, "handed-off", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, nil)
 	case source.ResultNoChange:
 		// Retain enum compatibility, but a bare no-change assertion carries
 		// no source-verified feedback evidence and cannot authorize FIXED.
 		final = source.ErrUnsupportedOutcome
+	case source.ResultAlreadyAddressed:
+		// Evidence-verified no-change settlement (#1025): the dedicated
+		// already-addressed outcome settles the queue item without the
+		// head-moved guard; Dispatch re-verifies the PR merge state and
+		// fails closed itself. The attempt fence rides with the report.
+		final = c.reportAlreadyAddressed(ctx, d, lifecycle)
 	default:
 		return nil
 	}

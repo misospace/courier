@@ -57,7 +57,11 @@ binary takes an explicit branch before workspace preparation:
    completed, tree clean, branch identity unchanged, base contained, no commit
    lost, plus a bounded `go build ./...` when the repository is a Go module. A
    build failure in a PR-touched path is a semantic verdict; a failure only
-   outside them predates the replay and does not block publication.
+   outside them predates the replay and does not block publication. A failed
+   build whose output overflowed the capture bounds (4 MiB stdout / 1 MiB
+   stderr) stops publication instead: the discarded tail may carry the
+   PR-touched-path error, so incomplete evidence never yields an unrelated
+   verdict.
 5. **Publication** is `git push --force-with-lease=refs/heads/<branch>:<head>`
    to the existing PR branch and nothing else. The branch must still carry the
    leased head at push time; a concurrent writer's push is refused, never
@@ -78,13 +82,29 @@ binary takes an explicit branch before workspace preparation:
 | --- | --- | --- | --- |
 | published | exit 0 | Verifying | (world verification settles it) |
 | up-to-date | exit 3, declared no-change | Verifying | (world verification settles it) |
-| semantic conflict | exit 2, needs-decision | NeedsHuman | `blocked` + BLOCKED mark (a human decides) |
+| semantic conflict | exit 2, needs-decision | NeedsHuman | `blocked` report settling the item alone (human decision or episode transfer), carrying bounded `rebaseRefusal` evidence |
 | remote head moved | exit 1 | Failed | `failed` (the source's attempt cap governs) |
 | failed | exit 1 | Failed | `failed` |
 
 One attempt per conflicting episode: the engine never retries itself, and a
 declined or failed attempt returns the episode to the source's own bounded
 attempt policy.
+
+The semantic-conflict blocked report carries the engine's typed conflict
+evidence as a bounded `rebaseRefusal` object — `kind`
+(`nonmechanical_conflict`), conflicting files, the redacted worker reason, the
+base ref, and the verified remote head — with `blockReason: human_decision`,
+so a Dispatch receiver can transfer the conflict episode onto an authorized
+repair attempt. The report settles the queue item exclusively: no independent
+BLOCKED mark rides alongside it, because a mark landing after a failed or
+ambiguous report would clear the live receipt the transfer requires. The
+fields are evidence only: the source derives episode identity from its own row
+state, and the values are bounded and redacted at every hop (executor,
+operator durable status, source adapter) — wire bounds count UTF-16 code
+units, the receiver's JavaScript string length, and the handoff line drops
+optional refusal detail before the reason gives ground so it fits the pod
+termination-message budget — so a malformed value fails closed to the ordinary
+blocked body. Every other ending keeps its current report unchanged.
 
 ## The rebase-only intake contract
 

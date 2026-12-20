@@ -1,0 +1,374 @@
+package extcap
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const promQuery = `sum(rate(x{job="p"}[5m]))`
+
+func prometheusConfig(baseURL string) CheckConfig {
+	return CheckConfig{
+		CapacityID:          "prom-pool",
+		ProviderName:        ProviderPrometheus,
+		Query:               promQuery,
+		MaxSampleAgeSeconds: 3600,
+		BaseURL:             baseURL,
+	}
+}
+
+func promVectorBody(ts int64, value string) string {
+	return fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"job":"p"},"value":[%d,"%s"]}]}}`, ts, value)
+}
+
+// newPrometheusTestProvider starts a test server and builds the adapter
+// against it; mutate optionally adjusts the check (stale bound, credential).
+func newPrometheusTestProvider(t *testing.T, handler http.HandlerFunc, mutate ...func(*CheckConfig)) (*prometheusProvider, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	cfg := prometheusConfig(srv.URL)
+	for _, fn := range mutate {
+		fn(&cfg)
+	}
+	p, err := newPrometheusProvider(cfg, srv.Client(), staticToken("tok"))
+	if err != nil {
+		t.Fatalf("newPrometheusProvider: %v", err)
+	}
+	return p, srv
+}
+
+func TestPrometheusFreshVector(t *testing.T) {
+	var mu sync.Mutex
+	var gotPath, gotQuery, gotAccept string
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPath, gotQuery, gotAccept = r.URL.Path, r.URL.Query().Get("query"), r.Header.Get("Accept")
+		mu.Unlock()
+		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "80"))
+	})
+	got, err := p.Remaining(context.Background())
+	if err != nil {
+		t.Fatalf("Remaining: %v", err)
+	}
+	if got != 80 {
+		t.Fatalf("Remaining = %v, want 80", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotPath != "/api/v1/query" {
+		t.Fatalf("request path = %q, want /api/v1/query", gotPath)
+	}
+	if gotQuery != promQuery {
+		t.Fatalf("query param = %q, want %q (exact round-trip)", gotQuery, promQuery)
+	}
+	if gotAccept != "application/json" {
+		t.Fatalf("Accept = %q, want application/json", gotAccept)
+	}
+}
+
+func TestPrometheusLowValueReturnedVerbatim(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "20"))
+	})
+	// Threshold folding is the Registry's job; the adapter returns the number.
+	got, err := p.Remaining(context.Background())
+	if err != nil {
+		t.Fatalf("Remaining: %v", err)
+	}
+	if got != 20 {
+		t.Fatalf("Remaining = %v, want 20", got)
+	}
+}
+
+func TestPrometheusEmptyVectorIsInvalid(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	})
+	_, err := p.Remaining(context.Background())
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestPrometheusMultiSeriesIsInvalid(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[
+			{"metric":{"job":"p"},"value":[1,"10"]},
+			{"metric":{"job":"q"},"value":[1,"20"]}
+		]}}`)
+	})
+	_, err := p.Remaining(context.Background())
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestPrometheusSampleValueTable(t *testing.T) {
+	for _, value := range []string{"NaN", "Inf", "+Inf", "-Inf", "-1", "150", "abc"} {
+		t.Run(value, func(t *testing.T) {
+			p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, promVectorBody(time.Now().Unix(), value))
+			})
+			_, err := p.Remaining(context.Background())
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Remaining(%q) error = %v, want ErrInvalid", value, err)
+			}
+		})
+	}
+}
+
+func TestPrometheusScalarResult(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"scalar","result":[%d,"42.5"]}}`, time.Now().Unix())
+	})
+	got, err := p.Remaining(context.Background())
+	if err != nil {
+		t.Fatalf("Remaining: %v", err)
+	}
+	if got != 42.5 {
+		t.Fatalf("Remaining = %v, want 42.5", got)
+	}
+}
+
+func TestPrometheusUnsupportedResultType(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1,"10"]]}]}}`)
+	})
+	_, err := p.Remaining(context.Background())
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestPrometheusQueryStatusError(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"error","data":{"resultType":"vector","result":[]}}`)
+	})
+	_, err := p.Remaining(context.Background())
+	if err == nil || errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
+		t.Fatalf("Remaining error = %v, want plain error", err)
+	}
+}
+
+func TestPrometheusHTTPError(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, `{"status":"error"}`)
+	})
+	_, err := p.Remaining(context.Background())
+	if err == nil || errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
+		t.Fatalf("Remaining error = %v, want plain error", err)
+	}
+}
+
+func TestPrometheusMalformedBody(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "not json")
+	})
+	_, err := p.Remaining(context.Background())
+	if err == nil || errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
+		t.Fatalf("Remaining error = %v, want plain error", err)
+	}
+}
+
+func TestPrometheusResultOlderThanBoundIsStale(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t,
+		func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, promVectorBody(time.Now().Add(-time.Hour).Unix(), "80"))
+		},
+		func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 10 },
+	)
+	_, err := p.Remaining(context.Background())
+	if !errors.Is(err, ErrStaleObservation) {
+		t.Fatalf("Remaining error = %v, want ErrStaleObservation", err)
+	}
+}
+
+func TestPrometheusResultTimestampPlausibility(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		timestamp string
+		want      error
+	}{
+		{"epoch zero", "0", ErrInvalid},
+		{"negative", "-1", ErrInvalid},
+		{"beyond int64", "1e30", ErrInvalid},
+		{"not a number", "null", ErrInvalid},
+		{"hours ahead of this clock", fmt.Sprint(time.Now().Add(4 * time.Hour).Unix()), ErrInvalid},
+		{"older than the bound", fmt.Sprint(time.Now().Add(-2 * time.Hour).Unix()), ErrStaleObservation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[%s,"80"]}]}}`, tc.timestamp)
+			}, func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 90 })
+			got, err := p.Remaining(context.Background())
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Remaining error = %v, want %v", err, tc.want)
+			}
+			if got != 0 {
+				t.Fatalf("Remaining = %v, want 0 alongside the error", got)
+			}
+		})
+	}
+	t.Run("a little ahead of this clock is accepted", func(t *testing.T) {
+		p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, promVectorBody(time.Now().Add(5*time.Second).Unix(), "80"))
+		}, func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 90 })
+		got, err := p.Remaining(context.Background())
+		if err != nil || got != 80 {
+			t.Fatalf("Remaining = %v, %v; endpoint clock skew within the bound is tolerated", got, err)
+		}
+	})
+}
+
+// TestPrometheusResultTimestampIsEvaluationTime pins what the freshness bound
+// can and cannot prove (#982 review). Prometheus stamps an instant-query result
+// with the query's evaluation time, so a query that reads a stale source still
+// answers with a reading stamped now: the response envelope never proves source
+// freshness, and the adapter must not pretend otherwise. The query enforces
+// source freshness itself, by dropping its output once its inputs age out, so
+// the result goes empty and the single-series rule fails the identity closed.
+func TestPrometheusResultTimestampIsEvaluationTime(t *testing.T) {
+	// The source series behind the query last sampled 30 minutes ago, well past
+	// the 90-second bound each subtest configures.
+	promEvaluate := func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Query().Get("query"), "timestamp(") {
+			fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			return
+		}
+		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "80"))
+	}
+	t.Run("unguarded query reports a stale source as fresh", func(t *testing.T) {
+		p, _ := newPrometheusTestProvider(t, promEvaluate, func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 90 })
+		got, err := p.Remaining(context.Background())
+		if err != nil || got != 80 {
+			t.Fatalf("Remaining = %v, %v; the envelope timestamp is the evaluation time, so this reading is accepted", got, err)
+		}
+	})
+	t.Run("query timestamp guard fails the stale source closed", func(t *testing.T) {
+		p, _ := newPrometheusTestProvider(t, promEvaluate, func(cfg *CheckConfig) {
+			cfg.MaxSampleAgeSeconds = 90
+			cfg.Query = promQuery + " and on() (time() - min(timestamp(pool_usable_slots)) < 90)"
+		})
+		_, err := p.Remaining(context.Background())
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Remaining error = %v, want ErrInvalid from the empty guarded result", err)
+		}
+	})
+}
+
+func TestPrometheusContextDeadline(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "80"))
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	_, err := p.Remaining(ctx)
+	if err == nil {
+		t.Fatal("Remaining error = nil, want context deadline error")
+	}
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
+		t.Fatalf("Remaining error = %v, want plain context error", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Remaining error = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestPrometheusAuthorizationHeader(t *testing.T) {
+	t.Run("credential sends bearer token", func(t *testing.T) {
+		var mu sync.Mutex
+		var gotAuth string
+		p, _ := newPrometheusTestProvider(t,
+			func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				gotAuth = r.Header.Get("Authorization")
+				mu.Unlock()
+				fmt.Fprint(w, promVectorBody(time.Now().Unix(), "80"))
+			},
+			func(cfg *CheckConfig) {
+				cfg.CredentialSecretName = "s"
+				cfg.CredentialSecretKey = "k"
+			},
+		)
+		if _, err := p.Remaining(context.Background()); err != nil {
+			t.Fatalf("Remaining: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if gotAuth != "Bearer tok" {
+			t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer tok")
+		}
+	})
+	t.Run("no credential sends no Authorization header", func(t *testing.T) {
+		var mu sync.Mutex
+		var gotAuth string
+		p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			gotAuth = r.Header.Get("Authorization")
+			mu.Unlock()
+			fmt.Fprint(w, promVectorBody(time.Now().Unix(), "80"))
+		})
+		if _, err := p.Remaining(context.Background()); err != nil {
+			t.Fatalf("Remaining: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if gotAuth != "" {
+			t.Fatalf("Authorization = %q, want none", gotAuth)
+		}
+	})
+}
+
+// TestPrometheusRedirectRefused pins the credential rule on this adapter: a
+// poisoned Location never carries the bearer to a second origin, and the refusal
+// never quotes it.
+func TestPrometheusRedirectRefused(t *testing.T) {
+	var hit int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit++
+		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "80"))
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/leak?token=SENTINEL-bearer-value", http.StatusFound)
+	}))
+	defer srv.Close()
+	cfg := prometheusConfig(srv.URL)
+	cfg.CredentialSecretName = "s"
+	cfg.CredentialSecretKey = "k"
+	p, err := newPrometheusProvider(cfg, NewHTTPClient(), staticToken("tok"))
+	if err != nil {
+		t.Fatalf("newPrometheusProvider: %v", err)
+	}
+	_, err = p.Remaining(context.Background())
+	if !errors.Is(err, errRedirectRefused) {
+		t.Fatalf("Remaining error = %v, want errRedirectRefused", err)
+	}
+	if strings.Contains(err.Error(), "SENTINEL") {
+		t.Fatalf("redirect refusal echoed the Location target: %v", err)
+	}
+	if hit != 0 {
+		t.Fatalf("redirect target was fetched %d times; the bearer must never follow a redirect", hit)
+	}
+}
+
+func TestPrometheusOversizedBody(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[%d,"80"]}],"filler":"%s"}}`,
+			time.Now().Unix(), strings.Repeat("a", maxPrometheusResponseBytes))
+	})
+	_, err := p.Remaining(context.Background())
+	if err == nil || errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
+		t.Fatalf("oversized body error = %v, want plain error", err)
+	}
+}

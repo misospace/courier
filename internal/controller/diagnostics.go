@@ -17,6 +17,11 @@ const terminalDiagnosticReasonSuffix = "... [truncated]"
 const wedgedReapDiagnosticReason = "coordinator was reaped as wedged after no successful activity"
 const terminalContainerReasonBytes = 128
 
+// coordinatorFailedReason is the operator's label for a coordinator ending
+// that produced no decision: a crash, a model transport error, a no-progress
+// exhaustion, or another operational failure of the run itself.
+const coordinatorFailedReason = "coordinator failed"
+
 // allowlistedContainerReasons is the small, closed set of kubelet
 // `ContainerStateTerminated.Reason` values that may enter the diagnostic.
 // The runtime writes these; arbitrary CRD or message content does not, so a
@@ -205,6 +210,28 @@ func boundedDiagnosticOutcome(outcome string) string {
 	return string(runes)
 }
 
+// operationalFailureSummary renders the bounded, redacted summary of an
+// operational coordinator failure for the source settlement: the durable
+// diagnostic's category, the stable handle on the cause, beside its
+// operator-derived reason. The executor's freeform termination text is never
+// an input, so a model-controlled question can never ride a failure report.
+// A run that reached its terminal phase without a diagnostic keeps the bare
+// operator label: the operator never invents a cause.
+func operationalFailureSummary(diagnostic *courierv1alpha1.TerminalDiagnostic) string {
+	if diagnostic == nil {
+		return coordinatorFailedReason
+	}
+	category := strings.TrimSpace(string(diagnostic.Category))
+	if category == "" {
+		return coordinatorFailedReason
+	}
+	summary := coordinatorFailedReason + " (" + category + ")"
+	if reason := strings.TrimSpace(diagnostic.Reason); reason != "" {
+		summary += ": " + reason
+	}
+	return boundedDiagnosticReason(summary)
+}
+
 // categoryDiagnosticReason returns a short, allowlisted, operator-generated
 // explanation for a category. The string is the operator's own label, not
 // any text the executor produced: the coordinator's needs-decision
@@ -318,6 +345,14 @@ func buildTerminalDiagnostic(now time.Time, exitCode *int32, reasonOverride, out
 	}
 	if pod != nil {
 		diagnostic.Container = coordinatorContainerDiagnostic(pod)
+		// The rebase semantic-conflict refusal is durable evidence for the
+		// source's episode transfer (#1077): re-bounded here, and re-read by
+		// pendingLifecycleIntent so a retried report reproduces it.
+		if message, valid := parseCoordinatorTermination(pod); valid {
+			if refusal := boundedRebaseRefusal(message.RebaseRefusal); refusal != nil {
+				diagnostic.RebaseRefusal = refusal
+			}
+		}
 	}
 	return diagnostic
 }

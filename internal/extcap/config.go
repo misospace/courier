@@ -76,8 +76,10 @@ func ValidateCheck(cfg *CheckConfig) error {
 		cfg.ModelName = spec.measuredModel
 	case spec.measuredModel != "" && cfg.ModelName != spec.measuredModel:
 		return fmt.Errorf("%s: provider %q measures only %q; modelName %q is not supported", name, cfg.ProviderName, spec.measuredModel, cfg.ModelName)
-	case cfg.ModelName == "":
+	case spec.measuredModel == "" && spec.requiresModel && cfg.ModelName == "":
 		return fmt.Errorf("%s: modelName is required", name)
+	case spec.measuredModel == "" && !spec.requiresModel && cfg.ModelName != "":
+		return fmt.Errorf("%s: provider %q has no model dimension; modelName %q is not supported", name, cfg.ProviderName, cfg.ModelName)
 	}
 	if cfg.BlockAtPercent == nil {
 		cfg.BlockAtPercent = percent(DefaultBlockAtPercent)
@@ -94,64 +96,94 @@ func ValidateCheck(cfg *CheckConfig) error {
 	if *cfg.BlockAtPercent > *cfg.ResumeAtPercent {
 		return fmt.Errorf("%s: blockAtPercent %v must not exceed resumeAtPercent %v", name, *cfg.BlockAtPercent, *cfg.ResumeAtPercent)
 	}
-	if cfg.PollIntervalSeconds == 0 {
-		cfg.PollIntervalSeconds = int(DefaultPollInterval / time.Second)
+	if cfg.PollIntervalSeconds == nil {
+		cfg.PollIntervalSeconds = seconds(int(DefaultPollInterval / time.Second))
 	}
-	if d := time.Duration(cfg.PollIntervalSeconds) * time.Second; d < MinPollInterval || d > MaxPollInterval {
-		return fmt.Errorf("%s: pollIntervalSeconds %d is outside [%d,%d]", name, cfg.PollIntervalSeconds, int(MinPollInterval/time.Second), int(MaxPollInterval/time.Second))
+	if d := time.Duration(*cfg.PollIntervalSeconds) * time.Second; d < MinPollInterval || d > MaxPollInterval {
+		return fmt.Errorf("%s: pollIntervalSeconds %d is outside [%d,%d]", name, *cfg.PollIntervalSeconds, int(MinPollInterval/time.Second), int(MaxPollInterval/time.Second))
 	}
-	if cfg.TimeoutSeconds == 0 {
-		cfg.TimeoutSeconds = int(DefaultTimeout / time.Second)
+	if cfg.TimeoutSeconds == nil {
+		cfg.TimeoutSeconds = seconds(int(DefaultTimeout / time.Second))
 	}
-	if d := time.Duration(cfg.TimeoutSeconds) * time.Second; d < MinTimeout || d > MaxTimeout {
-		return fmt.Errorf("%s: timeoutSeconds %d is outside [%d,%d]", name, cfg.TimeoutSeconds, int(MinTimeout/time.Second), int(MaxTimeout/time.Second))
+	if d := time.Duration(*cfg.TimeoutSeconds) * time.Second; d < MinTimeout || d > MaxTimeout {
+		return fmt.Errorf("%s: timeoutSeconds %d is outside [%d,%d]", name, *cfg.TimeoutSeconds, int(MinTimeout/time.Second), int(MaxTimeout/time.Second))
 	}
 	if cfg.MaxAgeSeconds != 0 {
 		d := time.Duration(cfg.MaxAgeSeconds) * time.Second
 		if d < MinFreshness || d > MaxFreshness {
 			return fmt.Errorf("%s: maxAgeSeconds %d is outside [%d,%d]", name, cfg.MaxAgeSeconds, int(MinFreshness/time.Second), int(MaxFreshness/time.Second))
 		}
-		if poll := time.Duration(cfg.PollIntervalSeconds) * time.Second; d < poll {
-			return fmt.Errorf("%s: maxAgeSeconds %d must cover at least one poll interval (%ds)", name, cfg.MaxAgeSeconds, cfg.PollIntervalSeconds)
+		if poll := time.Duration(*cfg.PollIntervalSeconds) * time.Second; d < poll {
+			return fmt.Errorf("%s: maxAgeSeconds %d must cover at least one poll interval (%ds)", name, cfg.MaxAgeSeconds, *cfg.PollIntervalSeconds)
 		}
 	}
+	cfg.Query = strings.TrimSpace(cfg.Query)
+	if spec.requiresQuery {
+		if cfg.Query == "" {
+			return fmt.Errorf("%s: query is required for provider %q", name, cfg.ProviderName)
+		}
+	} else if cfg.Query != "" {
+		return fmt.Errorf("%s: provider %q does not read a query expression", name, cfg.ProviderName)
+	}
+	if spec.requiresSampleAge {
+		if cfg.MaxSampleAgeSeconds == 0 {
+			return fmt.Errorf("%s: maxSampleAgeSeconds is required for provider %q", name, cfg.ProviderName)
+		}
+		if d := time.Duration(cfg.MaxSampleAgeSeconds) * time.Second; d < MinFreshness || d > MaxFreshness {
+			return fmt.Errorf("%s: maxSampleAgeSeconds %d is outside [%d,%d]", name, cfg.MaxSampleAgeSeconds, int(MinFreshness/time.Second), int(MaxFreshness/time.Second))
+		}
+	} else if cfg.MaxSampleAgeSeconds != 0 {
+		return fmt.Errorf("%s: provider %q has no backend sample to age; maxSampleAgeSeconds is not supported", name, cfg.ProviderName)
+	}
+	// Credential presence decides whether a plain http origin is acceptable:
+	// an insecure origin may carry a query but never a bearer.
+	cfg.CredentialSecretName = strings.TrimSpace(cfg.CredentialSecretName)
+	cfg.CredentialSecretKey = strings.TrimSpace(cfg.CredentialSecretKey)
+	hasCredential := cfg.CredentialSecretName != "" || cfg.CredentialSecretKey != ""
 	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = spec.defaultBaseURL
 	}
-	if err := validateBaseURL(name, cfg.BaseURL); err != nil {
+	if err := validateBaseURL(name, cfg.BaseURL, !spec.allowInsecureBaseURL || hasCredential); err != nil {
 		return err
 	}
-	cfg.CredentialSecretName = strings.TrimSpace(cfg.CredentialSecretName)
-	if cfg.CredentialSecretName == "" {
+	switch {
+	case spec.requiresCredential && cfg.CredentialSecretName == "":
 		return fmt.Errorf("%s: credentialSecretName is required", name)
-	}
-	if subErrs := utilvalidation.IsDNS1123Subdomain(cfg.CredentialSecretName); len(subErrs) > 0 {
-		return fmt.Errorf("%s: credentialSecretName %q is not a valid DNS-1123 subdomain; got: %s", name, cfg.CredentialSecretName, strings.Join(subErrs, ", "))
-	}
-	cfg.CredentialSecretKey = strings.TrimSpace(cfg.CredentialSecretKey)
-	if cfg.CredentialSecretKey == "" {
+	case spec.requiresCredential && cfg.CredentialSecretKey == "":
 		return fmt.Errorf("%s: credentialSecretKey is required", name)
+	case hasCredential && (cfg.CredentialSecretName == "" || cfg.CredentialSecretKey == ""):
+		return fmt.Errorf("%s: credentialSecretName and credentialSecretKey must be set together", name)
 	}
-	if keyErrs := utilvalidation.IsConfigMapKey(cfg.CredentialSecretKey); len(keyErrs) > 0 {
-		return fmt.Errorf("%s: credentialSecretKey %q is not a valid secret key name; got: %s", name, cfg.CredentialSecretKey, strings.Join(keyErrs, ", "))
+	if cfg.CredentialSecretName != "" {
+		if subErrs := utilvalidation.IsDNS1123Subdomain(cfg.CredentialSecretName); len(subErrs) > 0 {
+			return fmt.Errorf("%s: credentialSecretName %q is not a valid DNS-1123 subdomain; got: %s", name, cfg.CredentialSecretName, strings.Join(subErrs, ", "))
+		}
+		if keyErrs := utilvalidation.IsConfigMapKey(cfg.CredentialSecretKey); len(keyErrs) > 0 {
+			return fmt.Errorf("%s: credentialSecretKey %q is not a valid secret key name; got: %s", name, cfg.CredentialSecretKey, strings.Join(keyErrs, ", "))
+		}
 	}
 	return nil
 }
 
 func percent(v float64) *float64 { return &v }
 
+func seconds(v int) *int { return &v }
+
 // maxCapacityIDLength matches the LaneProfile name and capacityGroup ceiling
 // (MaxLength 253, counted in runes), the vocabulary a check's capacityID
 // answers to.
 const maxCapacityIDLength = 253
 
-// validateBaseURL keeps a subscription token off the wire in plaintext: only
-// https origins, or plain http to a loopback host for tests, never userinfo,
-// and never a query or fragment that could smuggle credentials into the
-// request target. Errors never quote the raw URL: it may itself carry the
-// credentials the check was meant to keep in a Secret.
-func validateBaseURL(name, raw string) error {
+// validateBaseURL keeps a credential off the wire in plaintext. When
+// requireHTTPS is set, only https origins or plain http to a loopback host are
+// accepted; a caller clears it only for a provider that allows an insecure
+// origin AND a check that carries no credential, so an unauthenticated
+// in-cluster endpoint is reachable while a bearer never leaves in cleartext
+// (#982). Either way userinfo, query, and fragment are refused. Errors never
+// quote the raw URL: it may itself carry the credentials the check was meant to
+// keep in a Secret.
+func validateBaseURL(name, raw string, requireHTTPS bool) error {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("%s: baseURL is not a valid URL", name)
@@ -165,13 +197,15 @@ func validateBaseURL(name, raw string) error {
 	switch u.Scheme {
 	case "https":
 	case "http":
-		host := u.Hostname()
-		if ip := net.ParseIP(host); ip != nil {
-			if !ip.IsLoopback() {
+		if requireHTTPS {
+			host := u.Hostname()
+			if ip := net.ParseIP(host); ip != nil {
+				if !ip.IsLoopback() {
+					return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
+				}
+			} else if host != "localhost" {
 				return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
 			}
-		} else if host != "localhost" {
-			return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
 		}
 	default:
 		return fmt.Errorf("%s: baseURL must use the https scheme (or http with a loopback host)", name)

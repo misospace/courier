@@ -510,3 +510,39 @@ func TestConcurrentPostureFetchSnapshots(t *testing.T) {
 		}
 	}
 }
+
+// TestFetchFailureReasonVocabulary pins the fetchOne error-to-reason mapping
+// for the classification sentinels an adapter may return (#982): a stale
+// observation, a malformed observation, and any plain failure each land on
+// their closed-vocabulary reason with a fail-closed unknown state.
+func TestFetchFailureReasonVocabulary(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name       string
+		err        error
+		wantReason string
+	}{
+		{"stale observation", ErrStaleObservation, ReasonStale},
+		{"invalid observation", fmt.Errorf("%w: sample value outside [0,100]", ErrInvalid), ReasonInvalid},
+		{"plain provider error", errors.New("connection reset"), ReasonProviderError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, providers := newTestRegistry(t, "pool")
+			providers["pool"].set(0, tc.err)
+			if err := r.Fetch(ctx); err == nil {
+				t.Fatal("Fetch error = nil, want provider failure")
+			}
+			p, ok := r.Posture("pool")
+			if !ok {
+				t.Fatal("Posture(pool) ok = false, want true")
+			}
+			if p.State != StateUnknown {
+				t.Fatalf("state = %s, want %s", p.State, StateUnknown)
+			}
+			if p.Reason != tc.wantReason {
+				t.Fatalf("reason = %s, want %s", p.Reason, tc.wantReason)
+			}
+		})
+	}
+}

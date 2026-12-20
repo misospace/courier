@@ -264,12 +264,11 @@ func (r *BriefRegistry) Cancelled(briefID string) bool {
 }
 
 // settledStateBlock renders the brief's settled state — the decisions the
-// delegate applies exactly and the files it owns — in the exact text
-// briefText renders them, so a compaction digest can re-inject those bytes
-// verbatim. It is the one part of a brief that survives summarization:
-// re-deriving a settled decision is how a delegate produces work that
-// contradicts the plan the coordinator already made. Only a brief has
-// settled state; the coordinator session carries none.
+// delegate applies exactly and the files it owns — inside briefText. The
+// pinned brief is the settled state's only carrier: compaction never
+// digests pinned messages, so a re-derived decision would mean the delegate
+// ignored its task, not that summarization lost it. Only a brief has
+// settled state.
 func settledStateBlock(brief Brief) string {
 	var b strings.Builder
 	if len(brief.Decisions) > 0 {
