@@ -24,6 +24,7 @@ func scanFlagRegistry(t *testing.T, dir string) registryFlags {
 	t.Helper()
 	reg := registryFlags{bools: map[string]bool{}, value: map[string]bool{}}
 	fset := token.NewFileSet()
+	//lint:ignore SA1019 the scan is build-tag agnostic by design; go/packages is not needed here.
 	pkgs, err := parser.ParseDir(fset, dir, nil, 0)
 	if err != nil {
 		t.Fatalf("parse %s: %v", dir, err)
@@ -188,11 +189,34 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 	// resolves it: a bare watched value flag takes the next argument and a
 	// bare watched boolean records true, and the pinned bool lists decide
 	// which model each watched flag follows.
-	managerWatch := []string{"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key", "litellm-proxy-selector", "litellm-operator-namespace"}
+	managerWatch := []string{
+		"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key",
+		"executor-image", "opencode-agent", "github-mcp-url", "context7-mcp-url", "metrics-mcp-url",
+		"dispatch-base-url", "dispatch-agent-name", "dispatch-queue-lane", "dispatch-lane", "dispatch-lane-binding",
+		"dispatch-rebase-executor", "dispatch-rebase-capable", "dispatch-rebase-lane", "dispatch-poll-interval", "dispatch-http-timeout",
+		"label-source-repos", "label-source-trigger-label", "label-source-fix-label", "label-source-lane", "label-source-poll-interval",
+		"git-credential-secret", "github-credential-secret", "observer-credential-secret",
+		"forge-providers-file", "run-namespace", "harness-image", "lane-runtime-image", "probe-image", "dependency-cache-service", "dependency-cache-port",
+		"evidence-intake-key-secret", "evidence-intake-bind", "evidence-intake-service",
+		"readapi-token-secret", "readapi-bind",
+		"operator-api-token-secret", "operator-api-bind",
+		"bootstrap-lane-profiles-file", "cron-schedules-file", "skill-bundles-file", "external-capacity-checks-file",
+		"done-retention", "failed-retention", "needs-human-retention", "terminal-audit-keep", "leader-election-id",
+		"owned-namespace", "broker-tokenreview-cluster-role",
+	}
 	consoleWatch := []string{"auth-mode", "backend-url", "bind", "contribute-status-token-file", "contribute-status-url", "cookie-secure", "forge-base-url", "operator-tokens-file", "readapi-token-file", "session-key-file", "trusted-header"}
 	for _, name := range managerWatch {
 		if !manager.value[name] {
 			t.Fatalf("watched manager flag --%s is not registered as a value flag in cmd/main.go", name)
+		}
+	}
+	// A watched boolean resolves under the bool model: a bare --flag records
+	// true and consumes no next argument, so the watch lists must pin them to
+	// the binary's boolean registrations too.
+	managerBoolWatch := []string{"dispatch-enabled", "label-source-enabled", "secure-mode"}
+	for _, name := range managerBoolWatch {
+		if !manager.bools[name] {
+			t.Fatalf("watched manager flag --%s is not registered as a boolean flag in cmd/main.go", name)
 		}
 	}
 	for _, name := range consoleWatch {
@@ -200,7 +224,7 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 			t.Fatalf("watched console flag --%s is not registered in cmd/courier-console/main.go", name)
 		}
 	}
-	for _, name := range append(managerWatch, consoleWatch...) {
+	for _, name := range append(append(managerWatch, managerBoolWatch...), consoleWatch...) {
 		if !strings.Contains(template, `"`+name+`"`) {
 			t.Fatalf("chart template no longer watches --%s", name)
 		}

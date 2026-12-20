@@ -143,6 +143,51 @@ func TestCreateCommentAPIError(t *testing.T) {
 	}
 }
 
+func TestGetViewer(t *testing.T) {
+	t.Parallel()
+	var method, reqPath, auth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method, reqPath, auth = r.Method, r.URL.Path, r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"login":"courier-bot","id":42}`)
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer, err := client.GetViewer(context.Background())
+	if err != nil || viewer.Login != "courier-bot" {
+		t.Fatalf("GetViewer = %#v, %v", viewer, err)
+	}
+	if method != http.MethodGet || reqPath != "/user" {
+		t.Fatalf("request = %s %s, want GET /user", method, reqPath)
+	}
+	if auth != "Bearer secret" {
+		t.Fatalf("authorization = %q, want the client token", auth)
+	}
+}
+
+func TestGetViewerError(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"message":"Forbidden"}`)
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.GetViewer(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("error = %v (%T), want a 403 APIError", err, err)
+	}
+}
+
 func TestReadPullRequestAndChecks(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

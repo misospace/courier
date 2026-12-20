@@ -405,3 +405,76 @@ func TestValidateCheckMinimaxForbidsQueryAndSampleAge(t *testing.T) {
 		}
 	})
 }
+
+func zaiCheck() CheckConfig {
+	return CheckConfig{
+		CapacityID:           "zai-pool",
+		ProviderName:         ProviderZai,
+		CredentialSecretName: "courier-zai",
+		CredentialSecretKey:  "token",
+	}
+}
+
+// TestValidateCheckZai pins the zai check's validation contract: the coding
+// plan key reference is mandatory, the shared prompt pool takes no modelName,
+// the provider has no query or backend-sample dimension, and the origin stays
+// on https unless the host is loopback (#983).
+func TestValidateCheckZai(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     CheckConfig
+		wantErr string
+	}{
+		{"valid", zaiCheck(), ""},
+		{"modelName rejected", func() CheckConfig { c := zaiCheck(); c.ModelName = "glm-4.6"; return c }(), "no model dimension"},
+		{"query rejected", func() CheckConfig { c := zaiCheck(); c.Query = "up"; return c }(), "does not read a query expression"},
+		{"maxSampleAgeSeconds rejected", func() CheckConfig { c := zaiCheck(); c.MaxSampleAgeSeconds = 60; return c }(), "maxSampleAgeSeconds is not supported"},
+		{"missing credential secret name", func() CheckConfig { c := zaiCheck(); c.CredentialSecretName = ""; return c }(), "credentialSecretName is required"},
+		{"missing credential secret key", func() CheckConfig { c := zaiCheck(); c.CredentialSecretKey = ""; return c }(), "credentialSecretKey is required"},
+		{"http origin rejected", func() CheckConfig { c := zaiCheck(); c.BaseURL = "http://api.z.ai"; return c }(), "https"},
+		{"china region origin accepted", func() CheckConfig { c := zaiCheck(); c.BaseURL = "https://bigmodel.cn"; return c }(), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			err := ValidateCheck(&cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateCheck: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateCheck error = %v, want containing %q", err, tc.wantErr)
+			}
+			if !strings.HasPrefix(err.Error(), "check ") {
+				t.Fatalf("error %q lacks check prefix", err)
+			}
+		})
+	}
+}
+
+// TestParseChecksZaiAppliesDefaults pins that a zai check takes the global
+// origin and no model name, because the coding plan prompt pool is shared
+// across models (#983).
+func TestParseChecksZaiAppliesDefaults(t *testing.T) {
+	const doc = `checks:
+  - capacityID: zai-pool
+    provider: zai
+    credentialSecretName: courier-zai
+    credentialSecretKey: token
+`
+	checks, err := ParseChecks([]byte(doc))
+	if err != nil {
+		t.Fatalf("ParseChecks: %v", err)
+	}
+	if checks[0].BaseURL != zaiDefaultBaseURL {
+		t.Fatalf("BaseURL = %q, want %q", checks[0].BaseURL, zaiDefaultBaseURL)
+	}
+	if checks[0].ModelName != "" {
+		t.Fatalf("ModelName = %q, want empty", checks[0].ModelName)
+	}
+	if _, err := ParseChecks([]byte(doc + "    modelName: glm-4.6\n")); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("ParseChecks(modelName) error = %v, want not supported", err)
+	}
+}

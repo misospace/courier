@@ -1323,6 +1323,63 @@ func TestHTTPClientReportMapsBlockedAndFailed(t *testing.T) {
 	}
 }
 
+// TestHTTPClientReportDistinguishesCoordinatorFailureFromHumanDecision pins
+// the two wire dispositions side by side: a coordinator failure is the
+// source-neutral failed outcome carrying its diagnostic in the report's error
+// and never parks the PR-fix queue, while a genuine human decision is the
+// blocked outcome with the queue's BLOCKED mark (#1061).
+func TestHTTPClientReportDistinguishesCoordinatorFailureFromHumanDecision(t *testing.T) {
+	var reports []map[string]any
+	var marks []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Fatalf("request = %s %s, want POST", r.Method, r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		var request map[string]any
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Fatal(err)
+		}
+		switch r.URL.Path {
+		case "/api/agents/worker/tasks/report":
+			reports = append(reports, request)
+		case "/api/pr-fix-queue/mark":
+			marks = append(marks, request)
+		default:
+			t.Fatalf("request = %s %s, want a task report or a pr-fix queue mark", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 77, URL: "https://github.com/acme/widgets/pull/77"}, PRFixItem: &PRFixItem{ID: "queue-item", Generation: 1, OriginalClaimant: "worker"}})
+
+	failure := "coordinator failed (executor-crash): coordinator exited without a valid handoff"
+	if err := client.Report(context.Background(), id, source.Lifecycle{State: source.StateInProgress, Result: source.ResultFailed, Error: failure}); err != nil {
+		t.Fatal(err)
+	}
+	if len(reports) != 1 || reports[0]["outcome"] != "failed" || reports[0]["error"] != failure {
+		t.Fatalf("reports = %#v, want one failed report carrying the diagnostic", reports)
+	}
+	if len(marks) != 0 {
+		t.Fatalf("pr-fix queue marks = %#v, want none; a coordinator failure never parks the queue", marks)
+	}
+
+	question := "coordinator needs a decision: which payment provider should the run use?"
+	if err := client.Report(context.Background(), id, source.Lifecycle{State: source.StateNeedsHuman, Result: source.ResultBlocked, Error: question}); err != nil {
+		t.Fatal(err)
+	}
+	if len(reports) != 2 || reports[1]["outcome"] != "blocked" || reports[1]["error"] != question {
+		t.Fatalf("reports = %#v, want the blocked report carrying the question", reports)
+	}
+	if len(marks) != 1 || marks[0]["status"] != "BLOCKED" || marks[0]["repo"] != "acme/widgets" || marks[0]["pr"] != float64(77) || marks[0]["note"] != question {
+		t.Fatalf("pr-fix queue marks = %#v, want the BLOCKED mark for the human decision", marks)
+	}
+}
+
 func TestHTTPClientClassifiesOnlyInvalidOutcomeBadRequestAsUnsupported(t *testing.T) {
 	for _, tt := range []struct {
 		name        string

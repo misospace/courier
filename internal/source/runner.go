@@ -539,13 +539,13 @@ func (r *Runner) Poll(ctx context.Context) error {
 }
 
 // observeDedupe logs one absorbed re-offer at most once per owner posture.
-// A retained run that has reached a concluded phase logs at default
-// verbosity (Info): that is the shape of a source that keeps re-offering
-// work a prior run already concluded. A re-offer absorbed by a run still
-// in flight logs at V(1) so normal claim re-offers stay quiet. State lives
-// in dedupeLogged and is replaced each poll, so an identity that stops
-// being offered forgets its posture, and each change of run, phase, or PR
-// — or the identity's return after a gap — logs one new line.
+// A retained run that has reached a concluded phase, or one in Verifying, logs
+// at default verbosity (Info): both are the shape of a source that keeps
+// re-offering work a prior run has finished executing. A re-offer absorbed by
+// a run still in flight logs at V(1) so normal claim re-offers stay quiet.
+// State lives in dedupeLogged and is replaced each poll, so an identity that
+// stops being offered forgets its posture, and each change of run, phase, or
+// PR — or the identity's return after a gap — logs one new line.
 func (r *Runner) observeDedupe(ctx context.Context, key, itemID string, owner dedupeOwner, dedupeSeen map[string]dedupeOwner) {
 	if seen, ok := dedupeSeen[key]; ok && seen == owner {
 		return
@@ -555,9 +555,14 @@ func (r *Runner) observeDedupe(ctx context.Context, key, itemID string, owner de
 		return
 	}
 	dedupeSeen[key] = owner
-	unsettled := phaseUnsettled(courierv1alpha1.Phase(owner.phase))
+	phase := courierv1alpha1.Phase(owner.phase)
+	// A Verifying run published and its coordinator exited: it holds no live
+	// workspace, so a re-offer against it is surfaced like a concluded owner,
+	// not buried as quiet in-flight claim traffic (#1017).
+	verifying := phase == courierv1alpha1.PhaseVerifying
+	unsettled := phaseUnsettled(phase)
 	logger := log.FromContext(ctx)
-	if unsettled {
+	if unsettled && !verifying {
 		logger = logger.V(1)
 	}
 	fields := []any{
@@ -568,9 +573,12 @@ func (r *Runner) observeDedupe(ctx context.Context, key, itemID string, owner de
 	if owner.pr != "" {
 		fields = append(fields, "pullRequest", owner.pr)
 	}
-	// The operator action is the remedy for the concluded-run shape, so it
-	// rides only on the default-verbosity line, not the in-flight one.
-	if !unsettled {
+	// The operator action names the remedy for the two default-verbosity
+	// shapes; it never rides the quiet in-flight line.
+	switch {
+	case verifying:
+		fields = append(fields, "operatorAction", "the retained run published and is reconciling the pull request with the world, not holding a workspace; a new generation the source issues reaches a fresh worker, and this run settles and reports once its observation settles — do not requeue or reset the acknowledged generation itself. The recovery for new actionable feedback is a fresh generation, whether a new source offer or an operator requeue")
+	case !unsettled:
 		fields = append(fields, "operatorAction", "an operator retry request on the retained run requeues the work; settling or closing the source item ends the repeats")
 	}
 	logger.Info("work item was offered again while a retained run still owns it", fields...)

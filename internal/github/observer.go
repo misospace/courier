@@ -25,6 +25,15 @@ type Observer struct {
 	// When nil (legacy wiring), reads use the client's base URL unchanged, so
 	// default GitHub.com deployments stay behaviorally unchanged.
 	Registrations *forge.Registry
+	// TrustedReviewers optionally carries the deployment's opt-in,
+	// repository-scoped trusted reviewer policy for no-change review
+	// settlement (#1117): forge logins whose current-head approvals may
+	// settle a declared no-change attempt for exactly the repositories they
+	// are listed under. Nil keeps the human-only default. The policy is
+	// consulted only while classifying a review reading, from the
+	// forge-reported review and pull request identities — never from review
+	// or comment text.
+	TrustedReviewers *controller.TrustedReviewerPolicy
 }
 
 var _ controller.WorldObserver = Observer{}
@@ -285,12 +294,16 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 // The reading draws on the review listing, the conversation comments, and the
 // inline review comments, so newly actionable feedback that carries no review
 // decision (a fresh inline or conversation comment) is seen and cannot be
-// suppressed as resolved. Every listing must be complete and the head current
-// to decide: a listing that hit its page cap, or a pull request head that no
-// longer equals the observed head, is an error, so the caller fails closed
-// rather than certifying stale or partial evidence. Any other error — invalid
-// input, an unsupported capability, or a failed read — likewise means the
-// evidence is incomplete.
+// suppressed as resolved. Classification applies the deployment's opt-in
+// trusted reviewer policy (#1117) to the forge-reported review and pull
+// request identities: a listed reviewer's head-correlated approval may settle
+// where a human-association approval would, but an approval by the pull
+// request's own author never settles through the policy. Every listing must be complete and the head
+// current to decide: a listing that hit its page cap, or a pull request head
+// that no longer equals the observed head, is an error, so the caller fails
+// closed rather than certifying stale or partial evidence. Any other error —
+// invalid input, an unsupported capability, or a failed read — likewise means
+// the evidence is incomplete.
 func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string) (controller.PRFeedbackEvidence, error) {
 	if strings.TrimSpace(repo) == "" {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty repository")
@@ -336,7 +349,10 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	if current == "" || !strings.EqualFold(current, headSHA) {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: pull request %s#%d head moved from %s; the review reading is not current", repo, number, headSHA)
 	}
-	verdict, evidence := controller.ClassifyPRFeedback(reviews, issueComments, reviewComments, headSHA)
+	verdict, evidence := controller.ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, controller.PRFeedbackTrust{
+		Policy: o.TrustedReviewers,
+		Author: pull.Author,
+	})
 	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
 }
 

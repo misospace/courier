@@ -136,7 +136,10 @@ const (
 	ResultStarted Result = "started"
 	// ResultReady marks work that reached source review state.
 	ResultReady Result = "ready"
-	// ResultBlocked marks work requiring human intervention.
+	// ResultBlocked marks work requiring human intervention: a decision the
+	// coordinator could not resolve on its own. An operational failure — an
+	// executor crash, a model transport failure, a no-progress exhaustion —
+	// never settles as blocked; it settles as ResultFailed.
 	ResultBlocked Result = "blocked"
 	// ResultCapacityExhausted explicitly returns an issued attempt due to exhausted execution capacity.
 	ResultCapacityExhausted Result = "capacity-exhausted"
@@ -147,15 +150,19 @@ const (
 	ResultBlockedExternal Result = "blocked-external"
 	// ResultFailed marks work that failed execution. Sources own the policy for
 	// handling it; some may issue a fresh attempt while others only record it.
+	// A coordinator failure is exactly this case: an ending that produced no
+	// decision, which the source's own attempt policy governs instead of a
+	// human-decision block.
 	ResultFailed Result = "failed"
 	// ResultHandedOff means the PR was published but external verification did not pass; the source must not treat it as ready or blocked, and its independent PR-repair mechanism takes over using the carried PR identity.
 	ResultHandedOff Result = "handed-off"
 	// ResultAlreadyAddressed marks a fix-pr attempt whose declared no-change was
 	// verified against authoritative forge review state: a complete reading of
 	// the still-current head — reviews plus conversation and inline comments —
-	// carries a human-approved review decision submitted against that head, with
-	// no outstanding changes-requested decision and no newer human review or
-	// comment, so the queued feedback is accepted resolved without a push
+	// carries a review approval the forge attributes to a human reviewer or to
+	// the deployment's trusted reviewer policy (#1117), submitted against that
+	// head, with no outstanding changes-requested decision and no newer review
+	// or comment, so the queued feedback is accepted resolved without a push
 	// (#1025). Absence of a change request, a change request retired only by a
 	// new commit, or an approval pinned to another commit never settles. It
 	// settles the work item through the source's already-addressed path with
@@ -239,6 +246,23 @@ type Lifecycle struct {
 	// transfer (#930): where the unresolved design question was routed and
 	// what the run handed over. Nil for every other result.
 	Escalation *EscalationReport
+	// RebaseRefusal carries the bounded structured non-mechanical-conflict
+	// refusal (#1077) a blocked lifecycle report may carry: the typed
+	// conflict evidence the mechanical rebase engine stopped on. Adapters
+	// bound and serialize it to their source's wire shape; nil for every
+	// result except a rebase semantic-conflict blocked report.
+	RebaseRefusal *RebaseRefusal
+}
+
+// RebaseRefusal is the source-neutral bounded structured non-mechanical-conflict
+// refusal (#1077) a blocked lifecycle report may carry. Adapters bound and
+// serialize it to their source's wire shape; empty/nil for every other report.
+type RebaseRefusal struct {
+	Kind               string
+	ConflictingFiles   []string
+	Explanation        string
+	BaseRef            string
+	ExpectedRemoteHead string
 }
 
 // CloseCriterion grounds one acceptance criterion in a repository file for a
@@ -626,6 +650,24 @@ type ExecutionObserver interface {
 // failures. Adapters must never degrade to weaker auth or imitate the
 // report through another endpoint.
 var ErrUnsupportedExecutionObservations = errors.New("source: execution observations are unsupported")
+
+// ObservationRetryAfter carries a source's authoritative retry guidance (a
+// parsed Retry-After hint) for a failed execution-observation report. A source
+// that receives a Retry-After hint on a retryable observations failure — a rate
+// limit (429) or an unavailable upstream (503), say — wraps the failure in this
+// type so the controller can honor the server's cooldown instead of guessing
+// one. It is retryable guidance, never proof the endpoint is unsupported: an
+// authentication failure or a payload rejection is classified elsewhere. The
+// wrapped error stays matchable with errors.Is/errors.As, so callers keep
+// seeing the underlying classification; RetryAfter is always positive, because
+// a source with no usable hint returns the bare failure rather than this type.
+type ObservationRetryAfter struct {
+	Err        error
+	RetryAfter time.Duration
+}
+
+func (e *ObservationRetryAfter) Error() string { return e.Err.Error() }
+func (e *ObservationRetryAfter) Unwrap() error { return e.Err }
 
 // WorkIdentifier optionally maps a work item ID to the identity that decides
 // whether two items are the same work. An opaque ID can carry incidental

@@ -14,6 +14,8 @@ var (
 	GroupVersion = schema.GroupVersion{Group: "courier.misospace.dev", Version: "v1alpha1"}
 
 	// SchemeBuilder is used to add go types to the GroupVersionKind scheme.
+	//
+	//lint:ignore SA1019 controller-runtime's generated registration helper has no drop-in replacement.
 	SchemeBuilder = &scheme.Builder{GroupVersion: GroupVersion}
 
 	// AddToScheme adds the types in this group-version to the given scheme.

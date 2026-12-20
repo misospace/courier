@@ -61,7 +61,7 @@ func TestRebasePhaseAndReportClassification(t *testing.T) {
 	if got := phaseForExit(courierv1alpha1.ModeRebase, 0, ""); got != courierv1alpha1.PhaseVerifying {
 		t.Fatalf("published phase = %q, want Verifying", got)
 	}
-	state := stateForTerminalPhase(courierv1alpha1.PhaseFailed, courierv1alpha1.ModeRebase, terminalLifecycleIntent{})
+	state := stateForTerminalPhase(courierv1alpha1.PhaseFailed)
 	if state != "in-progress" {
 		t.Fatalf("failed rebase state = %q, want in-progress (retryable by source)", state)
 	}

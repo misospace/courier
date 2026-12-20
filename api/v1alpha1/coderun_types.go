@@ -550,6 +550,74 @@ type WorkspaceSafetyEvidence struct {
 	RemoteHead string `json:"remoteHead,omitempty"`
 }
 
+// NoticeDeliveryState is the bounded delivery state of a human-attention
+// notice — a needs-decision question or an external-blocker explanation —
+// recorded apart from the run's work outcome: a notice that never arrived does
+// not make correct work fail, and a delivered notice never makes work succeed
+// (#942).
+// +kubebuilder:validation:Enum=not_attempted;posted;failed;unknown
+type NoticeDeliveryState string
+
+const (
+	// NoticeDeliveryNotAttempted: nothing was submitted — the run was stale or
+	// cancelled, no target resolved, or the forge write was refused before
+	// submission (capability unavailable). Pre-submit refusals land here.
+	NoticeDeliveryNotAttempted NoticeDeliveryState = "not_attempted"
+	// NoticeDeliveryPosted: a forge response confirmed the comment, or an
+	// authoritative re-read found the notice already present for this identity.
+	NoticeDeliveryPosted NoticeDeliveryState = "posted"
+	// NoticeDeliveryFailed: the forge was reached and definitively refused the
+	// write (a non-availability answer), so no notice exists for this identity.
+	NoticeDeliveryFailed NoticeDeliveryState = "failed"
+	// NoticeDeliveryUnknown: the write may or may not have landed — a lost
+	// response, a transient forge failure, or a reconciliation read that could
+	// not rule out an earlier write, in which case the notice is withheld.
+	// Never proof of failure, so no blind retry.
+	NoticeDeliveryUnknown NoticeDeliveryState = "unknown"
+)
+
+// NoticeDelivery is the durable, bounded receipt of one human-attention
+// notice's delivery to the run's issue or pull request, carried separately
+// from the terminal work outcome (#942). It records only a machine-readable
+// state and identifiers: no question, blocker text, or forge error is retained,
+// so a receipt can never leak a token or unbounded model-authored text.
+type NoticeDelivery struct {
+	// State is the bounded delivery state.
+	State NoticeDeliveryState `json:"state"`
+	// NoticeID is the deterministic identity scoped to run, incarnation,
+	// outcome, and intended target, so reconciliation recognizes the same notice
+	// and never duplicates it.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	NoticeID string `json:"noticeID,omitempty"`
+	// CommentID is the forge-assigned comment identity, recorded only when a
+	// write response or an authoritative re-read observed it.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	CommentID string `json:"commentID,omitempty"`
+}
+
+// RebaseRefusalEvidence is the bounded, structured non-mechanical-conflict
+// refusal the mechanical rebase executor reports when a semantic conflict
+// stops an attempt (#1077). It is evidence for the source's episode transfer,
+// never an identity input, and never fabricated from prose.
+type RebaseRefusalEvidence struct {
+	// +kubebuilder:validation:MaxLength=64
+	Kind string `json:"kind"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=20
+	ConflictingFiles []string `json:"conflictingFiles,omitempty"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=1000
+	Explanation string `json:"explanation,omitempty"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=200
+	BaseRef string `json:"baseRef,omitempty"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=100
+	ExpectedRemoteHead string `json:"expectedRemoteHead,omitempty"`
+}
+
 // TerminalDiagnostic is the durable, bounded, redacted record of how a run's
 // coordinator ended. The operator captures it before pod cleanup so the cause
 // survives pod deletion and controller restart. It is best-effort: absent when
@@ -584,6 +652,15 @@ type TerminalDiagnostic struct {
 	// missing, malformed, or out of bounds; the operator never invents one.
 	// +optional
 	ProviderResetAt *metav1.Time `json:"providerResetAt,omitempty"`
+	// Notice reports delivery of the human-attention notice for a
+	// needs-decision or external-blocker ending, kept separate from the work
+	// outcome so the operator read model distinguishes a terminal needs-human
+	// from confirmed or missing notice delivery (#942). Absent when the ending
+	// asked for no notice or the handoff carried no delivery receipt.
+	// +optional
+	Notice *NoticeDelivery `json:"notice,omitempty"`
+	// +optional
+	RebaseRefusal *RebaseRefusalEvidence `json:"rebaseRefusal,omitempty"`
 }
 
 // TerminalContainerDiagnostic is the bounded pod/container identity retained
@@ -939,6 +1016,24 @@ type Escalation struct {
 	At metav1.Time `json:"at"`
 }
 
+// ReviewerFollowUpRecord is the durable record of the one bounded reviewer
+// follow-up a declared no-change fix-pr run posted after the forge reading
+// showed a reviewer's questions answered without a push (#1118). It is the
+// run's wait marker: one record per run, written before the follow-up notice
+// posts, so a status-patch failure or controller restart never posts a second
+// notice; a post lost after the record ends in the bound's park, not a replay.
+type ReviewerFollowUpRecord struct {
+	// At is when the follow-up wait was recorded: the record lands first and
+	// the notice posts with it. It bounds the wait: the run parks for an
+	// operator once the follow-up bound passes without a reviewer answer.
+	At metav1.Time `json:"at"`
+	// HeadSHA is the pull request head the follow-up was posted against. The
+	// wait re-reads the forge review state as fresh evidence on every wake;
+	// this records the head the single notice was published against.
+	// +optional
+	HeadSHA string `json:"headSHA,omitempty"`
+}
+
 // ActiveOperation is one concurrently dispatched tool/subagent operation in
 // the run's active-operation set. It is dispatch evidence for liveness
 // suppression — not liveness itself, not a checkpoint — and only a heartbeat
@@ -1241,6 +1336,18 @@ type CoderRunStatus struct {
 	// change was pushed rather than claim a fix was pushed.
 	// +optional
 	DeclaredNoChange bool `json:"declaredNoChange,omitempty"`
+
+	// ReviewerFollowUp records the one bounded reviewer follow-up a declared
+	// no-change fix-pr run posted after the forge reading showed a reviewer's
+	// questions answered by the run's own author without a push (#1118). The
+	// follow-up posts exactly once: the record is written before the post, so
+	// no restart or failed patch posts it twice. The record's time bounds the
+	// wait: each wake re-reads the forge review state as fresh evidence under
+	// the same settlement gate, and a reviewer that never answers parks the
+	// run for an operator once the bound passes. Nil means no follow-up was
+	// started.
+	// +optional
+	ReviewerFollowUp *ReviewerFollowUpRecord `json:"reviewerFollowUp,omitempty"`
 
 	// NoChange is the durable, incarnation-fenced record of a resolve-issue
 	// run's grounded no-change conclusion (#720): the ask was declared

@@ -200,7 +200,7 @@ func rebaseConflictingFixPRBranch(ctx context.Context, report reporter, cfg conf
 		}
 		report.eventVerbose(courierlog.EventRebasePreflight, courierlog.StatusNeedsHuman, preflightEventPayload(result))
 		terminated := fmt.Sprintf("pull request #%d of %q conflicts with base %q and the replay declined it as non-mechanical: %s; the remote branch was left untouched, so the run needs a human", cfg.Ref, cfg.Repo, cfg.Base, reason)
-		report.terminate(termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: terminated, Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision})
+		report.terminate(termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: terminated, Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision, RebaseRefusal: rebaseRefusalEvidence(result, report.red)})
 		return exitNeedsHuman, true
 	case rebase.OutcomeRemoteHeadMoved:
 		// A writer moved the branch between this run's read and its leased
