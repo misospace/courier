@@ -328,6 +328,56 @@ func TestStaleEscalationRecordIsDroppedByReplacementEnding(t *testing.T) {
 	}
 }
 
+// TestInfraCeilingDropsTheLostCoordinatorEscalation pins the lifecycle fence
+// (#930 review): a coordinator can persist its pre-exit escalation record and
+// disappear before its exit is observed, and the record survives the relaunch.
+// When the replacement reaches the restart ceiling with a trusted
+// infrastructure failure, the ceiling ending is not an escalation: the lost
+// coordinator's record must be dropped, never published as a lane transfer
+// over the human handoff.
+func TestInfraCeilingDropsTheLostCoordinatorEscalation(t *testing.T) {
+	stale := &courierv1alpha1.Escalation{
+		Target:            "design-review-lane",
+		Brief:             courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+		CoordinatorPodUID: "stale-pod-uid",
+		At:                metav1.NewTime(time.Date(2026, 10, 26, 11, 0, 0, 0, time.UTC)),
+	}
+	// The replacement ends with a trusted infrastructure failure: the handoff
+	// carries the kind and no record, and the lost coordinator's record sits
+	// on the status. The run is already at the restart ceiling.
+	run, reconciler, src := escalationFixtureWith(t, nil, courierv1alpha1.NativeResultInfrastructureFailed, stale)
+	ctx := context.Background()
+	var tracked courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(ctx, admissionKey(run.Name), &tracked); err != nil {
+		t.Fatal(err)
+	}
+	tracked.Status.Restarts = 3
+	if err := reconciler.Client.Update(ctx, &tracked); err != nil {
+		t.Fatal(err)
+	}
+	reconciler.MaxRestarts = 3
+
+	if _, err := reconciler.Reconcile(ctx, admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(ctx, admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if stored.Status.Escalation != nil {
+		t.Fatalf("status.escalation = %#v, want the lost coordinator's record dropped", stored.Status.Escalation)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result != source.ResultBlocked {
+		t.Fatalf("reports = %#v, want the human handoff's blocked report", src.reports)
+	}
+	if src.reports[0].Escalation != nil {
+		t.Fatalf("report escalation = %#v, want none: the ceiling is not an escalation", src.reports[0].Escalation)
+	}
+}
+
 // TestInvalidEscalationRecordIsDroppedWhole proves the record is trusted
 // whole: an over-bound or malformed escalation never reaches the durable
 // status and never reaches the source, and the run still parks as an
