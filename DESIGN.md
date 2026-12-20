@@ -585,9 +585,12 @@ on the run branch; the declaration never substitutes for that check (#169):
   text: every field passes through the run's trusted redactor before it
   travels in the terminal handoff, persists on `status.escalation`, or is
   reported to the source, and the target is operator configuration, never
-  model text. A record is believed only when its target is the lane's
-  granted one: a handoff or pre-exit record naming any other target is
-  dropped whole, never persisted, and never forwarded to the source. The lane's
+  model text. A record is believed only when its target is the granted one —
+  the target the lane fixed into the observed coordinator pod's environment
+  at launch, so a later lane edit applies only to runs launched after it and
+  never turns an active run's granted escalation into a human park. A handoff
+  or pre-exit record naming any other target is dropped whole, never
+  persisted, and never forwarded to the source. The lane's
   configuration grants the escalation, so a lane that names no escalation
   target never offers the outcome, and an escalated declaration on such a lane
   parks exactly as a `needs_decision` declaration parks. The executor exits

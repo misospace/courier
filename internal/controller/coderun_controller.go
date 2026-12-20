@@ -1677,7 +1677,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		if run.Status.Escalation != nil && run.Status.Escalation.CoordinatorPodUID != string(pod.UID) {
 			staleEscalation := run.DeepCopy()
 			run.Status.Escalation = nil
-			if err := r.patchStatus(ctx, staleEscalation, run); err != nil {
+			if err := r.patchStatusFenced(ctx, staleEscalation, run); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -1755,10 +1755,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 			trustedKind = trusted.Kind
 		}
 		if escalatedEnding(terminationOutcome, trustedKind) {
-			grantedTarget, err := r.grantedEscalationTarget(ctx, run)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
+			grantedTarget := escalationTargetFromPod(pod)
 			if message, valid := parseCoordinatorTermination(pod); valid {
 				if record := grantedEscalation(message.Escalation, grantedTarget); record != nil {
 					record.CoordinatorPodUID = string(pod.UID)
@@ -1788,7 +1785,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		if intent.escalation == nil && run.Status.Escalation != nil {
 			staleEscalation := run.DeepCopy()
 			run.Status.Escalation = nil
-			if err := r.patchStatus(ctx, staleEscalation, run); err != nil {
+			if err := r.patchStatusFenced(ctx, staleEscalation, run); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -3539,20 +3536,33 @@ func grantedEscalation(in *courierv1alpha1.Escalation, grantedTarget string) *co
 	return record
 }
 
-// grantedEscalationTarget resolves the escalation target the run's lane
-// grants the observed coordinator (#930). The target is operator
-// configuration: a lane that grants nothing, or one that no longer exists,
-// grants no transfer. Any other read failure is returned so the caller
-// retries rather than settling without the lane's grant.
-func (r *CoderRunReconciler) grantedEscalationTarget(ctx context.Context, run *courierv1alpha1.CoderRun) (string, error) {
-	var lane courierv1alpha1.LaneProfile
-	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: run.Namespace, Name: run.Spec.Lane}, &lane); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", nil
-		}
-		return "", err
+// escalationTargetFromPod returns the escalation target the observed
+// coordinator incarnation was launched with (#930): the lane's declaration is
+// fixed in the pod's own environment at launch, so a lane edit affects only
+// runs launched after it and never turns an active run's granted escalation
+// into a human park. The pod spec carries the kubelet-escaped value ("$$" for
+// each dollar); the launch-time policy is recovered by the inverse.
+func escalationTargetFromPod(pod *corev1.Pod) string {
+	if pod == nil {
+		return ""
 	}
-	return executor.EscalationTarget(lane.Spec.Escalation), nil
+	for _, container := range pod.Spec.Containers {
+		if container.Name != coordinatorContainerName {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name != executor.EnvEscalationPolicy {
+				continue
+			}
+			decoded := strings.ReplaceAll(env.Value, "$$", "$")
+			var policy courierv1alpha1.EscalationPolicy
+			if err := json.Unmarshal([]byte(decoded), &policy); err != nil {
+				return ""
+			}
+			return executor.EscalationTarget(&policy)
+		}
+	}
+	return ""
 }
 
 // boundedEscalation validates an escalation record carried by a termination

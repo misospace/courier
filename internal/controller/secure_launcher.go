@@ -1647,6 +1647,7 @@ func workerEnvValue(pod *corev1.Pod, name string) string {
 // coderun_controller.go's package with a narrow writer interface.
 type statusPatcher interface {
 	patchStatus(ctx context.Context, before, after *courier.CoderRun) error
+	patchStatusFenced(ctx context.Context, before, after *courier.CoderRun) error
 	transitionTerminal(ctx context.Context, run *courier.CoderRun, phase courier.Phase, pr string, intent terminalLifecycleIntent, telemetry *courier.RunTelemetry) (ctrl.Result, error)
 	emitPhaseTransition(run *courier.CoderRun, phase courier.Phase, detail map[string]any)
 }
@@ -1664,7 +1665,7 @@ func (s *SecureControl) transitionNeedsHuman(ctx context.Context, run *courier.C
 	if run.Status.Escalation != nil {
 		stale := run.DeepCopy()
 		run.Status.Escalation = nil
-		if err := patcher.patchStatus(ctx, stale, run); err != nil {
+		if err := patcher.patchStatusFenced(ctx, stale, run); err != nil {
 			return ctrl.Result{}, err
 		}
 	}

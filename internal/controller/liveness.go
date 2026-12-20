@@ -643,7 +643,7 @@ func (r *CoderRunReconciler) relaunchAfterInfraLoss(ctx context.Context, run *co
 		if run.Status.Escalation != nil {
 			stale := run.DeepCopy()
 			run.Status.Escalation = nil
-			if err := r.patchStatus(ctx, stale, run); err != nil {
+			if err := r.patchStatusFenced(ctx, stale, run); err != nil {
 				return ctrl.Result{}, err
 			}
 		}

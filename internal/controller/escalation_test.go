@@ -575,17 +575,17 @@ func TestOperatorRecordReplacesAStaleFullBrief(t *testing.T) {
 	}
 }
 
-// fencedPatchRecorder records fenced status writes and applies them.
+// fencedPatchRecorder records every fenced status write and applies them.
 type fencedPatchRecorder struct {
 	fakeStatusWriter
-	fenced map[string][]byte
+	fenced map[string][][]byte
 }
 
 func (w *fencedPatchRecorder) PatchStatusFenced(ctx context.Context, name types.NamespacedName, patch []byte, uid string) error {
 	if w.fenced == nil {
-		w.fenced = map[string][]byte{}
+		w.fenced = map[string][][]byte{}
 	}
-	w.fenced[uid] = append([]byte(nil), patch...)
+	w.fenced[uid] = append(w.fenced[uid], append([]byte(nil), patch...))
 	return w.fakeStatusWriter.PatchStatusFenced(ctx, name, patch, uid)
 }
 
@@ -605,12 +605,83 @@ func TestSettlementWriteIsFencedToTheObservedIncarnation(t *testing.T) {
 	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	patch, ok := recorder.fenced[string(run.UID)]
-	if !ok {
+	patches := recorder.fenced[string(run.UID)]
+	if len(patches) == 0 {
 		t.Fatalf("fenced writes = %#v, want the settlement write fenced to the observed run %q", recorder.fenced, run.UID)
 	}
-	if !strings.Contains(string(patch), "design-review-lane") {
-		t.Fatalf("fenced settlement patch = %s, want the escalation record", patch)
+	recorded := false
+	for _, patch := range patches {
+		if strings.Contains(string(patch), "design-review-lane") {
+			recorded = true
+		}
+	}
+	if !recorded {
+		t.Fatalf("fenced settlement patches = %#v, want the escalation record", patches)
+	}
+}
+
+// TestEscalationCleanupWritesAreFenced pins the cleanup half of the write
+// fence (#930 review): stale-record cleanup before the terminal write is
+// itself conditional on the observed run incarnation, so a delayed cleanup
+// from an old incarnation can never erase a replacement run's pre-exit
+// escalation record.
+func TestEscalationCleanupWritesAreFenced(t *testing.T) {
+	stale := &courierv1alpha1.Escalation{
+		Target:            escalationGrantTarget,
+		Brief:             courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+		CoordinatorPodUID: "stale-pod-uid",
+		At:                metav1.NewTime(time.Date(2026, 10, 26, 11, 0, 0, 0, time.UTC)),
+	}
+	run, reconciler, _ := escalationFixtureWith(t, nil, courierv1alpha1.NativeResultKind(""), stale)
+	recorder := &fencedPatchRecorder{fakeStatusWriter: fakeStatusWriter{client: reconciler.Client}}
+	reconciler.StatusWriter = recorder
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	cleared := false
+	for _, patch := range recorder.fenced[string(run.UID)] {
+		if strings.Contains(string(patch), `"escalation":null`) {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("fenced writes = %#v, want the stale-record clear fenced to the observed run", recorder.fenced)
+	}
+}
+
+// TestLaneEditDoesNotRevokeAnActiveRunsEscalation pins the launch-time
+// grant (#930 review): the coordinator declares against the target fixed in
+// its pod environment at launch, so an operator editing the lane's target
+// while the run is active must not turn the run's granted escalation into an
+// ordinary human park — the pod's own launch-time grant is the authority.
+func TestLaneEditDoesNotRevokeAnActiveRunsEscalation(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: escalationGrantTarget,
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	run, reconciler, src := escalationFixtureWith(t, record, courierv1alpha1.NativeResultEscalated, nil)
+	ctx := context.Background()
+	var lane courierv1alpha1.LaneProfile
+	laneKey := client.ObjectKey{Namespace: admissionNamespace, Name: "pool-a"}
+	if err := reconciler.Client.Get(ctx, laneKey, &lane); err != nil {
+		t.Fatal(err)
+	}
+	lane.Spec.Escalation = &courierv1alpha1.EscalationPolicy{Target: "changed-target"}
+	if err := reconciler.Client.Update(ctx, &lane); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(ctx, admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Escalation == nil || stored.Status.Escalation.Target != escalationGrantTarget {
+		t.Fatalf("status.escalation = %#v, want the launch-time grant %q kept", stored.Status.Escalation, escalationGrantTarget)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result != source.ResultEscalated || src.reports[0].Escalation == nil {
+		t.Fatalf("reports = %#v, want the escalated report sent to the launch-time grant", src.reports)
 	}
 }
 
