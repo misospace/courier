@@ -89,8 +89,13 @@ func TestRunDetailPageAndBackendRequest(t *testing.T) {
 			t.Errorf("page missing %q", want)
 		}
 	}
-	if strings.Contains(page, "<script") || strings.Contains(page, "Run not found") {
-		t.Fatalf("page has script or not-found state: %s", page)
+	// The console ships exactly two same-origin theme scripts on every page;
+	// an inline script, an extra tag, or the not-found state is a regression.
+	if strings.Contains(page, "Run not found") ||
+		strings.Count(page, "<script") != 2 ||
+		!strings.Contains(page, `<script src="/static/vendor/misospace-ui/design/theme.js"></script>`) ||
+		!strings.Contains(page, `<script src="/static/theme-controls.js"></script>`) {
+		t.Fatalf("page has unexpected script or not-found state: %s", page)
 	}
 	if capture.method != http.MethodGet || capture.path != "/v1/runs/run-one" || capture.auth != "Bearer "+token {
 		t.Fatalf("backend request = %s %s %q", capture.method, capture.path, capture.auth)

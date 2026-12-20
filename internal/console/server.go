@@ -201,7 +201,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /source", sourceoffer.Serve)
-	mux.HandleFunc("GET /static/{path}", s.handleStatic)
+	mux.HandleFunc("GET /static/{path...}", s.handleStatic)
 	mux.HandleFunc("GET /login", s.handleLogin)
 	mux.HandleFunc("POST /login", s.handleLoginSubmit)
 	mux.HandleFunc("POST /logout", s.handleLogout)
@@ -247,16 +247,30 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, "ok")
 }
 
-// handleStatic serves the single allowlisted stylesheet. The pattern already
-// pins a single path segment; the explicit check keeps a nested or empty
-// name from reaching the filesystem.
+// staticAssets is the explicit allowlist of embed paths served under
+// /static/. The nested vendor layout means the route pattern no longer pins
+// one segment, so this set is the pin: nothing else under static/ — the
+// vendor PIN.json, manifest.json, and LICENSE included — is reachable over
+// HTTP. Keys are request paths relative to /static/ and values are embed
+// paths; adding a file means adding an entry here.
+var staticAssets = map[string]string{
+	"main.css":                                  "static/main.css",
+	"theme-controls.js":                         "static/theme-controls.js",
+	"vendor/misospace-ui/design/tokens.css":     "static/vendor/misospace-ui/design/tokens.css",
+	"vendor/misospace-ui/design/primitives.css": "static/vendor/misospace-ui/design/primitives.css",
+	"vendor/misospace-ui/design/theme.js":       "static/vendor/misospace-ui/design/theme.js",
+}
+
+// handleStatic serves only allowlisted static assets. A name outside the
+// set — including any nested or empty path — is a 404 and never reaches the
+// filesystem.
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("path")
-	if name == "" || strings.ContainsRune(name, '/') {
+	embedPath, ok := staticAssets[r.PathValue("path")]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	http.ServeFileFS(w, r, content, "static/"+name)
+	http.ServeFileFS(w, r, content, embedPath)
 }
 
 // handleOverview renders the namespace overview over the read API's

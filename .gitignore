@@ -6,6 +6,7 @@ cover.out
 
 # Go
 vendor/
+!internal/console/static/vendor/
 
 # Python bytecode from the hack/ tooling
 __pycache__/

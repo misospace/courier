@@ -601,8 +601,9 @@ The run explorer links an ad-hoc run's row, source `adhoc`, to its
 contribution status page, pinned to the namespace the row names. The console's
 other boundaries still hold: it uses the standard library and the shared
 standard-library-only `internal/sourceoffer` helper, never talks to Kubernetes,
-renders no client-side
-JavaScript, and reads tokens only from mounted files.
+and reads tokens only from mounted files. Its only client-side scripts are the
+vendored shared theme controller and a small switch that calls it; see
+[Misospace design system](./misospace-ui.md).
 
 ## Headless Courier is preserved
 
@@ -612,8 +613,18 @@ Deployment, no console Service, no secret mounts, no new flags. Headless
 deployments — operators driving Courier through `kubectl` and forge reviews —
 change nothing.
 
+## Theme
+
+The console adopts the shared Misospace design system. It loads the vendored
+tokens, primitives, and theme controller as same-origin files, and the nav
+offers Light, Dark, and System choices. The shared controller is the only
+theme preference writer; the preference persists in the browser and survives
+sign-out, because it is not auth state. See
+[Misospace design system](./misospace-ui.md) for the pin, the update and
+verify commands, and the served-file allowlist.
+
 ## Non-goals
 
 The console does not include, yet: mutating controls beyond the contribution
-form, any JavaScript, or an Ingress. The console reads the read API but changes
-nothing; other features grow alongside it.
+form, a frontend framework, or an Ingress. The console reads the read API but
+changes nothing; other features grow alongside it.
