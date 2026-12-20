@@ -1189,9 +1189,11 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if count := strings.Count(terminalAuditKeepDoc, "--terminal-audit-keep"); count != 1 {
 		t.Fatalf("two-token --terminal-audit-keep produced %d mentions, want exactly 1:\n%s", count, terminalAuditKeepDoc)
 	}
-	// A numeric value renders as a quoted YAML scalar, unlike the bare duration values above.
-	if count := strings.Count(terminalAuditKeepDoc, "\"5\""); count != 1 {
-		t.Fatalf("two-token --terminal-audit-keep value produced %d mentions, want exactly 1:\n%s", count, terminalAuditKeepDoc)
+	// A numeric value renders as a quoted YAML scalar, unlike the bare
+	// duration values above, so pin the token adjacent to the flag instead
+	// of counting the literal anywhere in the document.
+	if !nextArgTokenIs(terminalAuditKeepDoc, "--terminal-audit-keep", "5") {
+		t.Fatalf("two-token --terminal-audit-keep value token 5 does not follow the flag:\n%s", terminalAuditKeepDoc)
 	}
 
 	// leader-election-id: same rule for the ownership value.
@@ -1246,8 +1248,9 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if !strings.Contains(cron, "/custom/schedules.yaml") {
 		t.Fatal("two-token --cron-schedules-file arg missing from output")
 	}
-	if count := strings.Count(cron, "--cron-schedules-file"); count != 1 {
-		t.Fatalf("two-token --cron-schedules-file produced %d mentions, want exactly 1:\n%s", count, cron)
+	cronDoc := findDocument(t, cron, "kind: Deployment", "name: courier")
+	if count := strings.Count(cronDoc, "--cron-schedules-file"); count != 1 {
+		t.Fatalf("two-token --cron-schedules-file produced %d mentions, want exactly 1:\n%s", count, cronDoc)
 	}
 	for _, unwanted := range []string{
 		"courier-cron-schedules",
@@ -1271,8 +1274,9 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if !strings.Contains(bundles, "/custom/bundles.yaml") {
 		t.Fatal("two-token --skill-bundles-file arg missing from output")
 	}
-	if count := strings.Count(bundles, "--skill-bundles-file"); count != 1 {
-		t.Fatalf("two-token --skill-bundles-file produced %d mentions, want exactly 1:\n%s", count, bundles)
+	bundlesDoc := findDocument(t, bundles, "kind: Deployment", "name: courier")
+	if count := strings.Count(bundlesDoc, "--skill-bundles-file"); count != 1 {
+		t.Fatalf("two-token --skill-bundles-file produced %d mentions, want exactly 1:\n%s", count, bundlesDoc)
 	}
 	for _, unwanted := range []string{
 		"courier-bootstrap-skill-bundles",
@@ -1296,8 +1300,9 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if !strings.Contains(capacity, "/custom/checks.yaml") {
 		t.Fatal("two-token --external-capacity-checks-file arg missing from output")
 	}
-	if count := strings.Count(capacity, "--external-capacity-checks-file"); count != 1 {
-		t.Fatalf("two-token --external-capacity-checks-file produced %d mentions, want exactly 1:\n%s", count, capacity)
+	capacityDoc := findDocument(t, capacity, "kind: Deployment", "name: courier")
+	if count := strings.Count(capacityDoc, "--external-capacity-checks-file"); count != 1 {
+		t.Fatalf("two-token --external-capacity-checks-file produced %d mentions, want exactly 1:\n%s", count, capacityDoc)
 	}
 	for _, unwanted := range []string{
 		"courier-external-capacity-checks",
@@ -1331,6 +1336,21 @@ func findDocument(t *testing.T, output, kindLine, nameLine string) string {
 	}
 	t.Fatalf("no document with a line %q and a line %q", kindLine, nameLine)
 	return ""
+}
+
+// nextArgTokenIs reports whether an args-list line naming flag is followed
+// by a line carrying exactly token, bare or quoted as the YAML renderer
+// emits it. It pins a two-token value to its own flag instead of counting
+// the literal anywhere in the document.
+func nextArgTokenIs(doc, flag, token string) bool {
+	lines := strings.Split(doc, "\n")
+	for i := 0; i+1 < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "- "+flag {
+			next := strings.TrimSpace(lines[i+1])
+			return next == "- "+token || next == "- \""+token+"\""
+		}
+	}
+	return false
 }
 
 // missingDocuments returns every document (a block of the multi-doc helm
