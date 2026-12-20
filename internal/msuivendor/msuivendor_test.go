@@ -212,6 +212,36 @@ func TestParseManifestRejectsUnsafeKeys(t *testing.T) {
 	}
 }
 
+func TestParseManifestRejectsSRIDigestMismatch(t *testing.T) {
+	sum := sha256Hex([]byte("x"))
+	raw, err := hex.DecodeString(sum)
+	if err != nil {
+		t.Fatalf("hex decode: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		sri  string
+	}{
+		{"empty", ""},
+		{"wrong bytes", "sha256-" + base64.StdEncoding.EncodeToString([]byte("not the digest!!"))},
+		{"wrong algorithm", "sha384-" + base64.StdEncoding.EncodeToString(raw)},
+		{"digest without prefix", base64.StdEncoding.EncodeToString(raw)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := Manifest{Version: "1.0.0", Files: map[string]ManifestFile{
+				"design/tokens.css": {SHA256: sum, SRI: tc.sri, Size: 1},
+			}}
+			data, err := json.Marshal(m)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if _, err := ParseManifest(data); err == nil {
+				t.Fatalf("ParseManifest accepted sri %q against sha256 %s", tc.sri, sum)
+			}
+		})
+	}
+}
+
 func TestVerifyTreeValid(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, "1.0.0", designPayload())

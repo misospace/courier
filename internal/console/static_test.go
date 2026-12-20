@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -113,11 +114,14 @@ func TestLayoutShipsSharedThemeControllerFirst(t *testing.T) {
 				t.Fatalf("GET %s: stylesheet order tokens.css → primitives.css → main.css broken", path)
 			}
 		}
+		// The server renders the controller's default preference (system) as
+		// pressed so assistive tech sees a truthful state even before or
+		// without theme-controls.js; the script re-syncs all three on load.
 		for _, want := range []string{
 			`role="group" aria-label="Color theme"`,
-			`data-ms-theme="light"`,
-			`data-ms-theme="dark"`,
-			`data-ms-theme="system"`,
+			`<button type="button" data-ms-theme="light" aria-pressed="false">Light</button>`,
+			`<button type="button" data-ms-theme="dark" aria-pressed="false">Dark</button>`,
+			`<button type="button" data-ms-theme="system" aria-pressed="true">System</button>`,
 			`<script src="/static/theme-controls.js"></script>`,
 		} {
 			if !strings.Contains(page, want) {
@@ -128,12 +132,58 @@ func TestLayoutShipsSharedThemeControllerFirst(t *testing.T) {
 		if strings.Contains(page, "<script>") || strings.Contains(page, " onclick=") || strings.Contains(page, `style="`) {
 			t.Errorf("GET %s: page carries inline script/style material the CSP would refuse", path)
 		}
-		for _, ref := range regexp.MustCompile(`(?:src|href)="([^"]*)"`).FindAllStringSubmatch(page, -1) {
-			if v := ref[1]; strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") || strings.HasPrefix(v, "//") {
-				t.Errorf("GET %s: %q is not a same-origin reference", path, v)
+		assertPageReferences(t, path, page)
+	}
+}
+
+// assertPageReferences pins the reference posture the CSP enforces: every
+// subresource (script src, stylesheet href, img src) is same-origin, and the
+// only absolute references allowed anywhere are https anchors that carry
+// rel="noopener".
+func assertPageReferences(t *testing.T, path, page string) {
+	t.Helper()
+	tag := regexp.MustCompile(`<(a|script|link|img)\b[^>]*>`)
+	attr := regexp.MustCompile(`(?:src|href)="([^"]*)"`)
+	rel := regexp.MustCompile(`rel="([^"]*)"`)
+	for _, m := range tag.FindAllString(page, -1) {
+		isAnchor := strings.HasPrefix(m, "<a ") || m == "<a>"
+		for _, ref := range attr.FindAllStringSubmatch(m, -1) {
+			v := ref[1]
+			if !strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") && !strings.HasPrefix(v, "//") {
+				continue
+			}
+			if !isAnchor {
+				t.Errorf("GET %s: %q in %q is a cross-origin subresource", path, v, m)
+				continue
+			}
+			if !strings.HasPrefix(v, "https://") {
+				t.Errorf("GET %s: anchor href %q is not https", path, v)
+			}
+			relMatch := rel.FindStringSubmatch(m)
+			if relMatch == nil || !slices.Contains(strings.Fields(relMatch[1]), "noopener") {
+				t.Errorf("GET %s: anchor to %q lacks noopener in rel: %q", path, v, m)
 			}
 		}
 	}
+}
+
+// TestContributionDetailPageReferencesAreVetted covers the one page whose
+// projected data can carry absolute references: forge links render as
+// anchors, never as subresources, and only as vetted https URLs. This is the
+// boundary of the layout test's same-origin scan.
+func TestContributionDetailPageReferencesAreVetted(t *testing.T) {
+	secrets := newTestSecrets(t)
+	stub := &fakeContributeStatus{status: fullContributionStatus()}
+	_, base := newContributeServer(t, secrets, stub)
+	client := login(t, base, secrets.token)
+	resp, page := get(t, client, base+"/contributions/courier-3f2a")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /contributions/courier-3f2a status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(page, `<a href="https://github.com/misospace/courier/pull/42"`) {
+		t.Fatalf("fixture did not render the forge anchor:\n%s", page)
+	}
+	assertPageReferences(t, "/contributions/courier-3f2a", page)
 }
 
 // TestLayoutVendorIntegrityMatchesManifest pins that every vendored design

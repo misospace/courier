@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -130,8 +131,10 @@ type Manifest struct {
 	Files   map[string]ManifestFile `json:"files"`
 }
 
-// ParseManifest decodes a manifest.json payload and rejects any key that is
-// not a safe relative path.
+// ParseManifest decodes a manifest.json payload, rejects any key that is not
+// a safe relative path, and rejects entries whose sri is not the SRI form of
+// their sha256 (a browser would refuse such a file even when the digest gate
+// passes).
 func ParseManifest(data []byte) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -150,8 +153,20 @@ func ParseManifest(data []byte) (*Manifest, error) {
 		if mf.Size <= 0 {
 			return nil, fmt.Errorf("%s entry %q size %d is not positive", ManifestName, name, mf.Size)
 		}
+		if mf.SRI != sriForDigest(mf.SHA256) {
+			return nil, fmt.Errorf("%s entry %q sri %q does not match its sha256 %s", ManifestName, name, mf.SRI, mf.SHA256)
+		}
 	}
 	return &m, nil
+}
+
+// sriForDigest renders the SRI integrity string for a lowercase hex digest.
+func sriForDigest(digest string) string {
+	raw, err := hex.DecodeString(digest)
+	if err != nil {
+		return ""
+	}
+	return "sha256-" + base64.StdEncoding.EncodeToString(raw)
 }
 
 // VerifyPinnedDigest is the fail-closed digest gate: the tarball must match
