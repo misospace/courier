@@ -451,7 +451,9 @@ func isLeaseRefusal(err error) bool {
 // verifyRebasedHistory enforces the invariants a mechanical rebase must hold
 // before any check or publication: the rebase fully completed, the tree is
 // clean, the branch identity is unchanged, the base tip is contained, and no
-// replayed commit was lost.
+// replayed commit was lost — except a commit whose patch the upstream base
+// already carries, which the replay drops as previously applied and whose
+// loss the commit count is reconciled against.
 func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, origHead string) error {
 	inProgress, err := w.RebaseInProgress(ctx)
 	if err != nil {
@@ -489,8 +491,22 @@ func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, o
 	if err != nil {
 		return err
 	}
-	if before != after {
-		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d", before, after)
+	if before == after {
+		return nil
+	}
+	if after > before {
+		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d: the replay invented commits", before, after)
+	}
+	// The replay dropped commits. A drop is the upstream's own patch only when
+	// the upstream already carries it; any other drop lost work the PR owns.
+	equivalent, err := w.UpstreamEquivalentCommits(ctx, w.BaseRevisionRef(), origHead)
+	if err != nil {
+		return fmt.Errorf("classify the commits the replay dropped: %w", err)
+	}
+	dropped := before - after
+	if dropped != len(equivalent) {
+		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d: %d commit(s) were dropped, but only %d of them carry a patch the upstream base already has",
+			before, after, dropped, len(equivalent))
 	}
 	return nil
 }

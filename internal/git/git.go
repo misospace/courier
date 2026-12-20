@@ -886,6 +886,45 @@ func (w *Workspace) CommitCount(ctx context.Context, from, to string) (int, erro
 	return count, nil
 }
 
+// UpstreamEquivalentCommits returns the OIDs of the commits in head whose
+// patch upstream already carries, according to git's own patch equivalence —
+// the same judgement the replay itself makes when it drops a commit as
+// previously applied.
+//
+// The upstream twin of such a commit must not be in head's history: git cherry
+// compares the two sides' symmetric difference, so a twin head already
+// contains is never listed.
+//
+// The answer is what lets a caller reconcile a changed commit count: a replay
+// that lost a commit is correct when that commit's patch is already upstream,
+// and lost work otherwise.
+func (w *Workspace) UpstreamEquivalentCommits(ctx context.Context, upstreamRef, head string) ([]string, error) {
+	out, err := run(ctx, w.Directory, "cherry", upstreamRef, head)
+	if err != nil {
+		return nil, err
+	}
+	var oids []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		// git cherry prints "<sign> <oid>" per commit: "+" for a commit
+		// upstream does not have, "-" for one whose patch upstream already
+		// carries. Any other shape is an unreadable answer, never a guess.
+		if len(line) < 3 || (line[0] != '+' && line[0] != '-') || line[1] != ' ' {
+			return nil, fmt.Errorf("git cherry: unexpected output %q", line)
+		}
+		oid, ok := canonicalOID(line[2:])
+		if !ok {
+			return nil, fmt.Errorf("git cherry: unexpected output %q", line)
+		}
+		if line[0] == '-' {
+			oids = append(oids, oid)
+		}
+	}
+	return oids, nil
+}
+
 // RebaseConflictError reports a rebase that stopped on conflicting paths. It
 // is actionable for the mechanical resolver, not a setup failure.
 type RebaseConflictError struct {

@@ -1035,6 +1035,50 @@ func TestCommitsOnBranchSince(t *testing.T) {
 	}
 }
 
+// UpstreamEquivalentCommits must name exactly the commits whose patch the
+// upstream already carries — the ones a replay onto that upstream drops as
+// previously applied — and must not name a commit the upstream does not have.
+func TestUpstreamEquivalentCommitsNamesOnlyUpstreamCarriedPatches(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\n")
+	commit(t, root, "base: initial")
+	git(t, root, "checkout", "-b", "feature/work")
+	// The branch takes the dependency bump the upstream takes too.
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "work: dependency bump")
+	equivalent, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A change the upstream never takes.
+	writeFile(t, filepath.Join(root, "work.txt"), "work\n")
+	commit(t, root, "work: unique change")
+	unique, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The upstream takes the same bump independently, from the shared base:
+	// its twin is not in the branch's history.
+	git(t, root, "checkout", "-b", "upstream", "feature/work~2")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "upstream: dependency bump")
+
+	workspace := &Workspace{Directory: root}
+	oids, err := workspace.UpstreamEquivalentCommits(ctx, "upstream", "feature/work")
+	if err != nil {
+		t.Fatalf("UpstreamEquivalentCommits: %v", err)
+	}
+	if len(oids) != 1 || oids[0] != equivalent {
+		t.Fatalf("UpstreamEquivalentCommits = %v, want only the upstream-carried patch %q", oids, equivalent)
+	}
+	if oids[0] == unique {
+		t.Fatal("UpstreamEquivalentCommits named a commit the upstream does not have")
+	}
+}
+
 func initBare(t *testing.T, directory string) {
 	t.Helper()
 	git(t, filepath.Dir(directory), "init", "--bare", directory)

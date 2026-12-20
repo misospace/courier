@@ -55,13 +55,15 @@ binary takes an explicit branch before workspace preparation:
    run on that path.
 4. **Bounded repository checks** run before publication: rebase fully
    completed, tree clean, branch identity unchanged, base contained, no commit
-   lost, plus a bounded `go build ./...` when the repository is a Go module. A
-   build failure in a PR-touched path is a semantic verdict; a failure only
-   outside them predates the replay and does not block publication. A failed
-   build whose output overflowed the capture bounds (4 MiB stdout / 1 MiB
-   stderr) stops publication instead: the discarded tail may carry the
-   PR-touched-path error, so incomplete evidence never yields an unrelated
-   verdict.
+   lost except a patch the upstream base already carries (the replay drops such
+   a commit as previously applied, and the commit count is reconciled against
+   those drops), plus a bounded `go build ./...` when the repository is a Go
+   module. A build failure in a PR-touched path is a semantic verdict; a
+   failure only outside them predates the replay and does not block
+   publication. A failed build whose output overflowed the capture bounds
+   (4 MiB stdout / 1 MiB stderr) stops publication instead: the discarded
+   tail may carry the PR-touched-path error, so incomplete evidence never
+   yields an unrelated verdict.
 5. **Publication** is `git push --force-with-lease=refs/heads/<branch>:<head>`
    to the existing PR branch and nothing else. The branch must still carry the
    leased head at push time; a concurrent writer's push is refused, never
