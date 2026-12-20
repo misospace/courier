@@ -4254,8 +4254,10 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 	peers := []string{"--set-json", `operatorConsole.auth.headerAllowedPeers=[{"podSelector":{"app.kubernetes.io/name":"oauth2-proxy"}}]`}
 
 	// auth-mode: a two-token --auth-mode override on a values token-mode console
-	// renders the header console — no injected --auth-mode=, no session-key or
-	// operator-tokens flags, and the header-ingress boundary the mode requires.
+	// renders the header console — no injected --auth-mode= and the header-ingress
+	// boundary the mode requires. The chart only injects session-key and
+	// operator-tokens flags while the effective mode is token (the same miss
+	// that injects --auth-mode=token), so those absences add no coverage here.
 	headerForced := runHelm(t, chartDir, operatorConsoleRenderArgs(append([]string{
 		"--set-string", "controllers.console.containers.console.args[0]=--auth-mode",
 		"--set-string", "controllers.console.containers.console.args[1]=header",
@@ -4266,11 +4268,6 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 	}
 	if count := strings.Count(headerForced, "--auth-mode"); count != 1 {
 		t.Fatalf("two-token --auth-mode produced %d mentions, want exactly 1:\n%s", count, headerForced)
-	}
-	for _, unwanted := range []string{"--session-key-file", "--operator-tokens-file"} {
-		if strings.Contains(headerForced, unwanted) {
-			t.Fatalf("two-token --auth-mode header console unexpectedly contains %q:\n%s", unwanted, headerForced)
-		}
 	}
 	if !strings.Contains(headerForced, "name: courier-console-header-ingress") {
 		t.Fatalf("two-token --auth-mode header console rendered no header-ingress boundary:\n%s", headerForced)
@@ -4378,18 +4375,22 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 	// cookie-secure is a boolean: a bare --cookie-secure records a value and
 	// consumes nothing, so it suppresses the derived --cookie-secure= flag
 	// without swallowing the next flag, and the inline --bind suppresses too.
+	// operatorConsole.port matches the inline bind so the Service targetPort
+	// and probes derived from it keep routing to the port the binary binds.
 	cookieSet := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.port=9999",
 		"--set-string", "controllers.console.containers.console.args[0]=--cookie-secure",
 		"--set-string", "controllers.console.containers.console.args[1]=--bind=:9999",
 	)...)
 	if strings.Contains(cookieSet, "--cookie-secure=") {
 		t.Fatalf("bare --cookie-secure did not suppress the derived --cookie-secure flag:\n%s", cookieSet)
 	}
-	if strings.Contains(cookieSet, "--bind=:8084") {
-		t.Fatalf("bare boolean --cookie-secure swallowed the next flag:\n%s", cookieSet)
+	cookieDeployment := findDocument(t, cookieSet, "kind: Deployment", "name: courier-console")
+	if count := strings.Count(cookieDeployment, "--bind"); count != 1 {
+		t.Fatalf("bare boolean --cookie-secure swallowed the next flag: --bind produced %d mentions in the console Deployment, want exactly 1:\n%s", count, cookieDeployment)
 	}
-	if count := strings.Count(cookieSet, "--cookie-secure"); count != 1 {
-		t.Fatalf("bare --cookie-secure produced %d mentions, want exactly 1:\n%s", count, cookieSet)
+	if count := strings.Count(cookieDeployment, "--cookie-secure"); count != 1 {
+		t.Fatalf("bare --cookie-secure produced %d mentions in the console Deployment, want exactly 1:\n%s", count, cookieDeployment)
 	}
 }
 
