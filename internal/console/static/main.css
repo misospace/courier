@@ -44,7 +44,6 @@ nav a.active {
   display: inline-flex;
   align-items: center;
   gap: var(--ms-space-1);
-  margin-left: auto;
 }
 .theme-switch-label {
   color: var(--ms-muted-foreground);
