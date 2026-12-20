@@ -614,6 +614,94 @@ func TestSettlementWriteIsFencedToTheObservedIncarnation(t *testing.T) {
 	}
 }
 
+// TestEscalationToAnUngrantedTargetIsNotForwarded pins the target grant
+// (#930 review): the escalation target is routing authority the lane
+// configuration grants, never model text. A handoff record naming any target
+// other than the lane's grant is dropped whole — it never persists and never
+// reaches the source as a lane transfer.
+func TestEscalationToAnUngrantedTargetIsNotForwarded(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: "other-queue",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	run, reconciler, src := escalationFixtureGranting(t, record, courierv1alpha1.NativeResultEscalated, nil, escalationGrantTarget)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if stored.Status.Escalation != nil {
+		t.Fatalf("status.escalation = %#v, want the ungranted record dropped whole", stored.Status.Escalation)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result == source.ResultEscalated || src.reports[0].Escalation != nil {
+		t.Fatalf("reports = %#v, want an ordinary report with no lane transfer", src.reports)
+	}
+}
+
+// TestStatusEscalationRecordWithUngrantedTargetIsDropped pins the fallback
+// channel's target grant (#930 review): the record the control persisted
+// before exit is consulted only when the lane grants its target. A fenced
+// record naming an ungranted target is dropped from status before the
+// terminal transition, so the report fence cannot publish it either.
+func TestStatusEscalationRecordWithUngrantedTargetIsDropped(t *testing.T) {
+	preExit := &courierv1alpha1.Escalation{
+		Target:            "other-queue",
+		Brief:             courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+		CoordinatorPodUID: escalationPodUID,
+		At:                metav1.NewTime(time.Date(2026, 10, 26, 11, 59, 0, 0, time.UTC)),
+	}
+	run, reconciler, src := escalationFixtureGranting(t, nil, courierv1alpha1.NativeResultEscalated, preExit, escalationGrantTarget)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if stored.Status.Escalation != nil {
+		t.Fatalf("status.escalation = %#v, want the ungranted record dropped", stored.Status.Escalation)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result == source.ResultEscalated || src.reports[0].Escalation != nil {
+		t.Fatalf("reports = %#v, want an ordinary report with no lane transfer", src.reports)
+	}
+}
+
+// TestEscalationOnALaneWithNoGrantIsDropped pins the grant's absence: a lane
+// that declares no escalation policy grants nothing, so an escalated
+// declaration naming any target is dropped whole and parks as an ordinary
+// human decision.
+func TestEscalationOnALaneWithNoGrantIsDropped(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: escalationGrantTarget,
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	run, reconciler, src := escalationFixtureGranting(t, record, courierv1alpha1.NativeResultEscalated, nil, "")
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if stored.Status.Escalation != nil {
+		t.Fatalf("status.escalation = %#v, want no record on a lane that grants no escalation", stored.Status.Escalation)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result == source.ResultEscalated || src.reports[0].Escalation != nil {
+		t.Fatalf("reports = %#v, want an ordinary report with no lane transfer", src.reports)
+	}
+}
+
 // TestInvalidEscalationRecordIsDroppedWhole proves the record is trusted
 // whole: an over-bound or malformed escalation never reaches the durable
 // status and never reaches the source, and the run still parks as an
@@ -857,7 +945,28 @@ func escalationFixture(t *testing.T, record *courierv1alpha1.Escalation, kind co
 // escalationFixtureWith builds the same fixture with one addition: a status
 // record pre-set as if the control's fenced pre-exit write had landed before
 // the process died. The handoff line is rendered independently of it.
+// escalationGrantTarget is the escalation target the fixtures' lane grants
+// when no test record names one.
+const escalationGrantTarget = "design-review-lane"
+
+// escalationFixtureWith builds an escalated-ending fixture on a lane that
+// grants the target the test record names (or the shared test target when
+// none is named), mirroring an admitted lane whose grant is the target its
+// runs escalate to.
 func escalationFixtureWith(t *testing.T, record *courierv1alpha1.Escalation, kind courierv1alpha1.NativeResultKind, statusRecord *courierv1alpha1.Escalation) (*courierv1alpha1.CoderRun, *CoderRunReconciler, *capacitySource) {
+	t.Helper()
+	grant := escalationGrantTarget
+	if record != nil && record.Target != "" {
+		grant = record.Target
+	} else if statusRecord != nil && statusRecord.Target != "" {
+		grant = statusRecord.Target
+	}
+	return escalationFixtureGranting(t, record, kind, statusRecord, grant)
+}
+
+// escalationFixtureGranting builds the escalation fixture with an explicit
+// lane grant; an empty grant leaves the lane with no escalation policy.
+func escalationFixtureGranting(t *testing.T, record *courierv1alpha1.Escalation, kind courierv1alpha1.NativeResultKind, statusRecord *courierv1alpha1.Escalation, grant string) (*courierv1alpha1.CoderRun, *CoderRunReconciler, *capacitySource) {
 	t.Helper()
 	run := admissionRun("escalated", "pool-a", courierv1alpha1.PhaseRunning)
 	run.UID = types.UID("run-uid")
@@ -865,6 +974,9 @@ func escalationFixtureWith(t *testing.T, record *courierv1alpha1.Escalation, kin
 	run.Status.Branch = "courier/acme/widgets/issue-1"
 	run.Status.Escalation = statusRecord
 	lane := admissionLaneWithCoordinator("pool-a", 1)
+	if grant != "" {
+		lane.Spec.Escalation = &courierv1alpha1.EscalationPolicy{Target: grant}
+	}
 	pod, err := executor.BuildCoordinatorPod(run, lane, executor.DefaultPodConfig())
 	if err != nil {
 		t.Fatal(err)

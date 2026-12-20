@@ -1755,8 +1755,12 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 			trustedKind = trusted.Kind
 		}
 		if escalatedEnding(terminationOutcome, trustedKind) {
+			grantedTarget, err := r.grantedEscalationTarget(ctx, run)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
 			if message, valid := parseCoordinatorTermination(pod); valid {
-				if record := boundedEscalation(message.Escalation); record != nil {
+				if record := grantedEscalation(message.Escalation, grantedTarget); record != nil {
 					record.CoordinatorPodUID = string(pod.UID)
 					record.At = metav1.NewTime(r.clock().UTC())
 					intent.escalation = record
@@ -1769,11 +1773,23 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 			// when it fences to this very pod and re-validates whole.
 			if intent.escalation == nil && run.Status.Escalation != nil &&
 				run.Status.Escalation.CoordinatorPodUID == string(pod.UID) {
-				if record := boundedEscalation(run.Status.Escalation); record != nil {
+				if record := grantedEscalation(run.Status.Escalation, grantedTarget); record != nil {
 					record.CoordinatorPodUID = string(pod.UID)
 					record.At = metav1.NewTime(r.clock().UTC())
 					intent.escalation = record
 				}
+			}
+		}
+		// A record the ending did not settle — one no channel accepted, or
+		// one this pod left before declaring a different outcome — is
+		// dropped on its own write before the terminal transition, so the
+		// durable status and the report never carry a transfer the lane did
+		// not grant.
+		if intent.escalation == nil && run.Status.Escalation != nil {
+			staleEscalation := run.DeepCopy()
+			run.Status.Escalation = nil
+			if err := r.patchStatus(ctx, staleEscalation, run); err != nil {
+				return ctrl.Result{}, err
 			}
 		}
 		// Workspace-safety evidence is acquired only for the endings whose
@@ -3509,10 +3525,41 @@ type terminationMessage struct {
 // dropped for its byte length alone.
 const maxEscalationTargetRunes = 253
 
+// grantedEscalation validates an escalation record (#930) against the
+// escalation target the run's lane grants the observed coordinator. The
+// target is the lane's routing authority, never model text: a record naming
+// any target other than the granted one, or one that fails the shared bounds
+// and brief validation, yields nil, so a misdirected declaration is never
+// believed or forwarded to the source.
+func grantedEscalation(in *courierv1alpha1.Escalation, grantedTarget string) *courierv1alpha1.Escalation {
+	record := boundedEscalation(in)
+	if record == nil || grantedTarget == "" || record.Target != grantedTarget {
+		return nil
+	}
+	return record
+}
+
+// grantedEscalationTarget resolves the escalation target the run's lane
+// grants the observed coordinator (#930). The target is operator
+// configuration: a lane that grants nothing, or one that no longer exists,
+// grants no transfer. Any other read failure is returned so the caller
+// retries rather than settling without the lane's grant.
+func (r *CoderRunReconciler) grantedEscalationTarget(ctx context.Context, run *courierv1alpha1.CoderRun) (string, error) {
+	var lane courierv1alpha1.LaneProfile
+	if err := r.reader().Get(ctx, client.ObjectKey{Namespace: run.Namespace, Name: run.Spec.Lane}, &lane); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return executor.EscalationTarget(lane.Spec.Escalation), nil
+}
+
 // boundedEscalation validates an escalation record carried by a termination
 // handoff (#930). The record is trusted whole: an out-of-bound target, a
 // brief that fails the shared validation, or an absent record yields nil, so
-// a malformed declaration is never partially believed.
+// a malformed declaration is never partially believed. Bounds only: the
+// caller checks the target against the lane's grant.
 func boundedEscalation(in *courierv1alpha1.Escalation) *courierv1alpha1.Escalation {
 	if in == nil {
 		return nil
