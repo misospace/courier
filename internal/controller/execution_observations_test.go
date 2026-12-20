@@ -634,10 +634,13 @@ func TestReconcileOutcomeInvarianceUnderExecutionObservationFailure(t *testing.T
 		t.Fatalf("parked awaiting-review run reconciled to %+v, want no result", plainResult)
 	}
 	// The failing setup may add exactly one bounded observation-only wake;
-	// it never changes the requeue flag and never exceeds the observation
-	// retry bound.
-	if plainResult.Requeue != failingResult.Requeue {
-		t.Fatalf("Reconcile requeue flag changed with a failing observer: %+v vs %+v",
+	// nothing else may change, and the wake never exceeds the observation
+	// retry bound. The zeroed-wake comparison pins the remaining fields,
+	// including the deprecated immediate-requeue flag, without naming it.
+	plainShape, failingShape := plainResult, failingResult
+	plainShape.RequeueAfter, failingShape.RequeueAfter = 0, 0
+	if plainShape != failingShape {
+		t.Fatalf("Reconcile result changed with a failing observer: %+v vs %+v",
 			plainResult, failingResult)
 	}
 	if failingResult.RequeueAfter > executionObservationRetryDelay {
@@ -1322,8 +1325,12 @@ func TestReconcileOutcomeInvarianceAcrossPhases(t *testing.T) {
 			if failing.count() != 1 {
 				t.Fatalf("failing observer attempted %d times, want 1 (the failure path must be exercised)", failing.count())
 			}
-			if plainResult.Requeue != failingResult.Requeue {
-				t.Fatalf("Reconcile requeue flag changed with a failing observer: %+v vs %+v", plainResult, failingResult)
+			// Only the wake may differ; the zeroed comparison pins the rest,
+			// including the deprecated immediate-requeue flag.
+			plainShape, failingShape := plainResult, failingResult
+			plainShape.RequeueAfter, failingShape.RequeueAfter = 0, 0
+			if plainShape != failingShape {
+				t.Fatalf("Reconcile result changed with a failing observer: %+v vs %+v", plainResult, failingResult)
 			}
 			// The observation wake never lengthens a wake: where the plain
 			// setup asked for a timer, the failing setup's is no later;
