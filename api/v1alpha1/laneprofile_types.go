@@ -297,12 +297,12 @@ type EscalationPolicy struct {
 	// Target names the escalation target the run's escalation is routed to.
 	// It is an opaque identity the source resolves; Courier never infers a
 	// lane, an agent, or a repository from it. A target that begins or ends
-	// with whitespace is rejected at admission: the identity is opaque, so
-	// trimming it downstream would silently route the escalation somewhere
-	// other than the identity the lane declared.
+	// with whitespace — any character the runtime's trim would remove — is
+	// rejected at admission, so an admitted identity is always preserved
+	// verbatim and can never be trimmed into a different destination.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:Pattern=`^(\S(\S|\s)*\S|\S)$`
+	// +kubebuilder:validation:Pattern=`^[^\t-\r \x{85}\p{Z}](?:[\s\S]*[^\t-\r \x{85}\p{Z}])?$`
 	Target string `json:"target"`
 }
 

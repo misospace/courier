@@ -1633,6 +1633,18 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		if pod.DeletionTimestamp != nil {
 			continue
 		}
+		// The broker's fenced pre-exit write reaches the API server before the
+		// pod's termination is observed, but the two watch streams deliver out
+		// of order: this cached run can still predate the write. Re-read through
+		// the uncached reader before classifying, exactly as the fenced no-change
+		// path refreshes (#720), so the ending settles on the API server's truth
+		// — a stale read would park an escalation as an ordinary human decision
+		// and publish that report before the record ever arrives (#930).
+		live := &courierv1alpha1.CoderRun{}
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), live); err != nil {
+			return ctrl.Result{}, err
+		}
+		run = live
 		// The trusted native terminal result (#127) classifies the ending when
 		// one exists for this incarnation: the persisted status result fenced
 		// to this pod's UID, or the pod's own validated termination handoff as

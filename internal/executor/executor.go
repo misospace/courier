@@ -138,6 +138,8 @@ func EscalationTarget(policy *courierv1alpha1.EscalationPolicy) string {
 	if policy == nil {
 		return ""
 	}
+	// A no-op for admitted lanes — admission rejects padded targets (#930);
+	// it only guards states the API server never admitted.
 	return strings.TrimSpace(policy.Target)
 }
 

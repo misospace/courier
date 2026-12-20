@@ -11,6 +11,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/executor"
@@ -195,6 +196,95 @@ func TestEscalationRecordSurvivesALostHandoff(t *testing.T) {
 	}
 	if len(src.reports) != 1 || src.reports[0].Result != source.ResultEscalated {
 		t.Fatalf("reports = %#v, want the escalated report the record carries", src.reports)
+	}
+	if src.reports[0].Escalation == nil || src.reports[0].Escalation.DecisionNeeded != record.Brief.DecisionNeeded {
+		t.Fatalf("report escalation = %#v, want the fenced record's brief", src.reports[0].Escalation)
+	}
+}
+
+// divergentRunReader stands in for an API server that holds the fenced
+// pre-exit write while the controller's cached run has not caught up with
+// it: every read goes to the embedded client except the run it serves from
+// a fixed live copy.
+type divergentRunReader struct {
+	client.Client
+	live *courierv1alpha1.CoderRun
+}
+
+func (d divergentRunReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	target, ok := obj.(*courierv1alpha1.CoderRun)
+	if !ok || key.Namespace != d.live.Namespace || key.Name != d.live.Name {
+		return d.Client.Get(ctx, key, obj, opts...)
+	}
+	*target = *d.live.DeepCopy()
+	return nil
+}
+
+// TestCacheLaggingRunStillSettlesTheFencedEscalation pins the cache-lag
+// refresh (#930 review): the broker's fenced pre-exit write reaches the API
+// server before the pod's termination is observed, but the two watch streams
+// deliver out of order, so the controller's cached run can predate the write.
+// With the handoff lost and the cache stale, the ending must still settle on
+// the fenced result and record the API server holds — never as an ordinary
+// human block published from a stale read.
+func TestCacheLaggingRunStillSettlesTheFencedEscalation(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	fenced := record.DeepCopy()
+	fenced.CoordinatorPodUID = escalationPodUID
+	fenced.At = metav1.NewTime(time.Date(2026, 10, 26, 11, 59, 0, 0, time.UTC))
+
+	// The cached run (the tracker) is stale: it has not caught up with the
+	// fenced pre-exit write. The handoff is lost as well — the terminated
+	// coordinator left no message, so the pod carries no kind and no record.
+	run, reconciler, src := escalationFixtureWith(t, nil, courierv1alpha1.NativeResultKind(""), nil)
+	ctx := context.Background()
+	var pods corev1.PodList
+	if err := reconciler.Client.List(ctx, &pods, client.InNamespace(run.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.UID != escalationPodUID {
+			continue
+		}
+		for j := range pod.Status.ContainerStatuses {
+			if pod.Status.ContainerStatuses[j].State.Terminated != nil {
+				pod.Status.ContainerStatuses[j].State.Terminated.Message = ""
+			}
+		}
+		if err := reconciler.Client.Update(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The API server holds the fenced write the cache has not delivered.
+	live := run.DeepCopy()
+	live.Status.NativeResult = &courierv1alpha1.NativeResult{
+		Kind:              courierv1alpha1.NativeResultEscalated,
+		CoordinatorPodUID: escalationPodUID,
+		At:                metav1.NewTime(time.Date(2026, 10, 26, 11, 59, 0, 0, time.UTC)),
+	}
+	live.Status.Escalation = fenced
+	reconciler.APIReader = divergentRunReader{Client: reconciler.Client, live: live}
+
+	if _, err := reconciler.Reconcile(ctx, admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(ctx, admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if stored.Status.Escalation == nil || stored.Status.Escalation.Target != record.Target {
+		t.Fatalf("status.escalation = %#v, want the fenced record the API server held", stored.Status.Escalation)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result != source.ResultEscalated {
+		t.Fatalf("reports = %#v, want the escalated report the fenced record carries", src.reports)
 	}
 	if src.reports[0].Escalation == nil || src.reports[0].Escalation.DecisionNeeded != record.Brief.DecisionNeeded {
 		t.Fatalf("report escalation = %#v, want the fenced record's brief", src.reports[0].Escalation)

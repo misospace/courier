@@ -877,9 +877,10 @@ func TestEnvtestLaneProfileContextRoundTrip(t *testing.T) {
 
 // TestEnvtestLaneProfileEscalationTargetCanonicality pins the admission
 // contract (#930 review) against the real API server: the escalation target
-// is an opaque identity, so a target padded with whitespace is rejected by the
-// schema at admission rather than silently trimmed downstream into a different
-// destination.
+// is an opaque identity, so a target padded with whitespace — ASCII or
+// Unicode, the same set the runtime's trim would remove — is rejected by the
+// schema at admission rather than silently trimmed downstream into a
+// different destination.
 func TestEnvtestLaneProfileEscalationTargetCanonicality(t *testing.T) {
 	if envtestClient == nil {
 		t.Skip("KUBEBUILDER_ASSETS is not set")
@@ -894,6 +895,11 @@ func TestEnvtestLaneProfileEscalationTargetCanonicality(t *testing.T) {
 		"leading-space":  " design-review-lane",
 		"trailing-space": "design-review-lane ",
 		"tab-padding":    "\tdesign-review-lane",
+		"nbsp-leading":   "\u00A0design-review-lane",
+		"nbsp-trailing":  "design-review-lane\u00A0",
+		"nel-leading":    "\u0085design-review-lane",
+		"ideographic":    "\u3000design-review-lane",
+		"line-separator": "design-review-lane\u2028",
 		"empty":          "",
 	} {
 		item := envtestLane("escalation-bad-" + name)
