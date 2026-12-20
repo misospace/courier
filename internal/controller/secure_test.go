@@ -2886,6 +2886,60 @@ func TestReconcileControlLossAtCeilingFencesThenNeedsHuman(t *testing.T) {
 	}
 }
 
+// TestControlLossAtCeilingDropsTheLostCoordinatorEscalation pins the durable
+// status half of the ceiling fence (#930 review): a coordinator can persist
+// its pre-exit escalation record and disappear before its exit is observed,
+// and the secure-topology control loss at the restart ceiling takes a
+// separate terminal path. The ceiling ending is not an escalation: the
+// abandoned record must be dropped on the hand-off's own writes, so the
+// durable status never claims a lane transfer that never happened — the
+// source report is fenced separately.
+func TestControlLossAtCeilingDropsTheLostCoordinatorEscalation(t *testing.T) {
+	control, c := secureControl(t)
+	run := secureRun("control-loss-ceiling-stale-escalation")
+	run.Status.Phase = courier.PhaseRunning
+	run.Status.Restarts = 3
+	run.Status.Escalation = &courier.Escalation{
+		Target:            "design-review-lane",
+		Brief:             courier.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+		CoordinatorPodUID: "stale-pod-uid",
+		At:                metav1.NewTime(time.Date(2026, 10, 26, 11, 0, 0, 0, time.UTC)),
+	}
+	if err := c.Create(context.Background(), run); err != nil {
+		t.Fatal(err)
+	}
+	workerPod := healthyPod(run.Name, topology.ComponentWorker)
+	brokerPod := healthyPod(run.Name, topology.ComponentBroker)
+	for _, pod := range []*corev1.Pod{workerPod, brokerPod} {
+		if err := c.Create(context.Background(), pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Create(context.Background(), topology.BrokerService(run)); err != nil {
+		t.Fatal(err)
+	}
+	reconciler := &CoderRunReconciler{
+		Client:       c,
+		APIReader:    c,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"manual": &admissionSource{}}),
+		StatusWriter: fakeStatusWriter{client: c},
+		Secure:       control,
+	}
+	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var updated courier.CoderRun
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(run), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status.Phase != courier.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman from the ceiling", updated.Status.Phase)
+	}
+	if updated.Status.Escalation != nil {
+		t.Fatalf("status.escalation = %#v, want the lost coordinator's record dropped", updated.Status.Escalation)
+	}
+}
+
 func TestObserveTopologyFencesRoundWhenWorkerVanishes(t *testing.T) {
 	control, c := secureControl(t)
 	run := secureRun("vanish")

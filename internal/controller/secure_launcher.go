@@ -1656,6 +1656,18 @@ func (s *SecureControl) transitionNeedsHuman(ctx context.Context, run *courier.C
 		return ctrl.Result{}, errors.New("secure topology: no reconciler wired for terminalization")
 	}
 	patcher := s.Patcher
+	// A secure failure hand-off is not an escalation (#930): a record still
+	// on the status belongs to a coordinator whose exit was never observed —
+	// this topology failure supersedes it. Drop it on its own write before
+	// the terminal transition, so the durable status never claims a lane
+	// transfer that never happened.
+	if run.Status.Escalation != nil {
+		stale := run.DeepCopy()
+		run.Status.Escalation = nil
+		if err := patcher.patchStatus(ctx, stale, run); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	condition := metav1.Condition{
 		Type:               "SecurePreflightFailed",
 		Status:             metav1.ConditionTrue,
