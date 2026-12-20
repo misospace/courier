@@ -236,9 +236,10 @@ func (r reporter) classifyDeclared(ctx context.Context, workspace *git.Workspace
 //
 // A lane that grants no escalation target routes nothing, so the run parks
 // exactly as it does today — as a human decision — and the brief's decision
-// becomes the question it posts. Only the reason names the missing grant,
-// for observability; the phase, result, exit code, outcome kind, category,
-// and comment are the ordinary needs-decision ending.
+// becomes the question it posts through the ordinary needs-decision notice
+// path. Only the reason names the missing grant, for observability; the
+// phase, result, exit code, outcome kind, category, notice delivery, and
+// comment are the ordinary needs-decision ending.
 //
 // With a target, the run ends as an escalation: the same human park, the
 // escalated outcome kind and category, and the escalation record the
@@ -258,8 +259,11 @@ func (r reporter) classifyEscalated(ctx context.Context, decl outcomeDeclaration
 	brief := executor.RedactEscalationBrief(r.red, decl.Escalation)
 	target := executor.EscalationTarget(r.cfg.Escalation)
 	if target == "" {
-		r.postOutcomeComment(ctx, "**Courier needs a decision** (run "+r.cfg.RunID+")\n\n"+brief.DecisionNeeded)
-		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator needs a decision: " + brief.DecisionNeeded + "; the lane grants no escalation target", Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision}
+		// The ordinary needs-decision notice path: it reconciles against
+		// the existing comments before it writes, and its delivery receipt
+		// rides the handoff exactly as a needs_decision ending's does.
+		notice := r.postOutcomeNotice(ctx, "**Courier needs a decision** (run "+r.cfg.RunID+")\n\n"+brief.DecisionNeeded, outcomeNeedsDecision)
+		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator needs a decision: " + brief.DecisionNeeded + "; the lane grants no escalation target", Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision, Notice: notice}
 	}
 	r.postOutcomeComment(ctx, escalationComment(r.cfg.RunID, brief))
 	return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator escalated an unresolved design question", Outcome: outcomeEscalated, Category: terminalCategoryEscalated, Escalation: &courierv1alpha1.Escalation{Target: target, Brief: *brief}}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/devenv"
 	"github.com/misospace/courier/internal/executor"
+	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/protocol"
 )
 
@@ -1167,7 +1169,10 @@ func escalatedEnding(inv executor.Invocation, brief *courierv1alpha1.EscalationB
 		return executor.HarnessResult{
 			Kind:    courierv1alpha1.NativeResultNeedsHuman,
 			Outcome: executor.OutcomeNeedsDecision,
-			Reason:  decision,
+			// The reason reaches the handoff line and the termination
+			// file, so the trusted redaction policy applies before the
+			// model's decision is copied into it (#930).
+			Reason: escalationReasonRedactor.Redact(decision),
 		}
 	}
 	return executor.HarnessResult{
@@ -1177,6 +1182,18 @@ func escalatedEnding(inv executor.Invocation, brief *courierv1alpha1.EscalationB
 		Escalation: brief,
 	}
 }
+
+// escalationReasonRedactor applies the run process's trusted redaction policy
+// to the model text the harness copies into a terminal reason (#930). The
+// policy is the one the termination producers register: every secret-bearing
+// environment value the process holds, plus internal/log's defensive pattern
+// table. It exists because the no-target fallback carries the brief's
+// decision as the reason, and the reason travels untyped through the handoff.
+var escalationReasonRedactor = func() *courierlog.Redactor {
+	red := courierlog.NewRedactor()
+	red.RegisterEnvironment(os.Environ())
+	return red
+}()
 
 // finishSoftStop closes a soft-stopped run (#238). The latch, not the model,
 // owns this ending: it reconciles status debt and flushes active operations

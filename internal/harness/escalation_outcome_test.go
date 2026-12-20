@@ -7,6 +7,7 @@ import (
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/executor"
+	courierlog "github.com/misospace/courier/internal/log"
 )
 
 // The escalated outcome (#930): the coordinator hands an unresolved design
@@ -116,6 +117,24 @@ func TestFinishEscalatedWithLaneTargetProducesTheEscalatedEnding(t *testing.T) {
 	}
 	if strings.Contains(result.Reason, escalationDecision) {
 		t.Fatalf("reason carries the model's decision text: %q", result.Reason)
+	}
+}
+
+// TestFinishEscalatedWithoutLaneTargetRedactsTheFallbackReason pins #930 on
+// the native no-target fallback: the brief's decision travels as the reason
+// into the handoff line and the termination file, so a registered credential
+// quoted into it must not survive there.
+func TestFinishEscalatedWithoutLaneTargetRedactsTheFallbackReason(t *testing.T) {
+	const synthetic = "synthetic-fallback-credential-930"
+	escalationReasonRedactor.Register(synthetic)
+	coordinator := escalationCoordinator(t)
+	brief := &courierv1alpha1.EscalationBrief{DecisionNeeded: "which credential should the run use? " + synthetic}
+	result := coordinator.finish(context.Background(), escalationInvocation(""), executor.OutcomeEscalated, "summary", nil, nil, brief)
+	if strings.Contains(result.Reason, synthetic) {
+		t.Fatalf("fallback reason retains the credential: %q", result.Reason)
+	}
+	if !strings.Contains(result.Reason, courierlog.RedactedPlaceholder) {
+		t.Fatalf("fallback reason lost the redaction placeholder: %q", result.Reason)
 	}
 }
 

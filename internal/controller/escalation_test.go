@@ -236,6 +236,42 @@ func TestInvalidEscalationRecordIsDroppedWhole(t *testing.T) {
 	}
 }
 
+// TestMultibyteTargetWithinTheCodePointBoundIsKept pins the shared target
+// contract: the API bounds the escalation target in Unicode code points
+// (kubebuilder MaxLength=253), so a 253-code-point multibyte target passes
+// admission and the operator records it — its byte length never drops a
+// valid escalation (#930).
+func TestMultibyteTargetWithinTheCodePointBoundIsKept(t *testing.T) {
+	target := strings.Repeat("é", maxEscalationTargetRunes)
+	if len(target) <= maxEscalationTargetRunes {
+		t.Fatalf("fixture target must exceed the bound in bytes to prove the contract: %d bytes", len(target))
+	}
+	record := &courierv1alpha1.Escalation{
+		Target: target,
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "a decision"},
+	}
+	run, reconciler, src := escalationFixture(t, record, courierv1alpha1.NativeResultKind(""))
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Escalation == nil {
+		t.Fatal("status.escalation = nil, want the multibyte target kept")
+	}
+	if stored.Status.Escalation.Target != target {
+		t.Fatalf("target = %q, want the declared multibyte target", stored.Status.Escalation.Target)
+	}
+	if len(src.reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one lifecycle report", src.reports)
+	}
+	if src.reports[0].Result != source.ResultEscalated {
+		t.Fatalf("report result = %q, want the escalated report", src.reports[0].Result)
+	}
+}
+
 // TestNeedsDecisionEndingIsUnchanged pins the lane that grants no
 // escalation: the handoff is today's needs_decision shape, so nothing about
 // the ending changes — no escalation record, and the ordinary blocked report.

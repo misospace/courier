@@ -154,6 +154,16 @@ func TestRunDeclaredEscalatedWithoutLaneTargetParksAsNeedsDecision(t *testing.T)
 	if !strings.Contains(reason, escalationDecision) {
 		t.Fatalf("handoff reason = %q, want the declared decision", reason)
 	}
+	// The ordinary needs-decision notice path delivers the receipt: the
+	// handoff carries the notice record exactly as a needs_decision
+	// ending's does (#942).
+	notice, ok := handoff["notice"].(map[string]any)
+	if !ok {
+		t.Fatalf("handoff carries no notice delivery record: %#v", handoff)
+	}
+	if notice["state"] != "posted" {
+		t.Fatalf("notice state = %v, want posted", notice["state"])
+	}
 	if len(comments) != 1 {
 		t.Fatalf("comments = %d, want the decision posted once", len(comments))
 	}

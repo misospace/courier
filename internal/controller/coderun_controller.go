@@ -3411,10 +3411,12 @@ type terminationMessage struct {
 	Notice *courierv1alpha1.NoticeDelivery `json:"notice,omitempty"`
 }
 
-// maxEscalationTargetBytes bounds the escalation target the operator records.
-// It matches the API's own bound on status.escalation.target, so a target
-// that passes here always persists.
-const maxEscalationTargetBytes = 253
+// maxEscalationTargetRunes bounds the escalation target the operator records.
+// It matches the API's own bound on status.escalation.target, which
+// kubebuilder's MaxLength=253 measures in Unicode code points, so a target
+// that passes admission always passes here too — a multibyte target is never
+// dropped for its byte length alone.
+const maxEscalationTargetRunes = 253
 
 // boundedEscalation validates an escalation record carried by a termination
 // handoff (#930). The record is trusted whole: an out-of-bound target, a
@@ -3425,7 +3427,7 @@ func boundedEscalation(in *courierv1alpha1.Escalation) *courierv1alpha1.Escalati
 		return nil
 	}
 	target := strings.TrimSpace(in.Target)
-	if target == "" || len(target) > maxEscalationTargetBytes {
+	if target == "" || utf8.RuneCountInString(target) > maxEscalationTargetRunes {
 		return nil
 	}
 	brief := in.Brief
