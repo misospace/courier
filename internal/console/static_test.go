@@ -1,10 +1,13 @@
 package console
 
 import (
+	"io/fs"
 	"net/http"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/misospace/courier/internal/msuivendor"
 )
 
 // TestStaticServesAllowlistedAssets pins the shared design-system payload
@@ -92,9 +95,9 @@ func TestLayoutShipsSharedThemeControllerFirst(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
 		}
-		theme := `<script src="/static/vendor/misospace-ui/design/theme.js"></script>`
-		tokens := `<link rel="stylesheet" href="/static/vendor/misospace-ui/design/tokens.css">`
-		primitives := `<link rel="stylesheet" href="/static/vendor/misospace-ui/design/primitives.css">`
+		theme := `<script src="/static/vendor/misospace-ui/design/theme.js"`
+		tokens := `<link rel="stylesheet" href="/static/vendor/misospace-ui/design/tokens.css"`
+		primitives := `<link rel="stylesheet" href="/static/vendor/misospace-ui/design/primitives.css"`
 		app := `<link rel="stylesheet" href="/static/main.css">`
 		if i, j := strings.Index(page, theme), strings.Index(page, "</head>"); i < 0 || j < 0 || i > j {
 			t.Fatalf("GET %s: theme.js must load synchronously in <head>:\n%s", path, page)
@@ -129,6 +132,53 @@ func TestLayoutShipsSharedThemeControllerFirst(t *testing.T) {
 			if v := ref[1]; strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") || strings.HasPrefix(v, "//") {
 				t.Errorf("GET %s: %q is not a same-origin reference", path, v)
 			}
+		}
+	}
+}
+
+// TestLayoutVendorIntegrityMatchesManifest pins that every vendored design
+// file the layout references carries the SRI digest recorded in the pinned
+// manifest, so a vendor bump that rewrites manifest.json cannot silently
+// drift the layout's integrity attributes.
+func TestLayoutVendorIntegrityMatchesManifest(t *testing.T) {
+	layout, err := fs.ReadFile(content, "templates/layout.html")
+	if err != nil {
+		t.Fatalf("read layout: %v", err)
+	}
+	manifestData, err := fs.ReadFile(content, "static/vendor/misospace-ui/"+msuivendor.ManifestName)
+	if err != nil {
+		t.Fatalf("read vendor manifest: %v", err)
+	}
+	manifest, err := msuivendor.ParseManifest(manifestData)
+	if err != nil {
+		t.Fatalf("parse vendor manifest: %v", err)
+	}
+	tag := regexp.MustCompile(`<(?:script|link)\b[^>]*>`)
+	ref := regexp.MustCompile(`(?:src|href)="/static/vendor/misospace-ui/([^"]+)"`)
+	integrity := regexp.MustCompile(`integrity="([^"]+)"`)
+	seen := map[string]bool{}
+	for _, m := range tag.FindAllString(string(layout), -1) {
+		rm := ref.FindStringSubmatch(m)
+		if rm == nil {
+			continue
+		}
+		name := rm[1]
+		want, ok := manifest.Files[name]
+		if !ok {
+			t.Fatalf("layout references vendored file %q that the manifest does not list", name)
+		}
+		im := integrity.FindStringSubmatch(m)
+		if im == nil {
+			t.Fatalf("layout references %q without an integrity attribute", name)
+		}
+		if im[1] != want.SRI {
+			t.Fatalf("integrity for %q = %q, want manifest SRI %q", name, im[1], want.SRI)
+		}
+		seen[name] = true
+	}
+	for _, name := range msuivendor.DesignFiles {
+		if !seen[name] {
+			t.Errorf("layout does not reference vendored design file %q", name)
 		}
 	}
 }

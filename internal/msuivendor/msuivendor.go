@@ -16,6 +16,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -365,10 +366,18 @@ func Download(url string) ([]byte, error) {
 
 // Update downloads the canonical release tarball for version, verifies it
 // against the operator-supplied digest and its own manifest, and only then
-// writes the payload, manifest, and a rewritten PIN.json (url, release, asset,
-// and the license file's provenance URL derived from version; the license
-// digest and text preserved). LICENSE is not part of the tarball and is left
-// untouched. All verification completes before any file is written.
+// writes the payload, manifest, and a rewritten PIN.json.
+//
+// LICENSE is not part of the tarball. Before the pin's licenseFile.url may
+// claim the new version, Update re-fetches the license from the new tag's
+// canonical raw URL and verifies it against the digest already pinned for the
+// checked-in text: a match proves the vendored bytes equal the new tag's, so
+// the URL rewrite is true; a mismatch aborts before any write, and the
+// operator must re-vendor LICENSE with a new digest deliberately.
+//
+// Payload files listed by the previous manifest but dropped by the new
+// release are pruned, so the tree never carries files the new offline gate
+// would reject. All verification completes before any file is written.
 func Update(vendorDir, version, digestHex string, download func(string) ([]byte, error)) error {
 	if !isVersion(version) {
 		return fmt.Errorf("version %q is not X.Y.Z", version)
@@ -417,12 +426,35 @@ func Update(vendorDir, version, digestHex string, download func(string) ([]byte,
 	if err != nil {
 		return err
 	}
+
+	newLicense, err := download(licenseFileURL(version))
+	if err != nil {
+		return fmt.Errorf("download %s: %w", licenseFileURL(version), err)
+	}
+	if err := VerifyPinnedDigest(newLicense, existing.LicenseFile.SHA256); err != nil {
+		return fmt.Errorf("new-tag LICENSE: %w; upstream license text differs from the vendored copy — re-vendor LICENSE and update the pinned license digest before bumping", err)
+	}
+
+	previous, err := readPreviousManifest(vendorDir)
+	if err != nil {
+		return err
+	}
+	dropped := make([]string, 0)
+	for name := range previous.Files {
+		if _, ok := manifest.Files[name]; !ok {
+			dropped = append(dropped, name)
+		}
+	}
+	sort.Strings(dropped)
+
 	next := *existing
 	next.Version = version
 	next.Release = releaseTagURL(version)
 	next.Asset = releaseAssetName(version)
 	next.URL = url
 	next.SHA256 = digestHex
+	// True provenance: the re-fetch above proved the checked-in text matches
+	// this version's license.
 	next.LicenseFile.URL = licenseFileURL(version)
 	pinData, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
@@ -443,7 +475,23 @@ func Update(vendorDir, version, digestHex string, download func(string) ([]byte,
 	if err := writeFileAtomic(vendorDir, ManifestName, manifestData); err != nil {
 		return err
 	}
+	for _, name := range dropped {
+		if err := os.Remove(filepath.Join(vendorDir, filepath.FromSlash(name))); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove dropped file %q: %w", name, err)
+		}
+	}
 	return writeFileAtomic(vendorDir, PinName, pinData)
+}
+
+func readPreviousManifest(vendorDir string) (*Manifest, error) {
+	data, err := os.ReadFile(filepath.Join(vendorDir, ManifestName))
+	if errors.Is(err, os.ErrNotExist) {
+		return &Manifest{Files: map[string]ManifestFile{}}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", ManifestName, err)
+	}
+	return ParseManifest(data)
 }
 
 func openTarball(tarball []byte) (io.ReadCloser, error) {

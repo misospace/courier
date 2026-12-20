@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -574,7 +575,12 @@ func TestUpdateHappyPath(t *testing.T) {
 	}
 	tarball := releaseTarball(t, "2.0.0", newPayload)
 	digest := sha256Hex(tarball)
-	stub := func(string) ([]byte, error) { return tarball, nil }
+	stub := func(url string) ([]byte, error) {
+		if url == licenseFileURL("2.0.0") {
+			return []byte(testLicense), nil
+		}
+		return tarball, nil
+	}
 
 	if err := Update(dir, "2.0.0", digest, stub); err != nil {
 		t.Fatalf("Update: %v", err)
@@ -629,6 +635,54 @@ func TestUpdateHappyPath(t *testing.T) {
 		t.Fatal("Update rewrote LICENSE")
 	}
 
+	if err := VerifyTree(dir); err != nil {
+		t.Fatalf("VerifyTree after update: %v", err)
+	}
+}
+
+func TestUpdateLicenseDriftAborts(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, "1.0.0", designPayload())
+	before := snapshotTree(t, dir)
+
+	tarball := releaseTarball(t, "2.0.0", designPayload())
+	stub := func(url string) ([]byte, error) {
+		if url == licenseFileURL("2.0.0") {
+			return []byte("Changed license text\n"), nil
+		}
+		return tarball, nil
+	}
+	err := Update(dir, "2.0.0", sha256Hex(tarball), stub)
+	if err == nil {
+		t.Fatal("Update accepted a release whose license text differs from the vendored copy")
+	}
+	if !strings.Contains(err.Error(), "license") {
+		t.Fatalf("error does not name the license: %v", err)
+	}
+	if after := snapshotTree(t, dir); after != before {
+		t.Fatal("Update wrote files despite license drift")
+	}
+}
+
+func TestUpdatePrunesDroppedFiles(t *testing.T) {
+	dir := t.TempDir()
+	oldPayload := designPayload()
+	oldPayload["design/dropped.css"] = []byte("/* dropped later */\n")
+	writeTree(t, dir, "1.0.0", oldPayload)
+
+	tarball := releaseTarball(t, "2.0.0", designPayload())
+	stub := func(url string) ([]byte, error) {
+		if url == licenseFileURL("2.0.0") {
+			return []byte(testLicense), nil
+		}
+		return tarball, nil
+	}
+	if err := Update(dir, "2.0.0", sha256Hex(tarball), stub); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "design", "dropped.css")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Update left a file the new release dropped (stat err: %v)", err)
+	}
 	if err := VerifyTree(dir); err != nil {
 		t.Fatalf("VerifyTree after update: %v", err)
 	}

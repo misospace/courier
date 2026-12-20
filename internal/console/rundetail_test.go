@@ -93,7 +93,7 @@ func TestRunDetailPageAndBackendRequest(t *testing.T) {
 	// an inline script, an extra tag, or the not-found state is a regression.
 	if strings.Contains(page, "Run not found") ||
 		strings.Count(page, "<script") != 2 ||
-		!strings.Contains(page, `<script src="/static/vendor/misospace-ui/design/theme.js"></script>`) ||
+		!strings.Contains(page, `<script src="/static/vendor/misospace-ui/design/theme.js" integrity=`) ||
 		!strings.Contains(page, `<script src="/static/theme-controls.js"></script>`) {
 		t.Fatalf("page has unexpected script or not-found state: %s", page)
 	}
