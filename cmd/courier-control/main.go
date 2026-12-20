@@ -499,6 +499,7 @@ func prepareModelWork(deps modelWorkDeps) (*modelWork, *gateFailure, error) {
 		SkillsJSON:       deps.invocation.Skills,
 		CriteriaJSON:     deps.invocation.Criteria,
 		Mode:             deps.invocation.Mode,
+		Escalation:       deps.invocation.Escalation,
 	})
 	if err != nil {
 		emitModelTelemetry(deps.emitter, deps.invocation, deps.identity.runUID, deps.tally.Summary(), "")

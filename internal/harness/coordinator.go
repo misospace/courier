@@ -452,16 +452,28 @@ const maxOutcomeClarifications = 1
 
 // outcomeClarification is the fixed user message injected when the
 // coordinator's final message is not a valid outcome declaration. It is
-// mode-aware like harnessFraming, so the retry teaches exactly the changes
-// shape parseOutcome accepts for this run's mode, and the model-visible
-// surface contract (surface_contract_test.go) validates the exact bytes
-// this loop injects rather than a transcription of them.
-func outcomeClarification(mode courierv1alpha1.Mode) string {
+// mode-aware and lane-gated like harnessFraming, so the retry teaches
+// exactly the outcome shapes parseOutcome accepts for this run's mode and
+// lane (#930 review): a lane that grants escalation is offered the
+// escalated shape and its bounds, never steered away from the outcome the
+// run was attempting. The model-visible surface contract
+// (surface_contract_test.go) validates the exact bytes this loop injects
+// rather than a transcription of them.
+func outcomeClarification(mode courierv1alpha1.Mode, escalation *courierv1alpha1.EscalationPolicy) string {
 	changes := outcomeClarificationChangesNonOpening
 	if opensPullRequest(mode) {
 		changes = outcomeClarificationChangesOpening
 	}
-	return outcomeClarificationPreamble + changes + outcomeClarificationOutcomesTail
+	tail := outcomeClarificationOutcomesTail
+	if executor.EscalationTarget(escalation) != "" {
+		tail += " " + fmt.Sprintf(outcomeClarificationEscalatedFormat,
+			courierv1alpha1.MaxEscalationDecisionBytes,
+			courierv1alpha1.MaxEscalationAlternatives,
+			courierv1alpha1.MaxEscalationAlternativeBytes,
+			courierv1alpha1.MaxEscalationEvidenceBytes,
+			courierv1alpha1.MaxEscalationWorkCompletedBytes)
+	}
+	return outcomeClarificationPreamble + changes + tail
 }
 
 const outcomeClarificationPreamble = `Your final message was not a valid outcome declaration. Reply with exactly one JSON object: `
@@ -471,6 +483,14 @@ const outcomeClarificationChangesOpening = `{"outcome":"changes","prTitle":"..."
 const outcomeClarificationChangesNonOpening = `{"outcome":"changes"} — with no prTitle or prBody, because this run acts on an existing pull request and never opens one —, `
 
 const outcomeClarificationOutcomesTail = `{"outcome":"no_change_needed","evidence":"..."} (optionally with "close":{"criteria":[{"criterion":"...","path":"<repo file>","excerpt":"<24-300 char excerpt verbatim from that file at the default-branch HEAD"}]} when the ask is already satisfied by existing work), {"outcome":"needs_decision","question":"..."}, or {"outcome":"blocked_external","missing":"..."}.`
+
+// outcomeClarificationEscalatedFormat teaches the escalated declaration and
+// its field bounds on a lane that grants escalation (#930 review): the
+// correction prompt is the coordinator's one chance to fix a rejected brief,
+// so it must offer the shape the run attempted instead of steering it toward
+// another outcome. The bounds render from the API's own constants, so the
+// text the model reads and the validator that judges it cannot drift.
+const outcomeClarificationEscalatedFormat = "If the blocked work is a design decision this run cannot settle, declare {\"outcome\":\"escalated\",\"escalation\":{\"decisionNeeded\":\"...\",\"alternativesConsidered\":[\"...\"],\"evidence\":\"...\",\"workCompleted\":\"...\"}} instead of needs_decision: decisionNeeded is required, at most %d bytes; alternativesConsidered at most %d entries, each at most %d bytes; evidence at most %d bytes; workCompleted at most %d bytes; the brief is the run's proposal to its escalation target, never a verdict on the work."
 
 // subagentFraming is the bounded delegate's contract. Unlike the
 // coordinator, a sub-agent owns nothing terminal: it cannot publish, write
@@ -668,13 +688,13 @@ func (c *Coordinator) Run(ctx context.Context, inv executor.Invocation) executor
 				state, evidence := c.advisoryAssessment(turn, inv, parseErr, budgetNoteInjected)
 				if c.completionAdvisory.assess(ctx, state, evidence) {
 					clarifications++
-					session.Append(Message{Role: "user", Content: outcomeClarification(inv.Mode)})
+					session.Append(Message{Role: "user", Content: outcomeClarification(inv.Mode, inv.Escalation)})
 					continue
 				}
 			}
 			if clarifications < maxOutcomeClarifications {
 				clarifications++
-				session.Append(Message{Role: "user", Content: outcomeClarification(inv.Mode)})
+				session.Append(Message{Role: "user", Content: outcomeClarification(inv.Mode, inv.Escalation)})
 				continue
 			}
 			return executor.HarnessResult{

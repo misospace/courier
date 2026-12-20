@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -301,7 +302,7 @@ func TestParseOutcomePullRequestDeclaration(t *testing.T) {
 func TestHarnessFramingCarriesTheModeGrammar(t *testing.T) {
 	const prShape = `{"outcome":"changes","prTitle":"...","prBody":"..."}`
 	const bareShape = `{"outcome":"changes"}`
-	for _, text := range []func(courierv1alpha1.Mode) string{harnessFraming, outcomeClarification} {
+	for _, text := range []func(courierv1alpha1.Mode) string{harnessFraming, func(mode courierv1alpha1.Mode) string { return outcomeClarification(mode, nil) }} {
 		for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeResolveIssue, courierv1alpha1.ModeContribute} {
 			doc := text(mode)
 			if !strings.Contains(doc, prShape) {
@@ -328,6 +329,65 @@ func TestHarnessFramingCarriesTheModeGrammar(t *testing.T) {
 				t.Fatalf("mode %s: the changes shape the text teaches must parse: pr = %#v, err = %v", mode, pr, err)
 			}
 		}
+	}
+}
+
+// TestOutcomeClarificationIsLaneGated ties the correction prompt to the
+// lane's escalation grant (#930 review): a lane that grants escalation is
+// offered the escalated declaration and its bounds, and the shape the text
+// teaches parses; a lane that grants none keeps the text byte-for-byte as
+// before the grant. The clarification's digest moves with the grant, so the
+// provenance record pins the exact bytes the run can receive.
+func TestOutcomeClarificationIsLaneGated(t *testing.T) {
+	const escalatedShape = `{"outcome":"escalated","escalation":{"decisionNeeded":"...","alternativesConsidered":["..."],"evidence":"...","workCompleted":"..."}}`
+	policy := &courierv1alpha1.EscalationPolicy{Target: "design-review-lane"}
+
+	granted := outcomeClarification(courierv1alpha1.ModeResolveIssue, policy)
+	if !strings.Contains(granted, escalatedShape) {
+		t.Fatalf("escalation lane: the clarification never offers the escalated declaration shape:\n%s", granted)
+	}
+	if _, _, _, escalation, err := parseOutcome(escalatedShape, courierv1alpha1.ModeResolveIssue); err != nil || escalation == nil {
+		t.Fatalf("escalation lane: the escalated shape the text teaches must parse: err = %v", err)
+	}
+	for _, bound := range []string{
+		fmt.Sprintf("at most %d bytes", courierv1alpha1.MaxEscalationDecisionBytes),
+		fmt.Sprintf("at most %d entries", courierv1alpha1.MaxEscalationAlternatives),
+	} {
+		if !strings.Contains(granted, bound) {
+			t.Fatalf("escalation lane: the clarification never renders the bound %q:\n%s", bound, granted)
+		}
+	}
+
+	denied := outcomeClarification(courierv1alpha1.ModeResolveIssue, nil)
+	if strings.Contains(denied, "escalated") {
+		t.Fatalf("no-escalation lane: the clarification offers an outcome the lane could not use:\n%s", denied)
+	}
+
+	// The digest must record the grant: the same run assembled with and
+	// without the policy carries different outcome.clarification sections.
+	clarificationDigest := func(escalation *courierv1alpha1.EscalationPolicy) string {
+		surface, err := AssembleModelSurface(testBindings(), nil, nil, ModelSurfaceInputs{
+			GatewayTransport: "openai",
+			Mode:             courierv1alpha1.ModeResolveIssue,
+			Escalation:       escalation,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded modelSurface
+		if err := json.Unmarshal(surface.Encoding, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		for _, section := range decoded.Sections {
+			if section.Name == "outcome.clarification" {
+				return section.Digest
+			}
+		}
+		t.Fatalf("sections = %+v, want an outcome.clarification section", decoded.Sections)
+		return ""
+	}
+	if grantedDigest, deniedDigest := clarificationDigest(policy), clarificationDigest(nil); grantedDigest == deniedDigest {
+		t.Fatalf("the clarification digest never moved with the lane's escalation grant: %s", grantedDigest)
 	}
 }
 
@@ -399,6 +459,7 @@ func TestCriteriaEnvelopeIsPinnedIntoTheCoordinatorSession(t *testing.T) {
 		GatewayTransport: "openai",
 		CriteriaJSON:     criteriaJSON,
 		Mode:             inv.Mode,
+		Escalation:       inv.Escalation,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -427,7 +488,7 @@ func TestCriteriaEnvelopeIsPinnedIntoTheCoordinatorSession(t *testing.T) {
 		name, text string
 	}{
 		{"coordinator.framing", harnessFraming(inv.Mode)},
-		{"outcome.clarification", outcomeClarification(inv.Mode)},
+		{"outcome.clarification", outcomeClarification(inv.Mode, inv.Escalation)},
 	} {
 		var match bool
 		for _, candidate := range decoded.Sections {

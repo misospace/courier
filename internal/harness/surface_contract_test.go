@@ -237,7 +237,7 @@ func surfaceCoordinatorNotices(t *testing.T, c *Coordinator, skillful bool) []su
 	t.Helper()
 	sections := []surfaceSection{
 		{owner: "notice: injected control turn (controlTurnText)", text: controlTurnText},
-		{owner: "notice: outcome clarification (outcomeClarification)", text: outcomeClarification(surfaceSurfaceMode)},
+		{owner: "notice: outcome clarification (outcomeClarification)", text: outcomeClarification(surfaceSurfaceMode, nil)},
 		{owner: "notice: step-boundary compaction digest (compactDigest)", text: compactDigest(2, []Message{
 			{Role: "user", Content: "earlier directive"},
 			{Role: "tool", Content: "earlier tool output"},
