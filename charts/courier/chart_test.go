@@ -754,7 +754,22 @@ func TestChartTwoTokenServiceArgsWinOverValues(t *testing.T) {
 // the final argv cmd/main.go parses.
 func managerContainerArgs(t *testing.T, rendered string) []string {
 	t.Helper()
-	doc := findDocument(t, rendered, "kind: Deployment", "name: courier")
+	return deploymentContainerArgs(t, rendered, "courier", "main")
+}
+
+// consoleContainerArgs returns the console Deployment's console container
+// args: the final argv cmd/courier-console parses.
+func consoleContainerArgs(t *testing.T, rendered string) []string {
+	t.Helper()
+	return deploymentContainerArgs(t, rendered, "courier-console", "console")
+}
+
+// deploymentContainerArgs yaml.Unmarshals the named Deployment from the
+// rendered output and returns the named container's args, immune to how the
+// YAML renderer spells the sequence.
+func deploymentContainerArgs(t *testing.T, rendered, deploymentName, containerName string) []string {
+	t.Helper()
+	doc := findDocument(t, rendered, "kind: Deployment", "name: "+deploymentName)
 	var deployment struct {
 		Spec struct {
 			Template struct {
@@ -768,14 +783,14 @@ func managerContainerArgs(t *testing.T, rendered string) []string {
 		} `json:"spec"`
 	}
 	if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
-		t.Fatalf("unmarshal manager Deployment: %v", err)
+		t.Fatalf("unmarshal %s Deployment: %v", deploymentName, err)
 	}
 	for _, container := range deployment.Spec.Template.Spec.Containers {
-		if container.Name == "main" {
+		if container.Name == containerName {
 			return container.Args
 		}
 	}
-	t.Fatal("manager Deployment has no main container")
+	t.Fatalf("%s Deployment has no %s container", deploymentName, containerName)
 	return nil
 }
 
@@ -1133,11 +1148,66 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if strings.Contains(retention, "--done-retention=15m") {
 		t.Fatal("two-token --done-retention arg did not win over the retention.done value")
 	}
-	if count := strings.Count(retention, "--done-retention"); count != 1 {
-		t.Fatalf("two-token --done-retention produced %d mentions, want exactly 1:\n%s", count, retention)
+	// Counts anchor to the manager Deployment so unrelated documents can't trip them.
+	retentionDoc := findDocument(t, retention, "kind: Deployment", "name: courier")
+	if count := strings.Count(retentionDoc, "--done-retention"); count != 1 {
+		t.Fatalf("two-token --done-retention produced %d mentions, want exactly 1:\n%s", count, retentionDoc)
 	}
-	if count := strings.Count(retention, "5m"); count != 1 {
-		t.Fatalf("two-token --done-retention value produced %d mentions, want exactly 1:\n%s", count, retention)
+	if count := strings.Count(retentionDoc, "5m"); count != 1 {
+		t.Fatalf("two-token --done-retention value produced %d mentions, want exactly 1:\n%s", count, retentionDoc)
+	}
+
+	// failed-retention: the values-derived flag must not ride behind the
+	// operator's two-token override.
+	failedRetention := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "retention.failed=72h",
+		"--set", "controllers.main.containers.main.args={--failed-retention,48h}",
+	)
+	if strings.Contains(failedRetention, "--failed-retention=72h") {
+		t.Fatal("two-token --failed-retention arg did not win over the retention.failed value")
+	}
+	failedRetentionDoc := findDocument(t, failedRetention, "kind: Deployment", "name: courier")
+	if count := strings.Count(failedRetentionDoc, "--failed-retention"); count != 1 {
+		t.Fatalf("two-token --failed-retention produced %d mentions, want exactly 1:\n%s", count, failedRetentionDoc)
+	}
+	if count := strings.Count(failedRetentionDoc, "48h"); count != 1 {
+		t.Fatalf("two-token --failed-retention value produced %d mentions, want exactly 1:\n%s", count, failedRetentionDoc)
+	}
+
+	// needs-human-retention: the values-derived flag must not ride behind the
+	// operator's two-token override.
+	needsHumanRetention := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "retention.needsHuman=240h",
+		"--set", "controllers.main.containers.main.args={--needs-human-retention,120h}",
+	)
+	if strings.Contains(needsHumanRetention, "--needs-human-retention=240h") {
+		t.Fatal("two-token --needs-human-retention arg did not win over the retention.needsHuman value")
+	}
+	needsHumanRetentionDoc := findDocument(t, needsHumanRetention, "kind: Deployment", "name: courier")
+	if count := strings.Count(needsHumanRetentionDoc, "--needs-human-retention"); count != 1 {
+		t.Fatalf("two-token --needs-human-retention produced %d mentions, want exactly 1:\n%s", count, needsHumanRetentionDoc)
+	}
+	if count := strings.Count(needsHumanRetentionDoc, "120h"); count != 1 {
+		t.Fatalf("two-token --needs-human-retention value produced %d mentions, want exactly 1:\n%s", count, needsHumanRetentionDoc)
+	}
+
+	// terminal-audit-keep: a chart-appended --terminal-audit-keep=9 behind the
+	// operator's two-token override would make the flag-name count 2.
+	terminalAuditKeep := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "retention.auditKeep=9",
+		"--set-string", "controllers.main.containers.main.args={--terminal-audit-keep,5}",
+	)
+	if strings.Contains(terminalAuditKeep, "--terminal-audit-keep=9") {
+		t.Fatal("two-token --terminal-audit-keep arg did not win over the retention.auditKeep value")
+	}
+	terminalAuditKeepDoc := findDocument(t, terminalAuditKeep, "kind: Deployment", "name: courier")
+	if count := strings.Count(terminalAuditKeepDoc, "--terminal-audit-keep"); count != 1 {
+		t.Fatalf("two-token --terminal-audit-keep produced %d mentions, want exactly 1:\n%s", count, terminalAuditKeepDoc)
+	}
+	// Pin the token adjacent to the flag in the parsed argv instead of
+	// counting the literal, whose YAML spelling a numeric value may change.
+	if !nextArgTokenIs(managerContainerArgs(t, terminalAuditKeep), "--terminal-audit-keep", "5") {
+		t.Fatalf("two-token --terminal-audit-keep value token 5 does not follow the flag:\n%s", terminalAuditKeepDoc)
 	}
 
 	// leader-election-id: same rule for the ownership value.
@@ -1178,6 +1248,85 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if strings.Contains(lanes, "courier-bootstrap-lane-profiles") {
 		t.Fatal("explicit --bootstrap-lane-profiles-file arg still rendered the chart ConfigMap")
 	}
+
+	// cron-schedules-file: an explicit two-token arg suppresses the whole
+	// ConfigMap + mount + flag injection while the poll interval survives.
+	cron := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "cron.schedules.nightly.repo=misospace/courier",
+		"--set", "cron.schedules.nightly.issue=15",
+		"--set", "cron.schedules.nightly.lane=frontier",
+		"--set", "cron.schedules.nightly.schedule=* * * * *",
+		"--set", "cron.pollInterval=45s",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--cron-schedules-file,/custom/schedules.yaml}",
+	)
+	if !strings.Contains(cron, "/custom/schedules.yaml") {
+		t.Fatal("two-token --cron-schedules-file arg missing from output")
+	}
+	cronDoc := findDocument(t, cron, "kind: Deployment", "name: courier")
+	if count := strings.Count(cronDoc, "--cron-schedules-file"); count != 1 {
+		t.Fatalf("two-token --cron-schedules-file produced %d mentions, want exactly 1:\n%s", count, cronDoc)
+	}
+	for _, unwanted := range []string{
+		"courier-cron-schedules",
+		"/etc/courier/cron-schedules",
+		"--cron-schedules-file=/etc/courier/cron-schedules/schedules.yaml",
+	} {
+		if strings.Contains(cron, unwanted) {
+			t.Fatalf("two-token --cron-schedules-file arg did not disable the cron transport: output contains %q:\n%s", unwanted, cron)
+		}
+	}
+	if !strings.Contains(cronDoc, "--cron-poll-interval=45s") {
+		t.Fatalf("cron poll interval lost under explicit-arg precedence:\n%s", cronDoc)
+	}
+
+	// skill-bundles-file: an explicit two-token arg suppresses the whole
+	// ConfigMap + mount + flag injection.
+	bundles := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "skillBundles.local.source=/etc/courier/skill-bundles/local",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--skill-bundles-file,/custom/bundles.yaml}",
+	)
+	if !strings.Contains(bundles, "/custom/bundles.yaml") {
+		t.Fatal("two-token --skill-bundles-file arg missing from output")
+	}
+	bundlesDoc := findDocument(t, bundles, "kind: Deployment", "name: courier")
+	if count := strings.Count(bundlesDoc, "--skill-bundles-file"); count != 1 {
+		t.Fatalf("two-token --skill-bundles-file produced %d mentions, want exactly 1:\n%s", count, bundlesDoc)
+	}
+	for _, unwanted := range []string{
+		"courier-bootstrap-skill-bundles",
+		"/etc/courier/skill-bundles-config",
+	} {
+		if strings.Contains(bundles, unwanted) {
+			t.Fatalf("two-token --skill-bundles-file arg did not disable the skillBundles transport: output contains %q:\n%s", unwanted, bundles)
+		}
+	}
+
+	// external-capacity-checks-file: an explicit two-token arg disables the
+	// chart transport: no ConfigMap, no mount, no injected flag, no checksum.
+	capacity := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=minimax-pool",
+		"--set", "externalCapacity.checks[0].provider=minimax",
+		"--set", "externalCapacity.checks[0].credentialSecretName=courier-minimax",
+		"--set", "externalCapacity.checks[0].credentialSecretKey=token",
+		"--set", "controllers.main.containers.main.args={--leader-elect,--external-capacity-checks-file,/custom/checks.yaml}",
+	)
+	if !strings.Contains(capacity, "/custom/checks.yaml") {
+		t.Fatal("two-token --external-capacity-checks-file arg missing from output")
+	}
+	capacityDoc := findDocument(t, capacity, "kind: Deployment", "name: courier")
+	if count := strings.Count(capacityDoc, "--external-capacity-checks-file"); count != 1 {
+		t.Fatalf("two-token --external-capacity-checks-file produced %d mentions, want exactly 1:\n%s", count, capacityDoc)
+	}
+	for _, unwanted := range []string{
+		"courier-external-capacity-checks",
+		"/etc/courier/external-capacity",
+		"checksum/configMaps",
+	} {
+		if strings.Contains(capacity, unwanted) {
+			t.Fatalf("two-token --external-capacity-checks-file arg did not disable the externalCapacity transport: output contains %q:\n%s", unwanted, capacity)
+		}
+	}
 }
 
 // findDocument returns the YAML document (a block of the multi-doc helm
@@ -1201,6 +1350,19 @@ func findDocument(t *testing.T, output, kindLine, nameLine string) string {
 	}
 	t.Fatalf("no document with a line %q and a line %q", kindLine, nameLine)
 	return ""
+}
+
+// nextArgTokenIs reports whether parsed args carry flag immediately followed
+// by token. It pins a two-token value to its own flag instead of counting the
+// literal anywhere in the document, and operates on the argv the binary
+// parses rather than the YAML rendering of the args list.
+func nextArgTokenIs(args []string, flag, token string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag {
+			return args[i+1] == token
+		}
+	}
+	return false
 }
 
 // missingDocuments returns every document (a block of the multi-doc helm
@@ -4085,6 +4247,177 @@ func TestChartOperatorConsoleHeaderToTokenArgsOverride(t *testing.T) {
 		if strings.Contains(tokenized, unwanted) {
 			t.Fatalf("header-to-token args-override console unexpectedly contains %q:\n%s", unwanted, tokenized)
 		}
+	}
+}
+
+// TestChartTwoTokenConsoleArgsWinOverValues pins #1054 on the console: a
+// double-dash two-token override (bare flag + separate value token) suppresses
+// the values-derived console flags the same way the inline and single-dash
+// spellings do.
+func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	peers := []string{"--set-json", `operatorConsole.auth.headerAllowedPeers=[{"podSelector":{"app.kubernetes.io/name":"oauth2-proxy"}}]`}
+
+	// auth-mode: a two-token --auth-mode override on a values token-mode console
+	// renders the header console — no injected --auth-mode= and the header-ingress
+	// boundary the mode requires. The chart only injects session-key and
+	// operator-tokens flags while the effective mode is token (the same miss
+	// that injects --auth-mode=token), so those absences add no coverage here.
+	headerForced := runHelm(t, chartDir, operatorConsoleRenderArgs(append([]string{
+		"--set-string", "controllers.console.containers.console.args[0]=--auth-mode",
+		"--set-string", "controllers.console.containers.console.args[1]=header",
+		"--set-string", "controllers.console.containers.console.args[2]=--trusted-header=X-Lab-User",
+	}, peers...)...)...)
+	authModeDeployment := findDocument(t, headerForced, "kind: Deployment", "name: courier-console")
+	if strings.Contains(authModeDeployment, "--auth-mode=") {
+		t.Fatalf("two-token --auth-mode override did not suppress the values-derived --auth-mode flag:\n%s", authModeDeployment)
+	}
+	if count := strings.Count(authModeDeployment, "--auth-mode"); count != 1 {
+		t.Fatalf("two-token --auth-mode produced %d mentions in the console Deployment, want exactly 1:\n%s", count, authModeDeployment)
+	}
+	if !strings.Contains(headerForced, "name: courier-console-header-ingress") {
+		t.Fatalf("two-token --auth-mode header console rendered no header-ingress boundary:\n%s", headerForced)
+	}
+
+	// trusted-header: a two-token --trusted-header override on a values header
+	// console replaces the values-derived flag instead of being shadowed by it.
+	headerRaw := runHelm(t, chartDir, operatorConsoleHeaderRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--trusted-header",
+		"--set-string", "controllers.console.containers.console.args[1]=X-Proxy-User",
+	)...)
+	trustedHeaderDeployment := findDocument(t, headerRaw, "kind: Deployment", "name: courier-console")
+	if strings.Contains(trustedHeaderDeployment, "--trusted-header=") {
+		t.Fatalf("two-token --trusted-header override did not suppress the values-derived flag:\n%s", trustedHeaderDeployment)
+	}
+	if count := strings.Count(trustedHeaderDeployment, "--trusted-header"); count != 1 {
+		t.Fatalf("two-token --trusted-header produced %d mentions in the console Deployment, want exactly 1:\n%s", count, trustedHeaderDeployment)
+	}
+	if !strings.Contains(headerRaw, "name: courier-console-header-ingress") {
+		t.Fatalf("two-token --trusted-header header console rendered no header-ingress boundary:\n%s", headerRaw)
+	}
+
+	// backend-url and forge-base-url: two-token overrides beat the values-derived
+	// flags instead of being shadowed by appended chart flags.
+	urlsOverridden := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.backendURL=http://courier-main.ns.svc",
+		"--set", "operatorConsole.forgeURL=http://forge.internal",
+		"--set-string", "controllers.console.containers.console.args[0]=--backend-url",
+		"--set-string", "controllers.console.containers.console.args[1]=http://raw-backend",
+		"--set-string", "controllers.console.containers.console.args[2]=--forge-base-url",
+		"--set-string", "controllers.console.containers.console.args[3]=http://raw-forge",
+	)...)
+	urlsDeployment := findDocument(t, urlsOverridden, "kind: Deployment", "name: courier-console")
+	if strings.Contains(urlsDeployment, "--backend-url=http://courier-main.ns.svc") || strings.Contains(urlsDeployment, "--forge-base-url=http://forge.internal") {
+		t.Fatalf("two-token URL overrides did not suppress the values-derived flags:\n%s", urlsDeployment)
+	}
+	if count := strings.Count(urlsDeployment, "--backend-url"); count != 1 {
+		t.Fatalf("two-token --backend-url produced %d mentions in the console Deployment, want exactly 1:\n%s", count, urlsDeployment)
+	}
+	if count := strings.Count(urlsDeployment, "--forge-base-url"); count != 1 {
+		t.Fatalf("two-token --forge-base-url produced %d mentions in the console Deployment, want exactly 1:\n%s", count, urlsDeployment)
+	}
+	if !strings.Contains(urlsDeployment, "http://raw-backend") || !strings.Contains(urlsDeployment, "http://raw-forge") {
+		t.Fatalf("two-token URL overrides are missing from the console args:\n%s", urlsDeployment)
+	}
+
+	// bind: a two-token --bind suppresses the port-derived flag. The chart
+	// derives the Service targetPort and probes from operatorConsole.port, so
+	// set it to the same value and the render stays internally consistent.
+	bindOverride := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.port=9999",
+		"--set-string", "controllers.console.containers.console.args[0]=--bind",
+		"--set-string", "controllers.console.containers.console.args[1]=:9999",
+	)...)
+	if strings.Contains(bindOverride, "--bind=:9999") {
+		t.Fatalf("two-token bind override did not suppress the port-derived flag:\n%s", bindOverride)
+	}
+	bindDeployment := findDocument(t, bindOverride, "kind: Deployment", "name: courier-console")
+	if count := strings.Count(bindDeployment, "--bind"); count != 1 {
+		t.Fatalf("two-token --bind produced %d mentions in the console Deployment, want exactly 1:\n%s", count, bindDeployment)
+	}
+	if !nextArgTokenIs(consoleContainerArgs(t, bindOverride), "--bind", ":9999") {
+		t.Fatalf("two-token --bind value token :9999 does not follow the flag:\n%s", bindOverride)
+	}
+
+	// session-key-file and operator-tokens-file at the canonical paths in the
+	// split-value spelling: the bare flag consumes the next argument, so the
+	// chart appends no values-derived duplicate — exactly one occurrence each.
+	credentialFiles := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set-string", "controllers.console.containers.console.args[0]=--session-key-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/etc/courier/console/session-key",
+		"--set-string", "controllers.console.containers.console.args[2]=--operator-tokens-file",
+		"--set-string", "controllers.console.containers.console.args[3]=/etc/courier/console/tokens",
+	)...)
+	credentialDeployment := findDocument(t, credentialFiles, "kind: Deployment", "name: courier-console")
+	for _, pin := range [][2]string{
+		{"--session-key-file", "/etc/courier/console/session-key"},
+		{"--operator-tokens-file", "/etc/courier/console/tokens"},
+	} {
+		flag, token := pin[0], pin[1]
+		if n := strings.Count(credentialDeployment, flag); n != 1 {
+			t.Fatalf("split-value raw %s rendered %d occurrences, want exactly 1 (no values-derived duplicate):\n%s", flag, n, credentialDeployment)
+		}
+		if !nextArgTokenIs(consoleContainerArgs(t, credentialFiles), flag, token) {
+			t.Fatalf("split-value raw %s value token %s does not follow the flag:\n%s", flag, token, credentialDeployment)
+		}
+	}
+
+	// contribute-token-file and readapi-token-file at the canonical paths in the
+	// split-value spelling: the bare flag consumes the next argument, so the
+	// chart appends no values-derived duplicate — exactly one occurrence each.
+	contributeFiles := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.contribute.url=http://courier-contribute-api",
+		"--set", "operatorConsole.contribute.tokenSecret=contribute-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--contribute-token-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/etc/courier/console/contribute-token",
+	)...)
+	contributeDeployment := findDocument(t, contributeFiles, "kind: Deployment", "name: courier-console")
+	if n := strings.Count(contributeDeployment, "--contribute-token-file"); n != 1 {
+		t.Fatalf("split-value raw --contribute-token-file rendered %d occurrences, want exactly 1 (no values-derived duplicate):\n%s", n, contributeDeployment)
+	}
+	if !nextArgTokenIs(consoleContainerArgs(t, contributeFiles), "--contribute-token-file", "/etc/courier/console/contribute-token") {
+		t.Fatalf("split-value raw --contribute-token-file value token does not follow the flag:\n%s", contributeDeployment)
+	}
+
+	readAPI := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
+		"--set-string", "controllers.console.containers.console.args[0]=--readapi-token-file",
+		"--set-string", "controllers.console.containers.console.args[1]=/etc/courier/console/readapi-token",
+	)...)
+	readAPIDeployment := findDocument(t, readAPI, "kind: Deployment", "name: courier-console")
+	if n := strings.Count(readAPIDeployment, "--readapi-token-file"); n != 1 {
+		t.Fatalf("split-value raw --readapi-token-file rendered %d occurrences, want exactly 1 (no values-derived duplicate):\n%s", n, readAPIDeployment)
+	}
+	if !nextArgTokenIs(consoleContainerArgs(t, readAPI), "--readapi-token-file", "/etc/courier/console/readapi-token") {
+		t.Fatalf("split-value raw --readapi-token-file value token does not follow the flag:\n%s", readAPIDeployment)
+	}
+
+	// cookie-secure is a boolean: a bare --cookie-secure records a value and
+	// consumes nothing, so it suppresses the derived --cookie-secure= flag
+	// without swallowing the next flag, and the inline --bind suppresses too.
+	// operatorConsole.port matches the inline bind so the Service targetPort
+	// and probes derived from it keep routing to the port the binary binds.
+	cookieSet := runHelm(t, chartDir, operatorConsoleRenderArgs(
+		"--set", "operatorConsole.port=9999",
+		"--set-string", "controllers.console.containers.console.args[0]=--cookie-secure",
+		"--set-string", "controllers.console.containers.console.args[1]=--bind=:9999",
+	)...)
+	if strings.Contains(cookieSet, "--cookie-secure=") {
+		t.Fatalf("bare --cookie-secure did not suppress the derived --cookie-secure flag:\n%s", cookieSet)
+	}
+	cookieDeployment := findDocument(t, cookieSet, "kind: Deployment", "name: courier-console")
+	if count := strings.Count(cookieDeployment, "--bind"); count != 1 {
+		t.Fatalf("bare boolean --cookie-secure swallowed the next flag: --bind produced %d mentions in the console Deployment, want exactly 1:\n%s", count, cookieDeployment)
+	}
+	if count := strings.Count(cookieDeployment, "--cookie-secure"); count != 1 {
+		t.Fatalf("bare --cookie-secure produced %d mentions in the console Deployment, want exactly 1:\n%s", count, cookieDeployment)
 	}
 }
 
