@@ -694,6 +694,30 @@ func TestUpdateLicenseDriftAborts(t *testing.T) {
 	}
 }
 
+func TestUpdateRejectsDriftedTree(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, "1.0.0", designPayload())
+	writeFile(t, filepath.Join(dir, "design", "theme.js"), []byte("/* drifted locally */\n"))
+	before := snapshotTree(t, dir)
+
+	tarball := releaseTarball(t, "2.0.0", designPayload())
+	called := 0
+	stub := func(string) ([]byte, error) { called++; return tarball, nil }
+	err := Update(dir, "2.0.0", sha256Hex(tarball), stub)
+	if err == nil {
+		t.Fatal("Update accepted a drifted tree")
+	}
+	if !strings.Contains(err.Error(), "existing vendor tree") {
+		t.Fatalf("error does not name the tree precondition: %v", err)
+	}
+	if called != 0 {
+		t.Fatalf("Update called download %d times against a drifted tree", called)
+	}
+	if after := snapshotTree(t, dir); after != before {
+		t.Fatal("Update wrote files against a drifted tree")
+	}
+}
+
 func TestUpdatePrunesDroppedFiles(t *testing.T) {
 	dir := t.TempDir()
 	oldPayload := designPayload()

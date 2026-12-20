@@ -381,7 +381,9 @@ func Download(url string) ([]byte, error) {
 
 // Update downloads the canonical release tarball for version, verifies it
 // against the operator-supplied digest and its own manifest, and only then
-// writes the payload, manifest, and a rewritten PIN.json.
+// writes the payload, manifest, and a rewritten PIN.json. It first runs the
+// offline VerifyTree gate over the existing tree, so a drifted tree fails the
+// update before any download or write.
 //
 // LICENSE is not part of the tarball. Before the pin's licenseFile.url may
 // claim the new version, Update re-fetches the license from the new tag's
@@ -399,6 +401,9 @@ func Update(vendorDir, version, digestHex string, download func(string) ([]byte,
 	}
 	if !isHex64(digestHex) {
 		return fmt.Errorf("digest %q is not 64 lowercase hex chars", digestHex)
+	}
+	if err := VerifyTree(vendorDir); err != nil {
+		return fmt.Errorf("existing vendor tree: %w", err)
 	}
 	url := CanonicalReleaseURL(version)
 	tarball, err := download(url)

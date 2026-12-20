@@ -30,7 +30,8 @@
     });
   }
 
-  if (document.readyState === "loading") {
+  // This script sits at the end of <body>, so wire now when the buttons are parsed and defer only when they are not.
+  if (document.readyState === "loading" && !document.querySelector(".theme-switch button[data-ms-theme]")) {
     document.addEventListener("DOMContentLoaded", wire);
   } else {
     wire();

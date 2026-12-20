@@ -72,11 +72,13 @@ go run ./cmd/msui-vendor reanchor
 ```
 
 Update to a new release. Read the new digest from the release's `.sha256`
-asset first, then pass version and digest together. The command downloads the
-canonical release URL, verifies the tarball against the digest you supplied,
-verifies every file against the manifest, and only then writes. On any
-mismatch it writes nothing. It rewrites the design files, `manifest.json`, and
-`PIN.json`, and it never touches `LICENSE`:
+asset first, then pass version and digest together. The command first runs
+the offline verify gate over the existing tree, so a drifted tree fails
+before any download or write. It then downloads the canonical release URL,
+verifies the tarball against the digest you supplied, verifies every file
+against the manifest, and only then writes. On any mismatch it writes
+nothing. It rewrites the design files, `manifest.json`, and `PIN.json`, and
+it never touches `LICENSE`:
 
 ```sh
 go run ./cmd/msui-vendor update --version X.Y.Z --digest <64-hex-sha256>
