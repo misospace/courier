@@ -112,6 +112,18 @@ func boundReason(reason string) string {
 	return reason[:limit] + executor.TerminationTruncationSuffix
 }
 
+// terminationRedactor builds the trusted redaction policy the termination
+// handoff applies to model-authored text (#930): every secret-bearing
+// environment value the control process holds is registered, so a credential
+// the model quotes into a brief never survives into the handoff line, the
+// persisted terminal result, or the source report. It is the same policy the
+// legacy executor's reporter registers, scoped to this process's environment.
+func terminationRedactor() *courierlog.Redactor {
+	red := courierlog.NewRedactor()
+	red.RegisterEnvironment(os.Environ())
+	return red
+}
+
 func main() {
 	if err := runArgs(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "courier-control: %v\n", err)
@@ -1253,7 +1265,10 @@ func terminationFor(result executor.HarnessResult, escalationTarget string) term
 		exit, phase, handoffResult, outcome = 2, "NeedsHuman", "needs-human", string(result.Outcome)
 		category = string(courierv1alpha1.TerminalDiagnosticCategoryEscalated)
 		if result.Escalation != nil {
-			escalation = &courierv1alpha1.Escalation{Target: escalationTarget, Brief: *result.Escalation}
+			// The brief is model text: the trusted redaction policy applies
+			// to every field before the record reaches the handoff line, the
+			// persisted terminal result, or the source report (#930).
+			escalation = &courierv1alpha1.Escalation{Target: escalationTarget, Brief: *executor.RedactEscalationBrief(terminationRedactor(), result.Escalation)}
 		}
 	case result.Outcome == executor.OutcomeCapacityExhausted:
 		// Confirmed execution-capacity exhaustion travels as its own

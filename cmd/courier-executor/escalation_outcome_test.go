@@ -178,6 +178,49 @@ func TestRunEscalatedDeclarationWithoutDecisionBecomesFailed(t *testing.T) {
 	}
 }
 
+// TestRunEscalatedBriefRedactsRegisteredCredentials pins the security
+// boundary on the legacy producer (#930): the brief is model text, so a
+// registered credential quoted into any of its fields — including each
+// alternative — must be redacted before it reaches the handoff record and the
+// posted comment. The lane's target is operator configuration and survives.
+func TestRunEscalatedBriefRedactsRegisteredCredentials(t *testing.T) {
+	const synthetic = "synthetic-provider-key-0123456789"
+	t.Setenv("SYNTHETIC_PROVIDER_KEY", synthetic)
+	brief := map[string]any{
+		"decisionNeeded":         "which credential should the run use? " + synthetic,
+		"alternativesConsidered": []string{"rotate " + synthetic, "revoke " + synthetic},
+		"evidence":               "the trace shows " + synthetic,
+		"workCompleted":          "verified against " + synthetic,
+	}
+	code, handoff, comments := escalationRun(t, brief, `{"target":"design-queue"}`)
+	if code != exitNeedsHuman {
+		t.Fatalf("run exit code = %d, want %d", code, exitNeedsHuman)
+	}
+	record, ok := handoff["escalation"].(map[string]any)
+	if !ok {
+		t.Fatalf("handoff carries no escalation record: %#v", handoff)
+	}
+	if record["target"] != "design-queue" {
+		t.Fatalf("escalation target = %v, want the lane's declared target", record["target"])
+	}
+	encoded, err := json.Marshal(handoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), synthetic) {
+		t.Fatalf("handoff retains the credential: %s", encoded)
+	}
+	if !strings.Contains(string(encoded), "[REDACTED]") {
+		t.Fatalf("handoff lost the redaction placeholder: %s", encoded)
+	}
+	if len(comments) != 1 {
+		t.Fatalf("comments = %d, want the escalation brief posted once", len(comments))
+	}
+	if strings.Contains(comments[0], synthetic) {
+		t.Fatalf("posted comment retains the credential: %q", comments[0])
+	}
+}
+
 // TestRunOverBoundEscalationBriefBecomesFailed pins that an over-bound brief
 // is refused whole: the declaration is invalid, never truncated into a
 // plausible escalation.

@@ -252,14 +252,17 @@ func (r reporter) classifyEscalated(ctx context.Context, decl outcomeDeclaration
 		return failedWith("opencode wrote an invalid outcome declaration: escalation is required for outcome escalated", terminalCategoryUnknown)
 	}
 	r.emitOutcomeDeclared(outcomeEscalated)
-	decision := decl.Escalation.DecisionNeeded
+	// The brief is model text: the run's trusted redaction policy applies to
+	// every field before the brief reaches the comment, the handoff record,
+	// or the reason (#930).
+	brief := executor.RedactEscalationBrief(r.red, decl.Escalation)
 	target := executor.EscalationTarget(r.cfg.Escalation)
 	if target == "" {
-		r.postOutcomeComment(ctx, "**Courier needs a decision** (run "+r.cfg.RunID+")\n\n"+decision)
-		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator needs a decision: " + decision + "; the lane grants no escalation target", Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision}
+		r.postOutcomeComment(ctx, "**Courier needs a decision** (run "+r.cfg.RunID+")\n\n"+brief.DecisionNeeded)
+		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator needs a decision: " + brief.DecisionNeeded + "; the lane grants no escalation target", Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision}
 	}
-	r.postOutcomeComment(ctx, escalationComment(r.cfg.RunID, decl.Escalation))
-	return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator escalated an unresolved design question", Outcome: outcomeEscalated, Category: terminalCategoryEscalated, Escalation: &courierv1alpha1.Escalation{Target: target, Brief: *decl.Escalation}}
+	r.postOutcomeComment(ctx, escalationComment(r.cfg.RunID, brief))
+	return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator escalated an unresolved design question", Outcome: outcomeEscalated, Category: terminalCategoryEscalated, Escalation: &courierv1alpha1.Escalation{Target: target, Brief: *brief}}
 }
 
 // escalationComment renders the comment an escalated ending posts: the brief

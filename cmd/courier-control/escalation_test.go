@@ -8,6 +8,7 @@ import (
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/executor"
+	courierlog "github.com/misospace/courier/internal/log"
 )
 
 // The escalated handoff (#930): an escalated run parks for a human like any
@@ -188,5 +189,44 @@ func TestEscalatedHandoffFitsTheTerminationBudget(t *testing.T) {
 	line := executor.MarshalTerminationLine(payload)
 	if len(line) > executor.MaxTerminationLineBytes {
 		t.Fatalf("handoff line is %d bytes, want <= %d", len(line), executor.MaxTerminationLineBytes)
+	}
+}
+
+// TestTerminationForEscalatedBriefRedactsRegisteredCredentials pins the
+// security boundary for #930: the brief is model text, so a registered
+// credential quoted into any of its fields — including each alternative —
+// must be redacted before the record reaches the handoff line, the persisted
+// terminal result, or the source report. The lane's target is operator
+// configuration and survives untouched.
+func TestTerminationForEscalatedBriefRedactsRegisteredCredentials(t *testing.T) {
+	const synthetic = "synthetic-forge-token-0123456789abcdef"
+	t.Setenv("SYNTHETIC_FORGE_TOKEN", synthetic)
+	brief := &courierv1alpha1.EscalationBrief{
+		DecisionNeeded:         "which credential should the run use? " + synthetic,
+		AlternativesConsidered: []string{"rotate " + synthetic, "revoke " + synthetic},
+		Evidence:               "the trace shows " + synthetic,
+		WorkCompleted:          "verified against " + synthetic,
+	}
+	payload := terminationFor(executor.HarnessResult{
+		Outcome:    executor.OutcomeEscalated,
+		Kind:       courierv1alpha1.NativeResultEscalated,
+		Reason:     "the coordinator escalated an unresolved design question",
+		Escalation: brief,
+	}, "design-queue")
+	if payload.Escalation == nil {
+		t.Fatal("payload carries no escalation record")
+	}
+	if payload.Escalation.Target != "design-queue" {
+		t.Fatalf("escalation target = %q, want the lane's declared target", payload.Escalation.Target)
+	}
+	line := executor.MarshalTerminationLine(payload)
+	if strings.Contains(line, synthetic) {
+		t.Fatalf("handoff line retains the credential: %s", line)
+	}
+	if !strings.Contains(line, courierlog.RedactedPlaceholder) {
+		t.Fatalf("handoff line lost the redaction placeholder: %s", line)
+	}
+	if err := executor.ValidateEscalationBrief(&payload.Escalation.Brief); err != nil {
+		t.Fatalf("redacted brief fails the whole-record validation the operator applies: %v", err)
 	}
 }

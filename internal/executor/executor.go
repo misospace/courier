@@ -18,6 +18,7 @@ import (
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/broker/grammar"
+	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/skills"
 	"github.com/misospace/courier/internal/source"
 )
@@ -172,6 +173,46 @@ func ValidateEscalationBrief(brief *courierv1alpha1.EscalationBrief) error {
 		return fmt.Errorf("escalation.workCompleted exceeds %d bytes", courierv1alpha1.MaxEscalationWorkCompletedBytes)
 	}
 	return nil
+}
+
+// RedactEscalationBrief returns a copy of brief with every model-authored
+// field passed through the run's trusted redaction policy (#930), so a
+// registered credential in model text never survives into the handoff line,
+// the durable status.escalation, or the source report. The target is operator
+// configuration and is not part of the brief. Redaction can lengthen a field —
+// the placeholder is longer than a short secret — so every field is cut back
+// to the API's own bound at a UTF-8 boundary after redaction, and the returned
+// brief passes ValidateEscalationBrief on the fields it carries. The input is
+// never mutated.
+func RedactEscalationBrief(red *courierlog.Redactor, brief *courierv1alpha1.EscalationBrief) *courierv1alpha1.EscalationBrief {
+	if brief == nil {
+		return nil
+	}
+	out := &courierv1alpha1.EscalationBrief{
+		DecisionNeeded: boundBriefField(red.Redact(brief.DecisionNeeded), courierv1alpha1.MaxEscalationDecisionBytes),
+		Evidence:       boundBriefField(red.Redact(brief.Evidence), courierv1alpha1.MaxEscalationEvidenceBytes),
+		WorkCompleted:  boundBriefField(red.Redact(brief.WorkCompleted), courierv1alpha1.MaxEscalationWorkCompletedBytes),
+	}
+	if brief.AlternativesConsidered != nil {
+		out.AlternativesConsidered = make([]string, 0, len(brief.AlternativesConsidered))
+		for _, alternative := range brief.AlternativesConsidered {
+			out.AlternativesConsidered = append(out.AlternativesConsidered, boundBriefField(red.Redact(alternative), courierv1alpha1.MaxEscalationAlternativeBytes))
+		}
+	}
+	return out
+}
+
+// boundBriefField cuts value to max bytes at a UTF-8 rune boundary so a
+// redaction placeholder can never push a brief field past the API's bound.
+func boundBriefField(value string, max int) string {
+	if len(value) <= max {
+		return value
+	}
+	limit := max
+	for limit > 0 && value[limit]&0xC0 == 0x80 {
+		limit--
+	}
+	return value[:limit]
 }
 
 // Command is a process command with no shell interpolation.
