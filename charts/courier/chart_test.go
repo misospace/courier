@@ -922,6 +922,173 @@ func TestChartManagerRawArgParseBoundary(t *testing.T) {
 	}
 }
 
+// TestChartManagerInjectedArgsRefuseArgBoundary pins the fail-closed
+// boundary guard beyond the listener families: a values-derived flag the
+// chart still has to inject cannot ride behind a raw positional argument,
+// --, or - that stops Go's flag parsing, so the render fails instead of
+// shipping an argv the manager never parses. The label-source row pins
+// that a bare boolean written behind the boundary does not count as
+// present: with every other injection suppressed, the bool alone still
+// refuses the render.
+func TestChartManagerInjectedArgsRefuseArgBoundary(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	dispatchValues := []string{
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://values-dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.queueLane=queue-x",
+		"--set", "dispatch.laneProfile=lane-y",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+	}
+	cases := []struct {
+		name    string
+		set     []string
+		mgr     []string
+		wantErr string
+	}{
+		{
+			name:    "default executor image behind --",
+			mgr:     []string{"--", "--executor-image=raw-exec"},
+			wantErr: "carry a positional argument, --, or -:",
+		},
+		{
+			name:    "metrics MCP URL behind a positional",
+			set:     []string{"--set", "executor.mcp.metricsURL=https://values-mcp.example.test"},
+			mgr:     []string{"positional", "--metrics-mcp-url=https://raw-mcp.example.test"},
+			wantErr: "carry a positional argument, --, or -:",
+		},
+		{
+			name:    "dispatch config behind --",
+			set:     dispatchValues,
+			mgr:     []string{"--", "--dispatch-base-url=https://raw-dispatch.example.test"},
+			wantErr: "carry a positional argument, --, or -:",
+		},
+		{
+			name:    "bare dispatch-enabled bool behind a positional",
+			set:     dispatchValues,
+			mgr:     []string{"positional", "--dispatch-enabled"},
+			wantErr: "carry a positional argument, --, or -:",
+		},
+		{
+			name: "label-source bool is the only pending injection behind a positional",
+			set: []string{
+				"--set", "labelSource.enabled=true",
+				"--set", "labelSource.repos={owner/one}",
+				"--set", "labelSource.lane=lane-y",
+				"--set", "labelSource.triggerLabel=",
+				"--set", "labelSource.fixLabel=",
+				"--set", "labelSource.pollInterval=",
+			},
+			mgr: []string{
+				"--observer-credential-secret=obs-creds",
+				"--label-source-repos=owner/one",
+				"--label-source-lane=lane-y",
+				"positional",
+				"--label-source-enabled",
+			},
+			wantErr: "carry a positional argument, --, or -:",
+		},
+		{
+			name: "operator-api token secret behind -",
+			set: []string{
+				"--set", "operatorAPI.enabled=true",
+				"--set", "operatorAPI.keySecret=values-ops",
+			},
+			mgr: []string{"-", "--operator-api-token-secret=raw-ops"},
+			// the listener family refuses first, with the #1039 guard
+			wantErr: "carry a positional argument or --",
+		},
+	}
+	for _, tc := range cases {
+		helmArgs := append([]string{"template", "courier", "."}, tc.set...)
+		for i, arg := range tc.mgr {
+			helmArgs = append(helmArgs, "--set-string", fmt.Sprintf("controllers.main.containers.main.args[%d]=%s", i, arg))
+		}
+		out, err := runHelmOutput(t, chartDir, helmArgs...)
+		if err == nil || !strings.Contains(out, tc.wantErr) {
+			t.Errorf("%s: render error = %v, want the boundary guard %q:\n%s", tc.name, err, tc.wantErr, out)
+		}
+	}
+}
+
+// TestChartManagerEffectiveArgvAfterParsedRegion parses the rendered
+// manager argv the way cmd/main.go does: a bare boolean consumes no next
+// argument, an explicit two-token raw flag wins over the values-derived
+// one, and the remaining values-derived injections land in the parsed
+// region where the manager actually reads them.
+func TestChartManagerEffectiveArgvAfterParsedRegion(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	bools := map[string]bool{
+		"dispatch-enabled": true, "dispatch-pr-fix-exclusions": true,
+		"label-source-enabled": true, "leader-elect": true,
+		"rebase-model-assist": true, "secure-mode": true, "zap-devel": true,
+	}
+
+	dispatchRendered := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://values-dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.queueLane=queue-x",
+		"--set", "dispatch.laneProfile=lane-y",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set-string", "controllers.main.containers.main.args[0]=--dispatch-enabled",
+		"--set-string", "controllers.main.containers.main.args[1]=--dispatch-base-url",
+		"--set-string", "controllers.main.containers.main.args[2]=https://raw-dispatch.example.test",
+	)
+	if count := strings.Count(dispatchRendered, "--dispatch-base-url"); count != 1 {
+		t.Fatalf("bare bool plus two-token --dispatch-base-url produced %d base-url flags, want exactly the user's:\n%s", count, dispatchRendered)
+	}
+	args := managerContainerArgs(t, dispatchRendered)
+	resolved, reachedEnd := parseGoFlagArgs(t, args, bools)
+	if !reachedEnd {
+		t.Fatalf("manager args did not parse to the end of the list, want every flag parsed:\n%v", args)
+	}
+	if got := resolved["dispatch-enabled"]; got != "true" {
+		t.Fatalf("parsed --dispatch-enabled = %q, want the bare boolean %q to consume no next argument:\n%v", got, "true", args)
+	}
+	if got := resolved["dispatch-base-url"]; got != "https://raw-dispatch.example.test" {
+		t.Fatalf("parsed --dispatch-base-url = %q, want the raw two-token override (the values-derived flag rode behind it):\n%v", got, args)
+	}
+	if got := resolved["dispatch-agent-name"]; got != "example-agent" {
+		t.Fatalf("parsed --dispatch-agent-name = %q, want the values-derived %q:\n%v", got, "example-agent", args)
+	}
+	if got := resolved["dispatch-queue-lane"]; got != "queue-x" {
+		t.Fatalf("parsed --dispatch-queue-lane = %q, want the values-derived %q:\n%v", got, "queue-x", args)
+	}
+	if got := resolved["dispatch-lane"]; got != "lane-y" {
+		t.Fatalf("parsed --dispatch-lane = %q, want the values-derived %q:\n%v", got, "lane-y", args)
+	}
+
+	executorRendered := runHelm(t, chartDir, "template", "courier", ".",
+		"--set-string", "controllers.main.containers.main.args[0]=--executor-image=raw-exec",
+	)
+	if count := strings.Count(executorRendered, "--executor-image"); count != 1 {
+		t.Fatalf("raw --executor-image produced %d flags, want exactly the user's (the values-derived default rode behind it):\n%s", count, executorRendered)
+	}
+	args = managerContainerArgs(t, executorRendered)
+	resolved, reachedEnd = parseGoFlagArgs(t, args, bools)
+	if !reachedEnd {
+		t.Fatalf("manager args did not parse to the end of the list, want every flag parsed:\n%v", args)
+	}
+	if got := resolved["executor-image"]; got != "raw-exec" {
+		t.Fatalf("parsed --executor-image = %q, want the explicit override %q:\n%v", got, "raw-exec", args)
+	}
+}
+
 // TestChartManagerListenerBindArgPortGuard closes #1129: each manager listener
 // family's Service targetPort follows the family's values port on the Pod IP,
 // while a raw bind arg moves only the manager's listen address. An effective
@@ -6098,16 +6265,24 @@ func TestChartOperatorConsoleContributeStatus(t *testing.T) {
 
 	// The boundary also shields earlier effective flags: a clearing
 	// occurrence behind a positional argument is invisible to Go, so the
-	// read surface that precedes it still satisfies the guard.
+	// read surface that precedes it still satisfies the guard. The chart's
+	// default injections are pinned first — a boundary render refuses every
+	// values-derived flag that would ride behind where Go stops parsing.
 	postBoundaryClear := runHelm(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.contributeStatus.tokenSecret=contribute-status-token",
+		"--set", "executor.openCode.agent=",
+		"--set", "retention.done=",
+		"--set", "retention.failed=",
+		"--set", "retention.needsHuman=",
+		"--set", "retention.auditKeep=0",
 		"--set-string", "controllers.console.containers.console.args[0]=--contribute-status-url=http://operator-override",
 		"--set-string", "controllers.console.containers.console.args[1]=--contribute-status-token-file=/etc/courier/console/contribute-status-token",
-		"--set-string", "controllers.main.containers.main.args[0]=--contribute-read-key-secret=courier-read-key",
-		"--set-string", "controllers.main.containers.main.args[1]=--contribute-admission-bind=:8083",
-		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-key-secret=courier-admission-key",
-		"--set-string", "controllers.main.containers.main.args[3]=positional",
-		"--set-string", "controllers.main.containers.main.args[4]=--contribute-read-key-secret=",
+		"--set-string", "controllers.main.containers.main.args[0]=--executor-image=ghcr.io/misospace/courier-opencode:test",
+		"--set-string", "controllers.main.containers.main.args[1]=--contribute-read-key-secret=courier-read-key",
+		"--set-string", "controllers.main.containers.main.args[2]=--contribute-admission-bind=:8083",
+		"--set-string", "controllers.main.containers.main.args[3]=--contribute-admission-key-secret=courier-admission-key",
+		"--set-string", "controllers.main.containers.main.args[4]=positional",
+		"--set-string", "controllers.main.containers.main.args[5]=--contribute-read-key-secret=",
 	)...)
 	if !strings.Contains(postBoundaryClear, "--contribute-status-url=http://operator-override") {
 		t.Fatalf("read-key clear behind a positional arg falsely cleared the effective read key:\n%s", postBoundaryClear)

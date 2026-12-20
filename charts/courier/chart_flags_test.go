@@ -209,12 +209,21 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 			t.Fatalf("watched manager flag --%s is not registered as a value flag in cmd/main.go", name)
 		}
 	}
+	// A watched boolean resolves under the bool model: a bare --flag records
+	// true and consumes no next argument, so the watch lists must pin them to
+	// the binary's boolean registrations too.
+	managerBoolWatch := []string{"dispatch-enabled", "label-source-enabled"}
+	for _, name := range managerBoolWatch {
+		if !manager.bools[name] {
+			t.Fatalf("watched manager flag --%s is not registered as a boolean flag in cmd/main.go", name)
+		}
+	}
 	for _, name := range consoleWatch {
 		if !console.value[name] && !console.bools[name] {
 			t.Fatalf("watched console flag --%s is not registered in cmd/courier-console/main.go", name)
 		}
 	}
-	for _, name := range append(managerWatch, consoleWatch...) {
+	for _, name := range append(append(managerWatch, managerBoolWatch...), consoleWatch...) {
 		if !strings.Contains(template, `"`+name+`"`) {
 			t.Fatalf("chart template no longer watches --%s", name)
 		}

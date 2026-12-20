@@ -13,6 +13,7 @@
 {{- $_ := set $img "tag" .Chart.AppVersion }}
 {{- end }}
 {{- $args := concat (list) ($container.args | default (list)) }}
+{{- $rawArgs := $container.args | default (list) }}
 {{- /* The boolean flag names courier.scanGoFlags needs from the manager:
   cmd/main.go's plus zap-devel from zap.Options.BindFlags.
   TestGoFlagRegistriesMatchBinaries pins this list to that source; the
@@ -26,18 +27,18 @@
 {{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "trusted-reviewer" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
 {{- /* Explicit args win under Go flag-package semantics, so a two-token
   value counts like the inline form and the chart never appends its own
-  value behind it (#1006). The boolean dispatch-enabled and
-  label-source-enabled take no value — a bare one must not consume the
-  next argument — so the scan watches only the value flags and their
-  occurrence stays the inline-or-bare check below. */}}
+  value behind it (#1006). The booleans dispatch-enabled and
+  label-source-enabled are watched too: a bare one takes no value, and one
+  behind Go's first-non-flag boundary is never parsed, so the chart injects
+  it like any other values-derived flag. */}}
 {{- $laneScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "executor-image" "opencode-agent" "github-mcp-url" "context7-mcp-url" "metrics-mcp-url" "dispatch-base-url" "dispatch-agent-name" "dispatch-queue-lane" "dispatch-lane" "dispatch-lane-binding" "dispatch-rebase-executor" "dispatch-rebase-capable" "dispatch-rebase-lane" "dispatch-poll-interval" "dispatch-http-timeout" "label-source-repos" "label-source-trigger-label" "label-source-fix-label" "label-source-lane" "label-source-poll-interval") "out" $laneScan) }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "executor-image" "opencode-agent" "github-mcp-url" "context7-mcp-url" "metrics-mcp-url" "dispatch-enabled" "dispatch-base-url" "dispatch-agent-name" "dispatch-queue-lane" "dispatch-lane" "dispatch-lane-binding" "dispatch-rebase-executor" "dispatch-rebase-capable" "dispatch-rebase-lane" "dispatch-poll-interval" "dispatch-http-timeout" "label-source-enabled" "label-source-repos" "label-source-trigger-label" "label-source-fix-label" "label-source-lane" "label-source-poll-interval") "out" $laneScan) }}
 {{- $hasExecutorImage := hasKey $laneScan "executor-image.seen" }}
 {{- $hasOpenCodeAgent := hasKey $laneScan "opencode-agent.seen" }}
 {{- $hasGithubMCPURL := hasKey $laneScan "github-mcp-url.seen" }}
 {{- $hasContext7MCPURL := hasKey $laneScan "context7-mcp-url.seen" }}
 {{- $hasMetricsMCPURL := hasKey $laneScan "metrics-mcp-url.seen" }}
-{{- $hasDispatchEnabled := false }}
+{{- $hasDispatchEnabled := hasKey $laneScan "dispatch-enabled.seen" }}
 {{- $hasDispatchBaseURL := hasKey $laneScan "dispatch-base-url.seen" }}
 {{- $hasDispatchAgentName := hasKey $laneScan "dispatch-agent-name.seen" }}
 {{- $hasDispatchQueueLane := hasKey $laneScan "dispatch-queue-lane.seen" }}
@@ -48,20 +49,12 @@
 {{- $hasDispatchRebaseLane := hasKey $laneScan "dispatch-rebase-lane.seen" }}
 {{- $hasDispatchPollInterval := hasKey $laneScan "dispatch-poll-interval.seen" }}
 {{- $hasDispatchHTTPTimeout := hasKey $laneScan "dispatch-http-timeout.seen" }}
-{{- $hasLabelSourceEnabled := false }}
+{{- $hasLabelSourceEnabled := hasKey $laneScan "label-source-enabled.seen" }}
 {{- $hasLabelSourceRepos := hasKey $laneScan "label-source-repos.seen" }}
 {{- $hasLabelSourceTriggerLabel := hasKey $laneScan "label-source-trigger-label.seen" }}
 {{- $hasLabelSourceFixLabel := hasKey $laneScan "label-source-fix-label.seen" }}
 {{- $hasLabelSourceLane := hasKey $laneScan "label-source-lane.seen" }}
 {{- $hasLabelSourcePollInterval := hasKey $laneScan "label-source-poll-interval.seen" }}
-{{- range $arg := $args }}
-{{- if or (eq $arg "--dispatch-enabled") (hasPrefix "--dispatch-enabled=" $arg) }}
-{{- $hasDispatchEnabled = true }}
-{{- end }}
-{{- if or (eq $arg "--label-source-enabled") (hasPrefix "--label-source-enabled=" $arg) }}
-{{- $hasLabelSourceEnabled = true }}
-{{- end }}
-{{- end }}
 {{- if not $hasExecutorImage }}
 {{- $args = append $args (printf "--executor-image=ghcr.io/misospace/courier-opencode:%s" .Chart.AppVersion) }}
 {{- end }}
@@ -1203,6 +1196,16 @@ Secure-cookie setting without reading defaults. */}}
 {{- if and $secure.enabled $discoveryEnabled (ne .Release.Namespace $runNamespace) }}
 {{- fail (printf "a secure release with discovery enabled derives an ownership boundary of just the run namespace %q, so it must be deployed there (release namespace %q); list ownership.namespaces explicitly to choose otherwise" $runNamespace .Release.Namespace) }}
 {{- end }}
+{{- end }}
+{{- /* Appended values-derived flags ride behind the raw args: when a raw
+  positional argument, --, or - stops Go's flag parsing, the manager never
+  parses them, so refuse the render instead of shipping an argv whose
+  effective flags silently differ from both the operator's and the
+  chart's (#1039's listener refusal generalized to every injection). */}}
+{{- $rawArgScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $rawArgs "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list) "out" $rawArgScan) }}
+{{- if and (get $rawArgScan "stopped") (gt (len $args) (len $rawArgs)) }}
+{{- fail "controllers.main.containers.main.args carry a positional argument, --, or -: the values-derived flags the chart appends ride behind where Go stops flag parsing, so the manager never parses them and the configured features never take effect" }}
 {{- end }}
 {{- $_ := set $container "args" $args }}
 
