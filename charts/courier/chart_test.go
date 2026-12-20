@@ -1261,8 +1261,8 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 			t.Fatalf("two-token --cron-schedules-file arg did not disable the cron transport: output contains %q:\n%s", unwanted, cron)
 		}
 	}
-	if !strings.Contains(cron, "--cron-poll-interval=45s") {
-		t.Fatalf("cron poll interval lost under explicit-arg precedence:\n%s", cron)
+	if !strings.Contains(cronDoc, "--cron-poll-interval=45s") {
+		t.Fatalf("cron poll interval lost under explicit-arg precedence:\n%s", cronDoc)
 	}
 
 	// skill-bundles-file: an explicit two-token arg suppresses the whole
@@ -4342,9 +4342,16 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 		"--set-string", "controllers.console.containers.console.args[3]=/etc/courier/console/tokens",
 	)...)
 	credentialDeployment := findDocument(t, credentialFiles, "kind: Deployment", "name: courier-console")
-	for _, flag := range []string{"--session-key-file", "--operator-tokens-file"} {
+	for _, pin := range [][2]string{
+		{"--session-key-file", "/etc/courier/console/session-key"},
+		{"--operator-tokens-file", "/etc/courier/console/tokens"},
+	} {
+		flag, token := pin[0], pin[1]
 		if n := strings.Count(credentialDeployment, flag); n != 1 {
 			t.Fatalf("split-value raw %s rendered %d occurrences, want exactly 1 (no values-derived duplicate):\n%s", flag, n, credentialDeployment)
+		}
+		if !nextArgTokenIs(credentialDeployment, flag, token) {
+			t.Fatalf("split-value raw %s value token %s does not follow the flag:\n%s", flag, token, credentialDeployment)
 		}
 	}
 
@@ -4361,6 +4368,9 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 	if n := strings.Count(contributeDeployment, "--contribute-token-file"); n != 1 {
 		t.Fatalf("split-value raw --contribute-token-file rendered %d occurrences, want exactly 1 (no values-derived duplicate):\n%s", n, contributeDeployment)
 	}
+	if !nextArgTokenIs(contributeDeployment, "--contribute-token-file", "/etc/courier/console/contribute-token") {
+		t.Fatalf("split-value raw --contribute-token-file value token does not follow the flag:\n%s", contributeDeployment)
+	}
 
 	readAPI := runHelm(t, chartDir, operatorConsoleRenderArgs(
 		"--set", "operatorConsole.readAPITokenSecret=courier-readapi-token",
@@ -4370,6 +4380,9 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 	readAPIDeployment := findDocument(t, readAPI, "kind: Deployment", "name: courier-console")
 	if n := strings.Count(readAPIDeployment, "--readapi-token-file"); n != 1 {
 		t.Fatalf("split-value raw --readapi-token-file rendered %d occurrences, want exactly 1 (no values-derived duplicate):\n%s", n, readAPIDeployment)
+	}
+	if !nextArgTokenIs(readAPIDeployment, "--readapi-token-file", "/etc/courier/console/readapi-token") {
+		t.Fatalf("split-value raw --readapi-token-file value token does not follow the flag:\n%s", readAPIDeployment)
 	}
 
 	// cookie-secure is a boolean: a bare --cookie-secure records a value and
