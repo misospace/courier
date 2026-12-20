@@ -95,7 +95,7 @@ class FakeRunner:
                 return CommandResult(stdout=self.inspect_outputs[repo])
             digest = self.repo_digests.get(repo, digest_for(repo.rsplit("-", 1)[-1]))
             return CommandResult(stdout=json.dumps([f"{repo}@{digest}", "other.registry/x@sha256:" + "e" * 64]))
-        if command[0].endswith("python3") or command[0].endswith("python"):
+        if os.path.basename(command[0]).startswith("python"):
             script = os.path.basename(command[1])
             if script == "inventory-image-packages.py" and "extract" in command:
                 target = command[command.index("--target") + 1]
@@ -482,6 +482,22 @@ class PublishFlowTests(unittest.TestCase):
             self.assertEqual(code, 1, argv)
             self.assertIn("null byte", err.getvalue())
             self.assertEqual(runner.commands, [])
+
+
+class FakeRunnerInterpreterTests(unittest.TestCase):
+    def test_version_suffixed_interpreters_are_answered(self):
+        with tempfile.TemporaryDirectory() as work:
+            for interpreter in ["python", "python3", "python3.12", "/usr/bin/python3.12"]:
+                out = os.path.join(work, "merged.json")
+                result = FakeRunner()([interpreter, "hack/inventory-image-packages.py", "merge", "--out", out])
+                self.assertEqual(result.returncode, 0, interpreter)
+                self.assertTrue(os.path.exists(out), interpreter)
+
+    def test_non_interpreter_is_not_answered_as_python(self):
+        with tempfile.TemporaryDirectory() as work:
+            out = os.path.join(work, "merged.json")
+            result = FakeRunner()(["my-python3-wrapper", "hack/inventory-image-packages.py", "merge", "--out", out])
+            self.assertEqual(result.returncode, 127)
 
 
 if __name__ == "__main__":
