@@ -277,14 +277,15 @@ type CoderRunReconciler struct {
 	// backward-compatible single-controller default resolved by owns.
 	OwnedNamespaces []string
 
-	// obsMu guards obsLast, obsRetry, and obsDegraded, the process-local
-	// execution-observation memory of publishExecutionObservation (#633). All
-	// maps are lazily initialized: the reconciler is built as a struct literal,
-	// so they start nil and are created on first write.
+	// obsMu guards obsLast, obsRetry, obsDegraded, and obsThrottle, the
+	// process-local execution-observation memory of publishExecutionObservation
+	// (#633, #1018). All maps are lazily initialized: the reconciler is built as
+	// a struct literal, so they start nil and are created on first write.
 	obsMu       sync.Mutex
 	obsLast     map[string]observationMarker
 	obsRetry    map[string]observationRetry
 	obsDegraded map[string]bool
+	obsThrottle map[string]observationThrottle
 }
 
 // metrics returns the run recorder to use, defaulting to the process-wide
@@ -368,7 +369,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	r.publishExecutionObservation(ctx, &run)
+	obsWake := r.publishExecutionObservation(ctx, &run)
 
 	// Evidence lifecycle runs for every non-deleting run ahead of the phase
 	// dispatch, so a terminal run the dispatch leaves untouched still has its
@@ -418,7 +419,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			courierv1alpha1.PhaseNeedsHuman, courierv1alpha1.PhaseFailed, courierv1alpha1.PhaseBlockedExternal:
 			closeRetry = ciparkSettlementRetryDelay
 		default:
-			return ctrl.Result{RequeueAfter: ciparkSettlementRetryDelay}, nil
+			return capObsWake(ctrl.Result{RequeueAfter: ciparkSettlementRetryDelay}, obsWake), nil
 		}
 	}
 
@@ -432,7 +433,8 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return r.resumeClaimed(ctx, &run)
 	}
 	if run.Status.Phase == courierv1alpha1.PhaseDone {
-		return r.resolveCompleted(ctx, &run)
+		result, err := r.resolveCompleted(ctx, &run)
+		return capObsWake(result, obsWake), err
 	}
 	// Status is initially empty on a newly-created CoderRun. Treat that zero
 	// value as Pending so a source does not need a second status write before
@@ -443,7 +445,11 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// state (Status=True with reason Published, Superseded, or
 	// PermanentRefusal) additionally takes
 	// one slow, bounded read of its recorded pull request, so a human merge can
-	// finish and reap it.
+	// finish and reap it. A quiet-phase run whose execution observation is
+	// still pending also gets one bounded observation-only wake at the earliest
+	// delivery time (capObsWake): the cap never lengthens the terminal path's
+	// own cadence, and retention and settlement keep their schedule on every
+	// wake.
 	if run.Status.Phase != "" && run.Status.Phase != courierv1alpha1.PhasePending {
 		result, err := r.reconcileTerminal(ctx, &run)
 		if err != nil {
@@ -462,7 +468,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				"run", run.Name, "phase", run.Status.Phase)
 			return capCloseRetry(result, closeRetry), nil
 		}
-		return capCloseRetry(result, closeRetry), nil
+		return capObsWake(capCloseRetry(result, closeRetry), obsWake), nil
 	}
 
 	adapter, item, err := r.adapterAndWorkItem(&run)
@@ -879,6 +885,37 @@ func (r *CoderRunReconciler) reconcileTerminal(ctx context.Context, run *courier
 func capCloseRetry(result ctrl.Result, closeRetry time.Duration) ctrl.Result {
 	if closeRetry > 0 && (result.RequeueAfter == 0 || result.RequeueAfter > closeRetry) {
 		result.RequeueAfter = closeRetry
+	}
+	return result
+}
+
+// observationWakeFloor is the shortest bounded requeue a pending observation
+// may schedule. The hold a pending observation waits out (a per-run cooldown,
+// the source's pacing window, a server rate-limit deadline, or an in-flight
+// cold-start probe) is always in the future when it is computed, so this
+// floor only guards a race where the hold elapsed within the reconcile: the
+// attempt is due now, the next wake delivers it or re-holds with a fresh
+// bound, and a delivered report ends the requeue via dedupe.
+const observationWakeFloor = time.Second
+
+// capObsWake bounds a quiet-phase reconcile's wake by the earliest pending
+// execution-observation delivery. A pending observation schedules at most one
+// bounded observation-only requeue: it never lengthens an existing wake — the
+// terminal path's own cadence or the park close's retry wins whenever it is
+// sooner — and it never gates retention or settlement, which still run on
+// every wake and still reach their deadlines. Zero pending (delivered,
+// deduped, degraded, no feed, or no observation state) leaves the result
+// untouched.
+func capObsWake(result ctrl.Result, pending time.Time) ctrl.Result {
+	if pending.IsZero() {
+		return result
+	}
+	remaining := time.Until(pending)
+	if remaining <= 0 {
+		remaining = observationWakeFloor
+	}
+	if result.RequeueAfter == 0 || result.RequeueAfter > remaining {
+		result.RequeueAfter = remaining
 	}
 	return result
 }

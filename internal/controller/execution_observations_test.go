@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -74,6 +76,51 @@ func (s *observationRecorder) count() int {
 	return len(s.observations)
 }
 
+// syncObservationRecorder is an observationRecorder whose append is guarded by
+// a mutex, so concurrent publish attempts can be exercised without a data race
+// on the recorded slice.
+type syncObservationRecorder struct {
+	observationBase
+	mu           sync.Mutex
+	observations []source.ExecutionObservation
+	err          error
+}
+
+func (s *syncObservationRecorder) ReportExecution(ctx context.Context, obs source.ExecutionObservation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.observations = append(s.observations, obs)
+	return s.err
+}
+
+func (s *syncObservationRecorder) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.observations)
+}
+
+// gatedObservationAdapter blocks one named run's report until released, so a
+// test can interleave an in-flight success with a rate-limit deadline set by a
+// concurrent failure. The blocked run's report always succeeds when released.
+type gatedObservationAdapter struct {
+	syncObservationRecorder
+	blockOn string
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *gatedObservationAdapter) ReportExecution(ctx context.Context, obs source.ExecutionObservation) error {
+	if obs.RunName != s.blockOn {
+		return s.syncObservationRecorder.ReportExecution(ctx, obs)
+	}
+	s.entered <- struct{}{}
+	<-s.release
+	s.mu.Lock()
+	s.observations = append(s.observations, obs)
+	s.mu.Unlock()
+	return nil
+}
+
 func observationRun(name, namespace string, phase courierv1alpha1.Phase) *courierv1alpha1.CoderRun {
 	return &courierv1alpha1.CoderRun{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: types.UID("uid-" + name)},
@@ -93,6 +140,26 @@ func observationReconciler(adapters map[string]source.Adapter) *CoderRunReconcil
 	return &CoderRunReconciler{
 		Sources: NewSourceRegistry(adapters),
 		Now:     func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// expireObservationGates pushes a run's per-run cooldown and its source's
+// aggregate gate into the past, simulating the real-time passage of both
+// windows (the 60s per-run cooldown outlasts the 15s pacing gate, so in
+// production both have elapsed by the time a retry is due). Entries that do
+// not exist are left absent; a source's failure posture is kept, only its
+// pacing deadline and rate-limit deadline are moved.
+func (r *CoderRunReconciler) expireObservationGates(key, sourceName string) {
+	r.obsMu.Lock()
+	defer r.obsMu.Unlock()
+	if entry, ok := r.obsRetry[key]; ok {
+		entry.notBefore = time.Now().Add(-time.Second)
+		r.obsRetry[key] = entry
+	}
+	if throttle, ok := r.obsThrottle[sourceName]; ok {
+		throttle.notBefore = time.Now().Add(-time.Second)
+		throttle.rateLimitUntil = time.Time{}
+		r.obsThrottle[sourceName] = throttle
 	}
 }
 
@@ -227,22 +294,29 @@ func TestPublishExecutionObservationTransientFailureCooldown(t *testing.T) {
 
 	// After the window passes, the repeat is attempted again — and fails.
 	key := observationKey("default", "run1")
-	r.obsMu.Lock()
-	entry := r.obsRetry[key]
-	entry.notBefore = time.Now().Add(-time.Second)
-	r.obsRetry[key] = entry
-	r.obsMu.Unlock()
+	r.expireObservationGates(key, "obs")
 	r.publishExecutionObservation(ctx, recreated)
 	if adapter.count() != 3 {
 		t.Fatalf("reports after the window = %d, want 3", adapter.count())
 	}
 
-	// A real state change bypasses the fresh cooldown the last failure set:
-	// the endpoint is still failing, so only the bypass explains this attempt.
+	// A real state change is not held by the run's per-run cooldown — the
+	// cooldown names the failed (UID, state) pair — but the source's aggregate
+	// gate holds it while the source is failing, so the attempt is paced, not
+	// skipped forever.
 	recreated.Status.Phase = courierv1alpha1.PhaseVerifying
 	r.publishExecutionObservation(ctx, recreated)
+	if adapter.count() != 3 {
+		t.Fatalf("reports after a state change while the source is failing = %d, want 3 (the aggregate gate paces it)", adapter.count())
+	}
+
+	// Once the source gate elapses, the state change is delivered: the old
+	// pair's cooldown never held it, so only the aggregate gate explained the
+	// wait.
+	r.expireObservationGates(key, "obs")
+	r.publishExecutionObservation(ctx, recreated)
 	if adapter.count() != 4 {
-		t.Fatalf("reports after a state change = %d, want 4 (bypassed the cooldown)", adapter.count())
+		t.Fatalf("reports after the gate elapses = %d, want 4 (the state change bypassed the per-run cooldown)", adapter.count())
 	}
 
 	// The bypassed state's own failure now holds its window: a repeat of the
@@ -255,11 +329,7 @@ func TestPublishExecutionObservationTransientFailureCooldown(t *testing.T) {
 
 	// Once the window passes and the endpoint recovers, the verifying state is
 	// reported and the window clears.
-	r.obsMu.Lock()
-	entry = r.obsRetry[key]
-	entry.notBefore = time.Now().Add(-time.Second)
-	r.obsRetry[key] = entry
-	r.obsMu.Unlock()
+	r.expireObservationGates(key, "obs")
 	adapter.err = nil
 	snap = recreated.DeepCopy()
 	r.publishExecutionObservation(ctx, recreated)
@@ -528,8 +598,10 @@ func TestPublishExecutionObservationFields(t *testing.T) {
 // with no settled LifecycleReported condition deterministically returns no
 // result and no error. The only difference between the two setups is the
 // adapter's ExecutionObserver capability — the failing setup pays the bounded
-// telemetry attempt — and its Reconcile outcome must equal the no-observer
-// setup's.
+// telemetry attempt. The lifecycle outcome must equal the no-observer setup's:
+// the run stays parked, no error appears, and the failing setup's only
+// permitted difference is the bounded observation-only wake its pending
+// report schedules (#1018).
 func TestReconcileOutcomeInvarianceUnderExecutionObservationFailure(t *testing.T) {
 	ctx := context.Background()
 	name := "obs-invariant-run"
@@ -555,14 +627,736 @@ func TestReconcileOutcomeInvarianceUnderExecutionObservationFailure(t *testing.T
 		t.Fatalf("failing observer attempted %d times, want 1 (the failure path must be exercised)",
 			failing.count())
 	}
-	if !reflect.DeepEqual(plainResult, failingResult) {
-		t.Fatalf("Reconcile result changed with a failing observer: %v vs %v",
-			plainResult, failingResult)
-	}
 	if plainErr != nil || failingErr != nil {
 		t.Fatalf("Reconcile returned errors: plain=%v, failing=%v", plainErr, failingErr)
 	}
 	if plainResult != (ctrl.Result{}) {
 		t.Fatalf("parked awaiting-review run reconciled to %+v, want no result", plainResult)
+	}
+	// The failing setup may add exactly one bounded observation-only wake;
+	// nothing else may change, and the wake never exceeds the observation
+	// retry bound. The zeroed-wake comparison pins the remaining fields,
+	// including the deprecated immediate-requeue flag, without naming it.
+	plainShape, failingShape := plainResult, failingResult
+	plainShape.RequeueAfter, failingShape.RequeueAfter = 0, 0
+	if plainShape != failingShape {
+		t.Fatalf("Reconcile result changed with a failing observer: %+v vs %+v",
+			plainResult, failingResult)
+	}
+	if failingResult.RequeueAfter > executionObservationRetryDelay {
+		t.Fatalf("failing observer woke at %+v, later than the observation retry bound %v",
+			failingResult, executionObservationRetryDelay)
+	}
+	// The lifecycle outcome is identical: both runs stay parked.
+	var plainStored, failingStored courierv1alpha1.CoderRun
+	if err := plainReconciler.Get(ctx, admissionKey(name), &plainStored); err != nil {
+		t.Fatalf("Get() plain run: %v", err)
+	}
+	if err := failingReconciler.Get(ctx, admissionKey(name), &failingStored); err != nil {
+		t.Fatalf("Get() failing run: %v", err)
+	}
+	if plainStored.Status.Phase != failingStored.Status.Phase {
+		t.Fatalf("phase changed with a failing observer: %q vs %q",
+			plainStored.Status.Phase, failingStored.Status.Phase)
+	}
+}
+
+// TestPublishExecutionObservationAggregateRetryBound pins the connector-wide
+// bound (#1018): with many retained runs whose reports the source permanently
+// rejects, the aggregate gate paces the cold-start burst and the retries to one
+// bounded attempt per window across the whole connector — not one per run — so
+// a permanent rejection cannot recreate the retry storm that trips source rate
+// limits. The first attempt of each run still goes out; the rest wait the
+// pacing window.
+func TestPublishExecutionObservationAggregateRetryBound(t *testing.T) {
+	adapter := &observationRecorder{err: fmt.Errorf("dispatch: %w", source.ErrPermanentRefusal)}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+	ctx := context.Background()
+
+	const runs = 10
+	runList := make([]*courierv1alpha1.CoderRun, 0, runs)
+	for i := 0; i < runs; i++ {
+		run := observationRun(fmt.Sprintf("run%d", i), "default", courierv1alpha1.PhaseRunning)
+		runList = append(runList, run)
+		r.publishExecutionObservation(ctx, run)
+	}
+	// The cold-start burst is bounded: the first attempt fires, and the
+	// aggregate gate holds the remaining nine for the pacing window, so a
+	// permanent rejection across many retained runs cannot recreate the retry
+	// storm — including right after a restart, when every run re-publishes.
+	if adapter.count() != 1 {
+		t.Fatalf("cold-start attempts = %d, want 1 (the aggregate gate bounds the burst)", adapter.count())
+	}
+
+	// Every per-run window and the source gate are now due. Re-publish all ten:
+	// the aggregate gate paces the retries to one per window, so exactly one
+	// retry is attempted and the rest are held — the bounded aggregate rate.
+	for _, run := range runList {
+		r.expireObservationGates(observationKey(run.Namespace, run.Name), "obs")
+	}
+	before := adapter.count()
+	for _, run := range runList {
+		r.publishExecutionObservation(ctx, run)
+	}
+	if got := adapter.count() - before; got != 1 {
+		t.Fatalf("paced retries across %d runs = %d, want 1 (the aggregate gate allows one per window)", runs, got)
+	}
+}
+
+// TestPublishExecutionObservationStateChangeBypassesPerRunCooldownNotSourceGate
+// pins the split the aggregate gate must keep: a genuine state change is not
+// held by the run's per-run rejection cooldown (it names the failed pair), but
+// it IS held by the source's aggregate gate while the source is failing —
+// bounded by the pacing window, never skipped forever.
+func TestPublishExecutionObservationStateChangeBypassesPerRunCooldownNotSourceGate(t *testing.T) {
+	adapter := &observationRecorder{err: errors.New("source unavailable")}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+	ctx := context.Background()
+	run := observationRun("run1", "default", courierv1alpha1.PhaseRunning)
+
+	r.publishExecutionObservation(ctx, run)
+	if adapter.count() != 1 {
+		t.Fatalf("attempts after the first failure = %d, want 1", adapter.count())
+	}
+
+	// The state change is not held by the run's per-run cooldown — the failed
+	// pair was (run1, running) — but the source gate holds it while the source
+	// is failing.
+	run.Status.Phase = courierv1alpha1.PhaseVerifying
+	r.publishExecutionObservation(ctx, run)
+	if adapter.count() != 1 {
+		t.Fatalf("attempts after a state change while failing = %d, want 1 (the aggregate gate paces it)", adapter.count())
+	}
+
+	// Once the pacing window elapses, the state change is delivered: the
+	// per-run cooldown never held it.
+	r.expireObservationGates(observationKey("default", "run1"), "obs")
+	r.publishExecutionObservation(ctx, run)
+	if adapter.count() != 2 {
+		t.Fatalf("attempts after the gate elapses = %d, want 2 (the state change bypassed the per-run cooldown)", adapter.count())
+	}
+	if adapter.observations[1].State != source.ExecutionVerifying {
+		t.Fatalf("state-change state = %q, want verifying", adapter.observations[1].State)
+	}
+}
+
+// TestPublishExecutionObservationPermanentRejectionBacksOff pins the permanent
+// payload-rejection class: a 400-class refusal sets the long permanent cooldown
+// instead of the transient window, so a broken payload is not retried at the
+// transient rate forever. A corrected payload or a state change still recovers
+// (the state-change bypass is pinned elsewhere).
+func TestPublishExecutionObservationPermanentRejectionBacksOff(t *testing.T) {
+	adapter := &observationRecorder{err: fmt.Errorf("dispatch: %w", source.ErrPermanentRefusal)}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+	ctx := context.Background()
+	run := observationRun("run1", "default", courierv1alpha1.PhaseRunning)
+
+	r.publishExecutionObservation(ctx, run)
+	if adapter.count() != 1 {
+		t.Fatalf("attempts = %d, want 1", adapter.count())
+	}
+	r.obsMu.Lock()
+	entry, ok := r.obsRetry[observationKey("default", "run1")]
+	r.obsMu.Unlock()
+	if !ok {
+		t.Fatal("a permanent rejection must record a per-run cooldown")
+	}
+	cooldown := entry.notBefore.Sub(time.Now())
+	if cooldown <= executionObservationRetryDelay {
+		t.Fatalf("permanent-rejection cooldown = %v, want longer than the transient %v",
+			cooldown, executionObservationRetryDelay)
+	}
+	if cooldown > executionObservationPermanentRejectionDelay+time.Second {
+		t.Fatalf("permanent-rejection cooldown = %v, want about %v",
+			cooldown, executionObservationPermanentRejectionDelay)
+	}
+}
+
+// TestPublishExecutionObservationHonorsRetryAfter pins that an authoritative
+// Retry-After hint from the source sets the per-run cooldown: the server's
+// guidance is honored instead of a guessed window.
+func TestPublishExecutionObservationHonorsRetryAfter(t *testing.T) {
+	hint := 5 * time.Minute
+	adapter := &observationRecorder{err: &source.ObservationRetryAfter{
+		Err:        errors.New("dispatch: rate limited"),
+		RetryAfter: hint,
+	}}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+	ctx := context.Background()
+	run := observationRun("run1", "default", courierv1alpha1.PhaseRunning)
+
+	r.publishExecutionObservation(ctx, run)
+	r.obsMu.Lock()
+	entry, ok := r.obsRetry[observationKey("default", "run1")]
+	r.obsMu.Unlock()
+	if !ok {
+		t.Fatal("a rate-limited report must record a per-run cooldown")
+	}
+	cooldown := entry.notBefore.Sub(time.Now())
+	if cooldown > hint || cooldown < hint-30*time.Second {
+		t.Fatalf("retry-after cooldown = %v, want about %v", cooldown, hint)
+	}
+}
+
+// TestPublishExecutionObservationRecoveryDeliversLatestState pins that the
+// retry bounding never silently drops a run's state: while the source is down a
+// run advances through states — each held by the aggregate gate, coalesced to
+// the run's current phase — and once the source recovers and the window
+// elapses, the run's latest eligible state — not a stale one — is delivered.
+func TestPublishExecutionObservationRecoveryDeliversLatestState(t *testing.T) {
+	adapter := &observationRecorder{err: errors.New("source unavailable")}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+	ctx := context.Background()
+	run := observationRun("run1", "default", courierv1alpha1.PhaseRunning)
+
+	r.publishExecutionObservation(ctx, run)
+	run.Status.Phase = courierv1alpha1.PhaseVerifying
+	r.publishExecutionObservation(ctx, run)
+	run.Status.Phase = courierv1alpha1.PhaseAwaitingReview
+	r.publishExecutionObservation(ctx, run)
+	if adapter.count() != 1 {
+		t.Fatalf("attempts during the outage = %d, want 1 (the aggregate gate coalesces the run's state changes)", adapter.count())
+	}
+
+	adapter.err = nil
+	r.expireObservationGates(observationKey("default", "run1"), "obs")
+	r.publishExecutionObservation(ctx, run)
+	if adapter.count() != 2 {
+		t.Fatalf("attempts after recovery = %d, want 2", adapter.count())
+	}
+	if got := adapter.observations[1].State; got != source.ExecutionAwaitingReview {
+		t.Fatalf("recovered state = %q, want awaiting-review (the latest eligible state)", got)
+	}
+}
+
+// TestPublishExecutionObservationRestartBoundsRepublishBurst pins the restart
+// bound (#1018): a fresh reconciler — the shape of a process restart, with no
+// process-local memory — re-publishes every retained run, and a source that is
+// failing must not receive the whole retained set at once. The first
+// re-publication fires; the aggregate gate holds the rest for the pacing
+// window, so the re-publish cannot become the retry storm the bound exists to
+// prevent.
+func TestPublishExecutionObservationRestartBoundsRepublishBurst(t *testing.T) {
+	adapter := &observationRecorder{err: fmt.Errorf("dispatch: %w", source.ErrPermanentRefusal)}
+	ctx := context.Background()
+
+	const runs = 10
+	restarted := observationReconciler(map[string]source.Adapter{"obs": adapter})
+	for i := 0; i < runs; i++ {
+		restarted.publishExecutionObservation(ctx, observationRun(fmt.Sprintf("run%d", i), "default", courierv1alpha1.PhaseRunning))
+	}
+	if adapter.count() != 1 {
+		t.Fatalf("re-publications after a restart = %d, want 1 (the aggregate gate bounds the burst)", adapter.count())
+	}
+
+	// After the pacing window elapses, the next re-publication is allowed —
+	// one per window across the whole connector.
+	restarted.expireObservationGates(observationKey("default", "run0"), "obs")
+	restarted.publishExecutionObservation(ctx, observationRun("run0", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 2 {
+		t.Fatalf("re-publications after the window = %d, want 2 (one per pacing window)", adapter.count())
+	}
+}
+
+// coldStartProbeAdapter blocks the first report it receives until released
+// and records every report that reaches it, so a test can hold a cold-start
+// probe in flight against an empty throttle map and count how many concurrent
+// first attempts pass the gate before any response returns.
+type coldStartProbeAdapter struct {
+	observationBase
+	mu           sync.Mutex
+	started      int
+	observations []source.ExecutionObservation
+	entered      chan struct{}
+	release      chan struct{}
+}
+
+func (s *coldStartProbeAdapter) ReportExecution(ctx context.Context, obs source.ExecutionObservation) error {
+	s.mu.Lock()
+	s.started++
+	first := s.started == 1
+	s.mu.Unlock()
+	if first {
+		s.entered <- struct{}{}
+		<-s.release
+	}
+	s.mu.Lock()
+	s.observations = append(s.observations, obs)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *coldStartProbeAdapter) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.observations)
+}
+
+func (s *coldStartProbeAdapter) startedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started
+}
+
+// TestPublishExecutionObservationConcurrentColdStartSerializes pins the
+// cold-start bound against a real cold start (#1018): the process has
+// restarted, the throttle map is empty, and every retained run's first
+// attempt races for a source nothing has probed yet. The single probe slot
+// reserves before any I/O, so exactly one attempt is in flight while the
+// probe is blocked; the rest are held without I/O, each with a bounded wake,
+// and a held run's next publish proceeds once the source is known-healthy.
+func TestPublishExecutionObservationConcurrentColdStartSerializes(t *testing.T) {
+	ctx := context.Background()
+	const attempts = 8
+	adapter := &coldStartProbeAdapter{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+
+	// All attempts start against the empty map; which goroutine wins the
+	// probe slot is not deterministic, so every attempt is a first attempt.
+	wakes := make([]time.Time, attempts)
+	ends := make([]time.Time, attempts)
+	finished := make(chan struct{}, attempts)
+	for i := 0; i < attempts; i++ {
+		go func(i int) {
+			wakes[i] = r.publishExecutionObservation(ctx, observationRun(fmt.Sprintf("run%d", i), "default", courierv1alpha1.PhaseRunning))
+			ends[i] = time.Now()
+			finished <- struct{}{}
+		}(i)
+	}
+
+	// The probe is in flight. Every other attempt must have returned without
+	// reaching the endpoint: under the old gate they would all race through
+	// before the probe's response, which is the burst this bound prevents.
+	<-adapter.entered
+	for i := 1; i < attempts; i++ {
+		select {
+		case <-finished:
+		case <-time.After(10 * time.Second):
+			t.Fatal("an attempt did not return while the cold-start probe was in flight")
+		}
+	}
+	if got := adapter.startedCount(); got != 1 {
+		t.Fatalf("attempts reaching the endpoint while the probe is in flight = %d, want 1", got)
+	}
+
+	// Release the probe: it delivered, so exactly one attempt reached the
+	// endpoint and the other seven were held with bounded wakes.
+	close(adapter.release)
+	<-finished
+	if got := adapter.count(); got != 1 {
+		t.Fatalf("attempts after the probe resolved = %d, want 1", got)
+	}
+	for i := 0; i < attempts; i++ {
+		if wakes[i].IsZero() {
+			continue // the probe delivered: nothing pending
+		}
+		if wakes[i].After(ends[i].Add(executionObservationTimeout)) {
+			t.Fatalf("held attempt %d woke at %v, later than the probe's bound %v", i, wakes[i], ends[i].Add(executionObservationTimeout))
+		}
+	}
+
+	// A held run's next publish proceeds: the source is known-healthy, so
+	// the probe slot is not re-taken and delivery converges.
+	r.publishExecutionObservation(ctx, observationRun("run8", "default", courierv1alpha1.PhaseRunning))
+	if got := adapter.count(); got != 2 {
+		t.Fatalf("attempts after a held run re-publishes = %d, want 2", got)
+	}
+}
+
+// TestPublishExecutionObservationStaleProbeSlotReclaims pins the
+// abandoned-slot bound: a probe whose attempt never returns — for example a
+// panic recovered above Reconcile — leaves the slot set with no outcome. Past
+// its own deadline the slot is abandoned, and the next attempt reclaims it
+// instead of being held forever by a stale reservation whose computed wake is
+// already in the past (a 1s requeue loop that never reaches the endpoint).
+func TestPublishExecutionObservationStaleProbeSlotReclaims(t *testing.T) {
+	ctx := context.Background()
+	adapter := &coldStartProbeAdapter{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+
+	// The first attempt reserves the probe slot and blocks in flight; its
+	// outcome stays unrun while the reclaim is exercised.
+	probeWake := make(chan time.Time, 1)
+	go func() {
+		probeWake <- r.publishExecutionObservation(ctx, observationRun("runA", "default", courierv1alpha1.PhaseRunning))
+	}()
+	<-adapter.entered
+
+	// Age the slot past its own deadline without resolving it.
+	r.obsMu.Lock()
+	throttle := r.obsThrottle["obs"]
+	throttle.probeStartedAt = time.Now().Add(-executionObservationTimeout - time.Second)
+	r.obsThrottle["obs"] = throttle
+	r.obsMu.Unlock()
+
+	// The next attempt reclaims the abandoned slot and delivers.
+	wake := r.publishExecutionObservation(ctx, observationRun("runB", "default", courierv1alpha1.PhaseRunning))
+	if !wake.IsZero() {
+		t.Fatalf("reclaiming attempt returned pending wake %v, want zero (delivered)", wake)
+	}
+	if got := adapter.startedCount(); got != 2 {
+		t.Fatalf("attempts reaching the endpoint = %d, want 2 (the reclaimed probe delivered)", got)
+	}
+
+	// Let the stuck attempt finish: both outcomes resolve and the slot stays
+	// free for the known-healthy source.
+	close(adapter.release)
+	if got := <-probeWake; !got.IsZero() {
+		t.Fatalf("stuck probe returned wake %v, want zero (delivered)", got)
+	}
+	r.obsMu.Lock()
+	probing := r.obsThrottle["obs"].probing
+	r.obsMu.Unlock()
+	if probing {
+		t.Fatal("probe slot still held after both attempts resolved")
+	}
+}
+
+// TestPublishExecutionObservationSharedRateLimitGate pins that an
+// authoritative Retry-After hint is honored at the shared source gate, not
+// merely on the run the hint arrived for: while the server's guidance is
+// unexpired, every other run's attempt — fresh pairs included — waits it out.
+func TestPublishExecutionObservationSharedRateLimitGate(t *testing.T) {
+	hint := 2 * time.Minute
+	adapter := &observationRecorder{err: &source.ObservationRetryAfter{
+		Err:        errors.New("dispatch: rate limited"),
+		RetryAfter: hint,
+	}}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+	ctx := context.Background()
+
+	r.publishExecutionObservation(ctx, observationRun("run1", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 1 {
+		t.Fatalf("attempts = %d, want 1", adapter.count())
+	}
+
+	// A fresh run's first report waits out the server's guidance at the shared
+	// gate: the hint is source-wide, not per run.
+	r.publishExecutionObservation(ctx, observationRun("run2", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 1 {
+		t.Fatalf("attempts for a fresh run under the rate limit = %d, want 1 (the shared gate honors the hint)", adapter.count())
+	}
+
+	// Once the guidance elapses, the fresh run proceeds.
+	r.expireObservationGates(observationKey("default", "run2"), "obs")
+	r.publishExecutionObservation(ctx, observationRun("run2", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 2 {
+		t.Fatalf("attempts after the guidance elapses = %d, want 2", adapter.count())
+	}
+}
+
+// TestPublishExecutionObservationSuccessPreservesRateLimitDeadline pins that a
+// successful report clears the source's failure posture but does not erase an
+// unexpired server rate-limit deadline: an in-flight success that lands while
+// the guidance is pending must not release the connector's next attempts.
+func TestPublishExecutionObservationSuccessPreservesRateLimitDeadline(t *testing.T) {
+	hint := 2 * time.Minute
+	adapter := &gatedObservationAdapter{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+		blockOn: "runB",
+	}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+	ctx := context.Background()
+
+	// Establish the source as known-healthy first: the cold-start probe slot
+	// serializes first attempts for an unprobed source, so the in-flight
+	// success below starts from a proven-reachable source, exactly as it
+	// would mid-session.
+	r.publishExecutionObservation(ctx, observationRun("run0", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 1 {
+		t.Fatalf("attempts = %d, want 1 (the establishing report)", adapter.count())
+	}
+
+	// runB's report is in flight (past its gate check) when runA's rate limit
+	// lands: the success must not erase the unexpired deadline.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.publishExecutionObservation(ctx, observationRun("runB", "default", courierv1alpha1.PhaseRunning))
+	}()
+	<-adapter.entered
+
+	adapter.err = &source.ObservationRetryAfter{
+		Err:        errors.New("dispatch: rate limited"),
+		RetryAfter: hint,
+	}
+	r.publishExecutionObservation(ctx, observationRun("runA", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 2 {
+		t.Fatalf("attempts = %d, want 2 (runA's rate-limited failure)", adapter.count())
+	}
+
+	close(adapter.release)
+	<-done
+	if adapter.count() != 3 {
+		t.Fatalf("attempts = %d, want 3 (runB's in-flight success)", adapter.count())
+	}
+
+	// The success cleared the failure posture but preserved the unexpired
+	// rate-limit deadline: the next fresh run still waits it out.
+	r.publishExecutionObservation(ctx, observationRun("runC", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 3 {
+		t.Fatalf("attempts after the preserved deadline = %d, want 3 (the success did not erase the rate limit)", adapter.count())
+	}
+}
+
+// TestPublishExecutionObservationSharedTransientGate pins that a transient
+// failure (5xx, transport) enters the source's failure posture and paces every
+// other run's attempt — fresh pairs included — to the pacing window, so a
+// wedged endpoint cannot be hammered across the connector.
+func TestPublishExecutionObservationSharedTransientGate(t *testing.T) {
+	adapter := &observationRecorder{err: errors.New("dispatch: 503 service unavailable")}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+	ctx := context.Background()
+
+	r.publishExecutionObservation(ctx, observationRun("run1", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 1 {
+		t.Fatalf("attempts = %d, want 1", adapter.count())
+	}
+
+	r.publishExecutionObservation(ctx, observationRun("run2", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 1 {
+		t.Fatalf("attempts for a fresh run under the transient gate = %d, want 1 (the shared gate paces it)", adapter.count())
+	}
+
+	r.expireObservationGates(observationKey("default", "run2"), "obs")
+	r.publishExecutionObservation(ctx, observationRun("run2", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 2 {
+		t.Fatalf("attempts after the pacing window = %d, want 2", adapter.count())
+	}
+}
+
+// TestPublishExecutionObservationMixedRecoveryDeliversLatestState pins that a
+// source recovering from a shared failure delivers each run's latest state
+// without pacing the recovery: one run's success clears the source's failure
+// posture, so the other run's next attempt proceeds immediately instead of
+// waiting the pacing window again.
+func TestPublishExecutionObservationMixedRecoveryDeliversLatestState(t *testing.T) {
+	adapter := &observationRecorder{err: errors.New("source unavailable")}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+	ctx := context.Background()
+
+	r.publishExecutionObservation(ctx, observationRun("run1", "default", courierv1alpha1.PhaseRunning))
+	r.publishExecutionObservation(ctx, observationRun("run2", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 1 {
+		t.Fatalf("attempts during the outage = %d, want 1 (the aggregate gate holds run2)", adapter.count())
+	}
+
+	// run1 recovers and its report succeeds: the failure posture clears.
+	adapter.err = nil
+	r.expireObservationGates(observationKey("default", "run1"), "obs")
+	r.publishExecutionObservation(ctx, observationRun("run1", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 2 {
+		t.Fatalf("attempts after run1 recovers = %d, want 2", adapter.count())
+	}
+
+	// run2's next attempt proceeds without waiting another pacing window: the
+	// posture cleared, so recovery is not paced.
+	r.publishExecutionObservation(ctx, observationRun("run2", "default", courierv1alpha1.PhaseRunning))
+	if adapter.count() != 3 {
+		t.Fatalf("attempts for run2 after recovery = %d, want 3 (recovery is not paced)", adapter.count())
+	}
+}
+
+// TestReconcileDeliversLatestObservationAfterSuppression proves the
+// production wake for a suppressed observation on a quiet AwaitingReview run:
+// the rate-limited report sets the source's shared guidance deadline, and the
+// reconcile's own result schedules one bounded observation-only wake at it —
+// the run has no other wake until a human merges the PR or its lifecycle
+// cadence acts. When the guidance elapses and the source recovers, that wake
+// delivers the run's latest state through the real Reconcile, not a
+// hand-called publish, and the delivered state ends the wake.
+func TestReconcileDeliversLatestObservationAfterSuppression(t *testing.T) {
+	ctx := context.Background()
+	name := "obs-suppressed-run"
+	mkRun := func() *courierv1alpha1.CoderRun {
+		run := admissionRun(name, "lane", courierv1alpha1.PhaseAwaitingReview)
+		run.UID = types.UID("uid-obs-suppressed")
+		return run
+	}
+
+	hint := 2 * time.Minute
+	adapter := &observationRecorder{err: &source.ObservationRetryAfter{
+		Err:        errors.New("dispatch: rate limited"),
+		RetryAfter: hint,
+	}}
+	client := phaseClient(t, mkRun())
+	reconciler := observationReconciler(map[string]source.Adapter{"test": adapter})
+	reconciler.Client = client
+
+	// First wake: the report is rate-limited, so the run's observation is
+	// suppressed by the server's guidance. Reconcile still succeeds —
+	// observations never gate the lifecycle — but its result is the
+	// production wake: one bounded requeue no later than the guidance.
+	result, err := reconciler.Reconcile(ctx, admissionRequest(name))
+	if err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if adapter.count() != 1 {
+		t.Fatalf("observation attempts = %d, want 1", adapter.count())
+	}
+	if result.RequeueAfter <= 0 || result.RequeueAfter > hint {
+		t.Fatalf("quiet run with a rate-limited observation reconciled to %+v, want a bounded observation wake no later than the %v guidance", result, hint)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Get(ctx, admissionKey(name), &stored); err != nil {
+		t.Fatalf("Get() after the suppressed wake: %v", err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
+		t.Fatalf("phase = %q, want awaiting-review (the wake is observation-only)", stored.Status.Phase)
+	}
+
+	// The guidance elapses and the source recovers; the scheduled wake fires
+	// and delivers the run's current state through the real reconcile path.
+	adapter.err = nil
+	reconciler.expireObservationGates(observationKey(admissionNamespace, name), "test")
+	result, err = reconciler.Reconcile(ctx, admissionRequest(name))
+	if err != nil {
+		t.Fatalf("Reconcile() after recovery: %v", err)
+	}
+	if adapter.count() != 2 {
+		t.Fatalf("observation attempts after recovery = %d, want 2", adapter.count())
+	}
+	if got := adapter.observations[1].State; got != source.ExecutionAwaitingReview {
+		t.Fatalf("re-published state = %q, want awaiting-review", got)
+	}
+	// The delivered state is deduped, so nothing is pending and the
+	// observation adds no further wake.
+	if result.RequeueAfter != 0 {
+		t.Fatalf("reconciled to %+v after delivery, want no observation wake", result)
+	}
+}
+
+// TestReconcileSchedulesBoundedObservationWakePerQuietPhase proves the
+// production wake exists for every retained quiet phase (#1018): a quiet run
+// has no lifecycle work left, so its only wake would be retention's remainder
+// — days out for NeedsHuman — or no timer at all for HandedOff and
+// BlockedExternal. With a pending observation the reconcile schedules one
+// bounded observation-only wake instead, and the run's phase is unchanged:
+// the wake delivers observations, it never holds the lifecycle.
+func TestReconcileSchedulesBoundedObservationWakePerQuietPhase(t *testing.T) {
+	ctx := context.Background()
+	phases := []courierv1alpha1.Phase{
+		courierv1alpha1.PhaseAwaitingReview,
+		courierv1alpha1.PhaseHandedOff,
+		courierv1alpha1.PhaseNeedsHuman,
+		courierv1alpha1.PhaseFailed,
+		courierv1alpha1.PhaseBlockedExternal,
+		courierv1alpha1.PhaseDone,
+	}
+	for i, phase := range phases {
+		t.Run(fmt.Sprintf("phase_%d", i), func(t *testing.T) {
+			name := fmt.Sprintf("obs-wake-phase-%d", i)
+			mkRun := func() *courierv1alpha1.CoderRun {
+				run := admissionRun(name, "lane", phase)
+				run.UID = types.UID(fmt.Sprintf("uid-obs-wake-%d", i))
+				return run
+			}
+
+			adapter := &observationRecorder{err: errors.New("observation endpoint wedged")}
+			client := phaseClient(t, mkRun())
+			reconciler := observationReconciler(map[string]source.Adapter{"test": adapter})
+			reconciler.Client = client
+
+			result, err := reconciler.Reconcile(ctx, admissionRequest(name))
+			if err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+			if adapter.count() != 1 {
+				t.Fatalf("observation attempts = %d, want 1 (the failure path must be exercised)", adapter.count())
+			}
+			if result.RequeueAfter <= 0 || result.RequeueAfter > executionObservationRetryDelay {
+				t.Fatalf("quiet %s run with a pending observation reconciled to %+v, want a bounded observation wake", phase, result)
+			}
+			var stored courierv1alpha1.CoderRun
+			if err := reconciler.Get(ctx, admissionKey(name), &stored); err != nil {
+				t.Fatalf("Get() after the wake: %v", err)
+			}
+			if stored.Status.Phase != phase {
+				t.Fatalf("phase = %q, want %q (the wake is observation-only)", stored.Status.Phase, phase)
+			}
+		})
+	}
+}
+
+// TestReconcileOutcomeInvarianceAcrossPhases extends the invariance property
+// across the phases that carry an execution observation. A failing observation
+// endpoint never changes the lifecycle outcome, so it never blocks claim,
+// source settlement, active work, or safe retention (misospace/courier#1018):
+// the run stays in its phase, the requeue flag and error presence are
+// unchanged, and the only permitted difference is the bounded
+// observation-only wake a quiet phase's pending report schedules — which never
+// lengthens an existing wake.
+func TestReconcileOutcomeInvarianceAcrossPhases(t *testing.T) {
+	ctx := context.Background()
+	phases := []courierv1alpha1.Phase{
+		courierv1alpha1.PhaseRunning,
+		courierv1alpha1.PhaseVerifying,
+		courierv1alpha1.PhaseAwaitingReview,
+		courierv1alpha1.PhaseDone,
+		courierv1alpha1.PhaseFailed,
+	}
+	for i, phase := range phases {
+		t.Run(fmt.Sprintf("phase_%d", i), func(t *testing.T) {
+			name := fmt.Sprintf("obs-invariant-phase-%d", i)
+			mkRun := func() *courierv1alpha1.CoderRun {
+				run := admissionRun(name, "lane", phase)
+				run.UID = types.UID(fmt.Sprintf("uid-obs-invariant-%d", i))
+				return run
+			}
+
+			plainClient := phaseClient(t, mkRun())
+			plainReconciler := observationReconciler(map[string]source.Adapter{"test": &observationBase{}})
+			plainReconciler.Client = plainClient
+			plainResult, plainErr := plainReconciler.Reconcile(ctx, admissionRequest(name))
+
+			failing := &observationRecorder{err: errors.New("observation endpoint wedged")}
+			failingClient := phaseClient(t, mkRun())
+			failingReconciler := observationReconciler(map[string]source.Adapter{"test": failing})
+			failingReconciler.Client = failingClient
+			failingResult, failingErr := failingReconciler.Reconcile(ctx, admissionRequest(name))
+
+			if failing.count() != 1 {
+				t.Fatalf("failing observer attempted %d times, want 1 (the failure path must be exercised)", failing.count())
+			}
+			// Only the wake may differ; the zeroed comparison pins the rest,
+			// including the deprecated immediate-requeue flag.
+			plainShape, failingShape := plainResult, failingResult
+			plainShape.RequeueAfter, failingShape.RequeueAfter = 0, 0
+			if plainShape != failingShape {
+				t.Fatalf("Reconcile result changed with a failing observer: %+v vs %+v", plainResult, failingResult)
+			}
+			// The observation wake never lengthens a wake: where the plain
+			// setup asked for a timer, the failing setup's is no later;
+			// where it asked for none, the only permitted addition is a
+			// bounded observation-only wake.
+			if plainResult.RequeueAfter == 0 {
+				if failingResult.RequeueAfter > executionObservationRetryDelay {
+					t.Fatalf("failing observer woke at %+v beyond the observation bound, plain result %+v", failingResult, plainResult)
+				}
+			} else if failingResult.RequeueAfter > plainResult.RequeueAfter {
+				t.Fatalf("Reconcile requeue lengthened with a failing observer: %+v vs %+v", plainResult, failingResult)
+			}
+			if (plainErr == nil) != (failingErr == nil) {
+				t.Fatalf("Reconcile error presence changed with a failing observer: %v vs %v", plainErr, failingErr)
+			}
+			// The lifecycle outcome is identical: both runs keep their phase.
+			var plainStored, failingStored courierv1alpha1.CoderRun
+			if err := plainReconciler.Get(ctx, admissionKey(name), &plainStored); err != nil {
+				t.Fatalf("Get() plain run: %v", err)
+			}
+			if err := failingReconciler.Get(ctx, admissionKey(name), &failingStored); err != nil {
+				t.Fatalf("Get() failing run: %v", err)
+			}
+			if plainStored.Status.Phase != failingStored.Status.Phase {
+				t.Fatalf("phase changed with a failing observer: %q vs %q", plainStored.Status.Phase, failingStored.Status.Phase)
+			}
+		})
 	}
 }
