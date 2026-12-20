@@ -961,6 +961,15 @@ path instead of rendering an unstartable pairing. */}}
 {{- if and $operatorConsole.readAPITokenSecret (not $hasConsoleReadAPITokenFile) }}
 {{- $consoleArgs = append $consoleArgs (printf "--readapi-token-file=%s" $readAPITokenPath) }}
 {{- end }}
+{{- /* Service, probes, and the header-ingress policy follow operatorConsole.port: a raw bind on another port is unroutable. */}}
+{{- if $hasConsoleBind }}
+{{- $effectiveConsoleBind := default "" (get $consoleArgScan "bind") }}
+{{- $consoleBindPort := "" }}
+{{- if contains ":" $effectiveConsoleBind }}{{- $consoleBindPort = last (splitList ":" $effectiveConsoleBind) }}{{- end }}
+{{- if ne $consoleBindPort (toString (int $operatorConsole.port)) }}
+{{- fail (printf "controllers.console.containers.console.args carry a raw --bind %q that contradicts operatorConsole.port %d: the console Service and probes follow :%d, so the console listens on a port the Service never routes to and the Pod never becomes ready" $effectiveConsoleBind (int $operatorConsole.port) (int $operatorConsole.port)) }}
+{{- end }}
+{{- end }}
 {{- if not $hasConsoleBind }}{{- $consoleArgs = append $consoleArgs (printf "--bind=:%d" (int $operatorConsole.port)) }}{{- end }}
 {{- /* cookie posture is explicit in the Deployment, so a reviewer sees the
 Secure-cookie setting without reading defaults. */}}
