@@ -930,7 +930,7 @@ func RunContextEnvironment(inv Invocation) []EnvVar {
 	// grants no target instead of a partial one.
 	if EscalationTarget(inv.Escalation) != "" {
 		if escalationJSON, err := json.Marshal(inv.Escalation); err == nil {
-			values = append(values, EnvVar{Name: EnvEscalationPolicy, Value: string(escalationJSON)})
+			values = append(values, EnvVar{Name: EnvEscalationPolicy, Value: escapeKubeEnvValue(string(escalationJSON))})
 		}
 	}
 	// The pinned criterion envelope travels beside the run context it
@@ -962,6 +962,18 @@ func RunContextEnvironment(inv Invocation) []EnvVar {
 		values = append(values, EnvVar{Name: EnvSkillBundlesFile, Value: inv.SkillBundlesFile})
 	}
 	return values
+}
+
+// escapeKubeEnvValue doubles every dollar sign so the kubelet's variable
+// expansion returns the value verbatim (#930): Kubernetes reduces "$$" to
+// "$" and expands "$(VAR)" references in container env values, so an opaque
+// escalation target that carries a dollar sign would otherwise be rewritten
+// between admission and the coordinator, and the operator would route the
+// escalation to an identity nobody declared. The doubling is Kubernetes'
+// own escape and the expansion reverses it exactly: the delivered value is
+// the declared target's original bytes, so consumers read it as-is.
+func escapeKubeEnvValue(value string) string {
+	return strings.ReplaceAll(value, "$", "$$")
 }
 
 // EnvCriteria is the trusted envelope carrying the pinned
@@ -1004,8 +1016,10 @@ const EnvBudgetPolicy = "COURIER_BUDGET_JSON"
 
 // EnvEscalationPolicy is the trusted environment key carrying the lane's
 // declared escalation target to a coordinator (#930): the LaneProfile's
-// spec.escalation declarations as operator-authored pod-env JSON. Exported so
-// the operator's pod rendering (RunContextEnvironment), the standalone
+// spec.escalation declarations as operator-authored pod-env JSON, with every
+// dollar sign doubled for the kubelet's variable expansion (see
+// escapeKubeEnvValue) so the delivered value is the declared target verbatim.
+// Exported so the operator's pod rendering (RunContextEnvironment), the standalone
 // executor's config read, and the native control's reconstruction
 // (InvocationFromEnv) name the same variable and cannot drift. The value is
 // declarations only — it names where an escalation goes, never what the run

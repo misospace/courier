@@ -262,6 +262,56 @@ func TestFitTerminationLineTruncatesEscapeHeavyEscalationBrief(t *testing.T) {
 	}
 }
 
+// TestFitTerminationLineKeepsADecisionPrefix pins the fitter's escalation
+// regression for #930: in the worst case the overrun exceeds the decision
+// field's entire raw length, and the old cut erased the decision to the
+// truncation marker alone — a record that passes ValidateEscalationBrief
+// but tells the escalation target nothing. The fit now keeps the longest
+// prefix whose escaped form fits the budget, so the delivered decision is
+// substantial and still passes the whole-record validation.
+func TestFitTerminationLineKeepsADecisionPrefix(t *testing.T) {
+	payload := &escalationTestPayload{
+		Phase: "NeedsHuman", Result: "needs-human", ExitCode: 2,
+		Reason:  strings.Repeat("<", 1200),
+		Outcome: "escalated",
+		Escalation: &courierv1alpha1.Escalation{
+			Target: strings.Repeat("<", 253),
+			Brief: courierv1alpha1.EscalationBrief{
+				DecisionNeeded: strings.Repeat("<", courierv1alpha1.MaxEscalationDecisionBytes),
+				AlternativesConsidered: []string{
+					strings.Repeat("<", courierv1alpha1.MaxEscalationAlternativeBytes),
+					strings.Repeat("<", courierv1alpha1.MaxEscalationAlternativeBytes),
+					strings.Repeat("<", courierv1alpha1.MaxEscalationAlternativeBytes),
+					strings.Repeat("<", courierv1alpha1.MaxEscalationAlternativeBytes),
+				},
+				Evidence:      strings.Repeat("<", courierv1alpha1.MaxEscalationEvidenceBytes),
+				WorkCompleted: strings.Repeat("<", courierv1alpha1.MaxEscalationWorkCompletedBytes),
+			},
+		},
+	}
+	if len(MarshalTerminationLine(payload)) <= MaxTerminationLineBytes {
+		t.Fatal("fixture must overrun the termination budget before the fit")
+	}
+	line := FitTerminationLine(payload)
+	if len(line) > MaxTerminationLineBytes {
+		t.Fatalf("termination line is %d bytes, want <= %d", len(line), MaxTerminationLineBytes)
+	}
+	if payload.Escalation == nil {
+		t.Fatal("the fit dropped the escalation record")
+	}
+	if err := ValidateEscalationBrief(&payload.Escalation.Brief); err != nil {
+		t.Fatalf("fitted brief fails the whole-record validation the operator applies: %v", err)
+	}
+	decision := payload.Escalation.Brief.DecisionNeeded
+	if !strings.HasSuffix(decision, TerminationTruncationSuffix) {
+		t.Fatalf("decision %q does not end with the truncation marker", decision)
+	}
+	content := strings.TrimSuffix(decision, TerminationTruncationSuffix)
+	if len([]rune(content)) < 64 {
+		t.Fatalf("decision kept only %d runes of content, want a substantial prefix", len([]rune(content)))
+	}
+}
+
 // TestFitTerminationLineDropsEscalationRecordOnlyAsLastResort pins the
 // fallback: when the overrun belongs to the record's fixed fields (an
 // out-of-contract oversized target) and no brief concession can close it,
@@ -342,6 +392,27 @@ func TestShrinkTerminationReason(t *testing.T) {
 		}
 		if strings.HasSuffix(got, TerminationTruncationSuffix+TerminationTruncationSuffix) {
 			t.Fatalf("ShrinkTerminationReason() double-appended the marker: %q", got)
+		}
+	})
+
+	// The fitter's escalation regression for #930: an escape-heavy field
+	// whose escaped overrun exceeds its entire raw length must still keep
+	// the longest prefix that fits, never collapse to the marker alone
+	// when a substantial prefix would fit. The cut is measured in escaped
+	// bytes: 200 "<" are 200 raw but 1200 escaped bytes.
+	t.Run("escape-heavy field keeps the longest fitting prefix", func(t *testing.T) {
+		reason := strings.Repeat("<", 200)
+		got := ShrinkTerminationReason(reason, 1000)
+		if !strings.HasSuffix(got, TerminationTruncationSuffix) {
+			t.Fatalf("ShrinkTerminationReason() = %q, want the truncation marker", got)
+		}
+		content := strings.TrimSuffix(got, TerminationTruncationSuffix)
+		if runes := len([]rune(content)); runes < 20 {
+			t.Fatalf("kept content = %d runes, want a substantial prefix", runes)
+		}
+		// The kept prefix is maximal: a smaller overflow keeps more.
+		if longer := ShrinkTerminationReason(reason, 999); len(longer) <= len(got) {
+			t.Fatalf("a smaller overflow (999) kept no more content than a larger one (1000)")
 		}
 	})
 }

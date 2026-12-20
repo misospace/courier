@@ -107,6 +107,45 @@ func TestRunContextEnvironmentCarriesEscalationPolicy(t *testing.T) {
 	}
 }
 
+// TestRunContextEnvironmentEscapesDollarSignsForKubelet pins the transfer
+// contract (#930): the kubelet reduces "$$" to "$" and expands "$(VAR)"
+// references in container env values, so the rendered escalation value
+// doubles every dollar sign — the kubelet's own escape, which the
+// expansion reverses exactly. The delivered value is the declared
+// target's bytes, and an opaque identity is never rewritten between
+// admission and the coordinator.
+func TestRunContextEnvironmentEscapesDollarSignsForKubelet(t *testing.T) {
+	const target = `billing$$design/$(team)`
+	inv := Invocation{
+		RunName: "r", Namespace: "n", Ref: 1, Goal: "g", Model: "m", Workspace: "/w",
+		Mode:       courierv1alpha1.ModeResolveIssue,
+		Escalation: &courierv1alpha1.EscalationPolicy{Target: target},
+	}
+	var raw string
+	for _, env := range RunContextEnvironment(inv) {
+		if env.Name == EnvEscalationPolicy {
+			raw = env.Value
+		}
+	}
+	if raw == "" {
+		t.Fatal("COURIER_ESCALATION_JSON missing from the rendered environment")
+	}
+	if !strings.Contains(raw, `$$$$`) || !strings.Contains(raw, `$$(team)`) {
+		t.Fatalf("rendered value does not double every dollar sign: %s", raw)
+	}
+	// Undoing the kubelet's expansion — "$$" back to "$" — restores the
+	// marshaled policy byte-for-byte, so the coordinator reads the
+	// declared target verbatim.
+	restored := strings.ReplaceAll(raw, "$$", "$")
+	var decoded courierv1alpha1.EscalationPolicy
+	if err := json.Unmarshal([]byte(restored), &decoded); err != nil {
+		t.Fatalf("restored value is not an escalation policy: %v", err)
+	}
+	if decoded.Target != target {
+		t.Fatalf("delivered target = %q, want the declared %q", decoded.Target, target)
+	}
+}
+
 // TestEscalationPolicyRoundTripsThroughEnv pins the restart contract: the
 // operator pins the lane's escalation target into the pod env at admission,
 // and a restarted control pod reconstructs the identical target from that

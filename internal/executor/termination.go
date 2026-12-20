@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 )
@@ -171,16 +172,19 @@ func shrinkBriefField(field *string, overflow int) bool {
 
 // ShrinkTerminationReason cuts raw reason bytes so a re-marshaled
 // handoff line drops back within MaxTerminationLineBytes. overflow is
-// how many bytes the current line exceeds the budget by. Each removed
-// raw byte shrinks the escaped form by at least one byte (the JSON
-// marshaler only ever grows non-ASCII or quoting characters), so
-// removing overflow bytes plus the marker closes the gap; a UTF-8-safe
-// cut and the marker keep the reason non-empty and the cut visible. It
-// returns the reason unchanged when the reason is already at the marker
-// floor, so the caller can stop without spinning. The trailing marker
-// from a previous cut is stripped before measuring so the cut applies
-// to the real content and the marker is appended exactly once, never
-// double-appended.
+// how many bytes the current line exceeds the budget by. The line
+// carries the JSON-escaped form of the field, and escaping can inflate a
+// raw byte up to sixfold, so the cut is measured in escaped bytes: the
+// longest UTF-8-safe prefix whose escaped form, together with the marker,
+// gives up at least overflow bytes, together with the marker, keeps as
+// much content as fits and never erases a field to the marker alone when
+// a substantial prefix would fit; the cut never lengthens the field, so
+// the API's own bounds keep holding on the truncated value. It returns
+// the reason unchanged when the reason is already
+// at the marker floor, so the caller can stop without spinning. The
+// trailing marker from a previous cut is stripped before measuring so
+// the cut applies to the real content and the marker is appended exactly
+// once, never double-appended.
 func ShrinkTerminationReason(reason string, overflow int) string {
 	const floor = len(TerminationTruncationSuffix)
 	if len(reason) <= floor {
@@ -190,15 +194,48 @@ func ShrinkTerminationReason(reason string, overflow int) string {
 	if strings.HasSuffix(base, TerminationTruncationSuffix) {
 		base = base[:len(base)-floor]
 	}
-	cut := overflow + floor
-	limit := len(base) - cut
-	if limit < 0 {
-		limit = 0
+	prefix := longestEscapedPrefix(base, escapedJSONBytes(base)-overflow-escapedJSONBytes(TerminationTruncationSuffix), len(reason)-floor)
+	return prefix + TerminationTruncationSuffix
+}
+
+// escapedJSONBytes returns the byte length a string carries inside a
+// marshaled JSON document — the form the handoff line carries, where the
+// marshaler escapes quoting and non-ASCII characters.
+func escapedJSONBytes(value string) int {
+	marshaled, err := json.Marshal(value)
+	if err != nil {
+		// Unreachable for a string; fail open to the raw length so the
+		// caller's loop still makes bounded progress.
+		return len(value)
 	}
-	// Never split a multi-byte rune: back off only over the UTF-8
-	// continuation bytes at the cut point.
-	for limit > 0 && base[limit]&0xC0 == 0x80 {
-		limit--
+	return len(marshaled) - 2
+}
+
+// longestEscapedPrefix returns the longest UTF-8-safe prefix of base
+// whose escaped JSON form is at most maxEscaped bytes long and whose raw
+// form is at most maxRaw bytes long, so the cut never lengthens the field
+// it cuts. Escaped and raw length grow monotonically with the prefix, so
+// the search finds it by binary search over the rune-safe cut points.
+func longestEscapedPrefix(base string, maxEscaped, maxRaw int) string {
+	if escapedJSONBytes(base) <= maxEscaped && len(base) <= maxRaw {
+		return base
 	}
-	return base[:limit] + TerminationTruncationSuffix
+	cuts := make([]int, 0, len(base)/2+1)
+	for i := 0; i < len(base); {
+		cuts = append(cuts, i)
+		_, width := utf8.DecodeRuneInString(base[i:])
+		i += width
+	}
+	cuts = append(cuts, len(base))
+	lo, hi := 0, len(cuts)-1
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		cut := cuts[mid]
+		if escapedJSONBytes(base[:cut]) <= maxEscaped && cut <= maxRaw {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return base[:cuts[lo]]
 }

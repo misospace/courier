@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/harness"
@@ -35,7 +36,8 @@ const (
 	// mirroring the CRD's own MaxItems on spec.skills.
 	maxLaneSkills = 16
 	// maxEscalationTarget is the longest escalation target one lane may
-	// name, mirroring the CRD's own MaxLength on spec.escalation.target.
+	// name, mirroring the CRD's own MaxLength on spec.escalation.target,
+	// which counts Unicode code points.
 	maxEscalationTarget = 253
 )
 
@@ -215,13 +217,14 @@ func Parse(data []byte) ([]Profile, error) {
 // same bounds the CRD enforces (#930). The target is trimmed and must name
 // something: a lane that declares an escalation grants it to that target, so
 // an empty target is rejected rather than stored as a lane that escalates
-// nowhere.
+// nowhere. The bound counts Unicode code points, like the CRD's own
+// MaxLength, so a multibyte target is never rejected for its byte length.
 func normalizeEscalation(name string, policy *courierv1alpha1.EscalationPolicy) error {
 	policy.Target = strings.TrimSpace(policy.Target)
 	if policy.Target == "" {
 		return fmt.Errorf("bootstrap profile %q: escalation.target must not be empty", name)
 	}
-	if len(policy.Target) > maxEscalationTarget {
+	if utf8.RuneCountInString(policy.Target) > maxEscalationTarget {
 		return fmt.Errorf("bootstrap profile %q: escalation.target must be at most %d characters", name, maxEscalationTarget)
 	}
 	return nil

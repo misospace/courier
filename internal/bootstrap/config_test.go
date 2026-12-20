@@ -925,3 +925,25 @@ func TestParseRejectsUnusableEscalationTarget(t *testing.T) {
 		})
 	}
 }
+
+// TestParseCountsEscalationTargetInCodePoints pins the shared target
+// contract: the bound counts Unicode code points, like the CRD's own
+// MaxLength, so a multibyte target within the bound is accepted even when
+// its byte length exceeds it, and one code point beyond the bound is
+// rejected (#930).
+func TestParseCountsEscalationTargetInCodePoints(t *testing.T) {
+	target := strings.Repeat("é", maxEscalationTarget)
+	doc := "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    escalation:\n      target: " + target + "\n"
+	profiles, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse rejected a valid multibyte target (%d bytes, %d code points): %v", len(target), len([]rune(target)), err)
+	}
+	if profiles[0].Escalation == nil || profiles[0].Escalation.Target != target {
+		t.Fatalf("escalation = %#v, want the declared multibyte target", profiles[0].Escalation)
+	}
+
+	overDoc := "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    escalation:\n      target: " + target + "x\n"
+	if _, err := Parse([]byte(overDoc)); err == nil {
+		t.Fatal("Parse accepted a target one code point beyond the bound")
+	}
+}
