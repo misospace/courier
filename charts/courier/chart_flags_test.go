@@ -202,6 +202,7 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 		"operator-api-token-secret", "operator-api-bind",
 		"bootstrap-lane-profiles-file", "cron-schedules-file", "skill-bundles-file", "external-capacity-checks-file",
 		"done-retention", "failed-retention", "needs-human-retention", "terminal-audit-keep", "leader-election-id",
+		"owned-namespace", "broker-tokenreview-cluster-role",
 	}
 	consoleWatch := []string{"auth-mode", "backend-url", "bind", "contribute-status-token-file", "contribute-status-url", "cookie-secure", "forge-base-url", "operator-tokens-file", "readapi-token-file", "session-key-file", "trusted-header"}
 	for _, name := range managerWatch {
@@ -212,7 +213,7 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 	// A watched boolean resolves under the bool model: a bare --flag records
 	// true and consumes no next argument, so the watch lists must pin them to
 	// the binary's boolean registrations too.
-	managerBoolWatch := []string{"dispatch-enabled", "label-source-enabled"}
+	managerBoolWatch := []string{"dispatch-enabled", "label-source-enabled", "secure-mode"}
 	for _, name := range managerBoolWatch {
 		if !manager.bools[name] {
 			t.Fatalf("watched manager flag --%s is not registered as a boolean flag in cmd/main.go", name)
