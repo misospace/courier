@@ -1018,6 +1018,109 @@ func TestChartManagerInjectedArgsRefuseArgBoundary(t *testing.T) {
 	}
 }
 
+// TestChartManagerOwnedSecureBrokerScansRespectBoundary pins #1132: the
+// --owned-namespace, --secure-mode, and --broker-tokenreview-cluster-role
+// presence scans resolve through courier.scanGoFlags. A raw occurrence behind
+// Go's first-non-flag boundary is never seen, so with every other values-derived
+// injection pinned in the parsed region the flag under test is the only pending
+// injection, and the general boundary guard refuses the render instead of
+// shipping an argv whose manager parses neither the operator's raw flag nor a
+// chart injection. The same occurrence in the parsed region still suppresses the
+// injection exactly once, as before.
+func TestChartManagerOwnedSecureBrokerScansRespectBoundary(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	// Parsed-region args that suppress every other values-derived injection a
+	// default render would append (executor image, opencode agent, the
+	// retention family), leaving the flag under test as the only pending one.
+	parsedBase := []string{
+		"--leader-elect",
+		"--git-remote-template=https://github.com/%s.git",
+		"--git-credential-secret=courier-github",
+		"--executor-image=exec:1",
+		"--opencode-agent=coord",
+		"--done-retention=5m",
+		"--failed-retention=168h",
+		"--needs-human-retention=168h",
+		"--terminal-audit-keep=5",
+	}
+	secureSuppression := []string{
+		"--forge-providers-file=/etc/courier/forge-providers.json",
+		"--run-namespace=courier-runs",
+		"--harness-image=harness:1",
+		"--lane-runtime-image=lane:1",
+		"--probe-image=probe@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+	}
+	secureSet := []string{
+		"--set", "secure.enabled=true",
+		"--set", "secure.runNamespace=courier-runs",
+		"--set", "secure.providers[0].name=github",
+		"--set", "secure.providers[0].type=github",
+		"--set", "secure.providers[0].endpoint=https://api.github.com/",
+		"--set", "secure.providers[0].serves[0]=misospace/*",
+		"--set", "secure.providers[0].credentials.forge-api.secretName=forge-creds",
+		"--set", "secure.providers[0].credentials.forge-api.key=token",
+	}
+
+	render := func(set []string, mgr []string) (string, error) {
+		args := append([]string{"template", "courier", "."}, set...)
+		return runHelmOutput(t, chartDir, append(args,
+			"--set-string", "controllers.main.containers.main.args={"+strings.Join(mgr, ",")+"}")...)
+	}
+
+	cases := []struct {
+		name     string
+		set      []string
+		parsed   []string
+		boundary []string
+		needle   string
+	}{
+		{
+			name:     "owned-namespace",
+			set:      []string{"--set", "ownership.namespaces[0]=courier-runs"},
+			parsed:   append(append([]string{}, parsedBase...), "--owned-namespace=courier-runs"),
+			boundary: append(append([]string{}, parsedBase...), "positional", "--owned-namespace=courier-runs"),
+			needle:   "--owned-namespace=",
+		},
+		{
+			name:     "secure-mode",
+			set:      secureSet,
+			parsed:   append(append(append([]string{}, parsedBase...), secureSuppression...), "--secure-mode=true"),
+			boundary: append(append(append([]string{}, parsedBase...), secureSuppression...), "positional", "--secure-mode=true"),
+			needle:   "--secure-mode=true",
+		},
+		{
+			name:     "broker-tokenreview",
+			set:      append(append([]string{}, secureSet...), "--set", "secure.brokerTokenReviewClusterRole=custom-role"),
+			parsed:   append(append(append([]string{}, parsedBase...), secureSuppression...), "--secure-mode=true", "--broker-tokenreview-cluster-role=custom-role"),
+			boundary: append(append(append([]string{}, parsedBase...), secureSuppression...), "--secure-mode=true", "positional", "--broker-tokenreview-cluster-role=custom-role"),
+			needle:   "--broker-tokenreview-cluster-role=",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+" behind a boundary refuses the render", func(t *testing.T) {
+			out, err := render(tc.set, tc.boundary)
+			if err == nil || !strings.Contains(out, "carry a positional argument, --, or -:") {
+				t.Fatalf("%s behind a boundary: render error = %v, want the general boundary guard:\n%s", tc.name, err, out)
+			}
+		})
+		t.Run(tc.name+" in the parsed region suppresses the injection", func(t *testing.T) {
+			out, err := render(tc.set, tc.parsed)
+			if err != nil {
+				t.Fatalf("%s in the parsed region must render: %v\n%s", tc.name, err, out)
+			}
+			if got := strings.Count(out, tc.needle); got != 1 {
+				t.Fatalf("%s in the parsed region produced %d %q flags, want exactly 1 (the raw occurrence, with the chart injection suppressed):\n%s", tc.name, got, tc.needle, out)
+			}
+		})
+	}
+}
+
 // TestChartManagerEffectiveArgvAfterParsedRegion parses the rendered
 // manager argv the way cmd/main.go does: a bare boolean consumes no next
 // argument, an explicit two-token raw flag wins over the values-derived
