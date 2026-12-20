@@ -2601,6 +2601,17 @@ func escalationReportFor(run *courierv1alpha1.CoderRun) *source.EscalationReport
 	if run == nil || run.Status.Escalation == nil {
 		return nil
 	}
+	// The record must belong to the settled ending being reported: the
+	// terminal diagnostic fences that ending to the pod that produced it,
+	// and a record fenced to any other incarnation — or an ending without
+	// pod evidence — belongs to an ending that was never settled. A lost
+	// coordinator's lane transfer must never ride a replacement's report
+	// (#930).
+	diagnostic := run.Status.TerminalDiagnostic
+	if diagnostic == nil || diagnostic.Container == nil ||
+		run.Status.Escalation.CoordinatorPodUID != diagnostic.Container.PodUID {
+		return nil
+	}
 	record := boundedEscalation(run.Status.Escalation)
 	if record == nil {
 		return nil

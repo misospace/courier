@@ -280,9 +280,12 @@ func TestCacheLaggingRunStillSettlesTheFencedEscalation(t *testing.T) {
 	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
 		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
 	}
-	if stored.Status.Escalation == nil || stored.Status.Escalation.Target != record.Target {
-		t.Fatalf("status.escalation = %#v, want the fenced record the API server held", stored.Status.Escalation)
-	}
+	// The stale tracker never receives the record, and must not: the
+	// field-diff status patch writes only what changed, and the record is
+	// unchanged between the transition's before-copy and the run — it
+	// already lives on the API server the divergent reader serves, exactly
+	// as the broker's fenced write left it. What the ending must settle is
+	// the phase and the published lane transfer.
 	if len(src.reports) != 1 || src.reports[0].Result != source.ResultEscalated {
 		t.Fatalf("reports = %#v, want the escalated report the fenced record carries", src.reports)
 	}
@@ -352,7 +355,10 @@ func TestInfraCeilingDropsTheLostCoordinatorEscalation(t *testing.T) {
 		t.Fatal(err)
 	}
 	tracked.Status.Restarts = 3
-	if err := reconciler.Client.Update(ctx, &tracked); err != nil {
+	// The fake client carries the status subresource: a plain Update drops
+	// status changes, so the charge goes through the status writer like the
+	// production status patch does.
+	if err := reconciler.Client.Status().Update(ctx, &tracked); err != nil {
 		t.Fatal(err)
 	}
 	reconciler.MaxRestarts = 3
@@ -375,6 +381,53 @@ func TestInfraCeilingDropsTheLostCoordinatorEscalation(t *testing.T) {
 	}
 	if src.reports[0].Escalation != nil {
 		t.Fatalf("report escalation = %#v, want none: the ceiling is not an escalation", src.reports[0].Escalation)
+	}
+}
+
+// TestEscalationReportIsFencedToTheSettledEnding pins the report-layer fence
+// (#930 review): the terminal diagnostic fences the settled ending to the pod
+// that produced it, and a record fenced to any other incarnation — or an
+// ending without pod evidence, like the secure topology's ceiling hand-off —
+// must never publish as the run's lane transfer. A legitimate escalated
+// ending fences its record and its diagnostic to the same pod and still
+// publishes.
+func TestEscalationReportIsFencedToTheSettledEnding(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target:            "design-review-lane",
+		Brief:             courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+		CoordinatorPodUID: "pod-uid-settled",
+		At:                metav1.NewTime(time.Date(2026, 10, 26, 11, 59, 0, 0, time.UTC)),
+	}
+	runWith := func(diagnostic *courierv1alpha1.TerminalDiagnostic) *courierv1alpha1.CoderRun {
+		run := &courierv1alpha1.CoderRun{}
+		run.Status.Escalation = record.DeepCopy()
+		run.Status.TerminalDiagnostic = diagnostic
+		return run
+	}
+
+	settled := runWith(&courierv1alpha1.TerminalDiagnostic{
+		Container: &courierv1alpha1.TerminalContainerDiagnostic{PodUID: "pod-uid-settled"},
+	})
+	report := escalationReportFor(settled)
+	if report == nil || report.Target != record.Target || report.DecisionNeeded != record.Brief.DecisionNeeded {
+		t.Fatalf("report = %#v, want the settled ending's lane transfer", report)
+	}
+
+	foreign := runWith(&courierv1alpha1.TerminalDiagnostic{
+		Container: &courierv1alpha1.TerminalContainerDiagnostic{PodUID: "pod-uid-other"},
+	})
+	if report := escalationReportFor(foreign); report != nil {
+		t.Fatalf("report = %#v, want none: the record belongs to another incarnation", report)
+	}
+
+	undocumented := runWith(nil)
+	if report := escalationReportFor(undocumented); report != nil {
+		t.Fatalf("report = %#v, want none: an ending without pod evidence is not settled", report)
+	}
+
+	noContainer := runWith(&courierv1alpha1.TerminalDiagnostic{})
+	if report := escalationReportFor(noContainer); report != nil {
+		t.Fatalf("report = %#v, want none: a diagnostic without a pod fence settles nothing", report)
 	}
 }
 
