@@ -754,7 +754,22 @@ func TestChartTwoTokenServiceArgsWinOverValues(t *testing.T) {
 // the final argv cmd/main.go parses.
 func managerContainerArgs(t *testing.T, rendered string) []string {
 	t.Helper()
-	doc := findDocument(t, rendered, "kind: Deployment", "name: courier")
+	return deploymentContainerArgs(t, rendered, "courier", "main")
+}
+
+// consoleContainerArgs returns the console Deployment's console container
+// args: the final argv cmd/courier-console parses.
+func consoleContainerArgs(t *testing.T, rendered string) []string {
+	t.Helper()
+	return deploymentContainerArgs(t, rendered, "courier-console", "console")
+}
+
+// deploymentContainerArgs yaml.Unmarshals the named Deployment from the
+// rendered output and returns the named container's args, immune to how the
+// YAML renderer spells the sequence.
+func deploymentContainerArgs(t *testing.T, rendered, deploymentName, containerName string) []string {
+	t.Helper()
+	doc := findDocument(t, rendered, "kind: Deployment", "name: "+deploymentName)
 	var deployment struct {
 		Spec struct {
 			Template struct {
@@ -768,14 +783,14 @@ func managerContainerArgs(t *testing.T, rendered string) []string {
 		} `json:"spec"`
 	}
 	if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
-		t.Fatalf("unmarshal manager Deployment: %v", err)
+		t.Fatalf("unmarshal %s Deployment: %v", deploymentName, err)
 	}
 	for _, container := range deployment.Spec.Template.Spec.Containers {
-		if container.Name == "main" {
+		if container.Name == containerName {
 			return container.Args
 		}
 	}
-	t.Fatal("manager Deployment has no main container")
+	t.Fatalf("%s Deployment has no %s container", deploymentName, containerName)
 	return nil
 }
 
@@ -1189,10 +1204,9 @@ func TestChartTwoTokenExplicitArgsWin(t *testing.T) {
 	if count := strings.Count(terminalAuditKeepDoc, "--terminal-audit-keep"); count != 1 {
 		t.Fatalf("two-token --terminal-audit-keep produced %d mentions, want exactly 1:\n%s", count, terminalAuditKeepDoc)
 	}
-	// A numeric value renders as a quoted YAML scalar, unlike the bare
-	// duration values above, so pin the token adjacent to the flag instead
-	// of counting the literal anywhere in the document.
-	if !nextArgTokenIs(terminalAuditKeepDoc, "--terminal-audit-keep", "5") {
+	// Pin the token adjacent to the flag in the parsed argv instead of
+	// counting the literal, whose YAML spelling a numeric value may change.
+	if !nextArgTokenIs(managerContainerArgs(t, terminalAuditKeep), "--terminal-audit-keep", "5") {
 		t.Fatalf("two-token --terminal-audit-keep value token 5 does not follow the flag:\n%s", terminalAuditKeepDoc)
 	}
 
@@ -1338,16 +1352,14 @@ func findDocument(t *testing.T, output, kindLine, nameLine string) string {
 	return ""
 }
 
-// nextArgTokenIs reports whether an args-list line naming flag is followed
-// by a line carrying exactly token, bare or quoted as the YAML renderer
-// emits it. It pins a two-token value to its own flag instead of counting
-// the literal anywhere in the document.
-func nextArgTokenIs(doc, flag, token string) bool {
-	lines := strings.Split(doc, "\n")
-	for i := 0; i+1 < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "- "+flag {
-			next := strings.TrimSpace(lines[i+1])
-			return next == "- "+token || next == "- \""+token+"\""
+// nextArgTokenIs reports whether parsed args carry flag immediately followed
+// by token. It pins a two-token value to its own flag instead of counting the
+// literal anywhere in the document, and operates on the argv the binary
+// parses rather than the YAML rendering of the args list.
+func nextArgTokenIs(args []string, flag, token string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag {
+			return args[i+1] == token
 		}
 	}
 	return false
@@ -4263,11 +4275,12 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 		"--set-string", "controllers.console.containers.console.args[1]=header",
 		"--set-string", "controllers.console.containers.console.args[2]=--trusted-header=X-Lab-User",
 	}, peers...)...)...)
-	if strings.Contains(headerForced, "--auth-mode=") {
-		t.Fatalf("two-token --auth-mode override did not suppress the values-derived --auth-mode flag:\n%s", headerForced)
+	authModeDeployment := findDocument(t, headerForced, "kind: Deployment", "name: courier-console")
+	if strings.Contains(authModeDeployment, "--auth-mode=") {
+		t.Fatalf("two-token --auth-mode override did not suppress the values-derived --auth-mode flag:\n%s", authModeDeployment)
 	}
-	if count := strings.Count(headerForced, "--auth-mode"); count != 1 {
-		t.Fatalf("two-token --auth-mode produced %d mentions, want exactly 1:\n%s", count, headerForced)
+	if count := strings.Count(authModeDeployment, "--auth-mode"); count != 1 {
+		t.Fatalf("two-token --auth-mode produced %d mentions in the console Deployment, want exactly 1:\n%s", count, authModeDeployment)
 	}
 	if !strings.Contains(headerForced, "name: courier-console-header-ingress") {
 		t.Fatalf("two-token --auth-mode header console rendered no header-ingress boundary:\n%s", headerForced)
@@ -4279,11 +4292,12 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 		"--set-string", "controllers.console.containers.console.args[0]=--trusted-header",
 		"--set-string", "controllers.console.containers.console.args[1]=X-Proxy-User",
 	)...)
-	if strings.Contains(headerRaw, "--trusted-header=") {
-		t.Fatalf("two-token --trusted-header override did not suppress the values-derived flag:\n%s", headerRaw)
+	trustedHeaderDeployment := findDocument(t, headerRaw, "kind: Deployment", "name: courier-console")
+	if strings.Contains(trustedHeaderDeployment, "--trusted-header=") {
+		t.Fatalf("two-token --trusted-header override did not suppress the values-derived flag:\n%s", trustedHeaderDeployment)
 	}
-	if count := strings.Count(headerRaw, "--trusted-header"); count != 1 {
-		t.Fatalf("two-token --trusted-header produced %d mentions, want exactly 1:\n%s", count, headerRaw)
+	if count := strings.Count(trustedHeaderDeployment, "--trusted-header"); count != 1 {
+		t.Fatalf("two-token --trusted-header produced %d mentions in the console Deployment, want exactly 1:\n%s", count, trustedHeaderDeployment)
 	}
 	if !strings.Contains(headerRaw, "name: courier-console-header-ingress") {
 		t.Fatalf("two-token --trusted-header header console rendered no header-ingress boundary:\n%s", headerRaw)
@@ -4328,7 +4342,7 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 	if count := strings.Count(bindDeployment, "--bind"); count != 1 {
 		t.Fatalf("two-token --bind produced %d mentions in the console Deployment, want exactly 1:\n%s", count, bindDeployment)
 	}
-	if !nextArgTokenIs(bindDeployment, "--bind", ":9999") {
+	if !nextArgTokenIs(consoleContainerArgs(t, bindOverride), "--bind", ":9999") {
 		t.Fatalf("two-token --bind value token :9999 does not follow the flag:\n%s", bindOverride)
 	}
 
@@ -4350,7 +4364,7 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 		if n := strings.Count(credentialDeployment, flag); n != 1 {
 			t.Fatalf("split-value raw %s rendered %d occurrences, want exactly 1 (no values-derived duplicate):\n%s", flag, n, credentialDeployment)
 		}
-		if !nextArgTokenIs(credentialDeployment, flag, token) {
+		if !nextArgTokenIs(consoleContainerArgs(t, credentialFiles), flag, token) {
 			t.Fatalf("split-value raw %s value token %s does not follow the flag:\n%s", flag, token, credentialDeployment)
 		}
 	}
@@ -4368,7 +4382,7 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 	if n := strings.Count(contributeDeployment, "--contribute-token-file"); n != 1 {
 		t.Fatalf("split-value raw --contribute-token-file rendered %d occurrences, want exactly 1 (no values-derived duplicate):\n%s", n, contributeDeployment)
 	}
-	if !nextArgTokenIs(contributeDeployment, "--contribute-token-file", "/etc/courier/console/contribute-token") {
+	if !nextArgTokenIs(consoleContainerArgs(t, contributeFiles), "--contribute-token-file", "/etc/courier/console/contribute-token") {
 		t.Fatalf("split-value raw --contribute-token-file value token does not follow the flag:\n%s", contributeDeployment)
 	}
 
@@ -4381,7 +4395,7 @@ func TestChartTwoTokenConsoleArgsWinOverValues(t *testing.T) {
 	if n := strings.Count(readAPIDeployment, "--readapi-token-file"); n != 1 {
 		t.Fatalf("split-value raw --readapi-token-file rendered %d occurrences, want exactly 1 (no values-derived duplicate):\n%s", n, readAPIDeployment)
 	}
-	if !nextArgTokenIs(readAPIDeployment, "--readapi-token-file", "/etc/courier/console/readapi-token") {
+	if !nextArgTokenIs(consoleContainerArgs(t, readAPI), "--readapi-token-file", "/etc/courier/console/readapi-token") {
 		t.Fatalf("split-value raw --readapi-token-file value token does not follow the flag:\n%s", readAPIDeployment)
 	}
 
