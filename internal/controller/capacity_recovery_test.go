@@ -377,8 +377,12 @@ func TestCapacityCooldownExpiresWithoutRenewingOnOldRun(t *testing.T) {
 		if err := r.recordCapacityCooldown(context.Background(), &fresh); err != nil {
 			t.Fatal(err)
 		}
-		if i == 0 && !fresh.Status.Conditions[0].LastTransitionTime.IsZero() {
-			// The first event starts the window; subsequent runs extend it.
+		if i == 0 {
+			marker := apimeta.FindStatusCondition(fresh.Status.Conditions, conditionCapacityCooldownRecorded)
+			if marker == nil || marker.LastTransitionTime.IsZero() {
+				// The first event records a real timestamp, starting the window.
+				t.Fatal("the first capacity event must start the cooldown window with a transition time")
+			}
 		}
 	}
 	var got courierv1alpha1.LaneProfile

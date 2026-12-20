@@ -25,13 +25,14 @@ wire, not the network position.
 */}}
 {{- $operatorConsole := .Values.operatorConsole }}
 {{- /* The boundary follows the mode the binary will actually run, not only
-operatorConsole.auth.mode: a raw --auth-mode/--trusted-header override in
-controllers.console args wins (the hasPrefix guards in common.yaml.tpl skip
-the matching injected flag), and controllers.console.enabled without an
-operatorConsole block still starts console pods. The effective mode drives
-the guards and the policy. cookieSecure is type-checked here with the same
-message common.yaml.tpl uses, so a header-mode console can never render
-without the check whichever template fails first. */}}
+operatorConsole.auth.mode: a raw -auth-mode/--auth-mode override in
+controllers.console args wins through courier.scanConsoleArgs (common.yaml.tpl
+resolves the same flags with the same scan and skips the matching injected
+flag), and controllers.console.enabled without an operatorConsole block still
+starts console pods. The effective mode drives the guards and the policy.
+cookieSecure is type-checked here with the same message common.yaml.tpl uses,
+so a header-mode console can never render without the check whichever
+template fails first. */}}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
 {{- $effectiveTrustedHeader := $operatorConsole.auth.trustedHeader }}
 {{- $consoleController := dict }}
@@ -46,10 +47,12 @@ without the check whichever template fails first. */}}
 {{- $namedContainer := index $containers "console" }}
 {{- if $namedContainer }}{{- $rawArgs = default (list) (index $namedContainer "args") }}{{- end }}
 {{- end }}
-{{- range $arg := $rawArgs }}
-{{- if hasPrefix "--auth-mode=" $arg }}{{- $effectiveMode = trimPrefix "--auth-mode=" $arg }}{{- end }}
-{{- if hasPrefix "--trusted-header=" $arg }}{{- $effectiveTrustedHeader = trimPrefix "--trusted-header=" $arg }}{{- end }}
-{{- end }}
+{{- /* common.yaml.tpl already fails a live console's broken arg list before
+this template renders, so the scan's broken outcome needs no guard here. */}}
+{{- $modeScan := dict }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" $rawArgs "watch" (list "auth-mode" "trusted-header") "out" $modeScan) }}
+{{- if hasKey $modeScan "auth-mode" }}{{- $effectiveMode = get $modeScan "auth-mode" }}{{- end }}
+{{- if hasKey $modeScan "trusted-header" }}{{- $effectiveTrustedHeader = get $modeScan "trusted-header" }}{{- end }}
 {{- $consoleControllerEnabled := false }}
 {{- $enabledRaw := index $consoleController "enabled" }}
 {{- if eq (toString $enabledRaw) "true" }}{{- $consoleControllerEnabled = true }}{{- end }}

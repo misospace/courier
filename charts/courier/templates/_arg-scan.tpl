@@ -1,19 +1,22 @@
 {{- /* courier.scanGoFlags resolves watched flags through an argument list the
   way the Go flag package does, for the binary that will parse the list:
-  -flag and --flag both count, --flag=value takes its inline value, a bare
-  --flag takes the next argument whatever it looks like unless the flag is a
-  boolean, which takes no value, and the last occurrence wins. Parsing ends
-  at the first positional argument or at --. boolFlags must list
+  -flag and --flag both count, --flag=value and a bare --flag value take the
+  value (a bare flag takes the next argument whatever it looks like), and the
+  last occurrence wins. Parsing ends at the first positional argument or at
+  --, and a boolean flag never takes a separate value. boolFlags must list
   the binary's boolean flag names and knownFlags every flag the binary
   registers; TestGoFlagRegistriesMatchBinaries pins both lists to the flag
   registries of cmd/main.go and cmd/courier-console/main.go.
 
   Args: args, boolFlags, knownFlags, watch (names to resolve), out (dict
   mutated here).
-  out gets each watched flag's raw value, "<name>.seen" once the flag
-  parses, and broken=true when the binary would exit instead of running: a
-  trailing bare flag, a malformed flag, -h/--help, or a flag the binary does
-  not define. */ -}}
+  out gets each watched flag's raw value — a bare watched boolean takes no
+  next argument and records "true", the value the Go parser gives it —
+  "<name>.seen" once the flag parses, broken=true when the binary would
+  exit instead of running: a trailing bare flag, a malformed flag, -h/--help,
+  or a flag the binary does not define, and stopped=true when parsing ends
+  before the end of the list at a positional argument or --, the arguments
+  past it being ones the binary never sees. */ -}}
 {{- define "courier.scanGoFlags" -}}
 {{- $out := .out }}
 {{- $args := .args }}
@@ -27,7 +30,7 @@
 {{- range $i, $arg := $args }}
 {{- if $stop }}{{- /* the parser reads nothing past the end of the flags */ -}}
 {{- else if $skip }}{{- $skip = false }}{{- /* this argument was consumed as a value */ -}}
-{{- else if or (lt (len $arg) 2) (not (hasPrefix "-" $arg)) (eq $arg "--") }}{{- $stop = true }}
+{{- else if or (lt (len $arg) 2) (not (hasPrefix "-" $arg)) (eq $arg "--") }}{{- $stop = true }}{{- $_ := set $out "stopped" true }}
 {{- else }}
 {{- $rest := trimPrefix "-" $arg }}
 {{- if hasPrefix "--" $arg }}{{- $rest = trimPrefix "--" $arg }}{{- end }}
@@ -38,8 +41,9 @@
 {{- if or (eq $name "") (hasPrefix "-" $name) (has $name $helpFlags) }}
 {{- $stop = true }}{{- $_ := set $out "broken" true }}
 {{- else if has $name $watch }}
-{{- if and (not $inline) (not (has $name $bools)) }}
-{{- if lt (add1 $i) $count }}{{- $value = index $args (add1 $i) }}{{- $skip = true }}
+{{- if not $inline }}
+{{- if has $name $bools }}{{- $value = "true" }}
+{{- else if lt (add1 $i) $count }}{{- $value = index $args (add1 $i) }}{{- $skip = true }}
 {{- else }}{{- $stop = true }}{{- $_ := set $out "broken" true }}{{- end }}
 {{- end }}
 {{- $_ := set $out $name $value }}
@@ -52,4 +56,17 @@
 {{- end }}
 {{- end }}
 {{- end }}
+{{- end -}}
+
+{{- /* courier.scanConsoleArgs resolves raw courier-console arguments with
+  courier.scanGoFlags and the console binary's flag registries: the boolean
+  names and every registered flag from parseFlags in
+  cmd/courier-console/main.go. TestGoFlagRegistriesMatchBinaries pins both
+  lists to that source, so every template that reasons about what
+  courier-console parses shares one model of it.
+  Args: args, watch (names to resolve), out (dict mutated here). */ -}}
+{{- define "courier.scanConsoleArgs" -}}
+{{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
+{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" .args "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" .watch "out" .out) }}
 {{- end -}}

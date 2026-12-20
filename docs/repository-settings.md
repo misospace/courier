@@ -34,6 +34,9 @@ required checks must be green before merge:
   classification, so no branch-protection migration is needed: the check name
   never changes. A classification failure or any required image-job failure
   keeps `images` red, and pushes to `main` always run full image validation.
+  `static` likewise gates the `staticcheck` job, so a finding anywhere in the
+  module keeps the required `static` context red with no branch-protection
+  change.
 - Branch freshness is not enforced: a PR whose own required checks are green
   does not need a rebase just because `main` advanced. Maintainers update
   branches when there is meaningful integration risk, not mechanically.

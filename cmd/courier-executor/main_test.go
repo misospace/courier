@@ -2027,6 +2027,93 @@ func TestEmitTerminationKeepsUTF8ReasonOnLastResortShrink(t *testing.T) {
 	}
 }
 
+// TestEmitTerminationFitsNoticeReceiptWithinBudgetWithLongReason pins that the
+// notice receipt (#942) rides the termination line inside the 4 KiB budget even
+// when a long reason forces the last-resort cut: the emitted line stays at or
+// under the budget and the receipt's state, noticeID, and commentID survive
+// intact. The reason is plain ASCII so the reason cut converges exactly to the
+// budget; a fit path that stops measuring the receipt as part of the line would
+// emit an over-budget line and fail here (#1082).
+func TestEmitTerminationFitsNoticeReceiptWithinBudgetWithLongReason(t *testing.T) {
+	reason := strings.Repeat("r", 4000)
+	noticeID := strings.Repeat("ab", 32)
+
+	for _, state := range []courierv1alpha1.NoticeDeliveryState{
+		courierv1alpha1.NoticeDeliveryPosted,
+		courierv1alpha1.NoticeDeliveryFailed,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			var out bytes.Buffer
+			emitTermination(&out, config{}, termination{
+				Phase:    "NeedsHuman",
+				Result:   "needs-human",
+				ExitCode: exitNeedsHuman,
+				Outcome:  outcomeNeedsDecision,
+				Category: terminalCategoryNeedsDecision,
+				Reason:   reason,
+				Notice: &courierv1alpha1.NoticeDelivery{
+					State:     state,
+					NoticeID:  noticeID,
+					CommentID: "99",
+				},
+			})
+
+			line := out.String()
+			if len(line) > maxTerminationLineBytes {
+				t.Fatalf("termination line is %d bytes, want <= %d", len(line), maxTerminationLineBytes)
+			}
+
+			var parsed struct {
+				Phase    string `json:"phase"`
+				Result   string `json:"result"`
+				ExitCode int    `json:"exit_code"`
+				Outcome  string `json:"outcome"`
+				Category string `json:"category"`
+				Reason   string `json:"reason"`
+				Notice   *struct {
+					State     string `json:"state"`
+					NoticeID  string `json:"noticeID"`
+					CommentID string `json:"commentID"`
+				} `json:"notice"`
+			}
+			body := strings.TrimPrefix(line, terminationLinePrefix)
+			if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+				t.Fatalf("termination line is not valid JSON: %v: %q", err, body)
+			}
+			if parsed.Phase != "NeedsHuman" {
+				t.Fatalf("phase = %q, want %q", parsed.Phase, "NeedsHuman")
+			}
+			if parsed.Result != "needs-human" {
+				t.Fatalf("result = %q, want %q", parsed.Result, "needs-human")
+			}
+			if parsed.ExitCode != exitNeedsHuman {
+				t.Fatalf("exit_code = %d, want %d", parsed.ExitCode, exitNeedsHuman)
+			}
+			if parsed.Outcome != outcomeNeedsDecision {
+				t.Fatalf("outcome = %q, want %q", parsed.Outcome, outcomeNeedsDecision)
+			}
+			if parsed.Category != string(terminalCategoryNeedsDecision) {
+				t.Fatalf("category = %q, want %q", parsed.Category, terminalCategoryNeedsDecision)
+			}
+			if parsed.Notice == nil {
+				t.Fatal("notice receipt was dropped from the termination line")
+			}
+			if parsed.Notice.State != string(state) {
+				t.Fatalf("notice state = %q, want %q", parsed.Notice.State, state)
+			}
+			if parsed.Notice.NoticeID != noticeID {
+				t.Fatalf("noticeID = %q, want %q", parsed.Notice.NoticeID, noticeID)
+			}
+			if parsed.Notice.CommentID != "99" {
+				t.Fatalf("commentID = %q, want %q", parsed.Notice.CommentID, "99")
+			}
+			if !strings.HasSuffix(parsed.Reason, terminationTruncationSuffix) {
+				t.Fatal("the long reason was not cut; the budget fit should have fired")
+			}
+		})
+	}
+}
+
 // TestShrinkTerminationReason pins the last-resort reason cut: it removes
 // exactly the overflow (plus the marker) bytes, leaves a reason at the marker
 // floor unchanged, and does not double-count a marker the content already ends
@@ -2496,14 +2583,17 @@ exit 0
 
 	var output bytes.Buffer
 	var errorsOut bytes.Buffer
-	if code := run(context.Background(), &output, &errorsOut); code != exitNeedsHuman {
-		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitNeedsHuman, errorsOut.String(), output.String())
+	if code := run(context.Background(), &output, &errorsOut); code != exitFailed {
+		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitFailed, errorsOut.String(), output.String())
 	}
 	if !strings.Contains(output.String(), "looping:") {
 		t.Fatalf("reason = %q, want a looping: reason", output.String())
 	}
 	if !strings.Contains(output.String(), "uncommitted [") {
 		t.Fatalf("reason = %q, want the uncommitted summary in the looping history", output.String())
+	}
+	if got := terminationLineJSON(t, output.String())["category"]; got != string(terminalCategoryContinuationExhaustion) {
+		t.Fatalf("termination category = %v, want %q", got, terminalCategoryContinuationExhaustion)
 	}
 
 	events := parseEvents(t, &output)
@@ -2535,11 +2625,14 @@ exit 0
 
 	var output bytes.Buffer
 	var errorsOut bytes.Buffer
-	if code := run(context.Background(), &output, &errorsOut); code != exitNeedsHuman {
-		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitNeedsHuman, errorsOut.String(), output.String())
+	if code := run(context.Background(), &output, &errorsOut); code != exitFailed {
+		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitFailed, errorsOut.String(), output.String())
 	}
 	if !strings.Contains(output.String(), "looping after 2 continuations:") {
 		t.Fatalf("reason = %q, want the continuation-cap reason", output.String())
+	}
+	if got := terminationLineJSON(t, output.String())["category"]; got != string(terminalCategoryContinuationExhaustion) {
+		t.Fatalf("termination category = %v, want %q", got, terminalCategoryContinuationExhaustion)
 	}
 
 	events := parseEvents(t, &output)
@@ -4772,14 +4865,17 @@ exit 0
 
 	var output bytes.Buffer
 	var errorsOut bytes.Buffer
-	if code := run(context.Background(), &output, &errorsOut); code != exitNeedsHuman {
-		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitNeedsHuman, errorsOut.String(), output.String())
+	if code := run(context.Background(), &output, &errorsOut); code != exitFailed {
+		t.Fatalf("run exit code = %d, want %d; stderr=%q stdout=%q", code, exitFailed, errorsOut.String(), output.String())
 	}
 	if strings.Contains(output.String(), secretValue) {
 		t.Fatal("run stdout leaked the raw secret")
 	}
 	if !strings.Contains(output.String(), "looping:") {
 		t.Fatalf("reason = %q, want a looping: reason", output.String())
+	}
+	if got := terminationLineJSON(t, output.String())["category"]; got != string(terminalCategoryContinuationExhaustion) {
+		t.Fatalf("termination category = %v, want %q", got, terminalCategoryContinuationExhaustion)
 	}
 
 	events := parseEvents(t, &output)
@@ -4810,8 +4906,8 @@ exit 0
 		t.Fatal("missing the COURIER_TERMINATION line")
 	}
 	terminationLine := output.String()[start:]
-	if !strings.Contains(terminationLine, `"phase":"NeedsHuman"`) {
-		t.Fatalf("termination line = %q, want the NeedsHuman phase", terminationLine)
+	if !strings.Contains(terminationLine, `"phase":"Failed"`) {
+		t.Fatalf("termination line = %q, want the Failed phase", terminationLine)
 	}
 	if strings.Contains(terminationLine, secretValue) {
 		t.Fatal("termination reason leaked the raw secret")

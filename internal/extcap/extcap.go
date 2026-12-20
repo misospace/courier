@@ -103,10 +103,13 @@ type CheckConfig struct {
 	// distinguishable from an unset key: unset takes the default, while an
 	// explicit value (0 included) is validated and rejected when outside
 	// [1,100].
-	BlockAtPercent      *float64 `json:"blockAtPercent,omitempty" yaml:"blockAtPercent,omitempty"`
-	ResumeAtPercent     *float64 `json:"resumeAtPercent,omitempty" yaml:"resumeAtPercent,omitempty"`
-	PollIntervalSeconds int      `json:"pollIntervalSeconds,omitempty" yaml:"pollIntervalSeconds,omitempty"`
-	TimeoutSeconds      int      `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
+	BlockAtPercent  *float64 `json:"blockAtPercent,omitempty" yaml:"blockAtPercent,omitempty"`
+	ResumeAtPercent *float64 `json:"resumeAtPercent,omitempty" yaml:"resumeAtPercent,omitempty"`
+	// PollIntervalSeconds and TimeoutSeconds are pointers so an explicit 0 or
+	// negative is distinguishable from an unset key: unset takes the default,
+	// while an explicit value is range-checked and rejected when out of bounds.
+	PollIntervalSeconds *int `json:"pollIntervalSeconds,omitempty" yaml:"pollIntervalSeconds,omitempty"`
+	TimeoutSeconds      *int `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
 	// MaxAgeSeconds bounds how old a successful observation may be before
 	// the identity fails closed as stale. Zero defaults to twice the poll
 	// interval (one missed poll tolerated); a set value must be at least the

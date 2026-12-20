@@ -213,8 +213,7 @@ func (w *Workspace) CurrentBranch(ctx context.Context) (string, error) {
 	}
 	out, err := run(ctx, w.Directory, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil {
-		var commandErr *CommandError
-		if errors.As(err, &commandErr) && commandErr.ExitCode() == 1 {
+		if exitCode(err) == 1 {
 			return "", nil
 		}
 		return "", err
@@ -274,8 +273,7 @@ func (w *Workspace) CommitsOnBranchSince(ctx context.Context, branch, startCommi
 	}
 	out, err := run(ctx, w.Directory, "rev-list", "--count", startCommit+".."+branch)
 	if err != nil {
-		var commandErr *CommandError
-		if errors.As(err, &commandErr) && commandErr.ExitCode() == 128 {
+		if exitCode(err) == 128 {
 			return 0, nil
 		}
 		return 0, err
@@ -334,6 +332,17 @@ func (e *CommandError) ExitCode() int {
 		return -1
 	}
 	return exitErr.ExitCode()
+}
+
+// exitCode reports the exit code of the git command behind err, or -1 when
+// err is not a *CommandError. The -1 answer reads as "no exit code to
+// classify" and can never match the codes callers classify on.
+func exitCode(err error) int {
+	var commandErr *CommandError
+	if !errors.As(err, &commandErr) {
+		return -1
+	}
+	return commandErr.ExitCode()
 }
 
 // cutShort reports whether the command's process started but produced no
@@ -749,12 +758,8 @@ func (w *Workspace) fetch(ctx context.Context) error {
 
 func (w *Workspace) remoteBranchExists(ctx context.Context) (bool, error) {
 	_, err := run(ctx, w.Directory, "show-ref", "--verify", "--quiet", "refs/remotes/"+w.remoteRef(w.Branch))
-	if err == nil {
-		return true, nil
-	}
-	var commandErr *CommandError
-	if errors.As(err, &commandErr) && commandErr.ExitCode() == 1 {
-		return false, nil
+	if err == nil || exitCode(err) == 1 {
+		return err == nil, nil
 	}
 	return false, err
 }
@@ -814,12 +819,8 @@ func (w *Workspace) UnmergedPaths(ctx context.Context) ([]string, error) {
 // MergeInProgress reports whether a merge is still pending (MERGE_HEAD set).
 func (w *Workspace) MergeInProgress(ctx context.Context) (bool, error) {
 	_, err := run(ctx, w.Directory, "rev-parse", "--quiet", "--verify", "MERGE_HEAD")
-	if err == nil {
-		return true, nil
-	}
-	var commandErr *CommandError
-	if errors.As(err, &commandErr) && commandErr.ExitCode() == 1 {
-		return false, nil
+	if err == nil || exitCode(err) == 1 {
+		return err == nil, nil
 	}
 	return false, err
 }
@@ -827,12 +828,8 @@ func (w *Workspace) MergeInProgress(ctx context.Context) (bool, error) {
 // ContainsBase reports whether HEAD already includes the fetched Base.
 func (w *Workspace) ContainsBase(ctx context.Context) (bool, error) {
 	_, err := run(ctx, w.Directory, "merge-base", "--is-ancestor", w.baseRemoteRef(w.Base), "HEAD")
-	if err == nil {
-		return true, nil
-	}
-	var commandErr *CommandError
-	if errors.As(err, &commandErr) && commandErr.ExitCode() == 1 {
-		return false, nil
+	if err == nil || exitCode(err) == 1 {
+		return err == nil, nil
 	}
 	return false, err
 }
@@ -967,22 +964,24 @@ func (w *Workspace) Stage(ctx context.Context, path string) error {
 // directory exists). Unlike MergeInProgress it covers rebase state, which a
 // mechanical resolver must clear before any publication.
 func (w *Workspace) RebaseInProgress(ctx context.Context) (bool, error) {
-	out, err := run(ctx, w.Directory, "rev-parse", "--git-path", "rebase-merge")
+	// Rebase state spans two possible state directories: the merge-style
+	// rebase-merge and the apply-style rebase-apply.
+	inProgress, err := w.gitPathExists(ctx, "rebase-merge")
+	if err != nil || inProgress {
+		return inProgress, err
+	}
+	return w.gitPathExists(ctx, "rebase-apply")
+}
+
+// gitPathExists reports whether a git state path exists. The --git-path
+// answer is workspace-relative when git prints one, and the stat is a
+// presence probe: a path that cannot be stated is simply absent.
+func (w *Workspace) gitPathExists(ctx context.Context, name string) (bool, error) {
+	out, err := run(ctx, w.Directory, "rev-parse", "--git-path", name)
 	if err != nil {
 		return false, err
 	}
 	gitPath := strings.TrimSpace(string(out))
-	if !filepath.IsAbs(gitPath) {
-		gitPath = filepath.Join(w.Directory, gitPath)
-	}
-	if _, statErr := os.Stat(gitPath); statErr == nil {
-		return true, nil
-	}
-	out, err = run(ctx, w.Directory, "rev-parse", "--git-path", "rebase-apply")
-	if err != nil {
-		return false, err
-	}
-	gitPath = strings.TrimSpace(string(out))
 	if !filepath.IsAbs(gitPath) {
 		gitPath = filepath.Join(w.Directory, gitPath)
 	}

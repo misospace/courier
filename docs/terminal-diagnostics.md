@@ -171,3 +171,31 @@ ambiguous.
 in code. This prevents an overlong kubelet value from causing the API
 server to reject the terminal status patch (which would block
 terminalization and source reporting).
+
+## How the diagnostic reaches the source
+
+The diagnostic also decides how the run settles with its source.
+
+An operational failure settles as the source's failed outcome. The Dispatch
+task report carries `outcome: "failed"`. The item is not parked for a human.
+The source's own attempt policy applies to the item. Examples are an executor
+crash, a model transport error, a no-progress exhaustion, an infrastructure
+failure, and a workload failure.
+
+A genuine human decision keeps the blocked report. The Dispatch task report
+carries `outcome: "blocked"`, and the Dispatch PR-fix queue receives its
+`BLOCKED` mark. Examples are a `needs-decision` declaration and an operator
+park such as the crashloop ceiling.
+
+The failed report carries the diagnostic's category and its reason. For
+example:
+
+```text
+coordinator failed (executor-crash): coordinator exited without a valid handoff
+```
+
+The category is the stable handle on the cause. The reason is the
+operator-derived, bounded, and redacted text. The Dispatch task report has no
+dedicated diagnostic field, so the category rides in the report's existing
+`error` text. No new wire outcome or field is invented for it, and an older
+Dispatch accepts the same report unchanged.

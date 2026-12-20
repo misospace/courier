@@ -18,11 +18,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	validation "k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -43,7 +41,6 @@ import (
 	"github.com/misospace/courier/internal/forge"
 	couriergithub "github.com/misospace/courier/internal/github"
 	"github.com/misospace/courier/internal/harness"
-	"github.com/misospace/courier/internal/litellm"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/operatorapi"
 	"github.com/misospace/courier/internal/readapi"
@@ -166,6 +163,7 @@ func main() {
 	var prReviewerIdentity string
 	var runNamespace string
 	var ownedNamespaces stringSliceValue
+	var trustedReviewers stringSliceValue
 	var leaderElectionID string
 	var brokerTokenReviewClusterRole string
 	var harnessImage string
@@ -183,8 +181,6 @@ func main() {
 	var modelGatewayPort int
 	var completionAdvisoryMode string
 	var completionAdvisoryModel string
-	var litellmOperatorNamespaces stringSliceValue
-	var litellmProxySelector string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
@@ -205,7 +201,7 @@ func main() {
 	flag.StringVar(&githubAppPrivateKeySecret, "github-app-private-key-secret", "", "Operator-namespace Secret containing a GitHub App PEM private key; never passed to run pods.")
 	flag.StringVar(&githubAppPrivateKeyName, "github-app-private-key-name", "private-key.pem", "Key in --github-app-private-key-secret containing the GitHub App PEM private key.")
 	flag.StringVar(&githubAppEndpoint, "github-app-endpoint", "https://api.github.com/", "GitHub REST API endpoint used for App installation token exchange and operator observation.")
-	flag.StringVar(&workItemCommentCredentialSecret, "work-item-comment-credential-secret", "", "Secret carrying the operator's own forge WRITE credential for work-item close announcements; must be configured explicitly — never falls back to the observer/read credential; empty disables the announcement entirely (#727).")
+	flag.StringVar(&workItemCommentCredentialSecret, "work-item-comment-credential-secret", "", "Secret carrying the operator's own forge WRITE credential for operator-authored forge comments (work-item close announcements and bounded reviewer follow-up notices); must be configured explicitly — never falls back to the observer/read credential; empty disables the announcements and the reviewer follow-up channel entirely (#727/#1118).")
 	flag.StringVar(&workItemCommentCredentialKey, "work-item-comment-credential-key", "", "Optional key in the work-item comment credential Secret; requires --work-item-comment-credential-secret.")
 	flag.StringVar(&executorEnvironmentSecret, "executor-environment-secret", "", "Optional Secret exposed as coordinator environment variables for model/provider configuration.")
 	flag.StringVar(&gitAuthorName, "git-author-name", defaults.Git.AuthorName, "Git author name rendered into operator-created coordinator pods; empty falls back to the explicit default. Separate from any forge authentication identity (#317).")
@@ -221,6 +217,7 @@ func main() {
 	flag.StringVar(&prReviewerIdentity, "pr-reviewer-identity", "", "Secure mode: forge login the pull-request reviewer posts its managed comment and review under; when set, a fix-pr launch reads that reviewer's machine-readable remediation handoff for the pinned head and feeds it to the coordinator as structured fix input (#755). Empty disables the read.")
 	flag.StringVar(&runNamespace, "run-namespace", "", "Secure mode: the namespace dedicated to run workloads.")
 	flag.Var(&ownedNamespaces, "owned-namespace", "Repeatable run namespace this deployment owns (#632); a run outside the owned set is a strict no-op. Empty keeps the single-controller default: secure mode owns --run-namespace, legacy mode owns every namespace.")
+	flag.Var(&trustedReviewers, "trusted-reviewer", "Repeatable opt-in trusted reviewer for no-change review settlement (#1117); shaped owner/repo=login, naming a forge identity whose current-head approvals may settle a declared no-change fix-pr attempt for exactly that repository. The policy never accepts a trusted reviewer's approval of its own pull request, and the human-association default is unchanged for repositories the policy does not name. Empty disables the policy.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Lease name for leader election. Two releases sharing an operator namespace need distinct IDs; separate operator namespaces do not (#632).")
 	flag.StringVar(&brokerTokenReviewClusterRole, "broker-tokenreview-cluster-role", defaultBrokerTokenReviewClusterRole, "Name of the chart-provided ClusterRole granting broker TokenReview creation; a side-by-side release renders a distinct name so the fixed cluster-scoped name never collides (#632).")
 	flag.StringVar(&harnessImage, "harness-image", defaultsHarnessImage, "Secure mode: image carrying courier-control, courier-worker, and courier-broker.")
@@ -238,8 +235,6 @@ func main() {
 	flag.IntVar(&modelGatewayPort, "model-gateway-port", 0, "Secure mode: model gateway port for control egress policy.")
 	flag.StringVar(&completionAdvisoryMode, "completion-advisory-mode", "off", "Secure mode: advisory independent completion check (#935) for prematurely stopped native coordinators: off (default, disabled baseline), observe (run the bounded decision-model check and record telemetry only), or act (also automate the single bounded continuation a continue verdict permits). observe and act require --completion-advisory-model and --model-gateway-url.")
 	flag.StringVar(&completionAdvisoryModel, "completion-advisory-model", "", "Secure mode: model identifier the deployment's model gateway serves the completion-advisory judge under (#935); required when --completion-advisory-mode is observe or act, and never a lane role.")
-	flag.Var(&litellmOperatorNamespaces, "litellm-operator-namespace", "Repeatable opt-in namespace holding LiteLLM operator CRDs (#958): the manager discovers LiteLLMProxy and LiteLLMModel resources there through a dynamic client and reports bounded capability diagnostics. Empty disables the subsystem: nothing is listed, no diagnostics are emitted, and no CRD is required.")
-	flag.StringVar(&litellmProxySelector, "litellm-proxy-selector", "", "Optional label selector narrowing which LiteLLMProxy resources LiteLLM discovery counts; requires --litellm-operator-namespace (#958).")
 	var rebaseModelAssist bool
 	var rebaseModelGatewayURL string
 	var rebaseModelGatewayKeySecret string
@@ -326,6 +321,19 @@ func main() {
 		setupLog.Info("deployment ownership boundary configured",
 			"ownedNamespaces", strings.Join(ownedRunNamespaces, ","),
 			"watchedNamespaces", strings.Join(watchedNamespaces, ","))
+	}
+
+	// The trusted reviewer policy (#1117) fails closed at startup on a
+	// malformed specification rather than half-apply; no specification keeps
+	// the human-only default. Its log line carries only repository and login
+	// identities, never a credential.
+	trustedReviewerPolicy, err := controller.NewTrustedReviewerPolicy(trustedReviewers)
+	if err != nil {
+		setupLog.Error(err, "unable to configure the trusted reviewer policy")
+		os.Exit(1)
+	}
+	if trustedReviewerPolicy != nil {
+		setupLog.Info("trusted reviewer policy configured", "reviewers", strings.Join(trustedReviewerPolicy.Specs(), ","))
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
@@ -826,21 +834,23 @@ func main() {
 		setupLog.Error(err, "unable to configure the work-item comment identity")
 		os.Exit(1)
 	}
-	commentObserver, err := githubObserver(startupCtx, mgr.GetAPIReader(), os.Getenv("POD_NAMESPACE"), workItemCommentCredentialSecret, workItemCommentCredentialKey, forgeRegistry)
+	// The work-item comment identity never classifies review state, so it
+	// carries no trusted reviewer policy.
+	commentObserver, err := githubObserver(startupCtx, mgr.GetAPIReader(), os.Getenv("POD_NAMESPACE"), workItemCommentCredentialSecret, workItemCommentCredentialKey, forgeRegistry, nil)
 	if err != nil {
 		setupLog.Error(err, "unable to configure the work-item comment identity")
 		os.Exit(1)
 	}
 	if observerDisabled(commentObserver) {
-		setupLog.Info("work-item close announcements disabled; no --work-item-comment-credential-secret configured")
+		setupLog.Info("work-item close announcements and reviewer follow-up disabled; no --work-item-comment-credential-secret configured")
 	}
 
 	var worldObserver controller.WorldObserver
 	if appAuth != nil {
 		setupLog.Info("GitHub App read identity enabled", "owner", appAuth.Owner, "appID", appAuth.AppID, "installationID", appAuth.InstallationID)
-		worldObserver = couriergithub.Observer{Client: appClient, Registrations: forgeRegistry}
+		worldObserver = couriergithub.Observer{Client: appClient, Registrations: forgeRegistry, TrustedReviewers: trustedReviewerPolicy}
 	} else {
-		worldObserver, err = githubObserver(startupCtx, mgr.GetAPIReader(), os.Getenv("POD_NAMESPACE"), operatorCredentialSecret, operatorCredentialKey, forgeRegistry)
+		worldObserver, err = githubObserver(startupCtx, mgr.GetAPIReader(), os.Getenv("POD_NAMESPACE"), operatorCredentialSecret, operatorCredentialKey, forgeRegistry, trustedReviewerPolicy)
 	}
 	if err != nil {
 		setupLog.Error(err, "unable to configure GitHub observer")
@@ -868,37 +878,6 @@ func main() {
 	// their metric half. The envelope is generic: core wires it, but the
 	// signal vocabularies and capability declarations belong to each adapter.
 	diagnostics := connector.NewEmitter(crmetrics.Registry, connector.NewEventLogSink(runEvents))
-
-	// LiteLLM operator discovery (#958) is opt-in per namespace. It reads
-	// through its own dynamic client on the manager's rest config rather
-	// than the cached manager client, so the discovery set is exactly the
-	// configured namespaces and the watched-namespace informer boundary
-	// (#641, #642) never sees these kinds.
-	litellmNamespaces, litellmSelector, err := resolveLiteLLMDiscovery(litellmOperatorNamespaces, litellmProxySelector)
-	if err != nil {
-		setupLog.Error(err, "unable to configure LiteLLM operator discovery")
-		os.Exit(1)
-	}
-	if len(litellmNamespaces) > 0 {
-		litellmDynamic, err := dynamic.NewForConfig(mgr.GetConfig())
-		if err != nil {
-			setupLog.Error(err, "unable to build the LiteLLM discovery client")
-			os.Exit(1)
-		}
-		if err := mgr.Add(&litellm.Discovery{
-			Dynamic:       litellmDynamic,
-			Namespaces:    litellmNamespaces,
-			ProxySelector: litellmSelector,
-			Emitter:       diagnostics,
-			Logger:        setupLog.WithName("litellm-discovery"),
-		}); err != nil {
-			setupLog.Error(err, "unable to add LiteLLM operator discovery")
-			os.Exit(1)
-		}
-		setupLog.Info("LiteLLM operator discovery configured",
-			"operatorNamespaces", strings.Join(litellmNamespaces, ","),
-			"proxySelector", strings.TrimSpace(litellmProxySelector))
-	}
 
 	// Discovery metrics are process-wide and registered once; each source
 	// adapter emits into them nil-safely via the shared instance.
@@ -1204,6 +1183,8 @@ func main() {
 		StatusWriter:               status.KubePatchWriter{Client: mgr.GetClient()},
 		Observer:                   worldObserver,
 		PullRequests:               pullRequestReader(worldObserver),
+		PRFeedback:                 prFeedbackResolver(worldObserver),
+		ReviewerFollowUp:           reviewerFollowUpPoster(commentObserver),
 		WorkItemComments:           workItemCommenter(commentObserver),
 		WorkItemLinks:              workItemLinker(commentObserver),
 		Events:                     runEvents,
@@ -1351,6 +1332,20 @@ func pullRequestReader(observer controller.WorldObserver) controller.PullRequest
 	return githubObserver
 }
 
+// prFeedbackResolver gives the reconciler the forge capability its
+// no-change settlement reads through (#1025): the registry-selected
+// provider's review listing for the pull request's repository, built on
+// the operator's own read credential. The core never receives a
+// forge-specific client or CLI — only the resolver seam and the
+// capability it drives.
+func prFeedbackResolver(observer controller.WorldObserver) controller.PRFeedbackResolver {
+	githubObserver, ok := observer.(couriergithub.Observer)
+	if !ok || githubObserver.Client == nil {
+		return nil
+	}
+	return githubObserver
+}
+
 // workItemCommenter gives the reconciler its best-effort source-issue comment
 // delivery for an already-done run's evidence-gated close. The observer it
 // receives is the explicitly configured work-item comment identity, built from
@@ -1367,6 +1362,49 @@ func workItemCommenter(observer controller.WorldObserver) controller.WorkItemCom
 		return nil
 	}
 	return alreadyDoneCommenter{observer: githubObserver}
+}
+
+// reviewerFollowUpPoster gives the reconciler the optional reviewer follow-up
+// write seam (#1118): the explicitly configured forge comment identity's
+// repository-selected provider, checked for the comment capability at the
+// seam. A deployment without the write identity has no follow-up channel, so
+// this returns nil and the answered no-change round fails closed to the
+// operator park like every other unsettled reading.
+func reviewerFollowUpPoster(observer controller.WorldObserver) controller.ReviewerFollowUpPoster {
+	githubObserver, ok := observer.(couriergithub.Observer)
+	if !ok || githubObserver.Client == nil {
+		return nil
+	}
+	return reviewerFollowUpCommenter{observer: githubObserver}
+}
+
+// reviewerFollowUpCommenter posts a declared no-change run's one bounded
+// reviewer follow-up notice (#1118) through the explicitly configured comment
+// identity's repository-selected forge provider. The write is attempted only
+// when the resolved provider explicitly offers the comment capability, so the
+// capability is checked at the seam rather than assumed.
+type reviewerFollowUpCommenter struct {
+	observer couriergithub.Observer
+}
+
+var _ controller.ReviewerFollowUpPoster = reviewerFollowUpCommenter{}
+
+func (c reviewerFollowUpCommenter) PostReviewerFollowUp(ctx context.Context, repo string, number int, body string) error {
+	if repo == "" {
+		return fmt.Errorf("reviewer follow-up: run has no repository")
+	}
+	if number <= 0 {
+		return fmt.Errorf("reviewer follow-up: invalid pull request number %d", number)
+	}
+	provider, err := c.observer.ProviderForRepository(repo)
+	if err != nil {
+		return fmt.Errorf("reviewer follow-up: %w", err)
+	}
+	if !provider.Capabilities().Available(forge.CapabilityComment).Available {
+		return fmt.Errorf("reviewer follow-up: provider for %s does not offer the comment capability", repo)
+	}
+	_, err = provider.CommentPullRequest(ctx, forge.PullRequestRef{Repo: repo, Number: number}, body)
+	return err
 }
 
 // workItemLinker gives the reconciler the forge-web link renderer the
@@ -1447,42 +1485,6 @@ func validateCompletionAdvisoryFlags(mode, model, gatewayURL string, secureMode 
 		return fmt.Errorf("--completion-advisory-mode %q requires --model-gateway-url: the judge rides the deployment's model gateway", config.Mode)
 	}
 	return nil
-}
-
-// resolveLiteLLMDiscovery settles the #958 opt-in before anything polls:
-// namespaces are trimmed and deduplicated, each must be a valid namespace
-// name, the proxy selector must parse, and a selector without a namespace
-// is a designation the manager cannot apply, so startup stops instead of
-// carrying configuration it will never use (the #796 precedent).
-func resolveLiteLLMDiscovery(namespaces stringSliceValue, proxySelector string) ([]string, labels.Selector, error) {
-	var selector labels.Selector
-	if trimmed := strings.TrimSpace(proxySelector); trimmed != "" {
-		parsed, err := labels.Parse(trimmed)
-		if err != nil {
-			return nil, nil, fmt.Errorf("invalid --litellm-proxy-selector %q: %w", proxySelector, err)
-		}
-		selector = parsed
-	}
-	seen := map[string]bool{}
-	var resolved []string
-	for _, raw := range namespaces {
-		entry := strings.TrimSpace(raw)
-		if entry == "" {
-			continue
-		}
-		if errs := validation.IsDNS1123Label(entry); len(errs) > 0 {
-			return nil, nil, fmt.Errorf("invalid --litellm-operator-namespace %q: %s", raw, strings.Join(errs, "; "))
-		}
-		if seen[entry] {
-			continue
-		}
-		seen[entry] = true
-		resolved = append(resolved, entry)
-	}
-	if len(resolved) == 0 && selector != nil {
-		return nil, nil, fmt.Errorf("--litellm-proxy-selector is set but no --litellm-operator-namespace is configured, so LiteLLM discovery would never run")
-	}
-	return resolved, selector, nil
 }
 
 // parseGitGuardCIDRFlag splits the comma-separated --git-guard-forge-cidrs
@@ -2047,8 +2049,10 @@ func observerDisabled(observer controller.WorldObserver) bool {
 // read — post-review PR state, existing-PR head resolution, Dispatch PR state,
 // and merge observation — resolves its destination through the registration
 // serving the repository rather than the GitHub.com default (#377). The
-// credential pair is the one settled by resolveOperatorForgeCredential.
-func githubObserver(ctx context.Context, reader client.Reader, namespace, credentialSecret, credentialKey string, registry *forge.Registry) (controller.WorldObserver, error) {
+// trusted reviewer policy (nil keeps the human-only default) is carried for
+// the no-change review settlement reading (#1117). The credential pair is the
+// one settled by resolveOperatorForgeCredential.
+func githubObserver(ctx context.Context, reader client.Reader, namespace, credentialSecret, credentialKey string, registry *forge.Registry, trustedReviewers *controller.TrustedReviewerPolicy) (controller.WorldObserver, error) {
 	token, err := loadGitHubToken(ctx, reader, namespace, credentialSecret, credentialKey)
 	if err != nil {
 		return nil, err
@@ -2060,7 +2064,7 @@ func githubObserver(ctx context.Context, reader client.Reader, namespace, creden
 	if err != nil {
 		return nil, err
 	}
-	return couriergithub.Observer{Client: githubClient, Registrations: registry}, nil
+	return couriergithub.Observer{Client: githubClient, Registrations: registry, TrustedReviewers: trustedReviewers}, nil
 }
 
 // resolveOperatorForgeCredential settles the Secret name and key the trusted
@@ -2358,7 +2362,7 @@ const (
 	// change the code that decides it. The chart's secure.probeImage must
 	// carry the same reference; cmd/main_test.go fails the build when the
 	// two drift apart or either loses its digest.
-	defaultsProbeImage = "busybox:1.38@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
+	defaultsProbeImage = "busybox:1.38@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5"
 	// startupReadTimeout bounds the pre-start credential Secret reads so a
 	// stalled API server surfaces as a setup error instead of a silent hang.
 	startupReadTimeout = 30 * time.Second

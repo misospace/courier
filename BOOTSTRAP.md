@@ -368,7 +368,13 @@ CRD — so a `claims` key is rejected at parse time rather than silently
 ignored (#403). A lane's `skills` lists approved skill bundles from the
 deployment's skill registry by logical name (e.g. `- simple-english`); names
 must match registered bundles, and the selection is pinned per run at
-admission so a later registry edit never silently alters a live run.
+admission so a later registry edit never silently alters a live run. The
+optional `suspended` field declares whether the bootstrap reconciler manages
+the lane's suspend annotation (#987): `true` sets the annotation and pauses
+new work, `false` removes it, and omitting the field leaves the annotation to
+operators. A declared value is authoritative: a conflicting manual edit to
+the annotation is reverted on the next reconcile pass. Runs already admitted
+finish normally in either case.
 
 ```yaml
 # charts/courier values
@@ -380,6 +386,7 @@ laneProfiles:
       coordinator: litellm/your-model
     skills:
       - simple-english
+    suspended: false
     framing: |
       keep parallelism modest and leave the pull request ready for review
 ```
@@ -436,12 +443,20 @@ incarnation-fenced grounded proposal upgrades the ending to `AlreadyDone`,
 while an ungrounded ending, including every legacy shim ending, holds for a
 human with the hold explained on the work item, never a PR-less `in-review`
 state (#720) — and settles a fix-pr run against the world through
-`Verifying`: a verified merge reaches `Done`, an open green no-change PR
-waits recoverably in `BlockedExternal`, red CI reaches retryable `Failed`, and
-an unobservable PR reaches `NeedsHuman`. Green CI cannot certify queued review
-feedback was addressed, so open no-change attempts report `waiting-external`
-rather than authorizing `already_addressed` or claiming a push. Recovery requires
-a fresh source attempt identity; prior runs and evidence remain retained.
+`Verifying`: a verified merge reaches `Done`, red CI reaches retryable `Failed`,
+and an unobservable PR reaches `NeedsHuman`. Green CI cannot certify queued
+review feedback was addressed: an open no-change attempt settles
+`already_addressed` only on the controller's resolved forge-evidence reading
+of the review state at the observed head, and every other reading —
+unresolved, unknown, or unreadable — parks for an operator via `NeedsHuman`,
+so no reading's cooldown re-offer consumes worker capacity without new
+evidence. A retained pre-migration no-change report without an
+evidence-verified settlement keeps its pre-upgrade `waiting-external` replay
+instead of a park, and the attempt that replay re-offers is settled by this
+same rule. A delayed already-addressed report is republished only after a
+fresh resolved reading and a re-verified green CI observation on the settled
+head. Neither claims a push. Recovery requires a fresh source attempt
+identity; prior runs and evidence remain retained.
 Outcome comments are limited to human-attention requests: `needs_decision` and
 `blocked_external` post the question or missing explanation in full after
 redaction. A `no_change_needed` run posts no executor comment — the executor cannot
@@ -810,6 +825,50 @@ externalCapacity:
       resumeAtPercent: 25
       pollIntervalSeconds: 30
 ```
+
+The third provider, `zai`, gates a capacity identity on a Z.ai Coding Plan
+subscription. The Secret entry must hold a Coding Plan API key. The adapter
+reads the prompt-pool quota and gates on the lower of the 5-hour window and
+the weekly window, so a fresh 5-hour window never hides a depleted weekly
+window. It sends the key verbatim in the `authorization` header, without a
+`Bearer` prefix, because the endpoint refuses a prefixed key. The check takes
+no model name, because the coding-plan pool is shared across models.
+
+```sh
+kubectl -n <operator-namespace> create secret generic courier-zai \
+  --from-literal=token=<coding plan key>
+```
+
+```yaml
+# charts/courier values
+externalCapacity:
+  enabled: true
+  checks:
+    - capacityID: pool-zai
+      provider: zai
+      credentialSecretName: courier-zai
+      credentialSecretKey: token
+      blockAtPercent: 20
+      resumeAtPercent: 40
+```
+
+The endpoint names the prompt pool `TOKENS_LIMIT` on older plans and
+`CREDIT_LIMIT` on V3 plans and on team accounts. The two types carry the same
+window semantics, so the adapter reads either and an unknown type fails
+closed. Z.ai documents the tiers as Lite, Pro, and Max.
+
+Both prompt windows must be reported. The endpoint omits the weekly prompt
+row for some accounts, and a response missing either window fails closed, so
+an identity on an account without a weekly row stays blocked.
+
+The quota endpoint is not part of the public Z.ai OpenAPI. Its contract comes
+from the Z.ai client source `zai-org/ZCode`, and it carries no public service
+guarantee, so a shape change fails closed as well.
+
+Z.ai resets the 5-hour credits 5 hours after consumption, and it resets the
+weekly credits every 7 days from the order. The default origin is
+`https://api.z.ai`. A China-region account needs its own host, so set `baseURL`
+to `https://bigmodel.cn` for it.
 
 This admission is best-effort, not an atomic reservation shared with other
 clients: it does not coordinate with other agents, Dispatch, the router, or the
