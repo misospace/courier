@@ -807,7 +807,9 @@ func noChangeProposalFor(mode courierv1alpha1.Mode, result executor.HarnessResul
 // never the termination handoff's reason, which may carry the coordinator's
 // declared evidence, question, or missing-dependency text (model data) for
 // the kubelet handoff and the source report. Keeping the two channels apart
-// is the trust boundary: model-authored text never lands on durable status.
+// is the trust boundary: model-authored text never lands on durable status —
+// the redacted escalation brief (#930) is the one documented exception, and
+// it rides the same fenced write as the result it belongs to.
 // The write is bounded and runs on a context that survives the caller's
 // cancellation so a SIGTERM'd exit still records durable intent; a failure
 // is reported on stderr and the exit proceeds — the operator then falls back
@@ -834,7 +836,18 @@ func persistTerminalResult(payload termination, noChange *courierv1alpha1.NoChan
 		noChange.CoordinatorPodUID = identity.controlKubeUID
 		noChange.At = metav1.NewTime(clockNow())
 	}
-	if err := reporter.TerminalResult(ctx, result, noChange); err != nil {
+	// The escalated ending's bounded brief rides the same fenced write
+	// (#930): the record passed the trusted redactor when the handoff was
+	// built, and a handoff that never lands must not lose the record. The
+	// control forges the fence and the instant on its own copy — the
+	// handoff line keeps the record unstamped for the operator.
+	var escalation *courierv1alpha1.Escalation
+	if payload.Escalation != nil {
+		escalation = payload.Escalation.DeepCopy()
+		escalation.CoordinatorPodUID = identity.controlKubeUID
+		escalation.At = metav1.NewTime(clockNow())
+	}
+	if err := reporter.TerminalResult(ctx, result, noChange, escalation); err != nil {
 		fmt.Fprintf(os.Stderr, "courier-control: trusted terminal result was not persisted: %v\n", err)
 	}
 }

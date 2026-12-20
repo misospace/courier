@@ -1170,6 +1170,50 @@ func TestPersistTerminalResultWritesThroughTheTrustedPath(t *testing.T) {
 	})
 }
 
+// TestPersistTerminalResultStampsTheEscalationRecord proves the escalated
+// ending's bounded brief (#930) rides the same fenced pre-exit write as the
+// terminal result: the control forges the fence and the instant, the handoff
+// payload's own record stays unstamped, and the persisted record is the one
+// the handoff was built with — a lost handoff must not lose the record.
+func TestPersistTerminalResultStampsTheEscalationRecord(t *testing.T) {
+	stamp := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
+	previous := clockNow
+	clockNow = func() time.Time { return stamp }
+	defer func() { clockNow = previous }()
+
+	identity := &controlIdentity{controlKubeUID: "control-kube-uid"}
+	brief := &courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"}
+	payload := terminationFor(executor.HarnessResult{
+		Outcome:    executor.OutcomeEscalated,
+		Kind:       courierv1alpha1.NativeResultEscalated,
+		Reason:     `{"outcome":"escalated","decision_needed":"Which persistence backend should the service use?"}`,
+		Escalation: brief,
+	}, "design-review-lane")
+	if payload.Escalation == nil || payload.Escalation.Target != "design-review-lane" {
+		t.Fatalf("handoff payload lost the escalation record: %#v", payload.Escalation)
+	}
+	transport := &recordingTransport{}
+	persistTerminalResult(payload, nil, harness.NewStatusReporter(transport, "control-kube-uid", "worker", 0), identity)
+	if len(transport.patches) != 1 || transport.patches[0].TerminalResult == nil ||
+		transport.patches[0].TerminalResult.Kind != courierv1alpha1.NativeResultEscalated {
+		t.Fatalf("persisted patches = %#v, want one fenced escalated result", transport.patches)
+	}
+	record := transport.patches[0].Escalation
+	if record == nil {
+		t.Fatal("escalation record was not written beside the terminal result")
+	}
+	if record.CoordinatorPodUID != "control-kube-uid" || !record.At.Equal(&metav1.Time{Time: stamp}) {
+		t.Fatalf("record fence = %#v, want the control incarnation UID and the pre-exit instant", record)
+	}
+	if record.Target != "design-review-lane" || record.Brief.DecisionNeeded != brief.DecisionNeeded {
+		t.Fatalf("record content = %#v, want the handoff record", record)
+	}
+	// The handoff payload's own record must not be mutated by stamping.
+	if payload.Escalation.CoordinatorPodUID != "" || !payload.Escalation.At.IsZero() {
+		t.Fatalf("stamping mutated the handoff record: %#v", payload.Escalation)
+	}
+}
+
 // TestPersistTerminalResultKeepsModelTextOutOfDurableReason pins the trust
 // boundary (#127 review): the coordinator's declared evidence, question, or
 // missing-dependency text rides the termination handoff — the pre-existing

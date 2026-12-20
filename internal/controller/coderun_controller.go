@@ -1713,8 +1713,9 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		// An escalated ending carries the coordinator's bounded brief for the
 		// lane's escalation target (#930). The record is taken whole from the
 		// validated handoff and stamped with the incarnation fence and the
-		// operator's clock; an invalid record is dropped and the run then
-		// parks as an ordinary human decision.
+		// operator's clock; a lost or invalid handoff record falls back to the
+		// fenced record the control persisted before exit, and only a run with
+		// no valid record anywhere parks as an ordinary human decision.
 		trustedKind := courierv1alpha1.NativeResultKind("")
 		if hasTrusted {
 			trustedKind = trusted.Kind
@@ -1722,6 +1723,19 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		if escalatedEnding(terminationOutcome, trustedKind) {
 			if message, valid := parseCoordinatorTermination(pod); valid {
 				if record := boundedEscalation(message.Escalation); record != nil {
+					record.CoordinatorPodUID = string(pod.UID)
+					record.At = metav1.NewTime(r.clock().UTC())
+					intent.escalation = record
+				}
+			}
+			// The handoff is the fallback channel for a terminal-result write
+			// that never landed (#127); an escalation record rides the same
+			// fenced write, so it is the fallback channel for a lost handoff
+			// (#930): the record the control persisted before exit is believed
+			// when it fences to this very pod and re-validates whole.
+			if intent.escalation == nil && run.Status.Escalation != nil &&
+				run.Status.Escalation.CoordinatorPodUID == string(pod.UID) {
+				if record := boundedEscalation(run.Status.Escalation); record != nil {
 					record.CoordinatorPodUID = string(pod.UID)
 					record.At = metav1.NewTime(r.clock().UTC())
 					intent.escalation = record

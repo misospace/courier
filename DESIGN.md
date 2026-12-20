@@ -594,7 +594,9 @@ on the run branch; the declaration never substitutes for that check (#169):
   target. The source item stays live (`in-progress`) instead of being parked
   for a human, because the addressee is the escalation target and not a
   person. The operator records the escalation on `status.escalation`, fenced to
-  the coordinator pod that declared it. An escalation is a lane transfer: it
+  the coordinator pod that declared it. The record rides the same fenced
+  pre-exit write as the terminal result, so a lost handoff cannot lose it.
+  An escalation is a lane transfer: it
   is not a failure, it is not a human decision, and it consumes no
   failed-attempt budget on either side of the boundary.
 
@@ -701,7 +703,10 @@ The durable reason is code-owned per kind (`NativeResultReason`), never
 model-authored prose: the coordinator's declared evidence, question, or
 missing-dependency text keeps its established surfaces — the
 `COURIER_TERMINATION` handoff and the source report — and never lands on
-CoderRun status. When the status write fails, the pod's termination handoff
+CoderRun status. The redacted escalation brief is the one documented
+exception: an `escalated` result carries the run's bounded record in the
+same fenced write, so a lost termination handoff cannot lose the record
+(#930). When the status write fails, the pod's termination handoff
 carries the kind as `result_kind`, the operator's fallback channel; a run
 with neither keeps the legacy exit-code classification, so the absence of a
 persisted result never grants trust.

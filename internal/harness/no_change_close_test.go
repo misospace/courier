@@ -137,7 +137,7 @@ func TestTerminalResultRidesTheProposal(t *testing.T) {
 		CoordinatorPodUID: testControlUID,
 		At:                metav1Now(),
 	}
-	if err := reporter.TerminalResult(context.Background(), result, proposal); err != nil {
+	if err := reporter.TerminalResult(context.Background(), result, proposal, nil); err != nil {
 		t.Fatal(err)
 	}
 	sent := transport.sent()
@@ -147,7 +147,7 @@ func TestTerminalResultRidesTheProposal(t *testing.T) {
 	}
 
 	legacy := &recordingStatusTransport{}
-	if err := testReporter(legacy).TerminalResult(context.Background(), result, nil); err != nil {
+	if err := testReporter(legacy).TerminalResult(context.Background(), result, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := legacy.sent(); len(got) != 1 || got[0].NoChange != nil {

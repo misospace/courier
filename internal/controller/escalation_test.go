@@ -164,6 +164,43 @@ func TestEscalatedNativeEndingParksAsNeedsHuman(t *testing.T) {
 	}
 }
 
+// TestEscalationRecordSurvivesALostHandoff pins the durable promise of the
+// fenced pre-exit write (#930 review): the control persists the redacted
+// record before exit, so a handoff that never lands — or lands without the
+// record — cannot lose it. The operator believes the fenced status record and
+// still reports the lane transfer.
+func TestEscalationRecordSurvivesALostHandoff(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	fenced := record.DeepCopy()
+	fenced.CoordinatorPodUID = escalationPodUID
+	fenced.At = metav1.NewTime(time.Date(2026, 10, 26, 11, 59, 0, 0, time.UTC))
+	// The handoff carries the escalated kind but no record: the shape a lost
+	// or truncated handoff takes when the fenced write already landed.
+	run, reconciler, src := escalationFixtureWith(t, nil, courierv1alpha1.NativeResultEscalated, fenced)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if stored.Status.Escalation == nil || stored.Status.Escalation.Target != record.Target {
+		t.Fatalf("status.escalation = %#v, want the fenced record kept", stored.Status.Escalation)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result != source.ResultEscalated {
+		t.Fatalf("reports = %#v, want the escalated report the record carries", src.reports)
+	}
+	if src.reports[0].Escalation == nil || src.reports[0].Escalation.DecisionNeeded != record.Brief.DecisionNeeded {
+		t.Fatalf("report escalation = %#v, want the fenced record's brief", src.reports[0].Escalation)
+	}
+}
+
 // TestInvalidEscalationRecordIsDroppedWhole proves the record is trusted
 // whole: an over-bound or malformed escalation never reaches the durable
 // status and never reaches the source, and the run still parks as an
@@ -401,10 +438,19 @@ const escalationPodUID = "pod-uid-escalated"
 // escalation record into the COURIER_TERMINATION line the coordinator emits.
 func escalationFixture(t *testing.T, record *courierv1alpha1.Escalation, kind courierv1alpha1.NativeResultKind) (*courierv1alpha1.CoderRun, *CoderRunReconciler, *capacitySource) {
 	t.Helper()
+	return escalationFixtureWith(t, record, kind, nil)
+}
+
+// escalationFixtureWith builds the same fixture with one addition: a status
+// record pre-set as if the control's fenced pre-exit write had landed before
+// the process died. The handoff line is rendered independently of it.
+func escalationFixtureWith(t *testing.T, record *courierv1alpha1.Escalation, kind courierv1alpha1.NativeResultKind, statusRecord *courierv1alpha1.Escalation) (*courierv1alpha1.CoderRun, *CoderRunReconciler, *capacitySource) {
+	t.Helper()
 	run := admissionRun("escalated", "pool-a", courierv1alpha1.PhaseRunning)
 	run.UID = types.UID("run-uid")
 	run.Spec.Mode, run.Spec.Source, run.Spec.WorkItemID = courierv1alpha1.ModeResolveIssue, "fake", "escalated-work"
 	run.Status.Branch = "courier/acme/widgets/issue-1"
+	run.Status.Escalation = statusRecord
 	lane := admissionLaneWithCoordinator("pool-a", 1)
 	pod, err := executor.BuildCoordinatorPod(run, lane, executor.DefaultPodConfig())
 	if err != nil {

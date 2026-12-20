@@ -939,6 +939,12 @@ type NoChangeClose struct {
 	At metav1.Time `json:"at"`
 }
 
+// MaxEscalationTargetChars bounds one escalation target. It mirrors the
+// CRD's own MaxLength=253 on the escalation target, which counts Unicode
+// code points; markers cannot reference Go constants, so the constant is
+// named after the schema and both carry the same value.
+const MaxEscalationTargetChars = 253
+
 // Bounds for the escalation brief a run declares with the escalated outcome
 // (#930). They are byte bounds, not character bounds: the brief travels
 // through the kubelet termination-message budget, which is counted in bytes,
