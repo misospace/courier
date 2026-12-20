@@ -1647,6 +1647,20 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		if hasTrusted && trusted.Kind == courierv1alpha1.NativeResultInfrastructureFailed {
 			return r.relaunchInfrastructureFailure(ctx, run, pod, trusted)
 		}
+		// An escalation record fenced to another incarnation belongs to a
+		// coordinator whose exit was never observed: this pod's ending
+		// supersedes it. The stale record is dropped on its own write, before
+		// any phase branching, so every route from here carries a status that
+		// describes only the ending this run actually settled — source
+		// reporting can never publish a lost pod's lane transfer beside a
+		// replacement's ordinary ending (#930).
+		if run.Status.Escalation != nil && run.Status.Escalation.CoordinatorPodUID != string(pod.UID) {
+			staleEscalation := run.DeepCopy()
+			run.Status.Escalation = nil
+			if err := r.patchStatus(ctx, staleEscalation, run); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		phase := phaseForExit(run.Spec.Mode, exitCode, terminationOutcome)
 		if hasTrusted {
 			phase = phaseForNativeResult(run.Spec.Mode, trusted.Kind)
@@ -3135,9 +3149,17 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 		fields.TerminalDiagnostic = after.Status.TerminalDiagnostic
 	}
 	// Escalation is set once, beside the terminal phase it belongs to: a
-	// recorded escalation is durable audit state and is never rewritten.
-	if before.Status.Escalation == nil && after.Status.Escalation != nil {
-		fields.Escalation = after.Status.Escalation
+	// recorded escalation is durable audit state and is never rewritten. The
+	// one clear is supersession (#930): a record fenced to a different
+	// coordinator belongs to an ending that was never observed, and the
+	// replacement incarnation's classification drops it so status describes
+	// only the ending the run actually settled.
+	if !reflect.DeepEqual(before.Status.Escalation, after.Status.Escalation) {
+		if after.Status.Escalation == nil {
+			fields.ClearEscalation()
+		} else if before.Status.Escalation == nil {
+			fields.Escalation = after.Status.Escalation
+		}
 	}
 	// CIPark is the operator-owned park record (#475). It is replaceable,
 	// not set-once: the operator rewrites it as the park advances, and an

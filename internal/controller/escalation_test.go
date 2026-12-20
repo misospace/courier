@@ -201,6 +201,43 @@ func TestEscalationRecordSurvivesALostHandoff(t *testing.T) {
 	}
 }
 
+// TestStaleEscalationRecordIsDroppedByReplacementEnding pins the supersession
+// fence (#930 review): a record persisted by a coordinator whose exit was
+// never observed must not survive into a replacement's ending. When the
+// observed ending fences to a different pod, the stale record is dropped, and
+// the replacement's ordinary needs_decision ending reports as an ordinary
+// human decision — never as the lost pod's lane transfer.
+func TestStaleEscalationRecordIsDroppedByReplacementEnding(t *testing.T) {
+	stale := &courierv1alpha1.Escalation{
+		Target:            "design-review-lane",
+		Brief:             courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+		CoordinatorPodUID: "stale-pod-uid",
+		At:                metav1.NewTime(time.Date(2026, 10, 26, 11, 0, 0, 0, time.UTC)),
+	}
+	// The replacement pod ends an ordinary needs_decision: the handoff
+	// carries no escalation record and no trusted kind.
+	run, reconciler, src := escalationFixtureWith(t, nil, courierv1alpha1.NativeResultKind(""), stale)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Escalation != nil {
+		t.Fatalf("status.escalation = %#v, want the stale record dropped", stored.Status.Escalation)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result != source.ResultBlocked {
+		t.Fatalf("reports = %#v, want the replacement's ordinary blocked report", src.reports)
+	}
+	if src.reports[0].Escalation != nil {
+		t.Fatalf("report escalation = %#v, want none: the lost pod's transfer must never publish", src.reports[0].Escalation)
+	}
+}
+
 // TestInvalidEscalationRecordIsDroppedWhole proves the record is trusted
 // whole: an over-bound or malformed escalation never reaches the durable
 // status and never reaches the source, and the run still parks as an

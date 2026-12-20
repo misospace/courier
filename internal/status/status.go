@@ -147,8 +147,11 @@ type OperatorPatch struct {
 	TerminalDiagnostic *courierv1alpha1.TerminalDiagnostic `json:"terminalDiagnostic,omitempty"`
 	// Escalation is the operator-owned durable record of an escalated ending
 	// (#930): the target the unresolved design question was routed to and the
-	// coordinator's bounded brief. It is set once at terminalization and never
-	// cleared.
+	// coordinator's bounded brief. It is set once at terminalization; the one
+	// clear is supersession — a record fenced to a different coordinator
+	// belongs to an ending that was never observed, and a replacement
+	// incarnation's terminal classification drops it so status describes only
+	// the ending the run actually settled.
 	// +optional
 	Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
 	// ControlRequest is the operator-owned fenced control request (#238).
@@ -207,24 +210,25 @@ type OperatorPatch struct {
 	// +optional
 	RetryRequest *courierv1alpha1.RetryRequest `json:"retryRequest,omitempty"`
 
-	// clearCIPark, clearCIRepair, clearCISettlement, and clearCIParkDeferral
-	// distinguish a record the operator cleared from a record it never
-	// mentioned: only the former may be encoded as an explicit null, because
-	// an omitted key leaves the persisted record untouched.
+	// clearCIPark, clearCIRepair, clearCISettlement, clearCIParkDeferral,
+	// and clearEscalation distinguish a record the operator cleared from a
+	// record it never mentioned: only the former may be encoded as an explicit
+	// null, because an omitted key leaves the persisted record untouched.
 	clearCIPark         bool
 	clearCIRepair       bool
 	clearCISettlement   bool
 	clearCIParkDeferral bool
 	clearCIParkRelease  bool
+	clearEscalation     bool
 }
 
-// MarshalJSON encodes the operator patch. CIPark and CIRepair are nested
-// objects the operator must be able to clear, and a JSON merge patch removes
-// a key only when the patch carries an explicit null — an omitted key leaves
-// the record untouched. A plain pointer cannot express that third state, so
-// the two records are encoded here: the typed pointer carries the record and
-// the cleared flag carries the explicit null. Every other field keeps the
-// default encoding.
+// MarshalJSON encodes the operator patch. The clearable records — CIPark,
+// CIRepair, and the rest — are nested objects the operator must be able to
+// clear, and a JSON merge patch removes a key only when the patch carries an
+// explicit null — an omitted key leaves the record untouched. A plain pointer
+// cannot express that third state, so the clearable records are encoded here:
+// the typed pointer carries the record and the cleared flag carries the
+// explicit null. Every other field keeps the default encoding.
 func (p OperatorPatch) MarshalJSON() ([]byte, error) {
 	type alias OperatorPatch
 	document := struct {
@@ -234,6 +238,7 @@ func (p OperatorPatch) MarshalJSON() ([]byte, error) {
 		CISettlement   json.RawMessage `json:"ciSettlement,omitempty"`
 		CIParkDeferral json.RawMessage `json:"ciparkDeferral,omitempty"`
 		CIParkRelease  json.RawMessage `json:"ciparkRelease,omitempty"`
+		Escalation     json.RawMessage `json:"escalation,omitempty"`
 	}{alias: alias(p)}
 	// The set flag is computed from the typed pointer before it enters the
 	// any-typed record slot: an interface holding a typed nil pointer is not
@@ -250,6 +255,7 @@ func (p OperatorPatch) MarshalJSON() ([]byte, error) {
 		{&document.CISettlement, p.CISettlement != nil, p.CISettlement, p.clearCISettlement, "ciSettlement"},
 		{&document.CIParkDeferral, p.CIParkDeferral != nil, p.CIParkDeferral, p.clearCIParkDeferral, "ciparkDeferral"},
 		{&document.CIParkRelease, p.CIParkRelease != nil, p.CIParkRelease, p.clearCIParkRelease, "ciparkRelease"},
+		{&document.Escalation, p.Escalation != nil, p.Escalation, p.clearEscalation, "escalation"},
 	} {
 		if !clearable.set {
 			if clearable.clear {
@@ -304,6 +310,16 @@ func (p *OperatorPatch) ClearCIParkDeferral() {
 func (p *OperatorPatch) ClearCIParkRelease() {
 	p.CIParkRelease = nil
 	p.clearCIParkRelease = true
+}
+
+// ClearEscalation emits an explicit JSON null for the escalation record,
+// clearing it: a merge patch leaves an omitted nested object untouched, so
+// only null removes it. The one clear is supersession (#930) — a replacement
+// incarnation's terminal classification drops a record fenced to a different
+// coordinator, whose exit was never observed.
+func (p *OperatorPatch) ClearEscalation() {
+	p.Escalation = nil
+	p.clearEscalation = true
 }
 
 // SetControlRequest encodes one operator control request into the patch,

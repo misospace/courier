@@ -587,6 +587,44 @@ func TestOperatorPatchCIParkAndCIRepairRecords(t *testing.T) {
 	}
 }
 
+// TestOperatorPatchClearsEscalationRecord pins the supersession clear (#930
+// review): the escalation record is durable audit state set once, and the
+// explicit-null clear removes a stale record fenced to a coordinator whose
+// exit was never observed — an omitted key would leave it standing.
+func TestOperatorPatchClearsEscalationRecord(t *testing.T) {
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+	kube := statusClient(t, statusTestRun())
+	writer := NewOperatorWriter(KubePatchWriter{Client: kube})
+	ctx := context.Background()
+
+	record := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "a decision"},
+	}
+	if err := writer.Patch(ctx, name, OperatorPatch{Escalation: record}); err != nil {
+		t.Fatalf("record write: %v", err)
+	}
+	var run courierv1alpha1.CoderRun
+	if err := kube.Get(ctx, name, &run); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if run.Status.Escalation == nil || run.Status.Escalation.Target != record.Target {
+		t.Fatalf("escalation = %#v, want the written record", run.Status.Escalation)
+	}
+
+	cleared := OperatorPatch{}
+	cleared.ClearEscalation()
+	if err := writer.Patch(ctx, name, cleared); err != nil {
+		t.Fatalf("record clear: %v", err)
+	}
+	if err := kube.Get(ctx, name, &run); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if run.Status.Escalation != nil {
+		t.Fatalf("escalation = %#v, want the record cleared", run.Status.Escalation)
+	}
+}
+
 // TestOperatorPatchClearsCIParkAndCIRepairRecords drives the two records
 // through a real merge patch: a set record is persisted, and a cleared record
 // is removed from the status instead of surviving as a stale record.
