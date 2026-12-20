@@ -213,13 +213,14 @@
 {{- fail (printf "provider %q requires credentials.forge-api with secretName and key" $registration.name) }}
 {{- end }}
 {{- end }}
-{{- /* The value flags resolve under Go flag-package semantics so a two-token
-  form wins over the rendered value (#1006). secure-mode is a boolean flag
-  and the bare broker form keeps its bespoke value extraction and
-  render-time failure (#632), so both stay out of the scan's watch list. */}}
+{{- /* Every value flag and the secure-mode boolean resolve under Go flag-package
+  semantics through the shared scan, so a two-token value wins over the
+  rendered value and an occurrence past Go's first-non-flag boundary never
+  counts as present (#1006, #1132). The bare broker form keeps its render-time
+  failure through the scan's broker-tokenreview-cluster-role.bare (#632). */}}
 {{- $secureScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "forge-providers-file" "run-namespace" "harness-image" "lane-runtime-image" "probe-image" "dependency-cache-service" "dependency-cache-port") "out" $secureScan) }}
-{{- $hasSecureMode := false }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "secure-mode" "forge-providers-file" "run-namespace" "harness-image" "lane-runtime-image" "probe-image" "dependency-cache-service" "dependency-cache-port" "broker-tokenreview-cluster-role") "out" $secureScan) }}
+{{- $hasSecureMode := hasKey $secureScan "secure-mode.seen" }}
 {{- $hasProvidersFile := hasKey $secureScan "forge-providers-file.seen" }}
 {{- $hasRunNamespace := hasKey $secureScan "run-namespace.seen" }}
 {{- if $hasRunNamespace }}{{- $hasExplicitRunNamespace = true }}{{- $explicitRunNamespace = get $secureScan "run-namespace" }}{{- end }}
@@ -228,21 +229,11 @@
 {{- $hasProbeImage := hasKey $secureScan "probe-image.seen" }}
 {{- $hasCacheService := hasKey $secureScan "dependency-cache-service.seen" }}
 {{- $hasCachePort := hasKey $secureScan "dependency-cache-port.seen" }}
-{{- $hasBrokerTokenReviewRole := false }}
-{{- $explicitBrokerTokenReviewRole := "" }}
-{{- range $i, $arg := $args }}
-{{- if hasPrefix "--secure-mode=" $arg }}{{- $hasSecureMode = true }}{{- end }}
-{{- if hasPrefix "--broker-tokenreview-cluster-role=" $arg }}{{- $hasBrokerTokenReviewRole = true }}{{- $explicitBrokerTokenReviewRole = $arg }}
-{{- else if hasPrefix "-broker-tokenreview-cluster-role=" $arg }}{{- $hasBrokerTokenReviewRole = true }}{{- $explicitBrokerTokenReviewRole = printf "--%s" (trimPrefix "-" $arg) }}
-{{- else if or (eq $arg "--broker-tokenreview-cluster-role") (eq $arg "-broker-tokenreview-cluster-role") }}
-{{- $hasBrokerTokenReviewRole = true }}
-{{- if and (lt (add1 $i) (len $args)) (not (hasPrefix "-" (index $args (add1 $i)))) }}
-{{- $explicitBrokerTokenReviewRole = printf "--broker-tokenreview-cluster-role=%s" (index $args (add1 $i)) }}
-{{- else }}
+{{- $hasBrokerTokenReviewRole := hasKey $secureScan "broker-tokenreview-cluster-role.seen" }}
+{{- if get $secureScan "broker-tokenreview-cluster-role.bare" }}
 {{- fail "a bare --broker-tokenreview-cluster-role argument has no value at render time: the operator's flag parser consumes the next argument, so pass --broker-tokenreview-cluster-role=<name> or a value that does not start with '-'" }}
 {{- end }}
-{{- end }}
-{{- end }}
+{{- $explicitBrokerTokenReviewRole := printf "--broker-tokenreview-cluster-role=%s" (default "" (get $secureScan "broker-tokenreview-cluster-role")) }}
 {{- if not $hasSecureMode }}{{- $args = append $args "--secure-mode=true" }}{{- end }}
 {{- if not $hasProvidersFile }}{{- $args = append $args "--forge-providers-file=/etc/courier/forge-providers.json" }}{{- end }}
 {{- if not $hasRunNamespace }}{{- $args = append $args (printf "--run-namespace=%s" $secure.runNamespace) }}{{- end }}
@@ -1117,25 +1108,19 @@ Secure-cookie setting without reading defaults. */}}
 {{- end }}
 {{- $ownership := .Values.ownership | default (dict) }}
 {{- $valueOwned := $ownership.namespaces | default (list) }}
-{{- $leaderElectionIDScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "leader-election-id") "out" $leaderElectionIDScan) }}
-{{- $hasLeaderElectionID := hasKey $leaderElectionIDScan "leader-election-id.seen" }}
-{{- $explicitOwned := list }}
-{{- $hasExplicitOwned := false }}
-{{- $argCount := len $args }}
-{{- range $i, $arg := $args }}
-{{- if hasPrefix "--owned-namespace=" $arg }}
-{{- $hasExplicitOwned = true }}
-{{- $explicitOwned = append $explicitOwned (trimPrefix "--owned-namespace=" $arg) }}
-{{- else if eq $arg "--owned-namespace" }}
-{{- $hasExplicitOwned = true }}
-{{- if and (lt (add1 $i) $argCount) (not (hasPrefix "-" (index $args (add1 $i)))) }}
-{{- $explicitOwned = append $explicitOwned (index $args (add1 $i)) }}
-{{- else }}
+{{- /* leader-election-id and the repeated --owned-namespace resolve through the
+  shared Go-arg scan, so an occurrence past Go's first-non-flag boundary is
+  never seen (#1132). --owned-namespace is repeated: .values carries every
+  parsed value in order for the ownership couplings below, and .bare keeps the
+  render-time failure for a bare --owned-namespace the parser cannot capture. */}}
+{{- $ownershipScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "leader-election-id" "owned-namespace") "out" $ownershipScan) }}
+{{- $hasLeaderElectionID := hasKey $ownershipScan "leader-election-id.seen" }}
+{{- if get $ownershipScan "owned-namespace.bare" }}
 {{- fail "a bare --owned-namespace argument has no value at render time: the operator's flag parser consumes the next argument, so pass --owned-namespace=<namespace> or a value that does not start with '-'" }}
 {{- end }}
-{{- end }}
-{{- end }}
+{{- $explicitOwned := default (list) (get $ownershipScan "owned-namespace.values") }}
+{{- $hasExplicitOwned := hasKey $ownershipScan "owned-namespace.seen" }}
 {{- if and $hasExplicitOwned $valueOwned }}
 {{- range $namespace := $valueOwned }}
 {{- if not (has $namespace $explicitOwned) }}
