@@ -4697,12 +4697,13 @@ func TestChartOperatorConsolePortOverride(t *testing.T) {
 
 // TestChartOperatorConsoleBindArgPortGuard closes #1128: the console
 // Service targetPort, the probes, and the header-ingress NetworkPolicy all
-// derive from operatorConsole.port, while a raw --bind arg can move only
-// the binary's listen address. An effective raw bind naming any other port
-// fails the render naming both values instead of shipping a console that
-// listens where nothing routes to it; a matching bind — bare,
-// host-prefixed, or under a port override — renders with the Service and
-// probes following operatorConsole.port.
+// derive from operatorConsole.port on the Pod IP, while a raw --bind arg
+// can move only the binary's listen address. An effective raw bind naming
+// any other port fails the render naming both values, and a loopback host
+// fails even on a matching port, instead of shipping a console that
+// listens where nothing routes to it; a matching bind — bare, on a
+// non-loopback host, or under a port override — renders with the Service
+// and probes following operatorConsole.port.
 func TestChartOperatorConsoleBindArgPortGuard(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -4756,6 +4757,18 @@ func TestChartOperatorConsoleBindArgPortGuard(t *testing.T) {
 		}
 	}
 
+	// A loopback host is unreachable from the Pod IP the probes and the
+	// Service target, so a loopback bind fails even when its port matches
+	// operatorConsole.port.
+	for _, loopback := range []string{"127.0.0.1:8084", "127.5.5.5:8084", "[::1]:8084", "localhost:8084", "LOCALHOST:8084"} {
+		out, err := runHelmOutput(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]=--bind="+loopback,
+		)...)
+		if err == nil || !strings.Contains(out, "loopback") || !strings.Contains(out, loopback) {
+			t.Fatalf("loopback bind %s render error = %v, want the loopback-bind guard:\n%s", loopback, err, out)
+		}
+	}
+
 	// The guard follows the effective bind: last occurrence wins, so a
 	// matching arg behind a diverging one renders and the reverse fails.
 	lastWins := runHelm(t, chartDir, operatorConsoleRenderArgs(
@@ -4774,22 +4787,25 @@ func TestChartOperatorConsoleBindArgPortGuard(t *testing.T) {
 		t.Fatalf("last-wins diverging bind render error = %v, want the bind-port guard:\n%s", err, lastDiverges)
 	}
 
-	// A matching host-prefixed bind on the default port renders, the
-	// derived flag stays suppressed, and the Service and probes follow
-	// operatorConsole.port.
-	hostMatch := runHelm(t, chartDir, operatorConsoleRenderArgs(
-		"--set-string", "controllers.console.containers.console.args[0]=--bind=127.0.0.1:8084",
-	)...)
-	hostDeployment := findDocument(t, hostMatch, "kind: Deployment", "name: courier-console")
-	if !strings.Contains(hostDeployment, "--bind=127.0.0.1:8084") || strings.Contains(hostDeployment, "--bind=:8084") {
-		t.Fatalf("matching host-prefixed bind did not suppress the derived flag:\n%s", hostMatch)
-	}
-	hostService := findDocument(t, hostMatch, "kind: Service", "name: courier-console")
-	if !strings.Contains(hostService, "targetPort: 8084") {
-		t.Fatalf("matching host-prefixed bind render lost the Service targetPort:\n%s", hostService)
-	}
-	if !strings.Contains(hostDeployment, "port: 8084") {
-		t.Fatalf("matching host-prefixed bind render lost the probe port:\n%s", hostDeployment)
+	// A matching non-loopback host-prefixed bind renders, the derived
+	// flag stays suppressed, and the Service and probes follow
+	// operatorConsole.port: the guard refuses loopback hosts, not every
+	// host-prefixed form.
+	for _, matchingHost := range []string{"0.0.0.0:8084", "10.244.1.7:8084"} {
+		hostMatch := runHelm(t, chartDir, operatorConsoleRenderArgs(
+			"--set-string", "controllers.console.containers.console.args[0]=--bind="+matchingHost,
+		)...)
+		hostDeployment := findDocument(t, hostMatch, "kind: Deployment", "name: courier-console")
+		if !strings.Contains(hostDeployment, "--bind="+matchingHost) || strings.Contains(hostDeployment, "--bind=:8084") {
+			t.Fatalf("matching host-prefixed bind %s did not suppress the derived flag:\n%s", matchingHost, hostMatch)
+		}
+		hostService := findDocument(t, hostMatch, "kind: Service", "name: courier-console")
+		if !strings.Contains(hostService, "targetPort: 8084") {
+			t.Fatalf("matching host-prefixed bind %s render lost the Service targetPort:\n%s", matchingHost, hostService)
+		}
+		if !strings.Contains(hostDeployment, "port: 8084") {
+			t.Fatalf("matching host-prefixed bind %s render lost the probe port:\n%s", matchingHost, hostDeployment)
+		}
 	}
 
 	// A matching bind under an operatorConsole.port override renders with
