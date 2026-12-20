@@ -553,6 +553,15 @@
 {{- $hasEvidenceService := hasKey $evidenceScan "evidence-intake-service.seen" }}
 {{- if or (not $hasEvidenceKeySecret) (not $hasEvidenceBind) (not $hasEvidenceService) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasEvidenceKeySecret }}{{- $args = append $args (printf "--evidence-intake-key-secret=%s" $evidence.keySecret) }}{{- end }}
+{{- /* The evidence Service targetPort follows evidence.port: a raw bind on another port is unroutable. */}}
+{{- if $hasEvidenceBind }}
+{{- $effectiveEvidenceBind := default "" (get $evidenceScan "evidence-intake-bind") }}
+{{- $evidenceBindPort := "" }}
+{{- if contains ":" $effectiveEvidenceBind }}{{- $evidenceBindPort = last (splitList ":" $effectiveEvidenceBind) }}{{- end }}
+{{- if ne $evidenceBindPort (toString (int $evidence.port)) }}
+{{- fail (printf "controllers.main.containers.main.args carry a raw --evidence-intake-bind %q that contradicts evidence.port %d: the evidence Service routes to :%d, so the manager listens on a port the evidence Service never routes to" $effectiveEvidenceBind (int $evidence.port) (int $evidence.port)) }}
+{{- end }}
+{{- end }}
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
 {{- if not $hasEvidenceService }}{{- $args = append $args (printf "--evidence-intake-service=http://%s-evidence.%s.svc" .Release.Name .Release.Namespace) }}{{- end }}
 {{- end }}
@@ -568,6 +577,15 @@
 {{- $hasReadKeySecret := hasKey $contributeScan "contribute-read-key-secret.seen" }}
 {{- if or (not $hasAdmissionKeySecret) (not $hasAdmissionBind) (and $contributeAPI.readKeySecret (not $hasReadKeySecret)) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasAdmissionKeySecret }}{{- $args = append $args (printf "--contribute-admission-key-secret=%s" $contributeAPI.keySecret) }}{{- end }}
+{{- /* The contribute-api Service targetPort follows contributeAPI.port: a raw bind on another port is unroutable. */}}
+{{- if $hasAdmissionBind }}
+{{- $effectiveContributeBind := default "" (get $contributeScan "contribute-admission-bind") }}
+{{- $contributeBindPort := "" }}
+{{- if contains ":" $effectiveContributeBind }}{{- $contributeBindPort = last (splitList ":" $effectiveContributeBind) }}{{- end }}
+{{- if ne $contributeBindPort (toString (int $contributeAPI.port)) }}
+{{- fail (printf "controllers.main.containers.main.args carry a raw --contribute-admission-bind %q that contradicts contributeAPI.port %d: the contribute-api Service routes to :%d, so the manager listens on a port the contribute-api Service never routes to" $effectiveContributeBind (int $contributeAPI.port) (int $contributeAPI.port)) }}
+{{- end }}
+{{- end }}
 {{- if not $hasAdmissionBind }}{{- $args = append $args (printf "--contribute-admission-bind=:%d" (int $contributeAPI.port)) }}{{- end }}
 {{- if and $contributeAPI.readKeySecret (not $hasReadKeySecret) }}{{- $args = append $args (printf "--contribute-read-key-secret=%s" $contributeAPI.readKeySecret) }}{{- end }}
 {{- end }}
@@ -582,6 +600,15 @@
 {{- $hasReadAPIBind := hasKey $readAPIScan "readapi-bind.seen" }}
 {{- if or (not $hasReadAPITokenSecret) (not $hasReadAPIBind) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasReadAPITokenSecret }}{{- $args = append $args (printf "--readapi-token-secret=%s" $readAPI.keySecret) }}{{- end }}
+{{- /* The read-api Service targetPort follows readAPI.port: a raw bind on another port is unroutable. */}}
+{{- if $hasReadAPIBind }}
+{{- $effectiveReadAPIBind := default "" (get $readAPIScan "readapi-bind") }}
+{{- $readAPIBindPort := "" }}
+{{- if contains ":" $effectiveReadAPIBind }}{{- $readAPIBindPort = last (splitList ":" $effectiveReadAPIBind) }}{{- end }}
+{{- if ne $readAPIBindPort (toString (int $readAPI.port)) }}
+{{- fail (printf "controllers.main.containers.main.args carry a raw --readapi-bind %q that contradicts readAPI.port %d: the read-api Service routes to :%d, so the manager listens on a port the read-api Service never routes to" $effectiveReadAPIBind (int $readAPI.port) (int $readAPI.port)) }}
+{{- end }}
+{{- end }}
 {{- if not $hasReadAPIBind }}{{- $args = append $args (printf "--readapi-bind=:%d" (int $readAPI.port)) }}{{- end }}
 {{- end }}
 {{- $operatorAPI := .Values.operatorAPI }}
@@ -595,6 +622,15 @@
 {{- $hasOperatorAPIBind := hasKey $operatorAPIScan "operator-api-bind.seen" }}
 {{- if or (not $hasOperatorAPITokenSecret) (not $hasOperatorAPIBind) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasOperatorAPITokenSecret }}{{- $args = append $args (printf "--operator-api-token-secret=%s" $operatorAPI.keySecret) }}{{- end }}
+{{- /* The operator-api Service targetPort follows operatorAPI.port: a raw bind on another port is unroutable. */}}
+{{- if $hasOperatorAPIBind }}
+{{- $effectiveOperatorAPIBind := default "" (get $operatorAPIScan "operator-api-bind") }}
+{{- $operatorAPIBindPort := "" }}
+{{- if contains ":" $effectiveOperatorAPIBind }}{{- $operatorAPIBindPort = last (splitList ":" $effectiveOperatorAPIBind) }}{{- end }}
+{{- if ne $operatorAPIBindPort (toString (int $operatorAPI.port)) }}
+{{- fail (printf "controllers.main.containers.main.args carry a raw --operator-api-bind %q that contradicts operatorAPI.port %d: the operator-api Service routes to :%d, so the manager listens on a port the operator-api Service never routes to" $effectiveOperatorAPIBind (int $operatorAPI.port) (int $operatorAPI.port)) }}
+{{- end }}
+{{- end }}
 {{- if not $hasOperatorAPIBind }}{{- $args = append $args (printf "--operator-api-bind=:%d" (int $operatorAPI.port)) }}{{- end }}
 {{- end }}
 {{- $operatorConsole := .Values.operatorConsole }}
