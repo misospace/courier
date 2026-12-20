@@ -95,6 +95,9 @@ type observationRetry struct {
 // attempt's own deadline), so a held attempt's wake is bounded. A source that
 // accepts a report keeps a known-healthy entry — the slot is not re-probed on
 // every later attempt — while an unexpired rate-limit deadline still holds.
+// A slot past its own deadline with no outcome is treated as abandoned — the
+// probe attempt never returned — and the next attempt reclaims it, so a probe
+// that never resolves cannot hold every later attempt forever.
 type observationThrottle struct {
 	failing        bool
 	notBefore      time.Time
@@ -222,7 +225,9 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 	// retry storm and a rate limit is honored across the whole connector, not
 	// merely on the run the hint arrived for. A successful report clears the
 	// failure posture (but not an unexpired rate-limit deadline), so recovery
-	// is never paced.
+	// is never paced. Keyed by the base source, not the compound source:agent
+	// adapter lookup key: every adapter under one source reports to the same
+	// endpoint, so the posture bounds what the endpoint sees.
 	throttle, sourceKnown := r.obsThrottle[run.Spec.Source]
 	holdUntil := throttle.rateLimitUntil
 	if throttle.failing && throttle.notBefore.After(holdUntil) {
@@ -230,6 +235,10 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 	}
 	suppressed := now.Before(holdUntil)
 	proceed := !degraded && !deduped && !cooldown && !suppressed
+	// A probe slot past its own deadline with no outcome was abandoned by an
+	// attempt that never returned (for example a panic recovered above
+	// Reconcile); the next attempt reclaims it instead of being held forever.
+	probeStale := throttle.probing && !throttle.probeStartedAt.Add(executionObservationTimeout).After(now)
 	// pending is the earliest time this run's next attempt may start; zero
 	// means nothing is owed (delivered, deduped, degraded, or no feed).
 	pending := time.Time{}
@@ -241,7 +250,7 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 			// process, and a deduped state is already delivered: neither
 			// owes a wake.
 		} else {
-			if throttle.probing && throttle.probeStartedAt.Add(executionObservationTimeout).After(pending) {
+			if throttle.probing && !probeStale && throttle.probeStartedAt.Add(executionObservationTimeout).After(pending) {
 				pending = throttle.probeStartedAt.Add(executionObservationTimeout)
 			}
 			if cooldown && retry.notBefore.After(pending) {
@@ -251,17 +260,18 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 				pending = holdUntil
 			}
 		}
-	case throttle.probing:
+	case throttle.probing && !probeStale:
 		// Another attempt is probing this source right now: hold this
 		// attempt so concurrent cold-start attempts serialize to one
 		// in-flight probe instead of all racing before any response. The
 		// probe carries its own deadline, so the hold is bounded.
 		proceed = false
 		pending = throttle.probeStartedAt.Add(executionObservationTimeout)
-	case !sourceKnown:
-		// Unknown source (a restart emptied the map): reserve the single
-		// probe slot under the mutex before any I/O, so the first burst
-		// admits one attempt and holds the rest.
+	case !sourceKnown || probeStale:
+		// Unknown source (a restart emptied the map), or a slot abandoned
+		// past its deadline: reserve — or reclaim — the single probe slot
+		// under the mutex before any I/O, so the first burst admits one
+		// attempt and holds the rest.
 		throttle.probing = true
 		throttle.probeStartedAt = now
 		if r.obsThrottle == nil {

@@ -963,6 +963,58 @@ func TestPublishExecutionObservationConcurrentColdStartSerializes(t *testing.T) 
 	}
 }
 
+// TestPublishExecutionObservationStaleProbeSlotReclaims pins the
+// abandoned-slot bound: a probe whose attempt never returns — for example a
+// panic recovered above Reconcile — leaves the slot set with no outcome. Past
+// its own deadline the slot is abandoned, and the next attempt reclaims it
+// instead of being held forever by a stale reservation whose computed wake is
+// already in the past (a 1s requeue loop that never reaches the endpoint).
+func TestPublishExecutionObservationStaleProbeSlotReclaims(t *testing.T) {
+	ctx := context.Background()
+	adapter := &coldStartProbeAdapter{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	r := observationReconciler(map[string]source.Adapter{"obs": adapter})
+
+	// The first attempt reserves the probe slot and blocks in flight; its
+	// outcome stays unrun while the reclaim is exercised.
+	probeWake := make(chan time.Time, 1)
+	go func() {
+		probeWake <- r.publishExecutionObservation(ctx, observationRun("runA", "default", courierv1alpha1.PhaseRunning))
+	}()
+	<-adapter.entered
+
+	// Age the slot past its own deadline without resolving it.
+	r.obsMu.Lock()
+	throttle := r.obsThrottle["obs"]
+	throttle.probeStartedAt = time.Now().Add(-executionObservationTimeout - time.Second)
+	r.obsThrottle["obs"] = throttle
+	r.obsMu.Unlock()
+
+	// The next attempt reclaims the abandoned slot and delivers.
+	wake := r.publishExecutionObservation(ctx, observationRun("runB", "default", courierv1alpha1.PhaseRunning))
+	if !wake.IsZero() {
+		t.Fatalf("reclaiming attempt returned pending wake %v, want zero (delivered)", wake)
+	}
+	if got := adapter.startedCount(); got != 2 {
+		t.Fatalf("attempts reaching the endpoint = %d, want 2 (the reclaimed probe delivered)", got)
+	}
+
+	// Let the stuck attempt finish: both outcomes resolve and the slot stays
+	// free for the known-healthy source.
+	close(adapter.release)
+	if got := <-probeWake; !got.IsZero() {
+		t.Fatalf("stuck probe returned wake %v, want zero (delivered)", got)
+	}
+	r.obsMu.Lock()
+	probing := r.obsThrottle["obs"].probing
+	r.obsMu.Unlock()
+	if probing {
+		t.Fatal("probe slot still held after both attempts resolved")
+	}
+}
+
 // TestPublishExecutionObservationSharedRateLimitGate pins that an
 // authoritative Retry-After hint is honored at the shared source gate, not
 // merely on the run the hint arrived for: while the server's guidance is

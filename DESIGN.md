@@ -4868,11 +4868,13 @@ A source no attempt has probed yet — the map a restart leaves behind — admit
 single in-flight probe instead: the first attempt reserves the probe slot
 before its I/O and concurrent first attempts wait out the probe's deadline
 rather than all racing through, so a restart cannot re-fire the whole retained
-set at once either. Many retained runs retrying a failing endpoint cannot
-recreate the retry storm that trips source rate limits. The per-run rejection
-cooldown still names only the
-failed run/state pair, so a genuine state change is never held by that
-cooldown; the aggregate source bound does hold it, paced, so a corrected
+set at once either. A slot past its deadline with no outcome is treated as
+abandoned and reclaimed by the next attempt, so a probe whose outcome never
+runs cannot hold every later attempt. Many retained runs retrying a failing
+endpoint cannot recreate the retry storm that trips source rate limits. The
+per-run rejection cooldown still names only the failed run/state pair, so a
+genuine state change is never held by that cooldown; the aggregate source bound
+does hold it, paced, so a corrected
 payload or a relevant state change is delivered on the next wake rather than
 skipped forever. An authoritative Retry-After hint is honored at the shared
 source gate as well as per run: while the server's guidance is unexpired, every
