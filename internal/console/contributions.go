@@ -28,11 +28,11 @@ import (
 // credential reads one contribution and nothing else. The console keeps all
 // three credentials server-side; the browser sees rendered state only.
 //
-// Like every console page there is no client-side JavaScript. Freshness is a
-// meta-refresh the server stamps per lifecycle state — fast while a run is
-// active, slow while it is parked, never once it is terminal or the page is
-// in a static state — and a transient backend failure retries slowly instead
-// of hammering. The page never renders a verdict the API did not record: a
+// Like every console page, its only client-side scripts are the same-origin
+// theme files. Freshness is a meta-refresh the server stamps per lifecycle
+// state — fast while a run is active, slow while it is parked, never once it
+// is terminal or the page is in a static state — and a transient backend
+// failure retries slowly instead of hammering. The page never renders a verdict the API did not record: a
 // published pull request is a published pull request, never a merged one,
 // and an unrecognized phase renders as the raw word marked unknown.
 

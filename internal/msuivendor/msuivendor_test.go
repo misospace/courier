@@ -126,19 +126,6 @@ func buildTar(t *testing.T, files map[string][]byte) []byte {
 	return buf.Bytes()
 }
 
-func buildGzipTar(t *testing.T, files map[string][]byte) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	if _, err := zw.Write(buildTar(t, files)); err != nil {
-		t.Fatalf("gzip write: %v", err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("gzip close: %v", err)
-	}
-	return buf.Bytes()
-}
-
 func releaseTarball(t *testing.T, version string, payload map[string][]byte) []byte {
 	t.Helper()
 	files := map[string][]byte{ManifestName: manifestJSON(t, version, payload)}
@@ -629,6 +616,9 @@ func TestUpdateHappyPath(t *testing.T) {
 	}
 	if pin.License != "AGPL-3.0-only" || pin.LicenseFile.SHA256 != sha256Hex([]byte(testLicense)) {
 		t.Fatalf("pin license fields were not preserved: %+v", pin)
+	}
+	if want := licenseFileURL("2.0.0"); pin.LicenseFile.URL != want {
+		t.Fatalf("pin licenseFile.url = %q, want %q (must track the new version)", pin.LicenseFile.URL, want)
 	}
 
 	license, err := os.ReadFile(filepath.Join(dir, LicenseName))

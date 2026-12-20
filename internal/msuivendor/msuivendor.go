@@ -61,6 +61,10 @@ func releaseAssetName(version string) string {
 	return "misospace-ui-" + version + ".tar.gz"
 }
 
+func licenseFileURL(version string) string {
+	return "https://raw.githubusercontent.com/misospace/ui/v" + version + "/LICENSE"
+}
+
 // LicenseFile records the license text's provenance and digest.
 type LicenseFile struct {
 	Path   string `json:"path"`
@@ -186,7 +190,7 @@ func ExtractRelease(tarball []byte) (map[string][]byte, error) {
 			return nil, err
 		}
 		switch hdr.Typeflag {
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			if isRoot {
 				return nil, fmt.Errorf("tar member %q has an unsafe name", hdr.Name)
 			}
@@ -361,10 +365,10 @@ func Download(url string) ([]byte, error) {
 
 // Update downloads the canonical release tarball for version, verifies it
 // against the operator-supplied digest and its own manifest, and only then
-// writes the payload, manifest, and a rewritten PIN.json (url/release/asset
-// derived from version and digest; license fields preserved). LICENSE is not
-// part of the tarball and is left untouched. All verification completes
-// before any file is written.
+// writes the payload, manifest, and a rewritten PIN.json (url, release, asset,
+// and the license file's provenance URL derived from version; the license
+// digest and text preserved). LICENSE is not part of the tarball and is left
+// untouched. All verification completes before any file is written.
 func Update(vendorDir, version, digestHex string, download func(string) ([]byte, error)) error {
 	if !isVersion(version) {
 		return fmt.Errorf("version %q is not X.Y.Z", version)
@@ -419,6 +423,7 @@ func Update(vendorDir, version, digestHex string, download func(string) ([]byte,
 	next.Asset = releaseAssetName(version)
 	next.URL = url
 	next.SHA256 = digestHex
+	next.LicenseFile.URL = licenseFileURL(version)
 	pinData, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", PinName, err)
