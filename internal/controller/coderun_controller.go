@@ -1644,6 +1644,14 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), live); err != nil {
 			return ctrl.Result{}, err
 		}
+		// The re-read is by name, not identity: a run deleted and recreated
+		// under the same name, one being deleted, or one already out of
+		// Running is not the run this observation settled. Re-observe instead
+		// of pairing the old incarnation's pod exit with the replacement.
+		if live.UID != run.UID || !live.DeletionTimestamp.IsZero() ||
+			live.Status.Phase != courierv1alpha1.PhaseRunning {
+			return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
+		}
 		run = live
 		// The trusted native terminal result (#127) classifies the ending when
 		// one exists for this incarnation: the persisted status result fenced
@@ -2364,8 +2372,11 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 		run.Status.Telemetry = telemetry
 	}
 	// The escalation record of an escalated ending (#930) is written once, in
-	// this same status patch as the terminal phase.
-	if intent.escalation != nil && run.Status.Escalation == nil {
+	// this same status patch as the terminal phase. The operator-stamped
+	// record wins even when the control's fenced pre-exit write already
+	// landed: At is when the operator recorded the escalation, and the
+	// operator re-stamps the fence and clock on the record it believes.
+	if intent.escalation != nil {
 		run.Status.Escalation = intent.escalation
 	}
 	if phaseChanged {
@@ -3171,16 +3182,17 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 	if before.Status.TerminalDiagnostic == nil && after.Status.TerminalDiagnostic != nil {
 		fields.TerminalDiagnostic = after.Status.TerminalDiagnostic
 	}
-	// Escalation is set once, beside the terminal phase it belongs to: a
-	// recorded escalation is durable audit state and is never rewritten. The
-	// one clear is supersession (#930): a record fenced to a different
-	// coordinator belongs to an ending that was never observed, and the
-	// replacement incarnation's classification drops it so status describes
-	// only the ending the run actually settled.
+	// The escalation record belongs to the settling transition (#930): the
+	// operator writes the record it stamped, even over the control's fenced
+	// pre-exit write, because At is when the operator recorded it. A clear
+	// is supersession: a record fenced to a different coordinator, or a
+	// hand-off that never escalated, describes an ending that was never
+	// observed, so classification drops it and status carries only the
+	// ending the run actually settled.
 	if !reflect.DeepEqual(before.Status.Escalation, after.Status.Escalation) {
 		if after.Status.Escalation == nil {
 			fields.ClearEscalation()
-		} else if before.Status.Escalation == nil {
+		} else {
 			fields.Escalation = after.Status.Escalation
 		}
 	}

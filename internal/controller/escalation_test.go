@@ -192,7 +192,7 @@ func TestEscalationRecordSurvivesALostHandoff(t *testing.T) {
 		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
 	}
 	if stored.Status.Escalation == nil || stored.Status.Escalation.Target != record.Target {
-		t.Fatalf("status.escalation = %#v, want the fenced record kept", stored.Status.Escalation)
+		t.Fatalf("status.escalation = %#v, want the fenced record's content kept, re-stamped by the operator", stored.Status.Escalation)
 	}
 	if len(src.reports) != 1 || src.reports[0].Result != source.ResultEscalated {
 		t.Fatalf("reports = %#v, want the escalated report the record carries", src.reports)
@@ -428,6 +428,102 @@ func TestEscalationReportIsFencedToTheSettledEnding(t *testing.T) {
 	noContainer := runWith(&courierv1alpha1.TerminalDiagnostic{})
 	if report := escalationReportFor(noContainer); report != nil {
 		t.Fatalf("report = %#v, want none: a diagnostic without a pod fence settles nothing", report)
+	}
+}
+
+// TestRefreshRevalidatesTheRunBeforeSettling pins the identity fence of the
+// uncached refresh (#930 review): the re-read is by name, so the object it
+// returns must be revalidated against the observation it would settle — a
+// run deleted and recreated under the same name, one being deleted, or one
+// already out of Running is not the run this pod's exit settles. The
+// observation re-observes instead of pairing the old exit with the
+// replacement.
+func TestRefreshRevalidatesTheRunBeforeSettling(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(live *courierv1alpha1.CoderRun)
+	}{
+		{
+			name: "recreated under the same name",
+			mutate: func(live *courierv1alpha1.CoderRun) {
+				live.UID = types.UID("recreated-run-uid")
+			},
+		},
+		{
+			name: "being deleted",
+			mutate: func(live *courierv1alpha1.CoderRun) {
+				stamped := metav1.NewTime(time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC))
+				live.DeletionTimestamp = &stamped
+			},
+		},
+		{
+			name: "already out of Running",
+			mutate: func(live *courierv1alpha1.CoderRun) {
+				live.Status.Phase = courierv1alpha1.PhaseNeedsHuman
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run, reconciler, src := escalationFixtureWith(t, nil, courierv1alpha1.NativeResultEscalated, nil)
+			live := run.DeepCopy()
+			tc.mutate(live)
+			reconciler.APIReader = divergentRunReader{Client: reconciler.Client, live: live}
+			ctx := context.Background()
+			result, err := reconciler.Reconcile(ctx, admissionRequest(run.Name))
+			if err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			if result.RequeueAfter == 0 {
+				t.Fatalf("result = %#v, want a re-observe requeue", result)
+			}
+			var stored courierv1alpha1.CoderRun
+			if err := reconciler.Client.Get(ctx, admissionKey(run.Name), &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status.Phase != courierv1alpha1.PhaseRunning {
+				t.Fatalf("phase = %q, want Running: a foreign object must not settle the run", stored.Status.Phase)
+			}
+			if len(src.reports) != 0 {
+				t.Fatalf("reports = %#v, want none: the old incarnation's exit must not report", src.reports)
+			}
+		})
+	}
+}
+
+// TestOperatorStampedRecordWinsOverThePreExitWrite pins the documented
+// record time (#930 review): At is when the operator recorded the escalation.
+// When the control's fenced pre-exit write already landed, the settling
+// transition saves the operator-stamped record — the same brief, re-stamped
+// with the operator's fence and clock — instead of retaining the control
+// process's pre-exit timestamp.
+func TestOperatorStampedRecordWinsOverThePreExitWrite(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	preExit := record.DeepCopy()
+	preExit.CoordinatorPodUID = escalationPodUID
+	preExit.At = metav1.NewTime(time.Date(2026, 10, 26, 11, 59, 0, 0, time.UTC))
+	run, reconciler, _ := escalationFixtureWith(t, record, courierv1alpha1.NativeResultEscalated, preExit)
+	ctx := context.Background()
+	if _, err := reconciler.Reconcile(ctx, admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(ctx, admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Escalation == nil {
+		t.Fatal("status.escalation = nil, want the operator-stamped record")
+	}
+	// The fixture's clock stamps the recording time, after the pre-exit
+	// write's own timestamp.
+	want := metav1.NewTime(time.Date(2026, 10, 26, 12, 0, 1, 0, time.UTC))
+	if !stored.Status.Escalation.At.Time.Equal(want.Time) {
+		t.Fatalf("escalation at = %v, want the operator's clock %v, not the pre-exit write's", stored.Status.Escalation.At.Time, want.Time)
+	}
+	if stored.Status.Escalation.CoordinatorPodUID != escalationPodUID {
+		t.Fatalf("escalation fence = %q, want the settling pod's", stored.Status.Escalation.CoordinatorPodUID)
 	}
 }
 
