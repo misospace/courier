@@ -374,8 +374,9 @@ func (r *CoderRunReconciler) publishExecutionObservation(ctx context.Context, ru
 	// permanent payload rejection backs off far longer than a transient
 	// failure, and an authoritative Retry-After hint is honored as-is. The
 	// permanent check comes first — a payload rejection is not a retry-time
-	// hint — and a 401/403 auth failure or a bare 400 that is not classified
-	// permanent stays a transient class, never proof the endpoint is
+	// hint. Which statuses are permanent refusals is the client's
+	// classification (400 and 403 are durable; 401 and the 409/429/5xx
+	// family stay transient); no failure class is proof the endpoint is
 	// unsupported.
 	//
 	// Deadlines are calculated from response receipt (failedAt), not the
