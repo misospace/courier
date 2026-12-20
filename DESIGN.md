@@ -596,6 +596,10 @@ on the run branch; the declaration never substitutes for that check (#169):
   person. The operator records the escalation on `status.escalation`, fenced to
   the coordinator pod that declared it. The record rides the same fenced
   pre-exit write as the terminal result, so a lost handoff cannot lose it.
+  The operator's stamped record is the one that persists — the settlement
+  writes it whole, replacing a fuller pre-exit record — and the settlement
+  write is fenced to the run incarnation the operator observed, so a run
+  replaced under the same name is never terminalized by the old pod's exit.
   An escalation is a lane transfer: it
   is not a failure, it is not a human decision, and it consumes no
   failed-attempt budget on either side of the boundary.

@@ -96,6 +96,11 @@ func (w *recordingPatchWriter) PatchStatus(ctx context.Context, name types.Names
 	return w.inner.PatchStatus(ctx, name, patch)
 }
 
+func (w *recordingPatchWriter) PatchStatusFenced(ctx context.Context, name types.NamespacedName, patch []byte, uid string) error {
+	w.patches = append(w.patches, patch)
+	return w.inner.PatchStatusFenced(ctx, name, patch, uid)
+}
+
 // skillSelectionLane is the fixture lane selecting the given skill names.
 func skillSelectionLane(names ...string) *courier.LaneProfile {
 	lane := &courier.LaneProfile{

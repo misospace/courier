@@ -2406,7 +2406,9 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	// regardless of whether the source lifecycle report below succeeds. The
 	// run's own terminalization must never depend on the source.
 	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || run.Status.NoChangeSettleHeadSHA != before.Status.NoChangeSettleHeadSHA || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Escalation, before.Status.Escalation) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
-		if err := r.patchStatus(ctx, before, run); err != nil {
+		// The settlement write is fenced to the observed run incarnation: a
+		// run replaced while the ending is classified never receives it.
+		if err := r.patchStatusFenced(ctx, before, run); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -3069,6 +3071,18 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 // It includes only changed operator-owned fields, preserving harness-owned
 // fields that the patch omits.
 func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
+	return r.applyStatusPatch(ctx, before, after, false)
+}
+
+// patchStatusFenced is the settlement write: it applies the same status diff
+// only to the run incarnation behind the observed UID, so a run deleted and
+// recreated under the same name between the observation and the write is
+// never terminalized by the old incarnation's ending.
+func (r *CoderRunReconciler) patchStatusFenced(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
+	return r.applyStatusPatch(ctx, before, after, true)
+}
+
+func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after *courierv1alpha1.CoderRun, fenced bool) error {
 	if before == nil || after == nil {
 		return errors.New("coderun controller: status patch requires a run")
 	}
@@ -3296,7 +3310,13 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 		return nil
 	}
 	writer := status.NewOperatorWriter(r.statusWriter())
-	if err := writer.Patch(ctx, client.ObjectKeyFromObject(after), fields); err != nil {
+	var err error
+	if fenced {
+		err = writer.PatchFenced(ctx, client.ObjectKeyFromObject(after), fields, string(after.UID))
+	} else {
+		err = writer.Patch(ctx, client.ObjectKeyFromObject(after), fields)
+	}
+	if err != nil {
 		return err
 	}
 	// Metrics are recorded only after a successful status write, matching the

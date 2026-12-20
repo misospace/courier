@@ -36,6 +36,59 @@ func (f *fakePatcher) PatchStatus(_ context.Context, name types.NamespacedName, 
 	return f.err
 }
 
+func (f *fakePatcher) PatchStatusFenced(_ context.Context, name types.NamespacedName, patch []byte, _ string) error {
+	f.patches = append(f.patches, recordedPatch{
+		name:  name,
+		patch: append([]byte(nil), patch...),
+	})
+	return f.err
+}
+
+// TestKubePatchWriterFencedRejectsAReplacedRun pins the settlement write's
+// identity precondition (#930 review): the fenced write applies only while
+// the run is the incarnation the caller observed. A run replaced under the
+// same name fails the document's uid test and keeps its status; the observed
+// incarnation receives the patch.
+func TestKubePatchWriterFencedRejectsAReplacedRun(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := courierv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	run := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "observed-uid"},
+		Status:     courierv1alpha1.CoderRunStatus{Phase: courierv1alpha1.PhaseRunning},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&courierv1alpha1.CoderRun{}).
+		WithRuntimeObjects(run).Build()
+	writer := KubePatchWriter{Client: c}
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+	patch, err := marshalPatch(name, OperatorPatch{Phase: courierv1alpha1.PhaseNeedsHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writer.PatchStatusFenced(context.Background(), name, patch, "replacement-uid"); err == nil {
+		t.Fatal("PatchStatusFenced applied a patch to a run that is not the observed incarnation")
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseRunning {
+		t.Fatalf("phase = %q, want Running: the rejected patch must not land", stored.Status.Phase)
+	}
+	if err := writer.PatchStatusFenced(context.Background(), name, patch, "observed-uid"); err != nil {
+		t.Fatalf("PatchStatusFenced for the observed incarnation: %v", err)
+	}
+	if err := c.Get(context.Background(), name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman from the fenced patch", stored.Status.Phase)
+	}
+}
+
 func TestStatusWritersOwnDisjointFields(t *testing.T) {
 	patcher := &fakePatcher{}
 	name := types.NamespacedName{Namespace: "default", Name: "run"}

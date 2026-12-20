@@ -527,6 +527,93 @@ func TestOperatorStampedRecordWinsOverThePreExitWrite(t *testing.T) {
 	}
 }
 
+// TestOperatorRecordReplacesAStaleFullBrief pins the whole-record write
+// (#930 review): the control persists the full brief before fitting the
+// handoff to the kubelet budget. When the fit drops the alternatives and
+// shortens the other optional fields, the operator's record is the shorter
+// one — every field of the patch is explicit, so the stored brief is exactly
+// the record the operator stamped and a retry reports the same brief the
+// first attempt reported, never the pre-exit write's fuller one.
+func TestOperatorRecordReplacesAStaleFullBrief(t *testing.T) {
+	preExit := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief: courierv1alpha1.EscalationBrief{
+			DecisionNeeded:         "Which persistence backend should the service use?",
+			AlternativesConsidered: []string{"sqlite", "postgres"},
+			Evidence:               "the service writes through two adapters",
+			WorkCompleted:          "the schema draft is merged",
+		},
+		CoordinatorPodUID: escalationPodUID,
+		At:                metav1.NewTime(time.Date(2026, 10, 26, 11, 59, 0, 0, time.UTC)),
+	}
+	short := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	run, reconciler, _ := escalationFixtureWith(t, short, courierv1alpha1.NativeResultEscalated, preExit)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Escalation == nil {
+		t.Fatal("status.escalation = nil, want the operator's record")
+	}
+	if got := stored.Status.Escalation.Brief.AlternativesConsidered; len(got) != 0 {
+		t.Fatalf("alternatives = %#v, want none: the shorter handoff record replaces the pre-exit write whole", got)
+	}
+	if got := stored.Status.Escalation.Brief.Evidence; got != "" {
+		t.Fatalf("evidence = %q, want empty: the shorter handoff record replaces the pre-exit write whole", got)
+	}
+	if got := stored.Status.Escalation.Brief.WorkCompleted; got != "" {
+		t.Fatalf("workCompleted = %q, want empty: the shorter handoff record replaces the pre-exit write whole", got)
+	}
+	if got := stored.Status.Escalation.Brief.DecisionNeeded; got != short.Brief.DecisionNeeded {
+		t.Fatalf("decisionNeeded = %q, want the operator-stamped record's brief", got)
+	}
+}
+
+// fencedPatchRecorder records fenced status writes and applies them.
+type fencedPatchRecorder struct {
+	fakeStatusWriter
+	fenced map[string][]byte
+}
+
+func (w *fencedPatchRecorder) PatchStatusFenced(ctx context.Context, name types.NamespacedName, patch []byte, uid string) error {
+	if w.fenced == nil {
+		w.fenced = map[string][]byte{}
+	}
+	w.fenced[uid] = append([]byte(nil), patch...)
+	return w.fakeStatusWriter.PatchStatusFenced(ctx, name, patch, uid)
+}
+
+// TestSettlementWriteIsFencedToTheObservedIncarnation pins the write-side
+// fence (#930 review): the settlement write is conditional on the run
+// incarnation the observation belonged to, so a run replaced under the same
+// name while the ending is classified never receives the old pod's terminal
+// state.
+func TestSettlementWriteIsFencedToTheObservedIncarnation(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	run, reconciler, _ := escalationFixtureWith(t, record, courierv1alpha1.NativeResultEscalated, nil)
+	recorder := &fencedPatchRecorder{fakeStatusWriter: fakeStatusWriter{client: reconciler.Client}}
+	reconciler.StatusWriter = recorder
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	patch, ok := recorder.fenced[string(run.UID)]
+	if !ok {
+		t.Fatalf("fenced writes = %#v, want the settlement write fenced to the observed run %q", recorder.fenced, run.UID)
+	}
+	if !strings.Contains(string(patch), "design-review-lane") {
+		t.Fatalf("fenced settlement patch = %s, want the escalation record", patch)
+	}
+}
+
 // TestInvalidEscalationRecordIsDroppedWhole proves the record is trusted
 // whole: an over-bound or malformed escalation never reaches the durable
 // status and never reaches the source, and the run still parks as an
