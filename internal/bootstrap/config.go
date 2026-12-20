@@ -214,13 +214,17 @@ func Parse(data []byte) ([]Profile, error) {
 }
 
 // normalizeEscalation validates the declared escalation target against the
-// same bounds the CRD enforces (#930). The target is trimmed and must name
-// something: a lane that declares an escalation grants it to that target, so
-// an empty target is rejected rather than stored as a lane that escalates
-// nowhere. The bound counts Unicode code points, like the CRD's own
-// MaxLength, so a multibyte target is never rejected for its byte length.
+// same bounds the CRD enforces (#930). The target must name something, and
+// it must be canonical: the target is an opaque identity the source resolves,
+// so a target padded with whitespace is rejected rather than trimmed — the
+// CRD's own pattern rejects the same shape at admission, and trimming a typo
+// here would silently route work to a different destination. The bound
+// counts Unicode code points, like the CRD's own MaxLength, so a multibyte
+// target is never rejected for its byte length.
 func normalizeEscalation(name string, policy *courierv1alpha1.EscalationPolicy) error {
-	policy.Target = strings.TrimSpace(policy.Target)
+	if policy.Target != strings.TrimSpace(policy.Target) {
+		return fmt.Errorf("bootstrap profile %q: escalation.target must not begin or end with whitespace", name)
+	}
 	if policy.Target == "" {
 		return fmt.Errorf("bootstrap profile %q: escalation.target must not be empty", name)
 	}

@@ -867,14 +867,14 @@ func TestParseRejectsNonBooleanSuspended(t *testing.T) {
 
 // TestParseAcceptsEscalationTarget pins the bootstrap half of the #930
 // escalation contract: a lane may name the target its unresolved design
-// questions are routed to, and the name is stored trimmed.
+// questions are routed to, and a canonical name is stored verbatim.
 func TestParseAcceptsEscalationTarget(t *testing.T) {
 	data := []byte(`profiles:
   - name: local
     roles:
       coordinator: claude-sonnet-4-5
     escalation:
-      target: "  design-queue  "
+      target: "design-queue"
 `)
 	profiles, err := Parse(data)
 	if err != nil {
@@ -885,6 +885,24 @@ func TestParseAcceptsEscalationTarget(t *testing.T) {
 	}
 	if profiles[0].Escalation.Target != "design-queue" {
 		t.Fatalf("escalation.target = %q, want %q", profiles[0].Escalation.Target, "design-queue")
+	}
+}
+
+// TestParseRejectsPaddedEscalationTarget pins the canonicality bootstrap and
+// admission enforce alike (#930 review): the target is an opaque identity the
+// source resolves, so a padded target is a configuration error, not a lane
+// whose destination is the trimmed name — bootstrap must never silently
+// change where the work is routed.
+func TestParseRejectsPaddedEscalationTarget(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+    escalation:
+      target: "  design-queue  "
+`)
+	if _, err := Parse(data); err == nil {
+		t.Fatal("Parse accepted a padded escalation target")
 	}
 }
 
