@@ -553,13 +553,21 @@
 {{- $hasEvidenceService := hasKey $evidenceScan "evidence-intake-service.seen" }}
 {{- if or (not $hasEvidenceKeySecret) (not $hasEvidenceBind) (not $hasEvidenceService) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasEvidenceKeySecret }}{{- $args = append $args (printf "--evidence-intake-key-secret=%s" $evidence.keySecret) }}{{- end }}
-{{- /* The evidence Service targetPort follows evidence.port: a raw bind on another port is unroutable. */}}
+{{- /* The evidence Service targetPort follows evidence.port on the Pod IP: a raw bind on another port, or on a loopback address, is unroutable. */}}
 {{- if $hasEvidenceBind }}
 {{- $effectiveEvidenceBind := default "" (get $evidenceScan "evidence-intake-bind") }}
 {{- $evidenceBindPort := "" }}
-{{- if contains ":" $effectiveEvidenceBind }}{{- $evidenceBindPort = last (splitList ":" $effectiveEvidenceBind) }}{{- end }}
+{{- $evidenceBindHost := "" }}
+{{- if contains ":" $effectiveEvidenceBind }}
+{{- $evidenceBindParts := splitList ":" $effectiveEvidenceBind }}
+{{- $evidenceBindPort = last $evidenceBindParts }}
+{{- $evidenceBindHost = join ":" (initial $evidenceBindParts) }}
+{{- end }}
 {{- if ne $evidenceBindPort (toString (int $evidence.port)) }}
 {{- fail (printf "controllers.main.containers.main.args carry a raw --evidence-intake-bind %q that contradicts evidence.port %d: the evidence Service routes to :%d, so the manager listens on a port the evidence Service never routes to" $effectiveEvidenceBind (int $evidence.port) (int $evidence.port)) }}
+{{- end }}
+{{- if or (hasPrefix "127." $evidenceBindHost) (eq (lower $evidenceBindHost) "::1") (eq (lower $evidenceBindHost) "[::1]") (eq (lower $evidenceBindHost) "localhost") }}
+{{- fail (printf "controllers.main.containers.main.args carry a raw --evidence-intake-bind %q that listens on the loopback address only: the evidence Service reaches the Pod IP on evidence.port %d, so evidence intake through the Service fails; bind :%d or 0.0.0.0:%d instead" $effectiveEvidenceBind (int $evidence.port) (int $evidence.port) (int $evidence.port)) }}
 {{- end }}
 {{- end }}
 {{- if not $hasEvidenceBind }}{{- $args = append $args (printf "--evidence-intake-bind=:%d" (int $evidence.port)) }}{{- end }}
@@ -577,13 +585,21 @@
 {{- $hasReadKeySecret := hasKey $contributeScan "contribute-read-key-secret.seen" }}
 {{- if or (not $hasAdmissionKeySecret) (not $hasAdmissionBind) (and $contributeAPI.readKeySecret (not $hasReadKeySecret)) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasAdmissionKeySecret }}{{- $args = append $args (printf "--contribute-admission-key-secret=%s" $contributeAPI.keySecret) }}{{- end }}
-{{- /* The contribute-api Service targetPort follows contributeAPI.port: a raw bind on another port is unroutable. */}}
+{{- /* The contribute-api Service targetPort follows contributeAPI.port on the Pod IP: a raw bind on another port, or on a loopback address, is unroutable. */}}
 {{- if $hasAdmissionBind }}
 {{- $effectiveContributeBind := default "" (get $contributeScan "contribute-admission-bind") }}
 {{- $contributeBindPort := "" }}
-{{- if contains ":" $effectiveContributeBind }}{{- $contributeBindPort = last (splitList ":" $effectiveContributeBind) }}{{- end }}
+{{- $contributeBindHost := "" }}
+{{- if contains ":" $effectiveContributeBind }}
+{{- $contributeBindParts := splitList ":" $effectiveContributeBind }}
+{{- $contributeBindPort = last $contributeBindParts }}
+{{- $contributeBindHost = join ":" (initial $contributeBindParts) }}
+{{- end }}
 {{- if ne $contributeBindPort (toString (int $contributeAPI.port)) }}
 {{- fail (printf "controllers.main.containers.main.args carry a raw --contribute-admission-bind %q that contradicts contributeAPI.port %d: the contribute-api Service routes to :%d, so the manager listens on a port the contribute-api Service never routes to" $effectiveContributeBind (int $contributeAPI.port) (int $contributeAPI.port)) }}
+{{- end }}
+{{- if or (hasPrefix "127." $contributeBindHost) (eq (lower $contributeBindHost) "::1") (eq (lower $contributeBindHost) "[::1]") (eq (lower $contributeBindHost) "localhost") }}
+{{- fail (printf "controllers.main.containers.main.args carry a raw --contribute-admission-bind %q that listens on the loopback address only: the contribute-api Service reaches the Pod IP on contributeAPI.port %d, so contribution admission through the Service fails; bind :%d or 0.0.0.0:%d instead" $effectiveContributeBind (int $contributeAPI.port) (int $contributeAPI.port) (int $contributeAPI.port)) }}
 {{- end }}
 {{- end }}
 {{- if not $hasAdmissionBind }}{{- $args = append $args (printf "--contribute-admission-bind=:%d" (int $contributeAPI.port)) }}{{- end }}
@@ -600,13 +616,21 @@
 {{- $hasReadAPIBind := hasKey $readAPIScan "readapi-bind.seen" }}
 {{- if or (not $hasReadAPITokenSecret) (not $hasReadAPIBind) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasReadAPITokenSecret }}{{- $args = append $args (printf "--readapi-token-secret=%s" $readAPI.keySecret) }}{{- end }}
-{{- /* The read-api Service targetPort follows readAPI.port: a raw bind on another port is unroutable. */}}
+{{- /* The read-api Service targetPort follows readAPI.port on the Pod IP: a raw bind on another port, or on a loopback address, is unroutable. */}}
 {{- if $hasReadAPIBind }}
 {{- $effectiveReadAPIBind := default "" (get $readAPIScan "readapi-bind") }}
 {{- $readAPIBindPort := "" }}
-{{- if contains ":" $effectiveReadAPIBind }}{{- $readAPIBindPort = last (splitList ":" $effectiveReadAPIBind) }}{{- end }}
+{{- $readAPIBindHost := "" }}
+{{- if contains ":" $effectiveReadAPIBind }}
+{{- $readAPIBindParts := splitList ":" $effectiveReadAPIBind }}
+{{- $readAPIBindPort = last $readAPIBindParts }}
+{{- $readAPIBindHost = join ":" (initial $readAPIBindParts) }}
+{{- end }}
 {{- if ne $readAPIBindPort (toString (int $readAPI.port)) }}
 {{- fail (printf "controllers.main.containers.main.args carry a raw --readapi-bind %q that contradicts readAPI.port %d: the read-api Service routes to :%d, so the manager listens on a port the read-api Service never routes to" $effectiveReadAPIBind (int $readAPI.port) (int $readAPI.port)) }}
+{{- end }}
+{{- if or (hasPrefix "127." $readAPIBindHost) (eq (lower $readAPIBindHost) "::1") (eq (lower $readAPIBindHost) "[::1]") (eq (lower $readAPIBindHost) "localhost") }}
+{{- fail (printf "controllers.main.containers.main.args carry a raw --readapi-bind %q that listens on the loopback address only: the read-api Service reaches the Pod IP on readAPI.port %d, so read API queries through the Service fail; bind :%d or 0.0.0.0:%d instead" $effectiveReadAPIBind (int $readAPI.port) (int $readAPI.port) (int $readAPI.port)) }}
 {{- end }}
 {{- end }}
 {{- if not $hasReadAPIBind }}{{- $args = append $args (printf "--readapi-bind=:%d" (int $readAPI.port)) }}{{- end }}
@@ -622,13 +646,21 @@
 {{- $hasOperatorAPIBind := hasKey $operatorAPIScan "operator-api-bind.seen" }}
 {{- if or (not $hasOperatorAPITokenSecret) (not $hasOperatorAPIBind) }}{{- $pendingListenerArg = true }}{{- end }}
 {{- if not $hasOperatorAPITokenSecret }}{{- $args = append $args (printf "--operator-api-token-secret=%s" $operatorAPI.keySecret) }}{{- end }}
-{{- /* The operator-api Service targetPort follows operatorAPI.port: a raw bind on another port is unroutable. */}}
+{{- /* The operator-api Service targetPort follows operatorAPI.port on the Pod IP: a raw bind on another port, or on a loopback address, is unroutable. */}}
 {{- if $hasOperatorAPIBind }}
 {{- $effectiveOperatorAPIBind := default "" (get $operatorAPIScan "operator-api-bind") }}
 {{- $operatorAPIBindPort := "" }}
-{{- if contains ":" $effectiveOperatorAPIBind }}{{- $operatorAPIBindPort = last (splitList ":" $effectiveOperatorAPIBind) }}{{- end }}
+{{- $operatorAPIBindHost := "" }}
+{{- if contains ":" $effectiveOperatorAPIBind }}
+{{- $operatorAPIBindParts := splitList ":" $effectiveOperatorAPIBind }}
+{{- $operatorAPIBindPort = last $operatorAPIBindParts }}
+{{- $operatorAPIBindHost = join ":" (initial $operatorAPIBindParts) }}
+{{- end }}
 {{- if ne $operatorAPIBindPort (toString (int $operatorAPI.port)) }}
 {{- fail (printf "controllers.main.containers.main.args carry a raw --operator-api-bind %q that contradicts operatorAPI.port %d: the operator-api Service routes to :%d, so the manager listens on a port the operator-api Service never routes to" $effectiveOperatorAPIBind (int $operatorAPI.port) (int $operatorAPI.port)) }}
+{{- end }}
+{{- if or (hasPrefix "127." $operatorAPIBindHost) (eq (lower $operatorAPIBindHost) "::1") (eq (lower $operatorAPIBindHost) "[::1]") (eq (lower $operatorAPIBindHost) "localhost") }}
+{{- fail (printf "controllers.main.containers.main.args carry a raw --operator-api-bind %q that listens on the loopback address only: the operator-api Service reaches the Pod IP on operatorAPI.port %d, so operator API calls through the Service fail; bind :%d or 0.0.0.0:%d instead" $effectiveOperatorAPIBind (int $operatorAPI.port) (int $operatorAPI.port) (int $operatorAPI.port)) }}
 {{- end }}
 {{- end }}
 {{- if not $hasOperatorAPIBind }}{{- $args = append $args (printf "--operator-api-bind=:%d" (int $operatorAPI.port)) }}{{- end }}

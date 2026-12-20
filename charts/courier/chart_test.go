@@ -908,11 +908,13 @@ func TestChartManagerRawArgParseBoundary(t *testing.T) {
 }
 
 // TestChartManagerListenerBindArgPortGuard closes #1129: each manager listener
-// family's Service targetPort follows the family's values port, while a raw
-// bind arg moves only the manager's listen address. An effective raw bind
-// naming any other port fails the render naming both values instead of shipping
-// a manager that listens where its Service never routes; a matching bind
-// renders with the Service following the values port.
+// family's Service targetPort follows the family's values port on the Pod IP,
+// while a raw bind arg moves only the manager's listen address. An effective
+// raw bind naming any other port fails the render naming both values, and a
+// loopback host fails even on a matching port, instead of shipping a manager
+// that listens where its Service never routes; a matching bind — bare, on a
+// non-loopback host, or under a port override — renders with the Service
+// following the values port.
 func TestChartManagerListenerBindArgPortGuard(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -970,6 +972,18 @@ func TestChartManagerListenerBindArgPortGuard(t *testing.T) {
 			}
 		}
 
+		// A loopback host is unreachable from the Pod IP the family's
+		// Service targets, so a loopback bind fails even when its port
+		// matches the values port.
+		for _, loopback := range []string{"127.0.0.1", "127.5.5.5", "[::1]", "localhost", "LOCALHOST"} {
+			bind := fmt.Sprintf("%s:%d", loopback, fam.valuesPort)
+			out, err := runHelmOutput(t, chartDir, append(append([]string{"template", "courier", "."}, fam.enableArgs...),
+				"--set-string", "controllers.main.containers.main.args[0]=--"+fam.bindFlag+"="+bind)...)
+			if err == nil || !strings.Contains(out, "loopback") || !strings.Contains(out, bind) {
+				t.Fatalf("%s loopback bind %s render error = %v, want the loopback-bind guard:\n%s", fam.name, bind, err, out)
+			}
+		}
+
 		// A matching bind renders with exactly the raw arg and the family
 		// Service routing to the values port.
 		matching := append(append([]string{"template", "courier", "."}, fam.enableArgs...),
@@ -1003,18 +1017,21 @@ func TestChartManagerListenerBindArgPortGuard(t *testing.T) {
 		t.Fatalf("last-wins diverging bind render error = %v, want the bind-port guard:\n%s", err, lastDiverges)
 	}
 
-	// A matching host-prefixed bind renders, the derived flag stays
-	// suppressed, and the Service follows evidence.port.
-	hostMatch := runHelm(t, chartDir, append(append([]string{"template", "courier", "."},
-		"--set", "evidence.enabled=true", "--set", "evidence.keySecret=evidence-key"),
-		"--set-string", "controllers.main.containers.main.args[0]=--evidence-intake-bind=127.0.0.1:8082",
-	)...)
-	if !strings.Contains(hostMatch, "--evidence-intake-bind=127.0.0.1:8082") || strings.Contains(hostMatch, "--evidence-intake-bind=:8082") {
-		t.Fatalf("matching host-prefixed bind did not suppress the derived flag:\n%s", hostMatch)
-	}
-	hostService := chartDoc(t, hostMatch, "Service", "courier-evidence")
-	if !strings.Contains(hostService, "targetPort: 8082") {
-		t.Fatalf("matching host-prefixed bind render lost the Service targetPort:\n%s", hostService)
+	// A matching non-loopback host-prefixed bind renders, the derived flag
+	// stays suppressed, and the Service follows evidence.port: the guard
+	// refuses loopback hosts, not every host-prefixed form.
+	for _, matchingHost := range []string{"0.0.0.0:8082", "10.244.1.7:8082", "[::]:8082"} {
+		hostMatch := runHelm(t, chartDir, append(append([]string{"template", "courier", "."},
+			"--set", "evidence.enabled=true", "--set", "evidence.keySecret=evidence-key"),
+			"--set-string", "controllers.main.containers.main.args[0]=--evidence-intake-bind="+matchingHost,
+		)...)
+		if !strings.Contains(hostMatch, "--evidence-intake-bind="+matchingHost) || strings.Contains(hostMatch, "--evidence-intake-bind=:8082") {
+			t.Fatalf("matching host-prefixed bind %s did not suppress the derived flag:\n%s", matchingHost, hostMatch)
+		}
+		hostService := chartDoc(t, hostMatch, "Service", "courier-evidence")
+		if !strings.Contains(hostService, "targetPort: 8082") {
+			t.Fatalf("matching host-prefixed bind %s render lost the Service targetPort:\n%s", matchingHost, hostService)
+		}
 	}
 
 	// A value with no colon fails closed: the guard compares the port portion,
