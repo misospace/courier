@@ -725,27 +725,33 @@ func TestChartTwoTokenServiceArgsWinOverValues(t *testing.T) {
 	configureChartRepository(t)
 	runHelm(t, chartDir, "dependency", "build")
 
+	// The bind-port guard (#1129) refuses a raw bind that diverges from the
+	// family's values port, so the values port is pinned to the raw arg's
+	// port the way #1128 aligned the console pins: the test still proves the
+	// two-token arg wins, now on a matching render.
 	evidence := runHelm(t, chartDir, "template", "courier", ".",
 		"--set", "evidence.enabled=true",
 		"--set", "evidence.keySecret=evidence-key",
+		"--set", "evidence.port=9091",
 		"--set-string", "controllers.main.containers.main.args={--evidence-intake-bind,:9091}",
 	)
 	if count := strings.Count(evidence, "--evidence-intake-bind"); count != 1 {
 		t.Fatalf("two-token --evidence-intake-bind produced %d flags, want exactly 1:\n%s", count, evidence)
 	}
-	if strings.Contains(evidence, "--evidence-intake-bind=:8082") {
+	if strings.Contains(evidence, "--evidence-intake-bind=:9091") {
 		t.Fatal("the values-derived --evidence-intake-bind rode behind the user's explicit two-token arg")
 	}
 
 	operatorAPI := runHelm(t, chartDir, "template", "courier", ".",
 		"--set", "operatorAPI.enabled=true",
 		"--set", "operatorAPI.keySecret=action-token",
+		"--set", "operatorAPI.port=9095",
 		"--set-string", "controllers.main.containers.main.args={--operator-api-bind,:9095}",
 	)
 	if count := strings.Count(operatorAPI, "--operator-api-bind"); count != 1 {
 		t.Fatalf("two-token --operator-api-bind produced %d flags, want exactly 1:\n%s", count, operatorAPI)
 	}
-	if strings.Contains(operatorAPI, "--operator-api-bind=:8085") {
+	if strings.Contains(operatorAPI, "--operator-api-bind=:9095") {
 		t.Fatal("the values-derived --operator-api-bind rode behind the user's explicit two-token arg")
 	}
 }
@@ -887,10 +893,13 @@ func TestChartManagerRawArgParseBoundary(t *testing.T) {
 
 	// A split value is not a boundary: --evidence-intake-bind consumes :9091
 	// whatever it looks like, the manager parses the whole list, and the
-	// values-derived flags appended after it land in the parsed region.
+	// values-derived flags appended after it land in the parsed region. The
+	// values port is pinned to the raw bind's port so the #1129 bind-port
+	// guard accepts the render this boundary test is about.
 	rendered := runHelm(t, chartDir, "template", "courier", ".",
 		"--set", "evidence.enabled=true",
 		"--set", "evidence.keySecret=evidence-key",
+		"--set", "evidence.port=9091",
 		"--set-string", "controllers.main.containers.main.args={--evidence-intake-bind,:9091}",
 	)
 	args := managerContainerArgs(t, rendered)
@@ -910,6 +919,160 @@ func TestChartManagerRawArgParseBoundary(t *testing.T) {
 	}
 	if got := resolved["evidence-intake-service"]; got != "http://courier-evidence.default.svc" {
 		t.Fatalf("parsed --evidence-intake-service = %q, want the values-derived %q:\n%v", got, "http://courier-evidence.default.svc", args)
+	}
+}
+
+// TestChartManagerListenerBindArgPortGuard closes #1129: each manager listener
+// family's Service targetPort follows the family's values port on the Pod IP,
+// while a raw bind arg moves only the manager's listen address. An effective
+// raw bind naming any other port fails the render naming both values, and a
+// loopback host fails even on a matching port, instead of shipping a manager
+// that listens where its Service never routes; a matching bind — bare, on a
+// non-loopback host, or under a port override — renders with the Service
+// following the values port.
+func TestChartManagerListenerBindArgPortGuard(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	families := []struct {
+		name        string
+		enableArgs  []string
+		bindFlag    string
+		valuesPort  int
+		serviceName string
+		errPortText string
+	}{
+		{
+			"evidence",
+			[]string{"--set", "evidence.enabled=true", "--set", "evidence.keySecret=evidence-key"},
+			"evidence-intake-bind", 8082, "courier-evidence", "contradicts evidence.port 8082",
+		},
+		{
+			"contributeAPI",
+			[]string{"--set", "contributeAPI.enabled=true", "--set", "contributeAPI.keySecret=admission-key"},
+			"contribute-admission-bind", 8083, "courier-contribute-api", "contradicts contributeAPI.port 8083",
+		},
+		{
+			"readAPI",
+			[]string{"--set", "readAPI.enabled=true", "--set", "readAPI.keySecret=read-key"},
+			"readapi-bind", 8084, "courier-read-api", "contradicts readAPI.port 8084",
+		},
+		{
+			"operatorAPI",
+			[]string{"--set", "operatorAPI.enabled=true", "--set", "operatorAPI.keySecret=action-token"},
+			"operator-api-bind", 8085, "courier-operator-api", "contradicts operatorAPI.port 8085",
+		},
+	}
+
+	for _, fam := range families {
+		// Every raw bind spelling that diverges from the family's values port
+		// fails the render naming both values: the double-dash inline, the
+		// single-dash, and the two-token forms.
+		for _, diverging := range []struct {
+			name string
+			args []string
+		}{
+			{"double-dash inline", []string{"--set-string", "controllers.main.containers.main.args[0]=--" + fam.bindFlag + "=:9999"}},
+			{"single-dash", []string{"--set-string", "controllers.main.containers.main.args[0]=-" + fam.bindFlag + "=:9999"}},
+			{"two-token", []string{"--set-string", "controllers.main.containers.main.args[0]=--" + fam.bindFlag, "--set-string", "controllers.main.containers.main.args[1]=:9999"}},
+		} {
+			out, err := runHelmOutput(t, chartDir, append(append([]string{"template", "courier", "."}, fam.enableArgs...), diverging.args...)...)
+			if err == nil || !strings.Contains(out, `":9999"`) || !strings.Contains(out, fam.errPortText) {
+				t.Fatalf("%s %s diverging bind render error = %v, want the bind-port guard naming both values:\n%s", fam.name, diverging.name, err, out)
+			}
+		}
+
+		// A loopback host is unreachable from the Pod IP the family's
+		// Service targets, so a loopback bind fails even when its port
+		// matches the values port.
+		for _, loopback := range []string{"127.0.0.1", "127.5.5.5", "[::1]", "localhost", "LOCALHOST"} {
+			bind := fmt.Sprintf("%s:%d", loopback, fam.valuesPort)
+			out, err := runHelmOutput(t, chartDir, append(append([]string{"template", "courier", "."}, fam.enableArgs...),
+				"--set-string", "controllers.main.containers.main.args[0]=--"+fam.bindFlag+"="+bind)...)
+			if err == nil || !strings.Contains(out, "loopback") || !strings.Contains(out, bind) {
+				t.Fatalf("%s loopback bind %s render error = %v, want the loopback-bind guard:\n%s", fam.name, bind, err, out)
+			}
+		}
+
+		// A matching bind renders with exactly the raw arg and the family
+		// Service routing to the values port.
+		matching := append(append([]string{"template", "courier", "."}, fam.enableArgs...),
+			"--set-string", "controllers.main.containers.main.args[0]=--"+fam.bindFlag+"="+fmt.Sprintf(":%d", fam.valuesPort))
+		out := runHelm(t, chartDir, matching...)
+		if n := strings.Count(out, "--"+fam.bindFlag); n != 1 {
+			t.Fatalf("%s matching bind rendered %d bind flags, want exactly the raw arg:\n%s", fam.name, n, out)
+		}
+		service := chartDoc(t, out, "Service", fam.serviceName)
+		if !strings.Contains(service, "targetPort: "+fmt.Sprintf("%d", fam.valuesPort)) {
+			t.Fatalf("%s matching bind render lost the Service targetPort:\n%s", fam.name, service)
+		}
+	}
+
+	// The guard follows the effective bind: last occurrence wins, so a
+	// matching arg behind a diverging one renders and the reverse fails.
+	lastWins := runHelm(t, chartDir, append(append([]string{"template", "courier", "."},
+		"--set", "evidence.enabled=true", "--set", "evidence.keySecret=evidence-key"),
+		"--set-string", "controllers.main.containers.main.args[0]=--evidence-intake-bind=:9999",
+		"--set-string", "controllers.main.containers.main.args[1]=--evidence-intake-bind=:8082",
+	)...)
+	if n := strings.Count(lastWins, "--evidence-intake-bind"); n != 2 {
+		t.Fatalf("last-wins matching bind rendered %d evidence-intake-bind flags, want the 2 raw args and no derived flag:\n%s", n, lastWins)
+	}
+	lastDiverges, err := runHelmOutput(t, chartDir, append(append([]string{"template", "courier", "."},
+		"--set", "evidence.enabled=true", "--set", "evidence.keySecret=evidence-key"),
+		"--set-string", "controllers.main.containers.main.args[0]=--evidence-intake-bind=:8082",
+		"--set-string", "controllers.main.containers.main.args[1]=--evidence-intake-bind=:9999",
+	)...)
+	if err == nil || !strings.Contains(lastDiverges, ":9999") || !strings.Contains(lastDiverges, "contradicts evidence.port 8082") {
+		t.Fatalf("last-wins diverging bind render error = %v, want the bind-port guard:\n%s", err, lastDiverges)
+	}
+
+	// A matching non-loopback host-prefixed bind renders, the derived flag
+	// stays suppressed, and the Service follows evidence.port: the guard
+	// refuses loopback hosts, not every host-prefixed form.
+	for _, matchingHost := range []string{"0.0.0.0:8082", "10.244.1.7:8082", "[::]:8082"} {
+		hostMatch := runHelm(t, chartDir, append(append([]string{"template", "courier", "."},
+			"--set", "evidence.enabled=true", "--set", "evidence.keySecret=evidence-key"),
+			"--set-string", "controllers.main.containers.main.args[0]=--evidence-intake-bind="+matchingHost,
+		)...)
+		if !strings.Contains(hostMatch, "--evidence-intake-bind="+matchingHost) || strings.Contains(hostMatch, "--evidence-intake-bind=:8082") {
+			t.Fatalf("matching host-prefixed bind %s did not suppress the derived flag:\n%s", matchingHost, hostMatch)
+		}
+		hostService := chartDoc(t, hostMatch, "Service", "courier-evidence")
+		if !strings.Contains(hostService, "targetPort: 8082") {
+			t.Fatalf("matching host-prefixed bind %s render lost the Service targetPort:\n%s", matchingHost, hostService)
+		}
+	}
+
+	// A value with no colon fails closed: the guard compares the port portion,
+	// so a bare value never matches the values port.
+	noColon, err := runHelmOutput(t, chartDir, append(append([]string{"template", "courier", "."},
+		"--set", "evidence.enabled=true", "--set", "evidence.keySecret=evidence-key"),
+		"--set-string", "controllers.main.containers.main.args[0]=--evidence-intake-bind=9999",
+	)...)
+	if err == nil || !strings.Contains(noColon, `"9999"`) || !strings.Contains(noColon, "contradicts evidence.port 8082") {
+		t.Fatalf("no-colon bind render error = %v, want the bind-port guard naming both values:\n%s", err, noColon)
+	}
+
+	// A matching bind under an evidence.port override renders with the Service
+	// following the override, and no derived flag duplicates the raw arg.
+	override := runHelm(t, chartDir, append(append([]string{"template", "courier", "."},
+		"--set", "evidence.enabled=true", "--set", "evidence.keySecret=evidence-key",
+		"--set", "evidence.port=9999"),
+		"--set-string", "controllers.main.containers.main.args[0]=--evidence-intake-bind=:9999",
+	)...)
+	overrideDeployment := findDocument(t, override, "kind: Deployment", "name: courier")
+	if n := strings.Count(overrideDeployment, "--evidence-intake-bind=:9999"); n != 1 {
+		t.Fatalf("matching override bind rendered %d --evidence-intake-bind=:9999 mentions, want exactly the raw arg:\n%s", n, override)
+	}
+	overrideService := chartDoc(t, override, "Service", "courier-evidence")
+	if !strings.Contains(overrideService, "targetPort: 9999") {
+		t.Fatalf("matching override bind did not keep the Service on evidence.port:\n%s", overrideService)
 	}
 }
 
