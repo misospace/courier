@@ -201,6 +201,62 @@ func TestHTTPClientReportEscalatedWithoutGrantKeepsTheHumanDecisionOutcome(t *te
 	}
 }
 
+// TestHTTPClientReportEscalatedWithoutGrantParksTheIssueStatus pins the
+// status half of the no-grant fallback (#930 review): an escalated ending on
+// a peer that granted nothing was previously left in-progress (the
+// lane-transfer transition) while sending only a blocked report. It now
+// sends the blocked issue-status update an ordinary NeedsHuman ending sends,
+// so the source item is parked the same way regardless of the peer.
+func TestHTTPClientReportEscalatedWithoutGrantParksTheIssueStatus(t *testing.T) {
+	var statusBodies []map[string]any
+	var outcomes []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/issues/state":
+			_ = json.NewEncoder(w).Encode(issueState{IssueID: "issue-1"})
+		case "/api/issues/status":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			statusBodies = append(statusBodies, body)
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/agents/worker/tasks/report":
+			var request map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Fatal(err)
+			}
+			if outcome, ok := request["outcome"].(string); ok {
+				outcomes = append(outcomes, outcome)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}})
+	if err := client.Report(context.Background(), id, source.Lifecycle{
+		State:      source.StateInProgress,
+		Result:     source.ResultEscalated,
+		Error:      "which backend should the service use?",
+		Escalation: &source.EscalationReport{Target: "design-review-lane", DecisionNeeded: "which backend should the service use?"},
+	}); err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if len(statusBodies) != 1 || statusBodies[0]["status"] != "blocked" || statusBodies[0]["blockedReason"] == nil {
+		t.Fatalf("status updates = %#v, want the blocked issue-status update an ordinary human park sends", statusBodies)
+	}
+	if len(outcomes) != 1 || outcomes[0] != "blocked" {
+		t.Fatalf("outcomes = %#v, want the prior human-decision blocked report", outcomes)
+	}
+}
+
 // TestHTTPClientReportEscalatedGrantedButRejectedIsUnsupportedClassified keeps
 // the rejection classification for a peer that granted the capability but
 // still refused the outcome: the skew surfaces as ErrUnsupportedOutcome and
