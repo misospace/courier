@@ -304,3 +304,51 @@ func TestDiscoverDeclaresEscalationOutcomeCapabilityAndThreadsTheGrant(t *testin
 		})
 	}
 }
+
+// TestWorkIdentityIgnoresTheEscalationGrant pins the dedupe invariant (#930
+// review): the intake grant is per-poll and can change on a Dispatch rollout
+// or rollback, but the work item is the same task. WorkIdentity must return
+// the same dedupe key whether or not the offer carried the grant, or a
+// reoffer would compute a different run name and create a second run.
+func TestWorkIdentityIgnoresTheEscalationGrant(t *testing.T) {
+	cases := []struct {
+		name string
+		task Task
+	}{
+		{
+			name: "implement",
+			task: Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}},
+		},
+		{
+			name: "linked pull request followup",
+			task: Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42}},
+		},
+		{
+			name: "queue-backed followup",
+			task: Task{
+				Type:        "followup-pr",
+				PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
+				PRFixItem:   &PRFixItem{ID: "queue-item", Generation: 3, HandoutToken: "fence-token"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			without := tc.task
+			with := tc.task
+			with.escalationOutcomeGranted = true
+			plainID, grantedID := EncodeWorkID(without), EncodeWorkID(with)
+			if plainID == grantedID {
+				t.Fatal("fixture did not embed the grant in the work ID")
+			}
+			if got, want := WorkIdentity(grantedID), WorkIdentity(plainID); got != want {
+				t.Fatalf("WorkIdentity(granted) = %q, want the ungranted identity %q", got, want)
+			}
+			if tc.task.Type == "implement" || tc.task.PRFixItem == nil {
+				if got, want := WorkIdentity(grantedID), plainID; got != want {
+					t.Fatalf("WorkIdentity(granted) = %q, want the canonical ungranted ID %q", got, want)
+				}
+			}
+		})
+	}
+}

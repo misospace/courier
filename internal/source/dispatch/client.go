@@ -1986,10 +1986,22 @@ func (c *HTTPClient) resolveIssue(ctx context.Context, id string) (workDescripto
 // attached to the offer; everything else keeps its opaque ID.
 func WorkIdentity(id string) string {
 	d, err := decodeWorkID(id)
-	if err != nil || d.Type != "followup-pr" || d.PRFixID == "" {
+	if err != nil {
 		return id
 	}
-	return prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation)
+	if d.Type == "followup-pr" && d.PRFixID != "" {
+		return prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation)
+	}
+	if d.EscalationOutcome {
+		// The intake grant is per-poll and can change on a Dispatch rollout
+		// or rollback; it is not part of what the work item is. Normalize it
+		// out so a reoffer of the same task keeps the same dedupe identity
+		// and run name (#930 review).
+		d.EscalationOutcome = false
+		payload, _ := json.Marshal(d)
+		return base64.RawURLEncoding.EncodeToString(payload)
+	}
+	return id
 }
 
 // prFixWorkIdentity spells the dedupe identity of one queue-backed attempt

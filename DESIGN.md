@@ -4910,13 +4910,18 @@ the brief, and transfers the claimant to the escalation identity it configures
 for that target. Courier's contract ends at the declared outcome: any other
 source applies its own policy to the same result.
 
-Courier emits the signal forward-compatibly. A Dispatch that does not know the
-outcome rejects the report, and the controller holds it as a pending report on
-the unsupported-outcome path. Automatic retries stop until an operator retry
-annotation re-publishes it once Dispatch accepts the signal. The run itself is
-never failed by that rejection: it keeps its terminal phase, its diagnostic,
-and its durable escalation record, and the work item never burns attempt
-budget it did not spend.
+Courier emits the signal forward-compatibly. The adapter declares the
+`escalation-outcome` capability on every next-task poll and sends the escalated
+outcome only when the intake acknowledgment grants it. A Dispatch that does not
+grant the capability receives the legacy blocked report and PR-fix queue mark —
+the prior human-decision settlement — so the work is never left pending and no
+operator action is needed. Only a peer that granted the capability and still
+rejected the outcome is treated as version skew: the controller holds the
+report as pending on the unsupported-outcome path, automatic retries stop
+until an operator retry annotation re-publishes it once Dispatch accepts the
+signal, and the run itself is never failed by that rejection: it keeps its
+terminal phase, its diagnostic, and its durable escalation record, and the
+work item never burns attempt budget it did not spend.
 
 ### Execution observations
 
