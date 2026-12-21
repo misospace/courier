@@ -874,7 +874,7 @@ helm_setup_versions() {
       match($0, /^[[:space:]]*/)
       last_item_indent = RLENGTH
     }
-    /uses:[[:space:]]*azure\/setup-helm@/ {
+    /uses:[[:space:]]*["\047]?azure\/setup-helm@/ {
       # emit the prior step first, or an adjacent setup-helm step is dropped
       flush()
       match($0, /^[[:space:]]*/)
@@ -1047,9 +1047,10 @@ else
 fi
 
 # The bake_tool go install version must stay ${HELM_VERSION}; a literal
-# release there would bake a different Helm than the ARG the gate pins.
+# release there would bake a different Helm than the ARG the gate pins. The
+# anchor carries no module path, so it survives a coordinated major upgrade.
 case_n=$((case_n + 1))
-sed 's/^\([[:space:]]*bake_tool helm helm\.sh\/helm\/v4\/cmd\/helm helm\.sh\/helm\/v4 \)"${HELM_VERSION}"/\1"v4.2.0"/' \
+sed 's/^\([[:space:]]*bake_tool helm [^ ]* [^ ]* \)"${HELM_VERSION}"/\1"v0.0.1"/' \
   "$dockerfile" > "$work/dockerfile-helm-bakever"
 if cmp -s "$dockerfile" "$work/dockerfile-helm-bakever"; then
   report FAIL "helm pin fail-closed: the bake_tool Helm version argument overridden" "the mutation did not change the bake_tool version argument"
@@ -1124,6 +1125,41 @@ if cmp -s "$workflow" "$work/ci-helm-adjacent.yaml"; then
 else
   helm_reject_case "an adjacent unpinned setup-helm step" "$dockerfile" "$helm_config" "$helm_lock" \
     "$work/ci-helm-adjacent.yaml" "$release_workflow"
+fi
+
+# A quoted action value is a setup-helm step like any other; the parser
+# used to match unquoted values only, letting a quoted drifted or unpinned
+# step pass while the job ran it.
+case_n=$((case_n + 1))
+awk '
+  !inserted && /uses:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    print "      - uses: \"azure/setup-helm@v5.1.0\""
+    print "        with:"
+    print "          version: v4.2.0"
+    inserted = 1
+  }
+  { print }
+' "$workflow" > "$work/ci-helm-quoted-drift.yaml"
+if cmp -s "$workflow" "$work/ci-helm-quoted-drift.yaml"; then
+  report FAIL "helm pin fail-closed: a quoted setup-helm step pins a different version" "the mutation did not add the quoted step"
+else
+  helm_reject_case "a quoted setup-helm step pins a different version" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-quoted-drift.yaml" "$release_workflow"
+fi
+
+case_n=$((case_n + 1))
+awk '
+  !inserted && /uses:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    print "      - uses: \"azure/setup-helm@v5.1.0\""
+    inserted = 1
+  }
+  { print }
+' "$workflow" > "$work/ci-helm-quoted-unpinned.yaml"
+if cmp -s "$workflow" "$work/ci-helm-quoted-unpinned.yaml"; then
+  report FAIL "helm pin fail-closed: a quoted setup-helm step carries no version input" "the mutation did not add the quoted step"
+else
+  helm_reject_case "a quoted setup-helm step carries no version input" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-quoted-unpinned.yaml" "$release_workflow"
 fi
 
 release_pin="$(helm_setup_versions "$release_workflow" | sed -n '1p')"
