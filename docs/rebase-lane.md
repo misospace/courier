@@ -66,12 +66,14 @@ binary takes an explicit branch before workspace preparation:
      verdict is only sound for one fork point and a merge that cannot settle a
      divergence on its own, so two shapes refuse instead of guessing: a history
      with several best merge bases (the same merge answers differently under
-     each), and any configured merge driver (git's standing permission to keep
-     one side of a divergent path and report success, which would hand back the
-     rebased tree as proof of a change the driver discarded). The driver check
-     overrides every configured driver with a failing command, so a divergent
-     driver path conflicts; git never consults a driver for identical or
-     one-sided changes, so those still merge. A flattened base-sync
+     each), and any merge driver that can settle a divergence on its own — a
+     configured driver, or git's built-in union, which merge=union activates
+     without a config entry. A driver is git's standing permission to keep one
+     side of a divergent path and report success, which would hand back the
+     rebased tree as proof of a change the driver discarded. The driver check
+     overrides every configured driver and the built-in union with a failing
+     command, so a divergent driver path conflicts; git never consults a driver
+     for identical or one-sided changes, so those still merge. A flattened base-sync
     merge publishes; a flattened merge that lost a merge-only resolution does
     not, because the merge-back brings the lost file and moves the tree. A
     change upstream added and later reverted is dropped as previously applied

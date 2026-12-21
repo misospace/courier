@@ -1434,6 +1434,54 @@ func TestCarriesBranchChangesRefusesAMergeDriverThatKeepsOneSide(t *testing.T) {
 	}
 }
 
+func TestCarriesBranchChangesRefusesTheBuiltinUnionDriver(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "union.txt"), "A\nB\nC\n")
+	writeFile(t, filepath.Join(root, ".gitattributes"), "union.txt merge=union\n")
+	commit(t, root, "base: initial")
+	fork, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "union.txt"), "A\nC\n")
+	commit(t, root, "work: delete the line")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream lands the same deletion and then re-adds the line as different
+	// text, so the replay drops the PR commit as previously applied. The
+	// built-in union driver has no config entry, so it must be neutralized by
+	// name: left enabled it settles the modify-vs-delete divergence to the
+	// rebased side and reports success, hiding the lost deletion.
+	git(t, root, "checkout", "-b", "upstream", fork)
+	writeFile(t, filepath.Join(root, "union.txt"), "A\nC\n")
+	commit(t, root, "upstream: take the deletion")
+	writeFile(t, filepath.Join(root, "union.txt"), "A\nBp\nC\n")
+	commit(t, root, "upstream: re-add the line")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	count, err := (&Workspace{Directory: root}).CommitCount(ctx, "upstream", "feature/work")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("replayed commit count = %d, want the drop to have happened", count)
+	}
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesBranchChanges = true, want the built-in union driver's silent settlement reported as not carried")
+	}
+}
+
 func initBare(t *testing.T, directory string) {
 	t.Helper()
 	git(t, filepath.Dir(directory), "init", "--bare", directory)

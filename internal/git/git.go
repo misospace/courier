@@ -904,10 +904,10 @@ func (w *Workspace) CommitCount(ctx context.Context, from, to string) (int, erro
 //
 // The verdict is only sound for one fork point and for a merge that cannot
 // settle a divergence on its own: several best merge bases leave the same
-// merge answering differently under each, and a configured merge driver can
-// keep one side of a divergent path and report success, handing back the
-// rebased tree as proof of a change the driver discarded. Both shapes refuse
-// instead of guessing.
+// merge answering differently under each, and a merge driver — configured or
+// git's built-in union — can keep one side of a divergent path and report
+// success, handing back the rebased tree as proof of a change the driver
+// discarded. Both shapes refuse instead of guessing.
 func (w *Workspace) CarriesBranchChanges(ctx context.Context, baseRef, origHead, rebasedHead string) (bool, error) {
 	out, err := run(ctx, w.Directory, "merge-base", "--all", baseRef, origHead)
 	if err != nil {
@@ -948,8 +948,10 @@ func (w *Workspace) CarriesBranchChanges(ctx context.Context, baseRef, origHead,
 	return merged == head, nil
 }
 
-// mergeDriverOverrides returns -c overrides that replace every configured
-// merge driver with a command that always fails. A driver is git's standing
+// mergeDriverOverrides returns -c overrides that replace every merge driver
+// that can settle a divergent path on its own with a command that always
+// fails: git's built-in union driver, which merge=union activates without any
+// config entry, and every configured driver. A driver is git's standing
 // permission to settle a divergent path by keeping one side and reporting
 // success, and a clean merge is exactly the proof CarriesBranchChanges reads:
 // a keep-one-side driver hands back the rebased tree even where it discarded
@@ -957,18 +959,18 @@ func (w *Workspace) CarriesBranchChanges(ctx context.Context, baseRef, origHead,
 // conflicts and the check refuses there. Git never consults a driver for
 // identical or one-sided changes, so those still merge as before.
 func (w *Workspace) mergeDriverOverrides(ctx context.Context) ([]string, error) {
-	out, err := run(ctx, w.Directory, "config", "--get-regexp", `^merge\..*\.driver$`)
+	args := []string{"-c", "merge.union.driver=exit 1"}
+	out, err := run(ctx, w.Directory, "config", "--name-only", "--get-regexp", `^merge\..*\.driver$`)
 	if err != nil {
 		if exitCode(err) == 1 {
 			// git exits 1 when a regexp matches nothing: no driver is
-			// configured, and the merge cannot settle on a driver's terms.
-			return nil, nil
+			// configured, and only the built-in union override remains.
+			return args, nil
 		}
 		return nil, err
 	}
-	var args []string
-	for _, line := range strings.Split(string(out), "\n") {
-		key, _, _ := strings.Cut(strings.TrimSpace(line), " ")
+	for _, key := range strings.Split(string(out), "\n") {
+		key = strings.TrimSpace(key)
 		if key == "" {
 			continue
 		}
