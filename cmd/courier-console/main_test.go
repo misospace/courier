@@ -460,6 +460,32 @@ func TestParseFlagsActions(t *testing.T) {
 		}
 	}
 
+	// The submit's fresh run read and the action call share the write
+	// deadline, so the action timeout is bounded against both together.
+	for _, tc := range []struct {
+		backend, actions string
+		wantErr          bool
+	}{
+		{"5s", "26s", true},  // 31s >= 30s: the old solo bound accepted this
+		{"5s", "24s", false}, // 29s < 30s
+		{"5s", "25s", true},  // 30s >= 30s, bound is strict
+		{"0", "26s", true},   // zero backend budget counts as the 5s default
+		{"9s", "20s", false}, // 29s < 30s
+	} {
+		_, _, err := parseFlags(append(base,
+			"--actions-url=http://courier-operator-api:8085",
+			"--actions-token-file="+actionsTokenFile,
+			"--backend-timeout="+tc.backend,
+			"--actions-timeout="+tc.actions))
+		if tc.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "--actions-timeout") {
+				t.Fatalf("parseFlags backend=%s actions=%s error = %v, want a combined bound error", tc.backend, tc.actions, err)
+			}
+		} else if err != nil {
+			t.Fatalf("parseFlags backend=%s actions=%s error = %v, want accepted", tc.backend, tc.actions, err)
+		}
+	}
+
 	if _, _, err := parseFlags(append(base,
 		"--actions-url=http://courier-operator-api:8085",
 		"--actions-token-file="+filepath.Join(dir, "absent"))); err == nil {

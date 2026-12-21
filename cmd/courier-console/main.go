@@ -188,8 +188,15 @@ func parseFlags(args []string) (string, console.Config, error) {
 	if (actionsURL == "") != (actionsTokenFile == "") {
 		return "", console.Config{}, errors.New("courier-console operator actions require both --actions-url and --actions-token-file")
 	}
-	if actionsTimeout <= 0 || actionsTimeout >= writeTimeout {
-		return "", console.Config{}, fmt.Errorf("courier-console --actions-timeout must be greater than zero and less than %s so the console write deadline can return the action result", writeTimeout)
+	// The submit reads the run fresh before recording the action, so both
+	// call budgets share the write deadline; zero backend means the
+	// server-side default.
+	readBudget := backendTimeout
+	if readBudget <= 0 {
+		readBudget = defaultBackendTimeout
+	}
+	if actionsTimeout <= 0 || actionsTimeout+readBudget >= writeTimeout {
+		return "", console.Config{}, fmt.Errorf("courier-console --actions-timeout must be greater than zero and, together with --backend-timeout, less than %s so the console write deadline can return the action result after the submit's fresh run read", writeTimeout)
 	}
 	cfg := console.Config{
 		Mode:                  console.AuthMode(authMode),
