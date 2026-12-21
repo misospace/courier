@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +41,10 @@ var (
 // transport/authentication to controller-runtime.
 type PatchWriter interface {
 	PatchStatus(context.Context, types.NamespacedName, []byte) error
+	// PatchStatusFenced applies the same patch only while the named run is
+	// still the incarnation identified by uid: a run deleted and recreated
+	// under the same name rejects the patch instead of receiving it.
+	PatchStatusFenced(context.Context, types.NamespacedName, []byte, string) error
 }
 
 // KubePatchWriter adapts a controller-runtime client to PatchWriter. Status
@@ -63,6 +68,69 @@ func (w KubePatchWriter) PatchStatus(ctx context.Context, name types.NamespacedN
 	return w.Client.Status().Patch(ctx, obj,
 		client.RawPatch(types.MergePatchType, patch),
 	)
+}
+
+// PatchStatusFenced merges a status patch only into the run incarnation the
+// caller observed. The merge document is sent as an RFC 6902 document whose
+// first operation tests metadata.uid, so a run deleted and recreated under
+// the same name between the caller's read and this write rejects the patch
+// instead of receiving it. The document carries whole field values, so add
+// operations reproduce the merge patch's effect.
+func (w KubePatchWriter) PatchStatusFenced(ctx context.Context, name types.NamespacedName, patch []byte, uid string) error {
+	if w.Client == nil {
+		return ErrNilPatcher
+	}
+	if name.Name == "" {
+		return fmt.Errorf("status: empty object name")
+	}
+	if uid == "" {
+		// A run observed through the API always carries a UID; without one
+		// there is no identity to condition on.
+		return w.PatchStatus(ctx, name, patch)
+	}
+	document, err := fencedPatchDocument(patch, uid)
+	if err != nil {
+		return err
+	}
+	obj := &courierv1alpha1.CoderRun{}
+	obj.Namespace = name.Namespace
+	obj.Name = name.Name
+	return w.Client.Status().Patch(ctx, obj,
+		client.RawPatch(types.JSONPatchType, document),
+	)
+}
+
+// patchOperation is one RFC 6902 operation.
+type patchOperation struct {
+	Op    string          `json:"op"`
+	Path  string          `json:"path"`
+	Value json.RawMessage `json:"value,omitempty"`
+}
+
+// fencedPatchDocument turns a status merge document into an RFC 6902
+// document whose first operation tests the run's UID and whose remaining
+// operations add each status field whole. A failing test rejects the patch.
+func fencedPatchDocument(mergePatch []byte, uid string) ([]byte, error) {
+	var document struct {
+		Status map[string]json.RawMessage `json:"status"`
+	}
+	if err := json.Unmarshal(mergePatch, &document); err != nil {
+		return nil, fmt.Errorf("status: decode merge patch: %w", err)
+	}
+	uidValue, err := json.Marshal(uid)
+	if err != nil {
+		return nil, fmt.Errorf("status: encode uid precondition: %w", err)
+	}
+	pointerEscape := strings.NewReplacer("~", "~0", "/", "~1")
+	operations := []patchOperation{{Op: "test", Path: "/metadata/uid", Value: uidValue}}
+	for field, value := range document.Status {
+		operations = append(operations, patchOperation{
+			Op:    "add",
+			Path:  "/status/" + pointerEscape.Replace(field),
+			Value: value,
+		})
+	}
+	return json.Marshal(operations)
 }
 
 // OperatorPatch contains only fields owned by the operator: lifecycle and
@@ -145,6 +213,17 @@ type OperatorPatch struct {
 	// diagnostic (#272). It is set once at terminalization and never cleared.
 	// +optional
 	TerminalDiagnostic *courierv1alpha1.TerminalDiagnostic `json:"terminalDiagnostic,omitempty"`
+	// Escalation is the operator-owned durable record of an escalated ending
+	// (#930): the target the unresolved design question was routed to and the
+	// coordinator's bounded brief. The settling transition writes the record
+	// it stamped, whole, even over the control's fenced pre-exit write — At
+	// is when the operator recorded the escalation. The clears are
+	// supersession — a record fenced to a different coordinator belongs to an
+	// ending that was never observed, and a replacement incarnation's
+	// terminal classification drops it so status describes only the ending
+	// the run actually settled.
+	// +optional
+	Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
 	// ControlRequest is the operator-owned fenced control request (#238).
 	// It is raw JSON rather than a typed pointer because the field is
 	// replaceable, not set-once: a changed value replaces the record and an
@@ -201,24 +280,25 @@ type OperatorPatch struct {
 	// +optional
 	RetryRequest *courierv1alpha1.RetryRequest `json:"retryRequest,omitempty"`
 
-	// clearCIPark, clearCIRepair, clearCISettlement, and clearCIParkDeferral
-	// distinguish a record the operator cleared from a record it never
-	// mentioned: only the former may be encoded as an explicit null, because
-	// an omitted key leaves the persisted record untouched.
+	// clearCIPark, clearCIRepair, clearCISettlement, clearCIParkDeferral,
+	// and clearEscalation distinguish a record the operator cleared from a
+	// record it never mentioned: only the former may be encoded as an explicit
+	// null, because an omitted key leaves the persisted record untouched.
 	clearCIPark         bool
 	clearCIRepair       bool
 	clearCISettlement   bool
 	clearCIParkDeferral bool
 	clearCIParkRelease  bool
+	clearEscalation     bool
 }
 
-// MarshalJSON encodes the operator patch. CIPark and CIRepair are nested
-// objects the operator must be able to clear, and a JSON merge patch removes
-// a key only when the patch carries an explicit null — an omitted key leaves
-// the record untouched. A plain pointer cannot express that third state, so
-// the two records are encoded here: the typed pointer carries the record and
-// the cleared flag carries the explicit null. Every other field keeps the
-// default encoding.
+// MarshalJSON encodes the operator patch. The clearable records — CIPark,
+// CIRepair, and the rest — are nested objects the operator must be able to
+// clear, and a JSON merge patch removes a key only when the patch carries an
+// explicit null — an omitted key leaves the record untouched. A plain pointer
+// cannot express that third state, so the clearable records are encoded here:
+// the typed pointer carries the record and the cleared flag carries the
+// explicit null. Every other field keeps the default encoding.
 func (p OperatorPatch) MarshalJSON() ([]byte, error) {
 	type alias OperatorPatch
 	document := struct {
@@ -228,22 +308,25 @@ func (p OperatorPatch) MarshalJSON() ([]byte, error) {
 		CISettlement   json.RawMessage `json:"ciSettlement,omitempty"`
 		CIParkDeferral json.RawMessage `json:"ciparkDeferral,omitempty"`
 		CIParkRelease  json.RawMessage `json:"ciparkRelease,omitempty"`
+		Escalation     json.RawMessage `json:"escalation,omitempty"`
 	}{alias: alias(p)}
 	// The set flag is computed from the typed pointer before it enters the
 	// any-typed record slot: an interface holding a typed nil pointer is not
 	// == nil, so the pointer's own nil-ness must be decided here.
 	for _, clearable := range []struct {
-		dst    *json.RawMessage
-		set    bool
-		record any
-		clear  bool
-		name   string
+		dst     *json.RawMessage
+		set     bool
+		record  any
+		clear   bool
+		name    string
+		marshal func(any) ([]byte, error)
 	}{
-		{&document.CIPark, p.CIPark != nil, p.CIPark, p.clearCIPark, "cipark"},
-		{&document.CIRepair, p.CIRepair != nil, p.CIRepair, p.clearCIRepair, "ciRepair"},
-		{&document.CISettlement, p.CISettlement != nil, p.CISettlement, p.clearCISettlement, "ciSettlement"},
-		{&document.CIParkDeferral, p.CIParkDeferral != nil, p.CIParkDeferral, p.clearCIParkDeferral, "ciparkDeferral"},
-		{&document.CIParkRelease, p.CIParkRelease != nil, p.CIParkRelease, p.clearCIParkRelease, "ciparkRelease"},
+		{&document.CIPark, p.CIPark != nil, p.CIPark, p.clearCIPark, "cipark", json.Marshal},
+		{&document.CIRepair, p.CIRepair != nil, p.CIRepair, p.clearCIRepair, "ciRepair", json.Marshal},
+		{&document.CISettlement, p.CISettlement != nil, p.CISettlement, p.clearCISettlement, "ciSettlement", json.Marshal},
+		{&document.CIParkDeferral, p.CIParkDeferral != nil, p.CIParkDeferral, p.clearCIParkDeferral, "ciparkDeferral", json.Marshal},
+		{&document.CIParkRelease, p.CIParkRelease != nil, p.CIParkRelease, p.clearCIParkRelease, "ciparkRelease", json.Marshal},
+		{&document.Escalation, p.Escalation != nil, p.Escalation, p.clearEscalation, "escalation", marshalEscalationPatch},
 	} {
 		if !clearable.set {
 			if clearable.clear {
@@ -251,13 +334,54 @@ func (p OperatorPatch) MarshalJSON() ([]byte, error) {
 			}
 			continue
 		}
-		encoded, err := json.Marshal(clearable.record)
+		encoded, err := clearable.marshal(clearable.record)
 		if err != nil {
 			return nil, fmt.Errorf("status: encode %s: %w", clearable.name, err)
 		}
 		*clearable.dst = encoded
 	}
 	return json.Marshal(document)
+}
+
+// escalationPatchForm renders the escalation record for a patch with every
+// field present. The API type's omitempty tags suit storage, but under a
+// merge patch an omitted empty field leaves the previous record's value
+// standing: when the operator replaces a fuller pre-exit brief with the
+// shorter one the handoff carried, the stale alternatives, evidence, and
+// work fields would survive. The patch form makes every field explicit —
+// empty strings overwrite, and a nil alternatives list marshals as null,
+// which removes the key — so the stored record is exactly the record the
+// operator stamped.
+type escalationPatchForm struct {
+	Target            string                   `json:"target"`
+	Brief             escalationBriefPatchForm `json:"brief"`
+	CoordinatorPodUID string                   `json:"coordinatorPodUID"`
+	At                metav1.Time              `json:"at"`
+}
+
+type escalationBriefPatchForm struct {
+	DecisionNeeded         string   `json:"decisionNeeded"`
+	AlternativesConsidered []string `json:"alternativesConsidered"`
+	Evidence               string   `json:"evidence"`
+	WorkCompleted          string   `json:"workCompleted"`
+}
+
+func marshalEscalationPatch(record any) ([]byte, error) {
+	escalation, ok := record.(*courierv1alpha1.Escalation)
+	if !ok || escalation == nil {
+		return json.Marshal(record)
+	}
+	return json.Marshal(escalationPatchForm{
+		Target: escalation.Target,
+		Brief: escalationBriefPatchForm{
+			DecisionNeeded:         escalation.Brief.DecisionNeeded,
+			AlternativesConsidered: escalation.Brief.AlternativesConsidered,
+			Evidence:               escalation.Brief.Evidence,
+			WorkCompleted:          escalation.Brief.WorkCompleted,
+		},
+		CoordinatorPodUID: escalation.CoordinatorPodUID,
+		At:                escalation.At,
+	})
 }
 
 // ClearCIPark emits an explicit JSON null for the park record, clearing it:
@@ -298,6 +422,16 @@ func (p *OperatorPatch) ClearCIParkDeferral() {
 func (p *OperatorPatch) ClearCIParkRelease() {
 	p.CIParkRelease = nil
 	p.clearCIParkRelease = true
+}
+
+// ClearEscalation emits an explicit JSON null for the escalation record,
+// clearing it: a merge patch leaves an omitted nested object untouched, so
+// only null removes it. The one clear is supersession (#930) — a replacement
+// incarnation's terminal classification drops a record fenced to a different
+// coordinator, whose exit was never observed.
+func (p *OperatorPatch) ClearEscalation() {
+	p.Escalation = nil
+	p.clearEscalation = true
 }
 
 // SetControlRequest encodes one operator control request into the patch,
@@ -385,6 +519,19 @@ func (w *OperatorWriter) Patch(ctx context.Context, name types.NamespacedName, f
 		return err
 	}
 	return w.patcher.PatchStatus(ctx, name, patch)
+}
+
+// PatchFenced merges operator-owned status fields into the named run only if
+// it is still the incarnation identified by uid.
+func (w *OperatorWriter) PatchFenced(ctx context.Context, name types.NamespacedName, fields OperatorPatch, uid string) error {
+	if w == nil || w.patcher == nil {
+		return ErrNilWriter
+	}
+	patch, err := marshalPatch(name, fields)
+	if err != nil {
+		return err
+	}
+	return w.patcher.PatchStatusFenced(ctx, name, patch, uid)
 }
 
 // HarnessWriter writes only harness-owned status fields.

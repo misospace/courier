@@ -1647,6 +1647,7 @@ func workerEnvValue(pod *corev1.Pod, name string) string {
 // coderun_controller.go's package with a narrow writer interface.
 type statusPatcher interface {
 	patchStatus(ctx context.Context, before, after *courier.CoderRun) error
+	patchStatusFenced(ctx context.Context, before, after *courier.CoderRun) error
 	transitionTerminal(ctx context.Context, run *courier.CoderRun, phase courier.Phase, pr string, intent terminalLifecycleIntent, telemetry *courier.RunTelemetry) (ctrl.Result, error)
 	emitPhaseTransition(run *courier.CoderRun, phase courier.Phase, detail map[string]any)
 }
@@ -1656,6 +1657,18 @@ func (s *SecureControl) transitionNeedsHuman(ctx context.Context, run *courier.C
 		return ctrl.Result{}, errors.New("secure topology: no reconciler wired for terminalization")
 	}
 	patcher := s.Patcher
+	// A secure failure hand-off is not an escalation (#930): a record still
+	// on the status belongs to a coordinator whose exit was never observed —
+	// this topology failure supersedes it. Drop it on its own write before
+	// the terminal transition, so the durable status never claims a lane
+	// transfer that never happened.
+	if run.Status.Escalation != nil {
+		stale := run.DeepCopy()
+		run.Status.Escalation = nil
+		if err := patcher.patchStatusFenced(ctx, stale, run); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	condition := metav1.Condition{
 		Type:               "SecurePreflightFailed",
 		Status:             metav1.ConditionTrue,

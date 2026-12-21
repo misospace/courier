@@ -34,15 +34,16 @@ func emitTermination(stdout io.Writer, cfg config, result termination) {
 // fitTerminationLine renders the handoff line, shrinking the telemetry summary
 // until the line fits the termination-message budget, then dropping optional
 // rebase-refusal detail, and — only once those cannot give more ground —
-// delegating the reason-shrink step to the shared executor.FitTerminationLine
-// so the two COURIER_TERMINATION producers (here and courier-control) cannot
-// drift on the wire prefix, the budget, or the truncation marker (#210). The
-// summary always gives ground first, then the refusal's optional detail; the
-// reason is cut last and only as much as needed to fit, and it is kept
-// non-empty. phase/result/exit_code/outcome and the refusal's typed kind are
-// never touched. It may shrink result.Summary and result.RebaseRefusal in
-// place: a caller must not reuse the passed pointers expecting the untouched
-// payload.
+// delegating the reason and escalation-brief fit to the shared
+// executor.FitTerminationLine so the two COURIER_TERMINATION producers (here
+// and courier-control) cannot drift on the wire prefix, the budget, or the
+// truncation marker (#210). The summary always gives ground first, then the
+// refusal's optional detail; then the reason, and then the escalation brief's
+// model text (#930), each only as much as needed to fit and kept non-empty
+// where the contract requires it. phase/result/exit_code/outcome and the
+// refusal's typed kind are never touched. It may shrink result.Summary,
+// result.RebaseRefusal, and the escalation brief in place: a caller must not
+// reuse the passed pointers expecting the untouched payload.
 func fitTerminationLine(result termination) string {
 	line := marshalTerminationLine(result)
 	for len(line) > executor.MaxTerminationLineBytes && result.Summary != nil {
@@ -72,8 +73,9 @@ func fitTerminationLine(result termination) string {
 	// line still overruns the budget. An escape-heavy reason marshals to far
 	// more bytes than its raw length (each <, > or & becomes a six-byte \uXXXX
 	// escape), so the raw-byte truncation in terminate cannot see the overrun.
-	// The shared FitTerminationLine cuts the reason until the line fits; it is
-	// the only field left allowed to give ground and it always stays non-empty.
+	// The shared FitTerminationLine cuts the reason, then the escalation
+	// brief's model text, until the line fits; the reason always stays
+	// non-empty.
 	return executor.FitTerminationLine(&result)
 }
 

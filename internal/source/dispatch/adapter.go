@@ -211,6 +211,18 @@ func (a *Adapter) WorkIdentity(workItemID string) string {
 	return WorkIdentity(workItemID)
 }
 
+// SupportsEscalatedOutcome implements source.EscalatedOutcomeSupporter: the
+// work descriptor records whether the poll's intake acknowledgment granted
+// the escalated outcome capability, so a peer that granted nothing settles
+// the ordinary human park from the state selection on (#930 review).
+func (a *Adapter) SupportsEscalatedOutcome(workItemID string) bool {
+	d, err := decodeWorkID(workItemID)
+	if err != nil {
+		return false
+	}
+	return d.EscalationOutcome
+}
+
 // RebaseModelGranted reports whether the run's durable Dispatch receipt
 // carries the validated per-hand-out rebaseModel grant (#924). It reads the
 // claim-written status receipt alone — never the spec-editable source context —

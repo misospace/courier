@@ -26,6 +26,15 @@ type capacitySource struct {
 	settleErr       error
 	prepareCalls    int
 	settleCommitted bool
+	// escalationOutcomeUnsupported models a source peer that does not accept
+	// the escalated lifecycle result (#930 review).
+	escalationOutcomeUnsupported bool
+}
+
+// SupportsEscalatedOutcome implements source.EscalatedOutcomeSupporter for
+// the fixture: default support unless a test models an older peer.
+func (s *capacitySource) SupportsEscalatedOutcome(string) bool {
+	return !s.escalationOutcomeUnsupported
 }
 
 func (s *capacitySource) PrepareCapacityRecovery(_ context.Context, _ source.WorkItem, _ source.CapacityRecoveryAttempt) (source.CapacityRecoveryProof, error) {
