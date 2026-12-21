@@ -773,6 +773,35 @@ func TestEscalationOnALaneWithNoGrantIsDropped(t *testing.T) {
 	}
 }
 
+// TestTrustedNonEscalatedResultBeatsAnEscalatedHandoff pins the trusted
+// result's precedence (#930 review): a trusted native result is the
+// authority on the ending, so the same pod's handoff declaring escalated
+// cannot turn a trusted failure into an escalation — the run settles as the
+// trusted failure and no escalation record or lane transfer is published.
+func TestTrustedNonEscalatedResultBeatsAnEscalatedHandoff(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: escalationGrantTarget,
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	run, reconciler, src := escalationFixtureWith(t, record, courierv1alpha1.NativeResultWorkloadFailed, nil)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase = %q, want Failed from the trusted workload_failed result", stored.Status.Phase)
+	}
+	if stored.Status.Escalation != nil {
+		t.Fatalf("status.escalation = %#v, want no escalation record beside a trusted failure", stored.Status.Escalation)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result == source.ResultEscalated {
+		t.Fatalf("reports = %#v, want the failed report, never escalated", src.reports)
+	}
+}
+
 // TestInvalidEscalationRecordIsDroppedWhole proves the record is trusted
 // whole: an over-bound or malformed escalation never reaches the durable
 // status and never reaches the source, and the run still parks as an

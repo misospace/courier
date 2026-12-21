@@ -3908,13 +3908,14 @@ func trustedNativeResult(run *courierv1alpha1.CoderRun, pod *corev1.Pod) (courie
 	return courierv1alpha1.NativeResult{}, false
 }
 
-// escalatedEnding reports whether the ending is an escalation (#930): the
-// trusted native result kind, or the declared outcome the handoff carries. A
-// lane that grants no escalation never declares it, so its ordinary
-// needs-decision ending stays untouched.
+// escalatedEnding reports whether the ending is an escalation (#930). A
+// trusted native result is authoritative: when one exists, only its kind can
+// declare an escalation — a handoff declaring escalated cannot turn another
+// trusted ending (a workload failure, say) into an escalation. Without a
+// trusted result, the outcome the handoff carries decides.
 func escalatedEnding(terminationOutcome string, trustedKind courierv1alpha1.NativeResultKind) bool {
-	if trustedKind == courierv1alpha1.NativeResultEscalated {
-		return true
+	if trustedKind != "" {
+		return trustedKind == courierv1alpha1.NativeResultEscalated
 	}
 	return strings.TrimSpace(terminationOutcome) == outcomeEscalated
 }
