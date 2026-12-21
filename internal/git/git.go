@@ -901,16 +901,34 @@ func (w *Workspace) CommitCount(ctx context.Context, from, to string) (int, erro
 // lacks, the merge reapplies and the trees differ; any region where the two
 // sides diverged differently, the merge conflicts. Either answer reports
 // false — a rebased head is published only on tree equality, never on a guess.
+//
+// The verdict is only sound for one fork point and for a merge that cannot
+// settle a divergence on its own: several best merge bases leave the same
+// merge answering differently under each, and a configured merge driver can
+// keep one side of a divergent path and report success, handing back the
+// rebased tree as proof of a change the driver discarded. Both shapes refuse
+// instead of guessing.
 func (w *Workspace) CarriesBranchChanges(ctx context.Context, baseRef, origHead, rebasedHead string) (bool, error) {
-	out, err := run(ctx, w.Directory, "merge-base", baseRef, origHead)
+	out, err := run(ctx, w.Directory, "merge-base", "--all", baseRef, origHead)
 	if err != nil {
 		return false, fmt.Errorf("find the merge base of %s and %s: %w", baseRef, origHead, err)
 	}
-	base, ok := canonicalOID(strings.TrimSpace(string(out)))
+	bases := strings.Fields(string(out))
+	switch {
+	case len(bases) == 0:
+		return false, fmt.Errorf("git merge-base: %s and %s share no merge base", baseRef, origHead)
+	case len(bases) > 1:
+		return false, fmt.Errorf("git merge-base: %s and %s have %d best merge bases; the content verdict is defined for one fork point, so the ambiguity is refused rather than guessed", baseRef, origHead, len(bases))
+	}
+	base, ok := canonicalOID(bases[0])
 	if !ok {
 		return false, fmt.Errorf("git merge-base: unexpected output %q", strings.TrimSpace(string(out)))
 	}
-	out, err = run(ctx, w.Directory, "merge-tree", "--write-tree", "--merge-base="+base, rebasedHead, origHead)
+	driverArgs, err := w.mergeDriverOverrides(ctx)
+	if err != nil {
+		return false, err
+	}
+	out, err = run(ctx, w.Directory, append(driverArgs, "merge-tree", "--write-tree", "--merge-base="+base, rebasedHead, origHead)...)
 	if err != nil {
 		// merge-tree exits 1 on conflicts — the one verdict it renders
 		// outside the tree comparison. Any other failure could not merge.
@@ -928,6 +946,35 @@ func (w *Workspace) CarriesBranchChanges(ctx context.Context, baseRef, origHead,
 		return false, err
 	}
 	return merged == head, nil
+}
+
+// mergeDriverOverrides returns -c overrides that replace every configured
+// merge driver with a command that always fails. A driver is git's standing
+// permission to settle a divergent path by keeping one side and reporting
+// success, and a clean merge is exactly the proof CarriesBranchChanges reads:
+// a keep-one-side driver hands back the rebased tree even where it discarded
+// the original's change. With every driver failing, a divergent driver path
+// conflicts and the check refuses there. Git never consults a driver for
+// identical or one-sided changes, so those still merge as before.
+func (w *Workspace) mergeDriverOverrides(ctx context.Context) ([]string, error) {
+	out, err := run(ctx, w.Directory, "config", "--get-regexp", `^merge\..*\.driver$`)
+	if err != nil {
+		if exitCode(err) == 1 {
+			// git exits 1 when a regexp matches nothing: no driver is
+			// configured, and the merge cannot settle on a driver's terms.
+			return nil, nil
+		}
+		return nil, err
+	}
+	var args []string
+	for _, line := range strings.Split(string(out), "\n") {
+		key, _, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if key == "" {
+			continue
+		}
+		args = append(args, "-c", key+"=exit 1")
+	}
+	return args, nil
 }
 
 // treeOID resolves a revision's tree.

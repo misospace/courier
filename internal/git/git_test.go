@@ -1309,6 +1309,131 @@ func TestCarriesBranchChangesWithoutAMergeBaseFails(t *testing.T) {
 	}
 }
 
+// A criss-cross history leaves several best merge bases, and the same merge
+// answers differently under each: one base reads the flattened PR as carrying
+// every change, the other reads it as having lost the merge resolution's undo.
+// The check refuses the ambiguous fork point instead of picking a base.
+func TestCarriesBranchChangesRefusesMultipleBestMergeBases(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	commit(t, root, "base: initial")
+	fork, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two distant edits branch from the fork point.
+	git(t, root, "checkout", "-b", "xedit")
+	writeFile(t, filepath.Join(root, "x.txt"), "x-change\n")
+	commit(t, root, "x: change")
+	git(t, root, "checkout", "-b", "yedit", fork)
+	writeFile(t, filepath.Join(root, "y.txt"), "y-change\n")
+	commit(t, root, "y: change")
+	// Upstream merges both edits. The PR merges yedit into xedit, and its
+	// merge resolution drops x's change: the undo lives only in the merge.
+	git(t, root, "checkout", "-b", "upstream", fork)
+	git(t, root, "merge", "--no-ff", "-m", "upstream: merge x", "xedit")
+	git(t, root, "merge", "--no-ff", "-m", "upstream: merge y", "yedit")
+	git(t, root, "checkout", "-b", "feature/work", "xedit")
+	git(t, root, "merge", "--no-ff", "--no-commit", "-m", "pr: merge y", "yedit")
+	if err := os.Remove(filepath.Join(root, "x.txt")); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "pr: merge y, undo x")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The rebase flattens the PR-only merge: the branch becomes the upstream
+	// tip and the merge resolution's undo of x is gone.
+	git(t, root, "rebase", "upstream")
+
+	// The danger the refusal guards: the two best merge bases answer
+	// differently — one calls the lost undo carried, the other does not.
+	basesOut, err := gitOutput(root, "merge-base", "--all", "upstream", orig)
+	if err != nil {
+		t.Fatalf("merge-base --all: %v", err)
+	}
+	bases := strings.Fields(string(basesOut))
+	if len(bases) != 2 {
+		t.Fatalf("best merge bases = %d, want the criss-cross fixture to have two", len(bases))
+	}
+	headTree, err := gitOutput(root, "rev-parse", "feature/work^{tree}")
+	if err != nil {
+		t.Fatalf("rev-parse tree: %v", err)
+	}
+	want := strings.TrimSpace(string(headTree))
+	verdicts := make(map[bool]bool)
+	for _, base := range bases {
+		out, err := gitOutput(root, "merge-tree", "--write-tree", "--merge-base="+base, "feature/work", orig)
+		if err != nil {
+			t.Fatalf("merge-tree against base %s: %v", base, err)
+		}
+		line, _, _ := strings.Cut(string(out), "\n")
+		verdicts[strings.TrimSpace(line) == want] = true
+	}
+	if len(verdicts) != 2 {
+		t.Fatalf("best merge base verdicts = %v, want one base carried and one not: the ambiguity the refusal exists for", verdicts)
+	}
+
+	if carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work"); err == nil {
+		t.Fatalf("CarriesBranchChanges = %v with several best merge bases, want the ambiguous fork point refused", carried)
+	}
+}
+
+// A merge driver is git's standing permission to settle a divergent path by
+// keeping one side and reporting success. Upstream took the PR's edit and then
+// replaced the line: the replay drops the PR commit as previously applied, and
+// a keep-one-side driver would hand the verifier the rebased tree as proof of
+// a change the driver discarded. The check overrides configured drivers with
+// failing commands, so the divergent driver path conflicts and refuses.
+func TestCarriesBranchChangesRefusesAMergeDriverThatKeepsOneSide(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "driver.txt"), "original\n")
+	writeFile(t, filepath.Join(root, ".gitattributes"), "driver.txt merge=keepours\n")
+	git(t, root, "config", "merge.keepours.driver", "true")
+	commit(t, root, "base: initial")
+	fork, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "driver.txt"), "pr-text\n")
+	commit(t, root, "work: edit the driver line")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream lands the same edit and then replaces the line, so the replay
+	// drops the PR commit as previously applied.
+	git(t, root, "checkout", "-b", "upstream", fork)
+	writeFile(t, filepath.Join(root, "driver.txt"), "pr-text\n")
+	commit(t, root, "upstream: take the edit")
+	writeFile(t, filepath.Join(root, "driver.txt"), "up-text\n")
+	commit(t, root, "upstream: replace the line")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	count, err := (&Workspace{Directory: root}).CommitCount(ctx, "upstream", "feature/work")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("replayed commit count = %d, want the drop to have happened", count)
+	}
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesBranchChanges = true, want the driver-settled divergence reported as not carried")
+	}
+}
+
 func initBare(t *testing.T, directory string) {
 	t.Helper()
 	git(t, filepath.Dir(directory), "init", "--bare", directory)

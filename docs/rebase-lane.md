@@ -57,12 +57,21 @@ binary takes an explicit branch before workspace preparation:
     completed, tree clean, branch identity unchanged, base contained, no change
     lost, plus a bounded `go build ./...` when the repository is a Go module.
     The replay drops commits whose change git reads as previously applied, so
-    a commit-count fall is accepted only on a content verdict, never a commit
-    one: `merge-tree` of the pre-rebase head into the rebased branch, with the
-    merge base the pre-rebase head shares with the base tip, must merge clean
-    and return the rebased branch's own tree. Then every change the PR makes —
-    text, mode, or binary content alike — provably survives, whichever commits
-    the replay chose to keep, keep whole, or shrink. A flattened base-sync
+     a commit-count fall is accepted only on a content verdict, never a commit
+     one: `merge-tree` of the pre-rebase head into the rebased branch, with the
+     single best merge base the pre-rebase head shares with the base tip, must
+     merge clean and return the rebased branch's own tree. Then every change
+     the PR makes — text, mode, or binary content alike — provably survives,
+     whichever commits the replay chose to keep, keep whole, or shrink. The
+     verdict is only sound for one fork point and a merge that cannot settle a
+     divergence on its own, so two shapes refuse instead of guessing: a history
+     with several best merge bases (the same merge answers differently under
+     each), and any configured merge driver (git's standing permission to keep
+     one side of a divergent path and report success, which would hand back the
+     rebased tree as proof of a change the driver discarded). The driver check
+     overrides every configured driver with a failing command, so a divergent
+     driver path conflicts; git never consults a driver for identical or
+     one-sided changes, so those still merge. A flattened base-sync
     merge publishes; a flattened merge that lost a merge-only resolution does
     not, because the merge-back brings the lost file and moves the tree. A
     change upstream added and later reverted is dropped as previously applied
