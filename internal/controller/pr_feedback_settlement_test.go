@@ -301,6 +301,240 @@ func TestDeclaredNoChangeSettleTransientReadBoundedParks(t *testing.T) {
 	}
 }
 
+// The anchored retry window bounds every verification wait, not only the
+// retry-read path: once a transient settle read anchored the window, checks
+// that rerun and stay pending cannot requeue the run past the bound — the
+// exhausted window parks for an operator instead of pinning the source item
+// (#1136 review).
+func TestDeclaredNoChangeRetryWindowBoundsPendingCIWake(t *testing.T) {
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	client := phaseClient(t, run)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	pendingChecks := PRObservation{PR: "42", Head: "abc", Checks: []CheckObservation{{Name: "check-a", State: CheckStatePending}}}
+	observer := &stepWorldObserver{steps: []PRObservation{
+		greenObservation("abc", "check-a"),
+		greenObservation("abc", "check-a"),
+		pendingChecks,
+	}}
+	reads := 0
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+		Observer:     observer,
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			reads++
+			return PRFeedbackEvidence{}, transientResolutionError{}
+		}),
+		Now: func() time.Time { return now },
+	}
+	// The first wake records the green candidate; the second settles onto the
+	// transient read and anchors the retry window.
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("first Reconcile() error = %v", err)
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("anchoring settle Reconcile() error = %v", err)
+	}
+	// Inside the window: the pending wake keeps the verification wait.
+	result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
+	if err != nil {
+		t.Fatalf("in-window pending Reconcile() error = %v", err)
+	}
+	if result.RequeueAfter != observationRequeueDelay {
+		t.Fatalf("RequeueAfter = %v, want %v to keep the verification wait", result.RequeueAfter, observationRequeueDelay)
+	}
+	var waiting courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &waiting); err != nil {
+		t.Fatalf("get run inside the retry window: %v", err)
+	}
+	if waiting.Status.Phase != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase = %q, want the run to keep its verification wait inside the window", waiting.Status.Phase)
+	}
+	if len(item.reports) != 0 {
+		t.Fatalf("reports = %#v, want none while the verification wait holds", item.reports)
+	}
+	// The window passes without a completed settlement: the pending wake parks.
+	now = now.Add(noChangeSettleRetryBound)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("post-bound pending Reconcile() error = %v", err)
+	}
+	var parked courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &parked); err != nil {
+		t.Fatalf("get run after the exhausted window: %v", err)
+	}
+	if parked.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want an exhausted window to park for an operator", parked.Status.Phase)
+	}
+	if len(item.reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one park report", item.reports)
+	}
+	if item.reports[0].Result != source.ResultBlocked || item.reports[0].State != source.StateNeedsHuman {
+		t.Fatalf("report = %#v, want a blocked NeedsHuman park, never an unverified claim", item.reports[0])
+	}
+	if !strings.Contains(item.reports[0].Error, "retry window") {
+		t.Fatalf("report error = %q, want it to name the exhausted retry window", item.reports[0].Error)
+	}
+	// The park is terminal: later wakes publish nothing more and read nothing.
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("post-park Reconcile() error = %v", err)
+	}
+	if len(item.reports) != 1 || reads != 1 {
+		t.Fatalf("reports = %d, reads = %d, want the park reported exactly once and no read after it", len(item.reports), reads)
+	}
+}
+
+// A failed observation is bounded the same way: repeated Observer errors
+// return before any settlement, so once the window is anchored an exhausted
+// window parks instead of requeueing the run indefinitely (#1136 review).
+func TestDeclaredNoChangeRetryWindowBoundsFailedObservationWake(t *testing.T) {
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	client := phaseClient(t, run)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	observer := &stepWorldObserver{
+		steps: []PRObservation{greenObservation("abc", "check-a"), greenObservation("abc", "check-a"), {}},
+		errs:  []error{nil, nil, errors.New("forge unreachable")},
+	}
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+		Observer:     observer,
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			return PRFeedbackEvidence{}, transientResolutionError{}
+		}),
+		Now: func() time.Time { return now },
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("first Reconcile() error = %v", err)
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("anchoring settle Reconcile() error = %v", err)
+	}
+	// Inside the window: the failed observation keeps the verification wait.
+	result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
+	if err != nil {
+		t.Fatalf("in-window failed-observation Reconcile() error = %v", err)
+	}
+	if result.RequeueAfter != observationRequeueDelay {
+		t.Fatalf("RequeueAfter = %v, want %v to keep the verification wait", result.RequeueAfter, observationRequeueDelay)
+	}
+	var waiting courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &waiting); err != nil {
+		t.Fatalf("get run inside the retry window: %v", err)
+	}
+	if waiting.Status.Phase != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase = %q, want the run to keep its verification wait inside the window", waiting.Status.Phase)
+	}
+	if len(item.reports) != 0 {
+		t.Fatalf("reports = %#v, want none while the verification wait holds", item.reports)
+	}
+	// The window passes: the failed observation parks, carrying the PR.
+	now = now.Add(noChangeSettleRetryBound)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("post-bound failed-observation Reconcile() error = %v", err)
+	}
+	var parked courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &parked); err != nil {
+		t.Fatalf("get run after the exhausted window: %v", err)
+	}
+	if parked.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want an exhausted window to park for an operator", parked.Status.Phase)
+	}
+	if len(item.reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one park report", item.reports)
+	}
+	if item.reports[0].Result != source.ResultBlocked || item.reports[0].State != source.StateNeedsHuman {
+		t.Fatalf("report = %#v, want a blocked NeedsHuman park, never an unverified claim", item.reports[0])
+	}
+	if item.reports[0].PR != "42" {
+		t.Fatalf("report PR = %q, want the carried PR 42", item.reports[0].PR)
+	}
+	if !strings.Contains(item.reports[0].Error, "retry window") {
+		t.Fatalf("report error = %q, want it to name the exhausted retry window", item.reports[0].Error)
+	}
+}
+
+// A completed read ends the retry wait: once the bounded reviewer follow-up
+// started, the follow-up's own bound governs the wake — an expired no-change
+// retry window does not park the follow-up wait early (#1136 review).
+func TestDeclaredNoChangeRetryWindowYieldsToStartedFollowUp(t *testing.T) {
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	client := phaseClient(t, run)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	const answeredEvidence = "forge list-reviews: comment-only reviewer feedback followed by a comment from the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; a reviewer decision on the questions is pending"
+	pendingChecks := PRObservation{PR: "42", Head: "abc", Checks: []CheckObservation{{Name: "check-a", State: CheckStatePending}}}
+	observer := &stepWorldObserver{steps: []PRObservation{
+		greenObservation("abc", "check-a"),
+		greenObservation("abc", "check-a"),
+		greenObservation("abc", "check-a"),
+		pendingChecks,
+	}}
+	followUp := &fakeReviewerFollowUp{}
+	reads := 0
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+		Observer:     observer,
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			reads++
+			if reads == 1 {
+				return PRFeedbackEvidence{}, transientResolutionError{}
+			}
+			return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
+		}),
+		ReviewerFollowUp: followUp,
+		Now:              func() time.Time { return now },
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("first Reconcile() error = %v", err)
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("anchoring settle Reconcile() error = %v", err)
+	}
+	// The follow-up wake reads answered questions and starts the bounded wait.
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("follow-up start Reconcile() error = %v", err)
+	}
+	if followUp.posts != 1 {
+		t.Fatalf("follow-up posts = %d, want exactly one", followUp.posts)
+	}
+	// Inside the no-change window: the pending wake keeps the wait.
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("in-window pending Reconcile() error = %v", err)
+	}
+	// The no-change window passes while the follow-up bound still holds: the
+	// follow-up wait keeps holding, and the retry window parks nothing.
+	now = now.Add(noChangeSettleRetryBound)
+	result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
+	if err != nil {
+		t.Fatalf("post-bound pending Reconcile() error = %v", err)
+	}
+	if result.RequeueAfter != observationRequeueDelay {
+		t.Fatalf("RequeueAfter = %v, want %v for the follow-up wait to keep the verification wait", result.RequeueAfter, observationRequeueDelay)
+	}
+	var updated courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if updated.Status.Phase != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase = %q, want the follow-up wait to hold past the expired no-change window", updated.Status.Phase)
+	}
+	if len(item.reports) != 0 {
+		t.Fatalf("reports = %#v, want no report while the follow-up wait holds", item.reports)
+	}
+}
+
 // A re-presented attempt against unchanged feedback evidence must never drift
 // into settlement: comment-only evidence — a fresh review comment or human
 // request without a push — parks for an operator on every attempt exactly as
@@ -872,6 +1106,28 @@ func (o *switchingWorldObserver) Observe(context.Context, string, HeadRef) (PROb
 		return o.settle, nil
 	}
 	return o.retry, o.retryErr
+}
+
+// stepWorldObserver serves one observation per Observe call, repeating the
+// last entry once the list is exhausted; errs[i] is the error served with
+// steps[i] when present.
+type stepWorldObserver struct {
+	steps []PRObservation
+	errs  []error
+	calls int
+}
+
+func (o *stepWorldObserver) Observe(context.Context, string, HeadRef) (PRObservation, error) {
+	i := o.calls
+	o.calls++
+	if i >= len(o.steps) {
+		i = len(o.steps) - 1
+	}
+	var err error
+	if i < len(o.errs) {
+		err = o.errs[i]
+	}
+	return o.steps[i], err
 }
 
 // The #1117 regression timeline, replayed at settlement: the trusted

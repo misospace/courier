@@ -2084,6 +2084,9 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	}
 	observation, err := r.Observer.Observe(ctx, run.Spec.Repo, controllerHeadRef(run))
 	if err != nil {
+		if r.noChangeSettleRetryExpired(run) {
+			return r.parkNoChangeSettleRetryExpired(ctx, run, run.Status.PR)
+		}
 		return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 	}
 	pr := observation.PR
@@ -2181,6 +2184,11 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	if r.reviewerFollowUpBoundPassed(run) {
 		return r.parkReviewerFollowUpExpired(ctx, run, pr)
 	}
+	// The anchored no-change retry window bounds every verification wait,
+	// not only the retry-read path.
+	if r.noChangeSettleRetryExpired(run) {
+		return r.parkNoChangeSettleRetryExpired(ctx, run, pr)
+	}
 	return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 }
 
@@ -2252,6 +2260,28 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 		"run", run.Name, "readable", readable, "verdict", string(evidence.Verdict))
 	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
 		error: reason,
+	}, nil)
+}
+
+// noChangeSettleRetryExpired reports whether the anchored verification retry
+// window passed without a completed settlement. A started follow-up ended the
+// retry wait with its completed read, so the follow-up's own bound governs.
+func (r *CoderRunReconciler) noChangeSettleRetryExpired(run *courierv1alpha1.CoderRun) bool {
+	if run.Status.NoChangeSettleRetrySince == nil || run.Status.ReviewerFollowUp != nil {
+		return false
+	}
+	return !r.clock().Before(run.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound))
+}
+
+// parkNoChangeSettleRetryExpired parks a run whose bounded verification retry
+// window passed without a completed settlement: the waits that only requeue —
+// pending checks, failed observations — are bounded by the same window, so
+// the run cannot stay an active owner past its budget.
+func (r *CoderRunReconciler) parkNoChangeSettleRetryExpired(ctx context.Context, run *courierv1alpha1.CoderRun, pr string) (ctrl.Result, error) {
+	log.FromContext(ctx).V(1).Info("no-change settlement retry window exhausted without a completed settlement; parking for an operator decision",
+		"run", run.Name, "pr", pr)
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+		error: fmt.Sprintf("no changes pushed; the bounded %s verification retry window expired before the settlement completed, so resolution is not verified", noChangeSettleRetryBound),
 	}, nil)
 }
 
