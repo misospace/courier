@@ -596,7 +596,11 @@ on the run branch; the declaration never substitutes for that check (#169):
   parks exactly as a `needs_decision` declaration parks. The executor exits
   `2` to **NeedsHuman** with its own terminal category `escalated`, and the
   source receives its own `escalated` lifecycle result with the brief and the
-  target. The source item stays live (`in-progress`) instead of being parked
+  target. The Dispatch adapter declares the `escalation-outcome` capability on
+  every next-task poll and sends the escalated outcome only when the intake
+  acknowledgment grants it: a peer that predates the capability receives the
+  prior human-decision blocked report and queue mark, never an outcome it
+  cannot parse. The source item stays live (`in-progress`) instead of being parked
   for a human, because the addressee is the escalation target and not a
   person. The operator records the escalation on `status.escalation`, fenced to
   the coordinator pod that declared it. The record rides the same fenced

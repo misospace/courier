@@ -36,7 +36,7 @@ func TestHTTPClientReportEscalatedSendsTheEscalationOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}})
+	id := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}, escalationOutcomeGranted: true})
 	lifecycle := source.Lifecycle{
 		State:  source.StateInProgress,
 		Result: source.ResultEscalated,
@@ -113,9 +113,10 @@ func TestHTTPClientReportEscalatedNeverAdvancesAttemptAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := EncodeWorkID(Task{
-		Type:        "followup-pr",
-		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
-		PRFixItem:   &PRFixItem{ID: "queue-item", Generation: 3, HandoutToken: "fence-token"},
+		Type:                     "followup-pr",
+		PullRequest:              &PullRequest{Repo: "acme/widgets", Number: 42},
+		PRFixItem:                &PRFixItem{ID: "queue-item", Generation: 3, HandoutToken: "fence-token"},
+		escalationOutcomeGranted: true,
 	})
 	lifecycle := source.Lifecycle{
 		State:  source.StateInProgress,
@@ -137,11 +138,74 @@ func TestHTTPClientReportEscalatedNeverAdvancesAttemptAccounting(t *testing.T) {
 	}
 }
 
-// TestHTTPClientReportEscalatedIsUnsupportedByAnOlderPeer pins the
-// compatibility posture: a Dispatch that does not know the outcome rejects
-// the report, and the operator parks it pending an explicit retry. The run is
-// never treated as failed.
-func TestHTTPClientReportEscalatedIsUnsupportedByAnOlderPeer(t *testing.T) {
+// TestHTTPClientReportEscalatedWithoutGrantKeepsTheHumanDecisionOutcome pins
+// the capability gate (#930 review): the escalated outcome is sent only when
+// the poll's intake acknowledgment granted escalation-outcome:1. A peer that
+// predates the capability receives the prior human-decision settlement — a
+// blocked report and the PR-fix queue mark — never an outcome it cannot parse
+// and never a report parked pending manual retry.
+func TestHTTPClientReportEscalatedWithoutGrantKeepsTheHumanDecisionOutcome(t *testing.T) {
+	var outcomes []string
+	var paths []string
+	marked := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == "/api/pr-fix-queue/mark" {
+			var mark map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&mark); err != nil {
+				t.Fatal(err)
+			}
+			if mark["status"] != "BLOCKED" {
+				t.Fatalf("mark status = %v, want BLOCKED", mark["status"])
+			}
+			marked = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			return
+		}
+		var request map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if outcome, ok := request["outcome"].(string); ok {
+			outcomes = append(outcomes, outcome)
+		}
+		if _, ok := request["escalation"]; ok {
+			t.Fatal("the blocked fallback carried an escalation block")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := EncodeWorkID(Task{
+		Type:        "followup-pr",
+		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
+		PRFixItem:   &PRFixItem{ID: "queue-item", Generation: 3, HandoutToken: "fence-token"},
+	})
+	if err := client.Report(context.Background(), id, source.Lifecycle{
+		State:      source.StateInProgress,
+		Result:     source.ResultEscalated,
+		Error:      "which queue should the worker consume?",
+		Escalation: &source.EscalationReport{Target: "design-review-lane", DecisionNeeded: "which queue should the worker consume?"},
+	}); err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if len(outcomes) != 1 || outcomes[0] != "blocked" {
+		t.Fatalf("outcomes = %#v, want the prior human-decision blocked report", outcomes)
+	}
+	if !marked {
+		t.Fatalf("paths = %#v, want the PR-fix queue mark beside the blocked report", paths)
+	}
+}
+
+// TestHTTPClientReportEscalatedGrantedButRejectedIsUnsupportedClassified keeps
+// the rejection classification for a peer that granted the capability but
+// still refused the outcome: the skew surfaces as ErrUnsupportedOutcome and
+// the report parks pending an explicit retry, never as a failed run.
+func TestHTTPClientReportEscalatedGrantedButRejectedIsUnsupportedClassified(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"Invalid outcome. Must be one of: pr_opened, pr_updated, issue_updated, issue_closed, blocked, failed"}`))
@@ -151,7 +215,7 @@ func TestHTTPClientReportEscalatedIsUnsupportedByAnOlderPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}})
+	id := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}, escalationOutcomeGranted: true})
 	err = client.Report(context.Background(), id, source.Lifecycle{
 		State:      source.StateInProgress,
 		Result:     source.ResultEscalated,
@@ -163,5 +227,80 @@ func TestHTTPClientReportEscalatedIsUnsupportedByAnOlderPeer(t *testing.T) {
 	}
 	if errors.Is(err, source.ErrPermanentRefusal) {
 		t.Fatal("the rejection is a version skew, not a permanent refusal")
+	}
+}
+
+// TestDiscoverDeclaresEscalationOutcomeCapabilityAndThreadsTheGrant pins the
+// negotiation half of the gate (#930 review): every next-task poll declares
+// escalation-outcome:1, and the intake acknowledgment's verdict rides the
+// encoded work descriptor to the report boundary. An older peer that sends no
+// acknowledgment grants nothing.
+func TestDiscoverDeclaresEscalationOutcomeCapabilityAndThreadsTheGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		intake  map[string]any
+		granted bool
+	}{
+		{
+			name: "granted",
+			intake: map[string]any{
+				"version": 1, "scope": "rebase-only", "scopeEnforced": true,
+				"capabilities": []any{map[string]any{"name": "escalation-outcome", "requested": 1, "granted": true}},
+			},
+			granted: true,
+		},
+		{
+			name: "ungranted",
+			intake: map[string]any{
+				"version": 1, "scope": "rebase-only", "scopeEnforced": true,
+				"capabilities": []any{map[string]any{"name": "escalation-outcome", "requested": 1, "granted": false}},
+			},
+			granted: false,
+		},
+		{
+			name:    "no acknowledgment",
+			intake:  nil,
+			granted: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/agents/worker/next-task" {
+					t.Fatalf("unexpected path %q", r.URL.Path)
+				}
+				q := r.URL.Query()
+				if caps := q.Get("capabilities"); caps != "pr-ownership-evidence:1,escalation-outcome:1" {
+					t.Fatalf("poll capabilities = %q, want the escalation-outcome capability declared", caps)
+				}
+				body := map[string]any{
+					"type": "implement", "shouldRun": true,
+					"issue": map[string]any{"id": "issue-1", "repoFullName": "acme/widgets", "number": 42},
+				}
+				if tc.intake != nil {
+					body["intake"] = tc.intake
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(body)
+			}))
+			defer server.Close()
+			client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			items, err := client.Discover(context.Background())
+			if err != nil {
+				t.Fatalf("Discover: %v", err)
+			}
+			if len(items) != 1 {
+				t.Fatalf("items = %#v, want one offer", items)
+			}
+			d, err := decodeWorkID(items[0].ID)
+			if err != nil {
+				t.Fatalf("decode work ID: %v", err)
+			}
+			if d.EscalationOutcome != tc.granted {
+				t.Fatalf("descriptor EscalationOutcome = %v, want %v", d.EscalationOutcome, tc.granted)
+			}
+		})
 	}
 }
