@@ -1482,6 +1482,46 @@ func TestCarriesBranchChangesRefusesTheBuiltinUnionDriver(t *testing.T) {
 	}
 }
 
+// The proof merge must read the stored bytes, not renormalized stages. With
+// merge.renormalize enabled and a conversion rule canonicalising to LF, a repo
+// that stores a file in a non-canonical representation would otherwise have the
+// merge renormalise its stages and answer the tree comparison from the
+// normalized content, rejecting a branch that carries every change. The
+// -c merge.renormalize=false override keeps the verdict on the stored form.
+func TestCarriesBranchChangesComparesStoredContentWithRenormalizeEnabled(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	git(t, root, "config", "merge.renormalize", "true")
+	writeFile(t, filepath.Join(root, ".gitattributes"), "*.txt text eol=lf\n")
+	storeRaw(t, root, "f.txt", "a\r\nb\r\nc\r\nd\r\ne\r\n")
+	git(t, root, "add", "--", ".gitattributes")
+	git(t, root, "commit", "-m", "base: initial")
+	fork, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "branch", "upstream", fork)
+	git(t, root, "checkout", "-f", "-b", "work")
+	storeRaw(t, root, "f.txt", "a\r\nB\r\nc\r\nd\r\ne\r\n")
+	git(t, root, "commit", "-m", "work: edit the second line")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-f", "-b", "rebased", fork)
+	storeRaw(t, root, "f.txt", "a\r\nB\r\nc\r\nD\r\ne\r\n")
+	git(t, root, "commit", "-m", "rebased: edit the second and fourth lines")
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "rebased")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesBranchChanges = false, want the stored-content verdict to carry the change despite merge.renormalize=true")
+	}
+}
+
 func initBare(t *testing.T, directory string) {
 	t.Helper()
 	git(t, filepath.Dir(directory), "init", "--bare", directory)
@@ -1508,6 +1548,20 @@ func writeFile(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// storeRaw stages path with content's exact bytes, bypassing the clean filter.
+// Renormalize only engages on a stage whose stored form is not the canonical
+// one, so the fixtures need blobs the conversion rules would not produce.
+func storeRaw(t *testing.T, directory, path, content string) {
+	t.Helper()
+	writeFile(t, filepath.Join(directory, path), content)
+	out, err := gitOutput(directory, "hash-object", "-w", "--no-filters", "--", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid := strings.TrimSpace(string(out))
+	git(t, directory, "update-index", "--add", "--cacheinfo", "100644,"+oid+","+path)
 }
 
 func mustRead(t *testing.T, path string) []byte {

@@ -903,11 +903,14 @@ func (w *Workspace) CommitCount(ctx context.Context, from, to string) (int, erro
 // false — a rebased head is published only on tree equality, never on a guess.
 //
 // The verdict is only sound for one fork point and for a merge that cannot
-// settle a divergence on its own: several best merge bases leave the same
-// merge answering differently under each, and a merge driver — configured or
-// git's built-in union — can keep one side of a divergent path and report
-// success, handing back the rebased tree as proof of a change the driver
-// discarded. Both shapes refuse instead of guessing.
+// settle a divergence on its own or renormalize its stages: several best merge
+// bases leave the same merge answering differently under each, a merge driver —
+// configured or git's built-in union — can keep one side of a divergent path and
+// report success, handing back the rebased tree as proof of a change the driver
+// discarded, and renormalization can erase the representation difference the
+// tree comparison turns on. The first two shapes refuse instead of guessing;
+// renormalization is disabled rather than refused, so the proof merge compares
+// the stored content whatever the repository's merge.renormalize says.
 func (w *Workspace) CarriesBranchChanges(ctx context.Context, baseRef, origHead, rebasedHead string) (bool, error) {
 	out, err := run(ctx, w.Directory, "merge-base", "--all", baseRef, origHead)
 	if err != nil {
@@ -928,7 +931,9 @@ func (w *Workspace) CarriesBranchChanges(ctx context.Context, baseRef, origHead,
 	if err != nil {
 		return false, err
 	}
-	out, err = run(ctx, w.Directory, append(driverArgs, "merge-tree", "--write-tree", "--merge-base="+base, rebasedHead, origHead)...)
+	// -c outranks every config scope, so the proof merge renormalizes nothing
+	// and the tree comparison reads the stored bytes, not normalized stages.
+	out, err = run(ctx, w.Directory, append(driverArgs, "-c", "merge.renormalize=false", "merge-tree", "--write-tree", "--merge-base="+base, rebasedHead, origHead)...)
 	if err != nil {
 		// merge-tree exits 1 on conflicts — the one verdict it renders
 		// outside the tree comparison. Any other failure could not merge.
