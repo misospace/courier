@@ -1166,6 +1166,63 @@ func TestDroppedCommitsIgnoresAnUpstreamEditBesideTheReplayedChange(t *testing.T
 	}
 }
 
+// Two commits making the same one-line replacement at different positions in
+// one file share a context-free change identity. When upstream takes the
+// first and the replay keeps the second, one replayed commit must account for
+// only one original: marking both originals carried would report no drop
+// against the one-commit count fall and refuse a valid rebase.
+func TestDroppedCommitsMatchesEachReplayedCommitToOnlyOneOriginal(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(root, "work.txt"), "one\ndup\nthree\nfour\nfive\ndup\nseven\neight\nnine\nten\n")
+	commit(t, root, "base: initial")
+	base, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	// The first occurrence, replaced.
+	writeFile(t, filepath.Join(root, "work.txt"), "one\nfixed\nthree\nfour\nfive\ndup\nseven\neight\nnine\nten\n")
+	commit(t, root, "work: fix first")
+	first, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second occurrence, replaced: the same context-free change in a
+	// different place.
+	writeFile(t, filepath.Join(root, "work.txt"), "one\nfixed\nthree\nfour\nfive\nfixed\nseven\neight\nnine\nten\n")
+	commit(t, root, "work: fix second")
+	second, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream takes the first fix independently.
+	git(t, root, "checkout", "-b", "upstream", base)
+	writeFile(t, filepath.Join(root, "work.txt"), "one\nfixed\nthree\nfour\nfive\ndup\nseven\neight\nnine\nten\n")
+	commit(t, root, "upstream: fix first")
+	// The replay: upstream drops the first fix as already applied and carries
+	// the second.
+	git(t, root, "checkout", "-b", "rebased", "upstream")
+	writeFile(t, filepath.Join(root, "work.txt"), "one\nfixed\nthree\nfour\nfive\nfixed\nseven\neight\nnine\nten\n")
+	commit(t, root, "work: fix second")
+
+	workspace := &Workspace{Directory: root}
+	dropped, err := workspace.DroppedCommits(ctx, "upstream", "feature/work", "rebased")
+	if err != nil {
+		t.Fatalf("DroppedCommits: %v", err)
+	}
+	if len(dropped) != 1 || dropped[0] != first {
+		t.Fatalf("DroppedCommits = %v, want only the upstream-dropped first fix %q", dropped, first)
+	}
+	for _, got := range dropped {
+		if got == second {
+			t.Fatal("DroppedCommits named the replayed second fix, whose change the rebased history carries")
+		}
+	}
+}
+
 // MergeCommits must name exactly the merge commits of the range: the replay
 // flattens them, and a merge's own edit is carried by no replayed commit, so a
 // caller reconciling dropped commits needs the merges named separately.
@@ -1371,6 +1428,162 @@ func TestCarriesCommitChangeRefusesARevertedModeChange(t *testing.T) {
 	}
 	if dirty, err := gitOutput(root, "status", "--porcelain"); err != nil || len(dirty) != 0 {
 		t.Fatalf("workspace status after the check = %q (%v), want untouched", dirty, err)
+	}
+}
+
+// The tip proof must judge the change, not the patch's original context. An
+// upstream that lands the PR's edit and then edits a line inside that hunk's
+// context still carries the change; a check that reverse-applies the commit's
+// patch against that context would refuse a drop the tip proves, blocking a
+// valid rebase.
+func TestCarriesCommitChangeAcceptsDriftedContextAroundTheDroppedChange(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "work.txt"), "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n")
+	commit(t, root, "base: initial")
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "work.txt"), "l1\nl2\nl3\nl4\nl5-pr\nl6\nl7\nl8\nl9\nl10\n")
+	commit(t, root, "work: edit line five")
+	edit, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream lands the same edit independently, then edits line eight —
+	// inside the landed edit's hunk context. The context moved; the change
+	// is at the tip.
+	git(t, root, "checkout", "-b", "upstream", "feature/work~1")
+	writeFile(t, filepath.Join(root, "work.txt"), "l1\nl2\nl3\nl4\nl5-pr\nl6\nl7\nl8\nl9\nl10\n")
+	commit(t, root, "upstream: edit line five")
+	writeFile(t, filepath.Join(root, "work.txt"), "l1\nl2\nl3\nl4\nl5-pr\nl6\nl7\nl8-up\nl9\nl10\n")
+	commit(t, root, "upstream: edit line eight")
+
+	workspace := &Workspace{Directory: root}
+	carried, err := workspace.CarriesCommitChange(ctx, "upstream", edit)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesCommitChange = false, want the change whose context the upstream drifted")
+	}
+	if dirty, err := gitOutput(root, "status", "--porcelain"); err != nil || len(dirty) != 0 {
+		t.Fatalf("workspace status after the check = %q (%v), want untouched", dirty, err)
+	}
+}
+
+// A commit's change is more than its text hunks. When upstream lands a commit
+// that edits text and flips a mode, then reverts only one of the two, the tip
+// carries only part of the change and must refuse the drop. A reverse-patch
+// check reads either partial tip as carried: the applying part moves the tree
+// while the reverted mode only warns, or the mode alone applies while the
+// reverted text hunk is what fails.
+func TestCarriesCommitChangeRefusesARevertedPartOfAMixedCommit(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "script.sh"), "one\ntwo\n")
+	commit(t, root, "base: initial")
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "script.sh"), "one\ntwo\nextra\n")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "work: add a line and flip the exec bit")
+	mixed, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream lands the same commit and reverts only the exec bit.
+	git(t, root, "checkout", "-b", "upstream-mode-reverted", "feature/work~1")
+	writeFile(t, filepath.Join(root, "script.sh"), "one\ntwo\nextra\n")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "upstream: same mixed commit")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "upstream: revert the exec bit")
+	// Upstream lands it and reverts only the text.
+	git(t, root, "checkout", "-b", "upstream-text-reverted", "feature/work~1")
+	writeFile(t, filepath.Join(root, "script.sh"), "one\ntwo\nextra\n")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "upstream: same mixed commit")
+	writeFile(t, filepath.Join(root, "script.sh"), "one\ntwo\n")
+	commit(t, root, "upstream: revert the added line")
+	// Upstream lands it and keeps it.
+	git(t, root, "checkout", "-b", "upstream-carried", "feature/work~1")
+	writeFile(t, filepath.Join(root, "script.sh"), "one\ntwo\nextra\n")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "upstream: same mixed commit")
+
+	workspace := &Workspace{Directory: root}
+	for _, ref := range []string{"upstream-mode-reverted", "upstream-text-reverted"} {
+		carried, err := workspace.CarriesCommitChange(ctx, ref, mixed)
+		if err != nil {
+			t.Fatalf("CarriesCommitChange(%s): %v", ref, err)
+		}
+		if carried {
+			t.Fatalf("CarriesCommitChange(%s) = true, want the part the upstream reverted refused", ref)
+		}
+	}
+	carried, err := workspace.CarriesCommitChange(ctx, "upstream-carried", mixed)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesCommitChange = false, want the fully carried mixed commit to pass")
+	}
+	if dirty, err := gitOutput(root, "status", "--porcelain"); err != nil || len(dirty) != 0 {
+		t.Fatalf("workspace status after the check = %q (%v), want untouched", dirty, err)
+	}
+}
+
+// replayBaseFor has no parent for a root commit, so its replay merges
+// against the empty tree: an identical independent root is carried, and a
+// tip without the file replays the addition and refuses the drop.
+func TestCarriesCommitChangeReplaysARootCommitAgainstTheEmptyTree(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "script.sh"), "one\ntwo\n")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "root: the whole tree")
+	first, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An orphan branch carrying the same file and mode with its own root.
+	git(t, root, "checkout", "--orphan", "twin")
+	commit(t, root, "twin: the whole tree")
+	// An orphan branch that never carries it.
+	git(t, root, "checkout", "--orphan", "other")
+	if err := os.Remove(filepath.Join(root, "script.sh")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "other.txt"), "other\n")
+	commit(t, root, "other: unrelated root")
+
+	workspace := &Workspace{Directory: root}
+	carried, err := workspace.CarriesCommitChange(ctx, "twin", first)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesCommitChange = false, want the identical twin root to carry the change")
+	}
+	carried, err = workspace.CarriesCommitChange(ctx, "other", first)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesCommitChange = true, want the root without the file refused")
 	}
 }
 

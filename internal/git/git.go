@@ -917,8 +917,14 @@ const emptyPatchIdentity = "empty"
 // equivalent to an equally empty twin while the replay keeps it. The
 // identities decide, and a caller pairs them with the count to confirm the
 // named commits explain the fall.
+//
+// A replayed commit accounts for at most one original. Two commits making
+// the same change at different positions share one context-free identity,
+// and one replayed commit proves only that one of them was carried: if
+// upstream took the first and the replay kept the second, the first is a
+// drop the count fell for, not a commit the set lookup may spare.
 func (w *Workspace) DroppedCommits(ctx context.Context, baseRef, origHead, rebasedHead string) ([]string, error) {
-	carried, err := w.replayedChangeIdentities(ctx, baseRef, rebasedHead)
+	carried, err := w.replayedChangeCounts(ctx, baseRef, rebasedHead)
 	if err != nil {
 		return nil, err
 	}
@@ -932,28 +938,31 @@ func (w *Workspace) DroppedCommits(ctx context.Context, baseRef, origHead, rebas
 		if err != nil {
 			return nil, err
 		}
-		if !carried[identity] {
-			dropped = append(dropped, oid)
+		if carried[identity] > 0 {
+			carried[identity]--
+			continue
 		}
+		dropped = append(dropped, oid)
 	}
 	return dropped, nil
 }
 
-// replayedChangeIdentities returns the set of change identities the rebased
-// history carries on top of baseRef: every non-merge commit of the replayed
-// range, identified by its context-free patch.
-func (w *Workspace) replayedChangeIdentities(ctx context.Context, baseRef, rebasedHead string) (map[string]bool, error) {
+// replayedChangeCounts returns how many of the replayed commits carry each
+// change identity: every non-merge commit of the replayed range, identified
+// by its context-free patch. The count, not mere presence, is what stops one
+// replayed commit from marking several originals as carried.
+func (w *Workspace) replayedChangeCounts(ctx context.Context, baseRef, rebasedHead string) (map[string]int, error) {
 	oids, err := w.commitsInRange(ctx, baseRef, rebasedHead)
 	if err != nil {
 		return nil, err
 	}
-	carried := make(map[string]bool, len(oids))
+	carried := make(map[string]int, len(oids))
 	for _, oid := range oids {
 		identity, err := w.commitChangeIdentity(ctx, oid)
 		if err != nil {
 			return nil, err
 		}
-		carried[identity] = true
+		carried[identity]++
 	}
 	return carried, nil
 }
@@ -1047,78 +1056,95 @@ func (w *Workspace) MergeCommits(ctx context.Context, from, to string) ([]string
 }
 
 // CarriesCommitChange reports whether the tree at ref still carries the change
-// commit makes: the commit's own patch reverse-applies against ref and moves
-// ref's tree.
+// commit makes: replaying the commit onto ref with a full three-way merge
+// changes nothing.
 //
 // A patch the upstream base carries in its history may be absent from the
 // tip's tree — upstream added the change and later reverted it — and a
 // replay drops such a commit as previously applied, so the change would be
 // lost from the published branch. This check is what tells that drop from one
-// the tip still proves. A mode-only change needs the tree comparison to be
-// proved: git apply accepts a mode-only patch whose expected mode the tip no
-// longer carries — it warns and changes nothing — so exit status alone would
-// read a reverted mode change as carried.
+// the tip still proves. Reverse-applying the commit's patch instead would
+// decide the verdict by the patch's original context and mode expectations:
+// an upstream edit beside the carried change would refuse a change the tip
+// has, and a patch whose text applies while its mode silently does not would
+// accept a change the tip lost. A three-way replay judges the change itself:
+// a carried change merges to the tip's own tree, a reverted part — text or
+// mode — replays and moves it. A replay that conflicts cannot prove the tip
+// carries the change and reports false.
 //
-// An empty commit carries no change and always reports true: dropping one
-// cannot lose work. A patch that no longer applies against ref reports false;
-// a check that could not run reports the error, never a guess.
+// An empty commit replays nothing and always reports true: dropping one
+// cannot lose work. A check that could not run reports the error, never a guess.
 func (w *Workspace) CarriesCommitChange(ctx context.Context, ref, commit string) (bool, error) {
-	// --binary makes the patch applicable: without it git summarizes a binary
-	// change instead of emitting one, and the check would refuse a change the
-	// tip does carry.
-	patch, err := run(ctx, w.Directory, "show", "--format=", "--binary", commit)
+	mergeBase, err := w.replayBaseFor(ctx, commit)
 	if err != nil {
 		return false, err
 	}
-	if len(bytes.TrimSpace(patch)) == 0 {
-		return true, nil
-	}
-	patchFile, err := os.CreateTemp("", "courier-carries-patch-")
+	tipTree, err := w.treeOID(ctx, ref)
 	if err != nil {
 		return false, err
 	}
-	patchPath := patchFile.Name()
-	defer os.Remove(patchPath)
-	if _, err := patchFile.Write(patch); err != nil {
-		patchFile.Close()
-		return false, err
-	}
-	if err := patchFile.Close(); err != nil {
-		return false, err
-	}
-	// The check reads ref's tree through a temporary index, so it never
-	// disturbs the workspace's own index or checkout.
-	indexFile, err := os.CreateTemp("", "courier-carries-index-")
+	out, err := run(ctx, w.Directory, "merge-tree", "--write-tree", "--merge-base="+mergeBase, ref, commit)
 	if err != nil {
-		return false, err
-	}
-	index := indexFile.Name()
-	indexFile.Close()
-	defer os.Remove(index)
-	env := []string{"GIT_INDEX_FILE=" + index}
-	if _, err := runWithEnv(ctx, w.Directory, env, "read-tree", ref); err != nil {
-		return false, err
-	}
-	before, err := runWithEnv(ctx, w.Directory, env, "write-tree")
-	if err != nil {
-		return false, err
-	}
-	if _, err := runWithEnv(ctx, w.Directory, env, "apply", "--cached", "--reverse", patchPath); err != nil {
-		// git apply exits 1 when the patch does not apply — the definitive
-		// "not carried" verdict. Any other failure could not run the check.
+		// merge-tree exits 1 on conflicts — the one verdict it renders
+		// outside the tree comparison. Any other failure could not merge.
 		if exitCode(err) == 1 {
 			return false, nil
 		}
 		return false, err
 	}
-	after, err := runWithEnv(ctx, w.Directory, env, "write-tree")
-	if err != nil {
-		return false, err
+	replayed, ok := canonicalOID(firstLine(out))
+	if !ok {
+		return false, fmt.Errorf("git merge-tree: unexpected output %q", firstLine(out))
 	}
-	// The reverse patch must move the tree. An unchanged tree means git
-	// applied nothing — the mode-mismatch warning case — so the tip does not
-	// carry the change.
-	return !bytes.Equal(bytes.TrimSpace(before), bytes.TrimSpace(after)), nil
+	return replayed == tipTree, nil
+}
+
+// replayBaseFor returns the commit's parent for the three-way replay, or the
+// empty tree for a root commit, which has no parent to merge against.
+func (w *Workspace) replayBaseFor(ctx context.Context, commit string) (string, error) {
+	out, err := run(ctx, w.Directory, "rev-list", "--parents", "-n", "1", commit)
+	if err != nil {
+		return "", err
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 || fields[0] == "" {
+		return "", fmt.Errorf("git rev-list: unexpected output %q", strings.TrimSpace(string(out)))
+	}
+	if len(fields) > 1 {
+		_, parent := canonicalOID(fields[1])
+		if !parent {
+			return "", fmt.Errorf("git rev-list: unexpected parent %q", fields[1])
+		}
+		return fields[1], nil
+	}
+	// The empty tree answers in any hash algorithm; hard-coding SHA-1's would not.
+	empty, err := run(ctx, w.Directory, "hash-object", "-t", "tree", "/dev/null")
+	if err != nil {
+		return "", err
+	}
+	oid, ok := canonicalOID(strings.TrimSpace(string(empty)))
+	if !ok {
+		return "", fmt.Errorf("git hash-object: unexpected empty tree %q", strings.TrimSpace(string(empty)))
+	}
+	return oid, nil
+}
+
+// treeOID resolves a revision's tree.
+func (w *Workspace) treeOID(ctx context.Context, rev string) (string, error) {
+	out, err := run(ctx, w.Directory, "rev-parse", "--verify", "--quiet", rev+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	oid, ok := canonicalOID(strings.TrimSpace(string(out)))
+	if !ok {
+		return "", fmt.Errorf("git rev-parse: unexpected tree %q", strings.TrimSpace(string(out)))
+	}
+	return oid, nil
+}
+
+func firstLine(out []byte) string {
+	line, _, _ := strings.Cut(string(out), "\n")
+	return strings.TrimSpace(line)
 }
 
 // RebaseConflictError reports a rebase that stopped on conflicting paths. It
