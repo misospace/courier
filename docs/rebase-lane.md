@@ -66,16 +66,24 @@ binary takes an explicit branch before workspace preparation:
     identity computed without the diff context, so an upstream edit beside a
     retained commit's change moves the patch text while the change survives,
     and the retained commit is never read as dropped. A replayed commit
-    accounts for at most one original: two commits making the same change at
-    different positions share one context-free identity, and only a count of
-    replayed commits per identity tells one carried original from several
-    spared ones. The tip proof replays the dropped commit onto the tip with a
-    full three-way merge and reads it as carried only when the merge is clean
-    and returns the tip's own tree: a change upstream added and later reverted
-    replays and moves the tree, and a merged replay judges the whole change —
-    an executable-bit flip the tip lost included — where a reverse-patch check
-    would let the applying part of a mixed patch mask the part the tip lost,
-    or let drifted context refuse a change the tip has. Counts alone prove
+     accounts for at most one original: two commits making the same change at
+     different positions share one context-free identity, and only a count of
+     replayed commits per identity tells one carried original from several
+     spared ones. When one identity's originals outnumber the replayed commits
+     that carry it, the base tip — not the order the range is walked — decides
+     which originals the replay cannot cover: the replay is credited to the
+     originals the tip cannot prove, so a valid rebase is not refused for
+     crediting the replay to the wrong twin. The tip proof replays the dropped commit onto the tip with a
+     full three-way merge and reads it as carried only when the merge is clean
+     and returns the tip's own tree: a change upstream added and later reverted
+     replays and moves the tree, and a merged replay judges the whole change —
+     an executable-bit flip the tip lost included — where a reverse-patch check
+     would let the applying part of a mixed patch mask the part the tip lost,
+     or let drifted context refuse a change the tip has. A root commit has no
+     parent to replay from, so it merges against a synthetic parentless commit
+     whose tree is empty; it is a commit and not a bare tree OID because git
+     resolves `merge-tree --merge-base` to a commit before git 2.44 and rejects
+     a tree there, and the lane's git floor is older. Counts alone prove
     nothing about which commits went missing: git's patch equivalence reads an
     intentionally empty commit as equivalent to an equally empty twin upstream
     while the replay keeps it, so the identities decide and the count only
