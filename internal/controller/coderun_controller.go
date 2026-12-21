@@ -47,6 +47,13 @@ const (
 	// pod may stay Terminating while blocking its run's slot before the run
 	// escalates to NeedsHuman (#560).
 	defaultProvisioningCollisionGrace = 6 * time.Hour
+
+	// noChangeSettleRetryBound bounds the verification-only retry of a declared
+	// no-change settlement's forge read: the first incomplete read anchors a
+	// wall-clock window, and a window that passes without a completed read parks
+	// the run for an operator, because an endpoint that stays unavailable would
+	// otherwise pin a non-terminal run — and its source item — indefinitely.
+	noChangeSettleRetryBound = 30 * time.Minute
 )
 
 // coordinatorContainerName is the coordinator's container name, shared by the
@@ -2185,23 +2192,44 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 // uncapped worker run. A read that never completed transiently holds the run
 // in its existing verification wait instead: the coordinator exited before
 // Verifying, which reserves no worker capacity, so every wake retries the
-// forge read alone and publishes nothing until fresh evidence decides. One
-// reading is not parked directly: the #1118 shape — comment-only reviewer
-// questions the run's author answered without a push — takes the run's one
-// bounded reviewer follow-up first, and the wait's every wake is decided by
-// this same gate.
+// forge read alone and publishes nothing until fresh evidence decides. That
+// retry is bounded by a wall-clock window anchored on the first incomplete
+// read: a window that passes without a completed read parks for an operator,
+// so an endpoint that stays unavailable cannot pin a non-terminal run — and
+// its source item — indefinitely. One reading is not parked directly: the
+// #1118 shape — comment-only reviewer questions the run's author answered
+// without a push — takes the run's one bounded reviewer follow-up first, and
+// the wait's every wake is decided by this same gate.
 func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
 	if run.Status.ReviewerFollowUp != nil {
 		return r.observeReviewerFollowUp(ctx, run, pr, headSHA)
 	}
 	evidence, readErr := r.readNoChangeEvidence(ctx, run, pr, headSHA)
 	if readErr != nil && forge.IsTransientAvailability(readErr) {
-		// A read that never completed observed nothing: it proves neither a
-		// resolution nor a non-resolution. The worker exited before Verifying,
-		// which reserves no capacity, so this wake retries the read alone —
-		// no report publishes and no attempt replays. Keep the verification
-		// wait on the loop's own cadence; a permanent failure parks below.
-		log.FromContext(ctx).V(1).Info("no-change settlement could not read the forge review state; keeping the verification wait",
+		// A read that never completed observed nothing, so this wake retries
+		// the read alone: no report publishes and no attempt replays. The
+		// retry is bounded — the first incomplete read anchors a wall-clock
+		// window, and a window that passes without a completed read parks for
+		// an operator instead of pinning a non-terminal run indefinitely.
+		now := r.clock()
+		if run.Status.NoChangeSettleRetrySince == nil {
+			before := run.DeepCopy()
+			run.Status.NoChangeSettleRetrySince = &metav1.Time{Time: now.UTC()}
+			if err := r.patchStatus(ctx, before, run); err != nil {
+				return ctrl.Result{}, err
+			}
+			log.FromContext(ctx).V(1).Info("no-change settlement could not read the forge review state; anchoring the bounded verification retry",
+				"run", run.Name, "pr", pr, "error", readErr.Error(), "bound", noChangeSettleRetryBound.String())
+			return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
+		}
+		if !now.Before(run.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound)) {
+			log.FromContext(ctx).V(1).Info("no-change settlement retry window exhausted without a completed read; parking for an operator decision",
+				"run", run.Name, "pr", pr, "error", readErr.Error())
+			return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+				error: fmt.Sprintf("no changes pushed; the forge review evidence could not be read within the %s retry window, so resolution is not verified", noChangeSettleRetryBound),
+			}, nil)
+		}
+		log.FromContext(ctx).V(1).Info("no-change settlement could not read the forge review state; keeping the bounded verification wait",
 			"run", run.Name, "pr", pr, "error", readErr.Error())
 		return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 	}
@@ -2354,9 +2382,10 @@ func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
 // attempt. A non-nil error means the reading could not be taken at all — no
 // resolver, an unparseable PR identity, or a failed read — so the caller fails
 // closed rather than infer a verdict. When the read never completed
-// (forge.IsTransientAvailability) the world was never observed: every wait
-// that only retries this read — first settle, bounded follow-up, durable
-// report retry — re-offers it, while a permanent failure parks.
+// (forge.IsTransientAvailability) the world was never observed: the waits that
+// only retry this read re-offer it — the first settle under its bounded
+// window, the bounded follow-up under its bound, the durable report retry
+// under its cadence — while a permanent failure parks.
 func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, error) {
 	if r.PRFeedback == nil {
 		return PRFeedbackEvidence{}, errors.New("no pull-request feedback resolver is configured")
@@ -3196,6 +3225,11 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	// emitted on the nil-to-set transition and never cleared (#1118).
 	if before.Status.ReviewerFollowUp == nil && after.Status.ReviewerFollowUp != nil {
 		fields.ReviewerFollowUp = after.Status.ReviewerFollowUp
+	}
+	// NoChangeSettleRetrySince is set once: the bounded retry window is
+	// anchored by the first incomplete read and never cleared (#1136).
+	if before.Status.NoChangeSettleRetrySince == nil && after.Status.NoChangeSettleRetrySince != nil {
+		fields.NoChangeSettleRetrySince = after.Status.NoChangeSettleRetrySince
 	}
 	if before.Status.PR != after.Status.PR {
 		fields.PR = after.Status.PR

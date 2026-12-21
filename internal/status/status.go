@@ -162,9 +162,15 @@ type OperatorPatch struct {
 	// questions (#1118). It is set once — the follow-up posts exactly once —
 	// and never cleared, so a patch can never make the wait re-post.
 	// +optional
-	ReviewerFollowUp *courierv1alpha1.ReviewerFollowUpRecord  `json:"reviewerFollowUp,omitempty"`
-	PR               string                                   `json:"pr,omitempty"`
-	WorkspaceSafety  *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
+	ReviewerFollowUp *courierv1alpha1.ReviewerFollowUpRecord `json:"reviewerFollowUp,omitempty"`
+	// NoChangeSettleRetrySince anchors the bounded verification-only retry of
+	// a declared no-change settlement's forge read: the first read that never
+	// completed transiently (#1136). It is set once — the window is anchored
+	// by the first incomplete read — and never cleared, so a patch can never
+	// move or erase the anchor.
+	NoChangeSettleRetrySince *metav1.Time                             `json:"noChangeSettleRetrySince,omitempty"`
+	PR                       string                                   `json:"pr,omitempty"`
+	WorkspaceSafety          *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
 	// SourceReceipt is replaceable: a re-claim rotates the source fencing
 	// token and the caller re-emits the changed value so settlement fences
 	// against the live claim (#388). It is emitted only when non-empty, so a

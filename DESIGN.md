@@ -562,7 +562,10 @@ on the run branch; the declaration never substitutes for that check (#169):
        never completed transiently (a rate limit or transport failure) is not one of these parks: the
        coordinator exited before Verifying, which reserves no worker capacity, so the run holds the
        verification wait it is already in and retries the read alone on the loop's ordinary cadence,
-       publishing nothing until fresh evidence decides; it parks the moment the failure turns permanent.
+       publishing nothing until fresh evidence decides. That retry is bounded: the first incomplete read
+       anchors a wall-clock window, and the run parks the moment the failure turns permanent or the
+       window passes without a completed read, because an endpoint that stays unavailable would
+       otherwise pin a non-terminal run — and its source item — indefinitely.
        A retained pre-migration
       no-change report without an evidence-verified settlement is the exception on Courier's side: its replay
       keeps the pre-upgrade `waiting-external` wait, and the attempt that wait re-offers is settled by this

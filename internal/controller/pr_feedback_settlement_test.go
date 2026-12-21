@@ -139,9 +139,10 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 // the coordinator exited before Verifying, which reserves no worker capacity,
 // so the wake retries the read alone — the run keeps its verification wait,
 // publishes no report, and settles on a later wake once a fresh read confirms
-// resolution, all within the same run (#1089). A permanent read failure parks
-// instead: the "failed read parks" and "no resolver parks" table cases above
-// pin it.
+// resolution, all within the same run and inside the bounded retry window
+// (#1089). The first incomplete read anchors the window; later incomplete
+// reads keep it. A permanent read failure parks instead: the "failed read
+// parks" and "no resolver parks" table cases above pin it.
 func TestDeclaredNoChangeSettleTransientReadKeepsVerificationWait(t *testing.T) {
 	item := &admissionSource{}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
@@ -149,6 +150,7 @@ func TestDeclaredNoChangeSettleTransientReadKeepsVerificationWait(t *testing.T) 
 	run.Status.DeclaredNoChange = true
 	client := phaseClient(t, run)
 	const resolvedEvidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head abc; 2 review(s) observed"
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	reads := 0
 	reconciler := &CoderRunReconciler{
 		Client:       client,
@@ -157,11 +159,12 @@ func TestDeclaredNoChangeSettleTransientReadKeepsVerificationWait(t *testing.T) 
 		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
 		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
 			reads++
-			if reads == 1 {
+			if reads <= 2 {
 				return PRFeedbackEvidence{}, transientResolutionError{}
 			}
 			return PRFeedbackEvidence{Verdict: PRFeedbackResolved, Evidence: resolvedEvidence}, nil
 		}),
+		Now: func() time.Time { return now },
 	}
 	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
 		t.Fatalf("first Reconcile() error = %v", err)
@@ -180,6 +183,25 @@ func TestDeclaredNoChangeSettleTransientReadKeepsVerificationWait(t *testing.T) 
 	if waiting.Status.Phase != courierv1alpha1.PhaseVerifying {
 		t.Fatalf("phase = %q, want the run to keep its verification wait across a transient read", waiting.Status.Phase)
 	}
+	if waiting.Status.NoChangeSettleRetrySince == nil || !waiting.Status.NoChangeSettleRetrySince.Time.Equal(now) {
+		t.Fatalf("NoChangeSettleRetrySince = %#v, want the first incomplete read to anchor the retry window at %v", waiting.Status.NoChangeSettleRetrySince, now)
+	}
+	if len(item.reports) != 0 {
+		t.Fatalf("reports = %#v, want none while the verification wait holds", item.reports)
+	}
+	result, err = reconciler.Reconcile(context.Background(), admissionRequest("run"))
+	if err != nil {
+		t.Fatalf("second transient settle Reconcile() error = %v", err)
+	}
+	if result.RequeueAfter != observationRequeueDelay {
+		t.Fatalf("RequeueAfter = %v, want %v to keep the verification wait", result.RequeueAfter, observationRequeueDelay)
+	}
+	if err := client.Get(context.Background(), admissionKey("run"), &waiting); err != nil {
+		t.Fatalf("get run after the second transient settle read: %v", err)
+	}
+	if waiting.Status.NoChangeSettleRetrySince == nil || !waiting.Status.NoChangeSettleRetrySince.Time.Equal(now) {
+		t.Fatalf("NoChangeSettleRetrySince = %#v, want the window anchored at the first incomplete read, not reset", waiting.Status.NoChangeSettleRetrySince)
+	}
 	if len(item.reports) != 0 {
 		t.Fatalf("reports = %#v, want none while the verification wait holds", item.reports)
 	}
@@ -195,6 +217,87 @@ func TestDeclaredNoChangeSettleTransientReadKeepsVerificationWait(t *testing.T) 
 	}
 	if len(item.reports) != 1 || item.reports[0].Result != source.ResultAlreadyAddressed || item.reports[0].Evidence != resolvedEvidence {
 		t.Fatalf("reports = %#v, want one already-addressed report carrying the fresh evidence", item.reports)
+	}
+}
+
+// A review endpoint that keeps failing transiently exhausts the bounded retry
+// window: the run keeps its verification wait inside the window, then parks
+// for an operator once the window passes without a completed read — a terminal
+// outcome an explicit retry can reach, instead of a non-terminal run pinning
+// its source item indefinitely — and never publishes an unverified claim
+// (#1136 review).
+func TestDeclaredNoChangeSettleTransientReadBoundedParks(t *testing.T) {
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	client := phaseClient(t, run)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	reads := 0
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			reads++
+			return PRFeedbackEvidence{}, transientResolutionError{}
+		}),
+		Now: func() time.Time { return now },
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("first Reconcile() error = %v", err)
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("transient settle Reconcile() error = %v", err)
+	}
+	// Inside the window: the wait keeps holding and nothing publishes.
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("in-window transient settle Reconcile() error = %v", err)
+	}
+	var waiting courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &waiting); err != nil {
+		t.Fatalf("get run inside the retry window: %v", err)
+	}
+	if waiting.Status.Phase != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase = %q, want the run to keep its verification wait inside the window", waiting.Status.Phase)
+	}
+	if waiting.Status.NoChangeSettleRetrySince == nil || !waiting.Status.NoChangeSettleRetrySince.Time.Equal(now) {
+		t.Fatalf("NoChangeSettleRetrySince = %#v, want the window anchored at the first incomplete read", waiting.Status.NoChangeSettleRetrySince)
+	}
+	if len(item.reports) != 0 {
+		t.Fatalf("reports = %#v, want none while the verification wait holds", item.reports)
+	}
+	// The window passes without a completed read: the next wake parks.
+	now = now.Add(noChangeSettleRetryBound)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("post-bound transient settle Reconcile() error = %v", err)
+	}
+	var parked courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &parked); err != nil {
+		t.Fatalf("get run after the exhausted window: %v", err)
+	}
+	if parked.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want an exhausted window to park for an operator", parked.Status.Phase)
+	}
+	if len(item.reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one park report", item.reports)
+	}
+	if item.reports[0].Result != source.ResultBlocked || item.reports[0].State != source.StateNeedsHuman {
+		t.Fatalf("report = %#v, want a blocked NeedsHuman park, never an unverified already-addressed claim", item.reports[0])
+	}
+	if !strings.Contains(item.reports[0].Error, "retry window") {
+		t.Fatalf("report error = %q, want it to name the exhausted retry window", item.reports[0].Error)
+	}
+	// The park is terminal: later wakes never read again and never re-report.
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("post-park Reconcile() error = %v", err)
+	}
+	if reads != 3 {
+		t.Fatalf("reads = %d, want exactly the three wakes before the park", reads)
+	}
+	if len(item.reports) != 1 {
+		t.Fatalf("reports = %#v, want the park reported exactly once", item.reports)
 	}
 }
 
