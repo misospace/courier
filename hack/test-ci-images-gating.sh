@@ -853,10 +853,11 @@ fi
 # run published; a major/minor version installs the newest patch of that
 # line, so only a full release number pins. The Dockerfile module path must
 # carry the pinned major, because helm.sh/helm/v3 and helm.sh/helm/v4 are
-# different modules with different dependency graphs. Extraction is
-# fail-closed: a missing, duplicated, or malformed pin fails, and a workflow
-# without a setup-helm step fails too, so deleting the step cannot pass
-# vacuously.
+# different modules with different dependency graphs, and its bake_tool go
+# install version must stay ${HELM_VERSION}, not a literal, so the image
+# installs the release the ARG names. Extraction is fail-closed: a missing,
+# duplicated, or malformed pin fails, and a workflow without a setup-helm
+# step fails too, so deleting the step cannot pass vacuously.
 helm_release_number() {
   printf '%s' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'
 }
@@ -874,6 +875,8 @@ helm_setup_versions() {
       last_item_indent = RLENGTH
     }
     /uses:[[:space:]]*azure\/setup-helm@/ {
+      # emit the prior step first, or an adjacent setup-helm step is dropped
+      flush()
       match($0, /^[[:space:]]*/)
       if ($0 ~ /^[[:space:]]*-[[:space:]]/) { item_indent = RLENGTH } else { item_indent = last_item_indent }
       step = 1; found = 0; version = ""; in_with = 0; with_indent = -1
@@ -918,7 +921,7 @@ helm_lock_version() {
 # Reports why the Helm pins diverge, or nothing when they agree.
 helm_pin_divergence() {
   local dockerfile="$1" mise_config="$2" mise_lock="$3" ci_wf="$4" release_wf="$5"
-  local docker_pin mise_pin lock_pin reference pin workflow versions count major package module
+  local docker_pin mise_pin lock_pin reference pin workflow versions count major package module bake_ver
   docker_pin="$(sed -n 's/^ARG HELM_VERSION=//p' "$dockerfile" 2>/dev/null)" || docker_pin=
   mise_pin="$(sed -n 's/^helm = "\(.*\)"$/\1/p' "$mise_config" 2>/dev/null)" || mise_pin=
   lock_pin="$(helm_lock_version "$mise_lock")"
@@ -972,6 +975,17 @@ EOF
   module="$(sed -n 's/^[[:space:]]*bake_tool helm \([^ ]*\) \([^ ]*\) .*/\2/p' "$dockerfile" 2>/dev/null)" || module=
   if [ "$module" != "helm.sh/helm/v$major" ] || [ "$package" != "helm.sh/helm/v$major/cmd/helm" ]; then
     echo "the Dockerfile bakes Helm from [$package] [$module], which does not carry the pinned major v$major"
+    return 0
+  fi
+  # The go install version is the bake_tool argument after the module path; it
+  # must stay ${HELM_VERSION} so the image bakes the ARG the gate already pins.
+  bake_ver="$(sed -n 's/^[[:space:]]*bake_tool helm [^ ]* [^ ]* \([^ ]*\).*/\1/p' "$dockerfile" 2>/dev/null)" || bake_ver=
+  bake_ver="${bake_ver%;}"
+  bake_ver="$(printf '%s' "$bake_ver" | tr -d '[:space:]')"
+  bake_ver="${bake_ver#\"}"
+  bake_ver="${bake_ver%\"}"
+  if [ "$bake_ver" != '${HELM_VERSION}' ]; then
+    echo "the Dockerfile bakes Helm with go install version [$bake_ver], which is not \${HELM_VERSION}"
     return 0
   fi
 }
@@ -1032,6 +1046,18 @@ else
     "$helm_config" "$helm_lock" "$workflow" "$release_workflow"
 fi
 
+# The bake_tool go install version must stay ${HELM_VERSION}; a literal
+# release there would bake a different Helm than the ARG the gate pins.
+case_n=$((case_n + 1))
+sed 's/^\([[:space:]]*bake_tool helm helm\.sh\/helm\/v4\/cmd\/helm helm\.sh\/helm\/v4 \)"${HELM_VERSION}"/\1"v4.2.0"/' \
+  "$dockerfile" > "$work/dockerfile-helm-bakever"
+if cmp -s "$dockerfile" "$work/dockerfile-helm-bakever"; then
+  report FAIL "helm pin fail-closed: the bake_tool Helm version argument overridden" "the mutation did not change the bake_tool version argument"
+else
+  helm_reject_case "the bake_tool Helm version argument overridden" "$work/dockerfile-helm-bakever" \
+    "$helm_config" "$helm_lock" "$workflow" "$release_workflow"
+fi
+
 case_n=$((case_n + 1))
 sed 's/^helm = ".*"/helm = "0.0.1"/' "$helm_config" > "$work/mise-config-helm-moved"
 if cmp -s "$helm_config" "$work/mise-config-helm-moved"; then
@@ -1086,6 +1112,18 @@ if cmp -s "$workflow" "$work/ci-helm-no-step.yaml"; then
 else
   helm_reject_case "the CI workflow setup-helm step removed" "$dockerfile" "$helm_config" "$helm_lock" \
     "$work/ci-helm-no-step.yaml" "$release_workflow"
+fi
+
+# An unpinned setup-helm step directly before a pinned one must still be
+# reported; the parser used to reset without emitting the previous step.
+case_n=$((case_n + 1))
+sed '/uses:[[:space:]]*azure\/setup-helm@/i\      - uses: azure/setup-helm@v5.1.0' \
+  "$workflow" > "$work/ci-helm-adjacent.yaml"
+if cmp -s "$workflow" "$work/ci-helm-adjacent.yaml"; then
+  report FAIL "helm pin fail-closed: an adjacent unpinned setup-helm step" "the mutation did not add an adjacent setup-helm step"
+else
+  helm_reject_case "an adjacent unpinned setup-helm step" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-adjacent.yaml" "$release_workflow"
 fi
 
 release_pin="$(helm_setup_versions "$release_workflow" | sed -n '1p')"
