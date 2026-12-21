@@ -164,6 +164,20 @@ func categoryForNativeResultKind(kind courierv1alpha1.NativeResultKind) courierv
 
 func classifyTerminalDiagnostic(handoffCategory string, exitCode *int32, outcome string, kubernetesFailure bool, trustedKind courierv1alpha1.NativeResultKind) courierv1alpha1.TerminalDiagnosticCategory {
 	category := courierv1alpha1.TerminalDiagnosticCategory(strings.TrimSpace(handoffCategory))
+	// An escalated handoff category is a lane-transfer claim the ending must
+	// actually settle (#930 review): the trusted native result names
+	// escalated, or — with no trusted result — the handoff declares the
+	// escalated outcome. A handoff declaring escalated cannot classify a
+	// trusted failure as an escalation.
+	if category == courierv1alpha1.TerminalDiagnosticCategoryEscalated {
+		escalated := trustedKind == courierv1alpha1.NativeResultEscalated
+		if trustedKind == "" {
+			escalated = strings.TrimSpace(outcome) == outcomeEscalated
+		}
+		if !escalated {
+			category = ""
+		}
+	}
 	if category != "" && category != courierv1alpha1.TerminalDiagnosticCategoryUnknown && knownTerminalDiagnosticCategory(category) {
 		return category
 	}

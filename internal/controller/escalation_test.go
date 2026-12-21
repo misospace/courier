@@ -797,8 +797,38 @@ func TestTrustedNonEscalatedResultBeatsAnEscalatedHandoff(t *testing.T) {
 	if stored.Status.Escalation != nil {
 		t.Fatalf("status.escalation = %#v, want no escalation record beside a trusted failure", stored.Status.Escalation)
 	}
+	if stored.Status.TerminalDiagnostic == nil || stored.Status.TerminalDiagnostic.Category != courierv1alpha1.TerminalDiagnosticCategoryWorkloadFailure {
+		t.Fatalf("terminal diagnostic = %#v, want the trusted workload failure category, never escalated", stored.Status.TerminalDiagnostic)
+	}
 	if len(src.reports) != 1 || src.reports[0].Result == source.ResultEscalated {
 		t.Fatalf("reports = %#v, want the failed report, never escalated", src.reports)
+	}
+}
+
+// TestClassifyEscalatedCategoryNeedsTheEscalationEnding pins the diagnostic
+// half of the trusted-result precedence (#930 review): a handoff's escalated
+// category is believed only when the ending is actually an escalation —
+// trusted kind escalated, or no trusted kind and the handoff declares the
+// escalated outcome — and never classifies a trusted failure as one.
+func TestClassifyEscalatedCategoryNeedsTheEscalationEnding(t *testing.T) {
+	escalated := courierv1alpha1.TerminalDiagnosticCategoryEscalated
+	for _, tc := range []struct {
+		name    string
+		handoff string
+		outcome string
+		trusted courierv1alpha1.NativeResultKind
+		want    courierv1alpha1.TerminalDiagnosticCategory
+	}{
+		{"declared escalation", "escalated", "escalated", "", escalated},
+		{"trusted escalation", "escalated", "needs_decision", courierv1alpha1.NativeResultEscalated, escalated},
+		{"escalated category beside a trusted failure", "escalated", "escalated", courierv1alpha1.NativeResultWorkloadFailed, courierv1alpha1.TerminalDiagnosticCategoryWorkloadFailure},
+		{"escalated category with a needs-decision outcome", "escalated", "needs_decision", "", courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyTerminalDiagnostic(tc.handoff, nil, tc.outcome, false, tc.trusted); got != tc.want {
+				t.Fatalf("category = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
