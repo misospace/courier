@@ -923,6 +923,14 @@ const emptyPatchIdentity = "empty"
 // and one replayed commit proves only that one of them was carried: if
 // upstream took the first and the replay kept the second, the first is a
 // drop the count fell for, not a commit the set lookup may spare.
+//
+// When an identity's originals outnumber the replayed commits that carry it,
+// which original is the drop is decided by the base tip, not by the order the
+// range is walked: the replay is credited to the originals the tip cannot
+// prove, and the tip-carried originals — the safe drops — are the ones left
+// named. Crediting by traversal order would spend the replay on a tip-carried
+// original and then ask the tip to prove a change it lacks, refusing a rebase
+// that lost nothing.
 func (w *Workspace) DroppedCommits(ctx context.Context, baseRef, origHead, rebasedHead string) ([]string, error) {
 	carried, err := w.replayedChangeCounts(ctx, baseRef, rebasedHead)
 	if err != nil {
@@ -932,19 +940,72 @@ func (w *Workspace) DroppedCommits(ctx context.Context, baseRef, origHead, rebas
 	if err != nil {
 		return nil, err
 	}
-	var dropped []string
+	identities := make(map[string][]string)
 	for _, oid := range originals {
 		identity, err := w.commitChangeIdentity(ctx, oid)
 		if err != nil {
 			return nil, err
 		}
-		if carried[identity] > 0 {
-			carried[identity]--
+		identities[identity] = append(identities[identity], oid)
+	}
+	droppedSet := make(map[string]bool)
+	for identity, group := range identities {
+		replayed := carried[identity]
+		if replayed >= len(group) {
 			continue
 		}
-		dropped = append(dropped, oid)
+		if replayed == 0 {
+			// The replay carries none of this identity: every original is a
+			// drop, and no tip proof is needed to choose among them here — the
+			// caller proves each named drop.
+			for _, oid := range group {
+				droppedSet[oid] = true
+			}
+			continue
+		}
+		// The replay carries some but not all of this shared identity; the base
+		// tip decides which originals the replay cannot cover, preferring to
+		// name the ones it still proves.
+		named, err := w.dropPreferTipCarried(ctx, baseRef, group, len(group)-replayed)
+		if err != nil {
+			return nil, err
+		}
+		for _, oid := range named {
+			droppedSet[oid] = true
+		}
+	}
+	var dropped []string
+	for _, oid := range originals {
+		if droppedSet[oid] {
+			dropped = append(dropped, oid)
+		}
 	}
 	return dropped, nil
+}
+
+// dropPreferTipCarried names count of the same-identity originals to treat as
+// drops, choosing the ones the base tip still carries first: those are safe to
+// lose, so the replay is left credited to the originals the tip cannot prove.
+// Only when the tip carries fewer than count does it name an original the tip
+// lost, which the caller's tip proof then refuses. A check that cannot run is
+// reported, never guessed.
+func (w *Workspace) dropPreferTipCarried(ctx context.Context, baseRef string, group []string, count int) ([]string, error) {
+	var carried, lost []string
+	for _, oid := range group {
+		holds, err := w.CarriesCommitChange(ctx, baseRef, oid)
+		if err != nil {
+			return nil, err
+		}
+		if holds {
+			carried = append(carried, oid)
+		} else {
+			lost = append(lost, oid)
+		}
+	}
+	if count <= len(carried) {
+		return carried[:count], nil
+	}
+	return append(append([]string{}, carried...), lost[:count-len(carried)]...), nil
 }
 
 // replayedChangeCounts returns how many of the replayed commits carry each
@@ -1099,8 +1160,12 @@ func (w *Workspace) CarriesCommitChange(ctx context.Context, ref, commit string)
 	return replayed == tipTree, nil
 }
 
-// replayBaseFor returns the commit's parent for the three-way replay, or the
-// empty tree for a root commit, which has no parent to merge against.
+// replayBaseFor returns the commit's parent for the three-way replay. A root
+// commit has no parent, so it returns a synthetic commit whose tree is empty:
+// merge-tree reads that commit's empty tree as the merge base, which merges the
+// root's whole-tree addition exactly as the empty tree would. It must be a
+// commit and not the bare empty-tree OID because git resolves --merge-base to
+// a commit before git 2.44 and rejects a tree there.
 func (w *Workspace) replayBaseFor(ctx context.Context, commit string) (string, error) {
 	out, err := run(ctx, w.Directory, "rev-list", "--parents", "-n", "1", commit)
 	if err != nil {
@@ -1122,9 +1187,20 @@ func (w *Workspace) replayBaseFor(ctx context.Context, commit string) (string, e
 	if err != nil {
 		return "", err
 	}
-	oid, ok := canonicalOID(strings.TrimSpace(string(empty)))
+	emptyTree, ok := canonicalOID(strings.TrimSpace(string(empty)))
 	if !ok {
 		return "", fmt.Errorf("git hash-object: unexpected empty tree %q", strings.TrimSpace(string(empty)))
+	}
+	// commit-tree wraps the empty tree in a parentless commit so --merge-base
+	// resolves on every supported git; the commit is left dangling and merged
+	// only for this verdict.
+	base, err := run(ctx, w.Directory, "commit-tree", emptyTree, "-m", "courier: empty merge base")
+	if err != nil {
+		return "", err
+	}
+	oid, ok := canonicalOID(strings.TrimSpace(string(base)))
+	if !ok {
+		return "", fmt.Errorf("git commit-tree: unexpected base commit %q", strings.TrimSpace(string(base)))
 	}
 	return oid, nil
 }

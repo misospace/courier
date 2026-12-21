@@ -692,6 +692,62 @@ func TestRebasePublishesWhenReplayRetainsOneOfTwoIdenticalChanges(t *testing.T) 
 	}
 }
 
+// newTwinEditsReversedFixture is newTwinEditsFixture with the upstream choice
+// reversed: upstream takes the SECOND fix independently, far enough from the
+// first that the two context-free identities stay identical but the replays
+// differ. Git drops the second commit and replays the first, so the single
+// replayed change must be credited to the first original — the one the tip does
+// not carry — and the second left as the drop the tip proves.
+func newTwinEditsReversedFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ndup\nthree\nfour\nfive\ndup\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\nfixed\nthree\nfour\nfive\ndup\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "fix the first dup")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\nfixed\nthree\nfour\nfive\nfixed\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "fix the second dup")
+	// Upstream takes the second fix independently; the first stays the PR's.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ndup\nthree\nfour\nfive\nfixed\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream fix the second dup")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// The replayed commit must be credited by the tip's evidence, not by traversal
+// order: upstream took the later twin, so the later original is the drop the
+// tip proves and the earlier original is carried by the replay. Crediting the
+// replay to the later original instead would ask the tip to prove the earlier
+// change it lacks and refuse a rebase that lost nothing.
+func TestRebasePublishesWhenUpstreamTookTheLaterOfTwoIdenticalChanges(t *testing.T) {
+	f := newTwinEditsReversedFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if got := remoteHead(t, f); got != result.Head {
+		t.Fatalf("remote head = %q, want the published head %q", got, result.Head)
+	}
+	published := reclone(t, f)
+	data, err := os.ReadFile(filepath.Join(published.workspace, "work.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "one\nfixed\nthree\nfour\nfive\nfixed\nseven\neight\n" {
+		t.Fatalf("published work.txt = %q, want both occurrences fixed", data)
+	}
+}
+
 // newDroppedContextDriftFixture builds a PR branch whose first commit edits a
 // line and whose second commit is unique, and an upstream that lands the same
 // line edit independently and then edits a line inside that edit's hunk

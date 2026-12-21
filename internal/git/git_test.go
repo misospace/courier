@@ -1223,6 +1223,62 @@ func TestDroppedCommitsMatchesEachReplayedCommitToOnlyOneOriginal(t *testing.T) 
 	}
 }
 
+// Reversing which twin the upstream took must reverse which original the drop
+// names: when upstream carries the later fix and the replay keeps the earlier
+// one, the replay is credited to the earlier original the tip cannot prove, and
+// the later — the tip-carried one — is the drop. Choosing by traversal order
+// would name the earlier fix the tip lacks instead of the later fix the tip has.
+func TestDroppedCommitsCreditsTheReplayByTipEvidenceWhenUpstreamTookTheLaterTwin(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(root, "work.txt"), "one\ndup\nthree\nfour\nfive\ndup\nseven\neight\nnine\nten\n")
+	commit(t, root, "base: initial")
+	base, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	// The first occurrence, replaced.
+	writeFile(t, filepath.Join(root, "work.txt"), "one\nfixed\nthree\nfour\nfive\ndup\nseven\neight\nnine\nten\n")
+	commit(t, root, "work: fix first")
+	first, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second occurrence, replaced: the same context-free change.
+	writeFile(t, filepath.Join(root, "work.txt"), "one\nfixed\nthree\nfour\nfive\nfixed\nseven\neight\nnine\nten\n")
+	commit(t, root, "work: fix second")
+	second, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream takes the SECOND fix independently.
+	git(t, root, "checkout", "-b", "upstream", base)
+	writeFile(t, filepath.Join(root, "work.txt"), "one\ndup\nthree\nfour\nfive\nfixed\nseven\neight\nnine\nten\n")
+	commit(t, root, "upstream: fix second")
+	// The replay: upstream drops the second fix as already applied and carries
+	// the first.
+	git(t, root, "checkout", "-b", "rebased", "upstream")
+	writeFile(t, filepath.Join(root, "work.txt"), "one\nfixed\nthree\nfour\nfive\nfixed\nseven\neight\nnine\nten\n")
+	commit(t, root, "work: fix first")
+
+	workspace := &Workspace{Directory: root}
+	dropped, err := workspace.DroppedCommits(ctx, "upstream", "feature/work", "rebased")
+	if err != nil {
+		t.Fatalf("DroppedCommits: %v", err)
+	}
+	if len(dropped) != 1 || dropped[0] != second {
+		t.Fatalf("DroppedCommits = %v, want only the tip-carried second fix %q", dropped, second)
+	}
+	for _, got := range dropped {
+		if got == first {
+			t.Fatal("DroppedCommits named the replayed first fix, which the rebased history carries")
+		}
+	}
+}
+
 // MergeCommits must name exactly the merge commits of the range: the replay
 // flattens them, and a merge's own edit is carried by no replayed commit, so a
 // caller reconciling dropped commits needs the merges named separately.
