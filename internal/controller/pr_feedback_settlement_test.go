@@ -618,6 +618,9 @@ func TestReviewerFollowUpBoundBoundsFailedObservationWake(t *testing.T) {
 	if item.reports[0].Result != source.ResultBlocked || item.reports[0].State != source.StateNeedsHuman {
 		t.Fatalf("report = %#v, want a blocked NeedsHuman park, never an unverified claim", item.reports[0])
 	}
+	if !strings.Contains(item.reports[0].Error, "could not be verified") {
+		t.Fatalf("report error = %q, want it to report the answer as unverified, not claim the reviewer did not answer during the outage", item.reports[0].Error)
+	}
 	if item.reports[0].PR != "42" {
 		t.Fatalf("report PR = %q, want the carried PR 42", item.reports[0].PR)
 	}

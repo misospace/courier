@@ -2086,8 +2086,14 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	if err != nil {
 		// A posted follow-up's bound governs even a failed observation: a
 		// sustained forge outage cannot pin the run past the bound it promised.
+		// The park reports the answer as unverified, not absent: the outage means
+		// the controller never read whether the reviewer answered.
 		if r.reviewerFollowUpBoundPassed(run) {
-			return r.parkReviewerFollowUpExpired(ctx, run, run.Status.PR)
+			log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed but the forge was unreachable; parking for an operator decision",
+				"run", run.Name, "pr", run.Status.PR)
+			return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, run.Status.PR, terminalLifecycleIntent{
+				error: fmt.Sprintf("no changes pushed; the reviewer follow-up's %s bound passed, but the forge was unreachable on this wake, so whether the reviewer answered could not be verified", r.reviewerFollowUpBound()),
+			}, nil)
 		}
 		if r.noChangeSettleRetryExpired(run) {
 			return r.parkNoChangeSettleRetryExpired(ctx, run, run.Status.PR)
