@@ -27,6 +27,7 @@ import (
 	"github.com/misospace/courier/internal/broker"
 	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/extcap"
+	"github.com/misospace/courier/internal/forge"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/skills"
 	"github.com/misospace/courier/internal/source"
@@ -2188,23 +2189,24 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 	if run.Status.ReviewerFollowUp != nil {
 		return r.observeReviewerFollowUp(ctx, run, pr, headSHA)
 	}
-	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
-	if ok && evidence.Verdict == PRFeedbackResolved {
+	evidence, readErr := r.readNoChangeEvidence(ctx, run, pr, headSHA)
+	readable := readErr == nil
+	if readable && evidence.Verdict == PRFeedbackResolved {
 		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
 	}
-	if ok && evidence.Verdict == PRFeedbackAnsweredQuestions {
+	if readable && evidence.Verdict == PRFeedbackAnsweredQuestions {
 		return r.startReviewerFollowUp(ctx, run, pr, headSHA, evidence)
 	}
 	// Neither a definite non-resolution nor an unreadable reading is a
-	// transient: re-offering the same unchanged evidence would replay the
+	// transient here: re-offering the same unchanged evidence would replay the
 	// no-change attempt against worker capacity forever. Park for an explicit
 	// operator decision.
 	reason := "no changes pushed; forge review evidence does not confirm the queued feedback is resolved"
-	if !ok {
+	if !readable {
 		reason = "no changes pushed; the forge review evidence could not be read, so resolution is not verified"
 	}
 	log.FromContext(ctx).V(1).Info("no-change settlement lacks a positive resolution; parking for an operator decision",
-		"run", run.Name, "readable", ok, "verdict", string(evidence.Verdict))
+		"run", run.Name, "readable", readable, "verdict", string(evidence.Verdict))
 	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
 		error: reason,
 	}, nil)
@@ -2269,9 +2271,9 @@ func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *cou
 // still-answered round keeps waiting until the bound passes, then parks. The
 // follow-up is one generation, and no loop follows the park.
 func (r *CoderRunReconciler) observeReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
-	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
+	evidence, readErr := r.readNoChangeEvidence(ctx, run, pr, headSHA)
 	switch {
-	case !ok:
+	case readErr != nil:
 		log.FromContext(ctx).V(1).Info("reviewer follow-up wake could not read the forge review state; parking for an operator decision",
 			"run", run.Name, "pr", pr)
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
@@ -2322,24 +2324,26 @@ func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
 }
 
 // readNoChangeEvidence reads the forge review state for a declared no-change
-// attempt. It reports false when the reading could not be taken at all — no
+// attempt. A non-nil error means the reading could not be taken at all — no
 // resolver, an unparseable PR identity, or a failed read — so the caller fails
-// closed rather than infer a verdict.
-func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, bool) {
+// closed rather than infer a verdict. When the read never completed
+// (forge.IsTransientAvailability) the world was never observed: a durable retry
+// path may re-offer it, while a settle path that would replay capacity parks.
+func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, error) {
 	if r.PRFeedback == nil {
-		return PRFeedbackEvidence{}, false
+		return PRFeedbackEvidence{}, errors.New("no pull-request feedback resolver is configured")
 	}
 	number, err := strconv.Atoi(strings.TrimSpace(pr))
 	if err != nil || number <= 0 {
-		return PRFeedbackEvidence{}, false
+		return PRFeedbackEvidence{}, fmt.Errorf("invalid pull request reference %q", pr)
 	}
 	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA)
 	if err != nil {
 		log.FromContext(ctx).V(1).Info("no-change feedback evidence unavailable; failing closed",
 			"run", run.Name, "error", err.Error())
-		return PRFeedbackEvidence{}, false
+		return PRFeedbackEvidence{}, err
 	}
-	return evidence, true
+	return evidence, nil
 }
 
 // enrichTerminalPR best-effort refreshes the observed PR for a run that
@@ -2947,10 +2951,17 @@ func (r *CoderRunReconciler) retryAlreadyAddressedNoChange(ctx context.Context, 
 		// head; the claim-time head is the best available reading target.
 		settleHead = run.Status.HeadSHA
 	}
-	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, settleHead)
-	if !ok {
+	evidence, readErr := r.readNoChangeEvidence(ctx, run, pr, settleHead)
+	if readErr != nil {
+		// A forge read that never completed observed nothing, so it proves
+		// nothing: recoverable infrastructure, not a decision. Requeue on the
+		// durable report-retry cadence like the CI re-verification below, rather
+		// than parking a human on a blip. A permanent failure still parks.
+		if forge.IsTransientAvailability(readErr) {
+			return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, nil
+		}
 		log.FromContext(ctx).V(1).Info("pending already-addressed report re-read could not be taken; parking for an operator decision",
-			"run", run.Name)
+			"run", run.Name, "error", readErr.Error())
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
 			error: "no changes pushed; the forge review evidence could not be re-read, so the claim cannot be republished",
 		}, nil)

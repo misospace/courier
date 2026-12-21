@@ -508,13 +508,15 @@ on the run branch; the declaration never substitutes for that check (#169):
       author. Trust is additive: it only adds identities that
       may stand in for review authority, under the same head-correlation and newer-feedback fences,
       it never retires another reviewer's changes request, resolves a thread, or authorizes a merge,
-      and repositories the policy does not name keep the human-only default. A pending already-addressed report is never republished against stored
-      evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
-      that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
-      pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
-      state, or CI no longer verified green on the settled head parks; a transiently pending check set
-      or a failed observation keeps the report pending under the ordinary report-retry cadence. A
-      changes-requested decision is never retired by a different commit, and
+       and repositories the policy does not name keep the human-only default. A pending already-addressed report is never republished against stored
+       evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
+       that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
+       pull request merged, republishes with the fresh evidence; a definite non-resolution, a permanently
+       unreadable reading, or CI no longer verified green on the settled head parks; a transiently pending
+       check set, a failed observation, or a forge review re-read that never completed (the world was
+       never observed, so it proves nothing) keeps the report pending under the ordinary report-retry
+       cadence. A
+       changes-requested decision is never retired by a different commit, and
       an approval pinned to another commit is not proof for the observed head.
       One reading is not parked directly: the #1118 shape — comment-only reviewer
       questions (a COMMENTED review on the observed head) that the pull request's
