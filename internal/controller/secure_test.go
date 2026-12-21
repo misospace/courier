@@ -2973,6 +2973,13 @@ func TestWorkerLossAtCeilingDropsTheLostCoordinatorEscalation(t *testing.T) {
 	if err := c.Create(context.Background(), topology.BrokerService(run)); err != nil {
 		t.Fatal(err)
 	}
+	// The ceiling hand-off terminalizes through the patcher, which needs the
+	// source registry the plain secure helper does not wire.
+	control.Patcher = &CoderRunReconciler{
+		Client:       c,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"manual": &admissionSource{}}),
+		StatusWriter: fakeStatusWriter{client: c},
+	}
 	reconciler := &CoderRunReconciler{
 		Client:       c,
 		APIReader:    c,
