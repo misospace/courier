@@ -17,7 +17,9 @@ import (
 	"sync"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -53,6 +55,11 @@ type KubePatchWriter struct {
 	Client client.Client
 }
 
+// statusMemberSeed creates the status member of a run that has none. It is a
+// merge patch with an empty object: it merges nothing into a status that
+// already exists, so it can only ever add the member, never rewrite one.
+const statusMemberSeed = `{"status":{}}`
+
 // PatchStatus merges a status-subresource patch into the named CoderRun. The
 // payload must contain only the caller's owned status fields under "status".
 func (w KubePatchWriter) PatchStatus(ctx context.Context, name types.NamespacedName, patch []byte) error {
@@ -62,12 +69,7 @@ func (w KubePatchWriter) PatchStatus(ctx context.Context, name types.NamespacedN
 	if name.Name == "" {
 		return fmt.Errorf("status: empty object name")
 	}
-	obj := &courierv1alpha1.CoderRun{}
-	obj.Namespace = name.Namespace
-	obj.Name = name.Name
-	return w.Client.Status().Patch(ctx, obj,
-		client.RawPatch(types.MergePatchType, patch),
-	)
+	return w.patchStatus(ctx, name, types.MergePatchType, patch)
 }
 
 // PatchStatusFenced merges a status patch only into the run incarnation the
@@ -76,6 +78,11 @@ func (w KubePatchWriter) PatchStatus(ctx context.Context, name types.NamespacedN
 // the same name between the caller's read and this write rejects the patch
 // instead of receiving it. The document carries whole field values, so add
 // operations reproduce the merge patch's effect.
+//
+// A run nobody has written to yet has no status member at all, and an RFC
+// 6902 add operation requires its parent to exist. When the API server
+// rejects the document for that reason, the writer creates the empty status
+// member and retries the same document.
 func (w KubePatchWriter) PatchStatusFenced(ctx context.Context, name types.NamespacedName, patch []byte, uid string) error {
 	if w.Client == nil {
 		return ErrNilPatcher
@@ -92,12 +99,49 @@ func (w KubePatchWriter) PatchStatusFenced(ctx context.Context, name types.Names
 	if err != nil {
 		return err
 	}
+	err = w.patchStatus(ctx, name, types.JSONPatchType, document)
+	if err == nil {
+		return nil
+	}
+	// Only a client-side rejection can be the missing-parent case; every other
+	// failure belongs to the API server or the transport.
+	if !apierrors.IsInvalid(err) && !apierrors.IsBadRequest(err) {
+		return err
+	}
+	return w.recoverMissingStatus(ctx, name, document, uid, err)
+}
+
+// recoverMissingStatus retries a fenced write the API server rejected. The
+// rejection cannot be read apart from a failed uid test — both surface as a
+// rejected request — so the live object decides. A run that is a different
+// incarnation, or that already carries a status member, keeps the original
+// rejection: the fence held, and the run must not be mutated. Only the
+// observed incarnation with no status member gets the member created, and
+// the retried document still carries the uid test.
+func (w KubePatchWriter) recoverMissingStatus(ctx context.Context, name types.NamespacedName, document []byte, uid string, patchErr error) error {
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(courierv1alpha1.GroupVersion.WithKind("CoderRun"))
+	if err := w.Client.Get(ctx, name, live); err != nil {
+		return patchErr
+	}
+	if string(live.GetUID()) != uid {
+		return patchErr
+	}
+	if _, ok := live.Object["status"]; ok {
+		return patchErr
+	}
+	if err := w.patchStatus(ctx, name, types.MergePatchType, []byte(statusMemberSeed)); err != nil {
+		return err
+	}
+	return w.patchStatus(ctx, name, types.JSONPatchType, document)
+}
+
+// patchStatus sends a raw patch to the named run's status subresource.
+func (w KubePatchWriter) patchStatus(ctx context.Context, name types.NamespacedName, patchType types.PatchType, data []byte) error {
 	obj := &courierv1alpha1.CoderRun{}
 	obj.Namespace = name.Namespace
 	obj.Name = name.Name
-	return w.Client.Status().Patch(ctx, obj,
-		client.RawPatch(types.JSONPatchType, document),
-	)
+	return w.Client.Status().Patch(ctx, obj, client.RawPatch(patchType, data))
 }
 
 // patchOperation is one RFC 6902 operation.
