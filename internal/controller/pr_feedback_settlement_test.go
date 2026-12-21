@@ -21,8 +21,11 @@ import (
 // already-addressed result only on a positive resolved forge reading. Every
 // non-settling reading parks for an operator via NeedsHuman — a definite
 // non-resolution (unresolved feedback or a reading that establishes no decision)
-// and a reading that could not be taken (no resolver or a failed read) alike —
-// so unchanged evidence is never re-offered through the queue's cooldown.
+// and a reading that permanently could not be taken (no resolver or a failed
+// read) alike — so unchanged evidence is never re-offered through the queue's
+// cooldown. A read that never completed transiently is not in this table: it
+// keeps the verification wait, pinned by
+// TestDeclaredNoChangeSettleTransientReadKeepsVerificationWait.
 func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 	const evidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head abc; 2 review(s) observed"
 	tests := []struct {
@@ -68,19 +71,6 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 			name: "failed read parks for an operator",
 			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{}, errors.New("forge list-reviews unavailable")
-			}),
-			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
-			wantResult: source.ResultBlocked,
-			wantState:  source.StateNeedsHuman,
-		},
-		{
-			// A forge read that never completed is recoverable on the durable
-			// report retry, but the settle path parks it too: replaying the
-			// no-change attempt here would spend worker capacity with no window
-			// to bound it. Classification must not leak transient recovery here.
-			name: "transient read still parks on the settle path",
-			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
-				return PRFeedbackEvidence{}, transientResolutionError{}
 			}),
 			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
 			wantResult: source.ResultBlocked,
@@ -142,6 +132,69 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 				t.Fatalf("LifecycleReported = %#v, want True/Published after the successful report", cond)
 			}
 		})
+	}
+}
+
+// A forge read that never completed at the first settlement observed nothing:
+// the coordinator exited before Verifying, which reserves no worker capacity,
+// so the wake retries the read alone — the run keeps its verification wait,
+// publishes no report, and settles on a later wake once a fresh read confirms
+// resolution, all within the same run (#1089). A permanent read failure parks
+// instead: the "failed read parks" and "no resolver parks" table cases above
+// pin it.
+func TestDeclaredNoChangeSettleTransientReadKeepsVerificationWait(t *testing.T) {
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	client := phaseClient(t, run)
+	const resolvedEvidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head abc; 2 review(s) observed"
+	reads := 0
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			reads++
+			if reads == 1 {
+				return PRFeedbackEvidence{}, transientResolutionError{}
+			}
+			return PRFeedbackEvidence{Verdict: PRFeedbackResolved, Evidence: resolvedEvidence}, nil
+		}),
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("first Reconcile() error = %v", err)
+	}
+	result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
+	if err != nil {
+		t.Fatalf("transient settle Reconcile() error = %v", err)
+	}
+	if result.RequeueAfter != observationRequeueDelay {
+		t.Fatalf("RequeueAfter = %v, want %v to keep the verification wait", result.RequeueAfter, observationRequeueDelay)
+	}
+	var waiting courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &waiting); err != nil {
+		t.Fatalf("get run after a transient settle read: %v", err)
+	}
+	if waiting.Status.Phase != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase = %q, want the run to keep its verification wait across a transient read", waiting.Status.Phase)
+	}
+	if len(item.reports) != 0 {
+		t.Fatalf("reports = %#v, want none while the verification wait holds", item.reports)
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("recovery wake Reconcile() error = %v", err)
+	}
+	var settled courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &settled); err != nil {
+		t.Fatalf("get run after the recovery wake: %v", err)
+	}
+	if settled.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
+		t.Fatalf("phase = %q, want the same run to settle AwaitingReview once the read recovers", settled.Status.Phase)
+	}
+	if len(item.reports) != 1 || item.reports[0].Result != source.ResultAlreadyAddressed || item.reports[0].Evidence != resolvedEvidence {
+		t.Fatalf("reports = %#v, want one already-addressed report carrying the fresh evidence", item.reports)
 	}
 }
 

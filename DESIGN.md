@@ -554,11 +554,16 @@ on the run branch; the declaration never substitutes for that check (#169):
       forge does not attribute to a repository relationship, an approval from a reviewer the repository's trust policy does not
       list, an approval on the trusted path by a reviewer that is the pull request's own author, an approval on the trusted path
       whose independence cannot be verified because the forge reported no author, or feedback
-      newer than the last head approval — and a read that could not be
-      taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
-      source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
-      full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
-      declaration against worker capacity without new evidence or a human decision. A retained pre-migration
+       newer than the last head approval — and a read that permanently could not be
+       taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
+       source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
+       full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
+       declaration against worker capacity without new evidence or a human decision. A forge read that
+       never completed transiently (a rate limit or transport failure) is not one of these parks: the
+       coordinator exited before Verifying, which reserves no worker capacity, so the run holds the
+       verification wait it is already in and retries the read alone on the loop's ordinary cadence,
+       publishing nothing until fresh evidence decides; it parks the moment the failure turns permanent.
+       A retained pre-migration
       no-change report without an evidence-verified settlement is the exception on Courier's side: its replay
       keeps the pre-upgrade `waiting-external` wait, and the attempt that wait re-offers is settled by this
       same evidence-gated rule. A bare declaration is never settlement authority;

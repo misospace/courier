@@ -2179,17 +2179,32 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 
 // settleDeclaredNoChange settles a declared no-change fix-pr run only on a
 // positive, evidence-gated reading of the forge review state at the observed
-// head (#1025); any other reading parks for an operator via NeedsHuman rather
-// than replaying, since the source's cooldown re-offer would return the
-// unchanged declaration to a full, uncapped worker run. One reading is not
-// parked directly: the #1118 shape — comment-only reviewer questions the
-// run's author answered without a push — takes the run's one bounded reviewer
-// follow-up first, and the wait's every wake is decided by this same gate.
+// head (#1025); a definite non-resolution or a permanently unreadable reading
+// parks for an operator via NeedsHuman rather than replaying, since the
+// source's cooldown re-offer would return the unchanged declaration to a full,
+// uncapped worker run. A read that never completed transiently holds the run
+// in its existing verification wait instead: the coordinator exited before
+// Verifying, which reserves no worker capacity, so every wake retries the
+// forge read alone and publishes nothing until fresh evidence decides. One
+// reading is not parked directly: the #1118 shape — comment-only reviewer
+// questions the run's author answered without a push — takes the run's one
+// bounded reviewer follow-up first, and the wait's every wake is decided by
+// this same gate.
 func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
 	if run.Status.ReviewerFollowUp != nil {
 		return r.observeReviewerFollowUp(ctx, run, pr, headSHA)
 	}
 	evidence, readErr := r.readNoChangeEvidence(ctx, run, pr, headSHA)
+	if readErr != nil && forge.IsTransientAvailability(readErr) {
+		// A read that never completed observed nothing: it proves neither a
+		// resolution nor a non-resolution. The worker exited before Verifying,
+		// which reserves no capacity, so this wake retries the read alone —
+		// no report publishes and no attempt replays. Keep the verification
+		// wait on the loop's own cadence; a permanent failure parks below.
+		log.FromContext(ctx).V(1).Info("no-change settlement could not read the forge review state; keeping the verification wait",
+			"run", run.Name, "pr", pr, "error", readErr.Error())
+		return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
+	}
 	readable := readErr == nil
 	if readable && evidence.Verdict == PRFeedbackResolved {
 		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
@@ -2197,10 +2212,10 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 	if readable && evidence.Verdict == PRFeedbackAnsweredQuestions {
 		return r.startReviewerFollowUp(ctx, run, pr, headSHA, evidence)
 	}
-	// Neither a definite non-resolution nor an unreadable reading is a
-	// transient here: re-offering the same unchanged evidence would replay the
-	// no-change attempt against worker capacity forever. Park for an explicit
-	// operator decision.
+	// Neither a definite non-resolution nor a permanently unreadable reading
+	// is recoverable by waiting: the evidence would not change. Park for an
+	// explicit operator decision rather than re-offer it through the queue's
+	// cooldown to a full worker run.
 	reason := "no changes pushed; forge review evidence does not confirm the queued feedback is resolved"
 	if !readable {
 		reason = "no changes pushed; the forge review evidence could not be read, so resolution is not verified"
@@ -2339,9 +2354,9 @@ func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
 // attempt. A non-nil error means the reading could not be taken at all — no
 // resolver, an unparseable PR identity, or a failed read — so the caller fails
 // closed rather than infer a verdict. When the read never completed
-// (forge.IsTransientAvailability) the world was never observed: a durable
-// report retry or a bounded follow-up wait may re-offer it, while a first
-// settle that would replay capacity parks.
+// (forge.IsTransientAvailability) the world was never observed: every wait
+// that only retries this read — first settle, bounded follow-up, durable
+// report retry — re-offers it, while a permanent failure parks.
 func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, error) {
 	if r.PRFeedback == nil {
 		return PRFeedbackEvidence{}, errors.New("no pull-request feedback resolver is configured")
