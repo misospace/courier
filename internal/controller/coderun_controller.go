@@ -2581,10 +2581,16 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 	}
 	// An escalated ending is a lane transfer, not a human park (#930): the
 	// work moved to the lane's escalation target, so the source item stays
-	// live instead of waiting for a human who is not the addressee.
+	// live instead of waiting for a human who is not the addressee. A peer
+	// that does not accept the escalated outcome settles the ordinary human
+	// park: its state is selected as NeedsHuman from the start, never an
+	// in-progress write a retried report could undo (#930 review).
 	escalation := escalationReportFor(run)
 	if escalation != nil {
 		state = source.StateInProgress
+		if support, ok := adapter.(source.EscalatedOutcomeSupporter); ok && !support.SupportsEscalatedOutcome(item.ID) {
+			state = source.StateNeedsHuman
+		}
 	}
 	if isCapacityExhaustionRun(run) {
 		lifecycle := lifecycleForPhase(phase, run.Spec.Mode, state, run.Status.PR, startedAtForRun(run), intent)

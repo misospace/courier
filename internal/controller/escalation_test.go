@@ -746,6 +746,37 @@ func TestPaddedEscalationTargetIsRejectedLikeTheBroker(t *testing.T) {
 	}
 }
 
+// TestUngrantedEscalatedEndingSelectsTheHumanParkState pins the state
+// selection on the no-grant path (#930 review): a peer that will not accept
+// the escalated outcome settles the ordinary human park from the start, so
+// the item is never transitioned in-progress and a retried report cannot
+// undo the park.
+func TestUngrantedEscalatedEndingSelectsTheHumanParkState(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: escalationGrantTarget,
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	run, reconciler, src := escalationFixtureWith(t, record, courierv1alpha1.NativeResultEscalated, nil)
+	src.escalationOutcomeUnsupported = true
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(src.transitions) == 0 {
+		t.Fatalf("transitions = %#v, want the human-park transition", src.transitions)
+	}
+	for _, state := range src.transitions {
+		if state == source.StateInProgress {
+			t.Fatalf("transitions = %#v, want no in-progress transition on a peer without the escalated outcome", src.transitions)
+		}
+	}
+	if src.transitions[0] != source.StateNeedsHuman {
+		t.Fatalf("transition = %q, want %q", src.transitions[0], source.StateNeedsHuman)
+	}
+	if len(src.reports) != 1 || src.reports[0].State != source.StateNeedsHuman {
+		t.Fatalf("reports = %#v, want the human-park report state", src.reports)
+	}
+}
+
 // TestStatusEscalationRecordWithUngrantedTargetIsDropped pins the fallback
 // channel's target grant (#930 review): the record the control persisted
 // before exit is consulted only when the lane grants its target. A fenced

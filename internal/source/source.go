@@ -677,6 +677,17 @@ type WorkIdentifier interface {
 	WorkIdentity(workItemID string) string
 }
 
+// EscalatedOutcomeSupporter optionally reports whether the source peer for a
+// work item accepts the escalated lifecycle result (#930). The controller
+// selects the live in-progress state for an escalated ending only when the
+// peer supports it, and the ordinary human-park state otherwise — so an older
+// peer's item is never transitioned in-progress and a retried report cannot
+// undo the park. An adapter that does not implement the interface is treated
+// as supporting the escalated outcome.
+type EscalatedOutcomeSupporter interface {
+	SupportsEscalatedOutcome(workItemID string) bool
+}
+
 // DiscoveryExcluder optionally discovers work while excluding retained items.
 // Exclusions remain opaque to the source-neutral runner; they are ordered
 // most-relevant-first — runs that have not settled with their source before

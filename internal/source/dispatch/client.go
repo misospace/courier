@@ -1847,16 +1847,14 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 			break
 		}
 		// A peer that did not grant the escalated outcome keeps the ordinary
-		// human-decision settlement in full (#930 review): the blocked
-		// issue-status update an ordinary NeedsHuman ending sends (the
-		// escalating run was transitioned in-progress for the lane transfer),
-		// the blocked report, and the PR-fix queue mark.
-		statusErr := c.SetStatus(ctx, id, "needs-human")
+		// human-decision settlement: the controller selected the NeedsHuman
+		// park state for this item, so the report is the blocked report and
+		// the PR-fix queue mark (#930).
 		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle)
 		if lifecycle.BlockedReportParksPRFix || rebaseRefusalBody(lifecycle.RebaseRefusal) != nil {
-			final = errors.Join(statusErr, reportErr)
+			final = reportErr
 		} else {
-			final = errors.Join(statusErr, reportErr, c.markPRFixBlocked(ctx, d, lifecycle.Error))
+			final = errors.Join(reportErr, c.markPRFixBlocked(ctx, d, lifecycle.Error))
 		}
 	case source.ResultFailed:
 		// Dispatch's failed report requeues eligible PR-fix work under its
