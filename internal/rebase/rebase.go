@@ -451,13 +451,14 @@ func isLeaseRefusal(err error) bool {
 // verifyRebasedHistory enforces the invariants a mechanical rebase must hold
 // before any check or publication: the rebase fully completed, the tree is
 // clean, the branch identity is unchanged, the base tip is contained, and no
-// replayed commit was lost. A commit-count fall is accepted only when every
-// dropped commit is explained by identity: the PR's history carries no merge
-// commit (the replay flattens every merge, and a merge's own edit is carried
-// by no replayed commit), the commits the rebased history does not carry are
-// exactly the ones the count says the replay dropped, and the base tip still
-// carries each of their changes — a change upstream added and later reverted
-// reads as carried in upstream's history, and dropping it would lose it.
+// replayed change was lost. The replay drops commits whose change git reads as
+// previously applied, so a commit-count fall is accepted only on a content
+// verdict, never a commit one: merging the pre-rebase head back onto the
+// rebased branch must be clean and change nothing, which proves the branch
+// already carries every change the PR makes — whichever commits the replay
+// chose to keep, keep whole, or shrink. A flattened merge that lost only what
+// upstream already carries publishes; one that lost a merge-only edit does
+// not, because the merge-back brings the lost content and moves the tree.
 func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, origHead string) error {
 	inProgress, err := w.RebaseInProgress(ctx)
 	if err != nil {
@@ -501,40 +502,20 @@ func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, o
 	if after > before {
 		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d: the replay invented commits", before, after)
 	}
-	// The replay flattens every merge, and a merge's own edit — the resolution
-	// made only in the merge — is carried by no replayed commit. A count fall
-	// can never hide that behind matching totals, so any merge in the replayed
-	// range refuses the attempt.
-	merges, err := w.MergeCommits(ctx, w.BaseRevisionRef(), origHead)
+	// A count fell means the replay dropped a change git read as previously
+	// applied — and upstream history can carry a change the tip has since
+	// reverted, so the drop is proven safe only when the pre-rebase head
+	// merges back into the rebased branch without changing it. A replay that
+	// also resolved conflicts mechanically deviates from the merge-back on
+	// purpose and refuses here: a sound drop and a resolution together are
+	// rare enough that the conservative stop beats proving them apart.
+	carried, err := w.CarriesBranchChanges(ctx, w.BaseRevisionRef(), origHead, "HEAD")
 	if err != nil {
-		return err
+		return fmt.Errorf("verify the rebased branch still carries the PR's changes: %w", err)
 	}
-	if len(merges) > 0 {
-		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d: the PR's history carries %d merge commit(s), and the replay flattens merges, so merge-only edits would be lost",
-			before, after, len(merges))
-	}
-	// The commits the rebased history does not carry are the ones the replay
-	// dropped. Their identities are what the count fall must be explained by:
-	// matching totals prove nothing about which commits went missing.
-	dropped, err := w.DroppedCommits(ctx, w.BaseRevisionRef(), origHead, "HEAD")
-	if err != nil {
-		return fmt.Errorf("identify the commits the replay dropped: %w", err)
-	}
-	if len(dropped) != before-after {
-		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d: the rebased history does not carry %d of the PR's commits, so the change is not accounted for",
-			before, after, len(dropped))
-	}
-	// Every dropped commit must still be proven by the base tip: a patch the
-	// upstream base carries in its history may be absent from the tip's tree,
-	// and publishing that drop would lose the change.
-	for _, oid := range dropped {
-		carried, err := w.CarriesCommitChange(ctx, w.BaseRevisionRef(), oid)
-		if err != nil {
-			return fmt.Errorf("verify the base tip still carries %s: %w", short(oid), err)
-		}
-		if !carried {
-			return fmt.Errorf("the replay dropped %s, but the base tip no longer carries its change; publishing would lose it", short(oid))
-		}
+	if !carried {
+		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d, and the rebased branch does not provably carry every change of %s: publishing would risk losing it",
+			before, after, short(origHead))
 	}
 	return nil
 }

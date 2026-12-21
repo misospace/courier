@@ -53,47 +53,33 @@ binary takes an explicit branch before workspace preparation:
    with reason) instead of being read or written through; every such
    episode still ends parked for a human, and no model-assisted code can
    run on that path.
-4. **Bounded repository checks** run before publication: rebase fully
-   completed, tree clean, branch identity unchanged, base contained, no commit
-   lost, plus a bounded `go build ./...` when the repository is a Go module. A
-   commit-count fall is accepted only when every dropped commit is explained
-   by identity: the PR's history carries no merge commit (the replay flattens
-   every merge, and a merge's own edit — the resolution made only in the merge
-   — is carried by no replayed commit), the commits the rebased history does
-   not carry are exactly the ones the count says the replay dropped, and the
-    base tip still carries each of their changes. "Carries the same change"
-    compares change identities, not patch texts: a commit is git's patch
-    identity computed without the diff context, so an upstream edit beside a
-    retained commit's change moves the patch text while the change survives,
-    and the retained commit is never read as dropped. A replayed commit
-     accounts for at most one original: two commits making the same change at
-     different positions share one context-free identity, and only a count of
-     replayed commits per identity tells one carried original from several
-     spared ones. When one identity's originals outnumber the replayed commits
-     that carry it, the base tip — not the order the range is walked — decides
-     which originals the replay cannot cover: the replay is credited to the
-     originals the tip cannot prove, so a valid rebase is not refused for
-     crediting the replay to the wrong twin. The tip proof replays the dropped commit onto the tip with a
-     full three-way merge and reads it as carried only when the merge is clean
-     and returns the tip's own tree: a change upstream added and later reverted
-     replays and moves the tree, and a merged replay judges the whole change —
-     an executable-bit flip the tip lost included — where a reverse-patch check
-     would let the applying part of a mixed patch mask the part the tip lost,
-     or let drifted context refuse a change the tip has. A root commit has no
-     parent to replay from, so it merges against a synthetic parentless commit
-     whose tree is empty; it is a commit and not a bare tree OID because git
-     resolves `merge-tree --merge-base` to a commit before git 2.44 and rejects
-     a tree there, and the lane's git floor is older. Counts alone prove
-    nothing about which commits went missing: git's patch equivalence reads an
-    intentionally empty commit as equivalent to an equally empty twin upstream
-    while the replay keeps it, so the identities decide and the count only
-    confirms that they explain the fall. A count fall that is not so explained
-    fails the attempt before the publication. A build failure in a
-    PR-touched path is a semantic verdict; a failure only outside them
-    predates the replay and does not block publication. A failed build whose
-    output overflowed the capture bounds (4 MiB stdout / 1 MiB stderr) stops
-    publication instead: the discarded tail may carry the PR-touched-path
-    error, so incomplete evidence never yields an unrelated verdict.
+ 4. **Bounded repository checks** run before publication: rebase fully
+    completed, tree clean, branch identity unchanged, base contained, no change
+    lost, plus a bounded `go build ./...` when the repository is a Go module.
+    The replay drops commits whose change git reads as previously applied, so
+    a commit-count fall is accepted only on a content verdict, never a commit
+    one: `merge-tree` of the pre-rebase head into the rebased branch, with the
+    merge base the pre-rebase head shares with the base tip, must merge clean
+    and return the rebased branch's own tree. Then every change the PR makes —
+    text, mode, or binary content alike — provably survives, whichever commits
+    the replay chose to keep, keep whole, or shrink. A flattened base-sync
+    merge publishes; a flattened merge that lost a merge-only resolution does
+    not, because the merge-back brings the lost file and moves the tree. A
+    change upstream added and later reverted is dropped as previously applied
+    while the tip no longer carries it, and the merge-back re-applies it. No
+    commit-granular accounting can decide these cases: the count never says
+    which commits went missing; an intentionally empty commit reads as
+    equivalent to an empty twin; two originals sharing one context-free patch
+    identity leave a single replay ambiguous as to which it stands for; and
+    upstream taking part of a retained commit's patch shrinks its replay past
+    any patch match. A conflicted merge-back is never read as carried, and a
+    count fall that is not so explained fails the attempt before publication.
+    A build failure in a PR-touched path is a semantic verdict; a failure only
+    outside them predates the replay and does not block publication. A failed
+    build whose output overflowed the capture bounds (4 MiB stdout / 1 MiB
+    stderr) stops publication instead: the discarded tail may carry the
+    PR-touched-path error, so incomplete evidence never yields an unrelated
+    verdict.
 5. **Publication** is `git push --force-with-lease=refs/heads/<branch>:<head>`
    to the existing PR branch and nothing else. The branch must still carry the
    leased head at push time; a concurrent writer's push is refused, never
