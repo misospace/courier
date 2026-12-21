@@ -1183,14 +1183,84 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 			t.Fatalf("reports = %#v, want one blocked park report", item.reports)
 		}
 	})
-	t.Run("a transient wake still parks: one generation, no requeue", func(t *testing.T) {
-		// The follow-up wait is a single bounded generation; unlike the durable
-		// already-addressed report retry, a forge read that never completed on a
-		// wake parks rather than requeueing, so classification must stay out here.
+	t.Run("a transient wake keeps the wait and recovers in the same generation", func(t *testing.T) {
+		// A forge read that never completed observed nothing, and the wake
+		// reposts nothing, starts no second generation, and launches no
+		// worker: while the bound remains the run keeps the wait it is
+		// already in, and a later wake in the same generation settles it
+		// (#1089).
 		item := &admissionSource{}
 		run := newRun()
 		client := phaseClient(t, run)
 		followUp := &fakeReviewerFollowUp{}
+		const resolvedEvidence = "forge list-reviews: 1 approval(s) and no outstanding changes-requested decision on head abc; 2 review(s) observed"
+		reads := 0
+		reconciler := &CoderRunReconciler{
+			Client:       client,
+			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+			StatusWriter: status.KubePatchWriter{Client: client},
+			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+				reads++
+				switch reads {
+				case 1:
+					return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
+				case 2:
+					return PRFeedbackEvidence{}, transientResolutionError{}
+				default:
+					return PRFeedbackEvidence{Verdict: PRFeedbackResolved, Evidence: resolvedEvidence}, nil
+				}
+			}),
+			ReviewerFollowUp: followUp,
+		}
+		for pass := 0; pass < 2; pass++ {
+			if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+				t.Fatalf("Reconcile() pass %d error = %v", pass, err)
+			}
+		}
+		result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
+		if err != nil {
+			t.Fatalf("transient wake Reconcile() error = %v", err)
+		}
+		if result.RequeueAfter != reviewerFollowUpRequeueDelay {
+			t.Fatalf("RequeueAfter = %v, want %v to keep the bounded wait", result.RequeueAfter, reviewerFollowUpRequeueDelay)
+		}
+		var waiting courierv1alpha1.CoderRun
+		if err := client.Get(context.Background(), admissionKey("run"), &waiting); err != nil {
+			t.Fatalf("get run after transient wake: %v", err)
+		}
+		if waiting.Status.Phase != courierv1alpha1.PhaseVerifying || waiting.Status.ReviewerFollowUp == nil {
+			t.Fatalf("phase = %q, follow-up = %#v, want the wait and its record kept across a transient wake", waiting.Status.Phase, waiting.Status.ReviewerFollowUp)
+		}
+		if len(item.reports) != 0 {
+			t.Fatalf("reports = %#v, want none while the wait holds", item.reports)
+		}
+		if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+			t.Fatalf("recovery wake Reconcile() error = %v", err)
+		}
+		var settled courierv1alpha1.CoderRun
+		if err := client.Get(context.Background(), admissionKey("run"), &settled); err != nil {
+			t.Fatalf("get run after recovery wake: %v", err)
+		}
+		if settled.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
+			t.Fatalf("phase = %q, want the wake after a transient read to settle AwaitingReview in the same generation", settled.Status.Phase)
+		}
+		if followUp.posts != 1 {
+			t.Fatalf("follow-up posts = %d, want the single notice kept through the transient wake", followUp.posts)
+		}
+		if len(item.reports) != 1 || item.reports[0].Result != source.ResultAlreadyAddressed || item.reports[0].Evidence != resolvedEvidence {
+			t.Fatalf("reports = %#v, want one already-addressed report carrying the fresh evidence", item.reports)
+		}
+	})
+	t.Run("a transient wake parks once the bound is exhausted", func(t *testing.T) {
+		// Transient recovery stays inside the bounded window: once the bound
+		// passes, an unreadable wake ends in the operator park, and no second
+		// notice posts.
+		item := &admissionSource{}
+		run := newRun()
+		client := phaseClient(t, run)
+		followUp := &fakeReviewerFollowUp{}
+		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 		reads := 0
 		reconciler := &CoderRunReconciler{
 			Client:       client,
@@ -1205,18 +1275,26 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 				return PRFeedbackEvidence{}, transientResolutionError{}
 			}),
 			ReviewerFollowUp: followUp,
+			Now:              func() time.Time { return now },
 		}
-		for pass := 0; pass < 3; pass++ {
+		for pass := 0; pass < 2; pass++ {
 			if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
 				t.Fatalf("Reconcile() pass %d error = %v", pass, err)
 			}
 		}
-		var updated courierv1alpha1.CoderRun
-		if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
-			t.Fatalf("get run: %v", err)
+		now = now.Add(defaultReviewerFollowUpBound)
+		if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+			t.Fatalf("post-bound wake Reconcile() error = %v", err)
 		}
-		if updated.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
-			t.Fatalf("phase = %q, want a transient wake to still park the one-generation follow-up", updated.Status.Phase)
+		var parked courierv1alpha1.CoderRun
+		if err := client.Get(context.Background(), admissionKey("run"), &parked); err != nil {
+			t.Fatalf("get run after post-bound wake: %v", err)
+		}
+		if parked.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+			t.Fatalf("phase = %q, want an exhausted window with an unreadable reading to park", parked.Status.Phase)
+		}
+		if followUp.posts != 1 {
+			t.Fatalf("follow-up posts = %d, want exactly one across the whole wait", followUp.posts)
 		}
 		if len(item.reports) != 1 || item.reports[0].Result != source.ResultBlocked {
 			t.Fatalf("reports = %#v, want one blocked park report", item.reports)

@@ -2267,15 +2267,27 @@ func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *cou
 // wait (#1118). The wait re-reads the forge review state as fresh evidence on
 // every wake and applies the same settlement gate: a resolved reading settles
 // the already-addressed outcome — even one that lands after the bound —; a
-// definite non-resolution or an unreadable reading parks for an operator; a
-// still-answered round keeps waiting until the bound passes, then parks. The
-// follow-up is one generation, and no loop follows the park.
+// definite non-resolution parks for an operator; a still-answered round keeps
+// waiting until the bound passes, then parks. A read that never completed
+// while the bound remains keeps the existing wait — the wake reposts nothing,
+// starts no second generation, and launches no worker — and parks only once
+// the window is exhausted. The follow-up is one generation, and no loop
+// follows the park.
 func (r *CoderRunReconciler) observeReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
 	evidence, readErr := r.readNoChangeEvidence(ctx, run, pr, headSHA)
 	switch {
 	case readErr != nil:
+		// A read that never completed observed nothing: it proves neither a
+		// resolution nor an answer. Keep the wait this generation already
+		// holds while the bound remains; only a permanent failure or an
+		// exhausted window parks.
+		if forge.IsTransientAvailability(readErr) && !r.reviewerFollowUpBoundPassed(run) {
+			log.FromContext(ctx).V(1).Info("reviewer follow-up wake could not read the forge review state; keeping the bounded wait",
+				"run", run.Name, "pr", pr, "error", readErr.Error())
+			return ctrl.Result{RequeueAfter: reviewerFollowUpRequeueDelay}, nil
+		}
 		log.FromContext(ctx).V(1).Info("reviewer follow-up wake could not read the forge review state; parking for an operator decision",
-			"run", run.Name, "pr", pr)
+			"run", run.Name, "pr", pr, "error", readErr.Error())
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
 			error: "no changes pushed; the forge review evidence could not be read, so resolution is not verified",
 		}, nil)
@@ -2327,8 +2339,9 @@ func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
 // attempt. A non-nil error means the reading could not be taken at all — no
 // resolver, an unparseable PR identity, or a failed read — so the caller fails
 // closed rather than infer a verdict. When the read never completed
-// (forge.IsTransientAvailability) the world was never observed: a durable retry
-// path may re-offer it, while a settle path that would replay capacity parks.
+// (forge.IsTransientAvailability) the world was never observed: a durable
+// report retry or a bounded follow-up wait may re-offer it, while a first
+// settle that would replay capacity parks.
 func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, error) {
 	if r.PRFeedback == nil {
 		return PRFeedbackEvidence{}, errors.New("no pull-request feedback resolver is configured")
