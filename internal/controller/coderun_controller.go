@@ -3542,12 +3542,13 @@ const maxEscalationTargetRunes = 253
 // grantedEscalation validates an escalation record (#930) against the
 // escalation target the run's lane grants the observed coordinator. The
 // target is the lane's routing authority, never model text: a record naming
-// any target other than the granted one, or one that fails the shared bounds
-// and brief validation, yields nil, so a misdirected declaration is never
-// believed or forwarded to the source.
+// any target other than the granted one — compared verbatim, so a padded
+// spelling is rejected here exactly as the broker rejects it — or one that
+// fails the shared bounds and brief validation yields nil, so a misdirected
+// declaration is never believed or forwarded to the source.
 func grantedEscalation(in *courierv1alpha1.Escalation, grantedTarget string) *courierv1alpha1.Escalation {
 	record := boundedEscalation(in)
-	if record == nil || grantedTarget == "" || record.Target != grantedTarget {
+	if record == nil || grantedTarget == "" || in.Target != grantedTarget {
 		return nil
 	}
 	return record

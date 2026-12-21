@@ -717,6 +717,35 @@ func TestEscalationToAnUngrantedTargetIsNotForwarded(t *testing.T) {
 	}
 }
 
+// TestPaddedEscalationTargetIsRejectedLikeTheBroker pins the verbatim grant
+// comparison (#930 review): the controller compares the handoff record's
+// target against the launch grant verbatim, so a padded spelling the broker
+// rejects is rejected here too — the same record is valid or invalid
+// regardless of which channel delivered it.
+func TestPaddedEscalationTargetIsRejectedLikeTheBroker(t *testing.T) {
+	record := &courierv1alpha1.Escalation{
+		Target: " " + escalationGrantTarget + " ",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "Which persistence backend should the service use?"},
+	}
+	run, reconciler, src := escalationFixtureGranting(t, record, courierv1alpha1.NativeResultEscalated, nil, escalationGrantTarget)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest(run.Name)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := reconciler.Client.Get(context.Background(), admissionKey(run.Name), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if stored.Status.Escalation != nil {
+		t.Fatalf("status.escalation = %#v, want the padded target rejected like the broker rejects it", stored.Status.Escalation)
+	}
+	if len(src.reports) != 1 || src.reports[0].Result == source.ResultEscalated || src.reports[0].Escalation != nil {
+		t.Fatalf("reports = %#v, want an ordinary report with no lane transfer", src.reports)
+	}
+}
+
 // TestStatusEscalationRecordWithUngrantedTargetIsDropped pins the fallback
 // channel's target grant (#930 review): the record the control persisted
 // before exit is consulted only when the lane grants its target. A fenced
