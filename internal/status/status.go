@@ -55,11 +55,6 @@ type KubePatchWriter struct {
 	Client client.Client
 }
 
-// statusMemberSeed creates the status member of a run that has none. It is a
-// merge patch with an empty object: it merges nothing into a status that
-// already exists, so it can only ever add the member, never rewrite one.
-const statusMemberSeed = `{"status":{}}`
-
 // PatchStatus merges a status-subresource patch into the named CoderRun. The
 // payload must contain only the caller's owned status fields under "status".
 func (w KubePatchWriter) PatchStatus(ctx context.Context, name types.NamespacedName, patch []byte) error {
@@ -81,8 +76,9 @@ func (w KubePatchWriter) PatchStatus(ctx context.Context, name types.NamespacedN
 //
 // A run nobody has written to yet has no status member at all, and an RFC
 // 6902 add operation requires its parent to exist. When the API server
-// rejects the document for that reason, the writer creates the empty status
-// member and retries the same document.
+// rejects the document for that reason, the writer creates the status member
+// and the caller's fields in one document that tests the run's uid and the
+// resource version it observed.
 func (w KubePatchWriter) PatchStatusFenced(ctx context.Context, name types.NamespacedName, patch []byte, uid string) error {
 	if w.Client == nil {
 		return ErrNilPatcher
@@ -108,7 +104,7 @@ func (w KubePatchWriter) PatchStatusFenced(ctx context.Context, name types.Names
 	if !apierrors.IsInvalid(err) && !apierrors.IsBadRequest(err) {
 		return err
 	}
-	return w.recoverMissingStatus(ctx, name, document, uid, err)
+	return w.recoverMissingStatus(ctx, name, patch, uid, err)
 }
 
 // recoverMissingStatus retries a fenced write the API server rejected. The
@@ -116,9 +112,15 @@ func (w KubePatchWriter) PatchStatusFenced(ctx context.Context, name types.Names
 // rejected request — so the live object decides. A run that is a different
 // incarnation, or that already carries a status member, keeps the original
 // rejection: the fence held, and the run must not be mutated. Only the
-// observed incarnation with no status member gets the member created, and
-// the retried document still carries the uid test.
-func (w KubePatchWriter) recoverMissingStatus(ctx context.Context, name types.NamespacedName, document []byte, uid string, patchErr error) error {
+// observed incarnation with no status member gets the member created.
+//
+// The member and the caller's fields are created by one document, not by a
+// seed write and a retry: a seed write carries no precondition, so a run
+// replaced under the same name between the live read and the write would take
+// the seed. The recovery document tests the uid and the resource version the
+// live read observed, so a replaced run — or one another writer touched in the
+// meantime — rejects the whole document instead of taking it.
+func (w KubePatchWriter) recoverMissingStatus(ctx context.Context, name types.NamespacedName, patch []byte, uid string, patchErr error) error {
 	live := &unstructured.Unstructured{}
 	live.SetGroupVersionKind(courierv1alpha1.GroupVersion.WithKind("CoderRun"))
 	if err := w.Client.Get(ctx, name, live); err != nil {
@@ -127,10 +129,13 @@ func (w KubePatchWriter) recoverMissingStatus(ctx context.Context, name types.Na
 	if string(live.GetUID()) != uid {
 		return patchErr
 	}
-	if _, ok := live.Object["status"]; ok {
+	// A status member that is present but null is as good as absent: the
+	// fields cannot be added under it, so the whole member is replaced.
+	if member, ok := live.Object["status"]; ok && member != nil {
 		return patchErr
 	}
-	if err := w.patchStatus(ctx, name, types.MergePatchType, []byte(statusMemberSeed)); err != nil {
+	document, err := missingStatusPatchDocument(patch, uid, live.GetResourceVersion())
+	if err != nil {
 		return err
 	}
 	return w.patchStatus(ctx, name, types.JSONPatchType, document)
@@ -155,11 +160,9 @@ type patchOperation struct {
 // document whose first operation tests the run's UID and whose remaining
 // operations add each status field whole. A failing test rejects the patch.
 func fencedPatchDocument(mergePatch []byte, uid string) ([]byte, error) {
-	var document struct {
-		Status map[string]json.RawMessage `json:"status"`
-	}
-	if err := json.Unmarshal(mergePatch, &document); err != nil {
-		return nil, fmt.Errorf("status: decode merge patch: %w", err)
+	fields, err := statusFields(mergePatch)
+	if err != nil {
+		return nil, err
 	}
 	uidValue, err := json.Marshal(uid)
 	if err != nil {
@@ -167,7 +170,7 @@ func fencedPatchDocument(mergePatch []byte, uid string) ([]byte, error) {
 	}
 	pointerEscape := strings.NewReplacer("~", "~0", "/", "~1")
 	operations := []patchOperation{{Op: "test", Path: "/metadata/uid", Value: uidValue}}
-	for field, value := range document.Status {
+	for field, value := range fields {
 		operations = append(operations, patchOperation{
 			Op:    "add",
 			Path:  "/status/" + pointerEscape.Replace(field),
@@ -175,6 +178,55 @@ func fencedPatchDocument(mergePatch []byte, uid string) ([]byte, error) {
 		})
 	}
 	return json.Marshal(operations)
+}
+
+// missingStatusPatchDocument turns a status merge document into the RFC 6902
+// document that creates a run's status member and the caller's fields in one
+// write. The member does not exist yet, so the fields cannot be added under
+// it one by one; the whole member is added instead, which carries the
+// caller's fields whole.
+//
+// The document tests the run's UID and the resource version the live read
+// observed before it adds anything. A run replaced under the same name fails
+// the UID test, and a run another writer touched in the meantime fails the
+// resource-version test, so neither takes the write.
+func missingStatusPatchDocument(mergePatch []byte, uid, resourceVersion string) ([]byte, error) {
+	fields, err := statusFields(mergePatch)
+	if err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		fields = map[string]json.RawMessage{}
+	}
+	value, err := json.Marshal(fields)
+	if err != nil {
+		return nil, fmt.Errorf("status: encode status: %w", err)
+	}
+	uidValue, err := json.Marshal(uid)
+	if err != nil {
+		return nil, fmt.Errorf("status: encode uid precondition: %w", err)
+	}
+	resourceVersionValue, err := json.Marshal(resourceVersion)
+	if err != nil {
+		return nil, fmt.Errorf("status: encode resource version precondition: %w", err)
+	}
+	operations := []patchOperation{
+		{Op: "test", Path: "/metadata/uid", Value: uidValue},
+		{Op: "test", Path: "/metadata/resourceVersion", Value: resourceVersionValue},
+		{Op: "add", Path: "/status", Value: value},
+	}
+	return json.Marshal(operations)
+}
+
+// statusFields decodes the status fields a merge document carries.
+func statusFields(mergePatch []byte) (map[string]json.RawMessage, error) {
+	var document struct {
+		Status map[string]json.RawMessage `json:"status"`
+	}
+	if err := json.Unmarshal(mergePatch, &document); err != nil {
+		return nil, fmt.Errorf("status: decode merge patch: %w", err)
+	}
+	return document.Status, nil
 }
 
 // OperatorPatch contains only fields owned by the operator: lifecycle and

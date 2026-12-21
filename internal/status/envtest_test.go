@@ -3,6 +3,7 @@ package status
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -200,24 +201,7 @@ func TestEnvtestFencedPatchRejectsAStaleUID(t *testing.T) {
 	if err := envtestClient.Get(ctx, envtestKey(name), &original); err != nil {
 		t.Fatal(err)
 	}
-	if err := envtestClient.Delete(ctx, &original); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		err := envtestClient.Get(ctx, envtestKey(name), &courierv1alpha1.CoderRun{})
-		if apierrors.IsNotFound(err) {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("run was not deleted in time")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if err := envtestClient.Create(ctx, envtestRun(name)); err != nil {
+	if err := replaceEnvtestRun(ctx, name); err != nil {
 		t.Fatal(err)
 	}
 	var replacement courierv1alpha1.CoderRun
@@ -247,4 +231,103 @@ func TestEnvtestFencedPatchRejectsAStaleUID(t *testing.T) {
 	if present, content := envtestStatusMember(t, name); present {
 		t.Fatalf("status member created on the replacement run: %s", content)
 	}
+}
+
+// TestEnvtestFencedPatchRejectsAReplacementInTheRecoveryWindow pins the
+// window between the recovery's live read and its write: a run replaced
+// under the same name in that window must reject the whole write, and the
+// replacement must not gain a status member it was never given.
+func TestEnvtestFencedPatchRejectsAReplacementInTheRecoveryWindow(t *testing.T) {
+	if envtestClient == nil {
+		t.Skip("KUBEBUILDER_ASSETS is not set")
+	}
+	ctx := context.Background()
+	name := "fenced-recovery-window"
+	if err := envtestClient.Create(ctx, envtestRun(name)); err != nil {
+		t.Fatal(err)
+	}
+	var original courierv1alpha1.CoderRun
+	if err := envtestClient.Get(ctx, envtestKey(name), &original); err != nil {
+		t.Fatal(err)
+	}
+
+	// The replacement happens in the window: after the writer's live read of
+	// the run, before the write that read decided on.
+	var replaceErr error
+	writer := KubePatchWriter{Client: &replacingClient{
+		Client: envtestClient,
+		afterRead: func(ctx context.Context) error {
+			replaceErr = replaceEnvtestRun(ctx, name)
+			return nil
+		},
+	}}
+	patch, err := marshalPatch(envtestKey(name), OperatorPatch{Phase: courierv1alpha1.PhaseRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = writer.PatchStatusFenced(ctx, envtestKey(name), patch, string(original.UID))
+	if replaceErr != nil {
+		t.Fatalf("replace the run: %v", replaceErr)
+	}
+	if err == nil {
+		t.Fatal("the fenced write landed on a run that is not the observed incarnation")
+	}
+
+	var replacement courierv1alpha1.CoderRun
+	if err := envtestClient.Get(ctx, envtestKey(name), &replacement); err != nil {
+		t.Fatal(err)
+	}
+	if replacement.UID == original.UID {
+		t.Fatal("the run was not replaced; the window is not exercised")
+	}
+	if present, content := envtestStatusMember(t, name); present {
+		t.Fatalf("status member created on the replacement run: %s", content)
+	}
+}
+
+// replacingClient runs a hook after the writer's live read of a run, so a
+// test can replace the run in the window between that read and the write it
+// decided on.
+type replacingClient struct {
+	client.Client
+	afterRead func(context.Context) error
+}
+
+func (c *replacingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if _, ok := obj.(*unstructured.Unstructured); !ok || c.afterRead == nil {
+		return nil
+	}
+	afterRead := c.afterRead
+	c.afterRead = nil
+	return afterRead(ctx)
+}
+
+// replaceEnvtestRun deletes the named run and creates its replacement under
+// the same name.
+func replaceEnvtestRun(ctx context.Context, name string) error {
+	var original courierv1alpha1.CoderRun
+	if err := envtestClient.Get(ctx, envtestKey(name), &original); err != nil {
+		return err
+	}
+	if err := envtestClient.Delete(ctx, &original); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := envtestClient.Get(ctx, envtestKey(name), &courierv1alpha1.CoderRun{})
+		if apierrors.IsNotFound(err) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return errors.New("run was not deleted in time")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return envtestClient.Create(ctx, envtestRun(name))
 }

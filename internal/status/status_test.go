@@ -754,7 +754,10 @@ type fencedTestClient struct {
 	writer *fencedTestWriter
 	// statusMemberless reports the live object as carrying no status member.
 	statusMemberless bool
-	gets             int
+	// resourceVersion reports the live object with this resource version, so a
+	// test can present a version the store has already moved past.
+	resourceVersion string
+	gets            int
 }
 
 func (c *fencedTestClient) Status() client.SubResourceWriter { return c.writer }
@@ -764,10 +767,15 @@ func (c *fencedTestClient) Get(ctx context.Context, key client.ObjectKey, obj cl
 	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
 		return err
 	}
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return nil
+	}
 	if c.statusMemberless {
-		if u, ok := obj.(*unstructured.Unstructured); ok {
-			delete(u.Object, "status")
-		}
+		delete(u.Object, "status")
+	}
+	if c.resourceVersion != "" {
+		u.SetResourceVersion(c.resourceVersion)
 	}
 	return nil
 }
@@ -819,11 +827,12 @@ func fencedTestRun(t *testing.T, run *courierv1alpha1.CoderRun) (*fencedTestClie
 }
 
 // TestKubePatchWriterFencedCreatesTheMissingStatusMember pins the recovery
-// the fenced write needs when the run carries no status member (#1139): the
-// rejected document is retried unchanged after the member is created.
+// the fenced write needs when the run carries no status member (#1139): one
+// document creates the member and carries the caller's fields, so the write
+// is not split into a seed and a retry.
 func TestKubePatchWriterFencedCreatesTheMissingStatusMember(t *testing.T) {
 	run := &courierv1alpha1.CoderRun{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "observed-uid"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "observed-uid", ResourceVersion: "41"},
 	}
 	c, recorder := fencedTestRun(t, run)
 	c.statusMemberless = true
@@ -845,17 +854,58 @@ func TestKubePatchWriterFencedCreatesTheMissingStatusMember(t *testing.T) {
 	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
 		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
 	}
-	if len(recorder.patches) != 3 {
-		t.Fatalf("patches = %d, want the rejected document, the member creation, and the retry", len(recorder.patches))
+	if len(recorder.patches) != 2 {
+		t.Fatalf("patches = %d, want the rejected document and the recovery document", len(recorder.patches))
 	}
 	if recorder.patches[0].patchType != types.JSONPatchType {
 		t.Fatalf("first patch type = %q, want a JSON patch", recorder.patches[0].patchType)
 	}
-	if recorder.patches[1].patchType != types.MergePatchType || string(recorder.patches[1].data) != `{"status":{}}` {
-		t.Fatalf("member creation = %s %s, want a merge patch of {\"status\":{}}", recorder.patches[1].patchType, recorder.patches[1].data)
+	if recorder.patches[1].patchType != types.JSONPatchType {
+		t.Fatalf("recovery patch type = %q, want a JSON patch", recorder.patches[1].patchType)
 	}
-	if recorder.patches[2].patchType != types.JSONPatchType || string(recorder.patches[2].data) != string(recorder.patches[0].data) {
-		t.Fatalf("retry = %s %s, want the rejected document unchanged", recorder.patches[2].patchType, recorder.patches[2].data)
+	operations := decodePatchOperations(t, recorder.patches[1].data)
+	if len(operations) != 3 {
+		t.Fatalf("recovery operations = %d, want the uid test, the resource-version test, and the status", len(operations))
+	}
+	if operations[0].Op != "test" || operations[0].Path != "/metadata/uid" {
+		t.Fatalf("first operation = %#v, want a test on metadata.uid", operations[0])
+	}
+	if operations[1].Op != "test" || operations[1].Path != "/metadata/resourceVersion" {
+		t.Fatalf("second operation = %#v, want a test on metadata.resourceVersion", operations[1])
+	}
+	if operations[2].Op != "add" || operations[2].Path != "/status" {
+		t.Fatalf("third operation = %#v, want an add of the whole status member", operations[2])
+	}
+}
+
+// TestKubePatchWriterFencedRecoveryRejectsAStaleResourceVersion pins that
+// the recovery write is conditioned on the resource version the live read
+// observed: a run another writer touched in the meantime rejects the
+// document, and the run keeps the write it already carries.
+func TestKubePatchWriterFencedRecoveryRejectsAStaleResourceVersion(t *testing.T) {
+	run := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "observed-uid", ResourceVersion: "41"},
+	}
+	c, recorder := fencedTestRun(t, run)
+	c.statusMemberless = true
+	c.resourceVersion = "40"
+	recorder.reject = apiServerRejection("run")
+
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+	patch, err := marshalPatch(name, OperatorPatch{Phase: courierv1alpha1.PhaseNeedsHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = (KubePatchWriter{Client: c}).PatchStatusFenced(context.Background(), name, patch, "observed-uid")
+	if err == nil {
+		t.Fatal("the recovery write landed on a run another writer had touched")
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Client.Get(context.Background(), name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != "" {
+		t.Fatalf("phase = %q, want empty: the rejected write must not land", stored.Status.Phase)
 	}
 }
 
@@ -968,10 +1018,7 @@ func TestFencedPatchDocumentTestsTheUIDFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var operations []patchOperation
-	if err := json.Unmarshal(document, &operations); err != nil {
-		t.Fatal(err)
-	}
+	operations := decodePatchOperations(t, document)
 	if len(operations) != 3 {
 		t.Fatalf("operations = %d, want the uid test and one add per field", len(operations))
 	}
@@ -986,4 +1033,65 @@ func TestFencedPatchDocumentTestsTheUIDFirst(t *testing.T) {
 			t.Fatalf("operation = %#v, want an add under /status", operation)
 		}
 	}
+}
+
+// TestMissingStatusPatchDocumentTestsTheUIDAndResourceVersion pins the
+// preconditions of the recovery write: the document tests the run's uid and
+// the resource version the live read observed, and it adds the caller's whole
+// status in one operation, so a replaced run or one another writer touched
+// rejects the write instead of taking it.
+func TestMissingStatusPatchDocumentTestsTheUIDAndResourceVersion(t *testing.T) {
+	branch := "courier/issue-7"
+	patch, err := marshalPatch(types.NamespacedName{Namespace: "default", Name: "run"}, OperatorPatch{
+		Phase:  courierv1alpha1.PhaseNeedsHuman,
+		Branch: &branch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := missingStatusPatchDocument(patch, "observed-uid", "41")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operations := decodePatchOperations(t, document)
+	if len(operations) != 3 {
+		t.Fatalf("operations = %d, want the uid test, the resource-version test, and the status", len(operations))
+	}
+	if operations[0].Op != "test" || operations[0].Path != "/metadata/uid" {
+		t.Fatalf("first operation = %#v, want a test on metadata.uid", operations[0])
+	}
+	if string(operations[0].Value) != `"observed-uid"` {
+		t.Fatalf("uid test value = %s, want the observed uid", operations[0].Value)
+	}
+	if operations[1].Op != "test" || operations[1].Path != "/metadata/resourceVersion" {
+		t.Fatalf("second operation = %#v, want a test on metadata.resourceVersion", operations[1])
+	}
+	if string(operations[1].Value) != `"41"` {
+		t.Fatalf("resource-version test value = %s, want the observed resource version", operations[1].Value)
+	}
+	if operations[2].Op != "add" || operations[2].Path != "/status" {
+		t.Fatalf("third operation = %#v, want an add of the whole status member", operations[2])
+	}
+	var status map[string]json.RawMessage
+	if err := json.Unmarshal(operations[2].Value, &status); err != nil {
+		t.Fatalf("decode the added status: %v", err)
+	}
+	if len(status) != 2 {
+		t.Fatalf("added status = %s, want the caller's whole status", operations[2].Value)
+	}
+	for _, field := range []string{"phase", "branch"} {
+		if _, ok := status[field]; !ok {
+			t.Fatalf("added status misses the %q field: %s", field, operations[2].Value)
+		}
+	}
+}
+
+// decodePatchOperations decodes an RFC 6902 document into its operations.
+func decodePatchOperations(t *testing.T, document []byte) []patchOperation {
+	t.Helper()
+	var operations []patchOperation
+	if err := json.Unmarshal(document, &operations); err != nil {
+		t.Fatalf("decode patch document: %v", err)
+	}
+	return operations
 }
