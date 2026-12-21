@@ -845,6 +845,264 @@ else
     "$work/bootstrap-stale-version.sh"
 fi
 
+# Helm pin drift (#1140): the Helm release must be the same one across the
+# Dockerfile ARG that bakes Helm into the toolchain image, the mise tool pin
+# and its lock, and every azure/setup-helm step in the CI and release
+# workflows. An unpinned setup-helm step installs the moving latest release
+# at job runtime, so the chart a rerun publishes is not the chart the last
+# run published; a major/minor version installs the newest patch of that
+# line, so only a full release number pins. The Dockerfile module path must
+# carry the pinned major, because helm.sh/helm/v3 and helm.sh/helm/v4 are
+# different modules with different dependency graphs. Extraction is
+# fail-closed: a missing, duplicated, or malformed pin fails, and a workflow
+# without a setup-helm step fails too, so deleting the step cannot pass
+# vacuously.
+helm_release_number() {
+  printf '%s' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
+# Prints one line per azure/setup-helm step in the workflow file $1: the
+# step's version input, or the word unpinned when the step pins none.
+helm_setup_versions() {
+  awk '
+    function flush() {
+      if (step) { print (found ? version : "unpinned") }
+      step = 0; found = 0; version = ""; in_with = 0; with_indent = -1
+    }
+    /^[[:space:]]*-[[:space:]]/ {
+      match($0, /^[[:space:]]*/)
+      last_item_indent = RLENGTH
+    }
+    /uses:[[:space:]]*azure\/setup-helm@/ {
+      match($0, /^[[:space:]]*/)
+      if ($0 ~ /^[[:space:]]*-[[:space:]]/) { item_indent = RLENGTH } else { item_indent = last_item_indent }
+      step = 1; found = 0; version = ""; in_with = 0; with_indent = -1
+      next
+    }
+    step {
+      if ($0 ~ /^[[:space:]]*(#|$)/) next
+      match($0, /^[[:space:]]*/)
+      cur = RLENGTH
+      if (cur <= item_indent) { flush(); next }
+      if ($0 ~ /^[[:space:]]*with:/) { in_with = 1; with_indent = cur; next }
+      if (in_with && cur <= with_indent) { in_with = 0 }
+      if (in_with && $0 ~ /^[[:space:]]*version:[[:space:]]*/) {
+        value = $0
+        sub(/^[[:space:]]*version:[[:space:]]*/, "", value)
+        gsub(/["\047]/, "", value)
+        gsub(/[[:space:]]/, "", value)
+        version = value
+        found = 1
+      }
+    }
+    END { flush() }
+  ' "$1" 2>/dev/null || true
+}
+
+# Prints the version the mise lock pins for helm, or nothing when the lock
+# carries no helm entry.
+helm_lock_version() {
+  awk '
+    /^\[\[tools\.helm\]\]$/ { inblock = 1; next }
+    /^\[\[/ { inblock = 0 }
+    inblock && /^version = "/ {
+      value = $0
+      sub(/^version = "/, "", value)
+      sub(/"$/, "", value)
+      print value
+      exit
+    }
+  ' "$1" 2>/dev/null || true
+}
+
+# Reports why the Helm pins diverge, or nothing when they agree.
+helm_pin_divergence() {
+  local dockerfile="$1" mise_config="$2" mise_lock="$3" ci_wf="$4" release_wf="$5"
+  local docker_pin mise_pin lock_pin reference pin workflow versions count major package module
+  docker_pin="$(sed -n 's/^ARG HELM_VERSION=//p' "$dockerfile" 2>/dev/null)" || docker_pin=
+  mise_pin="$(sed -n 's/^helm = "\(.*\)"$/\1/p' "$mise_config" 2>/dev/null)" || mise_pin=
+  lock_pin="$(helm_lock_version "$mise_lock")"
+  reference="${mise_pin#v}"
+  if ! helm_release_number "$reference"; then
+    echo "the mise tool pin [$mise_pin] is not a Helm release number"
+    return 0
+  fi
+  if ! helm_release_number "${docker_pin#v}"; then
+    echo "the Dockerfile pin [$docker_pin] is not a Helm release number"
+    return 0
+  fi
+  if [ "${docker_pin#v}" != "$reference" ]; then
+    echo "the Dockerfile pin [$docker_pin] does not match the mise tool pin [$mise_pin]"
+    return 0
+  fi
+  if ! helm_release_number "${lock_pin#v}"; then
+    echo "the mise.lock pin [$lock_pin] is not a Helm release number"
+    return 0
+  fi
+  if [ "${lock_pin#v}" != "$reference" ]; then
+    echo "the mise.lock pin [$lock_pin] does not match the mise tool pin [$mise_pin]"
+    return 0
+  fi
+  for workflow in "$ci_wf" "$release_wf"; do
+    versions="$(helm_setup_versions "$workflow")"
+    count="$(printf '%s\n' "$versions" | grep -c . || true)"
+    if [ "$count" -eq 0 ]; then
+      echo "$(basename "$workflow") carries no azure/setup-helm step"
+      return 0
+    fi
+    while IFS= read -r pin; do
+      if [ "$pin" = "unpinned" ]; then
+        echo "$(basename "$workflow") has an azure/setup-helm step with no version input"
+        return 0
+      fi
+      if ! helm_release_number "${pin#v}"; then
+        echo "$(basename "$workflow") pins the Helm version [$pin], which is not a release number"
+        return 0
+      fi
+      if [ "${pin#v}" != "$reference" ]; then
+        echo "$(basename "$workflow") pins the Helm version [$pin], which does not match the mise tool pin [$mise_pin]"
+        return 0
+      fi
+    done <<EOF
+$versions
+EOF
+  done
+  major="${reference%%.*}"
+  package="$(sed -n 's/^[[:space:]]*bake_tool helm \([^ ]*\) \([^ ]*\) .*/\1/p' "$dockerfile" 2>/dev/null)" || package=
+  module="$(sed -n 's/^[[:space:]]*bake_tool helm \([^ ]*\) \([^ ]*\) .*/\2/p' "$dockerfile" 2>/dev/null)" || module=
+  if [ "$module" != "helm.sh/helm/v$major" ] || [ "$package" != "helm.sh/helm/v$major/cmd/helm" ]; then
+    echo "the Dockerfile bakes Helm from [$package] [$module], which does not carry the pinned major v$major"
+    return 0
+  fi
+}
+
+helm_config="$script_dir/../.mise/config.toml"
+helm_lock="$script_dir/../.mise/mise.lock"
+release_workflow="$script_dir/../.github/workflows/release.yaml"
+
+case_n=$((case_n + 1))
+helm_reason="$(helm_pin_divergence "$dockerfile" "$helm_config" "$helm_lock" "$workflow" "$release_workflow")" || true
+if [ -z "$helm_reason" ]; then
+  report PASS "helm pin: one release pinned across the Dockerfile, mise, and the setup-helm steps"
+else
+  report FAIL "helm pin: one release pinned across the Dockerfile, mise, and the setup-helm steps" "$helm_reason"
+fi
+
+# The mise lock carries the checksum and the download URL of the pinned
+# release's linux-amd64 archive, so the pinned release is verified against
+# the published artifact: a pin that names no published release fails here
+# instead of installing nothing at job runtime.
+case_n=$((case_n + 1))
+helm_reference="$(sed -n 's/^helm = "\(.*\)"$/\1/p' "$helm_config" 2>/dev/null)" || helm_reference=
+helm_lock_block="$(sed -n '/^\[tools\.helm\."platforms\.linux-x64"\]$/,/^$/p' "$helm_lock" 2>/dev/null)" || helm_lock_block=
+helm_lock_sha="$(printf '%s\n' "$helm_lock_block" | sed -n 's/^checksum = "sha256:\(.*\)"$/\1/p')" || helm_lock_sha=
+helm_lock_url="$(printf '%s\n' "$helm_lock_block" | sed -n 's|^url = ".*/helm-v\(.*\)-linux-amd64\.tar\.gz"$|\1|p')" || helm_lock_url=
+helm_published=""
+if [ -n "$helm_reference" ] && fetch_url "https://get.helm.sh/helm-v${helm_reference}-linux-amd64.tar.gz.sha256" "$work/helm-release.sha256" >/dev/null 2>&1; then
+  helm_published="$(tr -d '[:space:]' < "$work/helm-release.sha256" 2>/dev/null || true)"
+fi
+if [ "$helm_lock_url" = "$helm_reference" ] && [ -n "$helm_published" ] && [ "$helm_published" = "$helm_lock_sha" ]; then
+  report PASS "helm pin: the mise lock names the published v$helm_reference release archive"
+else
+  report FAIL "helm pin: the mise lock names the published v$helm_reference release archive" \
+    "lock url version=[$helm_lock_url] published=[$helm_published] mise.lock=[$helm_lock_sha]"
+fi
+
+# The mutations below move one pin at a time in a copy of the file that
+# carries it. Each mutation must change the file it claims to change, so a
+# mutation that cannot move a pin is a FAIL rather than a green regression.
+helm_reject_case() {
+  local desc="$1" dockerfile="$2" mise_config="$3" mise_lock="$4" ci_wf="$5" release_wf="$6"
+  local reason
+  case_n=$((case_n + 1))
+  reason="$(helm_pin_divergence "$dockerfile" "$mise_config" "$mise_lock" "$ci_wf" "$release_wf")" || true
+  if [ -z "$reason" ]; then
+    report FAIL "helm pin fail-closed: $desc" "the mutated pins passed the drift check"
+  else
+    report PASS "helm pin fail-closed: $desc" "$reason"
+  fi
+}
+
+case_n=$((case_n + 1))
+sed 's/^ARG HELM_VERSION=.*/ARG HELM_VERSION=v0.0.1/' "$dockerfile" > "$work/dockerfile-helm-moved"
+if cmp -s "$dockerfile" "$work/dockerfile-helm-moved"; then
+  report FAIL "helm pin fail-closed: the Dockerfile pin moved" "the mutation did not change the Dockerfile pin"
+else
+  helm_reject_case "the Dockerfile pin moved" "$work/dockerfile-helm-moved" \
+    "$helm_config" "$helm_lock" "$workflow" "$release_workflow"
+fi
+
+case_n=$((case_n + 1))
+sed 's/^helm = ".*"/helm = "0.0.1"/' "$helm_config" > "$work/mise-config-helm-moved"
+if cmp -s "$helm_config" "$work/mise-config-helm-moved"; then
+  report FAIL "helm pin fail-closed: the mise tool pin moved" "the mutation did not change the mise tool pin"
+else
+  helm_reject_case "the mise tool pin moved" "$dockerfile" "$work/mise-config-helm-moved" \
+    "$helm_lock" "$workflow" "$release_workflow"
+fi
+
+case_n=$((case_n + 1))
+awk '
+  /^\[\[tools\.helm\]\]$/ { inblock = 1; print; next }
+  /^\[\[/ { inblock = 0 }
+  inblock && /^version = "/ { print "version = \"0.0.1\""; next }
+  { print }
+' "$helm_lock" > "$work/mise-lock-helm-moved"
+if cmp -s "$helm_lock" "$work/mise-lock-helm-moved"; then
+  report FAIL "helm pin fail-closed: the mise lock pin moved" "the mutation did not change the mise lock pin"
+else
+  helm_reject_case "the mise lock pin moved" "$dockerfile" "$helm_config" \
+    "$work/mise-lock-helm-moved" "$workflow" "$release_workflow"
+fi
+
+ci_pin="$(helm_setup_versions "$workflow" | sed -n '1p')"
+ci_pin_re="$(printf '%s' "$ci_pin" | sed 's/\./\\./g')"
+case_n=$((case_n + 1))
+if [ -z "$ci_pin" ] || [ "$ci_pin" = "unpinned" ]; then
+  report FAIL "helm pin fail-closed: the CI workflow pin moved" "the CI workflow carries no setup-helm version pin to move"
+else
+  sed "s/^\([[:space:]]*\)version: ${ci_pin_re}\$/\1version: v0.0.1/" "$workflow" > "$work/ci-helm-moved.yaml"
+  if cmp -s "$workflow" "$work/ci-helm-moved.yaml"; then
+    report FAIL "helm pin fail-closed: the CI workflow pin moved" "the mutation did not change the CI workflow pin"
+  else
+    helm_reject_case "the CI workflow pin moved" "$dockerfile" "$helm_config" "$helm_lock" \
+      "$work/ci-helm-moved.yaml" "$release_workflow"
+  fi
+fi
+
+case_n=$((case_n + 1))
+sed "/^[[:space:]]*version: ${ci_pin_re}\$/d" "$workflow" > "$work/ci-helm-unpinned.yaml"
+if cmp -s "$workflow" "$work/ci-helm-unpinned.yaml"; then
+  report FAIL "helm pin fail-closed: the CI workflow pin removed" "the mutation did not remove the CI workflow pin"
+else
+  helm_reject_case "the CI workflow pin removed" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-unpinned.yaml" "$release_workflow"
+fi
+
+case_n=$((case_n + 1))
+sed '/uses:[[:space:]]*azure\/setup-helm@/d' "$workflow" > "$work/ci-helm-no-step.yaml"
+if cmp -s "$workflow" "$work/ci-helm-no-step.yaml"; then
+  report FAIL "helm pin fail-closed: the CI workflow setup-helm step removed" "the mutation did not remove the setup-helm step"
+else
+  helm_reject_case "the CI workflow setup-helm step removed" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-no-step.yaml" "$release_workflow"
+fi
+
+release_pin="$(helm_setup_versions "$release_workflow" | sed -n '1p')"
+release_pin_re="$(printf '%s' "$release_pin" | sed 's/\./\\./g')"
+case_n=$((case_n + 1))
+if [ -z "$release_pin" ] || [ "$release_pin" = "unpinned" ]; then
+  report FAIL "helm pin fail-closed: the release workflow pin moved" "the release workflow carries no setup-helm version pin to move"
+else
+  sed "s/^\([[:space:]]*\)version: ${release_pin_re}\$/\1version: v0.0.1/" "$release_workflow" > "$work/release-helm-moved.yaml"
+  if cmp -s "$release_workflow" "$work/release-helm-moved.yaml"; then
+    report FAIL "helm pin fail-closed: the release workflow pin moved" "the mutation did not change the release workflow pin"
+  else
+    helm_reject_case "the release workflow pin moved" "$dockerfile" "$helm_config" "$helm_lock" \
+      "$workflow" "$work/release-helm-moved.yaml"
+  fi
+fi
+
 echo
 echo "total: $((pass + fail)) passed: $pass failed: $fail"
 if [ "$fail" -gt 0 ]; then

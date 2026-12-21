@@ -56,7 +56,7 @@ FROM binaries-${BINARIES} AS binaries
 
 FROM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS toolchain
 ARG CONTROLLER_TOOLS_VERSION=v0.16.5
-ARG HELM_VERSION=v3.18.6
+ARG HELM_VERSION=v4.3.3
 
 # Bake each tool binary and record its Go module dependency set (modules.txt:
 # the modules whose packages are linked into that binary) plus the license and
@@ -122,7 +122,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 			END { for (module in modules) if (!(module in carried)) { printf "no license or notice file for module %s of %s\n", module, name; bad = 1 } exit bad }' "$notice/modules.txt" "$notice/notices.txt" >&2 || exit 1; \
 	}; \
 	bake_tool controller-gen sigs.k8s.io/controller-tools/cmd/controller-gen sigs.k8s.io/controller-tools "${CONTROLLER_TOOLS_VERSION}"; \
-	bake_tool helm helm.sh/helm/v3/cmd/helm helm.sh/helm/v3 "${HELM_VERSION}"
+	bake_tool helm helm.sh/helm/v4/cmd/helm helm.sh/helm/v4 "${HELM_VERSION}"
 
 # Coordinator image: the bootstrap OpenCode runtime. The executor contract
 # (BOOTSTRAP.md) requires courier-executor, git, ssh (the remote-read
