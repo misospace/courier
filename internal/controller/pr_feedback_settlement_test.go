@@ -535,6 +535,97 @@ func TestDeclaredNoChangeRetryWindowYieldsToStartedFollowUp(t *testing.T) {
 	}
 }
 
+// A sustained forge outage must not pin a run holding a posted reviewer
+// follow-up past the follow-up's own bound: the failed-observation wake checks
+// the bound too, so once it passes the run parks for an operator instead of
+// requeueing forever while it holds its source item (#1136 review).
+func TestReviewerFollowUpBoundBoundsFailedObservationWake(t *testing.T) {
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	client := phaseClient(t, run)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	const answeredEvidence = "forge list-reviews: comment-only reviewer feedback followed by a comment from the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; a reviewer decision on the questions is pending"
+	observer := &stepWorldObserver{
+		steps: []PRObservation{
+			greenObservation("abc", "check-a"),
+			greenObservation("abc", "check-a"),
+			{},
+		},
+		errs: []error{nil, nil, errors.New("forge unreachable")},
+	}
+	followUp := &fakeReviewerFollowUp{}
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+		Observer:     observer,
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
+		}),
+		ReviewerFollowUp: followUp,
+		Now:              func() time.Time { return now },
+	}
+	// Two green wakes settle the no-change attempt; the answered reading posts
+	// the one bounded follow-up and starts its wait.
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("first Reconcile() error = %v", err)
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("follow-up start Reconcile() error = %v", err)
+	}
+	if followUp.posts != 1 {
+		t.Fatalf("follow-up posts = %d, want exactly one", followUp.posts)
+	}
+	// Inside the follow-up bound: the forge outage keeps the verification wait.
+	result, err := reconciler.Reconcile(context.Background(), admissionRequest("run"))
+	if err != nil {
+		t.Fatalf("in-bound failed-observation Reconcile() error = %v", err)
+	}
+	if result.RequeueAfter != observationRequeueDelay {
+		t.Fatalf("RequeueAfter = %v, want %v to keep the verification wait", result.RequeueAfter, observationRequeueDelay)
+	}
+	var waiting courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &waiting); err != nil {
+		t.Fatalf("get run inside the follow-up bound: %v", err)
+	}
+	if waiting.Status.Phase != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase = %q, want the run to keep its verification wait inside the bound", waiting.Status.Phase)
+	}
+	if waiting.Status.ReviewerFollowUp == nil {
+		t.Fatalf("ReviewerFollowUp = nil, want the follow-up record kept across the failed wake")
+	}
+	if len(item.reports) != 0 {
+		t.Fatalf("reports = %#v, want none while the follow-up wait holds", item.reports)
+	}
+	// The follow-up bound passes while the outage continues: the failed
+	// observation parks, carrying the PR, and posts no second notice.
+	now = now.Add(defaultReviewerFollowUpBound)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("post-bound failed-observation Reconcile() error = %v", err)
+	}
+	var parked courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &parked); err != nil {
+		t.Fatalf("get run after the exhausted follow-up bound: %v", err)
+	}
+	if parked.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want an exhausted follow-up bound to park for an operator", parked.Status.Phase)
+	}
+	if len(item.reports) != 1 {
+		t.Fatalf("reports = %#v, want exactly one park report", item.reports)
+	}
+	if item.reports[0].Result != source.ResultBlocked || item.reports[0].State != source.StateNeedsHuman {
+		t.Fatalf("report = %#v, want a blocked NeedsHuman park, never an unverified claim", item.reports[0])
+	}
+	if item.reports[0].PR != "42" {
+		t.Fatalf("report PR = %q, want the carried PR 42", item.reports[0].PR)
+	}
+	if followUp.posts != 1 {
+		t.Fatalf("follow-up posts = %d, want the single notice kept through the outage", followUp.posts)
+	}
+}
+
 // A re-presented attempt against unchanged feedback evidence must never drift
 // into settlement: comment-only evidence — a fresh review comment or human
 // request without a push — parks for an operator on every attempt exactly as

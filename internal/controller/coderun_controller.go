@@ -2084,6 +2084,11 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	}
 	observation, err := r.Observer.Observe(ctx, run.Spec.Repo, controllerHeadRef(run))
 	if err != nil {
+		// A posted follow-up's bound governs even a failed observation: a
+		// sustained forge outage cannot pin the run past the bound it promised.
+		if r.reviewerFollowUpBoundPassed(run) {
+			return r.parkReviewerFollowUpExpired(ctx, run, run.Status.PR)
+		}
 		if r.noChangeSettleRetryExpired(run) {
 			return r.parkNoChangeSettleRetryExpired(ctx, run, run.Status.PR)
 		}

@@ -536,7 +536,8 @@ on the run branch; the declaration never substitutes for that check (#169):
       outcome, a definite non-resolution parks, and once
       the wall-clock bound passes without an answer the run parks for an operator —
       the bound is evaluated on every wake, including wakes whose check set is
-      pending or flapping. A forge read that never completed while the bound
+      pending or flapping and wakes whose observation itself failed, so a sustained
+      forge outage cannot pin the run past the bound it promised. A forge read that never completed while the bound
       remains keeps the existing wait — it reposts no notice, starts no second
       generation, and launches no worker — and parks only on a permanent read
       failure or an exhausted window. The follow-up is one generation — no retry loop, no
