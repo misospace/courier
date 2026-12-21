@@ -344,6 +344,7 @@ type RunDetail struct {
 	CIPark            *CIParkHealth          `json:"ciPark,omitempty"`
 	LifecycleReport   LifecycleReportHealth  `json:"lifecycleReport"`
 	SourceAttempt     SourceAttemptHealth    `json:"sourceAttempt"`
+	Control           *ControlView           `json:"control,omitempty"`
 	Admission         AdmissionHealth        `json:"admission"`
 	Reap              ReapHealth             `json:"reap"`
 	WorkspaceSafety   *WorkspaceSafetyView   `json:"workspaceSafety,omitempty"`
@@ -514,6 +515,21 @@ type SourceAttemptHealth struct {
 	RepairBudgetMaxAttempts *int64 `json:"repairBudgetMaxAttempts,omitempty"`
 	// ReportSettlement is one of the SourceAttemptReport* values.
 	ReportSettlement string `json:"reportSettlement"`
+}
+
+// ControlView projects the live soft-stop control request and its
+// acknowledgement — the read-only follow-up surface for the operator console's
+// guarded soft-stop: after an uncertain action result the operator reloads the
+// run and the record, or its absence, is visible here. A nil block means no
+// live control request (never stamped, withdrawn, or disarmed by a relaunch);
+// a present block always names a requested request. The request ID is a receipt
+// and is never projected, in any form.
+type ControlView struct {
+	// Acknowledged is true when the harness acknowledged this exact request.
+	Acknowledged bool `json:"acknowledged"`
+	// RequestedAt is when the controller stamped the request. Nil is absence,
+	// never a zero.
+	RequestedAt *metav1.Time `json:"requestedAt,omitempty"`
 }
 
 // AdmissionHealth projects admission evidence and the phase/reservation

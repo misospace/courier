@@ -445,6 +445,65 @@ func TestProjectRunReapCapacityOwnership(t *testing.T) {
 	}
 }
 
+// TestProjectRunDetailControlView pins the control projection the console's
+// run detail reads as its read-only soft-stop follow-up: a nil record projects
+// as no block even with a retained acknowledgement, a matching acknowledgement
+// projects as acknowledged, and a mismatched one does not.
+func TestProjectRunDetailControlView(t *testing.T) {
+	run := runFixture("run", "adhoc", "local", courierv1alpha1.PhaseRunning, testNow.Add(-time.Hour))
+
+	if detail := ProjectRunDetail(&run, testOptions()); detail.Control != nil {
+		t.Fatalf("no record must project as no block: %+v", detail.Control)
+	}
+
+	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{
+		ID:           "ctrl-1",
+		Kind:         courierv1alpha1.ControlRequestSoftStop,
+		TargetPodUID: "pod-uid-1",
+		RequestedAt:  metav1.NewTime(testNow),
+	}
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.Control == nil {
+		t.Fatal("stamped request must project")
+	}
+	if detail.Control.Acknowledged {
+		t.Error("request without an acknowledgement must project unacknowledged")
+	}
+	if detail.Control.RequestedAt == nil || !detail.Control.RequestedAt.Time.Equal(testNow) {
+		t.Errorf("requestedAt = %v, want %v", detail.Control.RequestedAt, testNow)
+	}
+
+	run.Status.ControlRequestAck = &courierv1alpha1.ControlRequestAck{ID: "other", At: metav1.NewTime(testNow)}
+	if d := ProjectRunDetail(&run, testOptions()); d.Control == nil || d.Control.Acknowledged {
+		t.Errorf("mismatched ack must project unacknowledged: %+v", d.Control)
+	}
+	run.Status.ControlRequestAck = &courierv1alpha1.ControlRequestAck{ID: "ctrl-1", At: metav1.NewTime(testNow)}
+	if d := ProjectRunDetail(&run, testOptions()); d.Control == nil || !d.Control.Acknowledged {
+		t.Errorf("matching ack must project acknowledged: %+v", d.Control)
+	}
+
+	// An acknowledgement without a live record is settled-value memory: it
+	// projects as no block, mirroring the action API's response projection.
+	run.Status.ControlRequest = nil
+	if d := ProjectRunDetail(&run, testOptions()); d.Control != nil {
+		t.Fatalf("ack without a record must project as no block: %+v", d.Control)
+	}
+
+	// The wire shape is closed: the two bounded fields only.
+	at := metav1.NewTime(testNow)
+	raw, err := json.Marshal(ControlView{Acknowledged: true, RequestedAt: &at})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var keys map[string]any
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(keys) != 2 || keys["acknowledged"] != true {
+		t.Errorf("projected view carries unexpected fields:\n%s", raw)
+	}
+}
+
 // TestSourceAttemptPosture pins the derived posture of the durable retry
 // record: the four states, an out-of-enum state read as unknown rather than
 // interpreted, and absence of a record as its own posture.

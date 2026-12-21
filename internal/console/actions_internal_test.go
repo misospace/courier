@@ -9,6 +9,7 @@ import (
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/operatorapi"
+	"github.com/misospace/courier/internal/readapi"
 )
 
 func TestClassifyActionResponse(t *testing.T) {
@@ -269,5 +270,15 @@ func TestActionEligiblePinsCRDPhases(t *testing.T) {
 		if got := actionEligible(actionSoftStop, string(phase)); got != (phase == courierv1alpha1.PhaseRunning) {
 			t.Errorf("soft-stop eligible for phase %q = %v, want only Running", phase, got)
 		}
+	}
+}
+
+// TestSourceAttemptPosturePinsReadAPI pins the mirrored posture word: the
+// console's retry gate hides the affordance exactly when the read API says the
+// run already launched its one replacement, so a vocabulary drift could never
+// silently re-offer a retry the action API refuses.
+func TestSourceAttemptPosturePinsReadAPI(t *testing.T) {
+	if sourceAttemptPostureRequeued != readapi.SourceAttemptPostureRequeued {
+		t.Fatalf("posture = %q, want %q", sourceAttemptPostureRequeued, readapi.SourceAttemptPostureRequeued)
 	}
 }

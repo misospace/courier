@@ -934,6 +934,20 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 		}
 	}
 
+	// The control projection mirrors the action API's response projection: a
+	// nil record projects as no block even when an acknowledgement is retained
+	// as settled-value memory, so the two surfaces never disagree about what
+	// is live.
+	if rec := run.Status.ControlRequest; rec != nil {
+		control := &ControlView{
+			Acknowledged: run.Status.ControlRequestAck != nil && run.Status.ControlRequestAck.ID == rec.ID,
+		}
+		if !rec.RequestedAt.IsZero() {
+			control.RequestedAt = rec.RequestedAt.DeepCopy()
+		}
+		detail.Control = control
+	}
+
 	detail.LifecycleReport = LifecycleReportHealth{
 		HasActiveRetryToken: run.Status.LifecycleReportActiveRetryToken != "",
 		HasLastRetryToken:   run.Status.LifecycleReportRetryToken != "",

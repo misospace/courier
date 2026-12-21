@@ -3582,7 +3582,10 @@ source attempt identity are source receipts, so presence, state, timestamps,
 and the bounded refusal reason are all the projection serves: an operator
 reads which settlement a record is in and never gets a receipt handle. A
 state or reason this vocabulary does not know reads as unknown, and a repair
-count the run never recorded stays absent rather than zero. The console still
+count the run never recorded stays absent rather than zero. The detail also
+projects the live soft-stop control record — requested, acknowledged, or none —
+so the guarded control's state is readable without a mutation, and the request
+ID stays a receipt there too. The console still
 probes the read API's `/healthz` path for the page backend note when
 `--backend-url` is configured.
 The console additionally carries a bounded
@@ -3642,7 +3645,18 @@ never from the browser, so a crafted form cannot aim at another namespace. Each
 confirmation mints one opaque request id and embeds it in the form; a double
 submit replays it (an idempotent `already-requested`) and a fresh confirmation
 mints a new one, while the action API's own request-id keying is what keeps the
-durable intent. The console never pre-rejects a submitted action on its local
+durable intent. The form also carries an opaque precondition over the run's
+phase, restart count, head, and phase-entry stamp; the submit recomputes it from
+its own fresh read and refuses a target that moved on in the interim —
+including a relaunch that keeps the phase — before any call reaches the action
+API. That binding is a change detector, not an eligibility judgment: the console
+still never pre-rejects on its local phase view. The retry offer additionally
+follows the durable retry record — a run whose posture says it already launched
+its one replacement is not offered a retry, matching the action API's
+categorical refusal — and the read model's control projection lets the run
+detail report the live soft-stop record, requested, acknowledged, or none, so an
+uncertain result can be checked by reloading the run. The console never
+pre-rejects a submitted action on its local
 phase gate — it surfaces whatever the action API answers: `requested`,
 `already-requested`, `superseding`, or `refused` with a bounded reason — and never
 claims the retry requeued a run or the stop happened. A reply the console cannot

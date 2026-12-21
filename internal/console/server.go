@@ -529,13 +529,17 @@ type pageData struct {
 
 	// Run detail actions. ActionsEnabled reports that the operator actions
 	// API is configured; the controls render as not configured when it is
-	// false. CanRetry and CanSoftStop are the phase-gated affordances the
-	// detail page offers as links to a confirmation step — display only. The
-	// action API remains the sole authority on eligibility and answers
-	// authoritatively regardless of what the page showed.
+	// false. CanRetry and CanSoftStop are the gated affordances the detail
+	// page offers as links to a confirmation step — display only. Retry also
+	// respects the durable retry record: a run that already launched its one
+	// replacement is not offered a retry the action API would categorically
+	// refuse. RetryRequeued reports that posture so the page can say why no
+	// action applies. The action API remains the sole authority on eligibility
+	// and answers authoritatively regardless of what the page showed.
 	ActionsEnabled bool
 	CanRetry       bool
 	CanSoftStop    bool
+	RetryRequeued  bool
 
 	// Overview page view. Only the overview page populates these.
 

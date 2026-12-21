@@ -371,6 +371,12 @@ type RunDetailResult struct {
 		RepairBudgetMaxAttempts *int64 `json:"repairBudgetMaxAttempts"`
 		ReportSettlement        string `json:"reportSettlement"`
 	} `json:"sourceAttempt"`
+	// Control is the read API's live soft-stop control request projection:
+	// nil means no live request, never "not reported" — the read answered.
+	Control *struct {
+		Acknowledged bool   `json:"acknowledged"`
+		RequestedAt  string `json:"requestedAt"`
+	} `json:"control,omitempty"`
 	Coordinator *struct {
 		Category   string `json:"category"`
 		ExitCode   *int32 `json:"exitCode"`

@@ -605,7 +605,12 @@ could not be reached.
 ## Guarded run controls: retry and soft-stop (#828)
 
 The run detail page offers two guarded actions: a retry for a terminal `Failed`
-or `NeedsHuman` run, and a soft-stop for a `Running` run. Each records a request
+or `NeedsHuman` run, and a soft-stop for a `Running` run. The retry offer also
+follows the run's durable retry record: a run that already launched its one
+replacement (`retry-requeued` in the read model) gets no retry offer and no
+confirmation form, because the action API categorically refuses a second
+replacement. The action API stays the sole authority on every submit. Each
+records a request
 through the operator's semantic action API (see [Operator actions
 API](./operator-actions-api.md)). The console never edits a run object. The
 operator decides whether a request is honored and answers with its own state.
@@ -628,6 +633,11 @@ Each control is guarded:
 - The target comes from the server. The console reads the run detail again and
   takes the namespace from that read. It never takes a namespace from the form,
   so a crafted request cannot aim at another namespace.
+- The confirmation binds the target it reviewed. The form carries an opaque
+  token over the run's phase, restart count, head, and phase-entry stamp; the
+  submit recomputes it from a fresh read and refuses the request before any
+  call when the run moved on in the interim — including a relaunch that keeps
+  the phase. Reload the run and confirm again to act on the new state.
 - One request is one request. Each confirmation carries one request id. A double
   submit sends the same id, and the operator records the request once. A new
   confirmation makes a new request.
@@ -645,30 +655,46 @@ The page also states an answer the action API did not return. A refused
 credential, a namespace outside the operator, a missing run, a rate limit, and an
 unreachable or failed action API each read their own message. If the action API
 does not answer, the page says the result is unknown and tells you to reload the
-run to check its state before trying again; it does not promise the page resends
-the same request. The console never says a retry requeued a run or a stop
-happened.
+run to check its state before trying again; for a soft-stop, the run detail
+reports the live control record — requested, acknowledged, or none — so the
+reload tells you whether the request was recorded. It does not promise the page
+resends the same request. The console never says a retry requeued a run or a
+stop happened.
 
 An optional note rides to the operator audit log. A note over the length bound or
 that is not valid UTF-8 is refused on the confirmation page before any network
 contact, rather than sent to an action API that would reject it.
 
-To turn the controls on, the manager already serves the operator action API
-(`operatorAPI.enabled` with its `keySecret`). Then point the console at it and
-give it the action token:
+To turn the controls on, the manager serves the operator action API
+(`operatorAPI.enabled` with its `keySecret`) and the operator read API
+(`readAPI.enabled` with its `keySecret`) — the controls read the target run
+fresh, so the console needs the read API too. The console and the manager must
+agree on each bearer value: the console's `tokenSecret` names the Secret holding
+the token the manager's `keySecret` expects. One install shares one Secret per
+credential; split deployments create both Secrets with the same value.
 
 ```sh
+ACTION_TOKEN="$(head -c 32 /dev/urandom | base64)"
+READ_TOKEN="$(head -c 32 /dev/urandom | base64)"
+
 kubectl create secret generic courier-actions-token \
-  --from-literal=token="$(head -c 32 /dev/urandom | base64)" \
+  --from-literal=token="$ACTION_TOKEN" \
+  --namespace courier-console-ns
+kubectl create secret generic courier-readapi-token \
+  --from-literal=token="$READ_TOKEN" \
   --namespace courier-console-ns
 
 helm upgrade --install courier charts/courier \
   --namespace courier-console-ns \
   --set operatorAPI.enabled=true \
-  --set operatorAPI.keySecret=courier-operator-api-token \
+  --set operatorAPI.keySecret=courier-actions-token \
+  --set readAPI.enabled=true \
+  --set readAPI.keySecret=courier-readapi-token \
   --set operatorConsole.enabled=true \
   --set operatorConsole.auth.sessionKeySecret=courier-console-session \
   --set operatorConsole.auth.operatorTokensSecret=courier-console-tokens \
+  --set operatorConsole.backendURL=http://courier-read-api \
+  --set operatorConsole.readAPITokenSecret=courier-readapi-token \
   --set operatorConsole.actions.url=http://courier-operator-api \
   --set operatorConsole.actions.tokenSecret=courier-actions-token
 ```

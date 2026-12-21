@@ -76,6 +76,62 @@ func startReadAPI(t *testing.T, phase, namespace string) string {
 	return srv.URL
 }
 
+// readAPIDetailPayload builds the run-detail payload the fake read API serves,
+// with the test's extra fields merged over the fixture defaults.
+func readAPIDetailPayload(name, phase, namespace string, extra map[string]any) map[string]any {
+	terminal := phase == "Failed" || phase == "Done" || phase == "AlreadyDone" || phase == "NeedsHuman"
+	payload := map[string]any{
+		"name": name, "namespace": namespace, "phase": phase, "terminal": terminal,
+		"source": "src", "lane": "lane-1", "restarts": 2, "prNumber": 7,
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	return payload
+}
+
+// newActionFixtureWithPayload wires the console to a fake read API serving the
+// given extra payload fields, plus a fake actions API, and logs one operator
+// in. The returned mutator rewrites the served payload between reads, so a
+// test can move the target between a confirmation and a submit.
+func newActionFixtureWithPayload(t *testing.T, phase, namespace string, extra map[string]any) (*actionFixture, func(map[string]any)) {
+	t.Helper()
+	stub := &actionsStub{}
+	secrets := newTestSecrets(t)
+	var mu sync.Mutex
+	payload := readAPIDetailPayload("r1", phase, namespace, extra)
+	readSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		p := payload
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "RunDetail", "payload": p})
+	}))
+	t.Cleanup(readSrv.Close)
+	actionsSrv := httptest.NewServer(http.HandlerFunc(stub.handler))
+	t.Cleanup(actionsSrv.Close)
+	server, err := NewServer(Config{
+		Mode:           AuthModeToken,
+		SessionKey:     []byte(secrets.sessionKey),
+		OperatorTokens: [][]byte{[]byte(secrets.token)},
+		BackendURL:     readSrv.URL,
+		BackendToken:   []byte("read-token"),
+		BackendTimeout: 2 * 1e9,
+		ActionsURL:     actionsSrv.URL,
+		ActionsToken:   []byte("actions-bearer"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	f := &actionFixture{client: login(t, httpServer.URL, secrets.token), baseURL: httpServer.URL, stub: stub}
+	return f, func(next map[string]any) {
+		mu.Lock()
+		payload = next
+		mu.Unlock()
+	}
+}
+
 // actionFixture wires a token-mode console to a fake read API and a fake
 // operator actions API and logs one operator in.
 type actionFixture struct {
@@ -140,8 +196,9 @@ func newActionFixtureWithoutActions(t *testing.T, phase, namespace string) *acti
 }
 
 var (
-	csrfRe      = regexp.MustCompile(`name="csrf" value="([^"]*)"`)
-	requestIDRe = regexp.MustCompile(`name="requestId" value="([^"]*)"`)
+	csrfRe         = regexp.MustCompile(`name="csrf" value="([^"]*)"`)
+	requestIDRe    = regexp.MustCompile(`name="requestId" value="([^"]*)"`)
+	preconditionRe = regexp.MustCompile(`name="precondition" value="([^"]*)"`)
 )
 
 func hiddenValue(t *testing.T, body, pattern string, re *regexp.Regexp) string {
@@ -251,6 +308,9 @@ func TestRetryConfirmRendersForm(t *testing.T) {
 	if hiddenValue(t, body, "requestId", requestIDRe)[:8] != "console-" {
 		t.Fatalf("confirm form requestId is not a console-minted id")
 	}
+	if pre := hiddenValue(t, body, "precondition", preconditionRe); len(pre) != 64 {
+		t.Fatalf("confirm form precondition = %q, want a 64-char hex digest", pre)
+	}
 	if !strings.Contains(body, `name="note"`) || !strings.Contains(body, "Confirm retry") {
 		t.Fatalf("confirm form missing note/confirm:\n%s", body)
 	}
@@ -286,8 +346,9 @@ func TestRetrySubmitRequestedOutcome(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	f.stub.set(http.StatusAccepted, `{"action":"retry","result":"requested","phase":"Failed","retry":{"state":"Requested"}}`)
-	code, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "note": {"deps unblocked"}})
+	code, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}, "note": {"deps unblocked"}})
 	if code != http.StatusOK {
 		t.Fatalf("status = %d", code)
 	}
@@ -311,9 +372,10 @@ func TestRetrySubmitTakesNamespaceFromReadModel(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	// A hostile namespace in the form must never reach the actions API; the
 	// console takes it from the server-side read.
-	_, _ = f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "namespace": {"evil-ns"}})
+	_, _ = f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}, "namespace": {"evil-ns"}})
 	if c := f.stub.last(); c == nil || c.body.Namespace != "team-a" {
 		t.Fatalf("namespace reached the actions API from the browser: %+v", c)
 	}
@@ -324,8 +386,9 @@ func TestRetrySubmitIdempotentReplayUsesSameRequestID(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	f.stub.set(http.StatusOK, `{"result":"already-requested","phase":"Failed"}`)
-	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	if !strings.Contains(body, "already recorded") {
 		t.Fatalf("already-requested not surfaced:\n%s", body)
 	}
@@ -339,8 +402,9 @@ func TestRetrySubmitRefusedSurfacesReason(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	f.stub.set(http.StatusConflict, `{"result":"refused","phase":"Failed","reason":"already-requeued"}`)
-	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	if !strings.Contains(body, "already launched its one replacement") {
 		t.Fatalf("refusal reason not surfaced:\n%s", body)
 	}
@@ -351,8 +415,9 @@ func TestRetrySubmitUnauthorized(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	f.stub.set(http.StatusUnauthorized, `{"error":"unauthorized"}`)
-	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	if !strings.Contains(body, "refused this console") || !strings.Contains(body, "actions token against") {
 		t.Fatalf("credential-denied not surfaced:\n%s", body)
 	}
@@ -363,8 +428,9 @@ func TestRetrySubmitRateLimited(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	f.stub.set(http.StatusTooManyRequests, `{"error":"rate limited"}`)
-	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	if !strings.Contains(body, "Nothing was recorded") || !strings.Contains(body, "rate limited") {
 		t.Fatalf("rate-limit not surfaced:\n%s", body)
 	}
@@ -375,8 +441,9 @@ func TestRetrySubmitUncertainOn5xx(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	f.stub.set(http.StatusInternalServerError, `{"error":"internal"}`)
-	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	if !strings.Contains(body, "may or may not have been recorded") {
 		t.Fatalf("uncertain outcome not surfaced:\n%s", body)
 	}
@@ -387,8 +454,9 @@ func TestSoftStopSubmitControlOutcome(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/soft-stop")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	f.stub.set(http.StatusAccepted, `{"action":"soft-stop","result":"requested","phase":"Running","control":{"requested":true,"acknowledged":false}}`)
-	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	if !strings.Contains(body, "Control") || !strings.Contains(body, "requested") {
 		t.Fatalf("soft-stop control state not surfaced:\n%s", body)
 	}
@@ -418,8 +486,9 @@ func TestSoftStopSubmit503DoesNotClaimNoControlRecord(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/soft-stop")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	f.stub.set(http.StatusServiceUnavailable, `{"error":"busy"}`)
-	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	assertSoftStopControlUnknown(t, body)
 }
 
@@ -436,7 +505,8 @@ func TestSoftStopSubmitTransportLossDoesNotClaimNoControlRecord(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/soft-stop")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
-	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	assertSoftStopControlUnknown(t, body)
 }
 
@@ -447,8 +517,9 @@ func TestSoftStopSubmitRequestedWithoutControlObjectIsNotClaimed(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/soft-stop")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	f.stub.set(http.StatusAccepted, `{"action":"soft-stop","result":"requested","phase":"Running"}`)
-	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	if !strings.Contains(body, "Recorded") {
 		t.Fatalf("requested outcome not surfaced:\n%s", body)
 	}
@@ -487,8 +558,9 @@ func TestRetrySubmitRefusesOverlongNoteLocally(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	long := strings.Repeat("x", actionReasonRunes+1)
-	code, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "note": {long}})
+	code, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}, "note": {long}})
 	if code != http.StatusOK || !strings.Contains(body, "invalid or too long") {
 		t.Fatalf("over-long note not refused locally (status %d):\n%s", code, body)
 	}
@@ -502,7 +574,8 @@ func TestRetrySubmitRefusesInvalidUTF8NoteLocally(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
-	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "note": {"\xff\xfe"}})
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}, "note": {"\xff\xfe"}})
 	if !strings.Contains(body, "invalid or too long") {
 		t.Fatalf("invalid UTF-8 note not refused locally:\n%s", body)
 	}
@@ -516,8 +589,9 @@ func TestRetrySubmitNotFoundOutcome(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
 	f.stub.set(http.StatusNotFound, `{"error":"not found"}`)
-	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	if !strings.Contains(body, "No such run") {
 		t.Fatalf("404 not surfaced as not-found:\n%s", body)
 	}
@@ -547,7 +621,8 @@ func TestRetrySubmitUnreachableOutcome(t *testing.T) {
 	_, confirm := f.get(t, "/runs/r1/retry")
 	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
 	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
-	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}})
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	if !strings.Contains(body, "could not be reached") {
 		t.Fatalf("unreachable actions API not surfaced:\n%s", body)
 	}
@@ -586,5 +661,146 @@ func TestRunActionHeaderModeRendersDisabled(t *testing.T) {
 	}
 	if strings.Contains(string(body), `name="requestId"`) {
 		t.Fatal("header-mode confirm must not present a state-changing form")
+	}
+}
+
+// TestActionSubmitRefusesChangedTarget pins the confirmation binding: the run
+// moves on between the confirmation render and the submit, and the submit
+// refuses before any call reaches the actions API.
+func TestActionSubmitRefusesChangedTarget(t *testing.T) {
+	f, mutate := newActionFixtureWithPayload(t, "Failed", "team-a", nil)
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+	mutate(readAPIDetailPayload("r1", "Failed", "team-a", map[string]any{"restarts": 3}))
+	code, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
+	if code != http.StatusOK || !strings.Contains(body, "changed since this confirmation") {
+		t.Fatalf("changed-target submit not refused (status %d):\n%s", code, body)
+	}
+	if f.stub.last() != nil {
+		t.Fatal("actions API was contacted for a confirmation whose target moved on")
+	}
+}
+
+// TestSoftStopSubmitRefusesRelaunchedTarget pins the relaunch race: a
+// soft-stop confirmed on a Running run whose coordinator relaunches while the
+// confirmation is open. The relaunch keeps the run Running and bumps the
+// restart count, so the action API's phase gate alone would not catch it —
+// the precondition binding must.
+func TestSoftStopSubmitRefusesRelaunchedTarget(t *testing.T) {
+	f, mutate := newActionFixtureWithPayload(t, "Running", "team-a", nil)
+	_, confirm := f.get(t, "/runs/r1/soft-stop")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+	mutate(readAPIDetailPayload("r1", "Running", "team-a", map[string]any{"restarts": 3}))
+	code, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
+	if code != http.StatusOK || !strings.Contains(body, "changed since this confirmation") {
+		t.Fatalf("relaunched-target soft-stop not refused (status %d):\n%s", code, body)
+	}
+	if f.stub.last() != nil {
+		t.Fatal("actions API was contacted for a confirmation whose target relaunched")
+	}
+}
+
+// TestActionSubmitRefusesUnboundForms pins the fail-closed side of the
+// binding: a form without the console-minted precondition, or with a value
+// this console never minted, never matches.
+func TestActionSubmitRefusesUnboundForms(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		values func(csrf, reqID string) url.Values
+	}{
+		{"missing", func(csrf, reqID string) url.Values {
+			return url.Values{"csrf": {csrf}, "requestId": {reqID}}
+		}},
+		{"unminted", func(csrf, reqID string) url.Values {
+			return url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {"not-a-token"}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newActionFixture(t, "Failed", "team-a")
+			_, confirm := f.get(t, "/runs/r1/retry")
+			csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+			reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+			code, body := f.postForm(t, "/runs/r1/retry", tc.values(csrf, reqID))
+			if code != http.StatusOK || !strings.Contains(body, "changed since this confirmation") {
+				t.Fatalf("unbound form not refused (status %d):\n%s", code, body)
+			}
+			if f.stub.last() != nil {
+				t.Fatal("actions API was contacted for an unbound form")
+			}
+		})
+	}
+}
+
+func TestRunDetailNoRetryWhenReplacementLaunched(t *testing.T) {
+	f, _ := newActionFixtureWithPayload(t, "Failed", "team-a", map[string]any{
+		"sourceAttempt": map[string]any{"posture": "retry-requeued", "hasRetryRequest": true},
+	})
+	code, body := f.get(t, "/runs/r1")
+	if code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if strings.Contains(body, `href="/runs/r1/retry"`) {
+		t.Fatalf("run that launched its one replacement still offers retry:\n%s", body)
+	}
+	if !strings.Contains(body, "already launched its one replacement") {
+		t.Fatalf("detail missing the exhausted-retry explanation:\n%s", body)
+	}
+}
+
+func TestRunDetailOffersRetryWhileRequestOutstanding(t *testing.T) {
+	f, _ := newActionFixtureWithPayload(t, "Failed", "team-a", map[string]any{
+		"sourceAttempt": map[string]any{"posture": "retry-requested", "hasRetryRequest": true},
+	})
+	_, body := f.get(t, "/runs/r1")
+	if !strings.Contains(body, `href="/runs/r1/retry"`) {
+		t.Fatalf("outstanding retry request should still offer retry (superseding is allowed):\n%s", body)
+	}
+}
+
+func TestRetryConfirmRequeuedHasNoForm(t *testing.T) {
+	f, _ := newActionFixtureWithPayload(t, "Failed", "team-a", map[string]any{
+		"sourceAttempt": map[string]any{"posture": "retry-requeued", "hasRetryRequest": true},
+	})
+	code, body := f.get(t, "/runs/r1/retry")
+	if code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if !strings.Contains(body, "already launched its one replacement") {
+		t.Fatalf("requeued confirm should explain the refusal:\n%s", body)
+	}
+	if strings.Contains(body, `name="requestId"`) {
+		t.Fatal("requeued confirm must not present a state-changing form")
+	}
+}
+
+func TestRunDetailShowsControlRequest(t *testing.T) {
+	f, _ := newActionFixtureWithPayload(t, "Running", "team-a", map[string]any{
+		"control": map[string]any{"acknowledged": false, "requestedAt": "2026-12-21T20:00:00Z"},
+	})
+	_, body := f.get(t, "/runs/r1")
+	if !strings.Contains(body, "Soft-stop control: requested at 2026-12-21T20:00:00Z, not yet acknowledged") {
+		t.Fatalf("detail missing the live control record:\n%s", body)
+	}
+}
+
+func TestRunDetailShowsAcknowledgedControl(t *testing.T) {
+	f, _ := newActionFixtureWithPayload(t, "Running", "team-a", map[string]any{
+		"control": map[string]any{"acknowledged": true, "requestedAt": "2026-12-21T20:00:00Z"},
+	})
+	_, body := f.get(t, "/runs/r1")
+	if !strings.Contains(body, "requested at 2026-12-21T20:00:00Z, acknowledged") {
+		t.Fatalf("detail missing the acknowledged control record:\n%s", body)
+	}
+}
+
+func TestRunDetailNoControlRecord(t *testing.T) {
+	f := newActionFixture(t, "Running", "team-a")
+	_, body := f.get(t, "/runs/r1")
+	if !strings.Contains(body, "Soft-stop control: none recorded") {
+		t.Fatalf("detail should state the absence of a control record:\n%s", body)
 	}
 }

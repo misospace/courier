@@ -1,7 +1,10 @@
 package console
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -25,6 +28,12 @@ const (
 	phaseRunning    = "Running"
 )
 
+// sourceAttemptPostureRequeued mirrors readapi.SourceAttemptPostureRequeued:
+// the durable retry record says the run already launched its one replacement,
+// so the action API categorically refuses another retry and the console stops
+// offering one. A test pins the mirrored word against the read API.
+const sourceAttemptPostureRequeued = "retry-requeued"
+
 func actionEligible(action, phase string) bool {
 	switch action {
 	case actionRetry:
@@ -33,6 +42,14 @@ func actionEligible(action, phase string) bool {
 		return phase == phaseRunning
 	}
 	return false
+}
+
+// retryOffered reports whether the detail page may offer retry: an eligible
+// phase and a durable record that has not already launched the run's one
+// replacement. The action API stays the sole authority on POST; this gate only
+// decides what to offer.
+func retryOffered(detail *RunDetailResult) bool {
+	return actionEligible(actionRetry, detail.Phase) && detail.SourceAttempt.Posture != sourceAttemptPostureRequeued
 }
 
 func actionSuffix(action string) string {
@@ -67,7 +84,7 @@ type runActionData struct {
 	Restarts  int
 	PRNumber  *int
 
-	State      string // "disabled" | "confirm" | "result" | "read-error"
+	State      string // "disabled" | "confirm" | "result" | "read-error" | "stale"
 	StateClass string
 	Message    string
 
@@ -77,9 +94,13 @@ type runActionData struct {
 	// is no run to confirm.
 	HasTarget bool
 
-	Eligible  bool
-	RequestID string
-	Note      string
+	Eligible bool
+	// Precondition binds the confirmation form to the target state the
+	// operator reviewed; a submit recomputes it from a fresh read and
+	// refuses a form whose target moved on.
+	Precondition string
+	RequestID    string
+	Note         string
 
 	// Authoritative result fields, shown on a result.
 	Result              string
@@ -150,12 +171,21 @@ func (s *Server) renderActionConfirm(w http.ResponseWriter, r *http.Request, act
 		s.render(w, http.StatusOK, "run-action", data)
 		return
 	}
+	// A run that already launched its one replacement is categorically
+	// refused by the action API, so a confirmation would only promise an
+	// answer the API will not give. The POST stays authoritative either way.
+	if action == actionRetry && detail.SourceAttempt.Posture == sourceAttemptPostureRequeued {
+		data.State, data.StateClass, data.Message = "disabled", "state-warn", retryExhaustedMessage()
+		s.render(w, http.StatusOK, "run-action", data)
+		return
+	}
 	requestID, err := mintActionRequestID()
 	if err != nil {
 		http.Error(w, "could not prepare action", http.StatusInternalServerError)
 		return
 	}
 	data.RequestID = requestID
+	data.Precondition = actionPreconditionToken(detail)
 	data.State = "confirm"
 	s.render(w, http.StatusOK, "run-action", data)
 }
@@ -197,6 +227,15 @@ func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action st
 		return
 	}
 	fillRunIdentity(&data, detail)
+	// The confirmation binds the target the operator reviewed: a form whose
+	// run moved on in the interim — a relaunch can keep or restore the phase,
+	// which the action API's phase gate alone cannot see — is refused before
+	// any call, and a form this console did not render never matches.
+	if !actionPreconditionMatches(r.PostFormValue("precondition"), detail) {
+		data.State, data.StateClass, data.Message = "stale", "state-warn", staleConfirmationMessage()
+		s.render(w, http.StatusOK, "run-action", data)
+		return
+	}
 	note := strings.TrimSpace(r.PostForm.Get("note"))
 	// Refuse an invalid or over-long note locally rather than send a body the
 	// action API answers with a 400 it would report as a URL mismatch. The
@@ -208,6 +247,7 @@ func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action st
 			return
 		}
 		data.RequestID = requestID
+		data.Precondition = actionPreconditionToken(detail)
 		data.Eligible = actionEligible(action, detail.Phase)
 		data.State, data.StateClass, data.Message = "confirm", "state-warn", "The note is invalid or too long; keep it within 280 characters."
 		data.Note = note
@@ -243,6 +283,28 @@ func actionRequestIDOrMint(r *http.Request) string {
 		return ""
 	}
 	return id
+}
+
+// actionPreconditionToken binds one confirmation to the target state the
+// operator reviewed: a digest of the run's stable identity — phase, restart
+// count, head, and phase-entry stamp — as the confirmation's read reported
+// them. The submit recomputes it from its own fresh read, so a target that
+// moved in the interim — including a relaunch that keeps or restores the
+// phase, which the action API's phase gate alone cannot see — is refused
+// before any call. The digest is a change detector, not a credential: those
+// fields are visible to the operator anyway, and the action API's own guards
+// (phase, fencing, idempotency) still apply to every submit.
+func actionPreconditionToken(detail *RunDetailResult) string {
+	sum := sha256.Sum256([]byte(detail.Phase + "\x00" + strconv.Itoa(detail.Restarts) + "\x00" + detail.HeadSHA + "\x00" + detail.PhaseEnteredAt))
+	return hex.EncodeToString(sum[:])
+}
+
+// actionPreconditionMatches reports whether a submitted confirmation still
+// names the target it was prepared against. A missing or malformed value never
+// matches: re-minting here would defeat the binding, so the submit refuses and
+// the operator reloads.
+func actionPreconditionMatches(submitted string, detail *RunDetailResult) bool {
+	return submitted != "" && submitted == actionPreconditionToken(detail)
 }
 
 func fillRunIdentity(data *runActionData, detail *RunDetailResult) {
@@ -313,6 +375,19 @@ func notEligibleMessage(action, phase string) string {
 		return "A soft-stop addresses a Running run. This run is in phase " + phaseWord(phase) + ", so there is nothing to stop."
 	}
 	return "A retry addresses a terminal Failed or NeedsHuman run. This run is in phase " + phaseWord(phase) + ", so a retry does not apply."
+}
+
+// retryExhaustedMessage explains why a run that already launched its one
+// replacement gets no confirmation: the action API would categorically refuse
+// the retry, so offering a form would promise an answer it will not give.
+func retryExhaustedMessage() string {
+	return "This run already launched its one replacement, so the action API refuses another retry. No confirmation is offered."
+}
+
+// staleConfirmationMessage is the submit-side refusal for a confirmation whose
+// target moved on or that this console did not render.
+func staleConfirmationMessage() string {
+	return "The run changed since this confirmation was prepared, or the form is not the one this console rendered. Reload the run and prepare a fresh confirmation before acting."
 }
 
 func requestedMessage(action string) string {
