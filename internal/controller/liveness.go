@@ -635,6 +635,18 @@ func (r *CoderRunReconciler) relaunchAfterInfraLoss(ctx context.Context, run *co
 		// relaunching it again. The counter is already at the ceiling, so
 		// it is left untouched. The terminal transition disarms the control
 		// request itself.
+		// An infrastructure-ceiling ending is not an escalation (#930): a
+		// record still on the status belongs to a coordinator whose exit was
+		// never observed — the relaunch that brought the run here superseded
+		// it. Drop it before the terminal transition so the report carries
+		// the human handoff, never the lost coordinator's lane transfer.
+		if run.Status.Escalation != nil {
+			stale := run.DeepCopy()
+			run.Status.Escalation = nil
+			if err := r.patchStatusFenced(ctx, stale, run); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, "", terminalLifecycleIntent{
 			error:      reason,
 			diagnostic: diagnostic,

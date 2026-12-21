@@ -739,7 +739,7 @@ func TestStatusReporterTerminalResultPersistsBeforeExit(t *testing.T) {
 		CoordinatorPodUID: testControlUID,
 		At:                metav1Now(),
 	}
-	if err := reporter.TerminalResult(context.Background(), result, nil); err != nil {
+	if err := reporter.TerminalResult(context.Background(), result, nil, nil); err != nil {
 		t.Fatalf("TerminalResult after one transient failure: %v", err)
 	}
 	sent := transport.sent()
@@ -758,11 +758,40 @@ func TestStatusReporterTerminalResultPersistsBeforeExit(t *testing.T) {
 	// An unset kind is the legacy shape: nothing is written, so the absence
 	// of a persisted result never pretends to be one.
 	empty := &recordingStatusTransport{}
-	if err := testReporter(empty).TerminalResult(context.Background(), courierv1alpha1.NativeResult{Reason: "undeclared"}, nil); err != nil {
+	if err := testReporter(empty).TerminalResult(context.Background(), courierv1alpha1.NativeResult{Reason: "undeclared"}, nil, nil); err != nil {
 		t.Fatalf("TerminalResult with no kind: %v", err)
 	}
 	if got := empty.sent(); len(got) != 0 {
 		t.Fatalf("unset kind wrote %d patches, want none", len(got))
+	}
+}
+
+// TestTerminalResultRidesTheEscalationRecord proves the escalated ending's
+// bounded brief (#930) rides the same fenced patch as the terminal result —
+// the record's durable home when the termination handoff is lost — and a nil
+// record leaves the patch exactly the legacy shape.
+func TestTerminalResultRidesTheEscalationRecord(t *testing.T) {
+	transport := &recordingStatusTransport{}
+	reporter := testReporter(transport)
+	record := &courierv1alpha1.Escalation{
+		Target:            "design-review-lane",
+		Brief:             courierv1alpha1.EscalationBrief{DecisionNeeded: "Which queue should worker consume?"},
+		CoordinatorPodUID: testControlUID,
+		At:                metav1Now(),
+	}
+	result := courierv1alpha1.NativeResult{
+		Kind:              courierv1alpha1.NativeResultEscalated,
+		Reason:            courierv1alpha1.NativeResultReason(courierv1alpha1.NativeResultEscalated),
+		CoordinatorPodUID: testControlUID,
+		At:                metav1Now(),
+	}
+	if err := reporter.TerminalResult(context.Background(), result, nil, record); err != nil {
+		t.Fatal(err)
+	}
+	sent := transport.sent()
+	if len(sent) != 1 || sent[0].Escalation == nil || sent[0].Escalation.Target != "design-review-lane" ||
+		sent[0].TerminalResult == nil || sent[0].TerminalResult.Kind != courierv1alpha1.NativeResultEscalated {
+		t.Fatalf("sent = %#v, want result and escalation record on one patch", sent)
 	}
 }
 
@@ -855,7 +884,7 @@ func TestFinishClassifiesTrustedTerminalResults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result := coordinator.finish(context.Background(), invocation, tt.outcome, tt.summary, nil, tt.pr)
+			result := coordinator.finish(context.Background(), invocation, tt.outcome, tt.summary, nil, tt.pr, nil)
 			if result.Kind != tt.wantKind {
 				t.Fatalf("kind = %q, want %q (result %+v)", result.Kind, tt.wantKind, result)
 			}

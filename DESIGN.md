@@ -578,40 +578,79 @@ on the run branch; the declaration never substitutes for that check (#169):
   queue mark — both recoverable, neither a `BLOCKED` human park. A CI
   failure discovered after publication is not this outcome: it follows the
   operator's verification and source failure policy.
+- **`escalated`** — a design decision the coordinator cannot settle within its
+  brief (#930). The run hands the question to its lane's escalation target
+  with a bounded brief: the decision needed, the alternatives it weighed, the
+  evidence it observed, and the work it already completed. The brief is model
+  text: every field passes through the run's trusted redactor before it
+  travels in the terminal handoff, persists on `status.escalation`, or is
+  reported to the source, and the target is operator configuration, never
+  model text. A record is believed only when its target is the granted one —
+  the target the lane fixed into the observed coordinator pod's environment
+  at launch, so a later lane edit applies only to runs launched after it and
+  never turns an active run's granted escalation into a human park. A handoff
+  or pre-exit record naming any other target is dropped whole, never
+  persisted, and never forwarded to the source. The lane's
+  configuration grants the escalation, so a lane that names no escalation
+  target never offers the outcome, and an escalated declaration on such a lane
+  parks exactly as a `needs_decision` declaration parks. The executor exits
+  `2` to **NeedsHuman** with its own terminal category `escalated`, and the
+  source receives its own `escalated` lifecycle result with the brief and the
+  target. The Dispatch adapter declares the `escalation-outcome` capability on
+  every next-task poll and sends the escalated outcome only when the intake
+  acknowledgment grants it: a peer that predates the capability receives the
+  prior human-decision blocked report and queue mark, never an outcome it
+  cannot parse. The source item stays live (`in-progress`) instead of being parked
+  for a human, because the addressee is the escalation target and not a
+  person. The operator records the escalation on `status.escalation`, fenced to
+  the coordinator pod that declared it. The record rides the same fenced
+  pre-exit write as the terminal result, so a lost handoff cannot lose it.
+  The broker accepts the record only beside an escalated terminal result and
+  only when its target is the launch-time grant in the authenticated pod's
+  environment, so an ungranted or standalone record is refused before it can
+  be persisted to status.
+  The operator's stamped record is the one that persists — the settlement
+  writes it whole, replacing a fuller pre-exit record — and the settlement
+  write is fenced to the run incarnation the operator observed, so a run
+  replaced under the same name is never terminalized by the old pod's exit.
+  An escalation is a lane transfer: it
+  is not a failure, it is not a human decision, and it consumes no
+  failed-attempt budget on either side of the boundary.
 
 Outcome comments are human-attention requests the executor can authoritatively
-stand behind: `needs_decision` and `blocked_external` preserve the full declared
-question or missing explanation after redaction; they are not shortened to the
-termination reason. Each is posted through the configured forge capability seam
-— `comment` for a pull request, `comment-work-item` for an issue — never a
-forge-specific client call. Before writing, a decision or blocker notice
-reconciles against authoritative existing comments by a deterministic identity
-scoped to run, pod incarnation, outcome, and target, so a notice that already
-landed is never duplicated and a stale or cancelled run delivers nothing. That
-reconciliation read is authoritative only when it can prove absence: an
-exhaustive listing, in which the identity marker appears at its defined
-boundary — the exact first line of the body, where the producer writes it —
-under a publisher the forge attributes to the login this run's own credential
-resolves to. The seam offers that publisher identity optionally, tied to the
-credential that actually posts: a credential that cannot vouch for itself
-does not implement it, and a match it cannot vouch for stays unverifiable. A
-read that fails, stops at the bounded listing's page cap, or matches a quoted,
-unattributed, or differently-published marker never proves absence, so the
-notice is withheld as `unknown` instead of submitting a write that could
-duplicate the delivery it cannot rule out; a forge that offers no
+stand behind: `needs_decision`, `blocked_external`, and `escalated` preserve
+the full declared question, missing explanation, or escalation brief after
+redaction; they are not shortened to the termination reason. Each is posted
+through the configured forge capability seam — `comment` for a pull request,
+`comment-work-item` for an issue — never a forge-specific client call. Before
+writing, a decision or blocker notice reconciles against authoritative existing
+comments by a deterministic identity scoped to run, pod incarnation, outcome,
+and target, so a notice that already landed is never duplicated and a stale or
+cancelled run delivers nothing. That reconciliation read is authoritative only
+when it can prove absence: an exhaustive listing, in which the identity marker
+appears at its defined boundary — the exact first line of the body, where the
+producer writes it — under a publisher the forge attributes to the login this
+run's own credential resolves to. The seam offers that publisher identity
+optionally, tied to the credential that actually posts: a credential that
+cannot vouch for itself does not implement it, and a match it cannot vouch for
+stays unverifiable. A read that fails, stops at the bounded listing's page cap,
+or matches a quoted, unattributed, or differently-published marker never proves
+absence, so the notice is withheld as `unknown` instead of submitting a write
+that could duplicate the delivery it cannot rule out; a forge that offers no
 comment listing cannot reconcile at all, and the write is withheld
 `not_attempted` rather than made blind. A lost or transiently-failed write is
 likewise `unknown`, never proof of failure, and never triggers a blind retry
-(#942). Delivery is recorded on the terminal diagnostic
-as a bounded receipt — `not_attempted`, `posted`, `failed`, or `unknown` with the
-observed comment id — kept apart from the work outcome: a delivered notice never
-makes work succeed, and a missing or unknown notice never reclassifies a correct
-NeedsHuman ending. The receipt holds only that state and its identifiers, so it
-can never leak a token or unbounded model text. The executor never publishes a
-comment for a success claim (`no_change_needed`) — the controller owns that
-settlement: against the world for fix-pr, through the source's evidence-gated
-close policy or a human hold for resolve-issue, with any work-item announcement
-written by the controller (#474, #720). Comment
+(#942). Delivery is recorded on the terminal diagnostic as a bounded receipt —
+`not_attempted`, `posted`, `failed`, or `unknown` with the observed comment id
+— kept apart from the work outcome: a delivered notice never makes work
+succeed, and a missing or unknown notice never reclassifies a correct NeedsHuman
+ending. The receipt holds only that state and its identifiers, so it can never
+leak a token or unbounded model text. An escalated comment posts through the
+same seam best-effort, without the decision-notice reconciliation or receipt.
+The executor never publishes a comment for a success claim (`no_change_needed`)
+— the controller owns that settlement: against the world for fix-pr, through
+the source's evidence-gated close policy or a human hold for resolve-issue,
+with any work-item announcement written by the controller (#474, #720). Comment
 posting is best-effort: failures are logged as `outcome.comment` and do not change
 the run ending. The separate termination reason is bounded and redacted before it
 is published. An undeclared ending is not interpreted as a coordinator's human
@@ -681,7 +720,10 @@ The durable reason is code-owned per kind (`NativeResultReason`), never
 model-authored prose: the coordinator's declared evidence, question, or
 missing-dependency text keeps its established surfaces — the
 `COURIER_TERMINATION` handoff and the source report — and never lands on
-CoderRun status. When the status write fails, the pod's termination handoff
+CoderRun status. The redacted escalation brief is the one documented
+exception: an `escalated` result carries the run's bounded record in the
+same fenced write, so a lost termination handoff cannot lose the record
+(#930). When the status write fails, the pod's termination handoff
 carries the kind as `result_kind`, the operator's fallback channel; a run
 with neither keeps the legacy exit-code classification, so the absence of a
 persisted result never grants trust.
@@ -1982,7 +2024,8 @@ never invents a cause. A concrete executor category wins; otherwise
 causal Kubernetes/container failure evidence (`OOMKilled`,
 `ContainerStatusUnknown`, authoritative eviction, scheduling, or node-loss
 reasons; a `PodFailed` with no recorded terminated state and no valid handoff;
-or a missing pod); otherwise a declared `needs_decision`/`blocked_external`;
+or a missing pod); otherwise a declared
+`needs_decision`/`blocked_external`/`escalated`;
 otherwise a non-zero exit with no valid handoff is `executor-crash`; otherwise
 `unknown`. Display allowlists for kubelet/pod reasons are broader than this
 evidence predicate: `Error` and `Completed` are safe to retain for inspection,
@@ -1990,7 +2033,7 @@ but do not alone establish infrastructure failure; pod reason `Shutdown` is
 display-only as well. Missing or
 ambiguous evidence is `unknown`. Categories: `executor-crash`,
 `model-transport-error`, `continuation-exhaustion`, `verifier-rejection`,
-`kubernetes-failure`, `needs-decision`, `blocked-external`,
+`kubernetes-failure`, `needs-decision`, `blocked-external`, `escalated`,
 `capacity-exhaustion`, `provider-unavailable`, `forge-unavailable`, `unknown`.
 
 Several endings share the recoverable capacity channel, and each names the
@@ -2955,6 +2998,15 @@ status:
     attempt: <n>
     failedChecks: [<check name>, ...]
     logs: <bounded check output>
+  escalation:                     # durable record of a lane transfer (#930)
+    target: <escalation target>   # the identity the design question was routed to
+    brief:
+      decisionNeeded: <...>
+      alternativesConsidered: [<...>, ...]
+      evidence: <...>
+      workCompleted: <...>
+    coordinatorPodUID: <uid>      # the incarnation that declared the escalation
+    at: <ts>                      # when the operator recorded it
   retryRequest:                   # operator-owned explicit-retry record (see "Operator-initiated explicit retry")
     id: <opaque request ID>
     requestedAt: <ts>
@@ -3021,6 +3073,8 @@ spec:
     mechanicalChecks: [build, test]  # exact check names, matched case-sensitively
     maxAttempts: 2                  # repair budget per run (0..5; 0 leaves the loop off)
     observationWindowSeconds: 1800  # how long a run may wait on CI (60..21600)
+  escalation:                      # optional escalation policy (#930)
+    target: <escalation target>    # opaque identity the source resolves; absent grants no escalation
 ```
 
 `runtimeImage` is an optional execution-environment selector. It is an image
@@ -3262,6 +3316,15 @@ absent policy, a policy naming no check, and a policy granting no attempt all
 leave the repair loop disabled, and every run on the lane then behaves exactly
 as it does without one. The deployment-managed lane config mirrors the same
 field under the same bounds, so a bootstrap-managed lane can declare it
+without drifting from the schema.
+
+`escalation` is the lane's escalation policy: the target a run may hand an
+unresolved design question to. The target is an opaque identity the source
+resolves, so Courier never infers a lane, an agent, or a repository from it.
+An absent policy grants no escalation: a run on that lane never offers the
+`escalated` outcome, and an escalated declaration there parks exactly as it
+parks a `needs_decision` one. The deployment-managed lane config mirrors the
+same field under the same bounds, so a bootstrap-managed lane can declare it
 without drifting from the schema.
 
 Roles name whatever models the operator has configured — cloud (`anthropic/...`,
@@ -3779,6 +3842,8 @@ legitimate cluster-wide Node List per launch pass.
   committed elsewhere is not success.
   Exit `2` reaches **NeedsHuman** for a `needs_decision` declaration and the
   recoverable **BlockedExternal** phase for a `blocked_external` declaration;
+  an `escalated` declaration on a lane that grants an escalation target also
+  reaches **NeedsHuman**, with the escalation recorded on the run (#930);
   exit `3` (`no_change_needed`) parks **NeedsHuman** for the legacy shim's
   resolve-issue run — the shim records no durable close proposal, so the
   conclusion holds as evidence-incomplete with the hold explained on the work
@@ -4826,6 +4891,41 @@ unsupported-outcome path — automatic retries stop until an operator retry
 annotation re-publishes it once Dispatch accepts the signal. The contract
 change is tracked alongside #267; the source-neutral `blocked-external` lifecycle result and
 `BlockedExternal` phase in the operator are unchanged.
+
+#### Lane transfers across the Dispatch boundary
+
+An `escalated` run must reach Dispatch as a lane transfer, not as a failure and
+not as a human park. Dispatch's `outcome:"failed"` report advances the issued
+generation and increments `fixAttempts` until the item surfaces as
+`status:"BLOCKED", lane:"NEEDS_HUMAN"`. That would park the work for a person
+who is not its addressee, and the escalation target would never see it. The
+Dispatch adapter therefore publishes a dedicated `outcome:"escalated"` task
+report with the escalation block (`target`, `decisionNeeded`,
+`alternativesConsidered`, `evidence`, `workCompleted`), and it sends no
+queue-backed mark at all: every mark in the current vocabulary parks the item
+for a human (`BLOCKED`) or names a dependency wait (`WAITING_EXTERNAL`), and
+neither is true of a lane transfer. The report leaves the item live
+(`in-progress`), and Dispatch is expected to treat it as a no-op for
+fix-attempt accounting: do not advance the generation, do not increment
+`fixAttempts`, and do not park the item.
+
+Dispatch owns what happens next. It creates the escalation-lane item, carries
+the brief, and transfers the claimant to the escalation identity it configures
+for that target. Courier's contract ends at the declared outcome: any other
+source applies its own policy to the same result.
+
+Courier emits the signal forward-compatibly. The adapter declares the
+`escalation-outcome` capability on every next-task poll and sends the escalated
+outcome only when the intake acknowledgment grants it. A Dispatch that does not
+grant the capability receives the legacy blocked report and PR-fix queue mark —
+the prior human-decision settlement — so the work is never left pending and no
+operator action is needed. Only a peer that granted the capability and still
+rejected the outcome is treated as version skew: the controller holds the
+report as pending on the unsupported-outcome path, automatic retries stop
+until an operator retry annotation re-publishes it once Dispatch accepts the
+signal, and the run itself is never failed by that rejection: it keeps its
+terminal phase, its diagnostic, and its durable escalation record, and the
+work item never burns attempt budget it did not spend.
 
 ### Execution observations
 

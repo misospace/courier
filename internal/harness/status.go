@@ -54,6 +54,15 @@ type StatusPatch struct {
 	// +optional
 	NoChange *courierv1alpha1.NoChangeClose `json:"noChange,omitempty"`
 
+	// Escalation persists an escalated run's bounded brief (#930) alongside
+	// the terminal result, in the same fenced write: the record passed the
+	// trusted redactor before it reached this patch, so a lost termination
+	// handoff cannot lose the record. The broker fences it to the
+	// authenticated control incarnation exactly like TerminalResult: a stale
+	// incarnation cannot record one, and one incarnation's record is final.
+	// +optional
+	Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
+
 	// ControlRequestAck acknowledges the control request this incarnation
 	// served. The broker fences it to the live request the ack names, so it
 	// can never acknowledge a request that was not served to this
@@ -314,16 +323,16 @@ func (r *StatusReporter) ControlRequestAck(ctx context.Context, id string) error
 // reported to the caller, which proceeds to exit with the termination
 // handoff; the absence of a persisted result never grants trust, it only
 // keeps the legacy classification. A grounded no-change close proposal
-// (#720) rides the same fenced write when the caller carries one; a nil
-// proposal writes nothing new.
-func (r *StatusReporter) TerminalResult(ctx context.Context, result courierv1alpha1.NativeResult, noChange *courierv1alpha1.NoChangeClose) error {
+// (#720) and an escalated run's bounded brief (#930) ride the same fenced
+// write when the caller carries them; a nil record writes nothing new.
+func (r *StatusReporter) TerminalResult(ctx context.Context, result courierv1alpha1.NativeResult, noChange *courierv1alpha1.NoChangeClose, escalation *courierv1alpha1.Escalation) error {
 	if r == nil || r.transport == nil {
 		return nil
 	}
 	if result.Kind == "" {
 		return nil
 	}
-	return r.retried(ctx, StatusPatch{TerminalResult: &result, NoChange: noChange})
+	return r.retried(ctx, StatusPatch{TerminalResult: &result, NoChange: noChange, Escalation: escalation})
 }
 
 // ModelSurface persists the run's model-surface provenance digest (#730)

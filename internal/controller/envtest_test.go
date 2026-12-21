@@ -875,6 +875,46 @@ func TestEnvtestLaneProfileContextRoundTrip(t *testing.T) {
 	}
 }
 
+// TestEnvtestLaneProfileEscalationTargetCanonicality pins the admission
+// contract (#930 review) against the real API server: the escalation target
+// is an opaque identity, so a target padded with whitespace — ASCII or
+// Unicode, the same set the runtime's trim would remove — is rejected by the
+// schema at admission rather than silently trimmed downstream into a
+// different destination.
+func TestEnvtestLaneProfileEscalationTargetCanonicality(t *testing.T) {
+	if envtestClient == nil {
+		t.Skip("KUBEBUILDER_ASSETS is not set")
+	}
+	ctx := context.Background()
+	lane := envtestLane("escalation-canonical")
+	lane.Spec.Escalation = &courierv1alpha1.EscalationPolicy{Target: "design-review-lane"}
+	if err := envtestClient.Create(ctx, lane); err != nil {
+		t.Fatal(err)
+	}
+	for name, bad := range map[string]string{
+		"leading-space":  " design-review-lane",
+		"trailing-space": "design-review-lane ",
+		"tab-padding":    "\tdesign-review-lane",
+		"nbsp-leading":   "\u00A0design-review-lane",
+		"nbsp-trailing":  "design-review-lane\u00A0",
+		"nel-leading":    "\u0085design-review-lane",
+		"ideographic":    "\u3000design-review-lane",
+		"line-separator": "design-review-lane\u2028",
+		"empty":          "",
+	} {
+		item := envtestLane("escalation-bad-" + name)
+		policy := courierv1alpha1.EscalationPolicy{Target: bad}
+		item.Spec.Escalation = &policy
+		err := envtestClient.Create(ctx, item)
+		if err == nil {
+			t.Fatalf("target %q stored, want schema rejection", bad)
+		}
+		if !apierrors.IsInvalid(err) && !apierrors.IsBadRequest(err) {
+			t.Fatalf("error = %v, want an invalid-object rejection", err)
+		}
+	}
+}
+
 // TestEnvtestAlreadyDoneNoChangeStatus pins the AlreadyDone terminal phase and
 // its noChange status record against the real API server: a grounded,
 // incarnation-fenced conclusion in the new phase is a valid status that

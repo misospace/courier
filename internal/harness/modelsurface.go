@@ -151,6 +151,11 @@ type ModelSurfaceInputs struct {
 	// (#845 review), so the digest records the exact text this run's
 	// session pins: a mode change is a prompt change and moves it.
 	Mode courierv1alpha1.Mode
+	// Escalation is the lane's declared escalation policy. It selects
+	// whether the outcome clarification offers the escalated declaration
+	// (#930 review), so the digest records the exact clarification bytes
+	// this run's session can receive.
+	Escalation *courierv1alpha1.EscalationPolicy
 }
 
 // ModelSurface is the computed provenance: the digest record that persists on
@@ -224,7 +229,7 @@ func assembleModelSurface(bindings Bindings, coordinatorTools, subagentTools []T
 		{Name: "coordinator.framing", Role: "system", Digest: textDigest(harnessFraming(inputs.Mode))},
 		{Name: "subagent.framing", Role: "system", Digest: textDigest(subagentFraming)},
 		{Name: "control.turn", Role: "system", Digest: textDigest(controlTurnText)},
-		{Name: "outcome.clarification", Role: "user", Digest: textDigest(outcomeClarification(inputs.Mode))},
+		{Name: "outcome.clarification", Role: "user", Digest: textDigest(outcomeClarification(inputs.Mode, inputs.Escalation))},
 	}
 	// The pinned acceptance-criteria envelope pins as coordinator system
 	// framing when the run pins a criterion set (#844): Run pins the exact

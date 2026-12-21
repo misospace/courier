@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -71,7 +72,7 @@ func TestFinishOpensTheDeclaredPullRequestOnceAndRecordsItsIdentity(t *testing.T
 	transport := &recordingStatusTransport{}
 	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
 
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultPublished || result.Outcome != executor.OutcomeChanges {
 		t.Fatalf("result = %+v, want a published changes ending", result)
 	}
@@ -108,7 +109,7 @@ func TestFinishCoverageRidesTheReason(t *testing.T) {
 	transport := &recordingStatusTransport{}
 	coordinator := coordinatorWithFinishSeams(t, &coveragePublisher{}, transport)
 
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultPublished {
 		t.Fatalf("result = %+v, want a published ending", result)
 	}
@@ -129,7 +130,7 @@ func TestFinishAdoptsTheSamePullRequestIdentityOnRelaunch(t *testing.T) {
 
 	inv := testInvocation()
 	for attempt := 0; attempt < 2; attempt++ {
-		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, pullRequestDeclaration)
+		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
 		if result.Kind != courierv1alpha1.NativeResultPublished {
 			t.Fatalf("attempt %d result = %+v, want a published ending", attempt, result)
 		}
@@ -162,7 +163,7 @@ func TestFinishIsBlockedExternalWhenThePullRequestCreateIsRefused(t *testing.T) 
 	transport := &recordingStatusTransport{}
 	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
 
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultBlockedExternal || result.Outcome != executor.OutcomeBlockedExternal {
 		t.Fatalf("result = %+v, want a blocked_external ending", result)
 	}
@@ -188,7 +189,7 @@ func TestFinishOpensNoPullRequestForRunsWithoutThatPath(t *testing.T) {
 		inv := testInvocation()
 		inv.Mode = mode
 
-		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil)
+		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
 		if result.Kind != courierv1alpha1.NativeResultPublished {
 			t.Fatalf("mode %s: result = %+v, want a published ending", mode, result)
 		}
@@ -210,7 +211,7 @@ func TestFinishIsInfrastructureFailureWithoutThePullRequestPath(t *testing.T) {
 	transport := &recordingStatusTransport{}
 	coordinator := coordinatorWithFinishSeams(t, &stubPublisher{}, transport)
 
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
 		t.Fatalf("result = %+v, want an infrastructure failure without the pull-request path", result)
 	}
@@ -242,7 +243,7 @@ func TestFinishIsInfrastructureFailureWhenTheIdentityNeverBecomesDurable(t *test
 	transport := &pullRequestFailingTransport{}
 	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
 
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
 		t.Fatalf("result = %+v, want an infrastructure failure on the lost status write", result)
 	}
@@ -260,34 +261,34 @@ func TestParseOutcomePullRequestDeclaration(t *testing.T) {
 	var longBody = `{"outcome":"changes","prTitle":"Resolve issue #7","prBody":"` + strings.Repeat("b", 64*1024+1) + `","x":1}`
 
 	for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeResolveIssue, courierv1alpha1.ModeContribute} {
-		if _, _, _, err := parseOutcome(`{"outcome":"changes"}`, mode); err == nil {
+		if _, _, _, _, err := parseOutcome(`{"outcome":"changes"}`, mode); err == nil {
 			t.Fatalf("mode %s: a bare changes declaration parsed without the required prTitle and prBody", mode)
 		}
-		if _, _, _, err := parseOutcome(`{"outcome":"changes","prTitle":"Resolve issue #7"}`, mode); err == nil {
+		if _, _, _, _, err := parseOutcome(`{"outcome":"changes","prTitle":"Resolve issue #7"}`, mode); err == nil {
 			t.Fatalf("mode %s: a changes declaration missing prBody parsed", mode)
 		}
-		if _, _, pr, err := parseOutcome(valid, mode); err != nil || pr == nil ||
+		if _, _, pr, _, err := parseOutcome(valid, mode); err != nil || pr == nil ||
 			pr.title != "Resolve issue #7" || pr.body != "Closes #7. Ships the fix." {
 			t.Fatalf("mode %s: the valid declaration must parse into the declared title and body: pr = %#v, err = %v", mode, pr, err)
 		}
-		if _, _, _, err := parseOutcome(longTitle, mode); err == nil {
+		if _, _, _, _, err := parseOutcome(longTitle, mode); err == nil {
 			t.Fatalf("mode %s: an over-bound prTitle parsed", mode)
 		}
 	}
 	for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeFixPR, courierv1alpha1.ModeRebase} {
-		if _, _, pr, err := parseOutcome(`{"outcome":"changes"}`, mode); err != nil || pr != nil {
+		if _, _, pr, _, err := parseOutcome(`{"outcome":"changes"}`, mode); err != nil || pr != nil {
 			t.Fatalf("mode %s: a bare changes declaration must parse with no pull-request data: pr = %#v, err = %v", mode, pr, err)
 		}
-		if _, _, _, err := parseOutcome(valid, mode); err == nil {
+		if _, _, _, _, err := parseOutcome(valid, mode); err == nil {
 			t.Fatalf("mode %s: a pr-carrying changes declaration parsed although this run never opens a pull request", mode)
 		}
 	}
-	if _, _, _, err := parseOutcome(`{"outcome":"no_change_needed","evidence":"done","prTitle":"Resolve issue #7","prBody":"Closes #7. Ships the fix."}`, courierv1alpha1.ModeResolveIssue); err == nil {
+	if _, _, _, _, err := parseOutcome(`{"outcome":"no_change_needed","evidence":"done","prTitle":"Resolve issue #7","prBody":"Closes #7. Ships the fix."}`, courierv1alpha1.ModeResolveIssue); err == nil {
 		t.Fatal("pull-request fields on a non-changes outcome parsed")
 	}
 	// The bound is checked before the JSON tail: an over-bound body rides in
 	// a document whose parse would otherwise succeed.
-	if _, _, _, err := parseOutcome(longBody, courierv1alpha1.ModeResolveIssue); err == nil {
+	if _, _, _, _, err := parseOutcome(longBody, courierv1alpha1.ModeResolveIssue); err == nil {
 		t.Fatal("an over-bound prBody parsed")
 	}
 }
@@ -301,18 +302,18 @@ func TestParseOutcomePullRequestDeclaration(t *testing.T) {
 func TestHarnessFramingCarriesTheModeGrammar(t *testing.T) {
 	const prShape = `{"outcome":"changes","prTitle":"...","prBody":"..."}`
 	const bareShape = `{"outcome":"changes"}`
-	for _, text := range []func(courierv1alpha1.Mode) string{harnessFraming, outcomeClarification} {
+	for _, text := range []func(courierv1alpha1.Mode) string{harnessFraming, func(mode courierv1alpha1.Mode) string { return outcomeClarification(mode, nil) }} {
 		for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeResolveIssue, courierv1alpha1.ModeContribute} {
 			doc := text(mode)
 			if !strings.Contains(doc, prShape) {
 				t.Fatalf("mode %s: the mode text never teaches the required pr-carrying changes shape", mode)
 			}
-			if _, _, pr, err := parseOutcome(prShape, mode); err != nil || pr == nil {
+			if _, _, pr, _, err := parseOutcome(prShape, mode); err != nil || pr == nil {
 				t.Fatalf("mode %s: the changes shape the text teaches must parse: pr = %#v, err = %v", mode, pr, err)
 			}
 			// The text claims a bare changes declaration is refused here;
 			// the parser must say the same.
-			if _, _, _, err := parseOutcome(bareShape, mode); err == nil {
+			if _, _, _, _, err := parseOutcome(bareShape, mode); err == nil {
 				t.Fatalf("mode %s: the mode text claims a bare changes declaration is refused, but the parser accepted it", mode)
 			}
 		}
@@ -324,10 +325,69 @@ func TestHarnessFramingCarriesTheModeGrammar(t *testing.T) {
 			if strings.Contains(doc, `"prTitle"`) {
 				t.Fatalf("mode %s: the mode text documents pull-request fields to a run that never opens one", mode)
 			}
-			if _, _, pr, err := parseOutcome(bareShape, mode); err != nil || pr != nil {
+			if _, _, pr, _, err := parseOutcome(bareShape, mode); err != nil || pr != nil {
 				t.Fatalf("mode %s: the changes shape the text teaches must parse: pr = %#v, err = %v", mode, pr, err)
 			}
 		}
+	}
+}
+
+// TestOutcomeClarificationIsLaneGated ties the correction prompt to the
+// lane's escalation grant (#930 review): a lane that grants escalation is
+// offered the escalated declaration and its bounds, and the shape the text
+// teaches parses; a lane that grants none keeps the text byte-for-byte as
+// before the grant. The clarification's digest moves with the grant, so the
+// provenance record pins the exact bytes the run can receive.
+func TestOutcomeClarificationIsLaneGated(t *testing.T) {
+	const escalatedShape = `{"outcome":"escalated","escalation":{"decisionNeeded":"...","alternativesConsidered":["..."],"evidence":"...","workCompleted":"..."}}`
+	policy := &courierv1alpha1.EscalationPolicy{Target: "design-review-lane"}
+
+	granted := outcomeClarification(courierv1alpha1.ModeResolveIssue, policy)
+	if !strings.Contains(granted, escalatedShape) {
+		t.Fatalf("escalation lane: the clarification never offers the escalated declaration shape:\n%s", granted)
+	}
+	if _, _, _, escalation, err := parseOutcome(escalatedShape, courierv1alpha1.ModeResolveIssue); err != nil || escalation == nil {
+		t.Fatalf("escalation lane: the escalated shape the text teaches must parse: err = %v", err)
+	}
+	for _, bound := range []string{
+		fmt.Sprintf("at most %d bytes", courierv1alpha1.MaxEscalationDecisionBytes),
+		fmt.Sprintf("at most %d entries", courierv1alpha1.MaxEscalationAlternatives),
+	} {
+		if !strings.Contains(granted, bound) {
+			t.Fatalf("escalation lane: the clarification never renders the bound %q:\n%s", bound, granted)
+		}
+	}
+
+	denied := outcomeClarification(courierv1alpha1.ModeResolveIssue, nil)
+	if strings.Contains(denied, "escalated") {
+		t.Fatalf("no-escalation lane: the clarification offers an outcome the lane could not use:\n%s", denied)
+	}
+
+	// The digest must record the grant: the same run assembled with and
+	// without the policy carries different outcome.clarification sections.
+	clarificationDigest := func(escalation *courierv1alpha1.EscalationPolicy) string {
+		surface, err := AssembleModelSurface(testBindings(), nil, nil, ModelSurfaceInputs{
+			GatewayTransport: "openai",
+			Mode:             courierv1alpha1.ModeResolveIssue,
+			Escalation:       escalation,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded modelSurface
+		if err := json.Unmarshal(surface.Encoding, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		for _, section := range decoded.Sections {
+			if section.Name == "outcome.clarification" {
+				return section.Digest
+			}
+		}
+		t.Fatalf("sections = %+v, want an outcome.clarification section", decoded.Sections)
+		return ""
+	}
+	if grantedDigest, deniedDigest := clarificationDigest(policy), clarificationDigest(nil); grantedDigest == deniedDigest {
+		t.Fatalf("the clarification digest never moved with the lane's escalation grant: %s", grantedDigest)
 	}
 }
 
@@ -399,6 +459,7 @@ func TestCriteriaEnvelopeIsPinnedIntoTheCoordinatorSession(t *testing.T) {
 		GatewayTransport: "openai",
 		CriteriaJSON:     criteriaJSON,
 		Mode:             inv.Mode,
+		Escalation:       inv.Escalation,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -427,7 +488,7 @@ func TestCriteriaEnvelopeIsPinnedIntoTheCoordinatorSession(t *testing.T) {
 		name, text string
 	}{
 		{"coordinator.framing", harnessFraming(inv.Mode)},
-		{"outcome.clarification", outcomeClarification(inv.Mode)},
+		{"outcome.clarification", outcomeClarification(inv.Mode, inv.Escalation)},
 	} {
 		var match bool
 		for _, candidate := range decoded.Sections {
@@ -459,7 +520,7 @@ func TestFinishOpensNoPullRequestWithoutAStatusPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
 		t.Fatalf("result = %+v, want an infrastructure failure without a status path", result)
 	}

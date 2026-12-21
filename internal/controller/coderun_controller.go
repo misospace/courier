@@ -102,6 +102,12 @@ type terminalLifecycleIntent struct {
 	// certified head, not the claim-time head. Meaningful only with
 	// alreadyAddressed.
 	noChangeSettleHead string
+	// escalation is the escalation record of an escalated ending (#930): the
+	// lane's target, the coordinator's bounded brief, the incarnation fence,
+	// and the instant the operator recorded it. Meaningful only for an
+	// escalated ending; the transition writes it once, beside the terminal
+	// phase.
+	escalation *courierv1alpha1.Escalation
 }
 
 // CoderRunReconciler reconciles a CoderRun object.
@@ -1627,6 +1633,26 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		if pod.DeletionTimestamp != nil {
 			continue
 		}
+		// The broker's fenced pre-exit write reaches the API server before the
+		// pod's termination is observed, but the two watch streams deliver out
+		// of order: this cached run can still predate the write. Re-read through
+		// the uncached reader before classifying, exactly as the fenced no-change
+		// path refreshes (#720), so the ending settles on the API server's truth
+		// — a stale read would park an escalation as an ordinary human decision
+		// and publish that report before the record ever arrives (#930).
+		live := &courierv1alpha1.CoderRun{}
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), live); err != nil {
+			return ctrl.Result{}, err
+		}
+		// The re-read is by name, not identity: a run deleted and recreated
+		// under the same name, one being deleted, or one already out of
+		// Running is not the run this observation settled. Re-observe instead
+		// of pairing the old incarnation's pod exit with the replacement.
+		if live.UID != run.UID || !live.DeletionTimestamp.IsZero() ||
+			live.Status.Phase != courierv1alpha1.PhaseRunning {
+			return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
+		}
+		run = live
 		// The trusted native terminal result (#127) classifies the ending when
 		// one exists for this incarnation: the persisted status result fenced
 		// to this pod's UID, or the pod's own validated termination handoff as
@@ -1640,6 +1666,20 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		trusted, hasTrusted := trustedNativeResult(run, pod)
 		if hasTrusted && trusted.Kind == courierv1alpha1.NativeResultInfrastructureFailed {
 			return r.relaunchInfrastructureFailure(ctx, run, pod, trusted)
+		}
+		// An escalation record fenced to another incarnation belongs to a
+		// coordinator whose exit was never observed: this pod's ending
+		// supersedes it. The stale record is dropped on its own write, before
+		// any phase branching, so every route from here carries a status that
+		// describes only the ending this run actually settled — source
+		// reporting can never publish a lost pod's lane transfer beside a
+		// replacement's ordinary ending (#930).
+		if run.Status.Escalation != nil && run.Status.Escalation.CoordinatorPodUID != string(pod.UID) {
+			staleEscalation := run.DeepCopy()
+			run.Status.Escalation = nil
+			if err := r.patchStatusFenced(ctx, staleEscalation, run); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		phase := phaseForExit(run.Spec.Mode, exitCode, terminationOutcome)
 		if hasTrusted {
@@ -1704,6 +1744,51 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		// A no_change_needed fix-pr run no longer terminalizes directly: it
 		// is routed to Verifying, which settles it against the world.
 		intent := terminalLifecycleIntent{}
+		// An escalated ending carries the coordinator's bounded brief for the
+		// lane's escalation target (#930). The record is taken whole from the
+		// validated handoff and stamped with the incarnation fence and the
+		// operator's clock; a lost or invalid handoff record falls back to the
+		// fenced record the control persisted before exit, and only a run with
+		// no valid record anywhere parks as an ordinary human decision.
+		trustedKind := courierv1alpha1.NativeResultKind("")
+		if hasTrusted {
+			trustedKind = trusted.Kind
+		}
+		if escalatedEnding(terminationOutcome, trustedKind) {
+			grantedTarget := executor.EscalationGrantTarget(pod)
+			if message, valid := parseCoordinatorTermination(pod); valid {
+				if record := grantedEscalation(message.Escalation, grantedTarget); record != nil {
+					record.CoordinatorPodUID = string(pod.UID)
+					record.At = metav1.NewTime(r.clock().UTC())
+					intent.escalation = record
+				}
+			}
+			// The handoff is the fallback channel for a terminal-result write
+			// that never landed (#127); an escalation record rides the same
+			// fenced write, so it is the fallback channel for a lost handoff
+			// (#930): the record the control persisted before exit is believed
+			// when it fences to this very pod and re-validates whole.
+			if intent.escalation == nil && run.Status.Escalation != nil &&
+				run.Status.Escalation.CoordinatorPodUID == string(pod.UID) {
+				if record := grantedEscalation(run.Status.Escalation, grantedTarget); record != nil {
+					record.CoordinatorPodUID = string(pod.UID)
+					record.At = metav1.NewTime(r.clock().UTC())
+					intent.escalation = record
+				}
+			}
+		}
+		// A record the ending did not settle — one no channel accepted, or
+		// one this pod left before declaring a different outcome — is
+		// dropped on its own write before the terminal transition, so the
+		// durable status and the report never carry a transfer the lane did
+		// not grant.
+		if intent.escalation == nil && run.Status.Escalation != nil {
+			staleEscalation := run.DeepCopy()
+			run.Status.Escalation = nil
+			if err := r.patchStatusFenced(ctx, staleEscalation, run); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		// Workspace-safety evidence is acquired only for the endings whose
 		// recovery channel is the fenced capacity path: the confirmed
 		// capacity-exhausted handoff, and the exact #455 forge-unavailability
@@ -1761,15 +1846,28 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 			handoffCategory := coordinatorHandoffCategory(pod)
 			handoffValid := coordinatorHandoffValid(pod)
 			k8sFailure := kubernetesFailureEvidence(pod, handoffValid)
-			trustedKind := courierv1alpha1.NativeResultKind("")
-			if hasTrusted {
-				trustedKind = trusted.Kind
-			}
 			// One capture clock: the hint deadline is stamped against the same
 			// instant as the diagnostic's ObservedAt, so the two durable
 			// timestamps cannot disagree.
 			capturedAt := r.clock()
-			intent.diagnostic = buildTerminalDiagnostic(capturedAt, &exit, "", terminationOutcome, handoffCategory, k8sFailure, pod, trustedKind)
+			// A rejected escalation declaration is an ordinary human park: the
+			// escalated category is recorded only when the operator accepted
+			// the record, so the durable diagnostic agrees with the report
+			// (#930 review).
+			diagnosticOutcome := terminationOutcome
+			diagnosticTrusted := trustedKind
+			if intent.escalation == nil {
+				if strings.TrimSpace(handoffCategory) == string(courierv1alpha1.TerminalDiagnosticCategoryEscalated) {
+					handoffCategory = ""
+				}
+				if strings.TrimSpace(diagnosticOutcome) == outcomeEscalated {
+					diagnosticOutcome = "needs_decision"
+				}
+				if diagnosticTrusted == courierv1alpha1.NativeResultEscalated {
+					diagnosticTrusted = ""
+				}
+			}
+			intent.diagnostic = buildTerminalDiagnostic(capturedAt, &exit, "", diagnosticOutcome, handoffCategory, k8sFailure, pod, diagnosticTrusted)
 			// A validated capacity-exhaustion handoff may carry the provider's
 			// own quota-reset hint (#866). Only the confirmed exhaustion
 			// category persists it, and only as an absolute deadline derived
@@ -2303,6 +2401,14 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	if telemetry != nil {
 		run.Status.Telemetry = telemetry
 	}
+	// The escalation record of an escalated ending (#930) is written once, in
+	// this same status patch as the terminal phase. The operator-stamped
+	// record wins even when the control's fenced pre-exit write already
+	// landed: At is when the operator recorded the escalation, and the
+	// operator re-stamps the fence and clock on the record it believes.
+	if intent.escalation != nil {
+		run.Status.Escalation = intent.escalation
+	}
 	if phaseChanged {
 		// finishedAt marks when the run's own execution ended: it is
 		// recorded on every terminal transition, set-once, so a later
@@ -2329,8 +2435,10 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	// Write the terminal phase first so the run stops holding lane capacity
 	// regardless of whether the source lifecycle report below succeeds. The
 	// run's own terminalization must never depend on the source.
-	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || run.Status.NoChangeSettleHeadSHA != before.Status.NoChangeSettleHeadSHA || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
-		if err := r.patchStatus(ctx, before, run); err != nil {
+	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || run.Status.NoChangeSettleHeadSHA != before.Status.NoChangeSettleHeadSHA || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Escalation, before.Status.Escalation) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
+		// The settlement write is fenced to the observed run incarnation: a
+		// run replaced while the ending is classified never receives it.
+		if err := r.patchStatusFenced(ctx, before, run); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -2471,6 +2579,19 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 	if legacyNoChange {
 		state = source.StateInProgress
 	}
+	// An escalated ending is a lane transfer, not a human park (#930): the
+	// work moved to the lane's escalation target, so the source item stays
+	// live instead of waiting for a human who is not the addressee. A peer
+	// that does not accept the escalated outcome settles the ordinary human
+	// park: its state is selected as NeedsHuman from the start, never an
+	// in-progress write a retried report could undo (#930 review).
+	escalation := escalationReportFor(run)
+	if escalation != nil {
+		state = source.StateInProgress
+		if support, ok := adapter.(source.EscalatedOutcomeSupporter); ok && !support.SupportsEscalatedOutcome(item.ID) {
+			state = source.StateNeedsHuman
+		}
+	}
 	if isCapacityExhaustionRun(run) {
 		lifecycle := lifecycleForPhase(phase, run.Spec.Mode, state, run.Status.PR, startedAtForRun(run), intent)
 		lifecycle.Result = source.ResultCapacityExhausted
@@ -2504,6 +2625,14 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 		lifecycle.Result = source.ResultBlockedExternal
 		lifecycle.Error = "no changes pushed; queued feedback resolution is not verified"
 	}
+	// An escalated ending publishes its own result and the brief the
+	// escalation target judges (#930), never the blocked result: the source
+	// item was transferred, not parked for a human.
+	if escalation != nil {
+		lifecycle.Result = source.ResultEscalated
+		lifecycle.Escalation = escalation
+		lifecycle.Error = escalationExplanation(escalation)
+	}
 	lifecycle.IdempotencyKey = lifecycleIdempotencyKey(run, phase)
 	if run.Status.Telemetry != nil {
 		if raw, err := json.Marshal(run.Status.Telemetry); err == nil {
@@ -2511,6 +2640,53 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 		}
 	}
 	return reportLifecycle(ctx, adapter, item, lifecycle)
+}
+
+// escalationReportFor returns the source-neutral escalation report of a run
+// that recorded an escalation (#930), or nil when it carries none. The
+// durable record is re-validated, so a record that never satisfied the
+// API's bounds is never published.
+func escalationReportFor(run *courierv1alpha1.CoderRun) *source.EscalationReport {
+	if run == nil || run.Status.Escalation == nil {
+		return nil
+	}
+	// The record must belong to the settled ending being reported: the
+	// terminal diagnostic fences that ending to the pod that produced it,
+	// and a record fenced to any other incarnation — or an ending without
+	// pod evidence — belongs to an ending that was never settled. A lost
+	// coordinator's lane transfer must never ride a replacement's report
+	// (#930).
+	diagnostic := run.Status.TerminalDiagnostic
+	if diagnostic == nil || diagnostic.Container == nil ||
+		run.Status.Escalation.CoordinatorPodUID != diagnostic.Container.PodUID {
+		return nil
+	}
+	record := boundedEscalation(run.Status.Escalation)
+	if record == nil {
+		return nil
+	}
+	return &source.EscalationReport{
+		Target:                 record.Target,
+		DecisionNeeded:         record.Brief.DecisionNeeded,
+		AlternativesConsidered: record.Brief.AlternativesConsidered,
+		Evidence:               record.Brief.Evidence,
+		WorkCompleted:          record.Brief.WorkCompleted,
+	}
+}
+
+// escalationExplanation is the human-facing explanation an escalated report
+// carries: the decision the run could not settle, bounded to the API's own
+// limit on the brief's decision text.
+func escalationExplanation(report *source.EscalationReport) string {
+	decision := strings.TrimSpace(report.DecisionNeeded)
+	if len(decision) <= courierv1alpha1.MaxEscalationDecisionBytes {
+		return decision
+	}
+	limit := courierv1alpha1.MaxEscalationDecisionBytes
+	for limit > 0 && !utf8.ValidString(decision[:limit]) {
+		limit--
+	}
+	return decision[:limit]
 }
 
 // stateForTerminalPhase is the source state published for a terminal phase.
@@ -2931,6 +3107,18 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 // It includes only changed operator-owned fields, preserving harness-owned
 // fields that the patch omits.
 func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
+	return r.applyStatusPatch(ctx, before, after, false)
+}
+
+// patchStatusFenced is the settlement write: it applies the same status diff
+// only to the run incarnation behind the observed UID, so a run deleted and
+// recreated under the same name between the observation and the write is
+// never terminalized by the old incarnation's ending.
+func (r *CoderRunReconciler) patchStatusFenced(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
+	return r.applyStatusPatch(ctx, before, after, true)
+}
+
+func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after *courierv1alpha1.CoderRun, fenced bool) error {
 	if before == nil || after == nil {
 		return errors.New("coderun controller: status patch requires a run")
 	}
@@ -3044,6 +3232,20 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 	if before.Status.TerminalDiagnostic == nil && after.Status.TerminalDiagnostic != nil {
 		fields.TerminalDiagnostic = after.Status.TerminalDiagnostic
 	}
+	// The escalation record belongs to the settling transition (#930): the
+	// operator writes the record it stamped, even over the control's fenced
+	// pre-exit write, because At is when the operator recorded it. A clear
+	// is supersession: a record fenced to a different coordinator, or a
+	// hand-off that never escalated, describes an ending that was never
+	// observed, so classification drops it and status carries only the
+	// ending the run actually settled.
+	if !reflect.DeepEqual(before.Status.Escalation, after.Status.Escalation) {
+		if after.Status.Escalation == nil {
+			fields.ClearEscalation()
+		} else {
+			fields.Escalation = after.Status.Escalation
+		}
+	}
 	// CIPark is the operator-owned park record (#475). It is replaceable,
 	// not set-once: the operator rewrites it as the park advances, and an
 	// explicit null clears it, because a merge patch leaves an omitted
@@ -3144,7 +3346,13 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 		return nil
 	}
 	writer := status.NewOperatorWriter(r.statusWriter())
-	if err := writer.Patch(ctx, client.ObjectKeyFromObject(after), fields); err != nil {
+	var err error
+	if fenced {
+		err = writer.PatchFenced(ctx, client.ObjectKeyFromObject(after), fields, string(after.UID))
+	} else {
+		err = writer.Patch(ctx, client.ObjectKeyFromObject(after), fields)
+	}
+	if err != nil {
 		return err
 	}
 	// Metrics are recorded only after a successful status write, matching the
@@ -3311,6 +3519,10 @@ type terminationMessage struct {
 	Category        string                                   `json:"category,omitempty"`
 	Summary         *courierv1alpha1.RunTelemetry            `json:"summary"`
 	WorkspaceSafety *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspace_safety,omitempty"`
+	// Escalation carries the escalation record of an escalated ending (#930).
+	// The coordinator leaves the incarnation fence and the instant unstamped:
+	// the operator stamps both when it records the escalation.
+	Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
 	// RebaseRefusal is the executor's bounded structured refusal evidence for
 	// a rebase semantic conflict (#1077); absent on every other ending.
 	RebaseRefusal *courierv1alpha1.RebaseRefusalEvidence `json:"rebase_refusal,omitempty"`
@@ -3324,6 +3536,56 @@ type terminationMessage struct {
 	// the work outcome (#942). It is copied onto the terminal diagnostic only
 	// after validation, and never read to decide the phase or result.
 	Notice *courierv1alpha1.NoticeDelivery `json:"notice,omitempty"`
+}
+
+// maxEscalationTargetRunes bounds the escalation target the operator records.
+// It matches the API's own bound on status.escalation.target, which
+// kubebuilder's MaxLength=253 measures in Unicode code points, so a target
+// that passes admission always passes here too — a multibyte target is never
+// dropped for its byte length alone.
+const maxEscalationTargetRunes = 253
+
+// grantedEscalation validates an escalation record (#930) against the
+// escalation target the run's lane grants the observed coordinator. The
+// target is the lane's routing authority, never model text: a record naming
+// any target other than the granted one — compared verbatim, so a padded
+// spelling is rejected here exactly as the broker rejects it — or one that
+// fails the shared bounds and brief validation yields nil, so a misdirected
+// declaration is never believed or forwarded to the source.
+func grantedEscalation(in *courierv1alpha1.Escalation, grantedTarget string) *courierv1alpha1.Escalation {
+	record := boundedEscalation(in)
+	if record == nil || grantedTarget == "" || in.Target != grantedTarget {
+		return nil
+	}
+	return record
+}
+
+// boundedEscalation validates an escalation record carried by a termination
+// handoff (#930). The record is trusted whole: an out-of-bound target, a
+// brief that fails the shared validation, or an absent record yields nil, so
+// a malformed declaration is never partially believed. Bounds only: the
+// caller checks the target against the lane's grant.
+func boundedEscalation(in *courierv1alpha1.Escalation) *courierv1alpha1.Escalation {
+	if in == nil {
+		return nil
+	}
+	target := strings.TrimSpace(in.Target)
+	if target == "" || utf8.RuneCountInString(target) > maxEscalationTargetRunes {
+		return nil
+	}
+	brief := in.Brief
+	if err := executor.ValidateEscalationBrief(&brief); err != nil {
+		return nil
+	}
+	return &courierv1alpha1.Escalation{
+		Target: target,
+		Brief: courierv1alpha1.EscalationBrief{
+			DecisionNeeded:         brief.DecisionNeeded,
+			AlternativesConsidered: append([]string(nil), brief.AlternativesConsidered...),
+			Evidence:               brief.Evidence,
+			WorkCompleted:          brief.WorkCompleted,
+		},
+	}
 }
 
 func boundedWorkspaceSafety(in *courierv1alpha1.WorkspaceSafetyEvidence) *courierv1alpha1.WorkspaceSafetyEvidence {
@@ -3559,6 +3821,11 @@ const exitDeclaredNoChange = 3
 // outcome, carried in the trusted termination handoff on exit 2.
 const outcomeBlockedExternal = "blocked_external"
 
+// outcomeEscalated is the executor's declared escalation outcome (#930),
+// carried in the trusted termination handoff on exit 2. It marks a lane
+// transfer, so the ending parks like a decision without being one.
+const outcomeEscalated = "escalated"
+
 // exitNeedsHuman is the executor's NeedsHuman exit: a declared decision or
 // external block, or a guard refusal.
 const exitNeedsHuman = 2
@@ -3630,7 +3897,8 @@ func phaseForExit(mode courierv1alpha1.Mode, exitCode int32, outcome string) cou
 func nativeResultKindOf(message terminationMessage) courierv1alpha1.NativeResultKind {
 	switch kind := courierv1alpha1.NativeResultKind(strings.TrimSpace(message.ResultKind)); kind {
 	case courierv1alpha1.NativeResultPublished, courierv1alpha1.NativeResultNoChange,
-		courierv1alpha1.NativeResultNeedsHuman, courierv1alpha1.NativeResultBlockedExternal,
+		courierv1alpha1.NativeResultNeedsHuman, courierv1alpha1.NativeResultEscalated,
+		courierv1alpha1.NativeResultBlockedExternal,
 		courierv1alpha1.NativeResultCapacityExhausted, courierv1alpha1.NativeResultBudgetExhausted,
 		courierv1alpha1.NativeResultWorkloadFailed,
 		courierv1alpha1.NativeResultInfrastructureFailed:
@@ -3664,6 +3932,18 @@ func trustedNativeResult(run *courierv1alpha1.CoderRun, pod *corev1.Pod) (courie
 	return courierv1alpha1.NativeResult{}, false
 }
 
+// escalatedEnding reports whether the ending is an escalation (#930). A
+// trusted native result is authoritative: when one exists, only its kind can
+// declare an escalation — a handoff declaring escalated cannot turn another
+// trusted ending (a workload failure, say) into an escalation. Without a
+// trusted result, the outcome the handoff carries decides.
+func escalatedEnding(terminationOutcome string, trustedKind courierv1alpha1.NativeResultKind) bool {
+	if trustedKind != "" {
+		return trustedKind == courierv1alpha1.NativeResultEscalated
+	}
+	return strings.TrimSpace(terminationOutcome) == outcomeEscalated
+}
+
 // phaseForNativeResult maps the trusted native terminal result onto the run's
 // next phase (#127). The routes mirror the legacy exit-code mapping exactly —
 // a published or no-change result still only hands the run to the operator's
@@ -3690,6 +3970,11 @@ func phaseForNativeResult(mode courierv1alpha1.Mode, kind courierv1alpha1.Native
 		}
 		return courierv1alpha1.PhaseAwaitingReview
 	case courierv1alpha1.NativeResultNeedsHuman:
+		return courierv1alpha1.PhaseNeedsHuman
+	case courierv1alpha1.NativeResultEscalated:
+		// An escalated ending parks like a decision without being one: the
+		// work moved to the lane's escalation target, so the run is never
+		// failed and never consumes a failed-attempt budget.
 		return courierv1alpha1.PhaseNeedsHuman
 	case courierv1alpha1.NativeResultBlockedExternal, courierv1alpha1.NativeResultCapacityExhausted:
 		return courierv1alpha1.PhaseBlockedExternal

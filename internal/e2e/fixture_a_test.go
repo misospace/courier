@@ -813,7 +813,7 @@ func (f *fixtureA) runControl(t *testing.T, ctx context.Context) {
 		Reason:            courierv1alpha1.NativeResultReason(courierv1alpha1.NativeResultPublished),
 		CoordinatorPodUID: string(f.controlPod.UID),
 		At:                metav1.NewTime(time.Now()),
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatalf("terminal result: %v", err)
 	}
 }
