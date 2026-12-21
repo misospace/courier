@@ -439,6 +439,75 @@ func TestRebaseRefusesWhenAnEquivalentCommitMasksAMergeFlatten(t *testing.T) {
 	}
 }
 
+// newEmptyTwinFixture builds a PR branch whose history carries an
+// intentionally empty commit whose twin landed upstream, plus a commit whose
+// patch the upstream base already carries. The replay keeps the empty commit
+// and drops the equivalent one, so the commit count falls by one. Git's patch
+// equivalence reads the empty commit as equivalent to its twin as well, so
+// the totals cannot say which commit went missing: the identities can.
+func newEmptyTwinFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	// The dependency bump lives in go.sum. The fixture has no go.mod, so the
+	// bounded build check never runs here.
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	runGit(t, origin, "commit", "--allow-empty", "-m", "pr empty")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "bump dependency")
+	writeFile(t, filepath.Join(origin, "pr.txt"), "pr content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr change")
+	// The upstream takes the same bump independently and carries an empty
+	// commit of its own. Neither twin is in the PR branch's history.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream dependency bump")
+	runGit(t, origin, "commit", "--allow-empty", "-m", "upstream empty")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// A PR history that carries an intentionally empty commit whose twin landed
+// upstream, plus a commit whose patch the upstream base already has: the
+// replay keeps the empty commit and drops the equivalent one. Git's patch
+// equivalence reads both as equivalent, so the totals cannot say which commit
+// went missing — the identities can, and the attempt publishes.
+func TestRebasePublishesWhenAnEmptyCommitMasksTheDroppedCommit(t *testing.T) {
+	f := newEmptyTwinFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if got := remoteHead(t, f); got != result.Head {
+		t.Fatalf("remote head = %q, want the published head %q", got, result.Head)
+	}
+	published := reclone(t, f)
+	ws := &git.Workspace{Directory: published.workspace, Base: published.base}
+	count, err := ws.CommitCount(context.Background(), ws.BaseRevisionRef(), "HEAD")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("published commit count over the base = %d, want the empty commit and the PR's own commit", count)
+	}
+	data, err := os.ReadFile(filepath.Join(published.workspace, "pr.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "pr content\n" {
+		t.Fatalf("published pr.txt = %q, want the PR's own content", data)
+	}
+}
+
 // A comment-only overlap where the PR side extends the main side is
 // mechanical: the superset keeps both edits and the replay publishes.
 func TestMechanicalCommentSubsetConflictResolves(t *testing.T) {

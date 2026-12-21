@@ -1035,47 +1035,73 @@ func TestCommitsOnBranchSince(t *testing.T) {
 	}
 }
 
-// UpstreamEquivalentCommits must name exactly the commits whose patch the
-// upstream already carries — the ones a replay onto that upstream drops as
-// previously applied — and must not name a commit the upstream does not have.
-func TestUpstreamEquivalentCommitsNamesOnlyUpstreamCarriedPatches(t *testing.T) {
+// DroppedCommits must name the commits the rebased history does not carry,
+// by identity. The base's own commits take no part in the comparison: a patch
+// the base carries is not evidence that the replay carried it, because the
+// base's copy is the very thing the replay dropped. Counts cannot answer this
+// either — an empty commit reads as equivalent to an equally empty twin
+// upstream while the replay keeps it.
+func TestDroppedCommitsNamesOnlyTheCommitsTheRebasedHistoryLacks(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	initRepo(t, root)
 	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
 	writeFile(t, filepath.Join(root, "go.sum"), "one\n")
 	commit(t, root, "base: initial")
-	git(t, root, "checkout", "-b", "feature/work")
-	// The branch takes the dependency bump the upstream takes too.
-	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
-	commit(t, root, "work: dependency bump")
-	equivalent, err := HeadOID(ctx, root)
+	base, err := HeadOID(ctx, root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A change the upstream never takes.
+	git(t, root, "checkout", "-b", "feature/work")
+	// An intentionally empty commit the replay keeps: git's patch
+	// equivalence reads it as equivalent to an equally empty twin upstream,
+	// so the totals cannot say whether it went missing.
+	git(t, root, "commit", "--allow-empty", "-m", "work: empty")
+	empty, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A patch the upstream base takes too: the replay drops it.
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "work: dependency bump")
+	bump, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A change only this branch makes: the replay carries it.
 	writeFile(t, filepath.Join(root, "work.txt"), "work\n")
 	commit(t, root, "work: unique change")
 	unique, err := HeadOID(ctx, root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The upstream takes the same bump independently, from the shared base:
-	// its twin is not in the branch's history.
-	git(t, root, "checkout", "-b", "upstream", "feature/work~2")
+	// The upstream takes the same bump independently and carries an empty
+	// commit of its own; neither twin is in the branch's history.
+	git(t, root, "checkout", "-b", "upstream", base)
 	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
 	commit(t, root, "upstream: dependency bump")
+	git(t, root, "commit", "--allow-empty", "-m", "upstream: empty")
+	// The replay: the upstream's base, the empty commit kept, the bump
+	// dropped as already applied, the unique change carried.
+	git(t, root, "checkout", "-b", "rebased", "upstream")
+	git(t, root, "commit", "--allow-empty", "-m", "work: empty")
+	writeFile(t, filepath.Join(root, "work.txt"), "work\n")
+	commit(t, root, "work: unique change")
 
 	workspace := &Workspace{Directory: root}
-	oids, err := workspace.UpstreamEquivalentCommits(ctx, "upstream", "feature/work")
+	dropped, err := workspace.DroppedCommits(ctx, "upstream", "feature/work", "rebased")
 	if err != nil {
-		t.Fatalf("UpstreamEquivalentCommits: %v", err)
+		t.Fatalf("DroppedCommits: %v", err)
 	}
-	if len(oids) != 1 || oids[0] != equivalent {
-		t.Fatalf("UpstreamEquivalentCommits = %v, want only the upstream-carried patch %q", oids, equivalent)
+	if len(dropped) != 1 || dropped[0] != bump {
+		t.Fatalf("DroppedCommits = %v, want only the dropped bump %q", dropped, bump)
 	}
-	if oids[0] == unique {
-		t.Fatal("UpstreamEquivalentCommits named a commit the upstream does not have")
+	for _, kept := range []string{empty, unique} {
+		for _, got := range dropped {
+			if got == kept {
+				t.Fatalf("DroppedCommits named %q, which the rebased history carries", kept)
+			}
+		}
 	}
 }
 
@@ -1183,6 +1209,49 @@ func TestCarriesCommitChange(t *testing.T) {
 	}
 	if dirty, err := gitOutput(root, "status", "--porcelain"); err != nil || len(dirty) != 0 {
 		t.Fatalf("workspace status after the check = %q (%v), want untouched", dirty, err)
+	}
+}
+
+// CarriesCommitChange must prove a binary change as well. The patch that
+// applies is the binary one; without it git summarizes the change instead of
+// emitting a patch, and the check would refuse a change the tip does carry.
+func TestCarriesCommitChangeAcceptsABinaryEdit(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	commit(t, root, "base: initial")
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "bin.dat"), "a\x00b\x01c")
+	commit(t, root, "work: binary change")
+	edit, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The upstream takes the same binary edit and keeps it.
+	git(t, root, "checkout", "-b", "upstream", "feature/work~1")
+	writeFile(t, filepath.Join(root, "bin.dat"), "a\x00b\x01c")
+	commit(t, root, "upstream: binary change")
+	// The upstream takes it and reverts it: the tip no longer carries it.
+	git(t, root, "checkout", "-b", "upstream-reverted", "feature/work~1")
+	writeFile(t, filepath.Join(root, "bin.dat"), "a\x00b\x01c")
+	commit(t, root, "upstream: binary change")
+	git(t, root, "revert", "--no-edit", "HEAD")
+
+	workspace := &Workspace{Directory: root}
+	carried, err := workspace.CarriesCommitChange(ctx, "upstream", edit)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesCommitChange = false, want the binary change the tip carries")
+	}
+	carried, err = workspace.CarriesCommitChange(ctx, "upstream-reverted", edit)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesCommitChange = true, want the reverted binary change refused")
 	}
 }
 

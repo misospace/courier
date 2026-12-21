@@ -887,22 +887,77 @@ func (w *Workspace) CommitCount(ctx context.Context, from, to string) (int, erro
 	return count, nil
 }
 
-// UpstreamEquivalentCommits returns the OIDs of the commits in head whose
-// patch upstream already carries, according to git's own patch equivalence —
-// the same judgement the replay itself makes when it drops a commit as
-// previously applied.
+// DroppedCommits returns the OIDs of the commits in the original range
+// baseRef..origHead whose patch the rebased history does not carry.
 //
-// The upstream twin of such a commit must not be in head's history: git cherry
-// compares the two sides' symmetric difference, so a twin head already
-// contains is never listed.
+// The judgement is git's own patch equivalence over the replayed commits
+// only: the base's own commits are excluded, because a patch the base
+// carries is not evidence that the replay carried it — the base's copy is
+// the very thing the replay dropped.
 //
-// The equivalence is a match against upstream's whole history, not against the
-// upstream tip's state: a change upstream added and later reverted still reads
-// as carried. A caller that permits a replay to drop one of these commits must
-// separately prove the tip still carries its change (see
-// CarriesCommitChange); a drop the tip no longer proves loses the change.
-func (w *Workspace) UpstreamEquivalentCommits(ctx context.Context, upstreamRef, head string) ([]string, error) {
-	out, err := run(ctx, w.Directory, "cherry", upstreamRef, head)
+// Counts cannot answer this. Git's patch equivalence and the replay disagree
+// about a commit that carries no patch: such a commit reads as equivalent to
+// an equally empty twin upstream while the replay keeps it. The identities
+// are what a caller must check, so this reports the commits themselves.
+func (w *Workspace) DroppedCommits(ctx context.Context, baseRef, origHead, rebasedHead string) ([]string, error) {
+	equivalent, err := w.patchEquivalentCommits(ctx, baseRef, origHead, rebasedHead)
+	if err != nil {
+		return nil, err
+	}
+	originals, err := w.commitsInRange(ctx, baseRef, origHead)
+	if err != nil {
+		return nil, err
+	}
+	var dropped []string
+	for _, oid := range originals {
+		if !equivalent[oid] {
+			dropped = append(dropped, oid)
+		}
+	}
+	return dropped, nil
+}
+
+// patchEquivalentCommits returns the OIDs git's patch equivalence pairs across
+// the original and the rebased history.
+func (w *Workspace) patchEquivalentCommits(ctx context.Context, baseRef, origHead, rebasedHead string) (map[string]bool, error) {
+	out, err := run(ctx, w.Directory, "rev-list", "--left-right", "--cherry-mark", "--no-merges", rebasedHead+"..."+origHead, "--not", baseRef)
+	if err != nil {
+		return nil, err
+	}
+	equivalent := map[string]bool{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		// git rev-list prints one mark and the object ID per commit: "=" for
+		// a commit git's patch equivalence pairs with a commit on the other
+		// side, "<" or ">" for one it does not. Any other shape is an
+		// unreadable answer, never a guess.
+		if len(line) < 2 {
+			return nil, fmt.Errorf("git rev-list --cherry-mark: unexpected output %q", line)
+		}
+		switch line[0] {
+		case '=', '+', '-', '<', '>':
+		default:
+			return nil, fmt.Errorf("git rev-list --cherry-mark: unexpected output %q", line)
+		}
+		oid, ok := canonicalOID(line[1:])
+		if !ok {
+			return nil, fmt.Errorf("git rev-list --cherry-mark: unexpected output %q", line)
+		}
+		if line[0] == '=' {
+			equivalent[oid] = true
+		}
+	}
+	return equivalent, nil
+}
+
+// commitsInRange returns the OIDs of the non-merge commits reachable from to
+// but not from. Merges are left out because the replay flattens them: they
+// are not comparable as patches, and a caller that must account for them
+// names them separately.
+func (w *Workspace) commitsInRange(ctx context.Context, from, to string) ([]string, error) {
+	out, err := run(ctx, w.Directory, "rev-list", "--no-merges", from+".."+to)
 	if err != nil {
 		return nil, err
 	}
@@ -911,19 +966,11 @@ func (w *Workspace) UpstreamEquivalentCommits(ctx context.Context, upstreamRef, 
 		if line == "" {
 			continue
 		}
-		// git cherry prints "<sign> <oid>" per commit: "+" for a commit
-		// upstream does not have, "-" for one whose patch upstream already
-		// carries. Any other shape is an unreadable answer, never a guess.
-		if len(line) < 3 || (line[0] != '+' && line[0] != '-') || line[1] != ' ' {
-			return nil, fmt.Errorf("git cherry: unexpected output %q", line)
-		}
-		oid, ok := canonicalOID(line[2:])
+		oid, ok := canonicalOID(line)
 		if !ok {
-			return nil, fmt.Errorf("git cherry: unexpected output %q", line)
+			return nil, fmt.Errorf("git rev-list: unexpected output %q", line)
 		}
-		if line[0] == '-' {
-			oids = append(oids, oid)
-		}
+		oids = append(oids, oid)
 	}
 	return oids, nil
 }
@@ -954,17 +1001,21 @@ func (w *Workspace) MergeCommits(ctx context.Context, from, to string) ([]string
 
 // CarriesCommitChange reports whether the tree at ref still carries the change
 // commit makes: the commit's own patch reverse-applies cleanly against ref.
-// git's patch equivalence matches a patch against the whole upstream history,
-// not against the tip's state, so a change upstream added and later reverted
-// still reads as carried; a replay drops such a commit as previously applied
-// and the change would be lost from the published branch. This check is what
-// tells that drop from one the tip still proves.
+//
+// A patch the upstream base carries in its history may be absent from the
+// tip's tree — upstream added the change and later reverted it — and a
+// replay drops such a commit as previously applied, so the change would be
+// lost from the published branch. This check is what tells that drop from one
+// the tip still proves.
 //
 // An empty commit carries no change and always reports true: dropping one
 // cannot lose work. A patch that no longer applies against ref reports false;
 // a check that could not run reports the error, never a guess.
 func (w *Workspace) CarriesCommitChange(ctx context.Context, ref, commit string) (bool, error) {
-	patch, err := run(ctx, w.Directory, "show", "--format=", commit)
+	// --binary makes the patch applicable: without it git summarizes a binary
+	// change instead of emitting one, and the check would refuse a change the
+	// tip does carry.
+	patch, err := run(ctx, w.Directory, "show", "--format=", "--binary", commit)
 	if err != nil {
 		return false, err
 	}

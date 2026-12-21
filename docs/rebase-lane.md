@@ -56,16 +56,19 @@ binary takes an explicit branch before workspace preparation:
 4. **Bounded repository checks** run before publication: rebase fully
    completed, tree clean, branch identity unchanged, base contained, no commit
    lost, plus a bounded `go build ./...` when the repository is a Go module. A
-   commit-count fall is accepted only when every dropped commit is explained:
-   the PR's history carries no merge commit (the replay flattens every merge,
-   and a merge's own edit — the resolution made only in the merge — is carried
-   by no replayed commit), the drops are exactly the commits git's patch
-   equivalence marks as patches the upstream base already carries, and the base
-   tip still carries each of those changes (git matches a patch against the
-   whole upstream history, so a change upstream added and later reverted still
-   reads as carried, and dropping it would lose the change). A count fall that
-   is not so explained fails the attempt before the publication. A build
-   failure in a PR-touched path is a semantic verdict; a
+   commit-count fall is accepted only when every dropped commit is explained
+   by identity: the PR's history carries no merge commit (the replay flattens
+   every merge, and a merge's own edit — the resolution made only in the merge
+   — is carried by no replayed commit), the commits the rebased history does
+   not carry are exactly the ones the count says the replay dropped, and the
+   base tip still carries each of their changes (a change upstream added and
+   later reverted reads as carried in upstream's history, and dropping it
+   would lose the change). Counts alone prove nothing about which commits went
+   missing: git's patch equivalence reads an intentionally empty commit as
+   equivalent to an equally empty twin upstream while the replay keeps it, so
+   the identities decide and the count only confirms that they explain the
+   fall. A count fall that is not so explained fails the attempt before the
+   publication. A build failure in a PR-touched path is a semantic verdict; a
    failure only outside them predates the replay and does not block
    publication. A failed build whose output overflowed the capture bounds
    (4 MiB stdout / 1 MiB stderr) stops publication instead: the discarded

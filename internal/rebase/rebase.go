@@ -452,13 +452,12 @@ func isLeaseRefusal(err error) bool {
 // before any check or publication: the rebase fully completed, the tree is
 // clean, the branch identity is unchanged, the base tip is contained, and no
 // replayed commit was lost. A commit-count fall is accepted only when every
-// dropped commit is explained: the PR's history carries no merge commit (the
-// replay flattens every merge, and a merge's own edit is carried by no
-// replayed commit), the drops are exactly the commits git's patch equivalence
-// marks as patches the upstream base already carries, and the base tip still
-// carries each of those changes — git matches a patch against the whole
-// upstream history, so a change upstream added and later reverted still reads
-// as carried, and dropping it would lose the change.
+// dropped commit is explained by identity: the PR's history carries no merge
+// commit (the replay flattens every merge, and a merge's own edit is carried
+// by no replayed commit), the commits the rebased history does not carry are
+// exactly the ones the count says the replay dropped, and the base tip still
+// carries each of their changes — a change upstream added and later reverted
+// reads as carried in upstream's history, and dropping it would lose it.
 func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, origHead string) error {
 	inProgress, err := w.RebaseInProgress(ctx)
 	if err != nil {
@@ -514,27 +513,27 @@ func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, o
 		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d: the PR's history carries %d merge commit(s), and the replay flattens merges, so merge-only edits would be lost",
 			before, after, len(merges))
 	}
-	// The remaining drops must be exactly the commits git's own patch
-	// equivalence marks as already upstream.
-	equivalent, err := w.UpstreamEquivalentCommits(ctx, w.BaseRevisionRef(), origHead)
+	// The commits the rebased history does not carry are the ones the replay
+	// dropped. Their identities are what the count fall must be explained by:
+	// matching totals prove nothing about which commits went missing.
+	dropped, err := w.DroppedCommits(ctx, w.BaseRevisionRef(), origHead, "HEAD")
 	if err != nil {
-		return fmt.Errorf("classify the commits the replay dropped: %w", err)
+		return fmt.Errorf("identify the commits the replay dropped: %w", err)
 	}
-	dropped := before - after
-	if dropped != len(equivalent) {
-		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d: %d commit(s) were dropped, but only %d of them carry a patch the upstream base already has",
-			before, after, dropped, len(equivalent))
+	if len(dropped) != before-after {
+		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d: the rebased history does not carry %d of the PR's commits, so the change is not accounted for",
+			before, after, len(dropped))
 	}
-	// Every explained drop must still be proven by the base tip: an equivalent
-	// commit's patch may match upstream history the tip has since reverted, and
-	// publishing that drop would lose the change.
-	for _, oid := range equivalent {
+	// Every dropped commit must still be proven by the base tip: a patch the
+	// upstream base carries in its history may be absent from the tip's tree,
+	// and publishing that drop would lose the change.
+	for _, oid := range dropped {
 		carried, err := w.CarriesCommitChange(ctx, w.BaseRevisionRef(), oid)
 		if err != nil {
 			return fmt.Errorf("verify the base tip still carries %s: %w", short(oid), err)
 		}
 		if !carried {
-			return fmt.Errorf("the replay dropped %s as a patch the upstream base already has, but the base tip no longer carries its change; publishing would lose it", short(oid))
+			return fmt.Errorf("the replay dropped %s, but the base tip no longer carries its change; publishing would lose it", short(oid))
 		}
 	}
 	return nil
