@@ -31,3 +31,18 @@ func TestValidTerminalResultAcceptsBudgetExhausted(t *testing.T) {
 		t.Fatal("an unknown terminal kind was accepted")
 	}
 }
+
+// TestValidTerminalResultAcceptsEscalated pins the #930 vocabulary:
+// escalated is a trusted terminal kind the broker persists, so a native
+// escalation's pre-exit status write lands instead of being refused.
+func TestValidTerminalResultAcceptsEscalated(t *testing.T) {
+	escalated := &courier.NativeResult{
+		Kind:              courier.NativeResultEscalated,
+		At:                metav1.Now(),
+		CoordinatorPodUID: "pod-uid",
+		Reason:            courier.NativeResultReason(courier.NativeResultEscalated),
+	}
+	if err := validTerminalResult(escalated); err != nil {
+		t.Fatalf("escalated refused: %v", err)
+	}
+}

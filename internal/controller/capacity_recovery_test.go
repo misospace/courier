@@ -26,6 +26,15 @@ type capacitySource struct {
 	settleErr       error
 	prepareCalls    int
 	settleCommitted bool
+	// escalationOutcomeUnsupported models a source peer that does not accept
+	// the escalated lifecycle result (#930 review).
+	escalationOutcomeUnsupported bool
+}
+
+// SupportsEscalatedOutcome implements source.EscalatedOutcomeSupporter for
+// the fixture: default support unless a test models an older peer.
+func (s *capacitySource) SupportsEscalatedOutcome(string) bool {
+	return !s.escalationOutcomeUnsupported
 }
 
 func (s *capacitySource) PrepareCapacityRecovery(_ context.Context, _ source.WorkItem, _ source.CapacityRecoveryAttempt) (source.CapacityRecoveryProof, error) {
@@ -377,8 +386,12 @@ func TestCapacityCooldownExpiresWithoutRenewingOnOldRun(t *testing.T) {
 		if err := r.recordCapacityCooldown(context.Background(), &fresh); err != nil {
 			t.Fatal(err)
 		}
-		if i == 0 && !fresh.Status.Conditions[0].LastTransitionTime.IsZero() {
-			// The first event starts the window; subsequent runs extend it.
+		if i == 0 {
+			marker := apimeta.FindStatusCondition(fresh.Status.Conditions, conditionCapacityCooldownRecorded)
+			if marker == nil || marker.LastTransitionTime.IsZero() {
+				// The first event records a real timestamp, starting the window.
+				t.Fatal("the first capacity event must start the cooldown window with a transition time")
+			}
 		}
 	}
 	var got courierv1alpha1.LaneProfile

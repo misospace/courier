@@ -89,6 +89,132 @@ a CNI that enforces NetworkPolicy; verify your cluster enforces it before
 you rely on the boundary. The render fails when the peer list is missing or
 malformed. A request without the header gets a plain 403 page.
 
+**OIDC mode**. Operators sign in through a standard OIDC provider
+(`--auth-mode=oidc`) — Authentik or any provider that serves OIDC
+discovery. The console runs an authorization-code flow with PKCE, state,
+and nonce, verifies the returned ID token (issuer, audience, signature,
+expiry) with a maintained OIDC library, and exchanges it for the same
+HMAC-signed session cookie token mode mints. There is no fallback: a
+failed OIDC authentication never drops back to token or header sign-in.
+
+OIDC mode requires explicit configuration, and the console refuses to
+start when anything is missing:
+
+- `--oidc-issuer`: the provider's issuer URL. It must use https — the one
+  exception is a loopback host, for local development against a local
+  provider — and the authorization, token, and key endpoints the console
+  discovers from it at startup are held to the same rule, because the
+  client secret travels to the token endpoint and the signing keys come
+  from the key endpoint. A discovery failure stops startup.
+- `--oidc-client-id` and `--oidc-client-secret-file`: the client
+  registered at the provider. The secret is read from a mounted file
+  only and is never logged or rendered.
+- `--oidc-callback-url`: this deployment's external callback URL,
+  registered at the provider. Its path must be exactly
+  `/auth/oidc/callback` — the console's fixed callback route. It must use
+  https (loopback is the one exception): the provider redirects the browser
+  here with the authorization code, and under Secure cookies the browser
+  only sends the transaction cookie back over https — a plaintext callback
+  could never complete the sign-in. The flow accepts no browser-controlled
+  redirect target.
+- An authorization source: `--oidc-allowed-subjects` (a subject
+  allowlist), or `--oidc-group-claim` with `--oidc-allowed-groups`.
+  Being authenticated does not by itself grant access: every configured
+  source must pass — with both an allowlist and a group claim
+  configured, the identity must be in the subject allowlist and its
+  group claim must intersect the allowed groups. An identity failing
+  any configured source gets the forbidden page, never a session. Each
+  flag value is a comma-separated list, so an entry cannot be blank or
+  contain a comma; the chart refuses such entries at render time.
+  Group-claim authorization usually needs the provider's groups scope —
+  Authentik's `groups` — added through `--oidc-scopes`.
+
+The flow bounds its own state: pending authorizations are single-use and
+expire after ten minutes, so a replayed or stale state is refused, and
+the pending table is bounded. Each pending authorization is bound to the
+browser that started it with a short-lived transaction cookie, checked
+before the state is consumed, so a callback URL presented from another
+browser cannot complete the sign-in; a provider denial from the bound
+browser consumes its entry instead of holding a slot until the TTL
+expires. The table also bounds how many pending authorizations one client
+holds: a start beyond the bound evicts that client's oldest entry instead
+of being refused, and a full table evicts its globally oldest entry, so
+abandoned or adversarial sign-ins churn in-flight state instead of
+locking everyone out until the TTL expires. The client key is the TCP peer
+unless the deployment's proxies are named with `--trusted-proxy` (the
+chart's `operatorConsole.auth.trustedProxy`): behind an unnamed proxy the
+bound applies to the shared peer key, so name the proxy networks for
+precise per-client fairness. The console warns at startup when the key
+degenerates to the peer. Discovery, key fetches, and the code exchange
+each run under a bounded timeout, and provider redirect targets are held
+to the same https rule as the endpoints and pinned to the origin of the
+endpoint they contacted. Sessions reuse the existing
+boundary: signed
+session cookie (`HttpOnly`, `SameSite=Lax`, `Secure` per
+`--cookie-secure`), CSRF-verified sign-out, and the same twelve-hour
+session lifetime; a console restart signs everyone out. The mutating
+contribution form stays unavailable in OIDC mode — an OIDC console is
+read-only — and the chart fails a render that pairs the contribution
+credential with OIDC mode.
+
+The Helm chart validates the same configuration at render time: an
+incomplete OIDC set, a malformed issuer or callback URL (including a
+non-numeric port), a plaintext issuer or callback, a scope set without
+`openid`, a blank or comma-containing allowlist or scope entry in values,
+a blank entry in a raw list argument, or a missing authorization source
+fails the render instead of crash-looping the console. The chart mounts
+the session key and the client secret into the console container only,
+and renders no ingress NetworkPolicy: OIDC authenticates over the wire,
+not the network position.
+
+### OIDC provider setup (Authentik)
+
+1. Create an Application/Provider in Authentik for the console with
+   redirect URI `https://<console-host>/auth/oidc/callback` (the
+   `--oidc-callback-url` value) and note the client ID and secret. When
+   you authorize by group claim, make sure the application issues the
+   `groups` claim (add the `groups` scope to `--oidc-scopes`).
+2. Provision two Secrets in the release namespace: the session-signing
+   key and the OIDC client secret (entry name defaults to
+   `client-secret`).
+3. Point the chart at them and enable OIDC mode. The issuer is the
+   application's slug URL, for example
+   `https://<authentik-host>/application/o/<slug>/`:
+
+```sh
+kubectl create secret generic courier-console-session \
+  --from-literal=key="$(head -c 32 /dev/urandom | base64)" \
+  --namespace courier-console-ns
+kubectl create secret generic courier-console-oidc \
+  --from-literal=client-secret="<authentik-client-secret>" \
+  --namespace courier-console-ns
+
+helm upgrade --install courier charts/courier \
+  --namespace courier-console-ns \
+  --set operatorConsole.enabled=true \
+  --set operatorConsole.auth.mode=oidc \
+  --set operatorConsole.auth.sessionKeySecret=courier-console-session \
+  --set operatorConsole.auth.oidc.issuer="https://authentik.example.com/application/o/courier/" \
+  --set operatorConsole.auth.oidc.clientID="<client-id>" \
+  --set operatorConsole.auth.oidc.clientSecret=courier-console-oidc \
+  --set operatorConsole.auth.oidc.callbackURL="https://console.example.com/auth/oidc/callback" \
+  --set-json 'operatorConsole.auth.oidc.allowedSubjects=["<operator-subject>"]'
+```
+
+**Upgrading from token or header mode.** Switching
+`operatorConsole.auth.mode` to `oidc` (or back) is a values change plus
+an upgrade: the chart's guards validate the new mode's configuration
+before it renders, and sessions are in-memory, so a mode switch signs
+everyone out. Rotating the session key or the client secret is an
+independent Secret update plus a console restart, and also signs everyone
+out. Keep `--oidc-callback-url` stable across upgrades: the provider's
+registered redirect URI must match what the console sends.
+
+**Deployment follow-up (#1059).** After a compatible published chart,
+migrate the home-ops console to Authentik through its existing
+Terraform-managed provider/application and Secret conventions. This
+implementation does not complete that step by itself.
+
 CSRF groundwork is in place: each session's CSRF token is derived as
 `HMAC(sessionKey, sessionID + ":csrf")`, embedded in rendered forms, and
 verified on state-changing POSTs. Logout, the contribution form, and the guarded
@@ -191,7 +317,11 @@ Enable the manager's `contributeAPI.enabled` with its `keySecret`, then set
 `operatorConsole.contribute.url` and `tokenSecret` together. The chart render
 fails if only one is set; a raw `--contribute-url` or `--contribute-token-file`
 arg in `controllers.console.containers.console.args` counts toward that pair,
-and a raw token-file path is the operator's own mount to provide. The form is
+and a raw `--contribute-token-file` arg must name the canonical mount path
+`/etc/courier/console/contribute-token`, the only path the chart mounts the
+contribution token Secret at — the render fails otherwise, and a raw
+token-file arg also needs `operatorConsole.contribute.tokenSecret`, the Secret
+the chart mounts that path from. The form is
 off by default.
 
 ```sh
@@ -216,7 +346,7 @@ The console is disabled by default. Enabling it renders a second controller
 Deployment and a ClusterIP-only Service named `courier-console` (port 80 →
 the console port). No Ingress is rendered. In header mode the chart also
 renders the `courier-console-header-ingress` NetworkPolicy described above;
-token mode renders no policy. Exposing the console is a deployment concern,
+token and oidc modes render no policy. Exposing the console is a deployment concern,
 and the default posture is ClusterIP-only with no public ingress.
 
 ```sh
@@ -339,6 +469,12 @@ The token Secret is optional. With no token, or with no `--backend-url`, the
 Overview and Run pages say their data is not configured, and the console sends
 no unauthenticated projection request. The token reaches the console only as a
 file path read from a mounted Secret, and it never travels to the browser.
+
+A raw `--readapi-token-file` arg in `controllers.console.containers.console.args`
+must name the same path, `/etc/courier/console/readapi-token`, and needs
+`operatorConsole.readAPITokenSecret` set: the chart mounts the token Secret at
+that one path, so any other path fails the render instead of starting a console
+that cannot read its token.
 
 Rotate the read API token by replacing the Secret and rolling the console pod.
 The console reads the token once at startup and mounts it with `subPath`, which
@@ -486,8 +622,9 @@ Each control is guarded:
   you confirm.
 - Authorized and CSRF-checked. Only a signed-in operator can reach a control.
   Each request carries the session CSRF token, and the console checks it before
-  any call. The controls work only in token mode, because header mode has no
-  session CSRF token.
+  any call. The controls work only in token mode: the chart fails the render
+  when the actions pair is set with header or oidc mode, and a manually
+  deployed console in either mode renders the controls off.
 - The target comes from the server. The console reads the run detail again and
   takes the namespace from that read. It never takes a namespace from the form,
   so a crafted request cannot aim at another namespace.
@@ -541,7 +678,8 @@ together. Half a pair fails the render. A raw `--actions-url` or
 `--actions-token-file` arg counts toward the pair, and the token file reaches the
 console only from a mounted Secret. The chart fails the render when the actions
 URL points at a manager that does not serve the operator action API, and when
-header mode sets the pair. A header-mode console renders the controls off.
+header or oidc mode sets the pair. Header-mode and oidc-mode consoles render the
+controls off.
 
 The console runs no client-side JavaScript, so the confirmation is a page and the
 confirm is a plain POST form. The `Content-Security-Policy` `form-action 'self'`

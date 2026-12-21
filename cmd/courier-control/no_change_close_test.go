@@ -56,7 +56,7 @@ func TestPersistTerminalResultStampsTheCloseProposal(t *testing.T) {
 		Outcome: executor.OutcomeNoChangeNeeded,
 		Kind:    courierv1alpha1.NativeResultNoChange,
 		Reason:  `{"outcome":"no_change_needed","evidence":"already done"}`,
-	})
+	}, "")
 	transport := &recordingTransport{}
 	proposal := noChangeProposalFor(courierv1alpha1.ModeResolveIssue, executor.HarnessResult{
 		Kind:     courierv1alpha1.NativeResultNoChange,

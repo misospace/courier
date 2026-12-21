@@ -210,8 +210,8 @@ func TestMiniMaxAuthorizationHeaderAndRotation(t *testing.T) {
 		t.Fatalf("Authorization headers = %v, want %v", gotAuth, want)
 	}
 	for _, accept := range gotAccept {
-		if accept != miniMaxRequestContentType {
-			t.Fatalf("Accept = %q, want %q", accept, miniMaxRequestContentType)
+		if accept != "application/json" {
+			t.Fatalf("Accept = %q, want application/json", accept)
 		}
 	}
 }

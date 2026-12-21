@@ -3,9 +3,7 @@ package extcap
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -108,50 +106,17 @@ type promVectorSample struct {
 func (p *prometheusProvider) Remaining(ctx context.Context) (float64, error) {
 	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + promQueryPath
 	endpoint += "?" + url.Values{"query": []string{p.cfg.Query}}.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return 0, fmt.Errorf("prometheus: build request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
+	bearer := ""
 	if p.cfg.CredentialSecretName != "" {
 		token, err := p.lookup(ctx, p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey)
 		if err != nil {
 			return 0, fmt.Errorf("prometheus: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		// Fixed-text refusal or the bare transport cause: url.Error and the
-		// redirect wrapper quote a URL, and an admin-set baseURL or a poisoned
-		// Location could carry the bearer.
-		if errors.Is(err, errRedirectRefused) {
-			return 0, errRedirectRefused
-		}
-		var targetErr *url.Error
-		if errors.As(err, &targetErr) {
-			return 0, fmt.Errorf("prometheus: request failed: %w", targetErr.Err)
-		}
-		return 0, fmt.Errorf("prometheus: request failed: %w", err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPrometheusResponseBytes))
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("prometheus: unexpected HTTP status %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPrometheusResponseBytes+1))
-	if err != nil {
-		return 0, fmt.Errorf("prometheus: read response: %w", err)
-	}
-	if len(body) > maxPrometheusResponseBytes {
-		return 0, fmt.Errorf("prometheus: response exceeds %d bytes", maxPrometheusResponseBytes)
+		bearer = "Bearer " + token
 	}
 	var document promResponse
-	if err := json.Unmarshal(body, &document); err != nil {
-		return 0, fmt.Errorf("prometheus: decode response: %w", err)
+	if err := fetchQuotaDocument(ctx, p.client, endpoint, "prometheus", bearer, maxPrometheusResponseBytes, &document); err != nil {
+		return 0, err
 	}
 	if document.Status != "success" {
 		return 0, fmt.Errorf("prometheus: query returned status %q", document.Status)

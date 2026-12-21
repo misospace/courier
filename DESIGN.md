@@ -231,7 +231,9 @@ A coordinator run ends after one of:
 - **needs-human** → a declared decision or external prerequisite for doing the
   work, or an operator condition such as a crashloop, requires a human.
   Coordinator-declared blocks include a redacted issue/PR comment and a blocked
-  source report.
+  source report. The blocked report is reserved for an actual unresolved
+  decision. An ending that produced no decision at all is operational. It
+  settles as the failed result instead (see **Terminal runtime diagnostics**).
 
 Capacity-exhaustion recovery is an authoritative source boundary: after uncached topology observation and cooldown, an adapter must explicitly prepare a source-owned receipt proving the current claim/generation and that trusted workspace/remote state holds every partial write. The operator then submits that receipt to an atomic, idempotent source settlement. Missing capability or incomplete proof keeps ownership held; run identity, evidence absence, and model declarations are not proof. No production adapter currently implements this verifier, so production recovery remains safely unsupported.
 
@@ -486,22 +488,68 @@ on the run branch; the declaration never substitutes for that check (#169):
      and inline-comment listings, the pull request head still current at decision time: a resolved
      reading — a review approval the forge attributes to a repository relationship (a non-bot
      account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER
-     association) submitted against the observed head, no reviewer
+     association), or an approval from a reviewer the deployment's opt-in trusted reviewer policy
+     (`--trusted-reviewer`, repeatable `owner/repo=login`) lists for exactly that repository (#1117) —
+     submitted against the observed head, no reviewer
      holding a changes-requested decision, and no review or comment more recent than that
      approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
      result with the bounded evidence, which the source settles through its already-addressed path
-      without a push claim. A pending already-addressed report is never republished against stored
+      without a push claim. The trusted reviewer policy is deployment configuration: it names
+      verified forge login identities per repository, never infers trust from review text, accepts
+      no unlisted bot, and never accepts self-approval on approvals the forge does not attribute
+      to a repository relationship: on the trusted path, a trusted reviewer that is the pull
+      request's forge-reported author does not settle, and an author the forge does not report
+      cannot be ruled out and also fails closed. The guard is author-scoped: it compares the
+      trusted reviewer only against the pull request's forge-reported author, never against the
+      deployment's own reviewer identity, so a deployment that lists its own reviewer identity in
+      the policy would still let it settle a human-authored pull request — operator
+      misconfiguration, not a policy guarantee. An approval the forge attributes to a repository
+      relationship keeps the unchanged human path, which settles even when the reviewer is the
+      author. Trust is additive: it only adds identities that
+      may stand in for review authority, under the same head-correlation and newer-feedback fences,
+      it never retires another reviewer's changes request, resolves a thread, or authorizes a merge,
+      and repositories the policy does not name keep the human-only default. A pending already-addressed report is never republished against stored
       evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
       that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
       pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
       state, or CI no longer verified green on the settled head parks; a transiently pending check set
       or a failed observation keeps the report pending under the ordinary report-retry cadence. A
       changes-requested decision is never retired by a different commit, and
-      an approval pinned to another commit is not proof for the observed head. Every non-settling
+      an approval pinned to another commit is not proof for the observed head.
+      One reading is not parked directly: the #1118 shape — comment-only reviewer
+      questions (a COMMENTED review on the observed head) that the pull request's
+      forge-reported author then followed with a comment created after the review,
+      without a push — takes the run's one bounded reviewer follow-up first; an edit
+      to an older comment is not a later answer, and Courier's own notice comments
+      carry a first-line marker that keeps them from counting as author answers. The
+      follow-up is a
+      single notice posted through the configured forge comment capability under the
+      explicitly configured comment identity (#727), rendered only from trusted
+      fields and worded to the shape the reading established, never claiming the
+      questions were answered; it hands the round back for one re-review. The
+      durable wait record is written before the post, so a failed patch or a
+      controller restart never posts a second notice, and a post lost after the
+      record ends in the bound's park, not a replay. The run holds its verification
+      wait, re-reading the forge review state as fresh evidence on every wake under
+      the same settlement gate: a resolved reading settles the already-addressed
+      outcome, a definite non-resolution or an unreadable reading parks, and once
+      the wall-clock bound passes without an answer the run parks for an operator —
+      the bound is evaluated on every wake, including wakes whose check set is
+      pending or flapping. The follow-up is one generation — no retry loop, no
+      second notice — and every failure of the route fails closed to the ordinary
+      park: no configured comment identity (no follow-up channel), a refused post,
+      an unanswered round, an unreported pull request author, a self-round, a
+      comment-only review the forge reports against a commit other than the observed
+      head, or a listing the forge does not time. The human head-approval settlement
+      gate is
+      unchanged: the follow-up never settles without an approval and never retires
+      a changes request. Every other non-settling
       outcome parks for an operator via **NeedsHuman** so an unchanged run never silently replays:
       a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
-      comment-only, decisionless, bot-only approval, an approval on a stale commit, an approval the
-      forge does not attribute to a repository relationship, or feedback
+      comment-only, decisionless, bot-only approval outside the trust policy, an approval on a stale commit, an approval the
+      forge does not attribute to a repository relationship, an approval from a reviewer the repository's trust policy does not
+      list, an approval on the trusted path by a reviewer that is the pull request's own author, an approval on the trusted path
+      whose independence cannot be verified because the forge reported no author, or feedback
       newer than the last head approval — and a read that could not be
       taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
       source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
@@ -530,15 +578,79 @@ on the run branch; the declaration never substitutes for that check (#169):
   queue mark — both recoverable, neither a `BLOCKED` human park. A CI
   failure discovered after publication is not this outcome: it follows the
   operator's verification and source failure policy.
+- **`escalated`** — a design decision the coordinator cannot settle within its
+  brief (#930). The run hands the question to its lane's escalation target
+  with a bounded brief: the decision needed, the alternatives it weighed, the
+  evidence it observed, and the work it already completed. The brief is model
+  text: every field passes through the run's trusted redactor before it
+  travels in the terminal handoff, persists on `status.escalation`, or is
+  reported to the source, and the target is operator configuration, never
+  model text. A record is believed only when its target is the granted one —
+  the target the lane fixed into the observed coordinator pod's environment
+  at launch, so a later lane edit applies only to runs launched after it and
+  never turns an active run's granted escalation into a human park. A handoff
+  or pre-exit record naming any other target is dropped whole, never
+  persisted, and never forwarded to the source. The lane's
+  configuration grants the escalation, so a lane that names no escalation
+  target never offers the outcome, and an escalated declaration on such a lane
+  parks exactly as a `needs_decision` declaration parks. The executor exits
+  `2` to **NeedsHuman** with its own terminal category `escalated`, and the
+  source receives its own `escalated` lifecycle result with the brief and the
+  target. The Dispatch adapter declares the `escalation-outcome` capability on
+  every next-task poll and sends the escalated outcome only when the intake
+  acknowledgment grants it: a peer that predates the capability receives the
+  prior human-decision blocked report and queue mark, never an outcome it
+  cannot parse. The source item stays live (`in-progress`) instead of being parked
+  for a human, because the addressee is the escalation target and not a
+  person. The operator records the escalation on `status.escalation`, fenced to
+  the coordinator pod that declared it. The record rides the same fenced
+  pre-exit write as the terminal result, so a lost handoff cannot lose it.
+  The broker accepts the record only beside an escalated terminal result and
+  only when its target is the launch-time grant in the authenticated pod's
+  environment, so an ungranted or standalone record is refused before it can
+  be persisted to status.
+  The operator's stamped record is the one that persists — the settlement
+  writes it whole, replacing a fuller pre-exit record — and the settlement
+  write is fenced to the run incarnation the operator observed, so a run
+  replaced under the same name is never terminalized by the old pod's exit.
+  An escalation is a lane transfer: it
+  is not a failure, it is not a human decision, and it consumes no
+  failed-attempt budget on either side of the boundary.
 
 Outcome comments are human-attention requests the executor can authoritatively
-stand behind: `needs_decision` and `blocked_external` preserve the full declared
-question or missing explanation after redaction; they are not shortened to the
-termination reason. The executor never publishes a comment for a success claim
-(`no_change_needed`) — the controller owns that settlement: against the world
-for fix-pr, through the source's evidence-gated close policy or a human hold
-for resolve-issue, with any work-item announcement written by the controller
-(#474, #720). Comment
+stand behind: `needs_decision`, `blocked_external`, and `escalated` preserve
+the full declared question, missing explanation, or escalation brief after
+redaction; they are not shortened to the termination reason. Each is posted
+through the configured forge capability seam — `comment` for a pull request,
+`comment-work-item` for an issue — never a forge-specific client call. Before
+writing, a decision or blocker notice reconciles against authoritative existing
+comments by a deterministic identity scoped to run, pod incarnation, outcome,
+and target, so a notice that already landed is never duplicated and a stale or
+cancelled run delivers nothing. That reconciliation read is authoritative only
+when it can prove absence: an exhaustive listing, in which the identity marker
+appears at its defined boundary — the exact first line of the body, where the
+producer writes it — under a publisher the forge attributes to the login this
+run's own credential resolves to. The seam offers that publisher identity
+optionally, tied to the credential that actually posts: a credential that
+cannot vouch for itself does not implement it, and a match it cannot vouch for
+stays unverifiable. A read that fails, stops at the bounded listing's page cap,
+or matches a quoted, unattributed, or differently-published marker never proves
+absence, so the notice is withheld as `unknown` instead of submitting a write
+that could duplicate the delivery it cannot rule out; a forge that offers no
+comment listing cannot reconcile at all, and the write is withheld
+`not_attempted` rather than made blind. A lost or transiently-failed write is
+likewise `unknown`, never proof of failure, and never triggers a blind retry
+(#942). Delivery is recorded on the terminal diagnostic as a bounded receipt —
+`not_attempted`, `posted`, `failed`, or `unknown` with the observed comment id
+— kept apart from the work outcome: a delivered notice never makes work
+succeed, and a missing or unknown notice never reclassifies a correct NeedsHuman
+ending. The receipt holds only that state and its identifiers, so it can never
+leak a token or unbounded model text. An escalated comment posts through the
+same seam best-effort, without the decision-notice reconciliation or receipt.
+The executor never publishes a comment for a success claim (`no_change_needed`)
+— the controller owns that settlement: against the world for fix-pr, through
+the source's evidence-gated close policy or a human hold for resolve-issue,
+with any work-item announcement written by the controller (#474, #720). Comment
 posting is best-effort: failures are logged as `outcome.comment` and do not change
 the run ending. The separate termination reason is bounded and redacted before it
 is published. An undeclared ending is not interpreted as a coordinator's human
@@ -608,7 +720,10 @@ The durable reason is code-owned per kind (`NativeResultReason`), never
 model-authored prose: the coordinator's declared evidence, question, or
 missing-dependency text keeps its established surfaces — the
 `COURIER_TERMINATION` handoff and the source report — and never lands on
-CoderRun status. When the status write fails, the pod's termination handoff
+CoderRun status. The redacted escalation brief is the one documented
+exception: an `escalated` result carries the run's bounded record in the
+same fenced write, so a lost termination handoff cannot lose the record
+(#930). When the status write fails, the pod's termination handoff
 carries the kind as `result_kind`, the operator's fallback channel; a run
 with neither keeps the legacy exit-code classification, so the absence of a
 persisted result never grants trust.
@@ -936,6 +1051,32 @@ no credential; when a credential Secret is set the request sends
 `Authorization: Bearer <token>` and the `baseURL` must be https or loopback, so
 the #981 rule that a subscription bearer never crosses in cleartext is
 preserved while the common in-cluster case works.
+
+A third builtin provider, `zai`, observes the remaining allowance of a Z.ai
+Coding Plan subscription (#983). The check names a capacity identity and a
+Secret key that holds a Coding Plan API key, and it takes no model name
+because the coding-plan prompt pool is shared across models. The adapter reads
+the quota endpoint at `/api/monitor/usage/quota/limit` and gates on the lower
+of two prompt windows: the 5-hour window and the weekly window. Z.ai reports
+the percent already used, so the remaining percent is `100` minus that value.
+Both windows must be present, and the lower remaining percent wins, so a fresh
+5-hour window never hides a depleted weekly window. The monthly tool-call pool
+meters tool calls rather than model capacity, so it never gates admission. The
+key reaches the endpoint verbatim in the `authorization` header. The endpoint
+refuses a `Bearer` prefix, so the adapter sends none.
+
+The Z.ai quota endpoint is not part of the public Z.ai OpenAPI. Its contract
+comes from the Z.ai client source `zai-org/ZCode`, and it carries no public
+service guarantee, so a shape change fails closed. The endpoint names the
+prompt pool `TOKENS_LIMIT` on older plans and `CREDIT_LIMIT` on V3 plans and
+the team backend, and the two types carry identical window semantics, so the
+adapter reads either and an unknown type fails closed. Z.ai documents the
+plan tiers as Lite, Pro, and Max. It also documents the reset rules: the
+5-hour credits are dynamically refreshed and reset 5 hours after consumption,
+and the weekly credits reset every 7 days from the order. The adapter reads
+the window that the endpoint reports and never computes a reset boundary
+itself. The global origin is `https://api.z.ai`, and a China-region account
+reaches its own host through the `baseURL` override.
 
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or
@@ -1883,7 +2024,8 @@ never invents a cause. A concrete executor category wins; otherwise
 causal Kubernetes/container failure evidence (`OOMKilled`,
 `ContainerStatusUnknown`, authoritative eviction, scheduling, or node-loss
 reasons; a `PodFailed` with no recorded terminated state and no valid handoff;
-or a missing pod); otherwise a declared `needs_decision`/`blocked_external`;
+or a missing pod); otherwise a declared
+`needs_decision`/`blocked_external`/`escalated`;
 otherwise a non-zero exit with no valid handoff is `executor-crash`; otherwise
 `unknown`. Display allowlists for kubelet/pod reasons are broader than this
 evidence predicate: `Error` and `Completed` are safe to retain for inspection,
@@ -1891,7 +2033,7 @@ but do not alone establish infrastructure failure; pod reason `Shutdown` is
 display-only as well. Missing or
 ambiguous evidence is `unknown`. Categories: `executor-crash`,
 `model-transport-error`, `continuation-exhaustion`, `verifier-rejection`,
-`kubernetes-failure`, `needs-decision`, `blocked-external`,
+`kubernetes-failure`, `needs-decision`, `blocked-external`, `escalated`,
 `capacity-exhaustion`, `provider-unavailable`, `forge-unavailable`, `unknown`.
 
 Several endings share the recoverable capacity channel, and each names the
@@ -1990,6 +2132,27 @@ the pod is present; the pod-loss/restart ceiling captures
 later reconcile never clears an already-captured diagnostic, and capture
 never changes a phase, exit, retry, or source report. Operator workflow is
 in [docs/terminal-diagnostics.md](./docs/terminal-diagnostics.md).
+
+**Settlement.** The diagnostic also decides the disposition that the source
+receives. An operational failure ends the run as **Failed** and settles as the
+source-neutral `failed` result. Examples are an executor crash, a model
+transport error, a no-progress exhaustion, and an infrastructure or workload
+failure. The source state stays `in-progress`. The work item is not parked for
+a human. The source's own attempt policy applies to it. A retained run still
+holds its work identity against a re-offer of the same identity, so a fresh
+attempt needs a fresh identity, a newer queue generation, or the end of the
+retention window.
+
+A genuine human decision keeps the `blocked` result, the `needs-human` state,
+and Dispatch's `BLOCKED` queue mark. Examples are a `needs_decision`
+declaration and an operator park such as the crashloop ceiling.
+
+The failed report carries the diagnostic's category and its bounded, redacted
+reason. The source can tell the two dispositions apart without parsing prose.
+The executor's freeform text is never an input. The Dispatch task report has
+no dedicated diagnostic field, so the category rides in the report's existing
+`error` text. No new wire outcome or field is invented for it. An older
+Dispatch accepts the same report unchanged.
 
 ### Model-provider availability and allowance exhaustion
 
@@ -2700,47 +2863,14 @@ design records the #286 exclusion-overflow outage as the
 motivating case while leaving the overflow *strategy* to #286 and retention to
 #287; #290 owns the source-health semantics and #292 the views this layer feeds.
 
-**Opt-in LiteLLM operator discovery (#958).**
-With `--litellm-operator-namespace` set (repeatable), the manager runs
-in-process passes over the listed namespaces, listing the LiteLLM operator's
-`LiteLLMProxy` and `LiteLLMModel` resources through a dynamic unstructured
-client: no operator types are vendored, and the reads use their own client so
-the cached-client informer boundary is untouched. Each List is paged under a
-hard item cap. Each pass classifies bounded findings — CRDs absent, Forbidden,
-ambiguous bindings, pins confirmed dangling, pins to unobservable targets,
-proxies not `Ready`, Ready proxies no discovered model can bind to, empty
-inventory — and reports them as the `litellm` connector's `discovery`
-capability state and availability in the connector diagnostics vocabulary:
-absent CRDs are unsupported; a pass that could not be completed at all — a
-transport failure, a read truncated at the item cap, or every listed namespace
-refused — is unreachable; a subset of namespaces refused, or any other
-configuration finding (ambiguous binding, dangling pin, proxy not `Ready`, empty
-inventory), is degraded, matching the connector vocabulary where `degraded`
-means reachable-but-failing-a-subset and `unreachable` means not reachable at
-all; otherwise available. Diagnostics are honest
-about their scope: only the listed namespaces and selector are observed, so a
-pin into an unobserved or selector-filtered target is an informational
-out-of-scope finding, `Dangling` fires only where the target namespace's proxy
-inventory was complete, and `Unserved` only where every listed namespace's
-model inventory was read and the proxy's own `status.observedModels` reports
-no folded model, since an unreadable or unlisted namespace could hold a
-serving pin that upstream's count already vouches for.
-Readiness means reconciled-CR evidence, not gateway inference health: a
-`Ready=True` condition stamped with an older `observedGeneration` counts as not
-ready, as the current spec is unreconciled.
-The aggregate state reaches the connector's metric half while the counts and
-capped name samples ride the redacted, debug-gated log half of the same
-diagnostic; nothing beyond them is retained, and no finding is a silent
-fallback. Unset flags build and list nothing: the chart renders neither
-flags nor RBAC, so the default deployment is identical to one without the
-feature. The chart's `litellm` values block renders the flags plus a namespaced
-read-only Role/RoleBinding pair per operator namespace for the operator
-ServiceAccount — never cluster-scoped rules — so a namespace passed directly
-to the manager flags instead of `litellm.operatorNamespaces` needs
-operator-managed RBAC. That grant reads `LiteLLMModel` specs, whose params may
-carry provider keys, so namespace selection should account for that read
-surface. Virtual-key lifecycle, secret binding, and per-run credential minting
-are out of scope; discovery is read-only observation.
+**Model-gateway integration is deployment-supplied.** Courier reaches a model
+gateway only through the deployment's own endpoint and key configuration — the
+chart's `secure.modelGateway` values (URL, key Secret, optional egress pin) or
+the manager's `--model-gateway-url`/`--model-gateway-key-secret` flags — and
+the operator copies the key per run into trusted control only. Courier does not
+discover or manage LiteLLM operator custom resources: an installation that
+previously set the LiteLLM discovery flags or chart values returns to this
+configuration by removing them, and the default deployment never rendered them.
 
 **Portable views and alerts (#292).**
 [docs/observability-dashboards-and-alerts.md](./docs/observability-dashboards-and-alerts.md)
@@ -2868,6 +2998,15 @@ status:
     attempt: <n>
     failedChecks: [<check name>, ...]
     logs: <bounded check output>
+  escalation:                     # durable record of a lane transfer (#930)
+    target: <escalation target>   # the identity the design question was routed to
+    brief:
+      decisionNeeded: <...>
+      alternativesConsidered: [<...>, ...]
+      evidence: <...>
+      workCompleted: <...>
+    coordinatorPodUID: <uid>      # the incarnation that declared the escalation
+    at: <ts>                      # when the operator recorded it
   retryRequest:                   # operator-owned explicit-retry record (see "Operator-initiated explicit retry")
     id: <opaque request ID>
     requestedAt: <ts>
@@ -2934,6 +3073,8 @@ spec:
     mechanicalChecks: [build, test]  # exact check names, matched case-sensitively
     maxAttempts: 2                  # repair budget per run (0..5; 0 leaves the loop off)
     observationWindowSeconds: 1800  # how long a run may wait on CI (60..21600)
+  escalation:                      # optional escalation policy (#930)
+    target: <escalation target>    # opaque identity the source resolves; absent grants no escalation
 ```
 
 `runtimeImage` is an optional execution-environment selector. It is an image
@@ -3177,6 +3318,15 @@ as it does without one. The deployment-managed lane config mirrors the same
 field under the same bounds, so a bootstrap-managed lane can declare it
 without drifting from the schema.
 
+`escalation` is the lane's escalation policy: the target a run may hand an
+unresolved design question to. The target is an opaque identity the source
+resolves, so Courier never infers a lane, an agent, or a repository from it.
+An absent policy grants no escalation: a run on that lane never offers the
+`escalated` outcome, and an escalated declaration there parks exactly as it
+parks a `needs_decision` one. The deployment-managed lane config mirrors the
+same field under the same bounds, so a bootstrap-managed lane can declare it
+without drifting from the schema.
+
 Roles name whatever models the operator has configured — cloud (`anthropic/...`,
 `openai/...`, `litellm-anthropic/MiniMax-M3`), local (`litellm/qwen3.8-27b`), or
 a mix. A cloud lane's `framing` reads more like "capacity is elastic, fan out
@@ -3367,10 +3517,12 @@ via a Link header (rel="source"). Official release manager and console binaries
 embed the revision-specific source archive URL; custom builds configure
 COURIER_SOURCE_URL. The endpoint exposes no operator state or credentials.
 See [licensing](docs/licensing.md). The console is
-deliberately independent of the manager and of the Kubernetes API: its only
-non-standard-library production import outside the console package is the
-standard-library-only `internal/sourceoffer` helper. It never talks to a
-cluster and reaches the operator
+deliberately independent of the manager and of the Kubernetes API: beyond the
+standard library, its production imports are the stdlib-only
+`internal/sourceoffer` helper and — for the OIDC authentication mode alone —
+`github.com/coreos/go-oidc/v3` with `golang.org/x/oauth2`, because provider
+discovery and ID-token verification are delegated to a maintained library
+rather than hand-rolled. It never talks to a cluster and reaches the operator
 read API over fixed GET paths plus one composed run-detail path. The run explorer reads the
 read API's paginated run projection (`/v1/runs`, issue #825) and renders it
 server-side, with no client-side JavaScript, so filters and pagination are GET
@@ -3481,8 +3633,8 @@ API token) over two constant paths composed only from a validated run name:
 `/v1/runs/{name}/retry` and `/v1/runs/{name}/soft-stop`. The console reimplements
 no retry or stop lifecycle: the operator action API stays the sole authority on
 eligibility, idempotency, source fencing, and supersession, and returns the
-controller-owned record. The controls are offered only in token mode, where a
-session CSRF token exists, and every submit verifies it. Each control is a
+controller-owned record. The controls are offered only in token mode, and
+every submit verifies the session CSRF token. Each control is a
 two-step flow: a GET confirmation page re-reads the run and shows its namespace,
 phase, and identity, and only then presents a POST that records the request. The
 namespace reaches the action API only from a fresh server-side read of the run,
@@ -3573,8 +3725,51 @@ raw `controllers.console` args, so an operator-supplied `--auth-mode=header`
 override can never drive the binary past the guards or the policy.
 Enforcement presumes a CNI that enforces NetworkPolicy, which the docs
 state; a hostNetwork proxy cannot be a peer and needs a companion ipBlock
-policy. Token mode renders no policy: it authenticates a token over the
-wire, not network position.
+policy. Token and oidc modes render no policy: they authenticate over the
+wire, not network position. OIDC mode (#1059) runs the authorization-code
+flow with PKCE, state, and nonce against a standard provider
+(`--auth-mode=oidc`, Authentik-compatible): discovery and ID-token
+verification — issuer, audience, signature, expiry — go through go-oidc,
+the nonce is checked against the pending authorization, and the verified
+subject becomes the session identity. Authentication alone is never
+authorization: an explicit subject allowlist or a group claim with allowed
+groups must be configured, and every configured source must pass — an
+identity failing any of them gets the forbidden page, never a session. The flow reuses the signed
+session-cookie boundary, CSRF-verified sign-out, and the 12-hour session
+lifetime; pending authorizations are bounded, single-use, and expire in ten
+minutes, so replayed and stale states are refused, a validated provider
+denial consumes its entry instead of holding a slot, discovery, key fetches,
+and the code exchange run under bounded timeouts, and no failure falls back
+to token or header sign-in. The issuer, every endpoint discovered from it,
+and the callback URL must use https — the one exception is loopback, whose
+traffic never traverses a network — because the client secret travels to
+the token endpoint, the signing keys come from the key endpoint, and the
+authorization code rides the callback; the chart refuses a plaintext issuer
+or callback at render time. Provider HTTP traffic runs under one
+bounded client, which also bounds go-oidc's background JWKS refreshes that
+outlive the request context, and refuses provider redirects that would
+leave https for a non-loopback target or move the sign-in off the origin of
+the endpoint it contacted. Each pending authorization is bound to the
+browser that started it with a short-lived transaction cookie validated
+before the state is consumed, so a callback URL presented from another
+browser cannot complete the flow (login CSRF); the pending table also
+bounds the authorizations one client key holds and evicts the oldest
+entry on overflow rather than refusing starts, so an unauthenticated
+client cannot fill it and lock every other sign-in out. The client key
+is the TCP peer unless --trusted-proxy names the deployment's proxies; the
+console warns at startup when the key degenerates to the peer, so every
+client behind an unnamed proxy shares the bound. Allowlist entries cannot
+be blank or contain the comma that separates them. The flow accepts no
+browser-controlled redirect target: the configured callback URL must name
+the console's fixed
+`/auth/oidc/callback` route. The console is read-only in oidc mode — the
+contribution form and the other POST surfaces stay unavailable — and the
+chart fails a render that pairs the contribution or actions credential
+with oidc mode.
+The chart validates the oidc configuration at render time with the same
+fail-closed rules as the binary's startup, mounts the session key and the
+client secret into the console container only, and follows the effective
+mode from raw args like every other mode.
 
 The `Secure` cookie posture is configured, never inferred: every supported
 deployment terminates TLS at a proxy whose hop to the console listener is
@@ -3723,6 +3918,8 @@ legitimate cluster-wide Node List per launch pass.
   committed elsewhere is not success.
   Exit `2` reaches **NeedsHuman** for a `needs_decision` declaration and the
   recoverable **BlockedExternal** phase for a `blocked_external` declaration;
+  an `escalated` declaration on a lane that grants an escalation target also
+  reaches **NeedsHuman**, with the escalation recorded on the run (#930);
   exit `3` (`no_change_needed`) parks **NeedsHuman** for the legacy shim's
   resolve-issue run — the shim records no durable close proposal, so the
   conclusion holds as evidence-incomplete with the hold explained on the work
@@ -3733,10 +3930,12 @@ legitimate cluster-wide Node List per launch pass.
   workspace changes — resume the same session with a short state message, up to
   `COURIER_MAX_CONTINUATIONS` times (default 3). Invalid, zero, or negative
   values use the default; any positive value, including 1, is accepted. A
-  no-progress guard terminates earlier as **NeedsHuman** with reason `looping`
+  no-progress guard terminates earlier as **Failed** with reason `looping`
   and the state history; reaching the continuation cap also terminates as
-  **NeedsHuman** with reason `looping after N continuations` plus the state
-  history. Without a captured session,
+  **Failed** with reason `looping after N continuations` plus the state
+  history. Both spend the run's own bounded continuation budget. Neither is a
+  decision that the coordinator asks a human to make. Both settle as the
+  operational failure outcome. Without a captured session,
   undeclared endings fail as incomplete. A crash resumes the session
   with exponential backoff (default 5s, `COURIER_RESUME_BACKOFF_SECONDS`),
   sharing the same budget, before the run transitions to **Failed**; a crash
@@ -3838,11 +4037,17 @@ legitimate cluster-wide Node List per launch pass.
     through the evidence-gated review-state read over the complete review, conversation,
     and inline-comment listings: a resolved reading — a review approval the forge attributes to a
     repository relationship (a non-bot account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR,
-    FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER association)
+    FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER association), or an approval from a reviewer the
+    deployment's opt-in trusted reviewer policy (`--trusted-reviewer`, repository-scoped
+    `owner/repo=login` identities) lists for exactly that repository (#1117) —
     submitted against the observed head, no reviewer holding a changes-requested decision,
     no review or comment newer than that approval, and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
-    and bounded evidence. That result rides the settling phase alone: a run parked or failed for
+    and bounded evidence. An approval on the trusted path must be independent of the change: a
+    trusted reviewer that is the pull request's forge-reported author is self-approval, and an
+    author the forge does not report cannot be ruled out, so both fail closed. The guard is
+    author-scoped: it never compares the trusted reviewer against the deployment's own reviewer
+    identity. That result rides the settling phase alone: a run parked or failed for
     another reason keeps its own result even when it carries a pending already-addressed intent.
     A pending already-addressed report is never republished against stored
     evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
@@ -3855,8 +4060,10 @@ legitimate cluster-wide Node List per launch pass.
     wait reactivation re-offers the item to a full worker run without new evidence. Neither CI nor a clean workspace alone
     proves review feedback was addressed, absence of a change request is not proof of
     resolution, a change request is never retired by a new commit, an approval on another
-    commit does not certify the observed head, an approval without a repository attribution does
-    not stand in for human review authority, and no bare declaration settles the attempt. A
+    commit does not certify the observed head, an approval without a repository attribution
+    does not stand in for human review authority unless the deployment's trusted reviewer
+    policy lists that reviewer for the repository, an approval by a trusted reviewer that is
+    the pull request's own author never stands in for it on the trusted path, and no bare declaration settles the attempt. A
   retained pre-migration AwaitingReview no-change report without an
   evidence-verified settlement also fails closed to `waiting-external` on
   replay, without claiming a push or bypassing the head guard; the
@@ -4222,8 +4429,14 @@ re-identifies fork/head/base ownership, and replays the branch onto the PR's
 live base with closed mechanical rules that stop for a human on anything they
 cannot prove. Publication stays the trusted path — head-lease force-push to the
 existing PR branch plus bounded repository checks — regardless of who resolved
-a conflict. The versioned rebase-only intake contract with Dispatch and the
-supported release combinations are documented in
+a conflict. A semantic conflict ends the run NeedsHuman carrying the engine's
+typed conflict evidence — conflicting files, redacted reason, base ref, and
+verified remote head — as bounded `rebaseRefusal` on the durable terminal
+diagnostic and on the source's blocked report, so the source can transfer the
+episode onto an authorized repair attempt; the fields are evidence, never
+identity, and every other ending's report is unchanged. The versioned
+rebase-only intake contract with Dispatch and the supported release
+combinations are documented in
 [docs/rebase-lane.md](./docs/rebase-lane.md).
 
 The same engine also serves fix-pr runs (#887): when the forge's
@@ -4231,7 +4444,14 @@ read-pull-request capability reports a fix-pr run's pinned pull request
 conflicting with its live base, the executor replays the branch onto that base
 before workspace preparation under the identical mechanical rules, bounded
 checks, and head-lease force-push, and the run then continues its ordinary
-lifecycle on the rebased branch. This is why the standalone lane remains the
+lifecycle on the rebased branch. A semantic conflict in that pre-flight ends the
+run NeedsHuman with the same bounded `rebaseRefusal` evidence. The fix-pr lane
+settles that ending through the report alone and sends no independent BLOCKED
+mark. A source that did not dispatch the attempt as a mechanical rebase
+declines the episode transfer (misospace/dispatch#1675). That source marks the
+queue item as the ordinary human-decision block in the same settlement. The
+item ends BLOCKED and needs-human, the same classification the dedicated rebase
+lane gives its identical ending. This is why the standalone lane remains the
 path for a conflicting pull request without review feedback: fix-pr runs are
 issued for review feedback, and review feedback supersedes rebase work because
 the replay happens inside the fix run.
@@ -4330,9 +4550,9 @@ never renders the enablement environment or builds the resolver.
 
 **Closed-unmerged PRs:** A run terminalizes as `NeedsHuman` with a precise reason; no new CRD phase. Today a `Verifying` run whose PR is closed without merge observes an empty `PRObservation` and transitions to `NeedsHuman` (#146); the gap is a PR closed after the run already settled `AwaitingReview`, which is never observed. The slow, bounded world observation added for #250 (merged -> `Done`) classifies the run's exact recorded PR identity as: merged -> `Done` (existing resolve + reap); open -> stay `AwaitingReview`; closed without merge -> `NeedsHuman` with a new `PullRequestClosedUnmerged` condition (`Status=True`, reason `ClosedUnmerged`) whose message carries the recorded PR identity, under the existing needs-human source policy (a `blocked` lifecycle report; the source parks the item and owns retry/escalation); absent, ambiguous, or a transient forge error -> no transition, stay `AwaitingReview`, and retry the observation later. A missing or unreadable PR is never treated as closed. The observation's slow cadence is durable: the `courier.misospace.dev/merge-observed-at` annotation on the run records when the recorded pull request was last read, and every wake before that cadence has passed skips the forge read entirely — whatever caused the wake, including a wake the run's own duties produce. The marker is stamped only on the paths that leave the run in `AwaitingReview`; a run that transitions to `Done` or `NeedsHuman` leaves the observation behind. The `NeedsHuman` transition publishes a `blocked` source lifecycle, and the per-phase `courier.misospace.dev/needs-human-at` annotation is stamped by the reaper on the first reap-eligible reconcile after that report settles (not derived from the original `FinishedAt`), so the seven-day inspection window starts at the operator-visible close event. No new CRD phase: `Done` would falsely attest shipped work, and a bespoke `Closed` phase is unnecessary because an existing non-successful phase already covers it. Implementation hook (#277): the `AwaitingReview` observation branch reads the run's exact recorded pull request through the configured forge `read-pull-request` capability (`PullRequestReader` / `forge.PullRequest`, the same #250 seam), where `State` distinguishes a closed pull request from an open or absent one; no `PRObservation` signal is needed, because the `Verifying` path already maps a missing pull request to `NeedsHuman`.
 
-**Deletion gates:** A terminal run is deleted only when all hold: (a) phase is `Done` (existing path) or `Failed`/`NeedsHuman` past its per-phase annotation window; (b) the lifecycle report has reached a **positive, settled state** — the run carries a `LifecycleReported` condition with `Status=True` and a permitted reason (`Published`, `Superseded`, or `PermanentRefusal` — the only reasons the condition's `Status=True` carries; `Accepted` belongs to the separate `LifecycleReportSupported` capability condition); a missing, `Unknown`, or `False` condition does **not** satisfy this gate, because a legacy, partially-upgraded, or corrupted terminal CoderRun with no published/superseded/permanently-refused report proof must not be deleted (it is the only durable retry intent and a transient `Unknown` does not prove success); a superseded report means a newer generation owns the item and the older run is reclaimable; a permanently-refused report means the source proved it will never accept this report (closed target, moved ownership, or a refused worker identity), so holding the run retries nothing and it too is reclaimable; for that settlement it is the source's own durable state, not a landed park transition, that keeps the identity from being re-offered; (c) the source report reached settlement: for `NeedsHuman` and non-CI `Failed` that is a `blocked` transition, which parks the source item so `source.Runner.Poll` will not re-offer it; for `Done`, `Resolve` (source `done`) precedes the clock — except that a `Resolve` refused permanently (the same closed-target or moved-ownership class gate (b) settles reports on) starts the clock too: an identical retry can never succeed, and the run's evidence stays intact through the retention window (#664); (d) owned resources: evidence Secrets and coordinator pods are owner-referenced to the run and are garbage-collected with it, so the retention window is also the evidence inspection window; (e) no park close is outstanding: a run that still owes the source its close is not deleted, because deletion would drop the owed close with the object, so its retention window starts only once the close has landed; (f) no explicit retry is outstanding: a run carrying a `Requested` retry record is not deleted, because deletion would drop the durable requeue intent with the object, and once the record settles the ordinary window applies unchanged — the window is never restarted or extended (see "Operator-initiated explicit retry"). Operators who need longer raise the TTL before it expires or retrieve evidence out-of-band (label `courier.misospace.dev/evidence=<run>`). No separate evidence clock or sweeper is added; this aligns #198/#200/#202 without duplicating them. The implementation must include regression tests for the legacy missing-condition case, the `Unknown` capability case, the still-`False` (pending) case, the `True-Published` case, the `True-Superseded` case, and the controller-restart case (gate evaluation is derived from the condition and the per-phase annotation on the object, not process memory).
+**Deletion gates:** A terminal run is deleted only when all hold: (a) phase is `Done` (existing path) or `Failed`/`NeedsHuman` past its per-phase annotation window; (b) the lifecycle report has reached a **positive, settled state** — the run carries a `LifecycleReported` condition with `Status=True` and a permitted reason (`Published`, `Superseded`, or `PermanentRefusal` — the only reasons the condition's `Status=True` carries; `Accepted` belongs to the separate `LifecycleReportSupported` capability condition); a missing, `Unknown`, or `False` condition does **not** satisfy this gate, because a legacy, partially-upgraded, or corrupted terminal CoderRun with no published/superseded/permanently-refused report proof must not be deleted (it is the only durable retry intent and a transient `Unknown` does not prove success); a superseded report means a newer generation owns the item and the older run is reclaimable; a permanently-refused report means the source proved it will never accept this report (closed target, moved ownership, or a refused worker identity), so holding the run retries nothing and it too is reclaimable; for that settlement it is the source's own durable state, not a landed park transition, that keeps the identity from being re-offered; (c) the source report reached settlement: for `NeedsHuman` that is a `blocked` transition, which parks the source item so `source.Runner.Poll` will not re-offer it; a non-CI `Failed` settles as the operational failure outcome instead, and the item is not parked for a human; for `Done`, `Resolve` (source `done`) precedes the clock — except that a `Resolve` refused permanently (the same closed-target or moved-ownership class gate (b) settles reports on) starts the clock too: an identical retry can never succeed, and the run's evidence stays intact through the retention window (#664); (d) owned resources: evidence Secrets and coordinator pods are owner-referenced to the run and are garbage-collected with it, so the retention window is also the evidence inspection window; (e) no park close is outstanding: a run that still owes the source its close is not deleted, because deletion would drop the owed close with the object, so its retention window starts only once the close has landed; (f) no explicit retry is outstanding: a run carrying a `Requested` retry record is not deleted, because deletion would drop the durable requeue intent with the object, and once the record settles the ordinary window applies unchanged — the window is never restarted or extended (see "Operator-initiated explicit retry"). Operators who need longer raise the TTL before it expires or retrieve evidence out-of-band (label `courier.misospace.dev/evidence=<run>`). No separate evidence clock or sweeper is added; this aligns #198/#200/#202 without duplicating them. The implementation must include regression tests for the legacy missing-condition case, the `Unknown` capability case, the still-`False` (pending) case, the `True-Published` case, the `True-Superseded` case, and the controller-restart case (gate evaluation is derived from the condition and the per-phase annotation on the object, not process memory).
 
-**No accidental resubmission:** The runner dedupes only against currently-existing CoderRuns. Reaping a `Failed`/`NeedsHuman` run whose source report is positively settled is safe because the source, not the CoderRun, is the dedupe authority: the blocked report parks the item. If a source later re-offers the same identity (for example a human unblocks it), that is a new, intended dispatch that materializes a fresh CoderRun, not a duplicate of the reaped attempt. Deleting before the report reaches a positive, settled state is forbidden by gate (b). No automatic retry loop is added to fix retention; retry and escalation stay source-owned.
+**No accidental resubmission:** The runner dedupes only against currently-existing CoderRuns. Reaping a `Failed`/`NeedsHuman` run whose source report is positively settled is safe because the source, not the CoderRun, is the dedupe authority: a `NeedsHuman` report parks the item, and a `Failed` report leaves it under the source's own attempt policy. If a source later re-offers the same identity (for example a human unblocks it), that is a new, intended dispatch that materializes a fresh CoderRun, not a duplicate of the reaped attempt. Deleting before the report reaches a positive, settled state is forbidden by gate (b). No automatic retry loop is added to fix retention; retry and escalation stay source-owned.
 
 **Covered cases:** controller restart (the per-phase annotation and the `LifecycleReported` condition are durable on the run, so a new process recomputes the remaining window from the object without re-stamping, re-arming, or distorting `FinishedAt`); absent PR (no transition, no annotation, no clock start); transient source/forge failure (no transition, no early reap); stale generation (a superseded report satisfies the settled-state gate and the newer run dedupes the identity); re-discovery (after a reaped run, a source that still offers an already-blocked/resolved item does not recreate it); late `AwaitingReview → NeedsHuman` from a closed-unmerged PR (the seven-day window starts at the fresh `courier.misospace.dev/needs-human-at` annotation stamped after the close-unmerged transition's report settles, not at the original `FinishedAt`); a missing or `Unknown`/`False` `LifecycleReported` condition (the run stays unreaped until the report reaches a positive settled state or an operator intervenes — there is no fail-open delete path).
 
@@ -4748,6 +4968,41 @@ annotation re-publishes it once Dispatch accepts the signal. The contract
 change is tracked alongside #267; the source-neutral `blocked-external` lifecycle result and
 `BlockedExternal` phase in the operator are unchanged.
 
+#### Lane transfers across the Dispatch boundary
+
+An `escalated` run must reach Dispatch as a lane transfer, not as a failure and
+not as a human park. Dispatch's `outcome:"failed"` report advances the issued
+generation and increments `fixAttempts` until the item surfaces as
+`status:"BLOCKED", lane:"NEEDS_HUMAN"`. That would park the work for a person
+who is not its addressee, and the escalation target would never see it. The
+Dispatch adapter therefore publishes a dedicated `outcome:"escalated"` task
+report with the escalation block (`target`, `decisionNeeded`,
+`alternativesConsidered`, `evidence`, `workCompleted`), and it sends no
+queue-backed mark at all: every mark in the current vocabulary parks the item
+for a human (`BLOCKED`) or names a dependency wait (`WAITING_EXTERNAL`), and
+neither is true of a lane transfer. The report leaves the item live
+(`in-progress`), and Dispatch is expected to treat it as a no-op for
+fix-attempt accounting: do not advance the generation, do not increment
+`fixAttempts`, and do not park the item.
+
+Dispatch owns what happens next. It creates the escalation-lane item, carries
+the brief, and transfers the claimant to the escalation identity it configures
+for that target. Courier's contract ends at the declared outcome: any other
+source applies its own policy to the same result.
+
+Courier emits the signal forward-compatibly. The adapter declares the
+`escalation-outcome` capability on every next-task poll and sends the escalated
+outcome only when the intake acknowledgment grants it. A Dispatch that does not
+grant the capability receives the legacy blocked report and PR-fix queue mark —
+the prior human-decision settlement — so the work is never left pending and no
+operator action is needed. Only a peer that granted the capability and still
+rejected the outcome is treated as version skew: the controller holds the
+report as pending on the unsupported-outcome path, automatic retries stop
+until an operator retry annotation re-publishes it once Dispatch accepts the
+signal, and the run itself is never failed by that rejection: it keeps its
+terminal phase, its diagnostic, and its durable escalation record, and the
+work item never burns attempt budget it did not spend.
+
 ### Execution observations
 
 Courier reports optional, source-neutral execution observations so a source can
@@ -4770,13 +5025,49 @@ an operator restart, which converges because the source keys current state by
 run identity — the report is an upsert, and the wire's idempotency key only
 deduplicates byte-identical deliveries), under a per-attempt deadline and a
 per-run failure cooldown, with no queue, timer, or storage beyond a
-process-local last-reported marker bounded by the live-run set. A transient
-failure re-attempts on a later reconcile once the cooldown passes; it never
-requeues on its own, so a wedged observations endpoint can cost at most one
-bounded attempt per run per cooldown instead of one per reconcile. A terminal
-run that settles quietly may therefore miss a retry of a failed terminal
-observation — accepted under best-effort semantics; the source ages the last
-accepted state rather than treating absence as false.
+process-local last-reported marker bounded by the live-run set. A failure
+re-attempts on a later reconcile once its cooldown passes; the report never
+gates a lifecycle outcome. The cooldown length follows the failure class so a
+wedged endpoint is not hammered and a broken payload is not retried at the
+transient rate forever: a permanent payload rejection (a 400/403 the same
+payload trips again) waits out a long permanent window, an authoritative
+Retry-After hint from the source is honored as the cooldown, and a transient
+failure (5xx, transport) waits out the short transient window. Cooldowns are
+measured from response receipt, not from the pre-request clock.
+
+Retry traffic is bounded across the connector, not only per run. While a source
+is in a failure posture — it has rejected a recent report — every observation
+attempt for that source, fresh attempts and cold-start re-publications
+included, is paced to at most one bounded attempt per pacing window, reserved
+atomically before any I/O so concurrent attempts serialize to one per window.
+A source no attempt has probed yet — the map a restart leaves behind — admits a
+single in-flight probe instead: the first attempt reserves the probe slot
+before its I/O and concurrent first attempts wait out the probe's deadline
+rather than all racing through, so a restart cannot re-fire the whole retained
+set at once either. A slot past its deadline with no outcome is treated as
+abandoned and reclaimed by the next attempt, so a probe whose outcome never
+runs cannot hold every later attempt. Many retained runs retrying a failing
+endpoint cannot recreate the retry storm that trips source rate limits. The
+per-run rejection cooldown still names only the failed run/state pair, so a
+genuine state change is never held by that cooldown; the aggregate source bound
+does hold it, paced, so a corrected
+payload or a relevant state change is delivered on the next wake rather than
+skipped forever. An authoritative Retry-After hint is honored at the shared
+source gate as well as per run: while the server's guidance is unexpired, every
+attempt for the source waits it out, and a successful report clears the failure
+posture without erasing an unexpired rate-limit deadline — a later accepted
+report does not lift the server's guidance. The posture clears as soon as the
+source accepts a report, so recovery is not paced, and each publish reads the
+run's current phase, so suppressed states coalesce to the latest eligible
+state. That state is delivered on the earliest of the run's existing wakes —
+the Verifying poll, the awaiting-review merge cadence, the terminal retention
+cadence — or, for a quiet-phase run with no closer wake, one bounded
+observation-only wake the reconcile schedules at the pending delivery time:
+the cap never lengthens an existing cadence and never holds retention or
+settlement, which keep their own schedule on every wake. The posture and the
+per-run marker stay process-local and bounded by the live-run set and the
+source count; nothing is queued or persisted, and the only requeue on an
+observation's account is that bounded wake.
 
 Mixed versions are negotiated, not lockstepped. A bare 404/405/501 on the
 observations route is proven version skew: the client latches the feature

@@ -252,6 +252,10 @@ func (failingStatusWriter) PatchStatus(context.Context, types.NamespacedName, []
 	return errors.New("status backend down")
 }
 
+func (failingStatusWriter) PatchStatusFenced(context.Context, types.NamespacedName, []byte, string) error {
+	return errors.New("status backend down")
+}
+
 func TestDiagnosticCaptureFailureDoesNotTerminalize(t *testing.T) {
 	run := admissionRun("fail-write", "local", courierv1alpha1.PhaseRunning)
 	pod := coordinatorPod(run, 1)

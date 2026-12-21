@@ -102,6 +102,12 @@ type terminalLifecycleIntent struct {
 	// certified head, not the claim-time head. Meaningful only with
 	// alreadyAddressed.
 	noChangeSettleHead string
+	// escalation is the escalation record of an escalated ending (#930): the
+	// lane's target, the coordinator's bounded brief, the incarnation fence,
+	// and the instant the operator recorded it. Meaningful only for an
+	// escalated ending; the transition writes it once, beside the terminal
+	// phase.
+	escalation *courierv1alpha1.Escalation
 }
 
 // CoderRunReconciler reconciles a CoderRun object.
@@ -158,6 +164,19 @@ type CoderRunReconciler struct {
 	// any failed or unresolved reading — fails closed to an operator park, so
 	// unchanged work is never re-offered through the queue's cooldown.
 	PRFeedback PRFeedbackResolver
+
+	// ReviewerFollowUp, when set, is the optional forge write seam the
+	// declared no-change settlement uses to hand answered reviewer questions
+	// back to the reviewer (#1118): one bounded follow-up notice per run,
+	// posted through the configured forge comment capability. Nil — or a failed
+	// post — leaves the answered round parked for an operator like every other
+	// unsettled reading.
+	ReviewerFollowUp ReviewerFollowUpPoster
+
+	// ReviewerFollowUpBound is how long a posted reviewer follow-up waits for
+	// a reviewer answer before the run parks for an operator (#1118). Zero
+	// uses the package default.
+	ReviewerFollowUpBound time.Duration
 
 	// WorkItemComments, when set, posts the bounded operator-authored
 	// notification to an already-done run's source work item once its
@@ -264,14 +283,15 @@ type CoderRunReconciler struct {
 	// backward-compatible single-controller default resolved by owns.
 	OwnedNamespaces []string
 
-	// obsMu guards obsLast, obsRetry, and obsDegraded, the process-local
-	// execution-observation memory of publishExecutionObservation (#633). All
-	// maps are lazily initialized: the reconciler is built as a struct literal,
-	// so they start nil and are created on first write.
+	// obsMu guards obsLast, obsRetry, obsDegraded, and obsThrottle, the
+	// process-local execution-observation memory of publishExecutionObservation
+	// (#633, #1018). All maps are lazily initialized: the reconciler is built as
+	// a struct literal, so they start nil and are created on first write.
 	obsMu       sync.Mutex
 	obsLast     map[string]observationMarker
 	obsRetry    map[string]observationRetry
 	obsDegraded map[string]bool
+	obsThrottle map[string]observationThrottle
 }
 
 // metrics returns the run recorder to use, defaulting to the process-wide
@@ -355,7 +375,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	r.publishExecutionObservation(ctx, &run)
+	obsWake := r.publishExecutionObservation(ctx, &run)
 
 	// Evidence lifecycle runs for every non-deleting run ahead of the phase
 	// dispatch, so a terminal run the dispatch leaves untouched still has its
@@ -405,7 +425,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			courierv1alpha1.PhaseNeedsHuman, courierv1alpha1.PhaseFailed, courierv1alpha1.PhaseBlockedExternal:
 			closeRetry = ciparkSettlementRetryDelay
 		default:
-			return ctrl.Result{RequeueAfter: ciparkSettlementRetryDelay}, nil
+			return capObsWake(ctrl.Result{RequeueAfter: ciparkSettlementRetryDelay}, obsWake), nil
 		}
 	}
 
@@ -419,7 +439,8 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return r.resumeClaimed(ctx, &run)
 	}
 	if run.Status.Phase == courierv1alpha1.PhaseDone {
-		return r.resolveCompleted(ctx, &run)
+		result, err := r.resolveCompleted(ctx, &run)
+		return capObsWake(result, obsWake), err
 	}
 	// Status is initially empty on a newly-created CoderRun. Treat that zero
 	// value as Pending so a source does not need a second status write before
@@ -430,7 +451,11 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// state (Status=True with reason Published, Superseded, or
 	// PermanentRefusal) additionally takes
 	// one slow, bounded read of its recorded pull request, so a human merge can
-	// finish and reap it.
+	// finish and reap it. A quiet-phase run whose execution observation is
+	// still pending also gets one bounded observation-only wake at the earliest
+	// delivery time (capObsWake): the cap never lengthens the terminal path's
+	// own cadence, and retention and settlement keep their schedule on every
+	// wake.
 	if run.Status.Phase != "" && run.Status.Phase != courierv1alpha1.PhasePending {
 		result, err := r.reconcileTerminal(ctx, &run)
 		if err != nil {
@@ -449,7 +474,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				"run", run.Name, "phase", run.Status.Phase)
 			return capCloseRetry(result, closeRetry), nil
 		}
-		return capCloseRetry(result, closeRetry), nil
+		return capObsWake(capCloseRetry(result, closeRetry), obsWake), nil
 	}
 
 	adapter, item, err := r.adapterAndWorkItem(&run)
@@ -626,7 +651,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			// start from the base delay again rather than inherit this
 			// failure's place in the schedule.
 			r.clearPreflightBackoffAfterLaunch(ctx, &run)
-			if result.Requeue || result.RequeueAfter > 0 {
+			if result.RequeueAfter > 0 {
 				// Provisioning is in flight; the run stays Claimed and the
 				// next reconcile resumes it.
 				return result, nil
@@ -870,6 +895,37 @@ func capCloseRetry(result ctrl.Result, closeRetry time.Duration) ctrl.Result {
 	return result
 }
 
+// observationWakeFloor is the shortest bounded requeue a pending observation
+// may schedule. The hold a pending observation waits out (a per-run cooldown,
+// the source's pacing window, a server rate-limit deadline, or an in-flight
+// cold-start probe) is always in the future when it is computed, so this
+// floor only guards a race where the hold elapsed within the reconcile: the
+// attempt is due now, the next wake delivers it or re-holds with a fresh
+// bound, and a delivered report ends the requeue via dedupe.
+const observationWakeFloor = time.Second
+
+// capObsWake bounds a quiet-phase reconcile's wake by the earliest pending
+// execution-observation delivery. A pending observation schedules at most one
+// bounded observation-only requeue: it never lengthens an existing wake — the
+// terminal path's own cadence or the park close's retry wins whenever it is
+// sooner — and it never gates retention or settlement, which still run on
+// every wake and still reach their deadlines. Zero pending (delivered,
+// deduped, degraded, no feed, or no observation state) leaves the result
+// untouched.
+func capObsWake(result ctrl.Result, pending time.Time) ctrl.Result {
+	if pending.IsZero() {
+		return result
+	}
+	remaining := time.Until(pending)
+	if remaining <= 0 {
+		remaining = observationWakeFloor
+	}
+	if result.RequeueAfter == 0 || result.RequeueAfter > remaining {
+		result.RequeueAfter = remaining
+	}
+	return result
+}
+
 // resumeClaimed closes the small crash/conflict window between reserving a run
 // and recording that its pod is Running. Launch is idempotent at the Kubernetes
 // resource boundary (AlreadyExists is accepted by CoordinatorLauncher), so a
@@ -970,7 +1026,7 @@ func (r *CoderRunReconciler) resumeClaimed(ctx context.Context, run *courierv1al
 		// The launch succeeded, so the gate the previous failure recorded is
 		// spent: a later failure must start from the base delay again.
 		r.clearPreflightBackoffAfterLaunch(ctx, run)
-		if result.Requeue || result.RequeueAfter > 0 {
+		if result.RequeueAfter > 0 {
 			return result, nil
 		}
 	} else if err := r.Launch(ctx, run); err != nil {
@@ -1577,6 +1633,26 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		if pod.DeletionTimestamp != nil {
 			continue
 		}
+		// The broker's fenced pre-exit write reaches the API server before the
+		// pod's termination is observed, but the two watch streams deliver out
+		// of order: this cached run can still predate the write. Re-read through
+		// the uncached reader before classifying, exactly as the fenced no-change
+		// path refreshes (#720), so the ending settles on the API server's truth
+		// — a stale read would park an escalation as an ordinary human decision
+		// and publish that report before the record ever arrives (#930).
+		live := &courierv1alpha1.CoderRun{}
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), live); err != nil {
+			return ctrl.Result{}, err
+		}
+		// The re-read is by name, not identity: a run deleted and recreated
+		// under the same name, one being deleted, or one already out of
+		// Running is not the run this observation settled. Re-observe instead
+		// of pairing the old incarnation's pod exit with the replacement.
+		if live.UID != run.UID || !live.DeletionTimestamp.IsZero() ||
+			live.Status.Phase != courierv1alpha1.PhaseRunning {
+			return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
+		}
+		run = live
 		// The trusted native terminal result (#127) classifies the ending when
 		// one exists for this incarnation: the persisted status result fenced
 		// to this pod's UID, or the pod's own validated termination handoff as
@@ -1590,6 +1666,20 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		trusted, hasTrusted := trustedNativeResult(run, pod)
 		if hasTrusted && trusted.Kind == courierv1alpha1.NativeResultInfrastructureFailed {
 			return r.relaunchInfrastructureFailure(ctx, run, pod, trusted)
+		}
+		// An escalation record fenced to another incarnation belongs to a
+		// coordinator whose exit was never observed: this pod's ending
+		// supersedes it. The stale record is dropped on its own write, before
+		// any phase branching, so every route from here carries a status that
+		// describes only the ending this run actually settled — source
+		// reporting can never publish a lost pod's lane transfer beside a
+		// replacement's ordinary ending (#930).
+		if run.Status.Escalation != nil && run.Status.Escalation.CoordinatorPodUID != string(pod.UID) {
+			staleEscalation := run.DeepCopy()
+			run.Status.Escalation = nil
+			if err := r.patchStatusFenced(ctx, staleEscalation, run); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		phase := phaseForExit(run.Spec.Mode, exitCode, terminationOutcome)
 		if hasTrusted {
@@ -1647,13 +1737,58 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 				return ctrl.Result{}, err
 			}
 			r.emitPhaseTransition(run, courierv1alpha1.PhaseVerifying, map[string]any{"exit_code": exitCode})
-			return ctrl.Result{Requeue: true}, nil
+			return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 		}
 		// An external-dependency block carries the coordinator's bounded
 		// reason into the source report, exactly like a declared question.
 		// A no_change_needed fix-pr run no longer terminalizes directly: it
 		// is routed to Verifying, which settles it against the world.
 		intent := terminalLifecycleIntent{}
+		// An escalated ending carries the coordinator's bounded brief for the
+		// lane's escalation target (#930). The record is taken whole from the
+		// validated handoff and stamped with the incarnation fence and the
+		// operator's clock; a lost or invalid handoff record falls back to the
+		// fenced record the control persisted before exit, and only a run with
+		// no valid record anywhere parks as an ordinary human decision.
+		trustedKind := courierv1alpha1.NativeResultKind("")
+		if hasTrusted {
+			trustedKind = trusted.Kind
+		}
+		if escalatedEnding(terminationOutcome, trustedKind) {
+			grantedTarget := executor.EscalationGrantTarget(pod)
+			if message, valid := parseCoordinatorTermination(pod); valid {
+				if record := grantedEscalation(message.Escalation, grantedTarget); record != nil {
+					record.CoordinatorPodUID = string(pod.UID)
+					record.At = metav1.NewTime(r.clock().UTC())
+					intent.escalation = record
+				}
+			}
+			// The handoff is the fallback channel for a terminal-result write
+			// that never landed (#127); an escalation record rides the same
+			// fenced write, so it is the fallback channel for a lost handoff
+			// (#930): the record the control persisted before exit is believed
+			// when it fences to this very pod and re-validates whole.
+			if intent.escalation == nil && run.Status.Escalation != nil &&
+				run.Status.Escalation.CoordinatorPodUID == string(pod.UID) {
+				if record := grantedEscalation(run.Status.Escalation, grantedTarget); record != nil {
+					record.CoordinatorPodUID = string(pod.UID)
+					record.At = metav1.NewTime(r.clock().UTC())
+					intent.escalation = record
+				}
+			}
+		}
+		// A record the ending did not settle — one no channel accepted, or
+		// one this pod left before declaring a different outcome — is
+		// dropped on its own write before the terminal transition, so the
+		// durable status and the report never carry a transfer the lane did
+		// not grant.
+		if intent.escalation == nil && run.Status.Escalation != nil {
+			staleEscalation := run.DeepCopy()
+			run.Status.Escalation = nil
+			if err := r.patchStatusFenced(ctx, staleEscalation, run); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		// Workspace-safety evidence is acquired only for the endings whose
 		// recovery channel is the fenced capacity path: the confirmed
 		// capacity-exhausted handoff, and the exact #455 forge-unavailability
@@ -1711,15 +1846,28 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 			handoffCategory := coordinatorHandoffCategory(pod)
 			handoffValid := coordinatorHandoffValid(pod)
 			k8sFailure := kubernetesFailureEvidence(pod, handoffValid)
-			trustedKind := courierv1alpha1.NativeResultKind("")
-			if hasTrusted {
-				trustedKind = trusted.Kind
-			}
 			// One capture clock: the hint deadline is stamped against the same
 			// instant as the diagnostic's ObservedAt, so the two durable
 			// timestamps cannot disagree.
 			capturedAt := r.clock()
-			intent.diagnostic = buildTerminalDiagnostic(capturedAt, &exit, "", terminationOutcome, handoffCategory, k8sFailure, pod, trustedKind)
+			// A rejected escalation declaration is an ordinary human park: the
+			// escalated category is recorded only when the operator accepted
+			// the record, so the durable diagnostic agrees with the report
+			// (#930 review).
+			diagnosticOutcome := terminationOutcome
+			diagnosticTrusted := trustedKind
+			if intent.escalation == nil {
+				if strings.TrimSpace(handoffCategory) == string(courierv1alpha1.TerminalDiagnosticCategoryEscalated) {
+					handoffCategory = ""
+				}
+				if strings.TrimSpace(diagnosticOutcome) == outcomeEscalated {
+					diagnosticOutcome = "needs_decision"
+				}
+				if diagnosticTrusted == courierv1alpha1.NativeResultEscalated {
+					diagnosticTrusted = ""
+				}
+			}
+			intent.diagnostic = buildTerminalDiagnostic(capturedAt, &exit, "", diagnosticOutcome, handoffCategory, k8sFailure, pod, diagnosticTrusted)
 			// A validated capacity-exhaustion handoff may carry the provider's
 			// own quota-reset hint (#866). Only the confirmed exhaustion
 			// category persists it, and only as an absolute deadline derived
@@ -1729,6 +1877,10 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 					intent.diagnostic.ProviderResetAt = reset
 				}
 			}
+			// A decision or external-blocker ending may carry the executor's
+			// bounded notice-delivery receipt (#942). Copy it beside the cause;
+			// it never alters the phase, result, or category computed above.
+			intent.diagnostic.Notice = coordinatorHandoffNotice(pod)
 		}
 		result, err := r.transitionTerminal(ctx, run, phase, "", intent, terminationSummary)
 		if err == nil && noChangeHold {
@@ -1752,7 +1904,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 	// heartbeat's state — legacy pods never write one. The backstop covers
 	// both a missing coordinator and one the cache can only see as an
 	// unobservable dead object.
-	if result.RequeueAfter > 0 || result.Requeue {
+	if result.RequeueAfter > 0 {
 		return result, nil
 	}
 	if coordinator := coordinatorPodOf(pods.Items, run); coordinator == nil || coordinatorPodUnrecoverable(coordinator) {
@@ -2014,6 +2166,13 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 		}
 		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{}, nil)
 	}
+	// A run holding a posted reviewer follow-up decides its wall-clock bound
+	// on every wake, not only on a settled-green one: a check set that never
+	// settles green delays this wake's decision, never the park the bound
+	// promised (#1118).
+	if r.reviewerFollowUpBoundPassed(run) {
+		return r.parkReviewerFollowUpExpired(ctx, run, pr)
+	}
 	return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 }
 
@@ -2021,15 +2180,20 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 // positive, evidence-gated reading of the forge review state at the observed
 // head (#1025); any other reading parks for an operator via NeedsHuman rather
 // than replaying, since the source's cooldown re-offer would return the
-// unchanged declaration to a full, uncapped worker run.
+// unchanged declaration to a full, uncapped worker run. One reading is not
+// parked directly: the #1118 shape — comment-only reviewer questions the
+// run's author answered without a push — takes the run's one bounded reviewer
+// follow-up first, and the wait's every wake is decided by this same gate.
 func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
+	if run.Status.ReviewerFollowUp != nil {
+		return r.observeReviewerFollowUp(ctx, run, pr, headSHA)
+	}
 	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
 	if ok && evidence.Verdict == PRFeedbackResolved {
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
-			alreadyAddressed:   true,
-			evidence:           evidence.Evidence,
-			noChangeSettleHead: headSHA,
-		}, nil)
+		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
+	}
+	if ok && evidence.Verdict == PRFeedbackAnsweredQuestions {
+		return r.startReviewerFollowUp(ctx, run, pr, headSHA, evidence)
 	}
 	// Neither a definite non-resolution nor an unreadable reading is a
 	// transient: re-offering the same unchanged evidence would replay the
@@ -2044,6 +2208,117 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
 		error: reason,
 	}, nil)
+}
+
+// settleNoChangeResolved settles the already-addressed outcome on a positive
+// resolved reading: the run reaches AwaitingReview and the source receives the
+// bounded evidence, never a push claim (#1025). The human head-approval gate
+// behind this reading is unchanged by the #1118 follow-up route.
+func (r *CoderRunReconciler) settleNoChangeResolved(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string, evidence PRFeedbackEvidence) (ctrl.Result, error) {
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseAwaitingReview, pr, terminalLifecycleIntent{
+		alreadyAddressed:   true,
+		evidence:           evidence.Evidence,
+		noChangeSettleHead: headSHA,
+	}, nil)
+}
+
+// startReviewerFollowUp posts the one bounded reviewer follow-up for an
+// answered no-change round (#1118) and holds the run in its verification wait.
+// The durable record is written before the post, so the notice can never post
+// twice: a failed status patch leaves nothing posted, and a controller restart
+// after the record resumes the same wait instead of posting again. If the
+// record lands and the post is then lost, the recorded wait expires to the
+// operator park rather than risk a second notice. Every failure — no
+// configured channel or a refused post — fails closed to the operator park
+// instead of replaying: one generation, no retry loop.
+func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string, evidence PRFeedbackEvidence) (ctrl.Result, error) {
+	number, err := strconv.Atoi(strings.TrimSpace(pr))
+	if r.ReviewerFollowUp == nil || err != nil || number <= 0 {
+		log.FromContext(ctx).V(1).Info("answered no-change round has no reviewer follow-up channel; parking for an operator decision",
+			"run", run.Name)
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the reviewer follow-up channel is not configured, so the answered questions cannot be handed back",
+		}, nil)
+	}
+	before := run.DeepCopy()
+	run.Status.ReviewerFollowUp = &courierv1alpha1.ReviewerFollowUpRecord{
+		At:      metav1.NewTime(r.clock().UTC()),
+		HeadSHA: headSHA,
+	}
+	if err := r.patchStatus(ctx, before, run); err != nil {
+		return ctrl.Result{}, err
+	}
+	body := reviewerFollowUpNotice(evidence, r.reviewerFollowUpBound())
+	if err := r.ReviewerFollowUp.PostReviewerFollowUp(ctx, run.Spec.Repo, number, body); err != nil {
+		log.FromContext(ctx).V(1).Info("reviewer follow-up post failed; parking for an operator decision",
+			"run", run.Name, "pr", pr, "error", err.Error())
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the reviewer follow-up notice could not be posted, so the answered questions were not handed back",
+		}, nil)
+	}
+	log.FromContext(ctx).V(1).Info("answered no-change questions handed back to the reviewer; bounded follow-up wait started",
+		"run", run.Name, "pr", pr, "bound", r.reviewerFollowUpBound().String())
+	return ctrl.Result{RequeueAfter: reviewerFollowUpRequeueDelay}, nil
+}
+
+// observeReviewerFollowUp decides one wake of the bounded reviewer follow-up
+// wait (#1118). The wait re-reads the forge review state as fresh evidence on
+// every wake and applies the same settlement gate: a resolved reading settles
+// the already-addressed outcome — even one that lands after the bound —; a
+// definite non-resolution or an unreadable reading parks for an operator; a
+// still-answered round keeps waiting until the bound passes, then parks. The
+// follow-up is one generation, and no loop follows the park.
+func (r *CoderRunReconciler) observeReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
+	evidence, ok := r.readNoChangeEvidence(ctx, run, pr, headSHA)
+	switch {
+	case !ok:
+		log.FromContext(ctx).V(1).Info("reviewer follow-up wake could not read the forge review state; parking for an operator decision",
+			"run", run.Name, "pr", pr)
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; the forge review evidence could not be read, so resolution is not verified",
+		}, nil)
+	case evidence.Verdict == PRFeedbackResolved:
+		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
+	case evidence.Verdict == PRFeedbackAnsweredQuestions:
+		if r.reviewerFollowUpBoundPassed(run) {
+			return r.parkReviewerFollowUpExpired(ctx, run, pr)
+		}
+		// The reviewer has not answered yet: keep the bounded wait.
+		return ctrl.Result{RequeueAfter: reviewerFollowUpRequeueDelay}, nil
+	default:
+		log.FromContext(ctx).V(1).Info("reviewer follow-up wake read a non-settling state; parking for an operator decision",
+			"run", run.Name, "pr", pr, "verdict", string(evidence.Verdict))
+		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+			error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
+		}, nil)
+	}
+}
+
+// reviewerFollowUpBoundPassed reports whether a posted reviewer follow-up's
+// wait bound has elapsed (#1118).
+func (r *CoderRunReconciler) reviewerFollowUpBoundPassed(run *courierv1alpha1.CoderRun) bool {
+	return run.Status.ReviewerFollowUp != nil &&
+		!r.clock().Before(run.Status.ReviewerFollowUp.At.Time.Add(r.reviewerFollowUpBound()))
+}
+
+// parkReviewerFollowUpExpired parks a run whose reviewer follow-up wait passed
+// its bound without a settling reading (#1118): the reviewer never answered,
+// so the open questions go to an operator.
+func (r *CoderRunReconciler) parkReviewerFollowUpExpired(ctx context.Context, run *courierv1alpha1.CoderRun, pr string) (ctrl.Result, error) {
+	log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed without an answer; parking for an operator decision",
+		"run", run.Name, "pr", pr)
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
+		error: fmt.Sprintf("no changes pushed; the reviewer did not answer the bounded follow-up within %s, so the questions remain open", r.reviewerFollowUpBound()),
+	}, nil)
+}
+
+// reviewerFollowUpBound returns the configured reviewer follow-up wait bound.
+// Zero falls back to the package default (#1118).
+func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
+	if r.ReviewerFollowUpBound > 0 {
+		return r.ReviewerFollowUpBound
+	}
+	return defaultReviewerFollowUpBound
 }
 
 // readNoChangeEvidence reads the forge review state for a declared no-change
@@ -2126,6 +2401,14 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	if telemetry != nil {
 		run.Status.Telemetry = telemetry
 	}
+	// The escalation record of an escalated ending (#930) is written once, in
+	// this same status patch as the terminal phase. The operator-stamped
+	// record wins even when the control's fenced pre-exit write already
+	// landed: At is when the operator recorded the escalation, and the
+	// operator re-stamps the fence and clock on the record it believes.
+	if intent.escalation != nil {
+		run.Status.Escalation = intent.escalation
+	}
 	if phaseChanged {
 		// finishedAt marks when the run's own execution ended: it is
 		// recorded on every terminal transition, set-once, so a later
@@ -2152,8 +2435,10 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	// Write the terminal phase first so the run stops holding lane capacity
 	// regardless of whether the source lifecycle report below succeeds. The
 	// run's own terminalization must never depend on the source.
-	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || run.Status.NoChangeSettleHeadSHA != before.Status.NoChangeSettleHeadSHA || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
-		if err := r.patchStatus(ctx, before, run); err != nil {
+	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || run.Status.NoChangeSettleHeadSHA != before.Status.NoChangeSettleHeadSHA || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Escalation, before.Status.Escalation) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
+		// The settlement write is fenced to the observed run incarnation: a
+		// run replaced while the ending is classified never receives it.
+		if err := r.patchStatusFenced(ctx, before, run); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -2216,6 +2501,9 @@ func pendingLifecycleIntent(run *courierv1alpha1.CoderRun) terminalLifecycleInte
 		skipPRFixQueueMark: cond.Reason == lifecycleReportPendingBlockedReportParksPRFixReason,
 		ciFailure:          cond.Reason == lifecycleReportPendingExternalVerificationFailureReason,
 		error:              cond.Message,
+		// The durable diagnostic rides the report intent, so a retried
+		// report reproduces the same disposition and diagnostic.
+		diagnostic: run.Status.TerminalDiagnostic,
 	}
 }
 
@@ -2286,10 +2574,23 @@ func (r *CoderRunReconciler) publishTerminalLifecycle(ctx context.Context, run *
 }
 
 func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem, phase courierv1alpha1.Phase, intent terminalLifecycleIntent) error {
-	state := stateForTerminalPhase(phase, run.Spec.Mode, intent)
+	state := stateForTerminalPhase(phase)
 	legacyNoChange := phase == courierv1alpha1.PhaseAwaitingReview && run.Status.DeclaredNoChange && run.Spec.Mode == courierv1alpha1.ModeFixPR && !intent.alreadyAddressed
 	if legacyNoChange {
 		state = source.StateInProgress
+	}
+	// An escalated ending is a lane transfer, not a human park (#930): the
+	// work moved to the lane's escalation target, so the source item stays
+	// live instead of waiting for a human who is not the addressee. A peer
+	// that does not accept the escalated outcome settles the ordinary human
+	// park: its state is selected as NeedsHuman from the start, never an
+	// in-progress write a retried report could undo (#930 review).
+	escalation := escalationReportFor(run)
+	if escalation != nil {
+		state = source.StateInProgress
+		if support, ok := adapter.(source.EscalatedOutcomeSupporter); ok && !support.SupportsEscalatedOutcome(item.ID) {
+			state = source.StateNeedsHuman
+		}
 	}
 	if isCapacityExhaustionRun(run) {
 		lifecycle := lifecycleForPhase(phase, run.Spec.Mode, state, run.Status.PR, startedAtForRun(run), intent)
@@ -2324,6 +2625,14 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 		lifecycle.Result = source.ResultBlockedExternal
 		lifecycle.Error = "no changes pushed; queued feedback resolution is not verified"
 	}
+	// An escalated ending publishes its own result and the brief the
+	// escalation target judges (#930), never the blocked result: the source
+	// item was transferred, not parked for a human.
+	if escalation != nil {
+		lifecycle.Result = source.ResultEscalated
+		lifecycle.Escalation = escalation
+		lifecycle.Error = escalationExplanation(escalation)
+	}
 	lifecycle.IdempotencyKey = lifecycleIdempotencyKey(run, phase)
 	if run.Status.Telemetry != nil {
 		if raw, err := json.Marshal(run.Status.Telemetry); err == nil {
@@ -2333,12 +2642,58 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 	return reportLifecycle(ctx, adapter, item, lifecycle)
 }
 
+// escalationReportFor returns the source-neutral escalation report of a run
+// that recorded an escalation (#930), or nil when it carries none. The
+// durable record is re-validated, so a record that never satisfied the
+// API's bounds is never published.
+func escalationReportFor(run *courierv1alpha1.CoderRun) *source.EscalationReport {
+	if run == nil || run.Status.Escalation == nil {
+		return nil
+	}
+	// The record must belong to the settled ending being reported: the
+	// terminal diagnostic fences that ending to the pod that produced it,
+	// and a record fenced to any other incarnation — or an ending without
+	// pod evidence — belongs to an ending that was never settled. A lost
+	// coordinator's lane transfer must never ride a replacement's report
+	// (#930).
+	diagnostic := run.Status.TerminalDiagnostic
+	if diagnostic == nil || diagnostic.Container == nil ||
+		run.Status.Escalation.CoordinatorPodUID != diagnostic.Container.PodUID {
+		return nil
+	}
+	record := boundedEscalation(run.Status.Escalation)
+	if record == nil {
+		return nil
+	}
+	return &source.EscalationReport{
+		Target:                 record.Target,
+		DecisionNeeded:         record.Brief.DecisionNeeded,
+		AlternativesConsidered: record.Brief.AlternativesConsidered,
+		Evidence:               record.Brief.Evidence,
+		WorkCompleted:          record.Brief.WorkCompleted,
+	}
+}
+
+// escalationExplanation is the human-facing explanation an escalated report
+// carries: the decision the run could not settle, bounded to the API's own
+// limit on the brief's decision text.
+func escalationExplanation(report *source.EscalationReport) string {
+	decision := strings.TrimSpace(report.DecisionNeeded)
+	if len(decision) <= courierv1alpha1.MaxEscalationDecisionBytes {
+		return decision
+	}
+	limit := courierv1alpha1.MaxEscalationDecisionBytes
+	for limit > 0 && !utf8.ValidString(decision[:limit]) {
+		limit--
+	}
+	return decision[:limit]
+}
+
 // stateForTerminalPhase is the source state published for a terminal phase.
 // Only phases reached through transitionTerminal carry a state; everything else
-// publishes none.
-func stateForTerminalPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode, intent terminalLifecycleIntent) source.State {
-	// Only a fix-pr external-check failure is retryable by its source. Other
-	// terminal failures are parked for human attention rather than left active.
+// publishes none. A human decision parks the item for a human; an operational
+// ending leaves it active and re-offerable under the source's own policy.
+func stateForTerminalPhase(phase courierv1alpha1.Phase) source.State {
 	switch phase {
 	case courierv1alpha1.PhaseAwaitingReview:
 		return source.StateInReview
@@ -2350,14 +2705,12 @@ func stateForTerminalPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.
 	case courierv1alpha1.PhaseNeedsHuman:
 		return source.StateNeedsHuman
 	case courierv1alpha1.PhaseFailed:
-		if (runMode == courierv1alpha1.ModeFixPR && intent.ciFailure) || runMode == courierv1alpha1.ModeRebase {
-			// A rebase Failed ending is writer contention or a mechanical
-			// verdict, retryable under the source's attempt cap — never a
-			// human park (#715). A rebase semantic conflict parks NeedsHuman
-			// instead, through the NeedsHuman case below.
-			return source.StateInProgress
-		}
-		return source.StateNeedsHuman
+		// Every Failed ending is operational: an external verification
+		// failure, a rebase attempt failure (#715), or a coordinator
+		// failure. The item stays active and re-offerable, and the source's
+		// own attempt policy governs it. A rebase semantic conflict parks
+		// NeedsHuman instead, through the NeedsHuman case below.
+		return source.StateInProgress
 	default:
 		return ""
 	}
@@ -2698,10 +3051,14 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 			lifecycle.Result = source.ResultFailed
 			lifecycle.Error = rebaseAttemptFailedReason
 		} else {
-			// Coordinator failures are not an external CI attempt. Park the
-			// source for human attention rather than triggering queue retries.
-			lifecycle.Result = source.ResultBlocked
-			lifecycle.Error = "coordinator failed"
+			// A coordinator failure is an operational ending, never a
+			// decision: it settles as the source-neutral failed result
+			// (Dispatch's "failed" outcome) and leaves the item active, so
+			// the source's own attempt policy governs the re-offer. The
+			// bounded diagnostic category and reason ride the report so the
+			// source can tell this ending apart from a genuine NeedsHuman.
+			lifecycle.Result = source.ResultFailed
+			lifecycle.Error = operationalFailureSummary(intent.diagnostic)
 		}
 	case courierv1alpha1.PhaseHandedOff:
 		lifecycle.Result = source.ResultHandedOff
@@ -2713,6 +3070,19 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 			lifecycle.Error = "run requires human intervention"
 		}
 		lifecycle.BlockedReportParksPRFix = intent.skipPRFixQueueMark
+		// The rebase semantic-conflict refusal rides the blocked report as
+		// bounded evidence for the source's episode transfer (#1077); the
+		// slice is copied so the lifecycle never aliases the durable status.
+		if intent.diagnostic != nil && intent.diagnostic.RebaseRefusal != nil {
+			refusal := intent.diagnostic.RebaseRefusal
+			lifecycle.RebaseRefusal = &source.RebaseRefusal{
+				Kind:               refusal.Kind,
+				ConflictingFiles:   slices.Clone(refusal.ConflictingFiles),
+				Explanation:        refusal.Explanation,
+				BaseRef:            refusal.BaseRef,
+				ExpectedRemoteHead: refusal.ExpectedRemoteHead,
+			}
+		}
 	case courierv1alpha1.PhaseBlockedExternal:
 		lifecycle.Result = source.ResultBlockedExternal
 		lifecycle.Error = intent.error
@@ -2737,6 +3107,18 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 // It includes only changed operator-owned fields, preserving harness-owned
 // fields that the patch omits.
 func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
+	return r.applyStatusPatch(ctx, before, after, false)
+}
+
+// patchStatusFenced is the settlement write: it applies the same status diff
+// only to the run incarnation behind the observed UID, so a run deleted and
+// recreated under the same name between the observation and the write is
+// never terminalized by the old incarnation's ending.
+func (r *CoderRunReconciler) patchStatusFenced(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
+	return r.applyStatusPatch(ctx, before, after, true)
+}
+
+func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after *courierv1alpha1.CoderRun, fenced bool) error {
 	if before == nil || after == nil {
 		return errors.New("coderun controller: status patch requires a run")
 	}
@@ -2770,6 +3152,11 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 	if before.Status.NoChangeSettleHeadSHA != after.Status.NoChangeSettleHeadSHA {
 		settleHead := after.Status.NoChangeSettleHeadSHA
 		fields.NoChangeSettleHeadSHA = &settleHead
+	}
+	// ReviewerFollowUp is set once: the one bounded follow-up record is
+	// emitted on the nil-to-set transition and never cleared (#1118).
+	if before.Status.ReviewerFollowUp == nil && after.Status.ReviewerFollowUp != nil {
+		fields.ReviewerFollowUp = after.Status.ReviewerFollowUp
 	}
 	if before.Status.PR != after.Status.PR {
 		fields.PR = after.Status.PR
@@ -2844,6 +3231,20 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 	}
 	if before.Status.TerminalDiagnostic == nil && after.Status.TerminalDiagnostic != nil {
 		fields.TerminalDiagnostic = after.Status.TerminalDiagnostic
+	}
+	// The escalation record belongs to the settling transition (#930): the
+	// operator writes the record it stamped, even over the control's fenced
+	// pre-exit write, because At is when the operator recorded it. A clear
+	// is supersession: a record fenced to a different coordinator, or a
+	// hand-off that never escalated, describes an ending that was never
+	// observed, so classification drops it and status carries only the
+	// ending the run actually settled.
+	if !reflect.DeepEqual(before.Status.Escalation, after.Status.Escalation) {
+		if after.Status.Escalation == nil {
+			fields.ClearEscalation()
+		} else {
+			fields.Escalation = after.Status.Escalation
+		}
 	}
 	// CIPark is the operator-owned park record (#475). It is replaceable,
 	// not set-once: the operator rewrites it as the park advances, and an
@@ -2945,7 +3346,13 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 		return nil
 	}
 	writer := status.NewOperatorWriter(r.statusWriter())
-	if err := writer.Patch(ctx, client.ObjectKeyFromObject(after), fields); err != nil {
+	var err error
+	if fenced {
+		err = writer.PatchFenced(ctx, client.ObjectKeyFromObject(after), fields, string(after.UID))
+	} else {
+		err = writer.Patch(ctx, client.ObjectKeyFromObject(after), fields)
+	}
+	if err != nil {
 		return err
 	}
 	// Metrics are recorded only after a successful status write, matching the
@@ -3112,11 +3519,73 @@ type terminationMessage struct {
 	Category        string                                   `json:"category,omitempty"`
 	Summary         *courierv1alpha1.RunTelemetry            `json:"summary"`
 	WorkspaceSafety *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspace_safety,omitempty"`
+	// Escalation carries the escalation record of an escalated ending (#930).
+	// The coordinator leaves the incarnation fence and the instant unstamped:
+	// the operator stamps both when it records the escalation.
+	Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
+	// RebaseRefusal is the executor's bounded structured refusal evidence for
+	// a rebase semantic conflict (#1077); absent on every other ending.
+	RebaseRefusal *courierv1alpha1.RebaseRefusalEvidence `json:"rebase_refusal,omitempty"`
 	// ProviderResetAfterSeconds is the producer-bounded (#866) quota-reset
 	// hint on a capacity_exhausted ending: seconds from the validated handoff
 	// until the exhausted allowance may return. Absent on every other ending,
 	// where it carries no meaning.
 	ProviderResetAfterSeconds int64 `json:"provider_reset_after_seconds,omitempty"`
+	// Notice is the executor's bounded receipt for delivering the human-attention
+	// notice on a needs-decision or external-blocker ending, carried apart from
+	// the work outcome (#942). It is copied onto the terminal diagnostic only
+	// after validation, and never read to decide the phase or result.
+	Notice *courierv1alpha1.NoticeDelivery `json:"notice,omitempty"`
+}
+
+// maxEscalationTargetRunes bounds the escalation target the operator records.
+// It matches the API's own bound on status.escalation.target, which
+// kubebuilder's MaxLength=253 measures in Unicode code points, so a target
+// that passes admission always passes here too — a multibyte target is never
+// dropped for its byte length alone.
+const maxEscalationTargetRunes = 253
+
+// grantedEscalation validates an escalation record (#930) against the
+// escalation target the run's lane grants the observed coordinator. The
+// target is the lane's routing authority, never model text: a record naming
+// any target other than the granted one — compared verbatim, so a padded
+// spelling is rejected here exactly as the broker rejects it — or one that
+// fails the shared bounds and brief validation yields nil, so a misdirected
+// declaration is never believed or forwarded to the source.
+func grantedEscalation(in *courierv1alpha1.Escalation, grantedTarget string) *courierv1alpha1.Escalation {
+	record := boundedEscalation(in)
+	if record == nil || grantedTarget == "" || in.Target != grantedTarget {
+		return nil
+	}
+	return record
+}
+
+// boundedEscalation validates an escalation record carried by a termination
+// handoff (#930). The record is trusted whole: an out-of-bound target, a
+// brief that fails the shared validation, or an absent record yields nil, so
+// a malformed declaration is never partially believed. Bounds only: the
+// caller checks the target against the lane's grant.
+func boundedEscalation(in *courierv1alpha1.Escalation) *courierv1alpha1.Escalation {
+	if in == nil {
+		return nil
+	}
+	target := strings.TrimSpace(in.Target)
+	if target == "" || utf8.RuneCountInString(target) > maxEscalationTargetRunes {
+		return nil
+	}
+	brief := in.Brief
+	if err := executor.ValidateEscalationBrief(&brief); err != nil {
+		return nil
+	}
+	return &courierv1alpha1.Escalation{
+		Target: target,
+		Brief: courierv1alpha1.EscalationBrief{
+			DecisionNeeded:         brief.DecisionNeeded,
+			AlternativesConsidered: append([]string(nil), brief.AlternativesConsidered...),
+			Evidence:               brief.Evidence,
+			WorkCompleted:          brief.WorkCompleted,
+		},
+	}
 }
 
 func boundedWorkspaceSafety(in *courierv1alpha1.WorkspaceSafetyEvidence) *courierv1alpha1.WorkspaceSafetyEvidence {
@@ -3130,6 +3599,91 @@ func boundedWorkspaceSafety(in *courierv1alpha1.WorkspaceSafetyEvidence) *courie
 		return value
 	}
 	return &courierv1alpha1.WorkspaceSafetyEvidence{State: in.State, Branch: bound(in.Branch, 256), Head: bound(in.Head, 128), RemoteHead: bound(in.RemoteHead, 128)}
+}
+
+// boundedNoticeDelivery validates the notice receipt a validated handoff carried
+// (#942). Only a known delivery state survives; an unknown state or an
+// over-long identifier is dropped rather than persisted, so a malformed or
+// inflated handoff can never reach the durable status or the read model. The
+// receipt never changes the phase, result, or category — it is copied beside
+// them.
+func boundedNoticeDelivery(in *courierv1alpha1.NoticeDelivery) *courierv1alpha1.NoticeDelivery {
+	if in == nil {
+		return nil
+	}
+	switch in.State {
+	case courierv1alpha1.NoticeDeliveryNotAttempted,
+		courierv1alpha1.NoticeDeliveryPosted,
+		courierv1alpha1.NoticeDeliveryFailed,
+		courierv1alpha1.NoticeDeliveryUnknown:
+	default:
+		return nil
+	}
+	bound := func(value string, max int) string {
+		if len(value) > max {
+			return ""
+		}
+		return value
+	}
+	return &courierv1alpha1.NoticeDelivery{
+		State:     in.State,
+		NoticeID:  bound(in.NoticeID, 128),
+		CommentID: bound(in.CommentID, 128),
+	}
+}
+
+// boundedRebaseRefusal re-bounds the executor's refusal evidence before it
+// reaches the durable status (#1077): the executor already bounded it, but a
+// handoff this operator did not produce must never write an oversized or
+// control-character-bearing value onto the run.
+func boundedRebaseRefusal(in *courierv1alpha1.RebaseRefusalEvidence) *courierv1alpha1.RebaseRefusalEvidence {
+	if in == nil || strings.TrimSpace(in.Kind) == "" {
+		return nil
+	}
+	kind := strings.TrimSpace(in.Kind)
+	if utf8.RuneCountInString(kind) > 64 {
+		kind = string([]rune(kind)[:64])
+	}
+	files := make([]string, 0, len(in.ConflictingFiles))
+	for _, file := range in.ConflictingFiles {
+		file = strings.TrimSpace(file)
+		if file == "" || utf8.RuneCountInString(file) > 200 || hasControlChar(file) {
+			continue
+		}
+		files = append(files, file)
+		if len(files) == 20 {
+			break
+		}
+	}
+	explanation := terminalDiagnosticRedactor.Redact(strings.TrimSpace(in.Explanation))
+	if utf8.RuneCountInString(explanation) > 1000 {
+		explanation = string([]rune(explanation)[:1000])
+	}
+	baseRef := strings.TrimSpace(in.BaseRef)
+	if utf8.RuneCountInString(baseRef) > 200 {
+		baseRef = string([]rune(baseRef)[:200])
+	}
+	remoteHead := strings.TrimSpace(in.ExpectedRemoteHead)
+	if utf8.RuneCountInString(remoteHead) > 100 {
+		remoteHead = string([]rune(remoteHead)[:100])
+	}
+	return &courierv1alpha1.RebaseRefusalEvidence{
+		Kind:               kind,
+		ConflictingFiles:   files,
+		Explanation:        explanation,
+		BaseRef:            baseRef,
+		ExpectedRemoteHead: remoteHead,
+	}
+}
+
+// hasControlChar reports whether text carries a C0 control character or DEL.
+func hasControlChar(text string) bool {
+	for _, r := range text {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func validTerminationPhaseResult(exitCode int32, phase, result string) bool {
@@ -3228,6 +3782,18 @@ func providerResetDeadline(now time.Time, pod *corev1.Pod) (*metav1.Time, bool) 
 	return &metav1.Time{Time: now.UTC().Add(time.Duration(seconds) * time.Second)}, true
 }
 
+// coordinatorHandoffNotice reads the notice-delivery receipt a validated
+// termination handoff carried and returns it bounded and validated (#942). An
+// absent or invalid receipt yields nil; the read is advisory and never decides
+// the run's phase, result, or category.
+func coordinatorHandoffNotice(pod *corev1.Pod) *courierv1alpha1.NoticeDelivery {
+	message, valid := parseCoordinatorTermination(pod)
+	if !valid {
+		return nil
+	}
+	return boundedNoticeDelivery(message.Notice)
+}
+
 func coordinatorTermination(pod *corev1.Pod) (int32, string, string, *courierv1alpha1.RunTelemetry, bool) {
 	if pod == nil {
 		return 0, "", "", nil, false
@@ -3254,6 +3820,11 @@ const exitDeclaredNoChange = 3
 // outcomeBlockedExternal is the executor's declared external-prerequisite
 // outcome, carried in the trusted termination handoff on exit 2.
 const outcomeBlockedExternal = "blocked_external"
+
+// outcomeEscalated is the executor's declared escalation outcome (#930),
+// carried in the trusted termination handoff on exit 2. It marks a lane
+// transfer, so the ending parks like a decision without being one.
+const outcomeEscalated = "escalated"
 
 // exitNeedsHuman is the executor's NeedsHuman exit: a declared decision or
 // external block, or a guard refusal.
@@ -3326,7 +3897,8 @@ func phaseForExit(mode courierv1alpha1.Mode, exitCode int32, outcome string) cou
 func nativeResultKindOf(message terminationMessage) courierv1alpha1.NativeResultKind {
 	switch kind := courierv1alpha1.NativeResultKind(strings.TrimSpace(message.ResultKind)); kind {
 	case courierv1alpha1.NativeResultPublished, courierv1alpha1.NativeResultNoChange,
-		courierv1alpha1.NativeResultNeedsHuman, courierv1alpha1.NativeResultBlockedExternal,
+		courierv1alpha1.NativeResultNeedsHuman, courierv1alpha1.NativeResultEscalated,
+		courierv1alpha1.NativeResultBlockedExternal,
 		courierv1alpha1.NativeResultCapacityExhausted, courierv1alpha1.NativeResultBudgetExhausted,
 		courierv1alpha1.NativeResultWorkloadFailed,
 		courierv1alpha1.NativeResultInfrastructureFailed:
@@ -3360,6 +3932,18 @@ func trustedNativeResult(run *courierv1alpha1.CoderRun, pod *corev1.Pod) (courie
 	return courierv1alpha1.NativeResult{}, false
 }
 
+// escalatedEnding reports whether the ending is an escalation (#930). A
+// trusted native result is authoritative: when one exists, only its kind can
+// declare an escalation — a handoff declaring escalated cannot turn another
+// trusted ending (a workload failure, say) into an escalation. Without a
+// trusted result, the outcome the handoff carries decides.
+func escalatedEnding(terminationOutcome string, trustedKind courierv1alpha1.NativeResultKind) bool {
+	if trustedKind != "" {
+		return trustedKind == courierv1alpha1.NativeResultEscalated
+	}
+	return strings.TrimSpace(terminationOutcome) == outcomeEscalated
+}
+
 // phaseForNativeResult maps the trusted native terminal result onto the run's
 // next phase (#127). The routes mirror the legacy exit-code mapping exactly —
 // a published or no-change result still only hands the run to the operator's
@@ -3386,6 +3970,11 @@ func phaseForNativeResult(mode courierv1alpha1.Mode, kind courierv1alpha1.Native
 		}
 		return courierv1alpha1.PhaseAwaitingReview
 	case courierv1alpha1.NativeResultNeedsHuman:
+		return courierv1alpha1.PhaseNeedsHuman
+	case courierv1alpha1.NativeResultEscalated:
+		// An escalated ending parks like a decision without being one: the
+		// work moved to the lane's escalation target, so the run is never
+		// failed and never consumes a failed-attempt budget.
 		return courierv1alpha1.PhaseNeedsHuman
 	case courierv1alpha1.NativeResultBlockedExternal, courierv1alpha1.NativeResultCapacityExhausted:
 		return courierv1alpha1.PhaseBlockedExternal

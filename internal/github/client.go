@@ -142,6 +142,9 @@ type PullRequest struct {
 	MergedAt       string `json:"merged_at"`
 	Head           Ref    `json:"head"`
 	Base           Ref    `json:"base"`
+	User           struct {
+		Login string `json:"login"`
+	} `json:"user"`
 }
 
 // Ref identifies a branch and its current commit in a pull request response.
@@ -508,6 +511,19 @@ func (c *Client) AddComment(ctx context.Context, owner, repo string, number int,
 func (c *Client) CreateComment(ctx context.Context, owner, repo string, number int, body string) error {
 	_, err := c.AddComment(ctx, owner, repo, number, body)
 	return err
+}
+
+// Viewer is the GitHub account the client's credential authenticates as.
+type Viewer struct {
+	Login string `json:"login"`
+}
+
+// GetViewer resolves the account this client's credential authenticates as,
+// which is the identity every comment it posts is attributed to.
+func (c *Client) GetViewer(ctx context.Context) (Viewer, error) {
+	var out Viewer
+	err := c.doJSON(ctx, http.MethodGet, "user", nil, &out)
+	return out, err
 }
 
 // conversationListPageCap bounds the conversation and review listings.

@@ -2237,7 +2237,10 @@ durable reason is code-owned per kind (`NativeResultReason`), bounded by the
 shared `MaxNativeResultReasonBytes` contract the CRD validation, the broker
 writer, and the control binary all use; the coordinator's declared evidence,
 question, or missing-dependency text (model data) stays on the termination
-handoff and the source report and never lands on durable status.
+handoff and the source report and never lands on durable status. The
+redacted escalation brief (#930) is the one exception: it rides the same
+fenced write as the result it belongs to, so a lost handoff cannot lose the
+record.
 
 The operator consumes the result only when it fences to the coordinator pod
 whose termination it is classifying, so a stale incarnation's result can never

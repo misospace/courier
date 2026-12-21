@@ -478,7 +478,7 @@ type CIRepairContext struct {
 // TerminalDiagnosticCategory is the stable classification of a terminal run's
 // cause, derived only from evidence the operator observed. Unknown is used
 // whenever evidence is missing or ambiguous; a cause is never invented.
-// +kubebuilder:validation:Enum=executor-crash;model-transport-error;continuation-exhaustion;verifier-rejection;kubernetes-failure;needs-decision;blocked-external;capacity-exhaustion;provider-unavailable;forge-unavailable;workload-failure;infrastructure-failure;unknown
+// +kubebuilder:validation:Enum=executor-crash;model-transport-error;continuation-exhaustion;verifier-rejection;kubernetes-failure;needs-decision;blocked-external;escalated;capacity-exhaustion;provider-unavailable;forge-unavailable;workload-failure;infrastructure-failure;unknown
 type TerminalDiagnosticCategory string
 
 const (
@@ -504,6 +504,11 @@ const (
 	// TerminalDiagnosticCategoryBlockedExternal: the coordinator declared it
 	// was blocked on an external prerequisite.
 	TerminalDiagnosticCategoryBlockedExternal TerminalDiagnosticCategory = "blocked-external"
+	// TerminalDiagnosticCategoryEscalated: the coordinator declared it needed
+	// a design decision it could not settle, and the run's lane granted an
+	// escalation target (#930). It is a lane transfer, not a failure and not
+	// a human decision.
+	TerminalDiagnosticCategoryEscalated TerminalDiagnosticCategory = "escalated"
 	// TerminalDiagnosticCategoryCapacityExhaustion is a structured, affirmative
 	// signal that execution capacity (not task correctness) was exhausted.
 	TerminalDiagnosticCategoryCapacityExhaustion TerminalDiagnosticCategory = "capacity-exhaustion"
@@ -545,6 +550,74 @@ type WorkspaceSafetyEvidence struct {
 	RemoteHead string `json:"remoteHead,omitempty"`
 }
 
+// NoticeDeliveryState is the bounded delivery state of a human-attention
+// notice — a needs-decision question or an external-blocker explanation —
+// recorded apart from the run's work outcome: a notice that never arrived does
+// not make correct work fail, and a delivered notice never makes work succeed
+// (#942).
+// +kubebuilder:validation:Enum=not_attempted;posted;failed;unknown
+type NoticeDeliveryState string
+
+const (
+	// NoticeDeliveryNotAttempted: nothing was submitted — the run was stale or
+	// cancelled, no target resolved, or the forge write was refused before
+	// submission (capability unavailable). Pre-submit refusals land here.
+	NoticeDeliveryNotAttempted NoticeDeliveryState = "not_attempted"
+	// NoticeDeliveryPosted: a forge response confirmed the comment, or an
+	// authoritative re-read found the notice already present for this identity.
+	NoticeDeliveryPosted NoticeDeliveryState = "posted"
+	// NoticeDeliveryFailed: the forge was reached and definitively refused the
+	// write (a non-availability answer), so no notice exists for this identity.
+	NoticeDeliveryFailed NoticeDeliveryState = "failed"
+	// NoticeDeliveryUnknown: the write may or may not have landed — a lost
+	// response, a transient forge failure, or a reconciliation read that could
+	// not rule out an earlier write, in which case the notice is withheld.
+	// Never proof of failure, so no blind retry.
+	NoticeDeliveryUnknown NoticeDeliveryState = "unknown"
+)
+
+// NoticeDelivery is the durable, bounded receipt of one human-attention
+// notice's delivery to the run's issue or pull request, carried separately
+// from the terminal work outcome (#942). It records only a machine-readable
+// state and identifiers: no question, blocker text, or forge error is retained,
+// so a receipt can never leak a token or unbounded model-authored text.
+type NoticeDelivery struct {
+	// State is the bounded delivery state.
+	State NoticeDeliveryState `json:"state"`
+	// NoticeID is the deterministic identity scoped to run, incarnation,
+	// outcome, and intended target, so reconciliation recognizes the same notice
+	// and never duplicates it.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	NoticeID string `json:"noticeID,omitempty"`
+	// CommentID is the forge-assigned comment identity, recorded only when a
+	// write response or an authoritative re-read observed it.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	CommentID string `json:"commentID,omitempty"`
+}
+
+// RebaseRefusalEvidence is the bounded, structured non-mechanical-conflict
+// refusal the mechanical rebase executor reports when a semantic conflict
+// stops an attempt (#1077). It is evidence for the source's episode transfer,
+// never an identity input, and never fabricated from prose.
+type RebaseRefusalEvidence struct {
+	// +kubebuilder:validation:MaxLength=64
+	Kind string `json:"kind"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=20
+	ConflictingFiles []string `json:"conflictingFiles,omitempty"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=1000
+	Explanation string `json:"explanation,omitempty"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=200
+	BaseRef string `json:"baseRef,omitempty"`
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=100
+	ExpectedRemoteHead string `json:"expectedRemoteHead,omitempty"`
+}
+
 // TerminalDiagnostic is the durable, bounded, redacted record of how a run's
 // coordinator ended. The operator captures it before pod cleanup so the cause
 // survives pod deletion and controller restart. It is best-effort: absent when
@@ -579,6 +652,15 @@ type TerminalDiagnostic struct {
 	// missing, malformed, or out of bounds; the operator never invents one.
 	// +optional
 	ProviderResetAt *metav1.Time `json:"providerResetAt,omitempty"`
+	// Notice reports delivery of the human-attention notice for a
+	// needs-decision or external-blocker ending, kept separate from the work
+	// outcome so the operator read model distinguishes a terminal needs-human
+	// from confirmed or missing notice delivery (#942). Absent when the ending
+	// asked for no notice or the handoff carried no delivery receipt.
+	// +optional
+	Notice *NoticeDelivery `json:"notice,omitempty"`
+	// +optional
+	RebaseRefusal *RebaseRefusalEvidence `json:"rebaseRefusal,omitempty"`
 }
 
 // TerminalContainerDiagnostic is the bounded pod/container identity retained
@@ -633,7 +715,7 @@ type TerminalContainerDiagnostic struct {
 // is the workload/infrastructure split: an infrastructure failure is the
 // relaunch/resume case bounded by the crashloop counter (HARNESS.md §8), not
 // a terminal verdict on the work.
-// +kubebuilder:validation:Enum=published;no_change;needs_human;blocked_external;capacity_exhausted;budget_exhausted;workload_failed;infrastructure_failed
+// +kubebuilder:validation:Enum=published;no_change;needs_human;escalated;blocked_external;capacity_exhausted;budget_exhausted;workload_failed;infrastructure_failed
 type NativeResultKind string
 
 const (
@@ -649,6 +731,11 @@ const (
 	NativeResultNoChange NativeResultKind = "no_change"
 	// NativeResultNeedsHuman: a genuine human decision the run cannot make.
 	NativeResultNeedsHuman NativeResultKind = "needs_human"
+	// NativeResultEscalated: the run needs a design decision it could not
+	// settle within its brief, and its lane granted an escalation target
+	// (#930). The work transfers to that target; it is neither a failure nor
+	// a human park.
+	NativeResultEscalated NativeResultKind = "escalated"
 	// NativeResultBlockedExternal: a recoverable wait on an external
 	// prerequisite; the source item stays active.
 	NativeResultBlockedExternal NativeResultKind = "blocked_external"
@@ -696,6 +783,8 @@ func NativeResultReason(kind NativeResultKind) string {
 		return "coordinator declared no change needed"
 	case NativeResultNeedsHuman:
 		return "coordinator requested a human decision"
+	case NativeResultEscalated:
+		return "coordinator escalated an unresolved design question"
 	case NativeResultBlockedExternal:
 		return "coordinator blocked on an external prerequisite"
 	case NativeResultCapacityExhausted:
@@ -848,6 +937,107 @@ type NoChangeClose struct {
 	CoordinatorPodUID string `json:"coordinatorPodUID"`
 	// At is when trusted control recorded the conclusion, before process exit.
 	At metav1.Time `json:"at"`
+}
+
+// MaxEscalationTargetChars bounds one escalation target. It mirrors the
+// CRD's own MaxLength=253 on the escalation target, which counts Unicode
+// code points; markers cannot reference Go constants, so the constant is
+// named after the schema and both carry the same value.
+const MaxEscalationTargetChars = 253
+
+// Bounds for the escalation brief a run declares with the escalated outcome
+// (#930). They are byte bounds, not character bounds: the brief travels
+// through the kubelet termination-message budget, which is counted in bytes,
+// and a multi-byte character must not be able to push the handoff line past
+// it. The kubebuilder MaxLength markers on the fields below carry the same
+// numbers as character bounds, so the schema is never looser than the code.
+const (
+	// MaxEscalationDecisionBytes bounds the decision the run needs settled.
+	MaxEscalationDecisionBytes = 512
+	// MaxEscalationAlternatives bounds how many alternatives the brief lists.
+	MaxEscalationAlternatives = 4
+	// MaxEscalationAlternativeBytes bounds one listed alternative.
+	MaxEscalationAlternativeBytes = 128
+	// MaxEscalationEvidenceBytes bounds the evidence the brief cites.
+	MaxEscalationEvidenceBytes = 512
+	// MaxEscalationWorkCompletedBytes bounds the account of work already done.
+	MaxEscalationWorkCompletedBytes = 512
+)
+
+// EscalationBrief is the coordinator's bounded escalation brief (#930): the
+// design decision the run could not settle, the alternatives it weighed, the
+// evidence it observed, and the work it already completed. Every field is
+// model-authored text — it is a proposal for the escalation target to judge,
+// never an authorization and never a verdict on the work.
+//
+// The brief travels with the run's terminal handoff and reaches the source
+// with the escalation report. It never authorizes anything by itself.
+type EscalationBrief struct {
+	// DecisionNeeded states the design decision the run could not settle
+	// within its brief.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	DecisionNeeded string `json:"decisionNeeded"`
+	// AlternativesConsidered lists the alternatives the run weighed and why
+	// it could not choose between them.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:items:MaxLength=128
+	AlternativesConsidered []string `json:"alternativesConsidered,omitempty"`
+	// Evidence states what the run observed that makes the decision
+	// necessary.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	Evidence string `json:"evidence,omitempty"`
+	// WorkCompleted states the work the run finished before escalating, so
+	// the escalation target does not redo it.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	WorkCompleted string `json:"workCompleted,omitempty"`
+}
+
+// Escalation is the durable record of a run's escalation (#930): the target
+// the work was routed to and the brief the run handed over with it. The
+// operator writes it from the coordinator's terminal handoff, fenced to the
+// coordinator incarnation that declared the escalation.
+//
+// The target is operator configuration, not model text: the run's lane
+// declared it. The brief is model text and is a proposal only — the
+// escalation target applies its own policy to it.
+type Escalation struct {
+	// Target is the escalation target identity the work was routed to.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Target string `json:"target"`
+	// Brief is the coordinator's bounded escalation brief.
+	Brief EscalationBrief `json:"brief"`
+	// CoordinatorPodUID is the coordinator incarnation that declared the
+	// escalation. It is the fence: the operator records the escalation only
+	// from the coordinator pod whose termination carries the same UID.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	CoordinatorPodUID string `json:"coordinatorPodUID,omitempty"`
+	// At is when the operator recorded the escalation.
+	At metav1.Time `json:"at"`
+}
+
+// ReviewerFollowUpRecord is the durable record of the one bounded reviewer
+// follow-up a declared no-change fix-pr run posted after the forge reading
+// showed a reviewer's questions answered without a push (#1118). It is the
+// run's wait marker: one record per run, written before the follow-up notice
+// posts, so a status-patch failure or controller restart never posts a second
+// notice; a post lost after the record ends in the bound's park, not a replay.
+type ReviewerFollowUpRecord struct {
+	// At is when the follow-up wait was recorded: the record lands first and
+	// the notice posts with it. It bounds the wait: the run parks for an
+	// operator once the follow-up bound passes without a reviewer answer.
+	At metav1.Time `json:"at"`
+	// HeadSHA is the pull request head the follow-up was posted against. The
+	// wait re-reads the forge review state as fresh evidence on every wake;
+	// this records the head the single notice was published against.
+	// +optional
+	HeadSHA string `json:"headSHA,omitempty"`
 }
 
 // ActiveOperation is one concurrently dispatched tool/subagent operation in
@@ -1153,6 +1343,18 @@ type CoderRunStatus struct {
 	// +optional
 	DeclaredNoChange bool `json:"declaredNoChange,omitempty"`
 
+	// ReviewerFollowUp records the one bounded reviewer follow-up a declared
+	// no-change fix-pr run posted after the forge reading showed a reviewer's
+	// questions answered by the run's own author without a push (#1118). The
+	// follow-up posts exactly once: the record is written before the post, so
+	// no restart or failed patch posts it twice. The record's time bounds the
+	// wait: each wake re-reads the forge review state as fresh evidence under
+	// the same settlement gate, and a reviewer that never answers parks the
+	// run for an operator once the bound passes. Nil means no follow-up was
+	// started.
+	// +optional
+	ReviewerFollowUp *ReviewerFollowUpRecord `json:"reviewerFollowUp,omitempty"`
+
 	// NoChange is the durable, incarnation-fenced record of a resolve-issue
 	// run's grounded no-change conclusion (#720): the ask was declared
 	// already satisfied by existing work, with per-criterion pinned
@@ -1160,6 +1362,14 @@ type CoderRunStatus struct {
 	// policy judges, never closure authorization on the model's word.
 	// +optional
 	NoChange *NoChangeClose `json:"noChange,omitempty"`
+
+	// Escalation is the durable, incarnation-fenced record of a run's
+	// escalation (#930): the target the unresolved design question was
+	// routed to, with the coordinator's brief. Its presence marks the run as
+	// a lane transfer rather than a failure or a human park. Absent for every
+	// other ending.
+	// +optional
+	Escalation *Escalation `json:"escalation,omitempty"`
 
 	// LifecycleReportRetryToken records the last explicit retry token handled for an unsupported lifecycle result; it is an opaque, non-secret value limited to 128 Unicode code points.
 	// +optional

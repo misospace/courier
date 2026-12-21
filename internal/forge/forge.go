@@ -208,6 +208,13 @@ type PullRequest struct {
 	Draft    bool
 	URL      string
 	Merged   bool
+	// Author is the forge-reported login of the account that opened the
+	// request, when the forge reports one. It is the forge-verified identity
+	// of the change's author, so a consumer that gates review authority on
+	// independence — a trusted reviewer must never approve its own pull
+	// request — reads it here. An empty value means the forge reported no
+	// author and the comparison cannot be established.
+	Author string
 	// Mergeable is the forge's current answer to whether the request's head
 	// can merge into its base ref. Nil means the forge gave no answer — the
 	// computation is still pending, or the provider does not report
@@ -252,6 +259,13 @@ type Review struct {
 	// unattributed.
 	AuthorAssociation string
 }
+
+// CourierNoticeMarkerPrefix is the first-line prefix of every Courier-authored
+// notice comment: Courier writes it as the body's exact first line, never as
+// model text and never carrying a secret. A consumer that must not read
+// Courier's own writes as fresh participant feedback matches this prefix; the
+// identity suffix after it is producer-defined.
+const CourierNoticeMarkerPrefix = "<!-- courier-notice:"
 
 // Comment is a provider-neutral comment on a pull request or work item.
 type Comment struct {
@@ -391,6 +405,18 @@ type LabeledWorkItemLister interface {
 // mutation is part of the contract.
 type WorkItemLabelMutator interface {
 	RemoveWorkItemLabel(context.Context, WorkItemRef, string /* label */) error
+}
+
+// PublisherResolver optionally reports the forge login the provider's current
+// credential publishes as. Supporting it is not universal: a credential that
+// cannot vouch for its own identity simply does not implement this, and a
+// consumer reconciling one managed body must then withhold rather than accept
+// an attributed marker it cannot tie to its own publisher.
+type PublisherResolver interface {
+	// AuthenticatedPublisher reports the login the provider's credential
+	// authenticates as. An empty login means the credential cannot provide a
+	// trustworthy publisher identity, which a caller must read as unknown.
+	AuthenticatedPublisher(ctx context.Context) (string, error)
 }
 
 // Provider interface remains the model-influenced forge surface.

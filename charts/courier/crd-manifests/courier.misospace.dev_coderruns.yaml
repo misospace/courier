@@ -576,6 +576,71 @@ spec:
                   the run pushed nothing, so its terminal source report must state that no
                   change was pushed rather than claim a fix was pushed.
                 type: boolean
+              escalation:
+                description: |-
+                  Escalation is the durable, incarnation-fenced record of a run's
+                  escalation (#930): the target the unresolved design question was
+                  routed to, with the coordinator's brief. Its presence marks the run as
+                  a lane transfer rather than a failure or a human park. Absent for every
+                  other ending.
+                properties:
+                  at:
+                    description: At is when the operator recorded the escalation.
+                    format: date-time
+                    type: string
+                  brief:
+                    description: Brief is the coordinator's bounded escalation brief.
+                    properties:
+                      alternativesConsidered:
+                        description: |-
+                          AlternativesConsidered lists the alternatives the run weighed and why
+                          it could not choose between them.
+                        items:
+                          maxLength: 128
+                          type: string
+                        maxItems: 4
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      decisionNeeded:
+                        description: |-
+                          DecisionNeeded states the design decision the run could not settle
+                          within its brief.
+                        maxLength: 512
+                        minLength: 1
+                        type: string
+                      evidence:
+                        description: |-
+                          Evidence states what the run observed that makes the decision
+                          necessary.
+                        maxLength: 512
+                        type: string
+                      workCompleted:
+                        description: |-
+                          WorkCompleted states the work the run finished before escalating, so
+                          the escalation target does not redo it.
+                        maxLength: 512
+                        type: string
+                    required:
+                    - decisionNeeded
+                    type: object
+                  coordinatorPodUID:
+                    description: |-
+                      CoordinatorPodUID is the coordinator incarnation that declared the
+                      escalation. It is the fence: the operator records the escalation only
+                      from the coordinator pod whose termination carries the same UID.
+                    maxLength: 128
+                    type: string
+                  target:
+                    description: Target is the escalation target identity the work
+                      was routed to.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - at
+                - brief
+                - target
+                type: object
               failedCheckFingerprint:
                 description: FailedCheckFingerprint is the compact identity (head
                   plus sorted check names) of the last fully-failed CI observation
@@ -719,6 +784,7 @@ spec:
                     - published
                     - no_change
                     - needs_human
+                    - escalated
                     - blocked_external
                     - capacity_exhausted
                     - budget_exhausted
@@ -1048,6 +1114,34 @@ spec:
                 - requestedAt
                 - state
                 type: object
+              reviewerFollowUp:
+                description: |-
+                  ReviewerFollowUp records the one bounded reviewer follow-up a declared
+                  no-change fix-pr run posted after the forge reading showed a reviewer's
+                  questions answered by the run's own author without a push (#1118). The
+                  follow-up posts exactly once: the record is written before the post, so
+                  no restart or failed patch posts it twice. The record's time bounds the
+                  wait: each wake re-reads the forge review state as fresh evidence under
+                  the same settlement gate, and a reviewer that never answers parks the
+                  run for an operator once the bound passes. Nil means no follow-up was
+                  started.
+                properties:
+                  at:
+                    description: |-
+                      At is when the follow-up wait was recorded: the record lands first and
+                      the notice posts with it. It bounds the wait: the run parks for an
+                      operator once the follow-up bound passes without a reviewer answer.
+                    format: date-time
+                    type: string
+                  headSHA:
+                    description: |-
+                      HeadSHA is the pull request head the follow-up was posted against. The
+                      wait re-reads the forge review state as fresh evidence on every wake;
+                      this records the head the single notice was published against.
+                    type: string
+                required:
+                - at
+                type: object
               runDuration:
                 description: |-
                   RunDuration is the human-readable time between StartedAt and FinishedAt,
@@ -1215,6 +1309,7 @@ spec:
                     - kubernetes-failure
                     - needs-decision
                     - blocked-external
+                    - escalated
                     - capacity-exhaustion
                     - provider-unavailable
                     - forge-unavailable
@@ -1278,6 +1373,38 @@ spec:
                       container terminated and reported one.
                     format: int32
                     type: integer
+                  notice:
+                    description: |-
+                      Notice reports delivery of the human-attention notice for a
+                      needs-decision or external-blocker ending, kept separate from the work
+                      outcome so the operator read model distinguishes a terminal needs-human
+                      from confirmed or missing notice delivery (#942). Absent when the ending
+                      asked for no notice or the handoff carried no delivery receipt.
+                    properties:
+                      commentID:
+                        description: |-
+                          CommentID is the forge-assigned comment identity, recorded only when a
+                          write response or an authoritative re-read observed it.
+                        maxLength: 128
+                        type: string
+                      noticeID:
+                        description: |-
+                          NoticeID is the deterministic identity scoped to run, incarnation,
+                          outcome, and intended target, so reconciliation recognizes the same notice
+                          and never duplicates it.
+                        maxLength: 128
+                        type: string
+                      state:
+                        description: State is the bounded delivery state.
+                        enum:
+                        - not_attempted
+                        - posted
+                        - failed
+                        - unknown
+                        type: string
+                    required:
+                    - state
+                    type: object
                   observedAt:
                     description: ObservedAt is when the operator captured this diagnostic.
                     format: date-time
@@ -1300,6 +1427,33 @@ spec:
                     description: Reason is a short, redacted, length-bounded explanation.
                     maxLength: 1024
                     type: string
+                  rebaseRefusal:
+                    description: |-
+                      RebaseRefusalEvidence is the bounded, structured non-mechanical-conflict
+                      refusal the mechanical rebase executor reports when a semantic conflict
+                      stops an attempt (#1077). It is evidence for the source's episode transfer,
+                      never an identity input, and never fabricated from prose.
+                    properties:
+                      baseRef:
+                        maxLength: 200
+                        type: string
+                      conflictingFiles:
+                        items:
+                          type: string
+                        maxItems: 20
+                        type: array
+                      expectedRemoteHead:
+                        maxLength: 100
+                        type: string
+                      explanation:
+                        maxLength: 1000
+                        type: string
+                      kind:
+                        maxLength: 64
+                        type: string
+                    required:
+                    - kind
+                    type: object
                 required:
                 - category
                 type: object

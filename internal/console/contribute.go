@@ -415,7 +415,7 @@ func (s *Server) contributePage(r *http.Request, sessionID string) contributeDat
 	common := s.pageData(r, "Contribute", "contribute")
 	data := contributeData{Title: common.Title, Active: common.Active, Authenticated: common.Authenticated, CSRF: common.CSRF}
 	switch {
-	case s.auth.mode == AuthModeHeader:
+	case s.auth.mode == AuthModeHeader || s.auth.mode == AuthModeOIDC:
 		data.State = "requires token-mode sign-in"
 	case s.contribute == nil:
 		data.State = "not configured"

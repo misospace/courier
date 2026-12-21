@@ -8,10 +8,8 @@ import (
 	"errors"
 	"fmt"
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
-	"github.com/misospace/courier/internal/broker"
 	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/git"
-	"github.com/misospace/courier/internal/github"
 	courierlog "github.com/misospace/courier/internal/log"
 	"io"
 	"os"
@@ -32,6 +30,7 @@ const (
 	terminalCategoryUnknown                = courierv1alpha1.TerminalDiagnosticCategoryUnknown
 	terminalCategoryNeedsDecision          = courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision
 	terminalCategoryBlockedExternal        = courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal
+	terminalCategoryEscalated              = courierv1alpha1.TerminalDiagnosticCategoryEscalated
 	terminalCategoryCapacityExhaustion     = courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion
 	terminalCategoryProviderUnavailable    = courierv1alpha1.TerminalDiagnosticCategoryProviderUnavailable
 	terminalCategoryForgeUnavailable       = courierv1alpha1.TerminalDiagnosticCategoryForgeUnavailable
@@ -43,6 +42,7 @@ const (
 	outcomeNoChangeNeeded  = "no_change_needed"
 	outcomeNeedsDecision   = "needs_decision"
 	outcomeBlockedExternal = "blocked_external"
+	outcomeEscalated       = "escalated"
 )
 
 // maxOutcomeBytes bounds the outcome declaration the executor will buffer:
@@ -58,6 +58,10 @@ type outcomeDeclaration struct {
 	Evidence string `json:"evidence"`
 	Question string `json:"question"`
 	Missing  string `json:"missing"`
+	// Escalation carries the bounded brief an escalated declaration hands
+	// over (#930): the decision the run could not settle, the alternatives
+	// it weighed, the evidence it observed, and the work it completed.
+	Escalation *courierv1alpha1.EscalationBrief `json:"escalation"`
 }
 
 // readOutcome reads and validates the coordinator's outcome declaration from
@@ -101,6 +105,13 @@ func readOutcome(path string) (outcomeDeclaration, bool, error) {
 	case outcomeBlockedExternal:
 		if strings.TrimSpace(decl.Missing) == "" {
 			return decl, true, errors.New("missing is required for outcome blocked_external")
+		}
+	case outcomeEscalated:
+		// The escalation brief is model data bounded by the API's own
+		// limits: an over-bound or malformed brief makes the whole
+		// declaration invalid, never a truncated escalation.
+		if err := executor.ValidateEscalationBrief(decl.Escalation); err != nil {
+			return decl, true, err
 		}
 	default:
 		return decl, true, fmt.Errorf("unknown outcome %q", decl.Outcome)
@@ -202,15 +213,84 @@ func (r reporter) classifyDeclared(ctx context.Context, workspace *git.Workspace
 		return termination{Phase: "NoChangeNeeded", Result: "success", ExitCode: exitNoChangeNeeded, Reason: "opencode declared no change needed: " + decl.Evidence, Outcome: outcomeNoChangeNeeded}
 	case outcomeNeedsDecision:
 		r.emitOutcomeDeclared(outcomeNeedsDecision)
-		r.postOutcomeComment(ctx, "**Courier needs a decision** (run "+r.cfg.RunID+")\n\n"+decl.Question)
-		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator needs a decision: " + decl.Question, Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision}
+		// The decision question is a human-attention notice: deliver it
+		// through the forge capability and keep its bounded delivery receipt
+		// separate from the NeedsHuman ending, which stands on the
+		// declaration alone (#942).
+		notice := r.postOutcomeNotice(ctx, "**Courier needs a decision** (run "+r.cfg.RunID+")\n\n"+decl.Question, outcomeNeedsDecision)
+		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator needs a decision: " + decl.Question, Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision, Notice: notice}
 	case outcomeBlockedExternal:
 		r.emitOutcomeDeclared(outcomeBlockedExternal)
-		r.postOutcomeComment(ctx, "**Courier is blocked on an external prerequisite** (run "+r.cfg.RunID+")\n\n"+decl.Missing)
-		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator is blocked on an external prerequisite: " + decl.Missing, Outcome: outcomeBlockedExternal, Category: terminalCategoryBlockedExternal}
+		notice := r.postOutcomeNotice(ctx, "**Courier is blocked on an external prerequisite** (run "+r.cfg.RunID+")\n\n"+decl.Missing, outcomeBlockedExternal)
+		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator is blocked on an external prerequisite: " + decl.Missing, Outcome: outcomeBlockedExternal, Category: terminalCategoryBlockedExternal, Notice: notice}
+	case outcomeEscalated:
+		return r.classifyEscalated(ctx, decl)
 	}
 	// Unreachable: readOutcome rejects any unknown outcome kind above.
 	return failedWith("opencode wrote an invalid outcome declaration: unknown outcome", terminalCategoryUnknown)
+}
+
+// classifyEscalated resolves an escalated declaration (#930): the run hands
+// an unresolved design question to its lane's escalation target with a
+// bounded brief.
+//
+// A lane that grants no escalation target routes nothing, so the run parks
+// exactly as it does today — as a human decision — and the brief's decision
+// becomes the question it posts through the ordinary needs-decision notice
+// path. Only the reason names the missing grant, for observability; the
+// phase, result, exit code, outcome kind, category, notice delivery, and
+// comment are the ordinary needs-decision ending.
+//
+// With a target, the run ends as an escalation: the same human park, the
+// escalated outcome kind and category, and the escalation record the
+// operator persists. The reason stays a fixed operator string: the model's
+// decision travels in the record and in the comment, never in the bounded
+// termination reason.
+func (r reporter) classifyEscalated(ctx context.Context, decl outcomeDeclaration) termination {
+	if decl.Escalation == nil {
+		// readOutcome refuses such a declaration; the guard keeps a
+		// hand-assembled one an invalid declaration instead of a panic.
+		return failedWith("opencode wrote an invalid outcome declaration: escalation is required for outcome escalated", terminalCategoryUnknown)
+	}
+	r.emitOutcomeDeclared(outcomeEscalated)
+	// The brief is model text: the run's trusted redaction policy applies to
+	// every field before the brief reaches the comment, the handoff record,
+	// or the reason (#930).
+	brief := executor.RedactEscalationBrief(r.red, decl.Escalation)
+	target := executor.EscalationTarget(r.cfg.Escalation)
+	if target == "" {
+		// The ordinary needs-decision notice path: it reconciles against
+		// the existing comments before it writes, and its delivery receipt
+		// rides the handoff exactly as a needs_decision ending's does.
+		notice := r.postOutcomeNotice(ctx, "**Courier needs a decision** (run "+r.cfg.RunID+")\n\n"+brief.DecisionNeeded, outcomeNeedsDecision)
+		return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator needs a decision: " + brief.DecisionNeeded + "; the lane grants no escalation target", Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision, Notice: notice}
+	}
+	r.postOutcomeComment(ctx, escalationComment(r.cfg.RunID, brief))
+	return termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: "coordinator escalated an unresolved design question", Outcome: outcomeEscalated, Category: terminalCategoryEscalated, Escalation: &courierv1alpha1.Escalation{Target: target, Brief: *brief}}
+}
+
+// escalationComment renders the comment an escalated ending posts: the brief
+// the run handed over, in the same shape the needs-decision path posts its
+// question — a human-attention request the executor can stand behind. Every
+// part is model-authored and passes through the redactor with the rest of
+// the comment.
+func escalationComment(runID string, brief *courierv1alpha1.EscalationBrief) string {
+	var b strings.Builder
+	b.WriteString("**Courier escalated an unresolved design question** (run " + runID + ")\n\n")
+	b.WriteString("**Decision needed:**\n" + brief.DecisionNeeded + "\n")
+	if len(brief.AlternativesConsidered) > 0 {
+		b.WriteString("\n**Alternatives considered:**\n")
+		for _, alternative := range brief.AlternativesConsidered {
+			b.WriteString("- " + alternative + "\n")
+		}
+	}
+	if brief.Evidence != "" {
+		b.WriteString("\n**Evidence:**\n" + brief.Evidence + "\n")
+	}
+	if brief.WorkCompleted != "" {
+		b.WriteString("\n**Work completed:**\n" + brief.WorkCompleted + "\n")
+	}
+	return b.String()
 }
 
 // classifyUndeclared resolves a run the coordinator ended without a valid
@@ -261,48 +341,10 @@ func (r reporter) emitOutcomeDeclared(kind string) {
 	switch kind {
 	case outcomeBlockedExternal:
 		status = courierlog.StatusError
-	case outcomeNeedsDecision:
+	case outcomeNeedsDecision, outcomeEscalated:
 		status = courierlog.StatusNeedsHuman
 	}
 	r.event(courierlog.EventOutcomeDeclared, status, map[string]any{"outcome": kind})
-}
-
-// postOutcomeComment posts a terminal outcome's explanation onto the run's
-// issue or pull request. It is best-effort: a failure is recorded as an
-// outcome.comment error event and never changes the run's ending. The body is
-// model-authored and passes through the redactor before it leaves the
-// process, like every other external path.
-//
-// Publication contract (#474): declared-outcome comments carry human-attention
-// requests the executor can authoritatively stand behind — needs_decision and
-// blocked_external, whose claims match the run's NeedsHuman/BlockedExternal
-// lifecycle. A success claim (no_change_needed) is never published here: the
-// controller settles it against the world, and a generic terminal comment
-// would duplicate the coordinator's detailed handoff or contradict the final
-// lifecycle state. The criterion-coverage handoff comment (Verifying path) is
-// a separate publication: it restates validator-derived verdict data, not a
-// declared-outcome claim.
-func (r reporter) postOutcomeComment(ctx context.Context, body string) {
-	if r.cfg.Ref < 1 {
-		r.event(courierlog.EventOutcomeComment, courierlog.StatusError, map[string]any{"status": "error", "reason": "no issue/PR reference to comment on"})
-		return
-	}
-	body = r.red.Redact(body)
-	owner, name, ok := broker.SplitOwnerRepo(r.cfg.Repo)
-	if !ok {
-		r.event(courierlog.EventOutcomeComment, courierlog.StatusError, map[string]any{"status": "error", "reason": "no owner/repo to comment on"})
-		return
-	}
-	client, err := github.NewClient(r.cfg.GitHubAPIBase, r.cfg.GitHubToken)
-	if err != nil {
-		r.event(courierlog.EventOutcomeComment, courierlog.StatusError, map[string]any{"status": "error", "reason": err.Error()})
-		return
-	}
-	if err := client.CreateComment(ctx, owner, name, r.cfg.Ref, body); err != nil {
-		r.event(courierlog.EventOutcomeComment, courierlog.StatusError, map[string]any{"status": "error", "reason": err.Error()})
-		return
-	}
-	r.event(courierlog.EventOutcomeComment, courierlog.StatusOK, map[string]any{"status": "ok"})
 }
 
 // maxConflictNotePaths bounds how many conflicted paths the goal lists.

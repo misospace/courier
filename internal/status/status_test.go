@@ -9,9 +9,13 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -34,6 +38,59 @@ func (f *fakePatcher) PatchStatus(_ context.Context, name types.NamespacedName, 
 		patch: append([]byte(nil), patch...),
 	})
 	return f.err
+}
+
+func (f *fakePatcher) PatchStatusFenced(_ context.Context, name types.NamespacedName, patch []byte, _ string) error {
+	f.patches = append(f.patches, recordedPatch{
+		name:  name,
+		patch: append([]byte(nil), patch...),
+	})
+	return f.err
+}
+
+// TestKubePatchWriterFencedRejectsAReplacedRun pins the settlement write's
+// identity precondition (#930 review): the fenced write applies only while
+// the run is the incarnation the caller observed. A run replaced under the
+// same name fails the document's uid test and keeps its status; the observed
+// incarnation receives the patch.
+func TestKubePatchWriterFencedRejectsAReplacedRun(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := courierv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	run := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "observed-uid"},
+		Status:     courierv1alpha1.CoderRunStatus{Phase: courierv1alpha1.PhaseRunning},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&courierv1alpha1.CoderRun{}).
+		WithRuntimeObjects(run).Build()
+	writer := KubePatchWriter{Client: c}
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+	patch, err := marshalPatch(name, OperatorPatch{Phase: courierv1alpha1.PhaseNeedsHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writer.PatchStatusFenced(context.Background(), name, patch, "replacement-uid"); err == nil {
+		t.Fatal("PatchStatusFenced applied a patch to a run that is not the observed incarnation")
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseRunning {
+		t.Fatalf("phase = %q, want Running: the rejected patch must not land", stored.Status.Phase)
+	}
+	if err := writer.PatchStatusFenced(context.Background(), name, patch, "observed-uid"); err != nil {
+		t.Fatalf("PatchStatusFenced for the observed incarnation: %v", err)
+	}
+	if err := c.Get(context.Background(), name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman from the fenced patch", stored.Status.Phase)
+	}
 }
 
 func TestStatusWritersOwnDisjointFields(t *testing.T) {
@@ -587,6 +644,44 @@ func TestOperatorPatchCIParkAndCIRepairRecords(t *testing.T) {
 	}
 }
 
+// TestOperatorPatchClearsEscalationRecord pins the supersession clear (#930
+// review): the escalation record is durable audit state set once, and the
+// explicit-null clear removes a stale record fenced to a coordinator whose
+// exit was never observed — an omitted key would leave it standing.
+func TestOperatorPatchClearsEscalationRecord(t *testing.T) {
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+	kube := statusClient(t, statusTestRun())
+	writer := NewOperatorWriter(KubePatchWriter{Client: kube})
+	ctx := context.Background()
+
+	record := &courierv1alpha1.Escalation{
+		Target: "design-review-lane",
+		Brief:  courierv1alpha1.EscalationBrief{DecisionNeeded: "a decision"},
+	}
+	if err := writer.Patch(ctx, name, OperatorPatch{Escalation: record}); err != nil {
+		t.Fatalf("record write: %v", err)
+	}
+	var run courierv1alpha1.CoderRun
+	if err := kube.Get(ctx, name, &run); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if run.Status.Escalation == nil || run.Status.Escalation.Target != record.Target {
+		t.Fatalf("escalation = %#v, want the written record", run.Status.Escalation)
+	}
+
+	cleared := OperatorPatch{}
+	cleared.ClearEscalation()
+	if err := writer.Patch(ctx, name, cleared); err != nil {
+		t.Fatalf("record clear: %v", err)
+	}
+	if err := kube.Get(ctx, name, &run); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if run.Status.Escalation != nil {
+		t.Fatalf("escalation = %#v, want the record cleared", run.Status.Escalation)
+	}
+}
+
 // TestOperatorPatchClearsCIParkAndCIRepairRecords drives the two records
 // through a real merge patch: a set record is persisted, and a cleared record
 // is removed from the status instead of surviving as a stale record.
@@ -640,4 +735,363 @@ func TestOperatorPatchClearsCIParkAndCIRepairRecords(t *testing.T) {
 	if run.Status.CIRepair != nil {
 		t.Fatalf("ciRepair = %#v, want the record cleared", run.Status.CIRepair)
 	}
+}
+
+// recordedStatusPatch is one raw patch the writer sent to the status
+// subresource.
+type recordedStatusPatch struct {
+	patchType types.PatchType
+	data      []byte
+}
+
+// fencedTestClient wraps a client to reproduce what the API server does that
+// the fake client cannot: reject a fenced document whose parent status
+// member is missing, and report a stored object that carries no status
+// member at all. A typed CoderRun always serializes an empty status member,
+// so the fake client alone can express neither behavior.
+type fencedTestClient struct {
+	client.Client
+	writer *fencedTestWriter
+	// statusMemberless reports the live object as carrying no status member.
+	statusMemberless bool
+	// resourceVersion reports the live object with this resource version, so a
+	// test can present a version the store has already moved past.
+	resourceVersion string
+	gets            int
+}
+
+func (c *fencedTestClient) Status() client.SubResourceWriter { return c.writer }
+
+func (c *fencedTestClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	c.gets++
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return nil
+	}
+	if c.statusMemberless {
+		delete(u.Object, "status")
+	}
+	if c.resourceVersion != "" {
+		u.SetResourceVersion(c.resourceVersion)
+	}
+	return nil
+}
+
+// fencedTestWriter records the patches the writer sends and rejects the first
+// JSON patch with the configured error.
+type fencedTestWriter struct {
+	client.SubResourceWriter
+	reject  error
+	patches []recordedStatusPatch
+}
+
+func (w *fencedTestWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	data, err := patch.Data(obj)
+	if err != nil {
+		return err
+	}
+	w.patches = append(w.patches, recordedStatusPatch{patchType: patch.Type(), data: append([]byte(nil), data...)})
+	if w.reject != nil && patch.Type() == types.JSONPatchType {
+		rejection := w.reject
+		w.reject = nil
+		return rejection
+	}
+	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+}
+
+// apiServerRejection is the rejection the API server raises for a document
+// whose parent member is missing.
+func apiServerRejection(name string) error {
+	return apierrors.NewInvalid(
+		schema.GroupKind{Group: courierv1alpha1.GroupVersion.Group, Kind: "CoderRun"},
+		name,
+		field.ErrorList{field.Invalid(field.NewPath("status"), "", "the server rejected our request due to an error in our request")},
+	)
+}
+
+// fencedTestRun builds the client the fenced-write tests write through.
+func fencedTestRun(t *testing.T, run *courierv1alpha1.CoderRun) (*fencedTestClient, *fencedTestWriter) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := courierv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	base := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&courierv1alpha1.CoderRun{}).
+		WithRuntimeObjects(run).Build()
+	writer := &fencedTestWriter{SubResourceWriter: base.Status()}
+	return &fencedTestClient{Client: base, writer: writer}, writer
+}
+
+// TestKubePatchWriterFencedCreatesTheMissingStatusMember pins the recovery
+// the fenced write needs when the run carries no status member (#1139): one
+// document creates the member and carries the caller's fields, so the write
+// is not split into a seed and a retry.
+func TestKubePatchWriterFencedCreatesTheMissingStatusMember(t *testing.T) {
+	run := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "observed-uid", ResourceVersion: "41"},
+	}
+	c, recorder := fencedTestRun(t, run)
+	c.statusMemberless = true
+	recorder.reject = apiServerRejection("run")
+
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+	patch, err := marshalPatch(name, OperatorPatch{Phase: courierv1alpha1.PhaseNeedsHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (KubePatchWriter{Client: c}).PatchStatusFenced(context.Background(), name, patch, "observed-uid"); err != nil {
+		t.Fatalf("fenced write on a run with no status member: %v", err)
+	}
+
+	var stored courierv1alpha1.CoderRun
+	if err := c.Client.Get(context.Background(), name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase = %q, want NeedsHuman", stored.Status.Phase)
+	}
+	if len(recorder.patches) != 2 {
+		t.Fatalf("patches = %d, want the rejected document and the recovery document", len(recorder.patches))
+	}
+	if recorder.patches[0].patchType != types.JSONPatchType {
+		t.Fatalf("first patch type = %q, want a JSON patch", recorder.patches[0].patchType)
+	}
+	if recorder.patches[1].patchType != types.JSONPatchType {
+		t.Fatalf("recovery patch type = %q, want a JSON patch", recorder.patches[1].patchType)
+	}
+	operations := decodePatchOperations(t, recorder.patches[1].data)
+	if len(operations) != 3 {
+		t.Fatalf("recovery operations = %d, want the uid test, the resource-version test, and the status", len(operations))
+	}
+	if operations[0].Op != "test" || operations[0].Path != "/metadata/uid" {
+		t.Fatalf("first operation = %#v, want a test on metadata.uid", operations[0])
+	}
+	if operations[1].Op != "test" || operations[1].Path != "/metadata/resourceVersion" {
+		t.Fatalf("second operation = %#v, want a test on metadata.resourceVersion", operations[1])
+	}
+	if operations[2].Op != "add" || operations[2].Path != "/status" {
+		t.Fatalf("third operation = %#v, want an add of the whole status member", operations[2])
+	}
+}
+
+// TestKubePatchWriterFencedRecoveryRejectsAStaleResourceVersion pins that
+// the recovery write is conditioned on the resource version the live read
+// observed: a run another writer touched in the meantime rejects the
+// document, and the run keeps the write it already carries.
+func TestKubePatchWriterFencedRecoveryRejectsAStaleResourceVersion(t *testing.T) {
+	run := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "observed-uid", ResourceVersion: "41"},
+	}
+	c, recorder := fencedTestRun(t, run)
+	c.statusMemberless = true
+	c.resourceVersion = "40"
+	recorder.reject = apiServerRejection("run")
+
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+	patch, err := marshalPatch(name, OperatorPatch{Phase: courierv1alpha1.PhaseNeedsHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = (KubePatchWriter{Client: c}).PatchStatusFenced(context.Background(), name, patch, "observed-uid")
+	if err == nil {
+		t.Fatal("the recovery write landed on a run another writer had touched")
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Client.Get(context.Background(), name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != "" {
+		t.Fatalf("phase = %q, want empty: the rejected write must not land", stored.Status.Phase)
+	}
+}
+
+// TestKubePatchWriterFencedRejectionKeepsAnExistingStatus pins that a
+// rejected fenced write leaves a run that already carries a status member
+// alone: the rejection was not the missing-parent case, so no member is
+// created and no retry is attempted.
+func TestKubePatchWriterFencedRejectionKeepsAnExistingStatus(t *testing.T) {
+	run := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "observed-uid"},
+		Status:     courierv1alpha1.CoderRunStatus{Phase: courierv1alpha1.PhaseRunning},
+	}
+	c, recorder := fencedTestRun(t, run)
+	recorder.reject = apiServerRejection("run")
+
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+	patch, err := marshalPatch(name, OperatorPatch{Phase: courierv1alpha1.PhaseNeedsHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = (KubePatchWriter{Client: c}).PatchStatusFenced(context.Background(), name, patch, "observed-uid")
+	if err == nil {
+		t.Fatal("fenced write reported success after the API server rejected it")
+	}
+	if len(recorder.patches) != 1 {
+		t.Fatalf("patches = %d, want only the rejected document", len(recorder.patches))
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Client.Get(context.Background(), name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseRunning {
+		t.Fatalf("phase = %q, want Running: the rejected write must not land", stored.Status.Phase)
+	}
+}
+
+// TestKubePatchWriterFencedRejectionKeepsAReplacedRun pins that a rejection
+// whose live run is a different incarnation leaves the replacement untouched:
+// the status member the recovery would create must not appear on it.
+func TestKubePatchWriterFencedRejectionKeepsAReplacedRun(t *testing.T) {
+	run := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "replacement-uid"},
+	}
+	c, recorder := fencedTestRun(t, run)
+	c.statusMemberless = true
+	recorder.reject = apiServerRejection("run")
+
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+	patch, err := marshalPatch(name, OperatorPatch{Phase: courierv1alpha1.PhaseNeedsHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = (KubePatchWriter{Client: c}).PatchStatusFenced(context.Background(), name, patch, "observed-uid")
+	if err == nil {
+		t.Fatal("fenced write reported success after the API server rejected it")
+	}
+	if len(recorder.patches) != 1 {
+		t.Fatalf("patches = %d, want only the rejected document", len(recorder.patches))
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Client.Get(context.Background(), name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != "" {
+		t.Fatalf("phase = %q, want empty: the rejected write must not land", stored.Status.Phase)
+	}
+}
+
+// TestKubePatchWriterFencedWriteKeepsOtherFailuresUntouched pins that only
+// a client-side rejection is recovered from: any other failure is returned
+// unchanged, and the writer makes no further call.
+func TestKubePatchWriterFencedWriteKeepsOtherFailuresUntouched(t *testing.T) {
+	run := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "observed-uid"},
+	}
+	c, recorder := fencedTestRun(t, run)
+	c.statusMemberless = true
+	recorder.reject = apierrors.NewNotFound(schema.GroupResource{Group: courierv1alpha1.GroupVersion.Group, Resource: "coderruns"}, "run")
+
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+	patch, err := marshalPatch(name, OperatorPatch{Phase: courierv1alpha1.PhaseNeedsHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = (KubePatchWriter{Client: c}).PatchStatusFenced(context.Background(), name, patch, "observed-uid")
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("error = %v, want the original NotFound", err)
+	}
+	if len(recorder.patches) != 1 {
+		t.Fatalf("patches = %d, want only the rejected document", len(recorder.patches))
+	}
+	if c.gets != 0 {
+		t.Fatalf("gets = %d, want no read for a failure that is not a rejection", c.gets)
+	}
+}
+
+// TestFencedPatchDocumentTestsTheUIDFirst pins the document shape the
+// incarnation fence depends on: the first operation tests metadata.uid, and
+// every status field follows as an add operation under /status.
+func TestFencedPatchDocumentTestsTheUIDFirst(t *testing.T) {
+	branch := "courier/issue-7"
+	patch, err := marshalPatch(types.NamespacedName{Namespace: "default", Name: "run"}, OperatorPatch{
+		Phase:  courierv1alpha1.PhaseNeedsHuman,
+		Branch: &branch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := fencedPatchDocument(patch, "observed-uid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operations := decodePatchOperations(t, document)
+	if len(operations) != 3 {
+		t.Fatalf("operations = %d, want the uid test and one add per field", len(operations))
+	}
+	if operations[0].Op != "test" || operations[0].Path != "/metadata/uid" {
+		t.Fatalf("first operation = %#v, want a test on metadata.uid", operations[0])
+	}
+	if string(operations[0].Value) != `"observed-uid"` {
+		t.Fatalf("uid test value = %s, want the observed uid", operations[0].Value)
+	}
+	for _, operation := range operations[1:] {
+		if operation.Op != "add" || !strings.HasPrefix(operation.Path, "/status/") {
+			t.Fatalf("operation = %#v, want an add under /status", operation)
+		}
+	}
+}
+
+// TestMissingStatusPatchDocumentTestsTheUIDAndResourceVersion pins the
+// preconditions of the recovery write: the document tests the run's uid and
+// the resource version the live read observed, and it adds the caller's whole
+// status in one operation, so a replaced run or one another writer touched
+// rejects the write instead of taking it.
+func TestMissingStatusPatchDocumentTestsTheUIDAndResourceVersion(t *testing.T) {
+	branch := "courier/issue-7"
+	patch, err := marshalPatch(types.NamespacedName{Namespace: "default", Name: "run"}, OperatorPatch{
+		Phase:  courierv1alpha1.PhaseNeedsHuman,
+		Branch: &branch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := missingStatusPatchDocument(patch, "observed-uid", "41")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operations := decodePatchOperations(t, document)
+	if len(operations) != 3 {
+		t.Fatalf("operations = %d, want the uid test, the resource-version test, and the status", len(operations))
+	}
+	if operations[0].Op != "test" || operations[0].Path != "/metadata/uid" {
+		t.Fatalf("first operation = %#v, want a test on metadata.uid", operations[0])
+	}
+	if string(operations[0].Value) != `"observed-uid"` {
+		t.Fatalf("uid test value = %s, want the observed uid", operations[0].Value)
+	}
+	if operations[1].Op != "test" || operations[1].Path != "/metadata/resourceVersion" {
+		t.Fatalf("second operation = %#v, want a test on metadata.resourceVersion", operations[1])
+	}
+	if string(operations[1].Value) != `"41"` {
+		t.Fatalf("resource-version test value = %s, want the observed resource version", operations[1].Value)
+	}
+	if operations[2].Op != "add" || operations[2].Path != "/status" {
+		t.Fatalf("third operation = %#v, want an add of the whole status member", operations[2])
+	}
+	var status map[string]json.RawMessage
+	if err := json.Unmarshal(operations[2].Value, &status); err != nil {
+		t.Fatalf("decode the added status: %v", err)
+	}
+	if len(status) != 2 {
+		t.Fatalf("added status = %s, want the caller's whole status", operations[2].Value)
+	}
+	for _, field := range []string{"phase", "branch"} {
+		if _, ok := status[field]; !ok {
+			t.Fatalf("added status misses the %q field: %s", field, operations[2].Value)
+		}
+	}
+}
+
+// decodePatchOperations decodes an RFC 6902 document into its operations.
+func decodePatchOperations(t *testing.T, document []byte) []patchOperation {
+	t.Helper()
+	var operations []patchOperation
+	if err := json.Unmarshal(document, &operations); err != nil {
+		t.Fatalf("decode patch document: %v", err)
+	}
+	return operations
 }

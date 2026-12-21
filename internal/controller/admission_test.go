@@ -337,6 +337,21 @@ type fakeStatusWriter struct {
 }
 
 func (w fakeStatusWriter) PatchStatus(ctx context.Context, name types.NamespacedName, patch []byte) error {
+	return w.applyPatch(ctx, name, patch)
+}
+
+func (w fakeStatusWriter) PatchStatusFenced(ctx context.Context, name types.NamespacedName, patch []byte, uid string) error {
+	var current courierv1alpha1.CoderRun
+	if err := w.client.Get(ctx, name, &current); err != nil {
+		return err
+	}
+	if string(current.UID) != uid {
+		return fmt.Errorf("status: fenced patch rejected: run %q is no longer the observed incarnation", name.Name)
+	}
+	return w.applyPatch(ctx, name, patch)
+}
+
+func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedName, patch []byte) error {
 	var document struct {
 		Status struct {
 			Phase                           courierv1alpha1.Phase              `json:"phase,omitempty"`
@@ -364,6 +379,7 @@ func (w fakeStatusWriter) PatchStatus(ctx context.Context, name types.Namespaced
 			// explicit null, so presence must be distinguished from absence.
 			CIRepair     json.RawMessage `json:"ciRepair"`
 			CISettlement json.RawMessage `json:"ciSettlement"`
+			Escalation   json.RawMessage `json:"escalation"`
 		} `json:"status"`
 	}
 	if err := json.Unmarshal(patch, &document); err != nil {
@@ -464,6 +480,17 @@ func (w fakeStatusWriter) PatchStatus(ctx context.Context, name types.Namespaced
 				return err
 			}
 			run.Status.CISettlement = settlement
+		}
+	}
+	if document.Status.Escalation != nil {
+		if string(document.Status.Escalation) == "null" {
+			run.Status.Escalation = nil
+		} else {
+			record := &courierv1alpha1.Escalation{}
+			if err := json.Unmarshal(document.Status.Escalation, record); err != nil {
+				return err
+			}
+			run.Status.Escalation = record
 		}
 	}
 	return w.client.Status().Update(ctx, &run)

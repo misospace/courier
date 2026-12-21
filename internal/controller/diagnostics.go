@@ -17,6 +17,11 @@ const terminalDiagnosticReasonSuffix = "... [truncated]"
 const wedgedReapDiagnosticReason = "coordinator was reaped as wedged after no successful activity"
 const terminalContainerReasonBytes = 128
 
+// coordinatorFailedReason is the operator's label for a coordinator ending
+// that produced no decision: a crash, a model transport error, a no-progress
+// exhaustion, or another operational failure of the run itself.
+const coordinatorFailedReason = "coordinator failed"
+
 // allowlistedContainerReasons is the small, closed set of kubelet
 // `ContainerStateTerminated.Reason` values that may enter the diagnostic.
 // The runtime writes these; arbitrary CRD or message content does not, so a
@@ -112,6 +117,7 @@ func knownTerminalDiagnosticCategory(category courierv1alpha1.TerminalDiagnostic
 		courierv1alpha1.TerminalDiagnosticCategoryVerifierRejection,
 		courierv1alpha1.TerminalDiagnosticCategoryKubernetesFailure,
 		courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision,
+		courierv1alpha1.TerminalDiagnosticCategoryEscalated,
 		courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal,
 		courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion,
 		courierv1alpha1.TerminalDiagnosticCategoryProviderUnavailable,
@@ -134,6 +140,8 @@ func categoryForNativeResultKind(kind courierv1alpha1.NativeResultKind) courierv
 	switch kind {
 	case courierv1alpha1.NativeResultNeedsHuman:
 		return courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision
+	case courierv1alpha1.NativeResultEscalated:
+		return courierv1alpha1.TerminalDiagnosticCategoryEscalated
 	case courierv1alpha1.NativeResultBlockedExternal:
 		return courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal
 	case courierv1alpha1.NativeResultCapacityExhausted:
@@ -156,6 +164,20 @@ func categoryForNativeResultKind(kind courierv1alpha1.NativeResultKind) courierv
 
 func classifyTerminalDiagnostic(handoffCategory string, exitCode *int32, outcome string, kubernetesFailure bool, trustedKind courierv1alpha1.NativeResultKind) courierv1alpha1.TerminalDiagnosticCategory {
 	category := courierv1alpha1.TerminalDiagnosticCategory(strings.TrimSpace(handoffCategory))
+	// An escalated handoff category is a lane-transfer claim the ending must
+	// actually settle (#930 review): the trusted native result names
+	// escalated, or — with no trusted result — the handoff declares the
+	// escalated outcome. A handoff declaring escalated cannot classify a
+	// trusted failure as an escalation.
+	if category == courierv1alpha1.TerminalDiagnosticCategoryEscalated {
+		escalated := trustedKind == courierv1alpha1.NativeResultEscalated
+		if trustedKind == "" {
+			escalated = strings.TrimSpace(outcome) == outcomeEscalated
+		}
+		if !escalated {
+			category = ""
+		}
+	}
 	if category != "" && category != courierv1alpha1.TerminalDiagnosticCategoryUnknown && knownTerminalDiagnosticCategory(category) {
 		return category
 	}
@@ -168,6 +190,11 @@ func classifyTerminalDiagnostic(handoffCategory string, exitCode *int32, outcome
 	switch strings.TrimSpace(outcome) {
 	case "needs_decision":
 		return courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision
+	case outcomeEscalated:
+		// An escalated ending is a lane transfer, not a human decision: the
+		// category keeps it distinguishable from the ordinary needs-decision
+		// park even when the handoff carried no category of its own.
+		return courierv1alpha1.TerminalDiagnosticCategoryEscalated
 	case "blocked_external":
 		return courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal
 	case outcomeCapacityExhausted:
@@ -205,6 +232,28 @@ func boundedDiagnosticOutcome(outcome string) string {
 	return string(runes)
 }
 
+// operationalFailureSummary renders the bounded, redacted summary of an
+// operational coordinator failure for the source settlement: the durable
+// diagnostic's category, the stable handle on the cause, beside its
+// operator-derived reason. The executor's freeform termination text is never
+// an input, so a model-controlled question can never ride a failure report.
+// A run that reached its terminal phase without a diagnostic keeps the bare
+// operator label: the operator never invents a cause.
+func operationalFailureSummary(diagnostic *courierv1alpha1.TerminalDiagnostic) string {
+	if diagnostic == nil {
+		return coordinatorFailedReason
+	}
+	category := strings.TrimSpace(string(diagnostic.Category))
+	if category == "" {
+		return coordinatorFailedReason
+	}
+	summary := coordinatorFailedReason + " (" + category + ")"
+	if reason := strings.TrimSpace(diagnostic.Reason); reason != "" {
+		summary += ": " + reason
+	}
+	return boundedDiagnosticReason(summary)
+}
+
 // categoryDiagnosticReason returns a short, allowlisted, operator-generated
 // explanation for a category. The string is the operator's own label, not
 // any text the executor produced: the coordinator's needs-decision
@@ -218,6 +267,8 @@ func categoryDiagnosticReason(category courierv1alpha1.TerminalDiagnosticCategor
 	switch category {
 	case courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision:
 		return "coordinator declared it needed a decision"
+	case courierv1alpha1.TerminalDiagnosticCategoryEscalated:
+		return "coordinator escalated an unresolved design question to the lane's escalation target"
 	case courierv1alpha1.TerminalDiagnosticCategoryBlockedExternal:
 		return "coordinator declared it was blocked on an external prerequisite"
 	case courierv1alpha1.TerminalDiagnosticCategoryVerifierRejection:
@@ -318,6 +369,14 @@ func buildTerminalDiagnostic(now time.Time, exitCode *int32, reasonOverride, out
 	}
 	if pod != nil {
 		diagnostic.Container = coordinatorContainerDiagnostic(pod)
+		// The rebase semantic-conflict refusal is durable evidence for the
+		// source's episode transfer (#1077): re-bounded here, and re-read by
+		// pendingLifecycleIntent so a retried report reproduces it.
+		if message, valid := parseCoordinatorTermination(pod); valid {
+			if refusal := boundedRebaseRefusal(message.RebaseRefusal); refusal != nil {
+				diagnostic.RebaseRefusal = refusal
+			}
+		}
 	}
 	return diagnostic
 }

@@ -51,4 +51,13 @@ var builtinProviders = map[string]providerSpec{
 			return newPrometheusProvider(cfg, client, lookup)
 		},
 	},
+	// The coding-plan prompt pool is shared across models, so the check
+	// names no model and the adapter rejects one.
+	ProviderZai: {
+		defaultBaseURL:     zaiDefaultBaseURL,
+		requiresCredential: true,
+		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
+			return newZaiProvider(cfg, client, lookup)
+		},
+	},
 }
