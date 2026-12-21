@@ -370,6 +370,13 @@ func run(ctx context.Context, directory string, args ...string) ([]byte, error) 
 // for a scripted rebase continue, a locally created temporary index path —
 // never repository-controlled content.
 func runWithEnv(ctx context.Context, directory string, env []string, args ...string) ([]byte, error) {
+	return runWithEnvAndStdin(ctx, directory, env, nil, args...)
+}
+
+// runWithEnvAndStdin is runWithEnv with bytes piped to the command's stdin,
+// so a patch travels to git's own readers — patch identification among them
+// — without a shell or a temporary file.
+func runWithEnvAndStdin(ctx context.Context, directory string, env []string, stdin []byte, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
@@ -378,6 +385,9 @@ func runWithEnv(ctx context.Context, directory string, env []string, args ...str
 	}
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
+	}
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
 	}
 	var stdout, stderr boundedBuffer
 	stdout.limit = maxStdoutBytes
@@ -887,20 +897,28 @@ func (w *Workspace) CommitCount(ctx context.Context, from, to string) (int, erro
 	return count, nil
 }
 
+// emptyPatchIdentity is the identity every empty commit shares: an empty
+// commit carries no change, so any two of them stand in for each other.
+const emptyPatchIdentity = "empty"
+
 // DroppedCommits returns the OIDs of the commits in the original range
-// baseRef..origHead whose patch the rebased history does not carry.
+// baseRef..origHead whose change the rebased history does not carry.
 //
-// The judgement is git's own patch equivalence over the replayed commits
-// only: the base's own commits are excluded, because a patch the base
-// carries is not evidence that the replay carried it — the base's copy is
-// the very thing the replay dropped.
+// A commit is carried when some replayed commit makes the same change, and
+// "the same change" is git's own patch identity computed without the diff
+// context: an upstream edit beside a retained commit's change moves the patch
+// text while the change survives, and reading the retained commit as dropped
+// would refuse a valid rebase. The base's own commits take no part in the
+// comparison, because a patch the base carries is not evidence that the replay
+// carried it — the base's copy is the very thing the replay dropped.
 //
-// Counts cannot answer this. Git's patch equivalence and the replay disagree
-// about a commit that carries no patch: such a commit reads as equivalent to
-// an equally empty twin upstream while the replay keeps it. The identities
-// are what a caller must check, so this reports the commits themselves.
+// Counts cannot answer this. They say how many commits went missing, never
+// which: git's patch equivalence reads an intentionally empty commit as
+// equivalent to an equally empty twin while the replay keeps it. The
+// identities decide, and a caller pairs them with the count to confirm the
+// named commits explain the fall.
 func (w *Workspace) DroppedCommits(ctx context.Context, baseRef, origHead, rebasedHead string) ([]string, error) {
-	equivalent, err := w.patchEquivalentCommits(ctx, baseRef, origHead, rebasedHead)
+	carried, err := w.replayedChangeIdentities(ctx, baseRef, rebasedHead)
 	if err != nil {
 		return nil, err
 	}
@@ -910,46 +928,75 @@ func (w *Workspace) DroppedCommits(ctx context.Context, baseRef, origHead, rebas
 	}
 	var dropped []string
 	for _, oid := range originals {
-		if !equivalent[oid] {
+		identity, err := w.commitChangeIdentity(ctx, oid)
+		if err != nil {
+			return nil, err
+		}
+		if !carried[identity] {
 			dropped = append(dropped, oid)
 		}
 	}
 	return dropped, nil
 }
 
-// patchEquivalentCommits returns the OIDs git's patch equivalence pairs across
-// the original and the rebased history.
-func (w *Workspace) patchEquivalentCommits(ctx context.Context, baseRef, origHead, rebasedHead string) (map[string]bool, error) {
-	out, err := run(ctx, w.Directory, "rev-list", "--left-right", "--cherry-mark", "--no-merges", rebasedHead+"..."+origHead, "--not", baseRef)
+// replayedChangeIdentities returns the set of change identities the rebased
+// history carries on top of baseRef: every non-merge commit of the replayed
+// range, identified by its context-free patch.
+func (w *Workspace) replayedChangeIdentities(ctx context.Context, baseRef, rebasedHead string) (map[string]bool, error) {
+	oids, err := w.commitsInRange(ctx, baseRef, rebasedHead)
 	if err != nil {
 		return nil, err
 	}
-	equivalent := map[string]bool{}
-	for _, line := range strings.Split(string(out), "\n") {
-		if line == "" {
-			continue
+	carried := make(map[string]bool, len(oids))
+	for _, oid := range oids {
+		identity, err := w.commitChangeIdentity(ctx, oid)
+		if err != nil {
+			return nil, err
 		}
-		// git rev-list prints one mark and the object ID per commit: "=" for
-		// a commit git's patch equivalence pairs with a commit on the other
-		// side, "<" or ">" for one it does not. Any other shape is an
-		// unreadable answer, never a guess.
-		if len(line) < 2 {
-			return nil, fmt.Errorf("git rev-list --cherry-mark: unexpected output %q", line)
-		}
-		switch line[0] {
-		case '=', '+', '-', '<', '>':
-		default:
-			return nil, fmt.Errorf("git rev-list --cherry-mark: unexpected output %q", line)
-		}
-		oid, ok := canonicalOID(line[1:])
-		if !ok {
-			return nil, fmt.Errorf("git rev-list --cherry-mark: unexpected output %q", line)
-		}
-		if line[0] == '=' {
-			equivalent[oid] = true
+		carried[identity] = true
+	}
+	return carried, nil
+}
+
+// commitChangeIdentity returns git's patch identity for a commit's change,
+// computed from the commit's diff without context or hunk positions: a moved
+// position or a changed neighborhood keeps the identity while the patch text
+// changes. --binary keeps a binary change content-sensitive. An empty commit
+// carries no change and every empty commit shares one identity.
+func (w *Workspace) commitChangeIdentity(ctx context.Context, commit string) (string, error) {
+	patch, err := run(ctx, w.Directory, "show", "--format=", "--unified=0", "--binary", commit)
+	if err != nil {
+		return "", err
+	}
+	if len(bytes.TrimSpace(patch)) == 0 {
+		return emptyPatchIdentity, nil
+	}
+	out, err := runWithEnvAndStdin(ctx, w.Directory, nil, patch, "patch-id")
+	if err != nil {
+		return "", err
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 || !isPatchID(fields[0]) {
+		// git patch-id answers one identity per patch and nothing else; any
+		// other shape is an unreadable answer, never a guess.
+		return "", fmt.Errorf("git patch-id: unexpected output %q", strings.TrimSpace(string(out)))
+	}
+	return fields[0], nil
+}
+
+// isPatchID reports whether s is a patch identity: hex of the length git's
+// patch identification emits.
+func isPatchID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, c := range []byte(s) {
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+		if !isHex {
+			return false
 		}
 	}
-	return equivalent, nil
+	return true
 }
 
 // commitsInRange returns the OIDs of the non-merge commits reachable from to
@@ -1000,13 +1047,17 @@ func (w *Workspace) MergeCommits(ctx context.Context, from, to string) ([]string
 }
 
 // CarriesCommitChange reports whether the tree at ref still carries the change
-// commit makes: the commit's own patch reverse-applies cleanly against ref.
+// commit makes: the commit's own patch reverse-applies against ref and moves
+// ref's tree.
 //
 // A patch the upstream base carries in its history may be absent from the
 // tip's tree — upstream added the change and later reverted it — and a
 // replay drops such a commit as previously applied, so the change would be
 // lost from the published branch. This check is what tells that drop from one
-// the tip still proves.
+// the tip still proves. A mode-only change needs the tree comparison to be
+// proved: git apply accepts a mode-only patch whose expected mode the tip no
+// longer carries — it warns and changes nothing — so exit status alone would
+// read a reverted mode change as carried.
 //
 // An empty commit carries no change and always reports true: dropping one
 // cannot lose work. A patch that no longer applies against ref reports false;
@@ -1048,7 +1099,11 @@ func (w *Workspace) CarriesCommitChange(ctx context.Context, ref, commit string)
 	if _, err := runWithEnv(ctx, w.Directory, env, "read-tree", ref); err != nil {
 		return false, err
 	}
-	if _, err := runWithEnv(ctx, w.Directory, env, "apply", "--cached", "--check", "--reverse", patchPath); err != nil {
+	before, err := runWithEnv(ctx, w.Directory, env, "write-tree")
+	if err != nil {
+		return false, err
+	}
+	if _, err := runWithEnv(ctx, w.Directory, env, "apply", "--cached", "--reverse", patchPath); err != nil {
 		// git apply exits 1 when the patch does not apply — the definitive
 		// "not carried" verdict. Any other failure could not run the check.
 		if exitCode(err) == 1 {
@@ -1056,7 +1111,14 @@ func (w *Workspace) CarriesCommitChange(ctx context.Context, ref, commit string)
 		}
 		return false, err
 	}
-	return true, nil
+	after, err := runWithEnv(ctx, w.Directory, env, "write-tree")
+	if err != nil {
+		return false, err
+	}
+	// The reverse patch must move the tree. An unchanged tree means git
+	// applied nothing — the mode-mismatch warning case — so the tip does not
+	// carry the change.
+	return !bytes.Equal(bytes.TrimSpace(before), bytes.TrimSpace(after)), nil
 }
 
 // RebaseConflictError reports a rebase that stopped on conflicting paths. It

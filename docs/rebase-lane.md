@@ -61,14 +61,21 @@ binary takes an explicit branch before workspace preparation:
    every merge, and a merge's own edit — the resolution made only in the merge
    — is carried by no replayed commit), the commits the rebased history does
    not carry are exactly the ones the count says the replay dropped, and the
-   base tip still carries each of their changes (a change upstream added and
-   later reverted reads as carried in upstream's history, and dropping it
-   would lose the change). Counts alone prove nothing about which commits went
-   missing: git's patch equivalence reads an intentionally empty commit as
-   equivalent to an equally empty twin upstream while the replay keeps it, so
-   the identities decide and the count only confirms that they explain the
-   fall. A count fall that is not so explained fails the attempt before the
-   publication. A build failure in a PR-touched path is a semantic verdict; a
+   base tip still carries each of their changes. "Carries the same change"
+   compares change identities, not patch texts: a commit is git's patch
+   identity computed without the diff context, so an upstream edit beside a
+   retained commit's change moves the patch text while the change survives,
+   and the retained commit is never read as dropped. The tip proof reads a
+   change as carried only when the commit's patch reverse-applies against the
+   tip's tree and moves it: a change upstream added and later reverted reads
+   as carried in upstream's history, and a reverted executable-bit flip
+   applies with a warning while changing nothing, so exit status alone would
+   publish a branch with neither the commit nor its change. Counts alone prove
+   nothing about which commits went missing: git's patch equivalence reads an
+   intentionally empty commit as equivalent to an equally empty twin upstream
+   while the replay keeps it, so the identities decide and the count only
+   confirms that they explain the fall. A count fall that is not so explained
+   fails the attempt before the publication. A build failure in a PR-touched path is a semantic verdict; a
    failure only outside them predates the replay and does not block
    publication. A failed build whose output overflowed the capture bounds
    (4 MiB stdout / 1 MiB stderr) stops publication instead: the discarded

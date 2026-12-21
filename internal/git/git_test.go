@@ -1105,6 +1105,67 @@ func TestDroppedCommitsNamesOnlyTheCommitsTheRebasedHistoryLacks(t *testing.T) {
 	}
 }
 
+// An upstream edit beside a retained commit's change moves the patch text:
+// the replayed commit's diff carries the new neighborhood as context, so its
+// patch no longer equals the original's. Reading the retained commit as
+// dropped would name a commit the count never lost and refuse a valid rebase.
+// The identity is the change, not the patch text.
+func TestDroppedCommitsIgnoresAnUpstreamEditBesideTheReplayedChange(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\n")
+	writeFile(t, filepath.Join(root, "work.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n")
+	commit(t, root, "base: initial")
+	base, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	// A patch the upstream base takes too: the replay drops it.
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "work: dependency bump")
+	bump, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A change only this branch makes: the replay carries it.
+	writeFile(t, filepath.Join(root, "work.txt"), "one\ntwo\nthree\nfour\nfive-pr\nsix\nseven\neight\nnine\nten\n")
+	commit(t, root, "work: line five edit")
+	edited, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The upstream takes the same bump independently, and edits a line inside
+	// the replayed commit's diff context: the replay keeps the change with
+	// its context moved, and the patch texts no longer match.
+	git(t, root, "checkout", "-b", "upstream", base)
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "upstream: dependency bump")
+	writeFile(t, filepath.Join(root, "work.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight-up\nnine\nten\n")
+	commit(t, root, "upstream: line eight edit")
+	// The replay: the upstream's base, the bump dropped as already applied,
+	// the edit carried with its context moved.
+	git(t, root, "checkout", "-b", "rebased", "upstream")
+	writeFile(t, filepath.Join(root, "work.txt"), "one\ntwo\nthree\nfour\nfive-pr\nsix\nseven\neight-up\nnine\nten\n")
+	commit(t, root, "work: line five edit")
+
+	workspace := &Workspace{Directory: root}
+	dropped, err := workspace.DroppedCommits(ctx, "upstream", "feature/work", "rebased")
+	if err != nil {
+		t.Fatalf("DroppedCommits: %v", err)
+	}
+	if len(dropped) != 1 || dropped[0] != bump {
+		t.Fatalf("DroppedCommits = %v, want only the dropped bump %q", dropped, bump)
+	}
+	for _, got := range dropped {
+		if got == edited {
+			t.Fatal("DroppedCommits named the retained edit, whose context the upstream moved")
+		}
+	}
+}
+
 // MergeCommits must name exactly the merge commits of the range: the replay
 // flattens them, and a merge's own edit is carried by no replayed commit, so a
 // caller reconciling dropped commits needs the merges named separately.
@@ -1252,6 +1313,64 @@ func TestCarriesCommitChangeAcceptsABinaryEdit(t *testing.T) {
 	}
 	if carried {
 		t.Fatal("CarriesCommitChange = true, want the reverted binary change refused")
+	}
+}
+
+// A mode-only change needs the tree comparison to be proved. git apply
+// accepts a mode-only patch whose expected mode the tip no longer carries —
+// it warns and changes nothing — so exit status alone reads a reverted
+// executable-bit change as carried, and the verifier would publish a branch
+// with neither the commit nor its change.
+func TestCarriesCommitChangeRefusesARevertedModeChange(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "script.sh"), "one\ntwo\n")
+	commit(t, root, "base: initial")
+	git(t, root, "checkout", "-b", "feature/work")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "work: flip the exec bit")
+	flip, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream takes the same flip and keeps it.
+	git(t, root, "checkout", "-b", "upstream-carried", "feature/work~1")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "upstream: flip the exec bit")
+	// Upstream takes the same flip and reverts it: the tip no longer carries
+	// the mode change even though the flip's patch is in the tip's history.
+	git(t, root, "checkout", "-b", "upstream-reverted", "feature/work~1")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "upstream: flip the exec bit")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "upstream: revert the exec bit")
+
+	workspace := &Workspace{Directory: root}
+	carried, err := workspace.CarriesCommitChange(ctx, "upstream-carried", flip)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesCommitChange = false, want the mode change the tip carries")
+	}
+	carried, err = workspace.CarriesCommitChange(ctx, "upstream-reverted", flip)
+	if err != nil {
+		t.Fatalf("CarriesCommitChange: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesCommitChange = true, want the reverted mode change refused")
+	}
+	if dirty, err := gitOutput(root, "status", "--porcelain"); err != nil || len(dirty) != 0 {
+		t.Fatalf("workspace status after the check = %q (%v), want untouched", dirty, err)
 	}
 }
 

@@ -508,6 +508,128 @@ func TestRebasePublishesWhenAnEmptyCommitMasksTheDroppedCommit(t *testing.T) {
 	}
 }
 
+// newContextDriftFixture builds a PR branch whose first commit carries a
+// dependency bump and whose second commit edits a line, and an upstream that
+// takes the same bump independently and edits a line inside the PR commit's
+// diff context. The replay drops the bump and replays the edit with its
+// context moved: the change survived, but the patch texts no longer match.
+func newContextDriftFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\n")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "bump dependency")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ntwo\nthree\nfour\nfive-pr\nsix\nseven\neight\nnine\nten\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr change")
+	// The same bump lands upstream independently, and upstream edits a line
+	// beside the PR's edit: the replay keeps the PR's change with its context
+	// moved, so git's patch equivalence no longer pairs the two.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream dependency bump")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight-up\nnine\nten\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream line edit")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// A replay whose diff context moved keeps the commit's change, and the count
+// fall is explained by the one commit upstream dropped. Reading the retained
+// commit as dropped would name a second commit the count never lost and
+// refuse a valid rebase: the attempt publishes.
+func TestRebasePublishesWhenAnUpstreamEditMovedTheReplayedCommitContext(t *testing.T) {
+	f := newContextDriftFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if got := remoteHead(t, f); got != result.Head {
+		t.Fatalf("remote head = %q, want the published head %q", got, result.Head)
+	}
+	published := reclone(t, f)
+	ws := &git.Workspace{Directory: published.workspace, Base: published.base}
+	count, err := ws.CommitCount(context.Background(), ws.BaseRevisionRef(), "HEAD")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("published commit count over the base = %d, want only the PR's replayed change", count)
+	}
+	data, err := os.ReadFile(filepath.Join(published.workspace, "work.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "one\ntwo\nthree\nfour\nfive-pr\nsix\nseven\neight-up\nnine\nten\n"
+	if string(data) != want {
+		t.Fatalf("published work.txt = %q, want the PR's edit on the moved context", data)
+	}
+}
+
+// newModeRevertFixture builds a PR branch whose only commit flips a file's
+// exec bit, and an upstream that flips the same bit and reverts it. The
+// replay drops the mode-only commit as previously applied, and the tip no
+// longer carries the mode change.
+func newModeRevertFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "script.sh"), "one\ntwo\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	if err := os.Chmod(filepath.Join(origin, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "commit", "-am", "flip the exec bit")
+	// Upstream takes the same flip independently, then reverts it: git's
+	// patch equivalence still marks the PR's flip as upstream-carried, but
+	// the tip no longer carries the mode change.
+	runGit(t, origin, "checkout", "main")
+	if err := os.Chmod(filepath.Join(origin, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "commit", "-am", "upstream flip")
+	if err := os.Chmod(filepath.Join(origin, "script.sh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "commit", "-am", "upstream revert")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// A mode-only drop is a real drop: upstream added the flip and reverted it,
+// so the tip proves nothing. git apply accepts the reversed mode patch with a
+// warning, so the tip proof must move the tree to read the revert as lost.
+// The verifier must refuse instead of publishing a branch with neither the
+// commit nor its change.
+func TestRebaseRefusesWhenUpstreamRevertedAModeOnlyCommit(t *testing.T) {
+	f := newModeRevertFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !strings.Contains(result.Reason, "no longer carries") {
+		t.Fatalf("reason = %q, want the lost-change refusal named", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
 // A comment-only overlap where the PR side extends the main side is
 // mechanical: the superset keeps both edits and the replay publishes.
 func TestMechanicalCommentSubsetConflictResolves(t *testing.T) {
