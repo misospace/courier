@@ -362,8 +362,8 @@ func TestRetrySubmitRequestedOutcome(t *testing.T) {
 	if c.path != "/v1/runs/r1/retry" || c.auth != "Bearer actions-bearer" || !strings.HasPrefix(c.ct, "application/json") {
 		t.Fatalf("actions request = %+v", c)
 	}
-	if c.body.RequestID != reqID || c.body.Namespace != "team-a" || c.body.Actor != "courier-console" || c.body.Reason != "deps unblocked" {
-		t.Fatalf("actions body = %+v", c.body)
+	if c.body.RequestID != reqID || c.body.Namespace != "team-a" || c.body.Actor != "courier-console" || c.body.Reason != "deps unblocked" || c.body.Precondition != pre {
+		t.Fatalf("actions body = %+v, want precondition %q carried to the API", c.body, pre)
 	}
 }
 
@@ -407,6 +407,23 @@ func TestRetrySubmitRefusedSurfacesReason(t *testing.T) {
 	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
 	if !strings.Contains(body, "already launched its one replacement") {
 		t.Fatalf("refusal reason not surfaced:\n%s", body)
+	}
+}
+
+// TestRetrySubmitStaleTargetSurfacesNote pins the console's display for the
+// action API's precondition refusal: the run moved on between the console's
+// read and the API's read, so the API refused. The page must say the run
+// changed and point at a fresh confirmation, not imply the request recorded.
+func TestRetrySubmitStaleTargetSurfacesNote(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+	f.stub.set(http.StatusConflict, `{"result":"refused","phase":"Failed","reason":"stale-target"}`)
+	_, body := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
+	if !strings.Contains(body, "the run changed since this confirmation was prepared") || !strings.Contains(body, "the request was not recorded") {
+		t.Fatalf("stale-target note not surfaced:\n%s", body)
 	}
 }
 

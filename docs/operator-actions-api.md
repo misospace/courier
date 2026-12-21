@@ -37,6 +37,15 @@ served namespace. `reason` and `actor` are optional. The server records them
 in its audit log as untrusted text. It never writes them onto the run and
 never echoes them back.
 
+`precondition` is optional. It carries the digest of the attempt state — the
+run's phase, restart count, head, and phase-entry stamp — that the caller
+confirmed against. When present, the server recomputes the same digest from its
+own authoritative read before writing and refuses a run that moved on in the
+interim, so a confirmation binds the target the operator reviewed even across
+the gap between the caller's read and this one. The digest is a change detector,
+not a credential: it is derived from state the operator can see, and the
+server's own guards still decide every request.
+
 The response reports the action and the controller-owned state as it stands. It
 never claims the retry requeued or the stop happened, because that is the
 controller's to decide:
@@ -57,6 +66,12 @@ controller's to decide:
 `refused`. A refused request carries a short, fixed `reason` and a `409`. The
 projected state omits the source attempt identity, the same redaction the read
 API and console apply.
+
+The projected record belongs to the request it answers. The controller stamps
+records asynchronously, so a superseding call's response can precede the
+projection of its own record; the response then carries no record rather than
+the predecessor's, and the caller reports the new request's state as not yet
+reported.
 
 ## What the server checks first
 
@@ -85,6 +100,12 @@ the cluster is changed:
    refused as `already-requeued`, because one predecessor launches exactly one
    replacement. A pending or settled `Refused`/`Moot` record accepts a new value
    as a fresh or superseding request.
+8. **Bind the confirmed target.** When the request carries a `precondition`, the
+   server recomputes the digest from this authoritative read and refuses with a
+   `409` and reason `stale-target` if the run's phase, restart count, head, or
+   phase-entry stamp differs from the state the caller confirmed. Idempotent
+   replays answer before this step, so a double submit still learns its request
+   was recorded even after the run moves on.
 
 Only then does the server write the annotation, and it does so under optimistic
 concurrency: the write touches only that annotation and asserts the run's

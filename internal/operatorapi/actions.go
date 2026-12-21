@@ -16,6 +16,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/precondition"
 )
 
 // The closed outcome vocabulary every action response reports in `result`. A
@@ -48,12 +49,15 @@ const (
 // Endpoint-level refusal reasons. The retry reasons reuse the controller's
 // closed vocabulary (courierv1alpha1.RetryRefusal*) so an authoritative
 // frontend refusal and the durable record a controller later writes can never
-// disagree. Soft-stop has no CRD refusal set, so its reason is local.
+// disagree. Soft-stop has no CRD refusal set, so its reason is local, as is
+// stale-target, which both actions share: a precondition refusal writes no
+// durable record, so no controller record can disagree with it.
 const (
 	reasonNotRetryablePhase        = courierv1alpha1.RetryRefusalNotRetryablePhase
 	reasonAutomaticRecoveryChannel = courierv1alpha1.RetryRefusalAutomaticRecoveryChannel
 	reasonAlreadyRequeued          = courierv1alpha1.RetryRefusalAlreadyRequeued
 	reasonNotRunningPhase          = "not-running-phase"
+	reasonStaleTarget              = "stale-target"
 )
 
 // actionRequest is the JSON body of one action POST. RequestID is the opaque,
@@ -69,6 +73,11 @@ type actionRequest struct {
 	RequestID string `json:"requestId"`
 	Reason    string `json:"reason,omitempty"`
 	Actor     string `json:"actor,omitempty"`
+	// Precondition is the optional attempt-state digest the caller confirmed
+	// against (see internal/precondition). When present, the server recomputes
+	// it from its authoritative read before writing and refuses a target that
+	// moved on in the interim.
+	Precondition string `json:"precondition,omitempty"`
 }
 
 // ActionResult is one action's response. It reports what the server did with
@@ -173,6 +182,18 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A confirmation binds the target its operator reviewed. When the caller
+	// carries the precondition it confirmed against, the run's attempt state
+	// must still match it at this authoritative read: a target that moved on
+	// in the interim — a relaunch that keeps or restores the phase included —
+	// is refused before any write, not recorded against a replacement the
+	// operator never confirmed. An absent precondition is the legacy wire and
+	// is not gated.
+	if req.Precondition != "" && req.Precondition != attemptPrecondition(run) {
+		s.respond(w, r, actionRetry, namespace, name, req, run, resultRefused, reasonStaleTarget)
+		return
+	}
+
 	// Otherwise record (or replace) the request annotation under optimistic
 	// concurrency. A settled Refused/Moot record is superseded by a fresh value
 	// (the operator fixed the blocker and asks again); a Requested record of a
@@ -233,6 +254,17 @@ func (s *Server) handleSoftStop(w http.ResponseWriter, r *http.Request) {
 	// The pending request already carries this exact ID: idempotent replay.
 	if run.Annotations[courierv1alpha1.SoftStopAnnotation] == req.RequestID {
 		s.respond(w, r, actionSoftStop, namespace, name, req, run, resultAlreadyRequested, "")
+		return
+	}
+
+	// The relaunch this guards: a coordinator that relaunched after the
+	// confirmation is Running again, so the phase gate above still passes and
+	// the write would otherwise stamp the replacement's stop. The precondition
+	// the caller confirmed against binds the attempt state it reviewed; a run
+	// whose attempt state moved on in the interim is refused before any write.
+	// An absent precondition is the legacy wire and is not gated.
+	if req.Precondition != "" && req.Precondition != attemptPrecondition(run) {
+		s.respond(w, r, actionSoftStop, namespace, name, req, run, resultRefused, reasonStaleTarget)
 		return
 	}
 
@@ -306,8 +338,8 @@ func (s *Server) decode(w http.ResponseWriter, r *http.Request, action string) (
 		writeError(w, http.StatusBadRequest, msg)
 		return actionRequest{}, false
 	}
-	if !withinBound(req.Reason, maxReasonRunes) || !withinBound(req.Actor, maxActorRunes) {
-		writeError(w, http.StatusBadRequest, "operator action reason and actor are optional bounded fields")
+	if !withinBound(req.Reason, maxReasonRunes) || !withinBound(req.Actor, maxActorRunes) || !withinBound(req.Precondition, maxPreconditionRunes) {
+		writeError(w, http.StatusBadRequest, "operator action reason, actor, and precondition are optional bounded fields")
 		return actionRequest{}, false
 	}
 	return req, true
@@ -428,11 +460,21 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, action, namespa
 	}
 	if run != nil {
 		resp.Phase = string(run.Status.Phase)
+		// A projected record belongs to this request or is not reported. The
+		// controller stamps records asynchronously, so a superseding call's
+		// response can precede the projection of its own record; reporting the
+		// predecessor's record (perhaps acknowledged) as this request's state
+		// would misattribute it. The record's ID decides: it projects only when
+		// it is this request's, and is omitted otherwise.
 		switch action {
 		case actionRetry:
-			resp.Retry = projectRetry(run.Status.RetryRequest)
+			if rec := run.Status.RetryRequest; rec == nil || rec.ID == req.RequestID {
+				resp.Retry = projectRetry(rec)
+			}
 		case actionSoftStop:
-			resp.Control = projectControl(run)
+			if rec := run.Status.ControlRequest; rec == nil || rec.ID == req.RequestID {
+				resp.Control = projectControl(run)
+			}
 		}
 	}
 	s.audit(action, namespace, name, req, code, auditDetail(result, reason))
@@ -499,6 +541,23 @@ func projectRetry(rec *courierv1alpha1.RetryRequest) *RetryState {
 		out.SettledAt = rec.SettledAt.UTC().Format(time.RFC3339)
 	}
 	return out
+}
+
+// attemptPrecondition is the digest of the run's attempt state as this
+// authoritative read sees it. The inputs are the canonical values the read
+// model projects for the console: phase and head as strings (the head passes
+// the read model's 200-rune bound unchanged for forge-resolved SHAs), the
+// restart count as recorded, and the phase-entry stamp as its JSON rendering
+// — empty when the run records none or the stamp is zero, matching the
+// omitted or null wire field the console digests.
+func attemptPrecondition(run *courierv1alpha1.CoderRun) string {
+	entered := ""
+	if t := run.Status.PhaseEnteredAt; t != nil && !t.IsZero() {
+		if b, err := t.MarshalJSON(); err == nil {
+			entered = strings.Trim(string(b), `"`)
+		}
+	}
+	return precondition.Token(string(run.Status.Phase), run.Status.Restarts, run.Status.HeadSHA, entered)
 }
 
 // projectControl projects the control request and whether it has been

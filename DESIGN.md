@@ -3649,13 +3649,21 @@ durable intent. The form also carries an opaque precondition over the run's
 phase, restart count, head, and phase-entry stamp; the submit recomputes it from
 its own fresh read and refuses a target that moved on in the interim —
 including a relaunch that keeps the phase — before any call reaches the action
-API. That binding is a change detector, not an eligibility judgment: the console
-still never pre-rejects on its local phase view. The retry offer additionally
-follows the durable retry record — a run whose posture says it already launched
-its one replacement is not offered a retry, matching the action API's
-categorical refusal — and the read model's control projection lets the run
+API. The checked token also rides on the action request, and the API recomputes
+the same digest from its own authoritative read before writing — over a shared
+dependency-free package, so the two sides never drift — and refuses a target
+that moved on in the gap between the two reads (`409`, `stale-target`);
+idempotent replays answer before that check. The binding is a change detector,
+not an eligibility judgment: the console still never pre-rejects on its local
+phase view, and the API's own guards remain the sole authority. The retry offer
+additionally follows the durable retry record — a run whose posture says it
+already launched its one replacement is not offered a retry, matching the action
+API's categorical refusal — and the read model's control projection lets the run
 detail report the live soft-stop record, requested, acknowledged, or none, so an
-uncertain result can be checked by reloading the run. The console never
+uncertain result can be checked by reloading the run. An action response reports
+a projected record only when it belongs to that request: a superseding call
+answered before the controller projects the new record reports no record, never
+the predecessor's. The console never
 pre-rejects a submitted action on its local
 phase gate — it surfaces whatever the action API answers: `requested`,
 `already-requested`, `superseding`, or `refused` with a bounded reason — and never
@@ -4421,7 +4429,12 @@ authorizes the target namespace against the ownership boundary and refuses a
 namespace outside it; it reads the run through the direct (uncached) API reader
 and refuses an out-of-scope phase authoritatively (retry only for `Failed` or
 `NeedsHuman`, with `BlockedExternal` refused as `automatic-recovery-channel`;
-soft-stop only for `Running`). It reports the controller-owned record as observed,
+soft-stop only for `Running`). It also binds the confirmed target: when a
+request carries a `precondition` — the digest of the run's phase, restart
+count, head, and phase-entry stamp the caller confirmed against — the server
+recomputes it from this authoritative read and refuses a target that moved on
+in the interim (`409`, `stale-target`), after idempotent replays answer first;
+an absent precondition is the legacy wire. It reports the controller-owned record as observed,
 projected on an allowlist that omits the source attempt identity — the same
 redaction as the read model — and never claims the retry requeued or the stop
 completed. Bearer-header-only authentication means no ambient cookie credential,

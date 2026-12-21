@@ -91,12 +91,18 @@ type controlStateView struct {
 }
 
 // actionRequestBody is the JSON body the console sends. It mirrors the action
-// API's actionRequest; only requestId, namespace, reason, and actor exist there.
+// API's actionRequest; requestId, namespace, reason, actor, and precondition
+// exist there.
 type actionRequestBody struct {
 	Namespace string `json:"namespace,omitempty"`
 	RequestID string `json:"requestId"`
 	Reason    string `json:"reason,omitempty"`
 	Actor     string `json:"actor,omitempty"`
+	// Precondition is the attempt-state digest the confirmation bound. The
+	// action API recomputes it from its own authoritative read and refuses a
+	// target that moved on in the interim, closing the race between the
+	// console's read and the API's read.
+	Precondition string `json:"precondition,omitempty"`
 }
 
 // actionResponse mirrors the action API's ActionResult. Unknown fields are

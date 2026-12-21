@@ -486,6 +486,15 @@ func TestParseFlagsActions(t *testing.T) {
 		}
 	}
 
+	// The combined bound applies only when actions is configured. A read-only
+	// console with a long backend timeout must still start: the unused default
+	// actions timeout cannot push it past the write deadline.
+	for _, backend := range []string{"20s", "29s"} {
+		if _, _, err := parseFlags(append(base, "--backend-timeout="+backend)); err != nil {
+			t.Fatalf("parseFlags backend=%s without actions = %v, want accepted", backend, err)
+		}
+	}
+
 	if _, _, err := parseFlags(append(base,
 		"--actions-url=http://courier-operator-api:8085",
 		"--actions-token-file="+filepath.Join(dir, "absent"))); err == nil {

@@ -637,7 +637,10 @@ Each control is guarded:
   token over the run's phase, restart count, head, and phase-entry stamp; the
   submit recomputes it from a fresh read and refuses the request before any
   call when the run moved on in the interim — including a relaunch that keeps
-  the phase. Reload the run and confirm again to act on the new state.
+  the phase. The token also rides to the action API, which recomputes the same
+  digest from its own authoritative read and refuses with `stale-target` when
+  the run moved on in the gap between the two reads. Reload the run and confirm
+  again to act on the new state.
 - One request is one request. Each confirmation carries one request id. A double
   submit sends the same id, and the operator records the request once. A new
   confirmation makes a new request.
@@ -650,6 +653,11 @@ guess:
 - `superseding`: the request replaces one that had not settled.
 - `refused`: the operator refused it and gives a reason, for example a run that
   already launched its one replacement, or a phase a retry does not apply to.
+
+A reported record belongs to the request it answers: a superseding request
+answered before the operator projects the new record reports no record, rather
+than the predecessor's, and the run detail's control record tells you the state
+on reload.
 
 The page also states an answer the action API did not return. A refused
 credential, a namespace outside the operator, a missing run, a rate limit, and an

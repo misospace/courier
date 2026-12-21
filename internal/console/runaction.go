@@ -1,12 +1,11 @@
 package console
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
-	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/misospace/courier/internal/precondition"
 )
 
 // The two guarded actions the console exposes. These name the operator action
@@ -264,6 +263,9 @@ func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action st
 		RequestID: requestID,
 		Reason:    note,
 		Actor:     "courier-console",
+		// Carry the attempt state the console just verified so the action API
+		// can refuse a target that moved on between this read and its own.
+		Precondition: actionPreconditionToken(detail),
 	}
 	outcome := s.actions.post(r.Context(), actionSuffix(action), name, body)
 	data.State = "result"
@@ -291,12 +293,14 @@ func actionRequestIDOrMint(r *http.Request) string {
 // them. The submit recomputes it from its own fresh read, so a target that
 // moved in the interim — including a relaunch that keeps or restores the
 // phase, which the action API's phase gate alone cannot see — is refused
-// before any call. The digest is a change detector, not a credential: those
-// fields are visible to the operator anyway, and the action API's own guards
-// (phase, fencing, idempotency) still apply to every submit.
+// before any call, and the token rides to the action API, which recomputes the
+// same digest over the shared precondition package and refuses a target that
+// moved on between this read and its own. The digest is a change detector, not
+// a credential: those fields are visible to the operator anyway, and the
+// action API's own guards (phase, fencing, idempotency) still apply to every
+// submit.
 func actionPreconditionToken(detail *RunDetailResult) string {
-	sum := sha256.Sum256([]byte(detail.Phase + "\x00" + strconv.Itoa(detail.Restarts) + "\x00" + detail.HeadSHA + "\x00" + detail.PhaseEnteredAt))
-	return hex.EncodeToString(sum[:])
+	return precondition.Token(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt)
 }
 
 // actionPreconditionMatches reports whether a submitted confirmation still
@@ -410,6 +414,8 @@ func refusalReasonNote(reason string) string {
 		return "The actions API refused: this run already launched its one replacement. A predecessor cannot launch a second."
 	case "not-running-phase":
 		return "The actions API refused: this run is not Running, so there is no live coordinator to stop."
+	case "stale-target":
+		return "The actions API refused: the run changed since this confirmation was prepared, so the request was not recorded. Reload the run and prepare a fresh confirmation."
 	case "conflict":
 		return "The run changed while the request was being recorded. Try again."
 	}
