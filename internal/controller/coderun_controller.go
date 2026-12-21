@@ -1755,7 +1755,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 			trustedKind = trusted.Kind
 		}
 		if escalatedEnding(terminationOutcome, trustedKind) {
-			grantedTarget := escalationTargetFromPod(pod)
+			grantedTarget := executor.EscalationGrantTarget(pod)
 			if message, valid := parseCoordinatorTermination(pod); valid {
 				if record := grantedEscalation(message.Escalation, grantedTarget); record != nil {
 					record.CoordinatorPodUID = string(pod.UID)
@@ -3534,35 +3534,6 @@ func grantedEscalation(in *courierv1alpha1.Escalation, grantedTarget string) *co
 		return nil
 	}
 	return record
-}
-
-// escalationTargetFromPod returns the escalation target the observed
-// coordinator incarnation was launched with (#930): the lane's declaration is
-// fixed in the pod's own environment at launch, so a lane edit affects only
-// runs launched after it and never turns an active run's granted escalation
-// into a human park. The pod spec carries the kubelet-escaped value ("$$" for
-// each dollar); the launch-time policy is recovered by the inverse.
-func escalationTargetFromPod(pod *corev1.Pod) string {
-	if pod == nil {
-		return ""
-	}
-	for _, container := range pod.Spec.Containers {
-		if container.Name != coordinatorContainerName {
-			continue
-		}
-		for _, env := range container.Env {
-			if env.Name != executor.EnvEscalationPolicy {
-				continue
-			}
-			decoded := strings.ReplaceAll(env.Value, "$$", "$")
-			var policy courierv1alpha1.EscalationPolicy
-			if err := json.Unmarshal([]byte(decoded), &policy); err != nil {
-				return ""
-			}
-			return executor.EscalationTarget(&policy)
-		}
-	}
-	return ""
 }
 
 // boundedEscalation validates an escalation record carried by a termination

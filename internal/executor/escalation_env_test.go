@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -15,6 +16,26 @@ import (
 // configuration: it travels in the run-context environment beside the context
 // and budget policies, and it reaches the goal only for a lane that names a
 // target.
+
+// TestEscalationGrantTargetReadsTheLaunchTimePodEnv pins the shared pod-grant
+// lookup used by the controller and the broker (#930 review): the grant is
+// the launch-time env value with the kubelet escaping inverted, and a pod
+// with no value grants nothing.
+func TestEscalationGrantTargetReadsTheLaunchTimePodEnv(t *testing.T) {
+	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+		Name: "coordinator",
+		Env:  []corev1.EnvVar{{Name: EnvEscalationPolicy, Value: `{"target":"lane-$$x"}`}},
+	}}}}
+	if got := EscalationGrantTarget(pod); got != "lane-$x" {
+		t.Fatalf("EscalationGrantTarget = %q, want the unescaped launch-time grant lane-$x", got)
+	}
+	if got := EscalationGrantTarget(&corev1.Pod{}); got != "" {
+		t.Fatalf("EscalationGrantTarget(no env) = %q, want no grant", got)
+	}
+	if got := EscalationGrantTarget(nil); got != "" {
+		t.Fatalf("EscalationGrantTarget(nil) = %q, want no grant", got)
+	}
+}
 
 // escalationTestRun is a resolve-issue run the escalation goal and env tests
 // render.

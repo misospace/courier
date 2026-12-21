@@ -605,6 +605,10 @@ on the run branch; the declaration never substitutes for that check (#169):
   person. The operator records the escalation on `status.escalation`, fenced to
   the coordinator pod that declared it. The record rides the same fenced
   pre-exit write as the terminal result, so a lost handoff cannot lose it.
+  The broker accepts the record only beside an escalated terminal result and
+  only when its target is the launch-time grant in the authenticated pod's
+  environment, so an ungranted or standalone record is refused before it can
+  be persisted to status.
   The operator's stamped record is the one that persists — the settlement
   writes it whole, replacing a fuller pre-exit record — and the settlement
   write is fenced to the run incarnation the operator observed, so a run

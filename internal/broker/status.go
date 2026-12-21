@@ -188,6 +188,12 @@ func (w *StatusWriter) Write(ctx context.Context, identity StatusIdentity, patch
 		if patch.Escalation.CoordinatorPodUID != string(identity.ControlPodUID) {
 			return fmt.Errorf("escalation record UID does not match the authenticated control incarnation")
 		}
+		// The record rides the same fenced pre-exit write as the escalated
+		// terminal result (#930): a standalone record is not a declaration,
+		// and a write declaring another outcome cannot carry one.
+		if patch.TerminalResult == nil || patch.TerminalResult.Kind != courier.NativeResultEscalated {
+			return fmt.Errorf("escalation record must ride an escalated terminal result")
+		}
 	}
 	// A model-surface provenance record must carry a digest, a known schema
 	// version, its own time, and the authenticated control incarnation's
@@ -263,6 +269,14 @@ func (w *StatusWriter) Write(ctx context.Context, identity StatusIdentity, patch
 		}
 		if current != 1 {
 			return fmt.Errorf("expected exactly one live control pod for CoderRun, found %d", current)
+		}
+		// An escalation record is routing authority only for the target the
+		// authenticated incarnation was launched with (#930 review): the
+		// launch-time grant is fixed in this pod's environment, so a record
+		// naming any other target — or a pod launched with no grant — is
+		// refused before it can be persisted to status.
+		if patch.Escalation != nil && patch.Escalation.Target != executor.EscalationGrantTarget(pod) {
+			return fmt.Errorf("escalation target is not the grant the authenticated control incarnation was launched with")
 		}
 		// Fenced against the fresh run on every CAS attempt: an
 		// acknowledgement is served only when it names the live request that
