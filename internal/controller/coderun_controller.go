@@ -1850,7 +1850,24 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 			// instant as the diagnostic's ObservedAt, so the two durable
 			// timestamps cannot disagree.
 			capturedAt := r.clock()
-			intent.diagnostic = buildTerminalDiagnostic(capturedAt, &exit, "", terminationOutcome, handoffCategory, k8sFailure, pod, trustedKind)
+			// A rejected escalation declaration is an ordinary human park: the
+			// escalated category is recorded only when the operator accepted
+			// the record, so the durable diagnostic agrees with the report
+			// (#930 review).
+			diagnosticOutcome := terminationOutcome
+			diagnosticTrusted := trustedKind
+			if intent.escalation == nil {
+				if strings.TrimSpace(handoffCategory) == string(courierv1alpha1.TerminalDiagnosticCategoryEscalated) {
+					handoffCategory = ""
+				}
+				if strings.TrimSpace(diagnosticOutcome) == outcomeEscalated {
+					diagnosticOutcome = "needs_decision"
+				}
+				if diagnosticTrusted == courierv1alpha1.NativeResultEscalated {
+					diagnosticTrusted = ""
+				}
+			}
+			intent.diagnostic = buildTerminalDiagnostic(capturedAt, &exit, "", diagnosticOutcome, handoffCategory, k8sFailure, pod, diagnosticTrusted)
 			// A validated capacity-exhaustion handoff may carry the provider's
 			// own quota-reset hint (#866). Only the confirmed exhaustion
 			// category persists it, and only as an absolute deadline derived

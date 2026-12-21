@@ -709,6 +709,9 @@ func TestEscalationToAnUngrantedTargetIsNotForwarded(t *testing.T) {
 	if stored.Status.Escalation != nil {
 		t.Fatalf("status.escalation = %#v, want the ungranted record dropped whole", stored.Status.Escalation)
 	}
+	if stored.Status.TerminalDiagnostic == nil || stored.Status.TerminalDiagnostic.Category != courierv1alpha1.TerminalDiagnosticCategoryNeedsDecision {
+		t.Fatalf("terminal diagnostic = %#v, want the ordinary human-park category, never escalated", stored.Status.TerminalDiagnostic)
+	}
 	if len(src.reports) != 1 || src.reports[0].Result == source.ResultEscalated || src.reports[0].Escalation != nil {
 		t.Fatalf("reports = %#v, want an ordinary report with no lane transfer", src.reports)
 	}
