@@ -18,6 +18,7 @@ run = [
   "go vet ./...",
   "go build ./...",
   "bash hack/test-ci-images-gating.sh",
+  "bash hack/test-package-corresponding-source.sh",
   "bash hack/verify-release-metadata-labels.sh",
 ]
 
