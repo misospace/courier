@@ -267,9 +267,16 @@ requires the pushed head that the forge observes.
 
 The legacy executor composes the instruction, because only that path's
 coordinator can act on it. Its model holds the run's configured forge
-capability, and only that capability writes the comment. The native control
-pod's model-facing forge surface is read-only, so the native path posts no
-summary until that surface can write.
+capability, and only that capability writes the comment.
+
+The native control pod's model-facing forge surface is read-only, so the
+native path does not ask the model to post. Instead, trusted control posts
+the summary itself through the publisher's comment seam before the
+publication: the broker's policy engine confirms the pinned pull request
+identity and exact live head before the forge write and re-verifies after
+it. The model-facing forge surface stays read-only; the summary travels the
+trusted control route, never a model-callable write. A publisher without
+the comment seam posts no summary — the seam is additive.
 
 ### Terminal states
 

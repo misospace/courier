@@ -15,6 +15,7 @@ import (
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/devenv"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/forge"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/protocol"
 )
@@ -1042,12 +1043,110 @@ func (c *Coordinator) BudgetConsumption() (BudgetConsumption, bool) {
 	return c.runBudget.consumption(), true
 }
 
+// fixPRSummaryScope names the producer of the follow-up summary's marker
+// line. It mirrors the legacy executor's scope (cmd/courier-executor/
+// followup_goal.go) so both paths mint the same round identity.
+const fixPRSummaryScope = "fix-pr-summary"
+
+// fixPRSummaryMarker returns the marker line that identifies one fix-pr
+// round's follow-up summary, in the exact format the legacy executor path
+// composes. It rides Courier's own notice marker prefix, so a consumer that
+// must not read Courier's writes as participant feedback never reads the
+// summary as a reviewer's comment, and a resumed or retried round recognizes
+// the summary it already published. The identity is the run that owns the
+// round; a run without an identity falls back to the head the round started
+// from. An empty result means the round has no marker to carry, and the path
+// posts no summary rather than one it cannot identify.
+func fixPRSummaryMarker(runID, startHead string) string {
+	identity := markerIdentity(runID)
+	if identity == "" {
+		identity = shortCommitHead(strings.TrimSpace(startHead))
+	}
+	if identity == "" {
+		return ""
+	}
+	return forge.CourierNoticeMarkerPrefix + fixPRSummaryScope + ":" + identity + " -->"
+}
+
+// markerIdentity reduces a run identity to the characters a marker line may
+// carry, mirroring the legacy executor's reduction so both paths mint the
+// same marker: a newline or a comment terminator inside the identity would
+// break the marker as a first line.
+func markerIdentity(runID string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(runID) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	return b.String()
+}
+
+// shortCommitHead abbreviates a head to git's conventional seven hex
+// characters for the marker's fallback identity, mirroring the legacy
+// executor. A head shorter than that is passed through unchanged rather than
+// truncated mid-token.
+func shortCommitHead(head string) string {
+	if len(head) <= 7 {
+		return head
+	}
+	return head[:7]
+}
+
+// fixPRSummaryBody renders the round's follow-up summary from trusted fields
+// only — the round's marker line as its exact first line, the run that owns
+// it, and the head the round started from. It carries no model-authored text
+// and claims nothing about a commit that does not exist yet, about the
+// publication, about CI, or about a review result. An empty result means the
+// round has no marker to carry and posts no summary.
+func fixPRSummaryBody(inv executor.Invocation) string {
+	marker := fixPRSummaryMarker(inv.RunName, inv.HeadSHA)
+	if marker == "" {
+		return ""
+	}
+	identity := markerIdentity(inv.RunName)
+	if identity == "" {
+		identity = shortCommitHead(strings.TrimSpace(inv.HeadSHA))
+	}
+	summary := fmt.Sprintf("Courier fix-pr follow-up summary for round %s.", identity)
+	if head := strings.TrimSpace(inv.HeadSHA); head != "" {
+		summary += fmt.Sprintf(" The round started from head %s.", head)
+	}
+	summary += " It prepared changes and declared its changes outcome. This notice carries the round's marker; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result."
+	return marker + "\n\n" + summary
+}
+
+// postFixPRSummary posts the round's follow-up summary comment on the run's
+// pinned pull request through the publisher's comment seam, in trusted
+// control before the declared changes are published. The model-facing forge
+// surface stays read-only, so the summary travels the publisher's broker
+// route instead — never a model-callable write. A publisher without the seam
+// posts no summary: the seam is additive, and its absence is not a failure.
+func (c *Coordinator) postFixPRSummary(ctx context.Context, inv executor.Invocation) error {
+	commenter, ok := c.publisher.(PullRequestCommenter)
+	if !ok {
+		return nil
+	}
+	body := fixPRSummaryBody(inv)
+	if body == "" {
+		return nil
+	}
+	return commenter.CommentPullRequest(ctx, body)
+}
+
 // finish applies the declared outcome. Publication is the coordinator's own
 // trusted act, never the model's: the declared "changes" outcome reaches the
 // publisher only here, and a publish failure classifies the run — a blocked
 // world is NeedsHuman, transport failure is an infrastructure failure for
 // the operator to relaunch, and a declared-changes-with-no-work ending is a
-// workload failure. For a run whose goal opens its pull request (#844), the
+// workload failure. On a fix-pr run the round's follow-up summary posts
+// through the publisher's comment seam before the publication — trusted
+// control, never the model-facing read-only forge surface — and a summary
+// that cannot post ends the run classified rather than pushing without it.
+// For a run whose goal opens its pull request (#844), the
 // published head then reaches the broker's pull-request creation route
 // through the engine's OpenPullRequest seam, with the model-declared title
 // and body: the broker enforces the linkage and criterion-evidence body
@@ -1068,6 +1167,24 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 				Kind:   courierv1alpha1.NativeResultInfrastructureFailed,
 				Reason: "the coordinator declared changes but this build has no publication path",
 				Err:    errors.New("harness: publication is not configured"),
+			}
+		}
+		if inv.Mode == courierv1alpha1.ModeFixPR {
+			// The fix-pr follow-up summary posts before the publication: the
+			// order is the contract, so a summary that could not post ends the
+			// run classified rather than pushing a head whose round summary is
+			// missing. The comment travels the publisher's trusted broker route,
+			// never the model-facing read-only forge surface.
+			if err := c.postFixPRSummary(ctx, inv); err != nil {
+				var blocked *PublicationBlockedError
+				if errors.As(err, &blocked) {
+					return executor.HarnessResult{
+						Kind:    courierv1alpha1.NativeResultBlockedExternal,
+						Outcome: executor.OutcomeBlockedExternal,
+						Reason:  blocked.Error(),
+					}
+				}
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: fix-pr summary comment failed: %w", err)}
 			}
 		}
 		publication, err := c.publisher.Publish(ctx)

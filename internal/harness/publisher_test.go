@@ -44,6 +44,14 @@ type remoteObserver struct {
 	// from the duplicate guard's adoption of a discovered pull request.
 	createdPR   *broker.PullRequestState
 	pullCreates int
+
+	// commentErr injects a forge-write failure into CommentPullRequest;
+	// comments, commentedNumber, and commentedBody record the pinned
+	// comment write so a test can tell a posted summary from a refused one.
+	commentErr      error
+	comments        int
+	commentedNumber int
+	commentedBody   string
 }
 
 func (o *remoteObserver) tip(path, ref string) (string, bool, error) {
@@ -141,6 +149,17 @@ func (o *remoteObserver) CreatePullRequest(_ context.Context, req broker.CreateP
 
 func (o *remoteObserver) UpdatePullRequest(context.Context, int, broker.UpdatePullRequest) error {
 	return errors.New("not used in this fixture")
+}
+
+// CommentPullRequest records the pinned comment write so a fix-pr fixture
+// test can assert the summary reached the forge exactly once, and injects a
+// failure when commentErr is set.
+func (o *remoteObserver) CommentPullRequest(_ context.Context, number int, body string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.comments++
+	o.commentedNumber, o.commentedBody = number, body
+	return o.commentErr
 }
 
 // --- broker fixture ----------------------------------------------------------
@@ -354,6 +373,107 @@ func newBrokerFixtureWithWorkRef(t *testing.T, existingWorkRef bool) *brokerFixt
 
 func (f *brokerFixture) client() *BrokerClient {
 	return &BrokerClient{BaseURL: f.server.URL, TokenSource: NewStaticBrokerTokenSource([]byte("valid-token")), HTTP: f.server.Client()}
+}
+
+// newFixPRBrokerFixture stands up the real broker over a fix-pr policy: the
+// work branch already carries the run's pinned head, the forge double holds
+// the open pull request at that exact head, and the observer records comment
+// writes. It is the world the native fix-pr follow-up summary posts into.
+func newFixPRBrokerFixture(t *testing.T) *brokerFixture {
+	t.Helper()
+	ctx := context.Background()
+	remotes := t.TempDir()
+	basePath := filepath.Join(remotes, "repo.git")
+	workPath := basePath
+	if _, err := couriergit.Hardened(ctx, "", "init", "--bare", "--quiet", "--initial-branch", "main", basePath); err != nil {
+		t.Fatalf("init bare remote: %v", err)
+	}
+	// Seed the base ref with one commit.
+	seed := t.TempDir()
+	gitCmd(t, seed, "init", "--quiet", "--initial-branch", "main")
+	gitCmd(t, seed, "config", "gc.auto", "0")
+	writeFile(t, filepath.Join(seed, "a.txt"), "a\n")
+	gitCmd(t, seed, "add", "a.txt")
+	gitCommit(t, seed, "base")
+	baseOID := gitRev(t, seed, "rev-parse", "HEAD")
+	gitCmd(t, seed, "push", "--quiet", "--", basePath, "refs/heads/main:refs/heads/main")
+
+	// The work branch carries the run's pinned head: the prior round's
+	// publication, which is the head the fix-pr round started from.
+	writeFile(t, filepath.Join(seed, "prior.txt"), "prior work\n")
+	gitCmd(t, seed, "add", "prior.txt")
+	gitCommit(t, seed, "prior run publication")
+	workAnchor := gitRev(t, seed, "rev-parse", "HEAD")
+	gitCmd(t, seed, "push", "--quiet", "--", basePath, "refs/heads/main:refs/heads/"+observerWorkRef)
+
+	observer := &remoteObserver{
+		basePath: basePath, workPath: workPath,
+		baseRef: "main", workRef: observerWorkRef,
+		// The forge double holds the open pull request at the exact pinned
+		// head, so the comment route's pinned-identity check reads it back.
+		createdPR: &broker.PullRequestState{
+			Number: 7, State: "open",
+			BaseRepo: "org/repo", BaseRef: "main", BaseOID: baseOID,
+			HeadRepo: "org/repo", HeadRef: observerWorkRef, HeadOID: workAnchor,
+		},
+	}
+	policy := broker.Policy{
+		RunUID: "run-uid", Mode: broker.ModeFixPR, Provider: "test",
+		BaseRepo: "org/repo", BaseRef: "main", BaseOID: baseOID,
+		WorkRepo: "org/repo", WorkRef: observerWorkRef,
+		WorkInitiallyAbsent: false,
+		WorkAnchorOID:       workAnchor,
+		PRNumber:            7,
+		HeadAnchorOID:       workAnchor,
+	}
+	gitStore, err := couriergit.NewBroker(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, err := broker.NewGitPusher(ctx, broker.GitTransportConfig{
+		Policy:   policy,
+		Git:      gitStore,
+		Resolver: fileEndpointResolver{endpoints: map[string]string{"org/repo": basePath}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := broker.NewPolicyEngineWithSnapshotter(policy, observer, transport, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile, keyFile := testCertFiles(t)
+	server, err := broker.NewServer(broker.ServerConfig{
+		Policy:        engine,
+		Authenticator: acceptAuthenticator{},
+		Importer:      gitStore,
+		Snapshot:      engine,
+		ScratchDir:    t.TempDir(),
+		TLSCertFile:   certFile,
+		TLSKeyFile:    keyFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	return &brokerFixture{
+		t: t, server: httpServer, observer: observer, policy: policy,
+		basePath: basePath, workPath: workPath,
+		baseRef: observer.baseRef, workRef: observer.workRef, baseOID: baseOID,
+	}
+}
+
+// commentEngine builds a publication engine over an arbitrary broker server
+// for the comment route's classification tests; the comment seam needs no
+// seeded tree, only the broker client and a tree path.
+func commentEngine(t *testing.T, server *httptest.Server) *PublicationEngine {
+	t.Helper()
+	engine, err := NewPublicationEngine(&BrokerClient{BaseURL: server.URL, TokenSource: NewStaticBrokerTokenSource([]byte("x")), HTTP: server.Client()}, NewIntegrator(filepath.Join(t.TempDir(), "integration"), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return engine
 }
 
 // remoteWorkTip reads the live work ref tip from the bare remote.
@@ -1197,4 +1317,78 @@ func TestCreatePullRequestClientRejectsInconsistentResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFixPRCommentRoutesThroughBroker drives the full control->broker->forge
+// chain for the follow-up summary's comment route: the engine posts the
+// summary, the broker confirms the pinned PR identity and exact live head
+// before the forge write, and the comment lands on the pinned pull request
+// exactly once. This is the native path's publication seam — the model-facing
+// forge surface stays read-only.
+func TestFixPRCommentRoutesThroughBroker(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	engine := f.engineFor()
+	body := "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
+	if err := engine.CommentPullRequest(context.Background(), body); err != nil {
+		t.Fatalf("comment: %v", err)
+	}
+	if f.observer.comments != 1 || f.observer.commentedNumber != 7 || f.observer.commentedBody != body {
+		t.Fatalf("forge comment = number %d body %q (comments=%d), want the pinned summary", f.observer.commentedNumber, f.observer.commentedBody, f.observer.comments)
+	}
+}
+
+// TestFixPRCommentRefusesAMovedHead pins the broker's authority boundary at
+// the comment route: a pull request whose live head moved off the pinned head
+// is a definite denial, classified as a blocked world, and nothing posts.
+func TestFixPRCommentRefusesAMovedHead(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	engine := f.engineFor()
+	// A foreign actor advances the work ref off the pinned head.
+	foreign := t.TempDir()
+	gitCmd(t, foreign, "init", "--quiet", "--initial-branch=main")
+	gitCmd(t, foreign, "config", "gc.auto", "0")
+	gitCmd(t, foreign, "fetch", "--quiet", "--", f.workPath, "+refs/heads/"+f.workRef+":refs/remotes/up")
+	gitCmd(t, foreign, "reset", "--quiet", "--hard", "refs/remotes/up")
+	writeFile(t, filepath.Join(foreign, "foreign.txt"), "someone else\n")
+	gitCmd(t, foreign, "add", "-A")
+	gitCommit(t, foreign, "foreign advance")
+	gitCmd(t, foreign, "push", "--quiet", "--", f.workPath, "refs/heads/main:refs/heads/"+f.workRef)
+
+	err := engine.CommentPullRequest(context.Background(), "body")
+	var blocked *PublicationBlockedError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("comment over a moved head = %v, want a blocked world", err)
+	}
+	if f.observer.comments != 0 {
+		t.Fatalf("forge comments = %d, want none for a refused head", f.observer.comments)
+	}
+}
+
+// TestFixPRCommentClassifiesBrokerRefusals pins the engine's classification of
+// the comment route's answers: a definite broker denial is a blocked world,
+// and a transport-class failure that persists is a transient publication
+// failure — never a denial the broker never stated.
+func TestFixPRCommentClassifiesBrokerRefusals(t *testing.T) {
+	t.Run("definite denial is blocked", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "operation denied", http.StatusUnprocessableEntity)
+		}))
+		defer server.Close()
+		err := commentEngine(t, server).CommentPullRequest(context.Background(), "body")
+		var blocked *PublicationBlockedError
+		if !errors.As(err, &blocked) {
+			t.Fatalf("error = %v, want PublicationBlockedError", err)
+		}
+	})
+	t.Run("transport failure is transient", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+		err := commentEngine(t, server).CommentPullRequest(context.Background(), "body")
+		var transient *TransientPublicationError
+		if !errors.As(err, &transient) {
+			t.Fatalf("error = %v, want TransientPublicationError", err)
+		}
+	})
 }

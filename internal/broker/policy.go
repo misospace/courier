@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/misospace/courier/internal/forge"
@@ -102,6 +103,7 @@ type Observer interface {
 	FindPullRequest(context.Context, string, string) ([]PullRequestState, error)
 	CreatePullRequest(context.Context, CreatePullRequest) (int, error)
 	UpdatePullRequest(context.Context, int, UpdatePullRequest) error
+	CommentPullRequest(context.Context, int, string) error
 }
 
 // Pusher deliberately exposes only normal non-force publication to one explicit ref.
@@ -766,6 +768,64 @@ func (e *PolicyEngine) UpdateFixPR(ctx context.Context, update UpdatePullRequest
 	}
 	if err = e.checkPR(livePR, live.OID, e.confirmed); err != nil {
 		return errors.New("post-update pull request identity check failed")
+	}
+	return nil
+}
+
+// CommentPullRequest posts one comment on the pinned fix-pr pull request. It
+// is the trusted control path's forge write for the follow-up summary: the
+// model-facing forge surface stays read-only, so the summary travels this
+// route instead, and only this route carries it.
+//
+// The gate mirrors UpdateFixPR exactly: fix-pr only, the pinned PR identity
+// and exact live head confirmed before the write (checkPR requires the head
+// to be an admitted or previously confirmed run tip), and a full re-observe
+// after the write so a comment that landed on a pull request whose identity
+// moved underneath it is never reported as posted. A resolve-issue or
+// contribute run never comments through this path — it has no pinned pull
+// request to comment on before it publishes.
+func (e *PolicyEngine) CommentPullRequest(ctx context.Context, body string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.policy
+	if p.Mode != ModeFixPR {
+		return errors.New("publication denied: pull request comment requires fix-pr policy")
+	}
+	if strings.TrimSpace(body) == "" {
+		return errors.New("publication denied: empty pull request comment")
+	}
+	base, work, pr, err := e.observe(ctx)
+	if err != nil {
+		return err
+	}
+	if err = e.checkBase(base); err != nil {
+		return err
+	}
+	if err = e.checkDestination(work); err != nil {
+		return err
+	}
+	// checkPR enforces the exact live head (pr.HeadOID == work.OID) and that
+	// the head is an admitted or previously confirmed run tip: a comment
+	// posts on the pull request this run owns at the head it owns, never on
+	// a foreign or moved tip.
+	if err = e.checkPR(pr, work.OID, e.confirmed); err != nil {
+		return err
+	}
+	if err = e.observer.CommentPullRequest(ctx, p.PRNumber, body); err != nil {
+		return &providerFailure{message: "comment on pinned pull request failed", cause: err}
+	}
+	liveBase, live, livePR, err := e.observe(ctx)
+	if err != nil {
+		return err
+	}
+	if err = e.checkBase(liveBase); err != nil {
+		return errors.New("post-comment pinned base check failed")
+	}
+	if err = e.checkDestination(live); err != nil {
+		return errors.New("post-comment work policy check failed")
+	}
+	if err = e.checkPR(livePR, live.OID, e.confirmed); err != nil {
+		return errors.New("post-comment pull request identity check failed")
 	}
 	return nil
 }

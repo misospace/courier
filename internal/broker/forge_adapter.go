@@ -357,6 +357,26 @@ func (a *ForgeAdapter) UpdatePullRequest(ctx context.Context, number int, in Upd
 	return nil
 }
 
+// CommentPullRequest posts one comment on the pinned fix-pr pull request. It
+// is the ForgeAdapter facet of the trusted control path's forge write: the
+// PolicyEngine has already confirmed the pinned PR identity and exact live
+// head, so this gates on the pinned policy (fix-pr mode and the pinned PR
+// number), requires the provider's comment capability, and delegates the
+// write to the provider on the pinned base repository. A provider without the
+// comment capability answers forge.ErrUnsupported rather than faking a post.
+func (a *ForgeAdapter) CommentPullRequest(ctx context.Context, number int, body string) error {
+	if number != a.p.PRNumber || a.p.Mode != ModeFixPR {
+		return errors.New("forge adapter: pull request comment is outside pinned policy")
+	}
+	if !a.provider.Capabilities().Available(forge.CapabilityComment).Available {
+		return forge.ErrUnsupported
+	}
+	if _, err := a.provider.CommentPullRequest(ctx, forge.PullRequestRef{Repo: a.base.Canonical, Number: number}, body); err != nil {
+		return &providerFailure{message: "forge adapter: comment pull request failed", cause: err}
+	}
+	return nil
+}
+
 func (a *ForgeAdapter) repository(name string) (forge.Repository, bool) {
 	if name == a.p.BaseRepo {
 		return a.base, true

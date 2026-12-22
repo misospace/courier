@@ -25,6 +25,7 @@ const (
 	PathSnapshot       = "/v1/git/snapshot"
 	PathCreatePR       = "/v1/pull-requests"
 	PathUpdatePR       = "/v1/pull-requests/update"
+	PathCommentPR      = "/v1/pull-requests/comment"
 	PathTrustedStatus  = "/trusted/v1/status"
 	PathForgeCall      = "/v1/forge/call"
 	PathControlRequest = "/trusted/v1/control-request"
@@ -122,6 +123,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 	}
 	mux.HandleFunc("POST "+PathCreatePR, s.createPR)
 	mux.HandleFunc("PATCH "+PathUpdatePR, s.updatePR)
+	mux.HandleFunc("POST "+PathCommentPR, s.commentPR)
 	if s.forgeReader != nil {
 		mux.HandleFunc("POST "+PathForgeCall, s.forgeCall)
 	}
@@ -473,6 +475,24 @@ func (s *Server) updatePR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, map[string]bool{"updated": true}, s.policy.UpdateFixPR(r.Context(), UpdatePullRequest{Title: req.Title, Body: req.Body}))
+}
+
+// commentPR posts one comment on the pinned fix-pr pull request. This is the
+// trusted control path's forge write for the follow-up summary: the route is
+// authenticated against the run's control identity and the policy engine
+// enforces the fix-pr gate, the pinned PR identity, and the exact live head
+// before the forge write. The model-facing forge surface stays read-only.
+func (s *Server) commentPR(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	var req struct {
+		Body string `json:"body"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	respond(w, map[string]bool{"commented": true}, s.policy.CommentPullRequest(r.Context(), req.Body))
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {

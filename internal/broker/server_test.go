@@ -58,6 +58,7 @@ func (serverObserver) CreatePullRequest(context.Context, CreatePullRequest) (int
 	return 0, nil
 }
 func (serverObserver) UpdatePullRequest(context.Context, int, UpdatePullRequest) error { return nil }
+func (serverObserver) CommentPullRequest(context.Context, int, string) error            { return nil }
 
 type serverPusher struct{}
 type serverImporter struct {
@@ -157,6 +158,113 @@ func TestServerRejectsWrongRunIdentity(t *testing.T) {
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want unauthorized", w.Code)
 	}
+}
+
+// fixPRServerForTest stands up a broker over a fix-pr policy whose observer
+// records comment writes, so a route test drives the trusted control path's
+// forge write for the follow-up summary end to end.
+func fixPRServerForTest(t *testing.T) (*Server, *fakeObserver) {
+	t.Helper()
+	cert, key := testTLSFiles(t)
+	world := goodObserver(ModeFixPR)
+	engine, err := NewPolicyEngine(goodPolicy(ModeFixPR), world, &fakePusher{ancestor: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(ServerConfig{Policy: engine, Authenticator: &testAuthenticator{runUID: "uid-1"}, TLSCertFile: cert, TLSKeyFile: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, world
+}
+
+// TestServerCommentRoutePostsFixPRSummary pins the trusted control path's
+// comment route end to end: an authenticated control request posts the
+// summary on the pinned fix-pr pull request, and the route answers the
+// broker's confirmation. The model-facing forge surface stays read-only, so
+// this route — not the forge-call route — is the only way a summary posts.
+func TestServerCommentRoutePostsFixPRSummary(t *testing.T) {
+	s, world := fixPRServerForTest(t)
+	commentBody := "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
+	payload := `{"body":` + mustJSON(t, commentBody) + `}`
+	post := func(path, body, auth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		return w
+	}
+	w := post(PathCommentPR, payload, "Bearer valid-token")
+	if w.Code != http.StatusOK {
+		t.Fatalf("comment status = %d body %q, want 200", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"commented":true`) {
+		t.Fatalf("comment answer = %q, want the broker's confirmation", w.Body.String())
+	}
+	if world.comments != 1 || world.commentedNumber != 7 || world.commentedBody != commentBody {
+		t.Fatalf("pinned PR was not commented as pinned: comments=%d number=%d body=%q", world.comments, world.commentedNumber, world.commentedBody)
+	}
+	// An unauthenticated request never reaches the engine, and the forge is
+	// untouched by it.
+	if w := post(PathCommentPR, payload, ""); w.Code != http.StatusUnauthorized || world.comments != 1 {
+		t.Fatalf("unauthenticated comment status=%d comments=%d, want 401 and no post", w.Code, world.comments)
+	}
+	// A request on the wrong method never reaches the comment engine.
+	req := httptest.NewRequest("GET", PathCommentPR, nil)
+	req.Header.Set("Authorization", "Bearer valid-token")
+	gw := httptest.NewRecorder()
+	s.Handler().ServeHTTP(gw, req)
+	if gw.Code != http.StatusMethodNotAllowed || world.comments != 1 {
+		t.Fatalf("GET comment status=%d comments=%d, want 405 and no post", gw.Code, world.comments)
+	}
+}
+
+// TestServerCommentRouteRefusals pins the route's refusal matrix: a non-fix-pr
+// policy, an empty body, and a transient forge failure each answer the status
+// that says what happened, and none of them posts a comment.
+func TestServerCommentRouteRefusals(t *testing.T) {
+	t.Run("resolve-issue policy is refused", func(t *testing.T) {
+		s, _ := serverForTest(t)
+		req := httptest.NewRequest("POST", PathCommentPR, strings.NewReader(`{"body":"x"}`))
+		req.Header.Set("Authorization", "Bearer valid-token")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status = %d body %q, want the definite denial", w.Code, w.Body.String())
+		}
+	})
+	t.Run("empty body is refused", func(t *testing.T) {
+		s, world := fixPRServerForTest(t)
+		req := httptest.NewRequest("POST", PathCommentPR, strings.NewReader(`{"body":"   "}`))
+		req.Header.Set("Authorization", "Bearer valid-token")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusUnprocessableEntity || world.comments != 0 {
+			t.Fatalf("status=%d comments=%d, want the definite denial and no post", w.Code, world.comments)
+		}
+	})
+	t.Run("transient forge failure is retryable", func(t *testing.T) {
+		cert, key := testTLSFiles(t)
+		world := goodObserver(ModeFixPR)
+		world.commentErr = transientForgeError{}
+		engine, err := NewPolicyEngine(goodPolicy(ModeFixPR), world, &fakePusher{ancestor: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewServer(ServerConfig{Policy: engine, Authenticator: &testAuthenticator{runUID: "uid-1"}, TLSCertFile: cert, TLSKeyFile: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("POST", PathCommentPR, strings.NewReader(`{"body":"x"}`))
+		req.Header.Set("Authorization", "Bearer valid-token")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d body %q, want the retryable answer", w.Code, w.Body.String())
+		}
+	})
 }
 
 // TestServerIdentityFailureSplit pins the availability split in the
@@ -340,6 +448,9 @@ func (failingServerObserver) CreatePullRequest(context.Context, CreatePullReques
 func (failingServerObserver) UpdatePullRequest(context.Context, int, UpdatePullRequest) error {
 	return nil
 }
+func (failingServerObserver) CommentPullRequest(context.Context, int, string) error {
+	return nil
+}
 
 // TestServerPublicationAnswersRetryableForTransientFailure pins the route
 // boundary of the publication classification: a transient provider failure
@@ -442,6 +553,9 @@ func (o *lateFailingImportObserver) CreatePullRequest(context.Context, CreatePul
 	return 0, nil
 }
 func (o *lateFailingImportObserver) UpdatePullRequest(context.Context, int, UpdatePullRequest) error {
+	return nil
+}
+func (o *lateFailingImportObserver) CommentPullRequest(context.Context, int, string) error {
 	return nil
 }
 

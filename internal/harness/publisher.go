@@ -61,6 +61,17 @@ type PullRequestOpener interface {
 	OpenPullRequest(ctx context.Context, title, body string, draft bool) (PullRequest, error)
 }
 
+// PullRequestCommenter is the publication engine's optional pull-request
+// comment seam: it posts one trusted-control comment on the run's pinned
+// fix-pr pull request through the broker. Like PullRequestOpener, the
+// Publisher interface stays the two-method snapshot/publication contract
+// every fixture implements; the finish flow discovers this seam from the
+// engine it already holds, so a publisher without it simply posts no comment
+// — the seam is additive, and the model-facing forge surface stays read-only.
+type PullRequestCommenter interface {
+	CommentPullRequest(ctx context.Context, body string) error
+}
+
 // PublicationEngine is the trusted control-side implementation of the
 // snapshot and publication seams: it seeds and renders snapshots from its
 // private integration tree, validates and integrates returned artifacts,
@@ -284,6 +295,26 @@ func (e *PublicationEngine) OpenPullRequest(ctx context.Context, title, body str
 		return PullRequest{}, e.classify(err, "the pull request creation")
 	}
 	return pr, nil
+}
+
+// CommentPullRequest posts one comment on the run's pinned fix-pr pull
+// request through the broker's comment route. It is the trusted control
+// path's forge write for the follow-up summary: the broker confirms the
+// pinned PR identity and exact live head before the write and re-verifies
+// after it, and the model-facing forge surface stays read-only.
+//
+// The post is a single attempt, deliberately not wrapped in the transport
+// retry loop: a comment is not idempotent at the forge, so a retry after a
+// lost response could post a second summary — the duplicate the legacy
+// contract forbids and the native path has no marker reconciliation to
+// suppress. A transient failure is classified as a transient publication
+// error and a definite broker refusal as a blocked world, exactly like the
+// rest of the publication taxonomy; the caller decides the ending.
+func (e *PublicationEngine) CommentPullRequest(ctx context.Context, body string) error {
+	if err := e.broker.CommentPullRequest(ctx, body); err != nil {
+		return e.classify(err, "the pull request comment")
+	}
+	return nil
 }
 
 // expectedTip derives the expected work tip for this incarnation's first

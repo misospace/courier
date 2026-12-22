@@ -313,3 +313,107 @@ func TestForgeAdapterIdentityResolutionFailureNamesTheRead(t *testing.T) {
 		}
 	}
 }
+
+// commentForge is a provider double that supports pull-request comments and
+// records the pinned write, so a test can drive ForgeAdapter.CommentPullRequest
+// through its capability gate and delegation without touching a real forge.
+type commentForge struct {
+	adapterForge
+	commentErr    error
+	commentedBody string
+	commentedRef  forge.PullRequestRef
+	comments      int
+}
+
+func (f *commentForge) Capabilities() forge.Capabilities {
+	caps := f.adapterForge.Capabilities()
+	caps.Register(forge.CapabilityComment, forge.Availability{Available: true})
+	return caps
+}
+
+func (f *commentForge) CommentPullRequest(_ context.Context, ref forge.PullRequestRef, body string) (forge.Comment, error) {
+	f.comments++
+	f.commentedRef, f.commentedBody = ref, body
+	if f.commentErr != nil {
+		return forge.Comment{}, f.commentErr
+	}
+	return forge.Comment{ID: "1", Body: body}, nil
+}
+
+// TestForgeAdapterCommentPullRequest pins the adapter facet of the trusted
+// control path's forge write: it posts on the pinned fix-pr pull request,
+// refuses a number outside the pinned policy and a non-fix-pr mode before any
+// provider call, answers a provider without the comment capability as
+// unsupported, and preserves a transient provider failure's classification.
+func TestForgeAdapterCommentPullRequest(t *testing.T) {
+	ctx := context.Background()
+	base := forge.Repository{ID: "1", Canonical: "org/repo", DefaultRef: "main"}
+	work := forge.Repository{ID: "1", Canonical: "org/repo", DefaultRef: "main"}
+	fixPRPolicy := Policy{RunUID: "uid", Mode: ModeFixPR, Provider: "test", BaseRepo: base.Canonical, BaseRef: "main", BaseOID: "base-oid", WorkRepo: work.Canonical, WorkRef: "courier/work", WorkInitiallyAbsent: false, WorkAnchorOID: "work-oid", PRNumber: 7, HeadAnchorOID: "work-oid"}
+	repos := adapterRepos{repos: map[string]forge.Repository{base.Canonical: base}}
+
+	t.Run("posts on the pinned pull request", func(t *testing.T) {
+		provider := &commentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CommentPullRequest(ctx, 7, "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"); err != nil {
+			t.Fatalf("CommentPullRequest: %v", err)
+		}
+		if provider.comments != 1 || provider.commentedRef.Repo != base.Canonical || provider.commentedRef.Number != 7 || !strings.Contains(provider.commentedBody, "fix-pr-summary:run-1") {
+			t.Fatalf("provider comment = ref %#v comments=%d body=%q", provider.commentedRef, provider.comments, provider.commentedBody)
+		}
+	})
+
+	t.Run("refuses a number outside the pinned policy", func(t *testing.T) {
+		provider := &commentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CommentPullRequest(ctx, 8, "summary"); err == nil {
+			t.Fatal("accepted a pull request number outside the pinned policy")
+		}
+		if provider.comments != 0 {
+			t.Fatal("refused write still reached the provider")
+		}
+	})
+
+	t.Run("refuses a non-fix-pr policy", func(t *testing.T) {
+		resolvePolicy := Policy{RunUID: "uid", Mode: ModeResolveIssue, Provider: "test", BaseRepo: base.Canonical, BaseRef: "main", BaseOID: "base-oid", WorkRepo: work.Canonical, WorkRef: "courier/work", SourceIssue: SourceIssue{Owner: "org", Name: "repo", Number: 1}}
+		provider := &commentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}}
+		adapter, err := NewForgeAdapter(resolvePolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CommentPullRequest(ctx, 7, "summary"); err == nil {
+			t.Fatal("resolve-issue commented a pull request")
+		}
+		if provider.comments != 0 {
+			t.Fatal("refused write still reached the provider")
+		}
+	})
+
+	t.Run("refuses a provider without the comment capability", func(t *testing.T) {
+		provider := &adapterForge{cfg: forge.ProviderConfig{Name: "test"}}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CommentPullRequest(ctx, 7, "summary"); !errors.Is(err, forge.ErrUnsupported) {
+			t.Fatalf("error = %v, want forge.ErrUnsupported", err)
+		}
+	})
+
+	t.Run("preserves transient classification", func(t *testing.T) {
+		provider := &commentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, commentErr: transientForgeError{}}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CommentPullRequest(ctx, 7, "summary"); !forge.IsTransientAvailability(err) {
+			t.Fatalf("error = %v, want transient classification", err)
+		}
+	})
+}

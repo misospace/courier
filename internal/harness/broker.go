@@ -26,6 +26,7 @@ const (
 	brokerPathImport         = "/v1/bundles/import"
 	brokerPathPublish        = "/v1/publication"
 	brokerPathPullRequest    = "/v1/pull-requests"
+	brokerPathPullRequestCmt = "/v1/pull-requests/comment"
 	brokerPathStatus         = "/trusted/v1/status"
 	brokerPathControlRequest = "/trusted/v1/control-request"
 )
@@ -398,6 +399,29 @@ func (b *BrokerClient) CreatePullRequest(ctx context.Context, oid, title, body s
 	}
 	result.Coverage = resp.Header.Get(headerCriteriaCoverage)
 	return result, nil
+}
+
+// CommentPullRequest asks the broker to post one comment on the run's pinned
+// fix-pr pull request. This is the trusted control path's forge write for the
+// follow-up summary: the route authenticates the run's control identity, and
+// the broker's policy engine confirms the pinned PR identity and exact live
+// head before the forge write and re-verifies after it. The model-facing forge
+// surface stays read-only, so the summary travels this route instead. The
+// broker's response, never the transport outcome, decides whether the comment
+// landed.
+func (b *BrokerClient) CommentPullRequest(ctx context.Context, body string) error {
+	payload, err := json.Marshal(struct {
+		Body string `json:"body"`
+	}{Body: body})
+	if err != nil {
+		return &BrokerCallError{Category: "request is malformed"}
+	}
+	resp, err := b.do(ctx, http.MethodPost, brokerPathPullRequestCmt, map[string]string{"Content-Type": "application/json"}, payload)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // PublicationBlockedError reports a publication the world will not allow: a
