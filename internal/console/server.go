@@ -130,6 +130,21 @@ type Config struct {
 	// outbound link. It must be an http(s) origin with no path, query,
 	// fragment, or userinfo.
 	ForgeBaseURL string
+	// ActionsURL is the base URL of the operator actions API (the manager's
+	// operator-api listener serving POST /v1/runs/{name}/retry and
+	// /soft-stop, #827). Empty renders the run-detail controls as not
+	// configured and sends no action request.
+	ActionsURL string
+	// ActionsToken is the bearer token the console presents to the operator
+	// actions API. It is a different credential from the read API token: a
+	// read token cannot act, an action token cannot read. Secrets reach it as
+	// bytes read from a mounted file by the caller, never from an environment
+	// value. Required with ActionsURL; half a pair is a construction error.
+	ActionsToken []byte
+	// ActionsTimeout bounds each operator actions API request. Defaults to
+	// 10s. It must stay under the console's own write deadline so a slow
+	// action returns a rendered outcome rather than a dropped connection.
+	ActionsTimeout time.Duration
 	// OIDCIssuerURL is the OIDC provider's issuer URL. Required in oidc
 	// mode; it must be an absolute http(s) URL with no userinfo, query, or
 	// fragment.
@@ -177,6 +192,10 @@ type Server struct {
 	// explorer. It is never nil; with no ForgeBaseURL configured it
 	// composes nothing.
 	forge *forgeLinks
+	// actions posts guarded retry and soft-stop requests to the operator
+	// actions API. Nil when no actions backend is configured, which renders
+	// the run-detail controls as not configured.
+	actions *httpActionsClient
 	// oidc runs the authorization-code flow in oidc mode. Nil in every
 	// other mode; its routes are registered only when it is set.
 	oidc  *oidcFlow
@@ -186,7 +205,7 @@ type Server struct {
 
 // pageTemplates are the rendered pages; each is parsed together with the
 // shared layout so {{define "content"}} stays page-local.
-var pageTemplates = []string{"overview", "runs", "run", "contribute", "contributions", "contribution", "login", "forbidden"}
+var pageTemplates = []string{"overview", "runs", "run", "run-action", "contribute", "contributions", "contribution", "login", "forbidden"}
 
 // NewServer validates the configuration fail-closed and returns a console
 // server. An invalid configuration is a construction error, never a runtime
@@ -213,6 +232,19 @@ func NewServer(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
+	if (cfg.ActionsURL == "") != (len(cfg.ActionsToken) == 0) {
+		return nil, errors.New("console: operator actions require both ActionsURL and ActionsToken")
+	}
+	var actions *httpActionsClient
+	if cfg.ActionsURL != "" {
+		if cfg.ActionsTimeout <= 0 {
+			cfg.ActionsTimeout = 10 * time.Second
+		}
+		actions, err = newHTTPActionsClient(cfg.ActionsURL, cfg.ActionsToken, cfg.ActionsTimeout)
+		if err != nil {
+			return nil, err
+		}
+	}
 	pages, err := parsePages(content)
 	if err != nil {
 		return nil, fmt.Errorf("parse console templates: %w", err)
@@ -226,6 +258,7 @@ func NewServer(cfg Config) (*Server, error) {
 		loginTrustedProxies: cfg.TrustedProxies,
 		backend:             NewBackend(cfg.BackendURL, cfg.BackendToken, cfg.BackendTimeout),
 		contribute:          contribute,
+		actions:             actions,
 		forge:               forge,
 		pages:               pages,
 	}
@@ -261,6 +294,10 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /{$}", s.requireOperator(s.handleOverview))
 	mux.HandleFunc("GET /runs", s.requireOperator(s.handleRuns))
 	mux.HandleFunc("GET /runs/{name}", s.requireOperator(s.handleRun))
+	mux.HandleFunc("GET /runs/{name}/retry", s.requireOperator(s.handleRetryConfirm))
+	mux.HandleFunc("POST /runs/{name}/retry", s.requireOperator(s.handleRetrySubmit))
+	mux.HandleFunc("GET /runs/{name}/soft-stop", s.requireOperator(s.handleSoftStopConfirm))
+	mux.HandleFunc("POST /runs/{name}/soft-stop", s.requireOperator(s.handleSoftStopSubmit))
 	mux.HandleFunc("GET /contribute", s.requireOperator(s.handleContribute))
 	mux.HandleFunc("POST /contribute", s.requireOperator(s.handleContributeSubmit))
 	mux.HandleFunc("POST /contribute/new", s.requireOperator(s.handleContributeNew))
@@ -489,6 +526,20 @@ type pageData struct {
 	Run         *RunDetailResult
 	RunErr      string
 	RunNotFound bool
+
+	// Run detail actions. ActionsEnabled reports that the operator actions
+	// API is configured; the controls render as not configured when it is
+	// false. CanRetry and CanSoftStop are the gated affordances the detail
+	// page offers as links to a confirmation step — display only. Retry also
+	// respects the durable retry record: a run that already launched its one
+	// replacement is not offered a retry the action API would categorically
+	// refuse. RetryRequeued reports that posture so the page can say why no
+	// action applies. The action API remains the sole authority on eligibility
+	// and answers authoritatively regardless of what the page showed.
+	ActionsEnabled bool
+	CanRetry       bool
+	CanSoftStop    bool
+	RetryRequeued  bool
 
 	// Overview page view. Only the overview page populates these.
 

@@ -344,6 +344,7 @@ type RunDetail struct {
 	CIPark            *CIParkHealth          `json:"ciPark,omitempty"`
 	LifecycleReport   LifecycleReportHealth  `json:"lifecycleReport"`
 	SourceAttempt     SourceAttemptHealth    `json:"sourceAttempt"`
+	Control           *ControlView           `json:"control,omitempty"`
 	Admission         AdmissionHealth        `json:"admission"`
 	Reap              ReapHealth             `json:"reap"`
 	WorkspaceSafety   *WorkspaceSafetyView   `json:"workspaceSafety,omitempty"`
@@ -514,6 +515,34 @@ type SourceAttemptHealth struct {
 	RepairBudgetMaxAttempts *int64 `json:"repairBudgetMaxAttempts,omitempty"`
 	// ReportSettlement is one of the SourceAttemptReport* values.
 	ReportSettlement string `json:"reportSettlement"`
+}
+
+// ControlView projects the live soft-stop control request and its
+// acknowledgement — the read-only follow-up surface for the operator console's
+// guarded soft-stop: after an uncertain action result the operator reloads the
+// run and the request's state is visible here. A nil block means no live
+// request is recorded — no annotation carrying one, and no settled annotation —
+// never "not reported": the read answered. A present block names a recorded
+// request in one of three states: the controller projected it (RequestedAt
+// carries its stamp, Acknowledged its acknowledgement), the annotation carries
+// it and the controller has not stamped it yet (AwaitingProjection), or a
+// torn-down incarnation voided it (Disarmed). The request ID is a receipt and
+// is never projected, in any form.
+type ControlView struct {
+	// Acknowledged is true when the harness acknowledged this exact request.
+	Acknowledged bool `json:"acknowledged"`
+	// RequestedAt is when the controller stamped the request. Nil is absence,
+	// never a zero.
+	RequestedAt *metav1.Time `json:"requestedAt,omitempty"`
+	// AwaitingProjection is true when the soft-stop annotation carries a
+	// request the controller has not stamped yet: the request is recorded,
+	// not absent. The flag carries no request identity.
+	AwaitingProjection bool `json:"awaitingProjection"`
+	// Disarmed is true when a torn-down incarnation voided the request the
+	// annotation carries: the controller cleared its record and will not
+	// stamp it while the disarm observation stands. It is neither pending
+	// nor absent. The flag carries no request identity.
+	Disarmed bool `json:"disarmed"`
 }
 
 // AdmissionHealth projects admission evidence and the phase/reservation

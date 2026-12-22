@@ -351,6 +351,23 @@ func (w fakeStatusWriter) PatchStatusFenced(ctx context.Context, name types.Name
 	return w.applyPatch(ctx, name, patch)
 }
 
+// PatchStatusObserved mirrors the production writer's precondition: the run
+// must still be the observed incarnation and its resource version must not
+// have moved on since the caller's read.
+func (w fakeStatusWriter) PatchStatusObserved(ctx context.Context, name types.NamespacedName, patch []byte, uid, resourceVersion string) error {
+	var current courierv1alpha1.CoderRun
+	if err := w.client.Get(ctx, name, &current); err != nil {
+		return err
+	}
+	if string(current.UID) != uid {
+		return fmt.Errorf("status: observed patch rejected: run %q is no longer the observed incarnation", name.Name)
+	}
+	if resourceVersion != "" && current.ResourceVersion != resourceVersion {
+		return fmt.Errorf("status: observed patch rejected: run %q moved on since the observation", name.Name)
+	}
+	return w.applyPatch(ctx, name, patch)
+}
+
 func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedName, patch []byte) error {
 	var document struct {
 		Status struct {
