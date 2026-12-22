@@ -220,6 +220,39 @@ The coordinator writes its declaration there; it is control metadata, not a
 repository file. This avoids stale declarations without wiping `.courier` or
 manipulating the git index. Scratch is disposable, not a checkpoint.
 
+### The fix-pr follow-up summary
+
+A fix-pr round on an existing pull request posts one follow-up summary
+comment on that pull request. It posts the summary before it creates the fix
+commit and pushes. The summary names the head the round started from and the
+review findings it addresses, describes the changes it prepared, and reports
+the local validation it completed. It claims nothing about a commit that does
+not exist yet, about the publication, about CI, or about a review result.
+
+The order is the contract: local validation, then the summary, then the
+commit, then the push. A summary that arrives after the push describes the
+preceding round, so a reader can mistake it for an answer to the findings
+that the new head raised. A round whose commits already exist posts the
+summary before the push and never rewrites history to reorder them.
+
+One summary describes the whole round. A publication that carries several
+commits therefore carries one summary. A round that prepares no change posts
+none. A run that opens a pull request of its own (resolve-issue, contribute)
+gets no such instruction, because it has no prior head and no prior finding
+to name.
+
+The summary is a coordinator instruction, not an executor notice. The
+executor's own outcome notices (coverage, escalation) are published by the
+executor after the run ends, and they never carry this summary. A summary
+comment is never proof that the work was published. The run's evidence still
+requires the pushed head that the forge observes.
+
+The legacy executor composes the instruction, because only that path's
+coordinator can act on it. Its model holds the run's configured forge
+capability, and only that capability writes the comment. The native control
+pod's model-facing forge surface is read-only, so the native path posts no
+summary until that surface can write.
+
 ### Terminal states
 
 A coordinator run ends after one of:
