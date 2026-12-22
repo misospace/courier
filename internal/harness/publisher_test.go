@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1584,14 +1585,17 @@ func TestHasPublishableWorkTrueAfterIntegrate(t *testing.T) {
 // summaryGatePublisher is a coordinator finish-flow double that implements
 // the optional PublishableWorkChecker and PullRequestCommenter seams with
 // call counters, so a test can prove the fix-pr summary is suppressed (or
-// posted) exactly according to the publishable-work verdict.
+// posted) exactly according to the publishable-work verdict. order records
+// the seam calls in the order they arrived.
 type summaryGatePublisher struct {
 	mu            sync.Mutex
 	hasWork       bool
 	comments      int
 	commentedBody string
+	commentErr    error
 	publishes     int
 	publishErr    error
+	order         []string
 }
 
 func (p *summaryGatePublisher) Integrate(context.Context, IntegrationRequest) (Integration, error) {
@@ -1602,6 +1606,7 @@ func (p *summaryGatePublisher) Publish(context.Context) (Publication, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.publishes++
+	p.order = append(p.order, "publish")
 	if p.publishErr != nil {
 		return Publication{}, p.publishErr
 	}
@@ -1619,7 +1624,8 @@ func (p *summaryGatePublisher) CommentPullRequest(_ context.Context, body string
 	defer p.mu.Unlock()
 	p.comments++
 	p.commentedBody = body
-	return nil
+	p.order = append(p.order, "comment")
+	return p.commentErr
 }
 
 // TestFinishSuppressesFixPRSummaryWithoutPublishableWork pins the review
@@ -1664,5 +1670,86 @@ func TestFinishPostsFixPRSummaryWithPublishableWork(t *testing.T) {
 	}
 	if !strings.Contains(publisher.commentedBody, "fix-pr-summary") {
 		t.Fatalf("commented body = %q, want the round's follow-up summary marker", publisher.commentedBody)
+	}
+}
+
+// TestPublishIntegratedBriefPostsTheSummaryBeforeThePublish pins the fix-pr
+// ordering inside the delegation path: an integrated brief's follow-up
+// summary reaches the comment seam before its publish, so a reviewer that
+// answers the push immediately reads the summary that describes the round.
+func TestPublishIntegratedBriefPostsTheSummaryBeforeThePublish(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	coordinator.fixPRSummary = "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
+
+	if err := coordinator.publishIntegratedBrief(context.Background()); err != nil {
+		t.Fatalf("publish integrated brief: %v", err)
+	}
+	if publisher.comments != 1 || publisher.publishes != 1 {
+		t.Fatalf("comments = %d publishes = %d, want one of each", publisher.comments, publisher.publishes)
+	}
+	if publisher.commentedBody != coordinator.fixPRSummary {
+		t.Fatalf("commented body = %q, want the round's summary", publisher.commentedBody)
+	}
+	if !reflect.DeepEqual(publisher.order, []string{"comment", "publish"}) {
+		t.Fatalf("seam order = %q, want the summary before the publish", publisher.order)
+	}
+}
+
+// TestPublishIntegratedBriefWithholdsThePublishWhenTheSummaryCannotPost pins
+// the failure side: a summary that cannot post withholds the brief's publish
+// — the integrated commit stays local and finish retries the summary — rather
+// than pushing a head whose round summary is missing.
+func TestPublishIntegratedBriefWithholdsThePublishWhenTheSummaryCannotPost(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true, commentErr: errors.New("forge unavailable")}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	coordinator.fixPRSummary = "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
+
+	err := coordinator.publishIntegratedBrief(context.Background())
+	if err == nil {
+		t.Fatal("a summary that cannot post must fail the brief's publication")
+	}
+	if publisher.publishes != 0 {
+		t.Fatalf("publishes = %d, want none: the publish is withheld when the summary cannot post", publisher.publishes)
+	}
+}
+
+// TestPublishIntegratedBriefWithoutAFixPRSummaryPublishesDirectly pins the
+// other modes: no stored summary body means no comment, and the per-brief
+// cadence publishes directly.
+func TestPublishIntegratedBriefWithoutAFixPRSummaryPublishesDirectly(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+
+	if err := coordinator.publishIntegratedBrief(context.Background()); err != nil {
+		t.Fatalf("publish integrated brief: %v", err)
+	}
+	if publisher.comments != 0 || publisher.publishes != 1 {
+		t.Fatalf("comments = %d publishes = %d, want no comment and one publish outside fix-pr mode", publisher.comments, publisher.publishes)
+	}
+}
+
+// TestSetFixPRSummaryWiresTheRunIdentity pins the Run-start wiring: a fix-pr
+// invocation stores the round's summary body carrying the run's marker, and
+// any other mode clears it, so a coordinator reused across runs never
+// publishes a stale summary from a previous fix-pr run.
+func TestSetFixPRSummaryWiresTheRunIdentity(t *testing.T) {
+	coordinator := coordinatorWithFinishSeams(t, &summaryGatePublisher{}, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	coordinator.setFixPRSummary(inv)
+	if !strings.Contains(coordinator.fixPRSummary, "fix-pr-summary:run-1") {
+		t.Fatalf("fixPRSummary = %q, want the round's marker naming the run", coordinator.fixPRSummary)
+	}
+	if !strings.Contains(coordinator.fixPRSummary, "abc123def456") {
+		t.Fatalf("fixPRSummary = %q, want the head the round started from", coordinator.fixPRSummary)
+	}
+
+	inv.Mode = courierv1alpha1.ModeResolveIssue
+	coordinator.setFixPRSummary(inv)
+	if coordinator.fixPRSummary != "" {
+		t.Fatalf("fixPRSummary = %q, want it cleared outside fix-pr mode", coordinator.fixPRSummary)
 	}
 }

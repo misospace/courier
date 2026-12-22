@@ -279,12 +279,22 @@ publication: the broker's policy engine confirms the pinned pull request
 identity and exact live head before the forge write and re-verifies after
 it. The model-facing forge surface stays read-only; the summary travels the
 trusted control route, never a model-callable write. A publisher without
-the comment seam posts no summary — the seam is additive. The native path
-also suppresses the summary when a declared changes outcome has no
-integrated work behind it, so a no-change attempt posts none; and its
-marker reconciliation reads the comment listing through a trusted route
-that only ever carries the authenticated publisher's own comments, so a
-marker match with unverified provenance never suppresses the post.
+the comment seam posts no summary — the seam is additive. The delegation
+path posts the summary before each integrated brief's per-brief publish, so
+no push reaches the pull request before the summary; the per-brief cadence
+stays, because the integration tree is local to the control pod and an
+unpublished brief is lost when the pod dies, and finish remains the
+backstop whose marker reconciliation makes an already-posted summary a
+no-op. The operator soft-stop ending publishes a derived changes outcome
+directly, without a summary post: in a run governed by this contract the
+remote tip beyond the anchor implies an earlier summary-bearing publish,
+and a resumed incarnation re-confirms the publication idempotently. The
+native path also suppresses the summary when a declared changes
+outcome has no integrated work behind it, so a no-change attempt posts
+none; and its marker reconciliation reads the comment listing through a
+trusted route that only ever carries the authenticated publisher's own
+comments, so a marker match with unverified provenance never suppresses the
+post.
 
 ### Terminal states
 
