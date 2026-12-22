@@ -844,16 +844,17 @@ func TestClassifyPRFeedbackAnsweredQuestions(t *testing.T) {
 // excepted.
 func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 	const (
-		repo      = "acme/widgets"
-		runID     = "run-1"
-		ref       = 42
-		publisher = "courier-bot"
-		approveAt = "2026-02-03T04:05:06Z"
-		noticeAt  = "2026-02-04T04:05:06Z"
+		repo        = "acme/widgets"
+		runID       = "run-1"
+		ref         = 42
+		publisher   = "courier-bot"
+		incarnation = "pod-uid-1"
+		approveAt   = "2026-02-03T04:05:06Z"
+		noticeAt    = "2026-02-04T04:05:06Z"
 	)
 	approval := forge.Review{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: testHead, AuthorAssociation: "MEMBER"}
-	noticeBody := forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, "", forge.NoticeScopeNeedsDecision, repo, ref)) + "\n\nthe run needs a decision"
-	settlementNotices := PRFeedbackNotices{Publisher: publisher, RunID: runID, Ref: ref}
+	noticeBody := forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, incarnation, forge.NoticeScopeNeedsDecision, repo, ref, testHead)) + "\n\nthe run needs a decision"
+	settlementNotices := PRFeedbackNotices{Publisher: publisher, RunID: runID, Ref: ref, Incarnation: incarnation}
 	tests := []struct {
 		name           string
 		reviews        []forge.Review
@@ -866,15 +867,47 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 		{
 			name:           "a verified notice after the approval does not defeat it",
 			reviews:        []forge.Review{approval},
-			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt}},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt, UpdatedAt: noticeAt}},
 			notices:        settlementNotices,
 			want:           PRFeedbackResolved,
 			wantEvidenceIn: "1 approval(s)",
 		},
 		{
+			name:           "a notice the forge reports no update time for stays feedback",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt}},
+			notices:        settlementNotices,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:           "a notice from an earlier incarnation stays feedback",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, "pod-uid-earlier", forge.NoticeScopeNeedsDecision, repo, ref, testHead)) + "\n\nthe run needs a decision", CreatedAt: noticeAt, UpdatedAt: noticeAt}},
+			notices:        settlementNotices,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:           "a notice for an earlier head stays feedback",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, incarnation, forge.NoticeScopeNeedsDecision, repo, ref, "beef1234")) + "\n\nthe run needs a decision", CreatedAt: noticeAt, UpdatedAt: noticeAt}},
+			notices:        settlementNotices,
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:           "an unestablished incarnation admits no notice",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt, UpdatedAt: noticeAt}},
+			notices:        PRFeedbackNotices{Publisher: publisher, RunID: runID, Ref: ref},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
 			name:           "a verified notice before the approval does not defeat it",
 			reviews:        []forge.Review{approval},
-			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: "2026-02-02T04:05:06Z"}},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: "2026-02-02T04:05:06Z", UpdatedAt: "2026-02-02T04:05:06Z"}},
 			notices:        settlementNotices,
 			want:           PRFeedbackResolved,
 			wantEvidenceIn: "1 approval(s)",
@@ -883,7 +916,7 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 			name:    "a verified inline notice does not defeat the approval either",
 			reviews: []forge.Review{approval},
 			reviewComments: []forge.Comment{
-				{Author: publisher, Body: noticeBody, CreatedAt: noticeAt},
+				{Author: publisher, Body: noticeBody, CreatedAt: noticeAt, UpdatedAt: noticeAt},
 			},
 			notices:        settlementNotices,
 			want:           PRFeedbackResolved,
@@ -892,8 +925,8 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 		{
 			name:           "publisher logins match case-insensitively and trimmed",
 			reviews:        []forge.Review{approval},
-			issueComments:  []forge.Comment{{Author: " Courier-Bot ", Body: noticeBody, CreatedAt: noticeAt}},
-			notices:        PRFeedbackNotices{Publisher: "courier-bot", RunID: runID, Ref: ref},
+			issueComments:  []forge.Comment{{Author: " Courier-Bot ", Body: noticeBody, CreatedAt: noticeAt, UpdatedAt: noticeAt}},
+			notices:        PRFeedbackNotices{Publisher: "courier-bot", RunID: runID, Ref: ref, Incarnation: incarnation},
 			want:           PRFeedbackResolved,
 			wantEvidenceIn: "1 approval(s)",
 		},
@@ -948,7 +981,7 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 		{
 			name:           "a notice bound to another run stays feedback",
 			reviews:        []forge.Review{approval},
-			issueComments:  []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID("run-2", "", forge.NoticeScopeNeedsDecision, repo, ref)) + "\n\nthe run needs a decision", CreatedAt: noticeAt}},
+			issueComments:  []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID("run-2", incarnation, forge.NoticeScopeNeedsDecision, repo, ref, testHead)) + "\n\nthe run needs a decision", CreatedAt: noticeAt}},
 			notices:        settlementNotices,
 			want:           PRFeedbackUnknown,
 			wantEvidenceIn: "feedback after the last head approval",
@@ -956,7 +989,7 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 		{
 			name:           "a notice for another pull request stays feedback",
 			reviews:        []forge.Review{approval},
-			issueComments:  []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, "", forge.NoticeScopeNeedsDecision, repo, 43)) + "\n\nthe run needs a decision", CreatedAt: noticeAt}},
+			issueComments:  []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, incarnation, forge.NoticeScopeNeedsDecision, repo, 43, testHead)) + "\n\nthe run needs a decision", CreatedAt: noticeAt}},
 			notices:        settlementNotices,
 			want:           PRFeedbackUnknown,
 			wantEvidenceIn: "feedback after the last head approval",
@@ -964,7 +997,7 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 		{
 			name:           "a notice for another repository stays feedback",
 			reviews:        []forge.Review{approval},
-			issueComments:  []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, "", forge.NoticeScopeNeedsDecision, "other/widgets", ref)) + "\n\nthe run needs a decision", CreatedAt: noticeAt}},
+			issueComments:  []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, incarnation, forge.NoticeScopeNeedsDecision, "other/widgets", ref, testHead)) + "\n\nthe run needs a decision", CreatedAt: noticeAt}},
 			notices:        settlementNotices,
 			want:           PRFeedbackUnknown,
 			wantEvidenceIn: "feedback after the last head approval",
@@ -972,7 +1005,7 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 		{
 			name:           "a marker outside the known notice scopes stays feedback",
 			reviews:        []forge.Review{approval},
-			issueComments:  []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, "", "reviewer-followup", repo, ref)) + "\n\nplease re-review", CreatedAt: noticeAt}},
+			issueComments:  []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, incarnation, "reviewer-followup", repo, ref, testHead)) + "\n\nplease re-review", CreatedAt: noticeAt}},
 			notices:        settlementNotices,
 			want:           PRFeedbackUnknown,
 			wantEvidenceIn: "feedback after the last head approval",
@@ -1005,7 +1038,7 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 			name:    "a human comment beside the verified notice stays feedback",
 			reviews: []forge.Review{approval},
 			issueComments: []forge.Comment{
-				{Author: publisher, Body: noticeBody, CreatedAt: noticeAt},
+				{Author: publisher, Body: noticeBody, CreatedAt: noticeAt, UpdatedAt: noticeAt},
 				{Author: "maintainer", CreatedAt: "2026-02-05T04:05:06Z"},
 			},
 			notices:        settlementNotices,
@@ -1049,7 +1082,7 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 				approval,
 				{Author: "maintainer", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead},
 			},
-			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt}},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt, UpdatedAt: noticeAt}},
 			notices:        settlementNotices,
 			want:           PRFeedbackUnresolved,
 			wantEvidenceIn: "changes-requested",

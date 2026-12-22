@@ -343,10 +343,17 @@ type OperatorPatch struct {
 	// WaitDuration is set once, when StartedAt is recorded.
 	WaitDuration string `json:"waitDuration,omitempty"`
 	// RunDuration is set once, when FinishedAt is recorded.
-	RunDuration                     string  `json:"runDuration,omitempty"`
-	CheckFingerprint                *string `json:"checkFingerprint,omitempty"`
-	FailedCheckFingerprint          *string `json:"failedCheckFingerprint,omitempty"`
-	DeclaredNoChange                *bool   `json:"declaredNoChange,omitempty"`
+	RunDuration            string  `json:"runDuration,omitempty"`
+	CheckFingerprint       *string `json:"checkFingerprint,omitempty"`
+	FailedCheckFingerprint *string `json:"failedCheckFingerprint,omitempty"`
+	DeclaredNoChange       *bool   `json:"declaredNoChange,omitempty"`
+	// DeclaredNoChangePodUID is the UID of the coordinator pod that declared
+	// the no-change exit, the incarnation fence for the settlement's
+	// operational-notice recognition (#1149). It is replaceable, not set-once:
+	// a relaunch whose new pod re-declares no-change re-emits the new pod's UID,
+	// so the fence always names the attempt that last declared. Emitted only on
+	// a change, mirroring DeclaredNoChange.
+	DeclaredNoChangePodUID          *string `json:"declaredNoChangePodUID,omitempty"`
 	LifecycleReportRetryToken       *string `json:"lifecycleReportRetryToken,omitempty"`
 	LifecycleReportActiveRetryToken *string `json:"lifecycleReportActiveRetryToken,omitempty"`
 	Restarts                        *int    `json:"restarts,omitempty"`

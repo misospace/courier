@@ -1735,6 +1735,11 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 			// current rebase branch is a healthy PR, not unresolved feedback.
 			if (run.Spec.Mode == courierv1alpha1.ModeFixPR || run.Spec.Mode == courierv1alpha1.ModeRebase) && (exitCode == exitDeclaredNoChange || (hasTrusted && trusted.Kind == courierv1alpha1.NativeResultNoChange)) {
 				run.Status.DeclaredNoChange = true
+				// Fence the declaration to the very pod that declared it, so the
+				// later already-addressed settlement can exempt only this
+				// incarnation's operational notices and never an earlier attempt's
+				// (#1149).
+				run.Status.DeclaredNoChangePodUID = string(pod.UID)
 			}
 			run.Status.Phase = courierv1alpha1.PhaseVerifying
 			if terminationSummary != nil {
@@ -2340,9 +2345,11 @@ func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
 // attempt. It reports false when the reading could not be taken at all — no
 // resolver, an unparseable PR identity, or a failed read — so the caller fails
 // closed rather than infer a verdict. The notice posture carries the
-// deployment's configured publisher and this settlement's run, repository, and
-// pull-request context, so the reading verifies any operational notice against
-// the settlement it would excuse (#1149).
+// deployment's configured publisher, the declaring incarnation this controller
+// fenced to the no-change declaration, and this settlement's run, repository,
+// and pull-request context, so the reading verifies any operational notice
+// against the attempt and target it would excuse (#1149). An empty incarnation
+// (no declaring pod recorded) exempts no notice.
 func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, bool) {
 	if r.PRFeedback == nil {
 		return PRFeedbackEvidence{}, false
@@ -2351,7 +2358,7 @@ func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *cour
 	if err != nil || number <= 0 {
 		return PRFeedbackEvidence{}, false
 	}
-	notices := PRFeedbackNotices{Publisher: r.NoticePublisher, RunID: run.Name, Ref: number}
+	notices := PRFeedbackNotices{Publisher: r.NoticePublisher, RunID: run.Name, Ref: number, Incarnation: run.Status.DeclaredNoChangePodUID}
 	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA, notices)
 	if err != nil {
 		log.FromContext(ctx).V(1).Info("no-change feedback evidence unavailable; failing closed",
@@ -3249,6 +3256,10 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 		declaredNoChange := after.Status.DeclaredNoChange
 		fields.DeclaredNoChange = &declaredNoChange
 	}
+	if before.Status.DeclaredNoChangePodUID != after.Status.DeclaredNoChangePodUID {
+		podUID := after.Status.DeclaredNoChangePodUID
+		fields.DeclaredNoChangePodUID = &podUID
+	}
 	if before.Status.LifecycleReportRetryToken != after.Status.LifecycleReportRetryToken {
 		token := after.Status.LifecycleReportRetryToken
 		fields.LifecycleReportRetryToken = &token
@@ -3678,7 +3689,7 @@ func boundedNoticeDelivery(in *courierv1alpha1.NoticeDelivery) *courierv1alpha1.
 	}
 	return &courierv1alpha1.NoticeDelivery{
 		State:     in.State,
-		NoticeID:  bound(in.NoticeID, 512),
+		NoticeID:  bound(in.NoticeID, 576),
 		CommentID: bound(in.CommentID, 128),
 	}
 }

@@ -71,7 +71,12 @@ func (r reporter) postOutcomeComment(ctx context.Context, body string) {
 // triggers a blind retry. It is best-effort for the run's ending: the receipt
 // travels on the durable handoff while the ending stands on its own.
 func (r reporter) deliverNotice(ctx context.Context, body, scope string, reconcile bool) *courierv1alpha1.NoticeDelivery {
-	identity := forge.ComputeNoticeID(r.cfg.RunID, r.cfg.PodUID, scope, r.cfg.Repo, r.cfg.Ref)
+	// The identity binds the head the run was launched against alongside the
+	// run, incarnation, scope, target, and ref: every component is fixed for
+	// this pod's life, so a retry recomputes the same identity (reconciliation
+	// never duplicates), and a settlement verifies the head it is settling
+	// against this binding (#1149).
+	identity := forge.ComputeNoticeID(r.cfg.RunID, r.cfg.PodUID, scope, r.cfg.Repo, r.cfg.Ref, r.cfg.HeadSHA)
 	delivery := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
 
 	if ctx.Err() != nil {

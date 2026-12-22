@@ -221,7 +221,7 @@ func TestOutcomeNoticeNotAttemptedWithoutRef(t *testing.T) {
 // and posts nothing new, reporting a posted receipt with the observed comment
 // id.
 func TestOutcomeNoticeNotDuplicatedWhenAlreadyPosted(t *testing.T) {
-	identity := forge.ComputeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
+	identity := forge.ComputeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 	seed := `[{"id":555,"user":{"login":"courier-bot"},"body":"` + strings.ReplaceAll(forge.NoticeMarkerLine(identity), `"`, `\"`) + `"}]`
 	fixture := newForgeFixture(t, http.StatusOK, 0, seed)
 	fixture.viewerLogin = "courier-bot"
@@ -246,7 +246,7 @@ func TestOutcomeNoticeNotDuplicatedWhenAlreadyPosted(t *testing.T) {
 // marker's defined boundary is not a posted receipt: the notice must still be
 // delivered.
 func TestOutcomeNoticeQuotedMarkerDoesNotSuppressDelivery(t *testing.T) {
-	identity := forge.ComputeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
+	identity := forge.ComputeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 	quoted := "the executor writes `" + forge.NoticeMarkerLine(identity) + "` as the first line of every notice"
 	seed := `[{"id":555,"user":{"login":"someone-else"},"body":"` + quoted + `"}]`
 	code, out, comments := needsDecisionRun(t, newForgeFixture(t, http.StatusOK, 0, seed), "7", "Which payment provider should the run use?")
@@ -268,7 +268,7 @@ func TestOutcomeNoticeQuotedMarkerDoesNotSuppressDelivery(t *testing.T) {
 // vouch for cannot be accepted as this run's receipt, and writing anyway could
 // duplicate a delivery that landed, so the notice is withheld as unknown.
 func TestOutcomeNoticeUnattributedMarkerIsInconclusive(t *testing.T) {
-	identity := forge.ComputeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
+	identity := forge.ComputeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 	seed := `[{"id":555,"body":"` + strings.ReplaceAll(forge.NoticeMarkerLine(identity), `"`, `\"`) + `"}]`
 	fixture := newForgeFixture(t, http.StatusOK, 0, seed)
 	fixture.viewerLogin = "courier-bot"
@@ -292,7 +292,7 @@ func TestOutcomeNoticeUnattributedMarkerIsInconclusive(t *testing.T) {
 // notice another actor posted under the same identity cannot be laundered
 // into a duplicate or a false receipt.
 func TestOutcomeNoticeMarkerFromOtherPublisherIsUnknown(t *testing.T) {
-	identity := forge.ComputeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
+	identity := forge.ComputeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 	seed := `[{"id":555,"user":{"login":"someone-else"},"body":"` + strings.ReplaceAll(forge.NoticeMarkerLine(identity), `"`, `\"`) + `"}]`
 	fixture := newForgeFixture(t, http.StatusOK, 0, seed)
 	fixture.viewerLogin = "courier-bot"
@@ -314,7 +314,7 @@ func TestOutcomeNoticeMarkerFromOtherPublisherIsUnknown(t *testing.T) {
 // unverifiable, so the match is withheld as unknown rather than accepted or
 // blindly retried.
 func TestOutcomeNoticeMarkerWithUnavailableIdentityIsUnknown(t *testing.T) {
-	identity := forge.ComputeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7)
+	identity := forge.ComputeNoticeID("coderrun-it-7", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 	seed := `[{"id":555,"user":{"login":"courier-bot"},"body":"` + strings.ReplaceAll(forge.NoticeMarkerLine(identity), `"`, `\"`) + `"}]`
 	fixture := newForgeFixture(t, http.StatusOK, 0, seed)
 	code, out, comments := needsDecisionRun(t, fixture, "7", "Which provider?")
@@ -411,7 +411,7 @@ func deliverWithStub(t *testing.T, stub noticeForge, scope string, reconcile boo
 		red:    courierlog.NewRedactor(),
 		cfg:    config{RunID: "run-1", Repo: "acme/widgets", Ref: 7},
 	}
-	identity := forge.ComputeNoticeID("run-1", "", scope, "acme/widgets", 7)
+	identity := forge.ComputeNoticeID("run-1", "", scope, "acme/widgets", 7, "")
 	delivery := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
 	return r.deliverNoticeWith(context.Background(), delivery, stub, "Which provider?", identity, scope, reconcile)
 }
@@ -455,7 +455,7 @@ func (s *publisherStub) AuthenticatedPublisher(context.Context) (string, error) 
 // unknown, and a seam offering no identity resolution at all withholds it too
 // — identity is never assumed from the marker alone.
 func TestNoticePublisherResolutionGatesMarkerMatch(t *testing.T) {
-	identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+	identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 	marker := []forge.Comment{{ID: "555", Author: "courier-bot", Body: forge.NoticeMarkerLine(identity)}}
 	for _, tc := range []struct {
 		name      string
@@ -495,7 +495,7 @@ func TestNoticePublisherResolutionGatesMarkerMatch(t *testing.T) {
 // differs by more than case stays a look-alike and withholds, so folding never
 // suppresses a real delivery.
 func TestNoticePublisherMatchIsCaseInsensitive(t *testing.T) {
-	identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+	identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 	for _, tc := range []struct {
 		name      string
 		author    string
@@ -532,7 +532,7 @@ func TestNoticePublisherMatchIsCaseInsensitive(t *testing.T) {
 // the marker match stays unverifiable, so the notice is withheld as unknown
 // rather than accepted or retried blind.
 func TestNoticeMarkerWithoutPublisherResolverIsUnknown(t *testing.T) {
-	identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+	identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 	stub := &stubNoticeForge{
 		caps:     forge.NewCapabilities(forge.CapabilityListComments, forge.CapabilityCommentWorkItem),
 		complete: true,
@@ -593,7 +593,7 @@ func TestOutcomeNoticeEventCarriesForgeErrorDetail(t *testing.T) {
 				complete: true,
 				writeErr: tc.writeErr,
 			}
-			identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+			identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 			delivery := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
 			got := r.deliverNoticeWith(context.Background(), delivery, stub, "Which provider?", identity, outcomeNeedsDecision, true)
 			if got.State != tc.wantState {
@@ -630,7 +630,7 @@ func TestOutcomeNoticeNotAttemptedWhenWriteCapabilityUnavailable(t *testing.T) {
 				red:    courierlog.NewRedactor(),
 				cfg:    config{RunID: "run-1", Repo: "acme/widgets", Ref: 7, Mode: tc.mode},
 			}
-			identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+			identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 			delivery := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
 			got := r.deliverNoticeWith(context.Background(), delivery, stub, "Which provider?", identity, outcomeNeedsDecision, true)
 			if got.State != courierv1alpha1.NoticeDeliveryNotAttempted {
@@ -662,7 +662,7 @@ func TestOutcomeNoticeNotAttemptedWhenRunStaleOrCancelled(t *testing.T) {
 	}
 
 	stub := &stubNoticeForge{caps: forge.NewCapabilities(forge.CapabilityListComments), complete: true}
-	identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7)
+	identity := forge.ComputeNoticeID("run-1", "", outcomeNeedsDecision, "acme/widgets", 7, "")
 	d := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
 	got := r.deliverNoticeWith(ctx, d, stub, "Which provider?", identity, outcomeNeedsDecision, true)
 	if got.State != courierv1alpha1.NoticeDeliveryNotAttempted {

@@ -1325,12 +1325,14 @@ func classifyingPRFeedback(reviews []forge.Review, issueComments []forge.Comment
 // another implementation attempt. Every other comment parks as before.
 func TestDeclaredNoChangeSettlesPastVerifiedCourierNotice(t *testing.T) {
 	const (
-		publisher = "courier-bot"
-		approveAt = "2026-02-03T04:05:06Z"
-		noticeAt  = "2026-02-04T04:05:06Z"
+		publisher   = "courier-bot"
+		incarnation = "pod-uid-1"
+		settleHead  = "abc"
+		approveAt   = "2026-02-03T04:05:06Z"
+		noticeAt    = "2026-02-04T04:05:06Z"
 	)
-	approval := forge.Review{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: "abc", AuthorAssociation: "MEMBER"}
-	notice := forge.Comment{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID("run", "", forge.NoticeScopeNeedsDecision, "acme/widgets", 42)) + "\n\nthe run needs a decision", CreatedAt: noticeAt}
+	approval := forge.Review{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: settleHead, AuthorAssociation: "MEMBER"}
+	notice := forge.Comment{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID("run", incarnation, forge.NoticeScopeNeedsDecision, "acme/widgets", 42, settleHead)) + "\n\nthe run needs a decision", CreatedAt: noticeAt, UpdatedAt: noticeAt}
 	tests := []struct {
 		name       string
 		comments   []forge.Comment
@@ -1349,7 +1351,23 @@ func TestDeclaredNoChangeSettlesPastVerifiedCourierNotice(t *testing.T) {
 		},
 		{
 			name:       "a notice bound to another run parks the attempt",
-			comments:   []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID("other-run", "", forge.NoticeScopeNeedsDecision, "acme/widgets", 42)) + "\n\nthe run needs a decision", CreatedAt: noticeAt}},
+			comments:   []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID("other-run", incarnation, forge.NoticeScopeNeedsDecision, "acme/widgets", 42, settleHead)) + "\n\nthe run needs a decision", CreatedAt: noticeAt, UpdatedAt: noticeAt}},
+			publisher:  publisher,
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+		{
+			name:       "a notice from an earlier incarnation parks the attempt",
+			comments:   []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID("run", "pod-uid-earlier", forge.NoticeScopeNeedsDecision, "acme/widgets", 42, settleHead)) + "\n\nthe run needs a decision", CreatedAt: noticeAt, UpdatedAt: noticeAt}},
+			publisher:  publisher,
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+		{
+			name:       "a notice for an earlier head parks the attempt",
+			comments:   []forge.Comment{{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID("run", incarnation, forge.NoticeScopeNeedsDecision, "acme/widgets", 42, "beef1234")) + "\n\nthe run needs a decision", CreatedAt: noticeAt, UpdatedAt: noticeAt}},
 			publisher:  publisher,
 			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
 			wantResult: source.ResultBlocked,
@@ -1358,6 +1376,14 @@ func TestDeclaredNoChangeSettlesPastVerifiedCourierNotice(t *testing.T) {
 		{
 			name:       "an edited notice parks the attempt",
 			comments:   []forge.Comment{{Author: publisher, Body: notice.Body, CreatedAt: noticeAt, UpdatedAt: "2026-02-05T04:05:06Z"}},
+			publisher:  publisher,
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+		{
+			name:       "a notice the forge reports no update time for parks the attempt",
+			comments:   []forge.Comment{{Author: publisher, Body: notice.Body, CreatedAt: noticeAt}},
 			publisher:  publisher,
 			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
 			wantResult: source.ResultBlocked,
@@ -1386,6 +1412,7 @@ func TestDeclaredNoChangeSettlesPastVerifiedCourierNotice(t *testing.T) {
 			run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
 			run.Spec.Mode = courierv1alpha1.ModeFixPR
 			run.Status.DeclaredNoChange = true
+			run.Status.DeclaredNoChangePodUID = incarnation
 			client := phaseClient(t, run)
 			reconciler := &CoderRunReconciler{
 				Client:          client,
@@ -1435,12 +1462,14 @@ func TestDeclaredNoChangeSettlesPastVerifiedCourierNotice(t *testing.T) {
 // the stored claim and parks the run instead of republishing it.
 func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t *testing.T) {
 	const (
-		publisher = "courier-bot"
-		approveAt = "2026-02-03T04:05:06Z"
-		noticeAt  = "2026-02-04T04:05:06Z"
+		publisher   = "courier-bot"
+		incarnation = "pod-uid-1"
+		settleHead  = "abc"
+		approveAt   = "2026-02-03T04:05:06Z"
+		noticeAt    = "2026-02-04T04:05:06Z"
 	)
-	approval := forge.Review{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: "abc", AuthorAssociation: "MEMBER"}
-	notice := forge.Comment{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID("run", "", forge.NoticeScopeNeedsDecision, "acme/widgets", 42)) + "\n\nthe run needs a decision", CreatedAt: noticeAt}
+	approval := forge.Review{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: settleHead, AuthorAssociation: "MEMBER"}
+	notice := forge.Comment{Author: publisher, Body: forge.NoticeMarkerLine(forge.ComputeNoticeID("run", incarnation, forge.NoticeScopeNeedsDecision, "acme/widgets", 42, settleHead)) + "\n\nthe run needs a decision", CreatedAt: noticeAt, UpdatedAt: noticeAt}
 	tests := []struct {
 		name          string
 		retryComments []forge.Comment
@@ -1480,6 +1509,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t
 			run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
 			run.Spec.Mode = courierv1alpha1.ModeFixPR
 			run.Status.DeclaredNoChange = true
+			run.Status.DeclaredNoChangePodUID = incarnation
 			// The claim-time head differs from the head the observation
 			// settles on: the retry must re-read at the recorded settle head.
 			run.Status.HeadSHA = "claim-head"
@@ -1489,8 +1519,8 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t
 				if repo != "acme/widgets" || number != 42 || headSHA != "abc" {
 					t.Errorf("resolver read %q #%d head %q, want acme/widgets #42 head abc", repo, number, headSHA)
 				}
-				if notices.Publisher != publisher || notices.RunID != "run" || notices.Ref != 42 {
-					t.Errorf("resolver notices = %+v, want publisher %q run run ref 42", notices, publisher)
+				if notices.Publisher != publisher || notices.RunID != "run" || notices.Ref != 42 || notices.Incarnation != incarnation {
+					t.Errorf("resolver notices = %+v, want publisher %q run run ref 42 incarnation %q", notices, publisher, incarnation)
 				}
 				reads++
 				// The first reading settles on the verified notice; the retry's

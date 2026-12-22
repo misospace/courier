@@ -234,11 +234,12 @@ func TestObserverPRFeedbackNewerBotCommentIsUnknown(t *testing.T) {
 // standing as feedback.
 func TestObserverPRFeedbackCourierOperationalNotice(t *testing.T) {
 	const (
-		publisher = "courier-bot"
-		runID     = "run-1"
+		publisher   = "courier-bot"
+		runID       = "run-1"
+		incarnation = "pod-uid-1"
 	)
-	noticeBody := forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, "", forge.NoticeScopeNeedsDecision, "acme/widgets", 7)) + "\n\nthe run needs a decision"
-	settlement := controller.PRFeedbackNotices{Publisher: publisher, RunID: runID, Ref: 7}
+	noticeBody := forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, incarnation, forge.NoticeScopeNeedsDecision, "acme/widgets", 7, feedbackHead)) + "\n\nthe run needs a decision"
+	settlement := controller.PRFeedbackNotices{Publisher: publisher, RunID: runID, Ref: 7, Incarnation: incarnation}
 	tests := []struct {
 		name        string
 		commentBy   string
@@ -270,7 +271,7 @@ func TestObserverPRFeedbackCourierOperationalNotice(t *testing.T) {
 		{
 			name:        "a notice bound to another run stays feedback",
 			commentBy:   publisher,
-			commentBody: forge.NoticeMarkerLine(forge.ComputeNoticeID("run-2", "", forge.NoticeScopeNeedsDecision, "acme/widgets", 7)) + "\n\nthe run needs a decision",
+			commentBody: forge.NoticeMarkerLine(forge.ComputeNoticeID("run-2", incarnation, forge.NoticeScopeNeedsDecision, "acme/widgets", 7, feedbackHead)) + "\n\nthe run needs a decision",
 			notices:     settlement,
 			want:        controller.PRFeedbackUnknown,
 		},
@@ -286,6 +287,9 @@ func TestObserverPRFeedbackCourierOperationalNotice(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			commentMap := feedbackComment(1, tt.commentBy, "2026-02-05T04:05:06Z")
 			commentMap["body"] = tt.commentBody
+			// The forge always reports an update time; unedited means it equals
+			// the creation time.
+			commentMap["updated_at"] = "2026-02-05T04:05:06Z"
 			comment, err := json.Marshal([]map[string]any{commentMap})
 			if err != nil {
 				t.Fatal(err)

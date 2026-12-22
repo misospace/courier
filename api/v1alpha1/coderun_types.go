@@ -601,13 +601,14 @@ type NoticeDelivery struct {
 	// State is the bounded delivery state.
 	State NoticeDeliveryState `json:"state"`
 	// NoticeID is the deterministic notice identity — the structured
-	// "scope runID incarnation repo ref" binding the forge notice marker
-	// carries (#1149) — scoped to run, incarnation, outcome, and intended
-	// target, so reconciliation recognizes the same notice and never
-	// duplicates it. The bound admits the worst-case binding of a
-	// maximum-length run name, pod UID, scope, owner/repo, and reference.
+	// "scope runID incarnation repo ref head" binding the forge notice
+	// marker carries (#1149) — scoped to run, incarnation, outcome, intended
+	// target, and head, so reconciliation recognizes the same notice and
+	// never duplicates it. The bound admits the worst-case binding of a
+	// maximum-length run name, pod UID, scope, owner/repo, reference, and
+	// head commit.
 	// +optional
-	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:MaxLength=576
 	NoticeID string `json:"noticeID,omitempty"`
 	// CommentID is the forge-assigned comment identity, recorded only when a
 	// write response or an authoritative re-read observed it.
@@ -1361,6 +1362,19 @@ type CoderRunStatus struct {
 	// change was pushed rather than claim a fix was pushed.
 	// +optional
 	DeclaredNoChange bool `json:"declaredNoChange,omitempty"`
+
+	// DeclaredNoChangePodUID is the UID of the coordinator pod that declared
+	// this run's no_change_needed exit, recorded when the controller observes
+	// that pod's termination alongside DeclaredNoChange. It is the trusted
+	// incarnation fence for the already-addressed settlement's operational-
+	// notice recognition: the settlement exempts a notice from the feedback
+	// fence only when the notice's marker binds this exact incarnation, so a
+	// notice from an earlier attempt — even for the same run, repository, pull
+	// request, and head — is never exempted as this settlement's own write.
+	// Empty whenever the declaring pod is not recorded, which fails notice
+	// recognition closed.
+	// +optional
+	DeclaredNoChangePodUID string `json:"declaredNoChangePodUID,omitempty"`
 
 	// ReviewerFollowUp records the one bounded reviewer follow-up a declared
 	// no-change fix-pr run posted after the forge reading showed a reviewer's

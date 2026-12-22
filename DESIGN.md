@@ -521,18 +521,27 @@ on the run branch; the declaration never substitutes for that check (#169):
       the pull request under settlement is such a notice when the forge attributes it to the
       publisher login the deployment configures for its coordinator writes
       (`--notice-publisher-identity`), the body's first-line notice marker binds it to a known
-      outcome scope and to this settlement's run, repository, and pull request, and the forge
-      reports a publication time for it with no edit after. It is Courier's own write, so
+      outcome scope and to this settlement's run, repository, pull request, declaring pod
+      incarnation, and head, and the forge reports both a publication time and an update time for
+      it, the update time showing no edit after publication. It is Courier's own write, so
       it never fences the head approval it follows. All of those facts must hold. Only the
       forge-attributed login counts. A display name, a bot suffix, or the notice marker Courier
       writes on the first line of its own comments proves nothing on its own, and a marker bound to
-      another run, repository, or pull request is not this settlement's write. A comment from another
+      another run, repository, pull request, attempt, or head is not this settlement's write. The
+      settlement establishes the expected incarnation from the coordinator-pod UID its own
+      termination observation fenced to the no-change declaration, and verifies the settled head
+      against the marker's head binding; a notice whose incarnation or head cannot be matched to
+      that record — an earlier attempt's notice, even for this run, repository, and pull request —
+      is not exempted, so a relaunch can never settle over an earlier attempt's outstanding
+      decision or external-prerequisite notice. A comment from another
       account stays feedback, an ordinary comment from the publisher's own account that carries no
-      marker stays feedback, and so does a notice the forge does not time or that was edited after
+      marker stays feedback, and so does a notice the forge does not fully time — a missing
+      publication or update time cannot establish unchanged content — or that was edited after
       publication. The publisher login is explicit deployment configuration: the observer's read
       credential never resolves it, because that credential may authenticate as a different account
       than the coordinator's forge writes, and a GitHub App installation transport refuses the
-      `/user` request an identity lookup needs. A deployment that has not configured the login
+      `/user` request an identity lookup needs. A deployment that has not configured the login, or
+      a settlement with no recorded declaring incarnation,
       recognizes no notice, and every comment keeps standing as feedback. The rule covers comments
       only. A review carries a decision, so a review from the same account still counts as feedback.
       One reading is not parked directly: the #1118 shape — comment-only reviewer
@@ -645,8 +654,11 @@ through the configured forge capability seam — `comment` for a pull request,
 `comment-work-item` for an issue — never a forge-specific client call. Before
 writing, a decision or blocker notice reconciles against authoritative existing
 comments by a deterministic identity scoped to run, pod incarnation, outcome,
-and target, so a notice that already landed is never duplicated and a stale or
-cancelled run delivers nothing. That reconciliation read is authoritative only
+target, and head, so a notice that already landed is never duplicated and a stale or
+cancelled run delivers nothing. Every identity component is fixed for the
+incarnation's life, so a retry recomputes the same identity; the head binding
+lets the settlement's notice recognition (#1149) verify a landed notice belongs
+to the attempt and head it settles. That reconciliation read is authoritative only
 when it can prove absence: an exhaustive listing, in which the identity marker
 appears at its defined boundary — the exact first line of the body, where the
 producer writes it — under a publisher the forge attributes to the login this

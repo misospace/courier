@@ -386,6 +386,7 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 			CheckFingerprint                *string                            `json:"checkFingerprint,omitempty"`
 			FailedCheckFingerprint          *string                            `json:"failedCheckFingerprint,omitempty"`
 			DeclaredNoChange                *bool                              `json:"declaredNoChange,omitempty"`
+			DeclaredNoChangePodUID          *string                            `json:"declaredNoChangePodUID,omitempty"`
 			LifecycleReportRetryToken       *string                            `json:"lifecycleReportRetryToken,omitempty"`
 			LifecycleReportActiveRetryToken *string                            `json:"lifecycleReportActiveRetryToken,omitempty"`
 			Restarts                        *int                               `json:"restarts,omitempty"`
@@ -453,6 +454,9 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 	}
 	if document.Status.DeclaredNoChange != nil {
 		run.Status.DeclaredNoChange = *document.Status.DeclaredNoChange
+	}
+	if document.Status.DeclaredNoChangePodUID != nil {
+		run.Status.DeclaredNoChangePodUID = *document.Status.DeclaredNoChangePodUID
 	}
 	if document.Status.LifecycleReportRetryToken != nil {
 		run.Status.LifecycleReportRetryToken = *document.Status.LifecycleReportRetryToken
