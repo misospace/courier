@@ -285,7 +285,7 @@ func TestGoalByteCompat(t *testing.T) {
 		},
 		{
 			mode:   courierv1alpha1.ModeFixPR,
-			prefix: "Take over PR #7. Inspect the current pull request state, CI/checks, and existing review feedback to determine what work is needed; address feedback already present without repeatedly searching for new reviews. Work the review's findings one by one: resolve every blocker and major finding in full, handle minor findings per repository policy, and verify each finding against the current head before you edit it rather than trusting the review's wording; a finding that no longer reproduces is reported as not reproducing, never quietly dropped. Route every forge read and write through the configured forge capability, not a forge-specific CLI.",
+			prefix: "Take over PR #7. Inspect the current pull request state, CI/checks, and existing review feedback to determine what work is needed; address feedback already present without repeatedly searching for new reviews. Work the review's findings one by one: resolve every blocker and major finding in full, handle minor findings per repository policy, and verify each finding against the current head before you edit it rather than trusting the review's wording; a finding that no longer reproduces is reported as not reproducing, never quietly dropped. Before patching, identify the underlying invariant or failure class behind each finding and inspect related paths for the same class, so the fix addresses the root cause rather than the single reported line. Route every forge read and write through the configured forge capability, not a forge-specific CLI.",
 			suffix: "when something outside this run is missing. A run that ends without a valid declaration fails as incomplete.",
 		},
 	}

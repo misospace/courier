@@ -143,8 +143,9 @@ role.
 - **fix-pr** — "Take over PR #{{pr}}. Inspect the current pull request state,
   CI/checks, and existing review feedback to determine what work is needed;
   address feedback already present without repeatedly searching for new reviews.
-  Work the review's findings one by one, and verify each finding against the
-  current head before you edit it. Run relevant local validation, publish the
+  Work the review's findings one by one, verify each finding against the
+  current head before you edit it, and identify the underlying invariant or
+  failure class behind each finding to inspect related paths. Run relevant local validation, publish the
   change, and hand off for external
   verification. Route every forge read and write through the configured forge
   capability, not a forge-specific CLI. Delegate implementation, research, and
@@ -173,8 +174,9 @@ contract makes the coordinator read the requirements the run was given before
 it writes code, and check the finished change against each one before it
 publishes. It renders in the resolve-issue and contribute modes. The remediation
 contract makes the coordinator work a review's findings one by one, verify
-each finding against the current head, and report a finding that no longer
-reproduces instead of guessing. It renders in every fix-pr goal, whether or not
+each finding against the current head, identify the underlying invariant or
+failure class behind each finding and inspect related paths for the same
+class, and report a finding that no longer reproduces instead of guessing. It renders in every fix-pr goal, whether or not
 the reviewer's machine-readable handoff is present, because findings also
 arrive as ordinary review prose. The self-review contract makes the
 coordinator read its own diff the way a reviewer would, and run the

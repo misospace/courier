@@ -379,7 +379,7 @@ const requirementsContract = "Before you change code, read the requirements this
 // sends a pull request around the review loop again. It renders in every
 // fix-pr goal, not only when a machine-readable handoff is present, because
 // the findings also arrive as ordinary review prose.
-const remediationContract = "Work the review's findings one by one: resolve every blocker and major finding in full, handle minor findings per repository policy, and verify each finding against the current head before you edit it rather than trusting the review's wording; a finding that no longer reproduces is reported as not reproducing, never quietly dropped."
+const remediationContract = "Work the review's findings one by one: resolve every blocker and major finding in full, handle minor findings per repository policy, and verify each finding against the current head before you edit it rather than trusting the review's wording; a finding that no longer reproduces is reported as not reproducing, never quietly dropped. Before patching, identify the underlying invariant or failure class behind each finding and inspect related paths for the same class, so the fix addresses the root cause rather than the single reported line."
 
 // selfReviewContract makes the coordinator read its own diff the way a
 // reviewer would and run the repository's own checks before publishing
