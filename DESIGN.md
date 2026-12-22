@@ -126,27 +126,35 @@ role.
 
 ### Modes
 
-- **resolve-issue** — "Open a PR to address {{issue}}. Run relevant local
-  validation, publish the change, and hand off for external verification. Route
+- **resolve-issue** — "Open a PR to address {{issue}}. Read the requirements
+  this run was given before you change code, and check the finished change
+  against each one before you publish. Run relevant local validation, publish
+  the change, and hand off for external verification. Route
   every forge read and write through the configured forge capability, not a
   forge-specific CLI. Delegate implementation, research, and review to
   sub-agents, but you own completion: integrate and validate their work, then
   run relevant local validation against the integrated changes yourself before
   declaring completion and fix failures before declaring completion. Commit and push the run branch,
   and open or update the pull request yourself — never stop at a local commit or
-  branch when a pull request is required. Publish only to the run branch
+  branch when a pull request is required. Read the whole diff the way a
+  reviewer would, and run the repository's own lint, build, and test commands,
+  before you publish. Publish only to the run branch
   {{branch}} and never create or publish work from any other branch."
 - **fix-pr** — "Take over PR #{{pr}}. Inspect the current pull request state,
   CI/checks, and existing review feedback to determine what work is needed;
   address feedback already present without repeatedly searching for new reviews.
-  Run relevant local validation, publish the change, and hand off for external
+  Work the review's findings one by one, and verify each finding against the
+  current head before you edit it. Run relevant local validation, publish the
+  change, and hand off for external
   verification. Route every forge read and write through the configured forge
   capability, not a forge-specific CLI. Delegate implementation, research, and
   review to sub-agents, but you own completion: integrate and validate their
   work, then run relevant local validation against the integrated changes
   yourself before declaring completion and fix failures before declaring completion. Commit and
   push the run branch, and open or update the pull request yourself — never stop
-  at a local commit or branch when a pull request is required. Publish only to
+  at a local commit or branch when a pull request is required. Read the whole
+  diff the way a reviewer would, and run the repository's own lint, build, and
+  test commands, before you publish. Publish only to
   the run branch {{branch}} and never create or publish work from any other
   branch."
 
@@ -158,6 +166,21 @@ coordinator receives them too. A `merge-conflict` assignment additionally
 requires resolving the reported conflict or truthfully reporting that it
 remains unresolved; a review approval does not complete a conflict-repair
 task.
+
+Each mode that authors code carries three contracts of its own, and they exist
+to keep a pull request out of another review round (#1155). The requirements
+contract makes the coordinator read the requirements the run was given before
+it writes code, and check the finished change against each one before it
+publishes. It renders in the resolve-issue and contribute modes. The remediation
+contract makes the coordinator work a review's findings one by one, verify
+each finding against the current head, and report a finding that no longer
+reproduces instead of guessing. It renders in every fix-pr goal, whether or not
+the reviewer's machine-readable handoff is present, because findings also
+arrive as ordinary review prose. The self-review contract makes the
+coordinator read its own diff the way a reviewer would, and run the
+repository's own lint, build, and test commands, before it publishes. It
+renders in every mode that authors code. The rebase mode carries none of the
+three, because its execution is trusted and mechanical.
 
 A secure fix-pr launch additionally consumes the pull-request reviewer's
 machine-readable remediation handoff (`review-handoff/v1`, #755) when the
@@ -174,12 +197,12 @@ published most recently: a comment's last edit (its republish) or creation, a
 native review's submission. Container order carries no precedence, and the
 payload's opaque `review_id` is never a freshness signal. The validated payload
 rides the goal verbatim, bounded, framed as
-untrusted task data: the coordinator resolves every blocker and major finding,
-handles minor findings per repository policy, and re-verifies each finding
-against the current head. No trusted handoff — unset identity, no reviewer
-body for this head, or a failed read — launches the pre-handoff goal unchanged:
-structured fix input improves the coordinator's own feedback inspection and is
-never a launch precondition.
+untrusted task data. The remediation contract tells the coordinator how to work
+the findings that payload names, and it does so whether or not the payload is
+there. No trusted handoff — unset identity, no reviewer
+body for this head, or a failed read — leaves the goal without the payload
+block: structured fix input improves the coordinator's own feedback inspection
+and is never a launch precondition.
 
 A fix-pr run whose pinned pull request the forge reports conflicting with its
 live base replays the branch onto that base mechanically before any workspace
@@ -210,9 +233,12 @@ or unreported state changes nothing, and a transiently unreadable pull request
 parks the run for the operator's bounded retry rather than replaying on an
 unobserved world.
 
-Goals stay short — a goal plus tools — but each carries one non-negotiable
-contract: delegation covers bounded work, never the coordinator's ownership
-of completion and forge publication. The publication hint names the run branch
+Each goal carries one non-negotiable contract: delegation covers bounded work,
+never the coordinator's ownership of completion and forge publication. The
+mode's own contracts add the requirements checklist, the method for working
+review findings, and the self-review step before publishing. They make the
+goal longer, and each one removes a reason for a reviewer to send the pull
+request back. The publication hint names the run branch
 as the single place work may land; it informs rather than constrains (a cheap
 nudge, enforced only at exit, below). Each goal also names the exact outcome
 file path under executor-owned, per-run scratch outside the target worktree.
