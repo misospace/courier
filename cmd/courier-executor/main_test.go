@@ -1138,17 +1138,17 @@ exit 0
 // an open, non-draft pull request on COURIER_BASE with the run's commit
 // published hands off as Verifying.
 
-// runFixPRHandoff drives a fix-pr run whose first turn commits work,
-// pushes the run branch when push is set, and declares changes, against
-// the state-file forge fixture pre-seeded with seed (nothing pre-seeded
-// when seed is empty). buildExtra, when non-nil, receives the fixtures'
-// state-file path and returns a shell snippet run inside the workspace
-// after the push and before the outcome declaration — the handoff
-// window where a real forge's pull-request world can move under the
-// run's startup guards (#517). It returns the run's exit code, its
-// output, every comment body the fake forge received, and the number of
-// pulls-list requests the forge answered, so the tests that assert the
-// observation ran can prove the read happened rather than merely that
+// runFixPRHandoff drives a fix-pr run whose first turn publishes the
+// round's follow-up summary, commits work, pushes the run branch when push
+// is set, and declares changes, against the state-file forge fixture
+// pre-seeded with seed (nothing pre-seeded when seed is empty). buildExtra,
+// when non-nil, receives the fixtures' state-file path and returns a shell
+// snippet run inside the workspace after the push and before the outcome
+// declaration — the handoff window where a real forge's pull-request world
+// can move under the run's startup guards (#517). It returns the run's exit
+// code, its output, every comment body the fake forge received, and the
+// number of pulls-list requests the forge answered, so the tests that assert
+// the observation ran can prove the read happened rather than merely that
 // no defect fired.
 func runFixPRHandoff(t *testing.T, seed string, push bool, buildExtra func(prState string) string) (int, string, []string, int) {
 	t.Helper()
@@ -1174,17 +1174,14 @@ func runFixPRHandoff(t *testing.T, seed string, push bool, buildExtra func(prSta
 		extraScript = buildExtra(prState)
 	}
 	fakeOpenCode := filepath.Join(root, "opencode")
-	script := `#!/bin/sh
-case "$1" in mcp) exit 0;; esac
-printf 'work\n' > fixwork.txt
-git add --all -- .
-git commit -m 'fix: apply feedback' >/dev/null
-` + extraScript + `mkdir -p "$COURIER_SCRATCH_DIR"
-printf '{"outcome":"changes"}' > "$COURIER_SCRATCH_DIR/outcome.json"
-exit 0
-`
-	if push {
-		script = strings.Replace(script, "git commit -m 'fix: apply feedback' >/dev/null\n", "git commit -m 'fix: apply feedback' >/dev/null\ngit push origin \"$COURIER_BRANCH\" >/dev/null 2>&1\n", 1)
+	client := filepath.Join(root, "forge-http")
+	writeForgeHTTPClient(t, client, pullCountingServer.URL)
+	script := fmt.Sprintf(fixPRSummaryCoordinatorScript, filepath.Join(root, "events.log"), client, fixPRSummaryCommentsPath)
+	if !push {
+		script = strings.Replace(script, "git push origin \"$COURIER_BRANCH\" >/dev/null 2>&1\n", "", 1)
+	}
+	if extraScript != "" {
+		script = strings.Replace(script, "mkdir -p \"$COURIER_SCRATCH_DIR\"\n", extraScript+"mkdir -p \"$COURIER_SCRATCH_DIR\"\n", 1)
 	}
 	writeExecutable(t, fakeOpenCode, script)
 	setResolveIssueEnv(t, root, remote, pullCountingServer.URL, fakeOpenCode)
@@ -1211,8 +1208,9 @@ exit 0
 // confirmed exactly one open, non-draft pull request whose full head
 // identity and base ref match the pinned contract — and whose number is
 // the pinned pull request the run was admitted against — and only after
-// the run's commit is confirmed published, and the passing handoff
-// publishes no forge comment. The pulls-list count makes the assertion
+// the run's commit is confirmed published, and the executor publishes no
+// notice of its own: the forge holds the round's one follow-up summary and
+// nothing else. The pulls-list count makes the assertion
 // feature-sensitive: without checkFixPRHandoff no listing happens (the
 // run still exits 0, so exit codes alone cannot prove the re-check).
 func TestRunFixPRChangesHandsOffVerifiedPR(t *testing.T) {
@@ -1226,9 +1224,7 @@ func TestRunFixPRChangesHandsOffVerifiedPR(t *testing.T) {
 	if listed < 1 {
 		t.Fatalf("pulls-list reads = %d, want >= 1: the fix-pr handoff must read the forge before the Verifying handoff (#517)", listed)
 	}
-	if len(comments) != 0 {
-		t.Fatalf("comments = %d, want 0: a passing fix-pr handoff must not publish a comment; posted %q", len(comments), comments)
-	}
+	assertOnlyTheRoundSummary(t, comments)
 }
 
 // TestRunFixPRHandoffWrongBase is the #517 regression: the run is
@@ -1254,9 +1250,7 @@ func TestRunFixPRHandoffWrongBase(t *testing.T) {
 	if !strings.Contains(output, "targets a base other than the pinned base") || !strings.Contains(output, `pinned base \"main\"`) {
 		t.Fatalf("termination must name the pinned base with the wrong-base wording: %q", output)
 	}
-	if len(comments) != 0 {
-		t.Fatalf("comments = %d, want 0: the refused handoff must not publish success comments; posted %q", len(comments), comments)
-	}
+	assertOnlyTheRoundSummary(t, comments)
 }
 
 // TestRunFixPRHandoffFailClosedWorlds pins the fixed #517 consequences
@@ -1380,9 +1374,7 @@ func TestRunFixPRHandoffFailClosedWorlds(t *testing.T) {
 			if !strings.Contains(output, tc.want) {
 				t.Fatalf("termination reason lost %q: %q", tc.want, output)
 			}
-			if len(comments) != 0 {
-				t.Fatalf("comments = %d, want 0: a fail-closed fix-pr handoff must not publish comments; posted %q", len(comments), comments)
-			}
+			assertOnlyTheRoundSummary(t, comments)
 		})
 	}
 }
@@ -1396,8 +1388,9 @@ func TestRunFixPRHandoffFailClosedWorlds(t *testing.T) {
 // pinned request already merged at admission (#515) — not the
 // verifier-rejection NeedsHuman the production incident recorded. The
 // ending is not a delivery claim: no Verifying phase appears, and the
-// reason refuses to label post-merge commits as shipped. The run posts no
-// forge comment, because nothing was delivered to the merged request.
+// reason refuses to label post-merge commits as shipped. The executor posts
+// no notice of its own, because nothing was delivered to the merged request;
+// the round's summary, which claims no publication, stands.
 func TestRunFixPRPinnedPRMergedDuringRunEndsSuperseded(t *testing.T) {
 	code, output, comments, _ := runFixPRHandoff(t,
 		"["+pullRequestFixtureObjectJSON(7, "open", false, "Feedback applied.")+"]",
@@ -1424,9 +1417,7 @@ func TestRunFixPRPinnedPRMergedDuringRunEndsSuperseded(t *testing.T) {
 	if strings.Contains(output, `"phase":"Verifying"`) {
 		t.Fatalf("a superseded run must not hand off Verifying: %q", output)
 	}
-	if len(comments) != 0 {
-		t.Fatalf("comments = %d, want 0: a superseded ending publishes nothing; posted %q", len(comments), comments)
-	}
+	assertOnlyTheRoundSummary(t, comments)
 }
 
 // TestRunFixPRPinnedPRClosedUnmergedStillNeedsHuman is the #582
@@ -1451,9 +1442,7 @@ func TestRunFixPRPinnedPRClosedUnmergedStillNeedsHuman(t *testing.T) {
 	if strings.Contains(output, `"phase":"NoChangeNeeded"`) {
 		t.Fatalf("a closed-unmerged request is not a superseded ending: %q", output)
 	}
-	if len(comments) != 0 {
-		t.Fatalf("comments = %d, want 0; posted %q", len(comments), comments)
-	}
+	assertOnlyTheRoundSummary(t, comments)
 }
 
 // TestRunMissingRefOutcomeCommentEmitsErrorEvent proves a terminal outcome that
@@ -4666,6 +4655,19 @@ func fakeForgePullRequestServer(t *testing.T) (*httptest.Server, string) {
 			_ = f.Close()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"id":1}`)
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comments") {
+			// The conversation listing a coordinator reconciles its own
+			// published comment against.
+			listing, err := forgeCommentListing(filepath.Join(dir, "comments.jsonl"))
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", strconv.Itoa(len(listing)))
+			_, _ = w.Write(listing)
 			return
 		}
 		data, err := os.ReadFile(statePath)
@@ -8133,6 +8135,36 @@ func readForgeComments(t *testing.T, statePath string) []string {
 		bodies = append(bodies, payload.Body)
 	}
 	return bodies
+}
+
+// forgeCommentListing renders the stored comments as the conversation
+// listing a forge returns. The bodies keep their own text, so a reader
+// recognizes the marker a coordinator published.
+func forgeCommentListing(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []byte("[]"), nil
+		}
+		return nil, err
+	}
+	var listing []json.RawMessage
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		listing = append(listing, json.RawMessage(line))
+	}
+	if listing == nil {
+		return []byte("[]"), nil
+	}
+	var rendered bytes.Buffer
+	encoder := json.NewEncoder(&rendered)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(listing); err != nil {
+		return nil, err
+	}
+	return rendered.Bytes(), nil
 }
 
 // scriptCriteriaDeficientTurns is the fake OpenCode body for the

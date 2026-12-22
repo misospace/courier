@@ -1,6 +1,10 @@
 package main
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/misospace/courier/internal/forge"
+)
 
 // The fix-pr follow-up summary (#1150). The coordinator posts one summary
 // comment on the existing pull request after its local validation and before
@@ -18,20 +22,70 @@ import "strings"
 // own outcome notices (run_session.go) are published after the run ends and
 // never carry this summary.
 
-// fixPRFollowUpContract states the follow-up summary a fix-pr round posts and
-// the order it posts it in.
-const fixPRFollowUpContract = "Post one follow-up summary comment on this pull request through the configured forge capability when the round prepares changes, and post it before you create the fix commit and push: run the relevant local validation first, then post the summary, then create the fix commit, then push. The summary names the head the round started from and the review findings it addresses, describes the changes it prepared, and reports the local validation it completed; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result. When the round already created its commits, post the summary before the push and never rewrite history to reorder them. Post one summary per round and never a duplicate; when the post, the commit, or the push fails, keep the prepared work and report that failure; the summary comment is never proof that the work was published."
+// fixPRSummaryScope names the producer of the follow-up summary's marker line.
+const fixPRSummaryScope = "fix-pr-summary"
+
+// fixPRSummaryMarker returns the marker line that identifies one fix-pr
+// round's follow-up summary. It rides Courier's own notice marker prefix, so
+// a consumer that must not read Courier's writes as participant feedback never
+// reads the summary as a reviewer's comment, and the coordinator recognizes
+// its own summary when it reconciles an ambiguous post.
+//
+// The identity is the run that owns the round: a resumed or retried round
+// keeps it and therefore recognizes the summary it already published, while
+// the next round on the same pull request runs under a new run and a new
+// marker. A run without an identity falls back to the head the round started
+// from, which is the only stable identity such a round has.
+func fixPRSummaryMarker(runID, startHead string) string {
+	identity := markerIdentity(runID)
+	if identity == "" {
+		identity = shortCommitHead(strings.TrimSpace(startHead))
+	}
+	if identity == "" {
+		return ""
+	}
+	return forge.CourierNoticeMarkerPrefix + fixPRSummaryScope + ":" + identity + " -->"
+}
+
+// markerIdentity reduces a run identity to the characters a marker line may
+// carry. A newline or a comment terminator inside the identity would break
+// the marker as a first line, and a marker that is not one first line cannot
+// be recognized by the reconciliation that looks for it.
+func markerIdentity(runID string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(runID) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	return b.String()
+}
+
+// fixPRFollowUpContract states the follow-up summary a fix-pr round posts,
+// the order it posts it in, and the marker that identifies the round's own
+// summary so an ambiguous post can be reconciled instead of duplicated.
+func fixPRFollowUpContract(marker string) string {
+	return "Post one follow-up summary comment on this pull request through the configured forge capability when the round prepares changes, and post it before you create the fix commit and push: run the relevant local validation first, then post the summary, then create the fix commit, then push. The summary starts with the marker line " + marker + " as its exact first line, and its body names the head the round started from and the review findings it addresses, describes the changes it prepared, and reports the local validation it completed; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result. Before you post, read this pull request's comments and look for a comment whose first line is that marker line exactly: it means this round's summary already landed, so post nothing and continue with the commit and the push; when no comment carries the marker, post the summary. When a post fails or its response is lost, read the comments again before you retry, and post again only when no comment carries the marker; a listing you could not read completely is not proof that the summary is missing, so never post a second summary on that reading alone. When the round already created its commits, post the summary before the push and never rewrite history to reorder them. Post one summary per round and never a duplicate; when the post, the commit, or the push fails, keep the prepared work and report that failure; the summary comment is never proof that the work was published."
+}
 
 // applyFixPRFollowUpGoal composes the follow-up summary instruction into a
 // fix-pr run's goal. Every other mode keeps exactly the goal it had, and so
-// does a fix-pr run whose goal already carries the instruction.
-func applyFixPRFollowUpGoal(goal, mode string) string {
+// does a fix-pr run whose goal already carries the instruction or whose
+// round has no marker to carry.
+func applyFixPRFollowUpGoal(goal, mode, marker string) string {
 	if !strings.EqualFold(mode, "fix-pr") {
 		return goal
 	}
 	trimmed := strings.TrimSpace(goal)
-	if trimmed == "" || strings.Contains(trimmed, fixPRFollowUpContract) {
+	if trimmed == "" || marker == "" {
 		return goal
 	}
-	return trimmed + "\n\n" + fixPRFollowUpContract
+	contract := fixPRFollowUpContract(marker)
+	if strings.Contains(trimmed, contract) {
+		return goal
+	}
+	return trimmed + "\n\n" + contract
 }

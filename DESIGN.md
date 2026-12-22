@@ -241,6 +241,24 @@ none. A run that opens a pull request of its own (resolve-issue, contribute)
 gets no such instruction, because it has no prior head and no prior finding
 to name.
 
+The summary carries the round's marker as its exact first line: Courier's own
+notice marker, with the run that owns the round as its identity. The marker is
+what makes the summary this round's own. A resumed or retried round keeps the
+marker and therefore recognizes the summary it already published, while the
+next round on the same pull request runs under a new run and a new marker.
+Because it rides Courier's notice marker, a consumer that must not read
+Courier's own writes as participant feedback never reads the summary as a
+reviewer's comment.
+
+The marker also settles the ambiguous post. Before it posts, the coordinator
+reads the pull request's comments and looks for a comment whose first line is
+the marker; such a comment means the summary already landed, so the round
+posts nothing and continues with the commit and the push. A post whose
+response is lost is the same case: the coordinator reads the comments again
+before it retries, and posts again only when no comment carries the marker. A
+listing it could not read completely is not proof that the summary is missing,
+so a round never posts on that reading alone.
+
 The summary is a coordinator instruction, not an executor notice. The
 executor's own outcome notices (coverage, escalation) are published by the
 executor after the run ends, and they never carry this summary. A summary
