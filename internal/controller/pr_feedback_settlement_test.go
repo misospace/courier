@@ -1421,8 +1421,8 @@ func TestDeclaredNoChangeSettlesPastVerifiedCourierNotice(t *testing.T) {
 // first reading settles and leaves a pending already-addressed report. The
 // retry's fresh reading decides whether to republish: an unchanged verified
 // notice keeps the resolution and republishes with fresh evidence; an edit to
-// the notice or a new human comment on the retry invalidates the stored claim
-// and parks the run instead of republishing it.
+// the notice or a human comment arriving beside it on the retry invalidates
+// the stored claim and parks the run instead of republishing it.
 func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t *testing.T) {
 	const (
 		publisher = "courier-bot"
@@ -1456,8 +1456,8 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t
 			wantRepublish: false,
 		},
 		{
-			name:          "an independent human comment on the retry parks instead of republishing",
-			retryComments: []forge.Comment{{Author: "maintainer", CreatedAt: "2026-02-05T04:05:06Z"}},
+			name:          "a human comment beside the notice on the retry parks instead of republishing",
+			retryComments: []forge.Comment{notice, {Author: "maintainer", CreatedAt: "2026-02-05T04:05:06Z"}},
 			wantPhase:     courierv1alpha1.PhaseNeedsHuman,
 			wantResult:    source.ResultBlocked,
 			wantState:     source.StateNeedsHuman,

@@ -949,6 +949,17 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 			wantEvidenceIn: "feedback after the last head approval",
 		},
 		{
+			name:    "a human comment beside the verified notice stays feedback",
+			reviews: []forge.Review{approval},
+			issueComments: []forge.Comment{
+				{Author: publisher, Body: noticeBody, CreatedAt: noticeAt},
+				{Author: "maintainer", CreatedAt: "2026-02-05T04:05:06Z"},
+			},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
 			name:           "an unedited ordinary comment from the publisher account stays feedback",
 			reviews:        []forge.Review{approval},
 			issueComments:  []forge.Comment{{Author: publisher, Body: "a substantive reply, not a notice", CreatedAt: noticeAt}},
