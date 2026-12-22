@@ -134,7 +134,7 @@ func TestSoftStopChangedValueReplacesAndClearsCondition(t *testing.T) {
 			Type:               courierv1alpha1.ConditionSoftStopObserved,
 			Status:             metav1.ConditionTrue,
 			Reason:             courierv1alpha1.ConditionReasonUnacknowledged,
-			Message:            softStopDisarmMessage("req-old"),
+			Message:            courierv1alpha1.SoftStopDisarmMessage("req-old"),
 			LastTransitionTime: metav1.NewTime(now.Add(-4 * time.Minute)),
 		},
 		{
@@ -219,7 +219,7 @@ func TestSoftStopRelaunchUnacknowledgedClearsAndObserves(t *testing.T) {
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != courierv1alpha1.ConditionReasonUnacknowledged {
 		t.Fatalf("SoftStopObserved = %+v, want True/Unacknowledged", cond)
 	}
-	if cond.Message != softStopDisarmMessage("req-1") {
+	if cond.Message != courierv1alpha1.SoftStopDisarmMessage("req-1") {
 		t.Fatalf("SoftStopObserved message = %q, want the disarmed value %q recorded", cond.Message, "req-1")
 	}
 	if run.Status.Phase != courierv1alpha1.PhaseClaimed {
@@ -345,11 +345,11 @@ func TestSoftStopUnprojectedAnnotationDisarmedAtRelaunch(t *testing.T) {
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != courierv1alpha1.ConditionReasonUnacknowledged {
 		t.Fatalf("SoftStopObserved = %+v, want True/Unacknowledged", cond)
 	}
-	if cond.Message != softStopDisarmMessage("req-1") {
+	if cond.Message != courierv1alpha1.SoftStopDisarmMessage("req-1") {
 		t.Fatalf("SoftStopObserved message = %q, want the unprojected value %q recorded", cond.Message, "req-1")
 	}
 	got := getRun(t, c, "run")
-	if cond := apimeta.FindStatusCondition(got.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved); cond == nil || cond.Message != softStopDisarmMessage("req-1") {
+	if cond := apimeta.FindStatusCondition(got.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved); cond == nil || cond.Message != courierv1alpha1.SoftStopDisarmMessage("req-1") {
 		t.Fatalf("persisted SoftStopObserved = %+v, want the disarm memory", cond)
 	}
 
@@ -394,11 +394,11 @@ func TestSoftStopSupersededUnprojectedAnnotationDisarmedAtRelaunch(t *testing.T)
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != courierv1alpha1.ConditionReasonUnacknowledged {
 		t.Fatalf("SoftStopObserved = %+v, want True/Unacknowledged", cond)
 	}
-	if cond.Message != softStopDisarmMessage("req-B") {
+	if cond.Message != courierv1alpha1.SoftStopDisarmMessage("req-B") {
 		t.Fatalf("SoftStopObserved message = %q, want the superseding annotation %q remembered", cond.Message, "req-B")
 	}
 	got := getRun(t, c, "run")
-	if cond := apimeta.FindStatusCondition(got.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved); cond == nil || cond.Message != softStopDisarmMessage("req-B") {
+	if cond := apimeta.FindStatusCondition(got.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved); cond == nil || cond.Message != courierv1alpha1.SoftStopDisarmMessage("req-B") {
 		t.Fatalf("persisted SoftStopObserved = %+v, want the disarm memory", cond)
 	}
 

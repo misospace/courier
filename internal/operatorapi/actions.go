@@ -271,8 +271,13 @@ func (s *Server) handleSoftStop(w http.ResponseWriter, r *http.Request) {
 	// Record (or replace) the request annotation under optimistic concurrency. A
 	// changed value replaces the control request; the controller clears the prior
 	// request's unacknowledged-observation as it does for a kubectl edit.
+	// A carried annotation names a prior request this write supersedes — the
+	// replay above answered an equal id, projected or not; a record left
+	// behind by a withdrawn annotation counts too.
 	result := resultRequested
-	if rec := run.Status.ControlRequest; rec != nil && rec.ID != req.RequestID {
+	if run.Annotations[courierv1alpha1.SoftStopAnnotation] != "" {
+		result = resultSuperseding
+	} else if rec := run.Status.ControlRequest; rec != nil && rec.ID != req.RequestID {
 		result = resultSuperseding
 	}
 	if err := s.writeAnnotation(ctx, run, courierv1alpha1.SoftStopAnnotation, req.RequestID); err != nil {

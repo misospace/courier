@@ -449,8 +449,10 @@ func TestProjectRunReapCapacityOwnership(t *testing.T) {
 // run detail reads as its read-only soft-stop follow-up: a nil record projects
 // as no block even with a retained acknowledgement, a matching acknowledgement
 // projects as acknowledged, a mismatched one does not, an armed annotation the
-// controller has not projected yet flags the pending state, and a record the
-// annotation has superseded never projects as the current request's.
+// controller has not stamped yet flags the pending state, a record the
+// annotation has superseded never projects as the current request's, a
+// disarmed annotation projects as disarmed, and a settled annotation projects
+// as no block.
 func TestProjectRunDetailControlView(t *testing.T) {
 	run := runFixture("run", "adhoc", "local", courierv1alpha1.PhaseRunning, testNow.Add(-time.Hour))
 
@@ -500,18 +502,41 @@ func TestProjectRunDetailControlView(t *testing.T) {
 	if d := ProjectRunDetail(&run, testOptions()); d.Control == nil || !d.Control.AwaitingProjection || d.Control.Acknowledged {
 		t.Fatalf("superseded predecessor record must project as pending, never acknowledged: %+v", d.Control)
 	}
+
+	// A relaunch voided the live annotation: the disarm observation names
+	// it, so it projects as disarmed — never pending, and never the
+	// predecessor's state.
+	run.Status.Conditions = []metav1.Condition{{
+		Type:               courierv1alpha1.ConditionSoftStopObserved,
+		Status:             metav1.ConditionTrue,
+		Message:            courierv1alpha1.SoftStopDisarmMessage("ctrl-2"),
+		LastTransitionTime: metav1.NewTime(testNow),
+	}}
+	if d := ProjectRunDetail(&run, testOptions()); d.Control == nil || !d.Control.Disarmed || d.Control.AwaitingProjection {
+		t.Fatalf("disarmed annotation must project as disarmed, never pending: %+v", d.Control)
+	}
+	run.Status.Conditions = nil
+
 	run.Annotations[courierv1alpha1.SoftStopAnnotation] = "ctrl-1"
+
+	// An acknowledged annotation the controller cleared is settled-value
+	// memory: it can never stamp again, so it projects as no live request,
+	// never as pending.
+	run.Status.ControlRequest = nil
+	run.Status.ControlRequestAck = &courierv1alpha1.ControlRequestAck{ID: "ctrl-1", At: metav1.NewTime(testNow)}
+	if d := ProjectRunDetail(&run, testOptions()); d.Control != nil {
+		t.Fatalf("settled annotation must project as no block: %+v", d.Control)
+	}
 
 	// An acknowledgement without a live record and without an armed
 	// annotation is settled-value memory: it projects as no block, mirroring
 	// the action API's response projection.
-	run.Status.ControlRequest = nil
 	delete(run.Annotations, courierv1alpha1.SoftStopAnnotation)
 	if d := ProjectRunDetail(&run, testOptions()); d.Control != nil {
 		t.Fatalf("ack without a record must project as no block: %+v", d.Control)
 	}
 
-	// The wire shape is closed: the three bounded fields only, none of them
+	// The wire shape is closed: the four bounded fields only, none of them
 	// carrying request identity.
 	at := metav1.NewTime(testNow)
 	raw, err := json.Marshal(ControlView{Acknowledged: true, RequestedAt: &at})
@@ -522,7 +547,7 @@ func TestProjectRunDetailControlView(t *testing.T) {
 	if err := json.Unmarshal(raw, &keys); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(keys) != 3 || keys["acknowledged"] != true || keys["awaitingProjection"] != false {
+	if len(keys) != 4 || keys["acknowledged"] != true || keys["awaitingProjection"] != false || keys["disarmed"] != false {
 		t.Errorf("projected view carries unexpected fields:\n%s", raw)
 	}
 }

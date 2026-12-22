@@ -872,3 +872,19 @@ func TestRunDetailShowsAwaitingProjection(t *testing.T) {
 		t.Fatalf("pending control rendered as absent:\n%s", body)
 	}
 }
+
+// TestRunDetailShowsDisarmedControl pins the disarmed rendering: a request a
+// relaunch voided reads as void — never "recorded, awaiting projection",
+// which would have the operator wait on a request that can never land.
+func TestRunDetailShowsDisarmedControl(t *testing.T) {
+	f, _ := newActionFixtureWithPayload(t, "Running", "team-a", map[string]any{
+		"control": map[string]any{"acknowledged": false, "disarmed": true},
+	})
+	_, body := f.get(t, "/runs/r1")
+	if !strings.Contains(body, "void: never acknowledged before the coordinator was torn down") {
+		t.Fatalf("detail missing the disarmed control state:\n%s", body)
+	}
+	if strings.Contains(body, "awaiting projection") {
+		t.Fatalf("disarmed control rendered as pending:\n%s", body)
+	}
+}

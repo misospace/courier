@@ -1945,18 +1945,6 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 // instead of failing the reconcile.
 const maxSoftStopRequestIDLength = 128
 
-// softStopDisarmMessage is the fixed operator message a SoftStopObserved
-// condition carries for a request its named incarnation never acknowledged
-// (#238), and the record of which annotation value that disarmed request
-// carried. A torn-down incarnation's request is void and is never handed to
-// its replacement: re-targeting requires a new annotation value, so the same
-// value must not stamp again while the observation stands. The message is a
-// fixed operator string built only from the opaque request ID, so a
-// soft-stop observation can never carry executor or harness text.
-func softStopDisarmMessage(id string) string {
-	return fmt.Sprintf("soft-stop request %q was never acknowledged by the coordinator before it was torn down; re-targeting requires a new annotation value", id)
-}
-
 // softStopDisarmed reports whether the annotation value id has already been
 // served or disarmed and must not stamp again: it is the live record, it was
 // acknowledged, or it was disarmed unacknowledged by a torn-down
@@ -1969,7 +1957,7 @@ func softStopDisarmed(run *courierv1alpha1.CoderRun, id string) bool {
 	if ack := run.Status.ControlRequestAck; ack != nil && ack.ID == id {
 		return true
 	}
-	if cond := apimeta.FindStatusCondition(run.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved); cond != nil && cond.Message == softStopDisarmMessage(id) {
+	if cond := apimeta.FindStatusCondition(run.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved); cond != nil && cond.Message == courierv1alpha1.SoftStopDisarmMessage(id) {
 		return true
 	}
 	return false
@@ -2077,7 +2065,7 @@ func observeSoftStopDisarm(run *courierv1alpha1.CoderRun, id string, now time.Ti
 		Type:               courierv1alpha1.ConditionSoftStopObserved,
 		Status:             metav1.ConditionTrue,
 		Reason:             courierv1alpha1.ConditionReasonUnacknowledged,
-		Message:            softStopDisarmMessage(id),
+		Message:            courierv1alpha1.SoftStopDisarmMessage(id),
 		LastTransitionTime: metav1.NewTime(now),
 	})
 }

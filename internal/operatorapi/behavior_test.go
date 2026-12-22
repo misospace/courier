@@ -352,6 +352,25 @@ func TestSoftStopSupersedes(t *testing.T) {
 	}
 }
 
+// TestSoftStopSupersedesUnprojectedAnnotation pins that supersession is
+// reported from the carried annotation, not only the projected record: a
+// second soft-stop replacing a first annotation the controller has not
+// stamped yet answers superseding, never requested.
+func TestSoftStopSupersedesUnprojectedAnnotation(t *testing.T) {
+	r := controlRun("team-a", "r1", map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-1"}, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/soft-stop", `{"requestId":"ss-2"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Result != resultSuperseding {
+		t.Fatalf("result = %q, want superseding", got.Result)
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-2" {
+		t.Fatalf("superseded soft-stop annotation = %q, want ss-2", v)
+	}
+}
+
 // --- precondition binding ---------------------------------------------------
 
 // preconditionOf stamps one action body with the digest computed for the run
