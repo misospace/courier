@@ -229,16 +229,20 @@ func TestObserverPRFeedbackNewerBotCommentIsUnknown(t *testing.T) {
 }
 
 // The observer resolves the deployment's own publisher login through the
-// forge's identity capability: a comment the forge attributes to that login
-// and reports unedited is the operator's own write (#1149), so it does not
-// defeat the head approval. A comment from another login still does, and a
-// viewer request that fails leaves the identity unestablished — the reading
-// proceeds and the comment keeps standing as feedback.
+// forge's identity capability: a comment the forge attributes to that login,
+// carries Courier's notice marker, and reports unedited is the operator's own
+// write (#1149), so it does not defeat the head approval. A comment from
+// another login still does, an ordinary comment from the publisher's own
+// account without the marker stays feedback, and a viewer request that fails
+// leaves the identity unestablished — the reading proceeds and the comment
+// keeps standing as feedback.
 func TestObserverPRFeedbackCourierOperationalNotice(t *testing.T) {
 	const publisher = "courier-bot"
+	const noticeBody = "<!-- courier-notice:0123456789abcdef -->\n\nthe run needs a decision"
 	tests := []struct {
 		name        string
 		commentBy   string
+		commentBody string
 		viewerLogin string
 		viewerFails bool
 		want        controller.PRFeedbackVerdict
@@ -246,25 +250,37 @@ func TestObserverPRFeedbackCourierOperationalNotice(t *testing.T) {
 		{
 			name:        "the deployment's own notice does not defeat the approval",
 			commentBy:   publisher,
+			commentBody: noticeBody,
 			viewerLogin: publisher,
 			want:        controller.PRFeedbackResolved,
 		},
 		{
 			name:        "another account's comment still defeats the approval",
 			commentBy:   "octocat",
+			commentBody: noticeBody,
+			viewerLogin: publisher,
+			want:        controller.PRFeedbackUnknown,
+		},
+		{
+			name:        "an ordinary comment from the publisher account stays feedback",
+			commentBy:   publisher,
+			commentBody: "a substantive reply from the observer account",
 			viewerLogin: publisher,
 			want:        controller.PRFeedbackUnknown,
 		},
 		{
 			name:        "a failed viewer request leaves the comment standing",
 			commentBy:   publisher,
+			commentBody: noticeBody,
 			viewerFails: true,
 			want:        controller.PRFeedbackUnknown,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			comment, err := json.Marshal([]map[string]any{feedbackComment(1, tt.commentBy, "2026-02-05T04:05:06Z")})
+			commentMap := feedbackComment(1, tt.commentBy, "2026-02-05T04:05:06Z")
+			commentMap["body"] = tt.commentBody
+			comment, err := json.Marshal([]map[string]any{commentMap})
 			if err != nil {
 				t.Fatal(err)
 			}

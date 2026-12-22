@@ -1418,9 +1418,11 @@ func TestDeclaredNoChangeSettlesPastVerifiedCourierNotice(t *testing.T) {
 // The already-addressed report retry re-reads the forge at the settled head
 // instead of republishing the stored evidence (#1025). The deployment's own
 // verified operational notice is not participant feedback (#1149), so the
-// fresh reading is still a resolution and the run republishes with fresh
-// evidence; an edited notice parks the run instead of republishing a claim
-// the current reading no longer supports.
+// first reading settles and leaves a pending already-addressed report. The
+// retry's fresh reading decides whether to republish: an unchanged verified
+// notice keeps the resolution and republishes with fresh evidence; an edit to
+// the notice or a new human comment on the retry invalidates the stored claim
+// and parks the run instead of republishing it.
 func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t *testing.T) {
 	const (
 		publisher = "courier-bot"
@@ -1430,38 +1432,36 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t
 	approval := forge.Review{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: "abc", AuthorAssociation: "MEMBER"}
 	notice := forge.Comment{Author: publisher, Body: forge.CourierNoticeMarkerPrefix + "0123456789abcdef -->\n\nthe run needs a decision", CreatedAt: noticeAt}
 	tests := []struct {
-		name       string
-		comments   []forge.Comment
-		notices    PRFeedbackNotices
-		settles    bool
-		wantPhase  courierv1alpha1.Phase
-		wantResult source.Result
-		wantState  source.State
+		name         string
+		retryComments []forge.Comment
+		wantPhase    courierv1alpha1.Phase
+		wantResult   source.Result
+		wantState    source.State
+		wantRepublish bool
 	}{
 		{
-			name:       "the verified notice republishes the settled claim",
-			comments:   []forge.Comment{notice},
-			notices:    PRFeedbackNotices{Publisher: publisher},
-			settles:    true,
-			wantPhase:  courierv1alpha1.PhaseAwaitingReview,
-			wantResult: source.ResultAlreadyAddressed,
-			wantState:  source.StateInReview,
+			name:          "the verified notice republishes the settled claim",
+			retryComments: []forge.Comment{notice},
+			wantPhase:     courierv1alpha1.PhaseAwaitingReview,
+			wantResult:    source.ResultAlreadyAddressed,
+			wantState:     source.StateInReview,
+			wantRepublish: true,
 		},
 		{
-			name:       "an edited notice parks the attempt",
-			comments:   []forge.Comment{{Author: publisher, Body: notice.Body, CreatedAt: noticeAt, UpdatedAt: "2026-02-05T04:05:06Z"}},
-			notices:    PRFeedbackNotices{Publisher: publisher},
-			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
-			wantResult: source.ResultBlocked,
-			wantState:  source.StateNeedsHuman,
+			name:          "an edit to the notice on the retry parks instead of republishing",
+			retryComments: []forge.Comment{{Author: publisher, Body: notice.Body, CreatedAt: noticeAt, UpdatedAt: "2026-02-05T04:05:06Z"}},
+			wantPhase:     courierv1alpha1.PhaseNeedsHuman,
+			wantResult:    source.ResultBlocked,
+			wantState:     source.StateNeedsHuman,
+			wantRepublish: false,
 		},
 		{
-			name:       "an independent human comment parks the attempt",
-			comments:   []forge.Comment{{Author: "maintainer", CreatedAt: noticeAt}},
-			notices:    PRFeedbackNotices{Publisher: publisher},
-			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
-			wantResult: source.ResultBlocked,
-			wantState:  source.StateNeedsHuman,
+			name:          "an independent human comment on the retry parks instead of republishing",
+			retryComments: []forge.Comment{{Author: "maintainer", CreatedAt: "2026-02-05T04:05:06Z"}},
+			wantPhase:     courierv1alpha1.PhaseNeedsHuman,
+			wantResult:    source.ResultBlocked,
+			wantState:     source.StateNeedsHuman,
+			wantRepublish: false,
 		},
 	}
 	for _, tt := range tests {
@@ -1480,7 +1480,13 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t
 					t.Errorf("resolver read %q #%d head %q, want acme/widgets #42 head abc", repo, number, headSHA)
 				}
 				reads++
-				verdict, evidence := ClassifyPRFeedback(repo, []forge.Review{approval}, tt.comments, nil, headSHA, PRFeedbackTrust{}, tt.notices)
+				// The first reading settles on the verified notice; the retry's
+				// fresh reading sees the retry comments.
+				comments := []forge.Comment{notice}
+				if reads > 1 {
+					comments = tt.retryComments
+				}
+				verdict, evidence := ClassifyPRFeedback(repo, []forge.Review{approval}, comments, nil, headSHA, PRFeedbackTrust{}, PRFeedbackNotices{Publisher: publisher})
 				return PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
 			})
 			reconciler := &CoderRunReconciler{
@@ -1491,8 +1497,8 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t
 				PRFeedback:   resolver,
 			}
 			// The first pass records the green candidate; the second settles
-			// and fails to report, leaving the pending already-addressed
-			// condition that carries the stored evidence.
+			// on the verified notice and fails to report, leaving the pending
+			// already-addressed condition that carries the stored evidence.
 			for pass := 0; pass < 2; pass++ {
 				if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
 					t.Fatalf("Reconcile() pass %d error = %v", pass, err)
@@ -1501,32 +1507,6 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t
 			var pending courierv1alpha1.CoderRun
 			if err := client.Get(context.Background(), admissionKey("run"), &pending); err != nil {
 				t.Fatalf("get run after failed report: %v", err)
-			}
-			if !tt.settles {
-				// The reading never settles, so the attempt parks on its own
-				// and the retry has nothing to republish.
-				if pending.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
-					t.Fatalf("phase = %q, want the operator park", pending.Status.Phase)
-				}
-				if len(item.reports) == 0 || item.reports[0].Result != source.ResultBlocked {
-					t.Fatalf("reports = %#v, want one blocked park report", item.reports)
-				}
-				if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
-					t.Fatalf("retry Reconcile() error = %v", err)
-				}
-				var parked courierv1alpha1.CoderRun
-				if err := client.Get(context.Background(), admissionKey("run"), &parked); err != nil {
-					t.Fatalf("get run after retry: %v", err)
-				}
-				if parked.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
-					t.Fatalf("phase = %q, want the operator park to stand", parked.Status.Phase)
-				}
-				for _, report := range item.reports {
-					if report.Result == source.ResultAlreadyAddressed {
-						t.Fatalf("report = %#v, want the stale already-addressed claim never republished", report)
-					}
-				}
-				return
 			}
 			if pending.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
 				t.Fatalf("phase = %q, want AwaitingReview", pending.Status.Phase)
@@ -1546,6 +1526,26 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t
 			}
 			if updated.Status.Phase != tt.wantPhase {
 				t.Fatalf("phase = %q, want %s", updated.Status.Phase, tt.wantPhase)
+			}
+			if !tt.wantRepublish {
+				// The first settle attempt's already-addressed report failed
+				// with a transient error. The retry re-reads, finds new
+				// feedback, and parks: it must publish a blocked report, never
+				// a second already-addressed one against the stored claim.
+				if len(item.reports) != 2 {
+					t.Fatalf("reports = %#v, want the failed settle report and one retry park report", item.reports)
+				}
+				if item.reports[0].Result != source.ResultAlreadyAddressed {
+					t.Fatalf("first report = %#v, want the failed already-addressed attempt", item.reports[0])
+				}
+				retry := item.reports[1]
+				if retry.Result == source.ResultAlreadyAddressed {
+					t.Fatalf("retry report = %#v, want the stale already-addressed claim never republished", retry)
+				}
+				if retry.Result != tt.wantResult || retry.State != tt.wantState {
+					t.Fatalf("retry report = %#v, want result %q and state %q", retry, tt.wantResult, tt.wantState)
+				}
+				return
 			}
 			if len(item.reports) != 2 {
 				t.Fatalf("reports = %#v, want the failed settle report and exactly one retry report", item.reports)

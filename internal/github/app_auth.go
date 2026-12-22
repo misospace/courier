@@ -441,6 +441,41 @@ func (c *installationCredential) lookupInstallation(ctx context.Context, now tim
 	return err
 }
 
+// appBotLogin resolves the GitHub App bot login ("{slug}[bot]") that
+// installation tokens act as, using the app JWT against GET /app. This stays
+// inside the app authentication boundary — it never goes through the
+// repository-scoped installation transport — so the observer can resolve its
+// own publisher identity without the /user endpoint that installation
+// credentials refuse.
+func (c *installationCredential) appBotLogin(ctx context.Context) (string, error) {
+	now := c.now()
+	jwt, err := c.appJWT(now)
+	if err != nil {
+		return "", errors.New("GitHub App authentication could not create an app assertion")
+	}
+	endpoint := *c.endpoint
+	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/app"
+	endpoint.RawPath = ""
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return "", errors.New("GitHub App app lookup request could not be created")
+	}
+	request.Header.Set("Accept", "application/vnd.github+json")
+	request.Header.Set("Authorization", "Bearer "+jwt)
+	resp, err := c.doAppRequest(request)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil || strings.TrimSpace(result.Slug) == "" {
+		return "", errors.New("GitHub App lookup returned an invalid response")
+	}
+	return strings.TrimSpace(result.Slug) + "[bot]", nil
+}
+
 func (c *installationCredential) doAppRequest(request *http.Request) (*http.Response, error) {
 	client := *c.client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

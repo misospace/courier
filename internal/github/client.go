@@ -518,9 +518,26 @@ type Viewer struct {
 	Login string `json:"login"`
 }
 
+// appBotLoginResolver is implemented by the GitHub App installation
+// credential, which can resolve the bot login its installation tokens act as
+// through the app JWT without the repository-scoped transport boundary.
+type appBotLoginResolver interface {
+	appBotLogin(ctx context.Context) (string, error)
+}
+
 // GetViewer resolves the account this client's credential authenticates as,
-// which is the identity every comment it posts is attributed to.
+// which is the identity every comment it posts is attributed to. A GitHub App
+// installation credential refuses non-repository-scoped requests, so /user is
+// unreachable; the bot login is resolved through the app JWT instead.
 func (c *Client) GetViewer(ctx context.Context) (Viewer, error) {
+	if c.appInstallation {
+		if resolver, ok := c.httpClient.(appBotLoginResolver); ok {
+			login, err := resolver.appBotLogin(ctx)
+			if err == nil && strings.TrimSpace(login) != "" {
+				return Viewer{Login: login}, nil
+			}
+		}
+	}
 	var out Viewer
 	err := c.doJSON(ctx, http.MethodGet, "user", nil, &out)
 	return out, err

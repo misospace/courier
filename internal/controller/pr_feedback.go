@@ -116,8 +116,9 @@ type PRFeedbackNotices struct {
 	// Publisher is the forge login the deployment's own forge identity
 	// resolves to through the configured forge capability. It is the trusted
 	// evidence of origin for a Courier-owned write: only a comment the forge
-	// attributes to this login can be the deployment's own. An empty value
-	// means the identity could not be established, and no comment qualifies.
+	// attributes to this login and that carries Courier's first-line notice
+	// marker can be the deployment's own. An empty value means the identity
+	// could not be established, and no comment qualifies.
 	Publisher string
 }
 
@@ -184,18 +185,19 @@ type reviewerDecision struct {
 // review or comment may itself be the trigger for the handed-out item, so
 // authorship never certifies it as addressed. The deployment's own
 // operational notices are the one exception, and only comments are (#1149):
-// a comment the forge attributes to the deployment's own publisher login and
-// reports no edit after publication is Courier's own write, not participant
-// feedback, so it never fences a head approval. Both facts are required: the
-// notice marker text is forgeable, an edited body cannot be vouched for, and
-// an identity the deployment could not establish admits no notice at all. A
-// review is never excepted, because a review carries decision semantics. One
-// comment-only state is
-// classified apart (#1118): reviewer questions that the pull request's
-// forge-reported author followed with comments, without a push, are
-// answered-questions, routing the settlement to its bounded reviewer
-// follow-up instead of a direct park. The returned evidence is bounded and
-// rendered only from trusted fields.
+// a comment the forge attributes to the deployment's own publisher login,
+// carries Courier's first-line notice marker, and reports no edit after
+// publication is Courier's own write, not participant feedback, so it never
+// fences a head approval. All three facts are required: the notice marker
+// text is forgeable, an edited body cannot be vouched for, and an identity
+// the deployment could not establish admits no notice at all. An ordinary
+// comment from the publisher's own account carries no marker and stays in the
+// feedback fence. A review is never excepted, because a review carries
+// decision semantics. One comment-only state is classified apart (#1118):
+// reviewer questions that the pull request's forge-reported author followed
+// with comments, without a push, are answered-questions, routing the
+// settlement to its bounded reviewer follow-up instead of a direct park. The
+// returned evidence is bounded and rendered only from trusted fields.
 func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string, trust PRFeedbackTrust, notices PRFeedbackNotices) (PRFeedbackVerdict, string) {
 	headSHA = strings.TrimSpace(headSHA)
 	total := len(reviews)
@@ -438,7 +440,8 @@ func humanReviewAssociation(association string) bool {
 // actionable trigger for the handed-out item, so any newer feedback — bot or
 // human — fails closed rather than being certified as addressed. The
 // deployment's own verified operational notice is the one exception, and only
-// for comments (#1149).
+// for comments (#1149): the forge must attribute it to the publisher login,
+// the body must carry the Courier notice marker, and no edit may follow.
 func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, newestApproval string, notices PRFeedbackNotices) (newer, timeMissing bool) {
 	noted := func(at string) {
 		at = strings.TrimSpace(at)
@@ -475,16 +478,22 @@ func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []fo
 
 // courierOperationalNotice reports whether a comment is a verified Courier
 // operational notice: the forge attributes it to the deployment's own
-// publisher login and reports no edit after publication. Both hold, or the
-// comment stays participant feedback — the notice marker text is forgeable and
-// proves nothing on its own, an edited body cannot be vouched for, and a
-// publisher identity the deployment could not establish vouches for nothing.
+// publisher login, its body carries Courier's first-line notice marker, and
+// the forge reports no edit after publication. All three hold, or the comment
+// stays participant feedback — the notice marker text is forgeable and proves
+// nothing on its own, an edited body cannot be vouched for, and a publisher
+// identity the deployment could not establish vouches for nothing. An ordinary
+// comment from the publisher's own account carries no marker and stays in the
+// feedback fence.
 func courierOperationalNotice(comment forge.Comment, notices PRFeedbackNotices) bool {
 	publisher := strings.TrimSpace(notices.Publisher)
 	if publisher == "" {
 		return false
 	}
 	if !strings.EqualFold(strings.TrimSpace(comment.Author), publisher) {
+		return false
+	}
+	if !isCourierNotice(comment.Body) {
 		return false
 	}
 	published := strings.TrimSpace(comment.CreatedAt)
