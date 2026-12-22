@@ -937,8 +937,14 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	// The control projection mirrors the action API's response projection: a
 	// nil record projects as no block even when an acknowledgement is retained
 	// as settled-value memory, so the two surfaces never disagree about what
-	// is live.
-	if rec := run.Status.ControlRequest; rec != nil {
+	// is live. The record projects only while the soft-stop annotation still
+	// carries its id: a superseding annotation the controller has not
+	// projected yet belongs to the predecessor, and projecting it would put
+	// the previous request's state — its acknowledgement included — on the
+	// reload the console's uncertain outcomes recommend, where the operator
+	// reads it as the current request's.
+	if rec := run.Status.ControlRequest; rec != nil &&
+		run.Annotations[courierv1alpha1.SoftStopAnnotation] == rec.ID {
 		control := &ControlView{
 			Acknowledged: run.Status.ControlRequestAck != nil && run.Status.ControlRequestAck.ID == rec.ID,
 		}

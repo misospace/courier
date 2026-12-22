@@ -448,7 +448,8 @@ func TestProjectRunReapCapacityOwnership(t *testing.T) {
 // TestProjectRunDetailControlView pins the control projection the console's
 // run detail reads as its read-only soft-stop follow-up: a nil record projects
 // as no block even with a retained acknowledgement, a matching acknowledgement
-// projects as acknowledged, and a mismatched one does not.
+// projects as acknowledged, a mismatched one does not, and a record the
+// annotation has superseded does not project at all.
 func TestProjectRunDetailControlView(t *testing.T) {
 	run := runFixture("run", "adhoc", "local", courierv1alpha1.PhaseRunning, testNow.Add(-time.Hour))
 
@@ -462,6 +463,7 @@ func TestProjectRunDetailControlView(t *testing.T) {
 		TargetPodUID: "pod-uid-1",
 		RequestedAt:  metav1.NewTime(testNow),
 	}
+	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "ctrl-1"}
 	detail := ProjectRunDetail(&run, testOptions())
 	if detail.Control == nil {
 		t.Fatal("stamped request must project")
@@ -481,6 +483,16 @@ func TestProjectRunDetailControlView(t *testing.T) {
 	if d := ProjectRunDetail(&run, testOptions()); d.Control == nil || !d.Control.Acknowledged {
 		t.Errorf("matching ack must project acknowledged: %+v", d.Control)
 	}
+
+	// A superseding annotation the controller has not projected yet belongs
+	// to the predecessor: the record — and its acknowledgement — must not
+	// project as the current request's on the reload the console's uncertain
+	// outcomes recommend.
+	run.Annotations[courierv1alpha1.SoftStopAnnotation] = "ctrl-2"
+	if d := ProjectRunDetail(&run, testOptions()); d.Control != nil {
+		t.Fatalf("superseded predecessor record must project as no block: %+v", d.Control)
+	}
+	run.Annotations[courierv1alpha1.SoftStopAnnotation] = "ctrl-1"
 
 	// An acknowledgement without a live record is settled-value memory: it
 	// projects as no block, mirroring the action API's response projection.

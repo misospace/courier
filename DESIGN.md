@@ -3664,7 +3664,10 @@ additionally follows the durable retry record — a run whose posture says it
 already launched its one replacement is not offered a retry, matching the action
 API's categorical refusal — and the read model's control projection lets the run
 detail report the live soft-stop record, requested, acknowledged, or none, so an
-uncertain result can be checked by reloading the run. An action response reports
+uncertain result can be checked by reloading the run. A record is reported only
+while the soft-stop annotation still carries its id, so a superseding annotation
+the controller has not projected yet reports none, never the predecessor's
+acknowledgement as the current one. An action response reports
 a projected record only when it belongs to that request: a superseding call
 answered before the controller projects the new record reports no record, never
 the predecessor's. The console never
