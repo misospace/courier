@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ func TestIssueCapacityHandoffLostResponseWithoutAuditPreservesReplacement(t *tes
 	id := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-a", Repo: "acme/widgets", Number: 42}})
 	owner, token := "worker-a", "issued-a"
 	posts, claimAttempts := 0, 0
+	var mu sync.Mutex
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/audit":
@@ -25,7 +27,9 @@ func TestIssueCapacityHandoffLostResponseWithoutAuditPreservesReplacement(t *tes
 			// refusal. Real Dispatch fences this here: worker-a may not claim
 			// over worker-b's active lease, so adoption fails and settlement
 			// falls back to the original stale refusal.
+			mu.Lock()
 			claimAttempts++
+			mu.Unlock()
 			w.WriteHeader(http.StatusConflict)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "Issue is actively leased by worker-b. Use force=true override."})
 		case "/api/issues/state":
@@ -33,7 +37,9 @@ func TestIssueCapacityHandoffLostResponseWithoutAuditPreservesReplacement(t *tes
 			// lookup Claim uses; the claim-token fence below stays the authority.
 			_ = json.NewEncoder(w).Encode(map[string]any{"issueId": "issue-a", "repoFullName": "acme/widgets", "number": 42})
 		case "/api/issues/capacity-handoff":
+			mu.Lock()
 			posts++
+			mu.Unlock()
 			var body struct {
 				Token string `json:"claimToken"`
 				Agent string `json:"agentName"`
@@ -43,12 +49,15 @@ func TestIssueCapacityHandoffLostResponseWithoutAuditPreservesReplacement(t *tes
 			}
 			// Model the source's exact-owner fence, including a replacement claiming
 			// immediately after the original release commits but its response is lost.
+			mu.Lock()
 			if body.Token != token || body.Agent != owner {
+				mu.Unlock()
 				w.WriteHeader(http.StatusConflict)
 				_ = json.NewEncoder(w).Encode(map[string]string{"code": "stale_claim_token"})
 				return
 			}
 			owner, token = "worker-b", "issued-b"
+			mu.Unlock()
 			panic(http.ErrAbortHandler)
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
@@ -74,13 +83,16 @@ func TestIssueCapacityHandoffLostResponseWithoutAuditPreservesReplacement(t *tes
 	if err := c.SettleCapacityExhaustion(context.Background(), id, receipt, handoff); !errors.Is(err, source.ErrStaleCapacitySettlement) {
 		t.Fatalf("retry = %v, want conservative stale hold", err)
 	}
-	if owner != "worker-b" || token != "issued-b" || posts != 2 {
-		t.Fatalf("owner=%s token=%s posts=%d", owner, token, posts)
+	mu.Lock()
+	gotOwner, gotToken, gotPosts, gotClaimAttempts := owner, token, posts, claimAttempts
+	mu.Unlock()
+	if gotOwner != "worker-b" || gotToken != "issued-b" || gotPosts != 2 {
+		t.Fatalf("owner=%s token=%s posts=%d", gotOwner, gotToken, gotPosts)
 	}
 	// Adoption was attempted exactly once — only on the rotation-refused
 	// retry, never on the ambiguous first post — and the source's lease fence
 	// stopped it from touching the replacement's claim.
-	if claimAttempts != 1 {
-		t.Fatalf("claimAttempts = %d, want 1", claimAttempts)
+	if gotClaimAttempts != 1 {
+		t.Fatalf("claimAttempts = %d, want 1", gotClaimAttempts)
 	}
 }
