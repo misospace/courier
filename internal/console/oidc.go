@@ -177,11 +177,7 @@ func newOIDCFlow(cfg Config, a *Authenticator) (*oidcFlow, error) {
 		{"authorization endpoint", endpoint.AuthURL},
 		{"token endpoint", endpoint.TokenURL},
 	} {
-		u, err := url.Parse(discovered.raw)
-		if err != nil || u.Host == "" || u.Hostname() == "" {
-			return nil, fmt.Errorf("console: OIDC discovery returned an invalid %s: %q", discovered.name, discovered.raw)
-		}
-		if err := requireOIDCTransportSecure(discovered.name, u); err != nil {
+		if err := requireOIDCDiscoveredEndpoint(discovered.name, discovered.raw); err != nil {
 			return nil, err
 		}
 	}
@@ -191,11 +187,7 @@ func newOIDCFlow(cfg Config, a *Authenticator) (*oidcFlow, error) {
 	if err := provider.Claims(&jwksClaims); err != nil {
 		return nil, fmt.Errorf("console: OIDC provider claims: %w", err)
 	}
-	jwksURL, err := url.Parse(jwksClaims.JWKSURI)
-	if err != nil || jwksURL.Host == "" || jwksURL.Hostname() == "" {
-		return nil, fmt.Errorf("console: OIDC discovery returned an invalid JWKS endpoint: %q", jwksClaims.JWKSURI)
-	}
-	if err := requireOIDCTransportSecure("JWKS endpoint", jwksURL); err != nil {
+	if err := requireOIDCDiscoveredEndpoint("JWKS endpoint", jwksClaims.JWKSURI); err != nil {
 		return nil, err
 	}
 	flow := &oidcFlow{
@@ -228,6 +220,21 @@ func parseOIDCAbsoluteURL(raw string) (*url.URL, error) {
 		return nil, errors.New("expected an absolute http(s) URL without userinfo, query, or fragment")
 	}
 	return u, nil
+}
+
+// requireOIDCDiscoveredEndpoint validates one discovered endpoint: it must
+// name a host, must carry no URL fragment (oauth2 appends the authorization
+// parameters to the raw endpoint string, so a fragment swallows them and the
+// provider never sees them), and must use a secure transport.
+func requireOIDCDiscoveredEndpoint(name, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("console: OIDC discovery returned an invalid %s: %q", name, raw)
+	}
+	if u.Fragment != "" || strings.Contains(raw, "#") {
+		return fmt.Errorf("console: the OIDC %s must not carry a URL fragment: %q", name, raw)
+	}
+	return requireOIDCTransportSecure(name, u)
 }
 
 // requireOIDCTransportSecure refuses a flow URL that would carry sign-in
