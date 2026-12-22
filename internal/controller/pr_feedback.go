@@ -36,7 +36,8 @@ const (
 	// by the deployment's opt-in trusted reviewer policy for the repository
 	// and independent of the pull request's author (#1117) — and submitted
 	// against the observed head, no reviewer's current decision requests
-	// changes, and no review or comment is more recent than that approval.
+	// changes, and no review or comment is more recent than that approval
+	// apart from the deployment's own verified operational notices (#1149).
 	// Absence of a changes-requested review proves nothing on its own; an
 	// approval against another commit does not certify this head; only an
 	// accepted, head-correlated decision with no newer feedback settles.
@@ -45,9 +46,10 @@ const (
 	// review acceptance of the observed head — comment-only or decisionless,
 	// an approval not attributable to a human or not submitted against the
 	// observed head, review or comment activity newer than the last head
-	// approval, a review order the forge does not report, or review vocabulary
-	// the classifier does not recognize. It fails closed to an operator park:
-	// uncertainty is never recorded as resolution.
+	// approval and not a verified Courier operational notice, a review order
+	// the forge does not report, or review vocabulary the classifier does not
+	// recognize. It fails closed to an operator park: uncertainty is never
+	// recorded as resolution.
 	PRFeedbackUnknown PRFeedbackVerdict = "unknown"
 	// PRFeedbackAnsweredQuestions means the comment-only shape of #1118: a
 	// reviewer left questions as comment-only feedback (a COMMENTED review),
@@ -106,6 +108,17 @@ func (f PRFeedbackResolverFunc) PRFeedback(ctx context.Context, repo string, num
 type PRFeedbackTrust struct {
 	Policy *TrustedReviewerPolicy
 	Author string
+}
+
+// PRFeedbackNotices is the deployment's posture for recognizing its own
+// operational notices on the pull request under settlement (#1149).
+type PRFeedbackNotices struct {
+	// Publisher is the forge login the deployment's own forge identity
+	// resolves to through the configured forge capability. It is the trusted
+	// evidence of origin for a Courier-owned write: only a comment the forge
+	// attributes to this login can be the deployment's own. An empty value
+	// means the identity could not be established, and no comment qualifies.
+	Publisher string
 }
 
 // prFeedbackEvidenceMax bounds one evidence string. The bound is well below
@@ -169,13 +182,21 @@ type reviewerDecision struct {
 // Any review or comment newer than the last head approval — bot-authored or
 // human — is unaddressed feedback that fails closed: an actionable automated
 // review or comment may itself be the trigger for the handed-out item, so
-// authorship never certifies it as addressed. One comment-only state is
+// authorship never certifies it as addressed. The deployment's own
+// operational notices are the one exception, and only comments are (#1149):
+// a comment the forge attributes to the deployment's own publisher login and
+// reports no edit after publication is Courier's own write, not participant
+// feedback, so it never fences a head approval. Both facts are required: the
+// notice marker text is forgeable, an edited body cannot be vouched for, and
+// an identity the deployment could not establish admits no notice at all. A
+// review is never excepted, because a review carries decision semantics. One
+// comment-only state is
 // classified apart (#1118): reviewer questions that the pull request's
 // forge-reported author followed with comments, without a push, are
 // answered-questions, routing the settlement to its bounded reviewer
 // follow-up instead of a direct park. The returned evidence is bounded and
 // rendered only from trusted fields.
-func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string, trust PRFeedbackTrust) (PRFeedbackVerdict, string) {
+func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string, trust PRFeedbackTrust, notices PRFeedbackNotices) (PRFeedbackVerdict, string) {
 	headSHA = strings.TrimSpace(headSHA)
 	total := len(reviews)
 	comments := len(issueComments) + len(reviewComments)
@@ -312,7 +333,7 @@ func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, revi
 	// candidate. Any review or comment activity newer than the last such
 	// approval is feedback that approval did not address, so the reading
 	// establishes no accepted resolution of the current head.
-	newer, timeMissing := hasNewerFeedback(reviews, issueComments, reviewComments, latestHeadApproval)
+	newer, timeMissing := hasNewerFeedback(reviews, issueComments, reviewComments, latestHeadApproval, notices)
 	switch {
 	case timeMissing:
 		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, "feedback time unreported")
@@ -415,8 +436,10 @@ func humanReviewAssociation(association string) bool {
 // feedback signal carried no timestamp the forge could order. Authorship does
 // not gate this fence: a newer automated review or comment may itself be the
 // actionable trigger for the handed-out item, so any newer feedback — bot or
-// human — fails closed rather than being certified as addressed.
-func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, newestApproval string) (newer, timeMissing bool) {
+// human — fails closed rather than being certified as addressed. The
+// deployment's own verified operational notice is the one exception, and only
+// for comments (#1149).
+func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, newestApproval string, notices PRFeedbackNotices) (newer, timeMissing bool) {
 	noted := func(at string) {
 		at = strings.TrimSpace(at)
 		if at == "" {
@@ -437,6 +460,9 @@ func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []fo
 	}
 	for _, set := range [][]forge.Comment{issueComments, reviewComments} {
 		for _, comment := range set {
+			if courierOperationalNotice(comment, notices) {
+				continue
+			}
 			published := strings.TrimSpace(comment.CreatedAt)
 			if updated := strings.TrimSpace(comment.UpdatedAt); updated > published {
 				published = updated
@@ -445,6 +471,31 @@ func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []fo
 		}
 	}
 	return newer, timeMissing
+}
+
+// courierOperationalNotice reports whether a comment is a verified Courier
+// operational notice: the forge attributes it to the deployment's own
+// publisher login and reports no edit after publication. Both hold, or the
+// comment stays participant feedback — the notice marker text is forgeable and
+// proves nothing on its own, an edited body cannot be vouched for, and a
+// publisher identity the deployment could not establish vouches for nothing.
+func courierOperationalNotice(comment forge.Comment, notices PRFeedbackNotices) bool {
+	publisher := strings.TrimSpace(notices.Publisher)
+	if publisher == "" {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(comment.Author), publisher) {
+		return false
+	}
+	published := strings.TrimSpace(comment.CreatedAt)
+	updated := strings.TrimSpace(comment.UpdatedAt)
+	if updated == "" {
+		return true
+	}
+	if published == "" {
+		return false
+	}
+	return updated <= published
 }
 
 func prFeedbackEvidenceText(verdict PRFeedbackVerdict, headSHA string, total int, comments int, blocking int, approving int) string {

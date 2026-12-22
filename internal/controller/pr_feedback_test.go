@@ -356,7 +356,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			verdict, evidence := ClassifyPRFeedback("acme/widgets", tc.reviews, tc.issueComments, tc.reviewComments, tc.headSHA, PRFeedbackTrust{})
+			verdict, evidence := ClassifyPRFeedback("acme/widgets", tc.reviews, tc.issueComments, tc.reviewComments, tc.headSHA, PRFeedbackTrust{}, PRFeedbackNotices{})
 			if verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", verdict, tc.want)
 			}
@@ -396,7 +396,7 @@ func TestClassifyPRFeedbackBodiesNeverDecide(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			verdict, _ := ClassifyPRFeedback("acme/widgets", tc.reviews, nil, nil, testHead, PRFeedbackTrust{})
+			verdict, _ := ClassifyPRFeedback("acme/widgets", tc.reviews, nil, nil, testHead, PRFeedbackTrust{}, PRFeedbackNotices{})
 			if verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", verdict, tc.want)
 			}
@@ -590,7 +590,7 @@ func TestClassifyPRFeedbackTrustedReviewers(t *testing.T) {
 				}
 				trust.Policy = policy
 			}
-			verdict, evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, nil, tc.headSHA, trust)
+			verdict, evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, nil, tc.headSHA, trust, PRFeedbackNotices{})
 			if verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", verdict, tc.want, evidence)
 			}
@@ -816,7 +816,7 @@ func TestClassifyPRFeedbackAnsweredQuestions(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			verdict, evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, tc.reviewComments, testHead, PRFeedbackTrust{Author: tc.author})
+			verdict, evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, tc.reviewComments, testHead, PRFeedbackTrust{Author: tc.author}, PRFeedbackNotices{})
 			if verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", verdict, tc.want, evidence)
 			}
@@ -825,6 +825,160 @@ func TestClassifyPRFeedbackAnsweredQuestions(t *testing.T) {
 			}
 			if len(evidence) > prFeedbackEvidenceMax {
 				t.Fatalf("evidence is %d bytes, want at most %d", len(evidence), prFeedbackEvidenceMax)
+			}
+			if tc.wantEvidenceIn != "" && !strings.Contains(evidence, tc.wantEvidenceIn) {
+				t.Fatalf("ClassifyPRFeedback() evidence = %q, want it to carry %q", evidence, tc.wantEvidenceIn)
+			}
+		})
+	}
+}
+
+// The deployment's own operational notice is not participant feedback (#1149):
+// a comment the forge attributes to the deployment's own publisher login and
+// reports unedited is the operator's own write, so it never fences the head
+// approval it follows. Every other comment stays feedback and fails closed —
+// another account, a copied marker, an edited body, a publisher identity the
+// deployment could not establish — and a review is never excepted.
+func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
+	const (
+		repo      = "acme/widgets"
+		publisher = "courier-bot"
+		approveAt = "2026-02-03T04:05:06Z"
+		noticeAt  = "2026-02-04T04:05:06Z"
+	)
+	approval := forge.Review{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: testHead, AuthorAssociation: "MEMBER"}
+	noticeBody := forge.CourierNoticeMarkerPrefix + "0123456789abcdef -->\n\nthe run needs a decision"
+	tests := []struct {
+		name           string
+		reviews        []forge.Review
+		issueComments  []forge.Comment
+		reviewComments []forge.Comment
+		notices        PRFeedbackNotices
+		want           PRFeedbackVerdict
+		wantEvidenceIn string
+	}{
+		{
+			name:           "a verified notice after the approval does not defeat it",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
+		},
+		{
+			name:           "a verified notice before the approval does not defeat it",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: "2026-02-02T04:05:06Z"}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
+		},
+		{
+			name:    "a verified inline notice does not defeat the approval either",
+			reviews: []forge.Review{approval},
+			reviewComments: []forge.Comment{
+				{Author: publisher, Body: noticeBody, CreatedAt: noticeAt},
+			},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
+		},
+		{
+			name:           "publisher logins match case-insensitively and trimmed",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: " Courier-Bot ", Body: noticeBody, CreatedAt: noticeAt}},
+			notices:        PRFeedbackNotices{Publisher: "courier-bot"},
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
+		},
+		{
+			name:           "a notice republished at its own publication time is unedited",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt, UpdatedAt: noticeAt}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
+		},
+		{
+			name:           "a Courier comment the forge does not time is still the deployment's own",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
+		},
+		{
+			name:           "an edited notice stays feedback",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt, UpdatedAt: "2026-02-05T04:05:06Z"}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:           "a notice whose edit cannot be excluded stays feedback",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, UpdatedAt: "2026-02-05T04:05:06Z"}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:           "a copied notice marker from another account stays feedback",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: "maintainer", Body: noticeBody, CreatedAt: noticeAt}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:           "an independent human comment stays feedback",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: "maintainer", CreatedAt: noticeAt}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:           "a bot comment stays feedback",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: "review-bot[bot]", CreatedAt: noticeAt}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:           "an unestablished publisher admits no notice",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt}},
+			notices:        PRFeedbackNotices{},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:           "a review by the publisher is never ignored",
+			reviews:        []forge.Review{approval, {Author: publisher, State: "COMMENTED", SubmittedAt: noticeAt, Commit: testHead}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name: "a standing changes request outranks the notice rule",
+			reviews: []forge.Review{
+				approval,
+				{Author: "maintainer", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-05T04:05:06Z", Commit: testHead},
+			},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackUnresolved,
+			wantEvidenceIn: "changes-requested",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict, evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, tc.reviewComments, testHead, PRFeedbackTrust{}, tc.notices)
+			if verdict != tc.want {
+				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", verdict, tc.want, evidence)
 			}
 			if tc.wantEvidenceIn != "" && !strings.Contains(evidence, tc.wantEvidenceIn) {
 				t.Fatalf("ClassifyPRFeedback() evidence = %q, want it to carry %q", evidence, tc.wantEvidenceIn)

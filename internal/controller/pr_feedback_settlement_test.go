@@ -712,7 +712,7 @@ func TestDeclaredNoChangeTrustedReviewerTimeline(t *testing.T) {
 				if repo != timelineRepo || number != 359 || headSHA != timelineHead {
 					t.Errorf("resolver read %q #%d head %q, want %q #359 head %s", repo, number, headSHA, timelineRepo, timelineHead)
 				}
-				verdict, evidence := ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, PRFeedbackTrust{Policy: tt.policy, Author: timelineAuthor})
+				verdict, evidence := ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, PRFeedbackTrust{Policy: tt.policy, Author: timelineAuthor}, PRFeedbackNotices{})
 				settledEvidence = evidence
 				return PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
 			})
@@ -1301,6 +1301,265 @@ func TestDeclaredNoChangeReviewerFollowUpBoundParksWithUnsettledChecks(t *testin
 			}
 			if len(item.reports) != 0 {
 				t.Fatalf("reports = %#v, want none while the wait holds", item.reports)
+			}
+		})
+	}
+}
+
+// classifyingPRFeedback classifies one fixed forge listing through the real
+// classifier, so a settlement exercises the notice rule itself instead of a
+// verdict a fake decides.
+func classifyingPRFeedback(reviews []forge.Review, issueComments []forge.Comment, notices PRFeedbackNotices) PRFeedbackResolver {
+	return PRFeedbackResolverFunc(func(_ context.Context, repo string, _ int, headSHA string) (PRFeedbackEvidence, error) {
+		verdict, evidence := ClassifyPRFeedback(repo, reviews, issueComments, nil, headSHA, PRFeedbackTrust{}, notices)
+		return PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
+	})
+}
+
+// A declared no-change attempt settles only on a positive reading of the
+// forge review state at the observed head (#1025). The deployment's own
+// operational notice is not participant feedback (#1149): a verified notice
+// published after the head approval must not defeat that approval, so the
+// attempt settles instead of parking and the operator's notice never buys
+// another implementation attempt. Every other comment parks as before.
+func TestDeclaredNoChangeSettlesPastVerifiedCourierNotice(t *testing.T) {
+	const (
+		publisher = "courier-bot"
+		approveAt = "2026-02-03T04:05:06Z"
+		noticeAt  = "2026-02-04T04:05:06Z"
+	)
+	approval := forge.Review{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: "abc", AuthorAssociation: "MEMBER"}
+	notice := forge.Comment{Author: publisher, Body: forge.CourierNoticeMarkerPrefix + "0123456789abcdef -->\n\nthe run needs a decision", CreatedAt: noticeAt}
+	tests := []struct {
+		name       string
+		comments   []forge.Comment
+		notices    PRFeedbackNotices
+		wantPhase  courierv1alpha1.Phase
+		wantResult source.Result
+		wantState  source.State
+	}{
+		{
+			name:       "a verified notice after the approval settles the attempt",
+			comments:   []forge.Comment{notice},
+			notices:    PRFeedbackNotices{Publisher: publisher},
+			wantPhase:  courierv1alpha1.PhaseAwaitingReview,
+			wantResult: source.ResultAlreadyAddressed,
+			wantState:  source.StateInReview,
+		},
+		{
+			name:       "an edited notice parks the attempt",
+			comments:   []forge.Comment{{Author: publisher, Body: notice.Body, CreatedAt: noticeAt, UpdatedAt: "2026-02-05T04:05:06Z"}},
+			notices:    PRFeedbackNotices{Publisher: publisher},
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+		{
+			name:       "an independent human comment parks the attempt",
+			comments:   []forge.Comment{{Author: "maintainer", CreatedAt: noticeAt}},
+			notices:    PRFeedbackNotices{Publisher: publisher},
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+		{
+			name:       "an unestablished publisher parks the attempt",
+			comments:   []forge.Comment{notice},
+			notices:    PRFeedbackNotices{},
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			item := &admissionSource{}
+			run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+			run.Spec.Mode = courierv1alpha1.ModeFixPR
+			run.Status.DeclaredNoChange = true
+			client := phaseClient(t, run)
+			reconciler := &CoderRunReconciler{
+				Client:       client,
+				Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+				StatusWriter: status.KubePatchWriter{Client: client},
+				Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+				PRFeedback:   classifyingPRFeedback([]forge.Review{approval}, tt.comments, tt.notices),
+			}
+			for pass := 0; pass < 2; pass++ {
+				if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+					t.Fatalf("Reconcile() pass %d error = %v", pass, err)
+				}
+			}
+			var updated courierv1alpha1.CoderRun
+			if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			if updated.Status.Phase != tt.wantPhase {
+				t.Fatalf("phase = %q, want %s", updated.Status.Phase, tt.wantPhase)
+			}
+			if len(item.reports) != 1 {
+				t.Fatalf("reports = %#v, want exactly one", item.reports)
+			}
+			report := item.reports[0]
+			if report.Result != tt.wantResult || report.State != tt.wantState {
+				t.Fatalf("report = %#v, want result %q and state %q", report, tt.wantResult, tt.wantState)
+			}
+			if len(item.preLaunches) != 0 || len(item.claimed) != 0 {
+				t.Fatalf("pre-launches = %#v, claims = %#v, want no further implementation attempt", item.preLaunches, item.claimed)
+			}
+			cond := apimeta.FindStatusCondition(updated.Status.Conditions, lifecycleReportedCondition)
+			if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != lifecycleReportPublishedReason {
+				t.Fatalf("LifecycleReported = %#v, want True/Published after the report", cond)
+			}
+		})
+	}
+}
+
+// The already-addressed report retry re-reads the forge at the settled head
+// instead of republishing the stored evidence (#1025). The deployment's own
+// verified operational notice is not participant feedback (#1149), so the
+// fresh reading is still a resolution and the run republishes with fresh
+// evidence; an edited notice parks the run instead of republishing a claim
+// the current reading no longer supports.
+func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t *testing.T) {
+	const (
+		publisher = "courier-bot"
+		approveAt = "2026-02-03T04:05:06Z"
+		noticeAt  = "2026-02-04T04:05:06Z"
+	)
+	approval := forge.Review{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: "abc", AuthorAssociation: "MEMBER"}
+	notice := forge.Comment{Author: publisher, Body: forge.CourierNoticeMarkerPrefix + "0123456789abcdef -->\n\nthe run needs a decision", CreatedAt: noticeAt}
+	tests := []struct {
+		name       string
+		comments   []forge.Comment
+		notices    PRFeedbackNotices
+		settles    bool
+		wantPhase  courierv1alpha1.Phase
+		wantResult source.Result
+		wantState  source.State
+	}{
+		{
+			name:       "the verified notice republishes the settled claim",
+			comments:   []forge.Comment{notice},
+			notices:    PRFeedbackNotices{Publisher: publisher},
+			settles:    true,
+			wantPhase:  courierv1alpha1.PhaseAwaitingReview,
+			wantResult: source.ResultAlreadyAddressed,
+			wantState:  source.StateInReview,
+		},
+		{
+			name:       "an edited notice parks the attempt",
+			comments:   []forge.Comment{{Author: publisher, Body: notice.Body, CreatedAt: noticeAt, UpdatedAt: "2026-02-05T04:05:06Z"}},
+			notices:    PRFeedbackNotices{Publisher: publisher},
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+		{
+			name:       "an independent human comment parks the attempt",
+			comments:   []forge.Comment{{Author: "maintainer", CreatedAt: noticeAt}},
+			notices:    PRFeedbackNotices{Publisher: publisher},
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			item := &admissionSource{reportErrors: []error{errors.New("transient report failure")}}
+			run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+			run.Spec.Mode = courierv1alpha1.ModeFixPR
+			run.Status.DeclaredNoChange = true
+			// The claim-time head differs from the head the observation
+			// settles on: the retry must re-read at the recorded settle head.
+			run.Status.HeadSHA = "claim-head"
+			client := phaseClient(t, run)
+			reads := 0
+			resolver := PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+				if repo != "acme/widgets" || number != 42 || headSHA != "abc" {
+					t.Errorf("resolver read %q #%d head %q, want acme/widgets #42 head abc", repo, number, headSHA)
+				}
+				reads++
+				verdict, evidence := ClassifyPRFeedback(repo, []forge.Review{approval}, tt.comments, nil, headSHA, PRFeedbackTrust{}, tt.notices)
+				return PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
+			})
+			reconciler := &CoderRunReconciler{
+				Client:       client,
+				Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+				StatusWriter: status.KubePatchWriter{Client: client},
+				Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+				PRFeedback:   resolver,
+			}
+			// The first pass records the green candidate; the second settles
+			// and fails to report, leaving the pending already-addressed
+			// condition that carries the stored evidence.
+			for pass := 0; pass < 2; pass++ {
+				if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+					t.Fatalf("Reconcile() pass %d error = %v", pass, err)
+				}
+			}
+			var pending courierv1alpha1.CoderRun
+			if err := client.Get(context.Background(), admissionKey("run"), &pending); err != nil {
+				t.Fatalf("get run after failed report: %v", err)
+			}
+			if !tt.settles {
+				// The reading never settles, so the attempt parks on its own
+				// and the retry has nothing to republish.
+				if pending.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+					t.Fatalf("phase = %q, want the operator park", pending.Status.Phase)
+				}
+				if len(item.reports) == 0 || item.reports[0].Result != source.ResultBlocked {
+					t.Fatalf("reports = %#v, want one blocked park report", item.reports)
+				}
+				if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+					t.Fatalf("retry Reconcile() error = %v", err)
+				}
+				var parked courierv1alpha1.CoderRun
+				if err := client.Get(context.Background(), admissionKey("run"), &parked); err != nil {
+					t.Fatalf("get run after retry: %v", err)
+				}
+				if parked.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
+					t.Fatalf("phase = %q, want the operator park to stand", parked.Status.Phase)
+				}
+				for _, report := range item.reports {
+					if report.Result == source.ResultAlreadyAddressed {
+						t.Fatalf("report = %#v, want the stale already-addressed claim never republished", report)
+					}
+				}
+				return
+			}
+			if pending.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
+				t.Fatalf("phase = %q, want AwaitingReview", pending.Status.Phase)
+			}
+			if pending.Status.NoChangeSettleHeadSHA != "abc" {
+				t.Fatalf("NoChangeSettleHeadSHA = %q, want the settle-observed head abc", pending.Status.NoChangeSettleHeadSHA)
+			}
+			if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+				t.Fatalf("retry Reconcile() error = %v", err)
+			}
+			if reads != 2 {
+				t.Fatalf("resolver reads = %d, want one settle reading and one fresh re-read on the retry", reads)
+			}
+			var updated courierv1alpha1.CoderRun
+			if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+				t.Fatalf("get run after retry: %v", err)
+			}
+			if updated.Status.Phase != tt.wantPhase {
+				t.Fatalf("phase = %q, want %s", updated.Status.Phase, tt.wantPhase)
+			}
+			if len(item.reports) != 2 {
+				t.Fatalf("reports = %#v, want the failed settle report and exactly one retry report", item.reports)
+			}
+			retry := item.reports[1]
+			if retry.Result != tt.wantResult || retry.State != tt.wantState {
+				t.Fatalf("retry report = %#v, want result %q and state %q", retry, tt.wantResult, tt.wantState)
+			}
+			if !strings.Contains(retry.Evidence, "1 approval(s)") {
+				t.Fatalf("retry evidence = %q, want the fresh reading's evidence", retry.Evidence)
+			}
+			cond := apimeta.FindStatusCondition(updated.Status.Conditions, lifecycleReportedCondition)
+			if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != lifecycleReportPublishedReason {
+				t.Fatalf("LifecycleReported = %#v, want True/Published after the retry", cond)
 			}
 		})
 	}

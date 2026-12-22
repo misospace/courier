@@ -57,13 +57,16 @@ func feedbackComment(id int, author, createdAt string) map[string]any {
 	}
 }
 
-// feedbackObserver serves one reviews body, the pull request head, and empty
-// conversation and inline-comment listings.
+// feedbackObserver serves one reviews body, the pull request head, the
+// deployment's publisher identity, and empty conversation and inline-comment
+// listings.
 func feedbackObserver(t *testing.T, reviews string, headSHA string) (Observer, *httptest.Server) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"courier-bot"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
 			fmt.Fprint(w, reviews)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/issues/7/comments",
@@ -72,7 +75,7 @@ func feedbackObserver(t *testing.T, reviews string, headSHA string) (Observer, *
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7":
 			fmt.Fprint(w, feedbackPullResponse(headSHA))
 		default:
-			t.Errorf("unexpected request %s %s: PRFeedback reads reviews, the pull request head, and both comment listings", r.Method, r.URL.Path)
+			t.Errorf("unexpected request %s %s: PRFeedback reads reviews, the pull request head, the publisher identity, and both comment listings", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
@@ -141,13 +144,16 @@ func TestObserverPRFeedbackFreshCommentWithoutDecisionIsUnknown(t *testing.T) {
 	}
 }
 
-// feedbackCommentsObserver serves an approval on the observed head plus the
-// supplied conversation and inline-comment listings.
+// feedbackCommentsObserver serves an approval on the observed head, the
+// deployment's publisher identity, and the supplied conversation and
+// inline-comment listings.
 func feedbackCommentsObserver(t *testing.T, issueComments, reviewComments string) (Observer, *httptest.Server) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"courier-bot"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
 			fmt.Fprint(w, feedbackReviews([2]string{"APPROVED", "maintainer"}))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/issues/7/comments":
@@ -222,6 +228,85 @@ func TestObserverPRFeedbackNewerBotCommentIsUnknown(t *testing.T) {
 	}
 }
 
+// The observer resolves the deployment's own publisher login through the
+// forge's identity capability: a comment the forge attributes to that login
+// and reports unedited is the operator's own write (#1149), so it does not
+// defeat the head approval. A comment from another login still does, and a
+// viewer request that fails leaves the identity unestablished — the reading
+// proceeds and the comment keeps standing as feedback.
+func TestObserverPRFeedbackCourierOperationalNotice(t *testing.T) {
+	const publisher = "courier-bot"
+	tests := []struct {
+		name        string
+		commentBy   string
+		viewerLogin string
+		viewerFails bool
+		want        controller.PRFeedbackVerdict
+	}{
+		{
+			name:        "the deployment's own notice does not defeat the approval",
+			commentBy:   publisher,
+			viewerLogin: publisher,
+			want:        controller.PRFeedbackResolved,
+		},
+		{
+			name:        "another account's comment still defeats the approval",
+			commentBy:   "octocat",
+			viewerLogin: publisher,
+			want:        controller.PRFeedbackUnknown,
+		},
+		{
+			name:        "a failed viewer request leaves the comment standing",
+			commentBy:   publisher,
+			viewerFails: true,
+			want:        controller.PRFeedbackUnknown,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			comment, err := json.Marshal([]map[string]any{feedbackComment(1, tt.commentBy, "2026-02-05T04:05:06Z")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/user":
+					if tt.viewerFails {
+						w.WriteHeader(http.StatusInternalServerError)
+						fmt.Fprint(w, `{"message":"boom"}`)
+						return
+					}
+					fmt.Fprint(w, `{"login":"`+tt.viewerLogin+`"}`)
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
+					fmt.Fprint(w, feedbackReviews([2]string{"APPROVED", "maintainer"}))
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/issues/7/comments":
+					fmt.Fprint(w, string(comment))
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/comments":
+					fmt.Fprint(w, `[]`)
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7":
+					fmt.Fprint(w, feedbackPullResponse(feedbackHead))
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, "token")
+			if err != nil {
+				t.Fatalf("build client: %v", err)
+			}
+			evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+			if err != nil {
+				t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+			}
+			if evidence.Verdict != tt.want {
+				t.Fatalf("Verdict = %q, want %q (evidence: %s)", evidence.Verdict, tt.want, evidence.Evidence)
+			}
+		})
+	}
+}
+
 // The head must still be current at decision time: a retry whose reviews were
 // read against a since-moved head cannot certify stale evidence.
 func TestObserverPRFeedbackHeadMovedFailsClosed(t *testing.T) {
@@ -245,6 +330,8 @@ func TestObserverPRFeedbackHeadMovedDuringCommentListingsFailsClosed(t *testing.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/user":
+			fmt.Fprint(w, `{"login":"courier-bot"}`)
 		case "/repos/acme/widgets/pulls/7/reviews":
 			fmt.Fprint(w, feedbackReviews([2]string{"APPROVED", "maintainer"}))
 		case "/repos/acme/widgets/issues/7/comments", "/repos/acme/widgets/pulls/7/comments":
@@ -452,6 +539,8 @@ func timelineFeedbackObserver(t *testing.T, prAuthor string) (Observer, *httptes
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			fmt.Fprint(w, `{"login":"courier-bot"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/misospace/musebridge/pulls/359/reviews":
 			fmt.Fprint(w, string(reviews))
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/misospace/musebridge/issues/359/comments":
@@ -567,6 +656,8 @@ func TestObserverPRFeedbackAnsweredQuestions(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/user":
+				fmt.Fprint(w, `{"login":"courier-bot"}`)
 			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
 				fmt.Fprint(w, reviews)
 			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/issues/7/comments":

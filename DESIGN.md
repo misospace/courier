@@ -492,7 +492,8 @@ on the run branch; the declaration never substitutes for that check (#169):
      (`--trusted-reviewer`, repeatable `owner/repo=login`) lists for exactly that repository (#1117) —
      submitted against the observed head, no reviewer
      holding a changes-requested decision, and no review or comment more recent than that
-     approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
+     approval, apart from the deployment's own verified operational notices (#1149) — settles
+     **AwaitingReview** and publishes the source-neutral `already-addressed`
      result with the bounded evidence, which the source settles through its already-addressed path
       without a push claim. The trusted reviewer policy is deployment configuration: it names
       verified forge login identities per repository, never infers trust from review text, accepts
@@ -516,6 +517,17 @@ on the run branch; the declaration never substitutes for that check (#169):
       or a failed observation keeps the report pending under the ordinary report-retry cadence. A
       changes-requested decision is never retired by a different commit, and
       an approval pinned to another commit is not proof for the observed head.
+      The deployment's own operational notices are not participant feedback (#1149). A comment on
+      the pull request under settlement is such a notice when the forge attributes it to the
+      deployment's own publisher login and reports no edit to it after publication. It is Courier's
+      own write, so it never fences the head approval it follows. Both facts must hold. Only the
+      forge-attributed login counts. A display name, a bot suffix, or the notice marker Courier
+      writes on the first line of its own comments proves nothing on its own. A comment from
+      another account stays feedback, and so does a notice that was edited after publication. The
+      publisher login comes from the configured forge capability. A deployment that cannot
+      establish that login recognizes no notice, and every comment keeps standing as feedback. The
+      rule covers comments only. A review carries a decision, so a review from the same account
+      still counts as feedback.
       One reading is not parked directly: the #1118 shape — comment-only reviewer
       questions (a COMMENTED review on the observed head) that the pull request's
       forge-reported author then followed with a comment created after the review,
@@ -550,7 +562,8 @@ on the run branch; the declaration never substitutes for that check (#169):
       forge does not attribute to a repository relationship, an approval from a reviewer the repository's trust policy does not
       list, an approval on the trusted path by a reviewer that is the pull request's own author, an approval on the trusted path
       whose independence cannot be verified because the forge reported no author, or feedback
-      newer than the last head approval — and a read that could not be
+      newer than the last head approval that is not one of the deployment's own verified
+      operational notices (#1149) — and a read that could not be
       taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
       source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
       full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
@@ -4009,7 +4022,8 @@ legitimate cluster-wide Node List per launch pass.
     deployment's opt-in trusted reviewer policy (`--trusted-reviewer`, repository-scoped
     `owner/repo=login` identities) lists for exactly that repository (#1117) —
     submitted against the observed head, no reviewer holding a changes-requested decision,
-    no review or comment newer than that approval, and a head still current at
+    no review or comment newer than that approval other than the deployment's own verified
+    operational notices (#1149), and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
     and bounded evidence. An approval on the trusted path must be independent of the change: a
     trusted reviewer that is the pull request's forge-reported author is self-approval, and an
