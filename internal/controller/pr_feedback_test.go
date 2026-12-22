@@ -901,6 +901,14 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 			wantEvidenceIn: "1 approval(s)",
 		},
 		{
+			name:           "a notice the forge times with an edit predating publication stays the deployment's own",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody, CreatedAt: noticeAt, UpdatedAt: "2026-02-03T04:05:06Z"}},
+			notices:        PRFeedbackNotices{Publisher: publisher},
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
+		},
+		{
 			name:           "a Courier comment the forge does not time stays feedback",
 			reviews:        []forge.Review{approval},
 			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody}},

@@ -195,9 +195,8 @@ type reviewerDecision struct {
 // ordinary comment from the publisher's own account carries no marker and
 // stays in the feedback fence. A review is never excepted, because a review
 // carries decision semantics. One comment-only state is classified apart
-// (#1118):
-// reviewer questions that the pull request's forge-reported author followed
-// with comments, without a push, are answered-questions, routing the
+// (#1118): reviewer questions that the pull request's forge-reported author
+// followed with comments, without a push, are answered-questions, routing the
 // settlement to its bounded reviewer follow-up instead of a direct park. The
 // returned evidence is bounded and rendered only from trusted fields.
 func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string, trust PRFeedbackTrust, notices PRFeedbackNotices) (PRFeedbackVerdict, string) {
