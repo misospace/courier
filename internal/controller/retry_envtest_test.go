@@ -252,6 +252,14 @@ func (w *retrySelectiveStatusWriter) PatchStatusFenced(ctx context.Context, name
 	return w.inner.PatchStatusFenced(ctx, name, patch, uid)
 }
 
+func (w *retrySelectiveStatusWriter) PatchStatusObserved(ctx context.Context, name types.NamespacedName, patch []byte, uid, resourceVersion string) error {
+	w.calls++
+	if w.failOn[w.calls] {
+		return errors.New("simulated lost status write")
+	}
+	return w.inner.PatchStatusObserved(ctx, name, patch, uid, resourceVersion)
+}
+
 // TestEnvtestRetryPartialFailureReplaysAndSettles proves the bounded partial-
 // failure contract: the Requested record is persisted before the source call; the
 // source commits the requeue but the settle status write is lost; a later

@@ -654,7 +654,7 @@ func (r *CoderRunReconciler) relaunchAfterInfraLoss(ctx context.Context, run *co
 	}
 	before := run.DeepCopy()
 	chargeRelaunch(run, r.clock())
-	if err := r.patchStatus(ctx, before, run); err != nil {
+	if err := r.patchStatusObserved(ctx, before, run); err != nil {
 		return ctrl.Result{}, err
 	}
 	detail := map[string]any{"restarts": run.Status.Restarts}

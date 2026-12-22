@@ -2044,28 +2044,28 @@ func clearSoftStopCondition(run *courierv1alpha1.CoderRun) {
 // its acknowledgement retained as the record of the settled value.
 func softStopBeforeRelaunch(run *courierv1alpha1.CoderRun, now time.Time) {
 	record := run.Status.ControlRequest
-	if record == nil {
-		// The annotation can outrun the record: ingress writes it before the
-		// controller projects status, so an incarnation torn down in the gap
-		// leaves the request armed with nothing to disarm. The annotation
-		// still names a request addressed to the dying incarnation, so it is
-		// remembered as disarmed unacknowledged — the same observation a
-		// projected request leaves — and the replacement is never handed it.
-		// An oversized value can never become a record and stays inert, as
-		// syncSoftStop treats it.
-		if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" &&
-			len(id) <= maxSoftStopRequestIDLength && !softStopDisarmed(run, id) {
-			observeSoftStopDisarm(run, id, now)
+	if record != nil {
+		if ack := run.Status.ControlRequestAck; ack == nil || ack.ID != record.ID {
+			observeSoftStopDisarm(run, record.ID, now)
 		}
-		return
+		// Only the request is disarmed: an acknowledgement (matching or
+		// older) stays as the settled-value memory that keeps a repeated
+		// annotation from re-targeting the replacement.
+		run.Status.ControlRequest = nil
 	}
-	if ack := run.Status.ControlRequestAck; ack == nil || ack.ID != record.ID {
-		observeSoftStopDisarm(run, record.ID, now)
+	// The current annotation names the newest request addressed to the dying
+	// incarnation, whether or not the controller projected it: a newer
+	// annotation can supersede a projected record before the projection
+	// lands, and the record path alone would leave that newer value armed
+	// for the replacement. Disarm it after the record so it is the value
+	// the observation remembers — the condition carries one value, and the
+	// annotation is what syncSoftStop hands the replacement. The disarmed
+	// check skips settled and already-remembered values. An oversized value
+	// can never become a record and stays inert, as syncSoftStop treats it.
+	if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" &&
+		len(id) <= maxSoftStopRequestIDLength && !softStopDisarmed(run, id) {
+		observeSoftStopDisarm(run, id, now)
 	}
-	// Only the request is disarmed: an acknowledgement (matching or older)
-	// stays as the settled-value memory that keeps a repeated annotation
-	// from re-targeting the replacement.
-	run.Status.ControlRequest = nil
 }
 
 // observeSoftStopDisarm records the fixed unacknowledged observation that
@@ -3123,11 +3123,27 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 	return lifecycle
 }
 
+// statusPatchFlavor selects how applyStatusPatch fences the status write.
+type statusPatchFlavor int
+
+const (
+	// flavorMerge writes a merge patch unconditionally, beside any
+	// concurrent write.
+	flavorMerge statusPatchFlavor = iota
+	// flavorFencedUID conditions the write on the observed incarnation's
+	// UID.
+	flavorFencedUID
+	// flavorObservedUIDRV conditions the write on the UID and the observed
+	// resource version: any writer that touched the run since the
+	// observation rejects the patch.
+	flavorObservedUIDRV
+)
+
 // patchStatus writes a narrow JSON merge patch through the status subresource.
 // It includes only changed operator-owned fields, preserving harness-owned
 // fields that the patch omits.
 func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
-	return r.applyStatusPatch(ctx, before, after, false)
+	return r.applyStatusPatch(ctx, before, after, flavorMerge)
 }
 
 // patchStatusFenced is the settlement write: it applies the same status diff
@@ -3135,10 +3151,23 @@ func (r *CoderRunReconciler) patchStatus(ctx context.Context, before, after *cou
 // recreated under the same name between the observation and the write is
 // never terminalized by the old incarnation's ending.
 func (r *CoderRunReconciler) patchStatusFenced(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
-	return r.applyStatusPatch(ctx, before, after, true)
+	return r.applyStatusPatch(ctx, before, after, flavorFencedUID)
 }
 
-func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after *courierv1alpha1.CoderRun, fenced bool) error {
+// patchStatusObserved is the relaunch charge write: it applies the same
+// status diff only while the run is still the observed incarnation and its
+// resource version has not moved on. The actions API records the soft-stop
+// annotation under optimistic concurrency, so a write that committed between
+// the reconcile's read and this charge fails the resource-version test and
+// the charge is not committed: the run stays Running with its coordinator
+// lost, and the next reconcile retries the relaunch from a fresh read that
+// sees the annotation and disarms it. An unfenced merge patch would commit
+// beside that write and hand the replacement its predecessor's request.
+func (r *CoderRunReconciler) patchStatusObserved(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
+	return r.applyStatusPatch(ctx, before, after, flavorObservedUIDRV)
+}
+
+func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after *courierv1alpha1.CoderRun, flavor statusPatchFlavor) error {
 	if before == nil || after == nil {
 		return errors.New("coderun controller: status patch requires a run")
 	}
@@ -3367,9 +3396,12 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	}
 	writer := status.NewOperatorWriter(r.statusWriter())
 	var err error
-	if fenced {
+	switch flavor {
+	case flavorFencedUID:
 		err = writer.PatchFenced(ctx, client.ObjectKeyFromObject(after), fields, string(after.UID))
-	} else {
+	case flavorObservedUIDRV:
+		err = writer.PatchObserved(ctx, client.ObjectKeyFromObject(after), fields, string(after.UID), before.ResourceVersion)
+	default:
 		err = writer.Patch(ctx, client.ObjectKeyFromObject(after), fields)
 	}
 	if err != nil {
