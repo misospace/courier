@@ -186,14 +186,16 @@ type reviewerDecision struct {
 // authorship never certifies it as addressed. The deployment's own
 // operational notices are the one exception, and only comments are (#1149):
 // a comment the forge attributes to the deployment's own publisher login,
-// carries Courier's first-line notice marker, and reports no edit after
-// publication is Courier's own write, not participant feedback, so it never
-// fences a head approval. All three facts are required: the notice marker
-// text is forgeable, an edited body cannot be vouched for, and an identity
-// the deployment could not establish admits no notice at all. An ordinary
-// comment from the publisher's own account carries no marker and stays in the
-// feedback fence. A review is never excepted, because a review carries
-// decision semantics. One comment-only state is classified apart (#1118):
+// carries Courier's first-line notice marker, reports a publication time, and
+// reports no edit after it is Courier's own write, not participant feedback,
+// so it never fences a head approval. All four facts are required: the notice
+// marker text is forgeable, a comment the forge does not time has an edit
+// history nothing can verify, an edited body cannot be vouched for, and an
+// identity the deployment could not establish admits no notice at all. An
+// ordinary comment from the publisher's own account carries no marker and
+// stays in the feedback fence. A review is never excepted, because a review
+// carries decision semantics. One comment-only state is classified apart
+// (#1118):
 // reviewer questions that the pull request's forge-reported author followed
 // with comments, without a push, are answered-questions, routing the
 // settlement to its bounded reviewer follow-up instead of a direct park. The
@@ -441,7 +443,8 @@ func humanReviewAssociation(association string) bool {
 // human — fails closed rather than being certified as addressed. The
 // deployment's own verified operational notice is the one exception, and only
 // for comments (#1149): the forge must attribute it to the publisher login,
-// the body must carry the Courier notice marker, and no edit may follow.
+// the body must carry the Courier notice marker, the forge must report its
+// publication time, and no edit may follow.
 func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, newestApproval string, notices PRFeedbackNotices) (newer, timeMissing bool) {
 	noted := func(at string) {
 		at = strings.TrimSpace(at)
@@ -479,12 +482,13 @@ func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []fo
 // courierOperationalNotice reports whether a comment is a verified Courier
 // operational notice: the forge attributes it to the deployment's own
 // publisher login, its body carries Courier's first-line notice marker, and
-// the forge reports no edit after publication. All three hold, or the comment
-// stays participant feedback — the notice marker text is forgeable and proves
-// nothing on its own, an edited body cannot be vouched for, and a publisher
-// identity the deployment could not establish vouches for nothing. An ordinary
-// comment from the publisher's own account carries no marker and stays in the
-// feedback fence.
+// the forge reports a publication time for it with no edit after. All hold, or
+// the comment stays participant feedback — the notice marker text is forgeable
+// and proves nothing on its own, a comment the forge does not time has an edit
+// history nothing can verify, an edited body cannot be vouched for, and a
+// publisher identity the deployment could not establish vouches for nothing.
+// An ordinary comment from the publisher's own account carries no marker and
+// stays in the feedback fence.
 func courierOperationalNotice(comment forge.Comment, notices PRFeedbackNotices) bool {
 	publisher := strings.TrimSpace(notices.Publisher)
 	if publisher == "" {
@@ -497,12 +501,12 @@ func courierOperationalNotice(comment forge.Comment, notices PRFeedbackNotices) 
 		return false
 	}
 	published := strings.TrimSpace(comment.CreatedAt)
+	if published == "" {
+		return false
+	}
 	updated := strings.TrimSpace(comment.UpdatedAt)
 	if updated == "" {
 		return true
-	}
-	if published == "" {
-		return false
 	}
 	return updated <= published
 }

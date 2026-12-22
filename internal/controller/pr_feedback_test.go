@@ -834,11 +834,12 @@ func TestClassifyPRFeedbackAnsweredQuestions(t *testing.T) {
 }
 
 // The deployment's own operational notice is not participant feedback (#1149):
-// a comment the forge attributes to the deployment's own publisher login and
-// reports unedited is the operator's own write, so it never fences the head
-// approval it follows. Every other comment stays feedback and fails closed —
-// another account, a copied marker, an edited body, a publisher identity the
-// deployment could not establish — and a review is never excepted.
+// a comment the forge attributes to the deployment's own publisher login, that
+// carries the notice marker, and that the forge reports timed and unedited is
+// the operator's own write, so it never fences the head approval it follows.
+// Every other comment stays feedback and fails closed — another account, a
+// copied marker, a body the forge does not time or reports edited, a publisher
+// identity the deployment could not establish — and a review is never excepted.
 func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 	const (
 		repo      = "acme/widgets"
@@ -900,12 +901,12 @@ func TestClassifyPRFeedbackCourierOperationalNotices(t *testing.T) {
 			wantEvidenceIn: "1 approval(s)",
 		},
 		{
-			name:           "a Courier comment the forge does not time is still the deployment's own",
+			name:           "a Courier comment the forge does not time stays feedback",
 			reviews:        []forge.Review{approval},
 			issueComments:  []forge.Comment{{Author: publisher, Body: noticeBody}},
 			notices:        PRFeedbackNotices{Publisher: publisher},
-			want:           PRFeedbackResolved,
-			wantEvidenceIn: "1 approval(s)",
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback time unreported",
 		},
 		{
 			name:           "an edited notice stays feedback",

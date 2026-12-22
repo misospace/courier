@@ -1432,11 +1432,11 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsPastVerifiedCourierNotice(t
 	approval := forge.Review{Author: "octocat", State: "APPROVED", SubmittedAt: approveAt, Commit: "abc", AuthorAssociation: "MEMBER"}
 	notice := forge.Comment{Author: publisher, Body: forge.CourierNoticeMarkerPrefix + "0123456789abcdef -->\n\nthe run needs a decision", CreatedAt: noticeAt}
 	tests := []struct {
-		name         string
+		name          string
 		retryComments []forge.Comment
-		wantPhase    courierv1alpha1.Phase
-		wantResult   source.Result
-		wantState    source.State
+		wantPhase     courierv1alpha1.Phase
+		wantResult    source.Result
+		wantState     source.State
 		wantRepublish bool
 	}{
 		{
