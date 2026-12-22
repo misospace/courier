@@ -129,7 +129,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # availability probe resolves ssh remotes through the ssh binary git
 # invokes), and opencode in one image.
 # Debian (not alpine) because the opencode npm package ships glibc binaries.
-FROM node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS coordinator
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS coordinator
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.source="https://github.com/misospace/courier"
 COPY LICENSE NOTICE /usr/share/doc/courier/
