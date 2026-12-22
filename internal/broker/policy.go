@@ -104,6 +104,7 @@ type Observer interface {
 	CreatePullRequest(context.Context, CreatePullRequest) (int, error)
 	UpdatePullRequest(context.Context, int, UpdatePullRequest) error
 	CommentPullRequest(context.Context, int, string) error
+	ListComments(context.Context, int) ([]forge.Comment, error)
 }
 
 // Pusher deliberately exposes only normal non-force publication to one explicit ref.
@@ -828,6 +829,42 @@ func (e *PolicyEngine) CommentPullRequest(ctx context.Context, body string) erro
 		return errors.New("post-comment pull request identity check failed")
 	}
 	return nil
+}
+
+// ListPullRequestComments reads the complete comment listing on the pinned
+// fix-pr pull request: the trusted control path's marker-dedup read, so a
+// follow-up summary can reconcile against existing comments before posting and
+// after an ambiguous failure instead of posting blind. The gate mirrors
+// CommentPullRequest exactly — fix-pr only, fresh observation under the lock,
+// and the pinned PR identity and exact live head confirmed before the read —
+// so a listing never answers for a pull request whose identity moved
+// underneath it. Provider failures classify the same way: transient stays
+// retryable, definite stays a denial.
+func (e *PolicyEngine) ListPullRequestComments(ctx context.Context) ([]forge.Comment, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.policy
+	if p.Mode != ModeFixPR {
+		return nil, errors.New("publication denied: pull request comment listing requires fix-pr policy")
+	}
+	base, work, pr, err := e.observe(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = e.checkBase(base); err != nil {
+		return nil, err
+	}
+	if err = e.checkDestination(work); err != nil {
+		return nil, err
+	}
+	if err = e.checkPR(pr, work.OID, e.confirmed); err != nil {
+		return nil, err
+	}
+	comments, err := e.observer.ListComments(ctx, p.PRNumber)
+	if err != nil {
+		return nil, &providerFailure{message: "list comments on pinned pull request failed", cause: err}
+	}
+	return comments, nil
 }
 
 func matchesPR(p Policy, pr PullRequestState, oid string) bool {

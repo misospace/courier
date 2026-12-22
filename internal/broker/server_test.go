@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/misospace/courier/internal/forge"
 )
 
 type testAuthenticator struct {
@@ -58,7 +60,8 @@ func (serverObserver) CreatePullRequest(context.Context, CreatePullRequest) (int
 	return 0, nil
 }
 func (serverObserver) UpdatePullRequest(context.Context, int, UpdatePullRequest) error { return nil }
-func (serverObserver) CommentPullRequest(context.Context, int, string) error            { return nil }
+func (serverObserver) CommentPullRequest(context.Context, int, string) error           { return nil }
+func (serverObserver) ListComments(context.Context, int) ([]forge.Comment, error)      { return nil, nil }
 
 type serverPusher struct{}
 type serverImporter struct {
@@ -267,6 +270,59 @@ func TestServerCommentRouteRefusals(t *testing.T) {
 	})
 }
 
+// TestServerListCommentsRoute pins the trusted control path's comment-listing
+// route end to end: the route exists only under a fix-pr policy, refuses an
+// unauthenticated control request, and answers the pinned pull request's
+// complete listing as a JSON array.
+func TestServerListCommentsRoute(t *testing.T) {
+	t.Run("non-fix-pr policy does not serve the route", func(t *testing.T) {
+		s, _ := serverForTest(t)
+		req := httptest.NewRequest("GET", PathListComments, nil)
+		req.Header.Set("Authorization", "Bearer valid-token")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("status = %d body %q, want the route to be absent", w.Code, w.Body.String())
+		}
+	})
+	t.Run("unauthenticated request is refused", func(t *testing.T) {
+		s, _ := fixPRServerForTest(t)
+		req := httptest.NewRequest("GET", PathListComments, nil)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d body %q, want unauthorized", w.Code, w.Body.String())
+		}
+	})
+	t.Run("authenticated control request answers the pinned listing", func(t *testing.T) {
+		cert, key := testTLSFiles(t)
+		world := goodObserver(ModeFixPR)
+		world.listComments = []forge.Comment{{ID: "1", Body: "marker"}, {ID: "2", Body: "summary"}}
+		engine, err := NewPolicyEngine(goodPolicy(ModeFixPR), world, &fakePusher{ancestor: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewServer(ServerConfig{Policy: engine, Authenticator: &testAuthenticator{runUID: "uid-1"}, TLSCertFile: cert, TLSKeyFile: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("GET", PathListComments, nil)
+		req.Header.Set("Authorization", "Bearer valid-token")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d body %q, want 200", w.Code, w.Body.String())
+		}
+		var comments []forge.Comment
+		if err := json.Unmarshal(w.Body.Bytes(), &comments); err != nil {
+			t.Fatalf("decode answer %q: %v", w.Body.String(), err)
+		}
+		if len(comments) != 2 || comments[0].ID != "1" || comments[1].Body != "summary" {
+			t.Fatalf("answer = %#v, want the pinned listing", comments)
+		}
+	})
+}
+
 // TestServerIdentityFailureSplit pins the availability split in the
 // model-facing API: an identity backend that failed to answer is transient
 // (503), so the caller retries, while a definite refusal stays 401.
@@ -451,6 +507,9 @@ func (failingServerObserver) UpdatePullRequest(context.Context, int, UpdatePullR
 func (failingServerObserver) CommentPullRequest(context.Context, int, string) error {
 	return nil
 }
+func (f failingServerObserver) ListComments(context.Context, int) ([]forge.Comment, error) {
+	return nil, f.err
+}
 
 // TestServerPublicationAnswersRetryableForTransientFailure pins the route
 // boundary of the publication classification: a transient provider failure
@@ -557,6 +616,9 @@ func (o *lateFailingImportObserver) UpdatePullRequest(context.Context, int, Upda
 }
 func (o *lateFailingImportObserver) CommentPullRequest(context.Context, int, string) error {
 	return nil
+}
+func (o *lateFailingImportObserver) ListComments(context.Context, int) ([]forge.Comment, error) {
+	return nil, nil
 }
 
 func importServerForTest(t *testing.T, observer Observer) (*Server, *serverImporter) {

@@ -25,6 +25,11 @@ type fakeObserver struct {
 	commentedNumber int
 	commentedBody   string
 	comments        int
+
+	// listComments is the forge's current comment listing; listCommentsErr
+	// injects a listing failure into ListComments.
+	listComments    []forge.Comment
+	listCommentsErr error
 }
 
 func (f *fakeObserver) Repository(_ context.Context, repo, ref string) (RepositoryState, error) {
@@ -57,6 +62,12 @@ func (f *fakeObserver) CommentPullRequest(_ context.Context, number int, body st
 	f.comments++
 	f.commentedNumber, f.commentedBody = number, body
 	return f.commentErr
+}
+func (f *fakeObserver) ListComments(_ context.Context, _ int) ([]forge.Comment, error) {
+	if f.listCommentsErr != nil {
+		return nil, f.listCommentsErr
+	}
+	return append([]forge.Comment(nil), f.listComments...), nil
 }
 
 type fakePusher struct {
@@ -927,6 +938,75 @@ func TestCommentFixPRClassifiesProviderFailure(t *testing.T) {
 			err := e.CommentPullRequest(context.Background(), "body")
 			if err == nil {
 				t.Fatal("comment succeeded despite the injected forge failure")
+			}
+			if got := forge.IsTransientAvailability(err); got != tc.transient {
+				t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, tc.transient, err)
+			}
+		})
+	}
+}
+
+// TestListPullRequestCommentsRequiresFixPR pins the mode gate: the comment
+// listing is the fix-pr trusted control path's marker-dedup read, so a
+// non-fix-pr policy is refused before any observer read.
+func TestListPullRequestCommentsRequiresFixPR(t *testing.T) {
+	for _, tc := range []struct {
+		mode   Mode
+		policy Policy
+	}{
+		{ModeResolveIssue, goodPolicy(ModeResolveIssue)},
+		{ModeContribute, contributePolicy()},
+	} {
+		e, err := NewPolicyEngine(tc.policy, goodObserver(tc.mode), &fakePusher{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.ListPullRequestComments(context.Background()); err == nil {
+			t.Fatalf("%s policy read the comment listing", tc.mode)
+		}
+	}
+}
+
+// TestListPullRequestCommentsReturnsPinnedListing pins the happy path: a
+// fix-pr policy at the pinned head reads the complete listing on the pinned
+// pull request through the observer.
+func TestListPullRequestCommentsReturnsPinnedListing(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	o.listComments = []forge.Comment{{ID: "1", Body: "marker"}, {ID: "2", Body: "summary"}}
+	e := engine(t, goodPolicy(ModeFixPR), o, &fakePusher{})
+	comments, err := e.ListPullRequestComments(context.Background())
+	if err != nil {
+		t.Fatalf("allowed listing rejected: %v", err)
+	}
+	if len(comments) != 2 || comments[0].ID != "1" || comments[1].ID != "2" {
+		t.Fatalf("listing = %#v, want the pinned listing", comments)
+	}
+}
+
+// TestListPullRequestCommentsWrapsProviderFailure pins the classification
+// boundary: an observer listing failure is wrapped in providerFailure, and
+// the classification survives — transient stays retryable, definite stays a
+// denial.
+func TestListPullRequestCommentsWrapsProviderFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		transient bool
+	}{
+		{"transient", transientForgeError{}, true},
+		{"definite", errors.New("provider refused the listing"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := goodObserver(ModeFixPR)
+			o.listCommentsErr = tc.err
+			e := engine(t, goodPolicy(ModeFixPR), o, &fakePusher{})
+			_, err := e.ListPullRequestComments(context.Background())
+			if err == nil {
+				t.Fatal("listing succeeded despite the injected observer failure")
+			}
+			var failure *providerFailure
+			if !errors.As(err, &failure) {
+				t.Fatalf("error = %v (%T), want a providerFailure wrap", err, err)
 			}
 			if got := forge.IsTransientAvailability(err); got != tc.transient {
 				t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, tc.transient, err)

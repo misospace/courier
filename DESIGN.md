@@ -257,7 +257,10 @@ posts nothing and continues with the commit and the push. A post whose
 response is lost is the same case: the coordinator reads the comments again
 before it retries, and posts again only when no comment carries the marker. A
 listing it could not read completely is not proof that the summary is missing,
-so a round never posts on that reading alone.
+so a round never posts on that reading alone. A marker match counts only when
+the comment's author is the run's own publishing identity; a match with
+unverified provenance is inconclusive and withholds rather than claiming a
+receipt.
 
 The summary is a coordinator instruction, not an executor notice. The
 executor's own outcome notices (coverage, escalation) are published by the
@@ -276,7 +279,12 @@ publication: the broker's policy engine confirms the pinned pull request
 identity and exact live head before the forge write and re-verifies after
 it. The model-facing forge surface stays read-only; the summary travels the
 trusted control route, never a model-callable write. A publisher without
-the comment seam posts no summary — the seam is additive.
+the comment seam posts no summary — the seam is additive. The native path
+also suppresses the summary when a declared changes outcome has no
+integrated work behind it, so a no-change attempt posts none; and its
+marker reconciliation reads the comment listing through a trusted route
+that only ever carries the authenticated publisher's own comments, so a
+marker match with unverified provenance never suppresses the post.
 
 ### Terminal states
 

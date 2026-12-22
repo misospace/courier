@@ -1146,6 +1146,9 @@ func (c *Coordinator) postFixPRSummary(ctx context.Context, inv executor.Invocat
 // through the publisher's comment seam before the publication — trusted
 // control, never the model-facing read-only forge surface — and a summary
 // that cannot post ends the run classified rather than pushing without it.
+// A publisher that can report publishable work suppresses the summary when a
+// declared changes outcome has no work behind it, so a no-change attempt posts
+// no summary claiming it prepared changes.
 // For a run whose goal opens its pull request (#844), the
 // published head then reaches the broker's pull-request creation route
 // through the engine's OpenPullRequest seam, with the model-declared title
@@ -1170,21 +1173,44 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 			}
 		}
 		if inv.Mode == courierv1alpha1.ModeFixPR {
-			// The fix-pr follow-up summary posts before the publication: the
-			// order is the contract, so a summary that could not post ends the
-			// run classified rather than pushing a head whose round summary is
-			// missing. The comment travels the publisher's trusted broker route,
-			// never the model-facing read-only forge surface.
-			if err := c.postFixPRSummary(ctx, inv); err != nil {
-				var blocked *PublicationBlockedError
-				if errors.As(err, &blocked) {
-					return executor.HarnessResult{
-						Kind:    courierv1alpha1.NativeResultBlockedExternal,
-						Outcome: executor.OutcomeBlockedExternal,
-						Reason:  blocked.Error(),
+			// The summary posts only behind integrated work: a declared changes
+			// outcome with no work posts none, because the publication below
+			// refuses it as nothing-to-publish and the summary must not claim
+			// prepared changes. The check is an optional seam; a publisher
+			// without it keeps the prior behavior and posts the summary.
+			postSummary := true
+			if checker, ok := c.publisher.(PublishableWorkChecker); ok {
+				hasWork, err := checker.HasPublishableWork(ctx)
+				if err != nil {
+					var blocked *PublicationBlockedError
+					if errors.As(err, &blocked) {
+						return executor.HarnessResult{
+							Kind:    courierv1alpha1.NativeResultBlockedExternal,
+							Outcome: executor.OutcomeBlockedExternal,
+							Reason:  blocked.Error(),
+						}
 					}
+					return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: fix-pr publishable work check failed: %w", err)}
 				}
-				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: fix-pr summary comment failed: %w", err)}
+				postSummary = hasWork
+			}
+			if postSummary {
+				// The summary posts before the publication: the order is the
+				// contract, so a summary that could not post ends the run
+				// classified rather than pushing a head whose round summary is
+				// missing. The comment travels the publisher's trusted broker
+				// route, never the model-facing read-only forge surface.
+				if err := c.postFixPRSummary(ctx, inv); err != nil {
+					var blocked *PublicationBlockedError
+					if errors.As(err, &blocked) {
+						return executor.HarnessResult{
+							Kind:    courierv1alpha1.NativeResultBlockedExternal,
+							Outcome: executor.OutcomeBlockedExternal,
+							Reason:  blocked.Error(),
+						}
+					}
+					return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: fix-pr summary comment failed: %w", err)}
+				}
 			}
 		}
 		publication, err := c.publisher.Publish(ctx)
