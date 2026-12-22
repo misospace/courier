@@ -324,7 +324,13 @@ check state hand off — **HandedOff** for a resolve-issue run, **Failed** for a
 fix-pr run — with the park recording why, as `exhausted` or `unsupported`.
 AI-review checks and comments, human reviews, `CHANGES_REQUESTED`, merge state,
 and pending non-mechanical checks never wake a coordinator and never extend the
-window.
+window. The loop's waits evaluate the bounded reviewer follow-up's bound as
+well: a run that holds a posted follow-up evaluates that bound on every park
+poll, and a bound that passes parks the run for an operator instead of letting
+the park window expire first (#1158). The park's source-side liability is
+settled before that ending. The same conversion settles it when the loop
+abandons a parked run (#553) and when a merged observation terminalizes the run
+(#555).
 
 The optional source-side counterpart is the `CIParkLifecycle` capability: a
 fenced, idempotent park notice, repair-opportunity reservation, and outcome
