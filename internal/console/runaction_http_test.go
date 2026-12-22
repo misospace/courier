@@ -854,3 +854,21 @@ func TestRunDetailNoControlRecord(t *testing.T) {
 		t.Fatalf("detail should state the absence of a control record:\n%s", body)
 	}
 }
+
+// TestRunDetailShowsAwaitingProjection pins the pending state the reload after
+// an uncertain action result must not misread: the annotation is recorded but
+// the controller has not projected it, so the detail says "recorded, awaiting
+// projection" — never "none recorded", which would prompt an unnecessary
+// second request.
+func TestRunDetailShowsAwaitingProjection(t *testing.T) {
+	f, _ := newActionFixtureWithPayload(t, "Running", "team-a", map[string]any{
+		"control": map[string]any{"acknowledged": false, "awaitingProjection": true},
+	})
+	_, body := f.get(t, "/runs/r1")
+	if !strings.Contains(body, "Soft-stop control: recorded, awaiting projection") {
+		t.Fatalf("detail missing the pending control state:\n%s", body)
+	}
+	if strings.Contains(body, "none recorded") {
+		t.Fatalf("pending control rendered as absent:\n%s", body)
+	}
+}

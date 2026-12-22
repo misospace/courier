@@ -520,16 +520,23 @@ type SourceAttemptHealth struct {
 // ControlView projects the live soft-stop control request and its
 // acknowledgement — the read-only follow-up surface for the operator console's
 // guarded soft-stop: after an uncertain action result the operator reloads the
-// run and the record, or its absence, is visible here. A nil block means no
-// live control request (never stamped, withdrawn, or disarmed by a relaunch);
-// a present block always names a requested request. The request ID is a receipt
-// and is never projected, in any form.
+// run and the request's state is visible here. A nil block means no request is
+// recorded — no armed annotation — never "not reported": the read answered. A
+// present block names a recorded request: either the controller projected it
+// (RequestedAt carries its stamp, Acknowledged its acknowledgement) or the
+// annotation carries it and the controller has not projected it yet
+// (AwaitingProjection). The request ID is a receipt and is never projected, in
+// any form.
 type ControlView struct {
 	// Acknowledged is true when the harness acknowledged this exact request.
 	Acknowledged bool `json:"acknowledged"`
 	// RequestedAt is when the controller stamped the request. Nil is absence,
 	// never a zero.
 	RequestedAt *metav1.Time `json:"requestedAt,omitempty"`
+	// AwaitingProjection is true when the soft-stop annotation carries a
+	// request the controller has not projected yet: the request is recorded,
+	// not absent. The flag carries no request identity.
+	AwaitingProjection bool `json:"awaitingProjection"`
 }
 
 // AdmissionHealth projects admission evidence and the phase/reservation

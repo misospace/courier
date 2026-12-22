@@ -448,13 +448,22 @@ func TestProjectRunReapCapacityOwnership(t *testing.T) {
 // TestProjectRunDetailControlView pins the control projection the console's
 // run detail reads as its read-only soft-stop follow-up: a nil record projects
 // as no block even with a retained acknowledgement, a matching acknowledgement
-// projects as acknowledged, a mismatched one does not, and a record the
-// annotation has superseded does not project at all.
+// projects as acknowledged, a mismatched one does not, an armed annotation the
+// controller has not projected yet flags the pending state, and a record the
+// annotation has superseded never projects as the current request's.
 func TestProjectRunDetailControlView(t *testing.T) {
 	run := runFixture("run", "adhoc", "local", courierv1alpha1.PhaseRunning, testNow.Add(-time.Hour))
 
 	if detail := ProjectRunDetail(&run, testOptions()); detail.Control != nil {
 		t.Fatalf("no record must project as no block: %+v", detail.Control)
+	}
+
+	// The annotation is armed but the controller has not projected it yet:
+	// recorded, not absent — the reload after an uncertain action result
+	// must not read as "none recorded".
+	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "ctrl-1"}
+	if detail := ProjectRunDetail(&run, testOptions()); detail.Control == nil || !detail.Control.AwaitingProjection {
+		t.Fatalf("armed annotation must project as awaiting projection: %+v", detail.Control)
 	}
 
 	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{
@@ -463,10 +472,9 @@ func TestProjectRunDetailControlView(t *testing.T) {
 		TargetPodUID: "pod-uid-1",
 		RequestedAt:  metav1.NewTime(testNow),
 	}
-	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "ctrl-1"}
 	detail := ProjectRunDetail(&run, testOptions())
-	if detail.Control == nil {
-		t.Fatal("stamped request must project")
+	if detail.Control == nil || detail.Control.AwaitingProjection {
+		t.Fatalf("projected request must not stay pending: %+v", detail.Control)
 	}
 	if detail.Control.Acknowledged {
 		t.Error("request without an acknowledgement must project unacknowledged")
@@ -487,21 +495,24 @@ func TestProjectRunDetailControlView(t *testing.T) {
 	// A superseding annotation the controller has not projected yet belongs
 	// to the predecessor: the record — and its acknowledgement — must not
 	// project as the current request's on the reload the console's uncertain
-	// outcomes recommend.
+	// outcomes recommend. The live annotation flags the pending state.
 	run.Annotations[courierv1alpha1.SoftStopAnnotation] = "ctrl-2"
-	if d := ProjectRunDetail(&run, testOptions()); d.Control != nil {
-		t.Fatalf("superseded predecessor record must project as no block: %+v", d.Control)
+	if d := ProjectRunDetail(&run, testOptions()); d.Control == nil || !d.Control.AwaitingProjection || d.Control.Acknowledged {
+		t.Fatalf("superseded predecessor record must project as pending, never acknowledged: %+v", d.Control)
 	}
 	run.Annotations[courierv1alpha1.SoftStopAnnotation] = "ctrl-1"
 
-	// An acknowledgement without a live record is settled-value memory: it
-	// projects as no block, mirroring the action API's response projection.
+	// An acknowledgement without a live record and without an armed
+	// annotation is settled-value memory: it projects as no block, mirroring
+	// the action API's response projection.
 	run.Status.ControlRequest = nil
+	delete(run.Annotations, courierv1alpha1.SoftStopAnnotation)
 	if d := ProjectRunDetail(&run, testOptions()); d.Control != nil {
 		t.Fatalf("ack without a record must project as no block: %+v", d.Control)
 	}
 
-	// The wire shape is closed: the two bounded fields only.
+	// The wire shape is closed: the three bounded fields only, none of them
+	// carrying request identity.
 	at := metav1.NewTime(testNow)
 	raw, err := json.Marshal(ControlView{Acknowledged: true, RequestedAt: &at})
 	if err != nil {
@@ -511,7 +522,7 @@ func TestProjectRunDetailControlView(t *testing.T) {
 	if err := json.Unmarshal(raw, &keys); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(keys) != 2 || keys["acknowledged"] != true {
+	if len(keys) != 3 || keys["acknowledged"] != true || keys["awaitingProjection"] != false {
 		t.Errorf("projected view carries unexpected fields:\n%s", raw)
 	}
 }

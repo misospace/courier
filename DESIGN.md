@@ -3666,8 +3666,9 @@ API's categorical refusal — and the read model's control projection lets the r
 detail report the live soft-stop record, requested, acknowledged, or none, so an
 uncertain result can be checked by reloading the run. A record is reported only
 while the soft-stop annotation still carries its id, so a superseding annotation
-the controller has not projected yet reports none, never the predecessor's
-acknowledgement as the current one. An action response reports
+the controller has not projected yet reports the pending state — recorded,
+awaiting projection — never the predecessor's acknowledgement as the current
+one, and an armed annotation never reads as an absent request. An action response reports
 a projected record only when it belongs to that request: a superseding call
 answered before the controller projects the new record reports no record, never
 the predecessor's. The console never

@@ -934,15 +934,15 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 		}
 	}
 
-	// The control projection mirrors the action API's response projection: a
-	// nil record projects as no block even when an acknowledgement is retained
-	// as settled-value memory, so the two surfaces never disagree about what
-	// is live. The record projects only while the soft-stop annotation still
-	// carries its id: a superseding annotation the controller has not
-	// projected yet belongs to the predecessor, and projecting it would put
-	// the previous request's state — its acknowledgement included — on the
-	// reload the console's uncertain outcomes recommend, where the operator
-	// reads it as the current request's.
+	// The control projection mirrors the action API's response projection:
+	// the surfaces never disagree about what is live, and the request ID —
+	// a receipt — is never projected. The record projects only while the
+	// soft-stop annotation still carries its id, so a superseding annotation
+	// the controller has not projected yet never shows the predecessor's
+	// state — its acknowledgement included — on the reload the console's
+	// uncertain outcomes recommend. An armed annotation without a matching
+	// record flags the pending state instead of reading as absent, so that
+	// reload cannot prompt an unnecessary second request.
 	if rec := run.Status.ControlRequest; rec != nil &&
 		run.Annotations[courierv1alpha1.SoftStopAnnotation] == rec.ID {
 		control := &ControlView{
@@ -952,6 +952,8 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 			control.RequestedAt = rec.RequestedAt.DeepCopy()
 		}
 		detail.Control = control
+	} else if run.Annotations[courierv1alpha1.SoftStopAnnotation] != "" {
+		detail.Control = &ControlView{AwaitingProjection: true}
 	}
 
 	detail.LifecycleReport = LifecycleReportHealth{

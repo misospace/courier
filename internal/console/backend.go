@@ -371,11 +371,14 @@ type RunDetailResult struct {
 		RepairBudgetMaxAttempts *int64 `json:"repairBudgetMaxAttempts"`
 		ReportSettlement        string `json:"reportSettlement"`
 	} `json:"sourceAttempt"`
-	// Control is the read API's live soft-stop control request projection:
-	// nil means no live request, never "not reported" — the read answered.
+	// Control is the read API's soft-stop control projection: nil means no
+	// request is recorded (no armed annotation), never "not reported" — the
+	// read answered. A present block names a recorded request: projected
+	// (requestedAt/acknowledged) or awaiting projection.
 	Control *struct {
-		Acknowledged bool   `json:"acknowledged"`
-		RequestedAt  string `json:"requestedAt"`
+		Acknowledged       bool   `json:"acknowledged"`
+		RequestedAt        string `json:"requestedAt"`
+		AwaitingProjection bool   `json:"awaitingProjection"`
 	} `json:"control,omitempty"`
 	Coordinator *struct {
 		Category   string `json:"category"`
