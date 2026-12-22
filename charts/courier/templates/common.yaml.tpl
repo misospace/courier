@@ -802,6 +802,12 @@ the pair guard below rather than an opaque template error. */}}
 {{- $effectiveContributeStatusTokenFilePath := "" }}
 {{- $effectiveContributeStatusToken := not (empty $consoleContributeStatusValues.tokenSecret) }}
 {{- $hasConsoleReadAPITokenFile := false }}
+{{- $consoleActionsValues := $operatorConsole.actions | default (dict) }}
+{{- $effectiveActionsURL := $consoleActionsValues.url }}
+{{- $hasConsoleActionsURL := false }}
+{{- $hasConsoleActionsTokenFile := false }}
+{{- $effectiveActionsTokenFilePath := "" }}
+{{- $effectiveActionsToken := not (empty $consoleActionsValues.tokenSecret) }}
 {{- $effectiveReadAPITokenFilePath := "" }}
 {{- $hasConsoleBind := false }}
 {{- $hasConsoleCookieSecure := false }}
@@ -836,7 +842,7 @@ guards below rather than an opaque template error. */}}
   the flags counting. A scan courier-console would exit on fails the render
   rather than booting a console that exits. */}}
 {{- $consoleArgScan := dict }}
-{{- $_ := include "courier.scanConsoleArgs" (dict "args" $consoleArgs "watch" (list "auth-mode" "trusted-header" "trusted-proxy" "session-key-file" "operator-tokens-file" "backend-url" "forge-base-url" "readapi-token-file" "bind" "cookie-secure" "contribute-status-url" "contribute-status-token-file" "contribute-url" "contribute-token-file" "oidc-issuer" "oidc-client-id" "oidc-client-secret-file" "oidc-callback-url" "oidc-allowed-subjects" "oidc-group-claim" "oidc-allowed-groups" "oidc-scopes") "out" $consoleArgScan) }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" $consoleArgs "watch" (list "auth-mode" "trusted-header" "trusted-proxy" "session-key-file" "operator-tokens-file" "backend-url" "forge-base-url" "readapi-token-file" "bind" "cookie-secure" "contribute-status-url" "contribute-status-token-file" "contribute-url" "contribute-token-file" "actions-url" "actions-token-file" "oidc-issuer" "oidc-client-id" "oidc-client-secret-file" "oidc-callback-url" "oidc-allowed-subjects" "oidc-group-claim" "oidc-allowed-groups" "oidc-scopes") "out" $consoleArgScan) }}
 {{- if get $consoleArgScan "broken" }}
 {{- fail "controllers.console.containers.console.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag courier-console does not define: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
 {{- end }}
@@ -872,6 +878,12 @@ guards below rather than an opaque template error. */}}
 {{- /* a raw token-file flag suppresses the values-derived append, so its
 last-wins parsed value — empty included — is the effective one */}}
 {{- $effectiveContributeToken = not (empty (get $consoleArgScan "contribute-token-file")) }}
+{{- end }}
+{{- if hasKey $consoleArgScan "actions-url" }}{{- $hasConsoleActionsURL = true }}{{- $effectiveActionsURL = get $consoleArgScan "actions-url" }}{{- end }}
+{{- if hasKey $consoleArgScan "actions-token-file" }}
+{{- $hasConsoleActionsTokenFile = true }}
+{{- $effectiveActionsToken = true }}
+{{- $effectiveActionsTokenFilePath = get $consoleArgScan "actions-token-file" }}
 {{- end }}
 {{- $sessionKeyPath := "/etc/courier/console/session-key" }}
 {{- $operatorTokensPath := "/etc/courier/console/tokens" }}
@@ -913,6 +925,20 @@ last-wins parsed value — empty included — is the effective one */}}
 {{- end }}
 {{- if and $consoleContributeValues.tokenSecret (not (hasKey $renderedContributeScan "contribute-token-file")) }}
 {{- fail "operatorConsole.contribute.tokenSecret cannot reach courier-console: the injected --contribute-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
+{{- end }}
+{{- end }}
+{{- $actionsTokenPath := "/etc/courier/console/actions-token" }}
+{{- $pendingActionsArgs := list }}
+{{- if and $consoleActionsValues.url (not $hasConsoleActionsURL) }}{{- $pendingActionsArgs = append $pendingActionsArgs (printf "--actions-url=%s" $consoleActionsValues.url) }}{{- end }}
+{{- if and $consoleActionsValues.tokenSecret (not $hasConsoleActionsTokenFile) }}{{- $pendingActionsArgs = append $pendingActionsArgs (printf "--actions-token-file=%s" $actionsTokenPath) }}{{- end }}
+{{- if $pendingActionsArgs }}
+{{- $renderedActionsScan := dict }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" (concat $consoleArgs $pendingActionsArgs) "watch" (list "actions-url" "actions-token-file") "out" $renderedActionsScan) }}
+{{- if and $consoleActionsValues.url (not (hasKey $renderedActionsScan "actions-url")) }}
+{{- fail "operatorConsole.actions.url cannot reach courier-console: the injected --actions-url rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
+{{- end }}
+{{- if and $consoleActionsValues.tokenSecret (not (hasKey $renderedActionsScan "actions-token-file")) }}
+{{- fail "operatorConsole.actions.tokenSecret cannot reach courier-console: the injected --actions-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
 {{- end }}
 {{- /* Go stops flag parsing at a positional argument or --, and every
@@ -1134,6 +1160,29 @@ instead of crash-looping the console. */}}
 {{- end }}
 {{- if and $consoleContributeValues.url (not $hasConsoleContributeURL) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-url=%s" $consoleContributeValues.url) }}{{- end }}
 {{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-token-file=%s" $contributeTokenPath) }}{{- end }}
+{{- if ne (empty $effectiveActionsURL) (empty $effectiveActionsToken) }}
+{{- fail "operatorConsole.actions.url and operatorConsole.actions.tokenSecret must be set together (a raw --actions-url or --actions-token-file arg counts)" }}
+{{- end }}
+{{- if and $hasConsoleActionsTokenFile (empty $consoleActionsValues.tokenSecret) }}
+{{- fail "operatorConsole.actions.tokenSecret must be set with a raw --actions-token-file arg: the chart mounts the actions token only from that Secret" }}
+{{- end }}
+{{- if and $hasConsoleActionsTokenFile (ne $effectiveActionsTokenFilePath $actionsTokenPath) }}
+{{- fail (printf "operatorConsole.actions: a raw --actions-token-file arg must name the canonical path %s, the only path the chart mounts the actions token Secret at" $actionsTokenPath) }}
+{{- end }}
+{{- if and $consoleActionsValues.tokenSecret (hasKey $consoleActionsValues "tokenSecretKey") (empty $consoleActionsValues.tokenSecretKey) }}
+{{- fail "operatorConsole.actions.tokenSecretKey must name a Secret entry when tokenSecret is set" }}
+{{- end }}
+{{- $effectiveActions := and (not (empty $effectiveActionsURL)) $effectiveActionsToken }}
+{{- if and $effectiveActions (or (eq $effectiveMode "header") (eq $effectiveMode "oidc")) }}
+{{- fail "operatorConsole.actions requires token mode (operatorConsole.auth.mode): header and oidc consoles stay read-only" }}
+{{- end }}
+{{- $operatorAPIScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "operator-api-bind" "operator-api-token-secret") "out" $operatorAPIScan) }}
+{{- if and (not (empty $effectiveActionsURL)) (or (empty (trim (default "" (get $operatorAPIScan "operator-api-bind")))) (empty (trim (default "" (get $operatorAPIScan "operator-api-token-secret"))))) }}
+{{- fail "operatorConsole.actions.url requires the manager to serve the operator actions API (operatorAPI.enabled with operatorAPI.keySecret, or raw --operator-api-bind and --operator-api-token-secret manager args): the semantic retry and soft-stop actions are served only by an operator action API started with a bind and its token Secret" }}
+{{- end }}
+{{- if and $consoleActionsValues.url (not $hasConsoleActionsURL) }}{{- $consoleArgs = append $consoleArgs (printf "--actions-url=%s" $consoleActionsValues.url) }}{{- end }}
+{{- if and $consoleActionsValues.tokenSecret (not $hasConsoleActionsTokenFile) }}{{- $consoleArgs = append $consoleArgs (printf "--actions-token-file=%s" $actionsTokenPath) }}{{- end }}
 {{- /* The effective contribution-status pair mirrors the binary's own startup
 rule: values and raw args both count, and half a pair fails the render
 instead of crash-looping the console. */}}
@@ -1211,6 +1260,7 @@ Secure-cookie setting without reading defaults. */}}
 {{- if eq $effectiveMode "oidc" }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if $operatorConsole.readAPITokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if and $effectiveContribute (eq $effectiveMode "token") $consoleContributeValues.tokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
+{{- if and $effectiveActions (eq $effectiveMode "token") $consoleActionsValues.tokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if $consoleContributeStatusValues.tokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if $needsConsolePersistence }}
 {{- $persistence := deepCopy (.Values.persistence | default dict) }}
@@ -1220,6 +1270,13 @@ Secure-cookie setting without reading defaults. */}}
   "name" $consoleContributeValues.tokenSecret
   "items" (list (dict "key" $consoleContributeValues.tokenSecretKey "path" "contribute-token"))
   "advancedMounts" (dict "console" (dict "console" (list (dict "path" $contributeTokenPath "subPath" "contribute-token" "readOnly" true))))) }}
+{{- end }}
+{{- if and $effectiveActions (eq $effectiveMode "token") $consoleActionsValues.tokenSecret }}
+{{- $_ := set $persistence "console-actions-token" (dict
+  "type" "secret"
+  "name" $consoleActionsValues.tokenSecret
+  "items" (list (dict "key" ($consoleActionsValues.tokenSecretKey | default "token") "path" "actions-token"))
+  "advancedMounts" (dict "console" (dict "console" (list (dict "path" $actionsTokenPath "subPath" "actions-token" "readOnly" true))))) }}
 {{- end }}
 {{- if or (eq $effectiveMode "token") (eq $effectiveMode "oidc") }}
 {{- $_ := set $persistence "console-session-key" (dict

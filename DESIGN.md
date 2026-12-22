@@ -1391,9 +1391,13 @@ A request addressed to a dead incarnation is void, never handed to its
 replacement: graceful handoff is not rescue, and crash/liveness recovery remains
 the fallback. On relaunch the controller clears `status.controlRequest` and
 surfaces `SoftStopObserved`, reason `Unacknowledged`, for a request the named
-incarnation never acknowledged; the condition clears on a fresh annotation or
-acknowledgement, and the operator drops `status.controlRequest` when the run
-reaches a terminal phase. Re-targeting requires a new annotation value.
+incarnation never acknowledged. The same disarm covers an annotation written
+but not yet projected when the incarnation dies: ingress writes the annotation
+before the controller stamps the record, so an annotation left armed in that gap
+is remembered as disarmed too, and the replacement is never handed it. The
+condition clears on a fresh annotation or acknowledgement, and the operator drops
+`status.controlRequest` when the run reaches a terminal phase. Re-targeting
+requires a new annotation value.
 
 **Acknowledgement and idempotency.** The annotation value is the opaque request
 ID. If `status.controlRequest.id` already equals the current annotation value,
@@ -3582,7 +3586,10 @@ source attempt identity are source receipts, so presence, state, timestamps,
 and the bounded refusal reason are all the projection serves: an operator
 reads which settlement a record is in and never gets a receipt handle. A
 state or reason this vocabulary does not know reads as unknown, and a repair
-count the run never recorded stays absent rather than zero. The console still
+count the run never recorded stays absent rather than zero. The detail also
+projects the live soft-stop control record — requested, acknowledged, or none —
+so the guarded control's state is readable without a mutation, and the request
+ID stays a receipt there too. The console still
 probes the read API's `/healthz` path for the page backend note when
 `--backend-url` is configured.
 The console additionally carries a bounded
@@ -3625,10 +3632,66 @@ session key: rotating that key discards an unsettled attempt. The console
 claims "nothing was admitted" only for failures proven to precede sending the
 request (DNS or dial phase); timeouts and server errors stay "may have been
 admitted".
+The console also carries guarded retry and soft-stop controls for one named run
+(#828), a second mutating, credentialed outbound-HTTP surface. It posts to the
+operator's semantic action API (`operatorConsole.actions.url`, a file-mounted
+`--actions-token-file` bearer token that is a credential separate from the read
+API token) over two constant paths composed only from a validated run name:
+`/v1/runs/{name}/retry` and `/v1/runs/{name}/soft-stop`. The console reimplements
+no retry or stop lifecycle: the operator action API stays the sole authority on
+eligibility, idempotency, source fencing, and supersession, and returns the
+controller-owned record. The controls are offered only in token mode, and
+every submit verifies the session CSRF token. Each control is a
+two-step flow: a GET confirmation page re-reads the run and shows its namespace,
+phase, and identity, and only then presents a POST that records the request. The
+namespace reaches the action API only from a fresh server-side read of the run,
+never from the browser, so a crafted form cannot aim at another namespace. Each
+confirmation mints one opaque request id and embeds it in the form; a double
+submit replays it (an idempotent `already-requested`) and a fresh confirmation
+mints a new one, while the action API's own request-id keying is what keeps the
+durable intent. The form also carries an opaque precondition over the run's
+phase, restart count, head, and phase-entry stamp; the submit recomputes it from
+its own fresh read and refuses a target that moved on in the interim —
+including a relaunch that keeps the phase — before any call reaches the action
+API. The checked token also rides on the action request, and the API recomputes
+the same digest from its own authoritative read before writing — over a shared
+dependency-free package, so the two sides never drift — and refuses a target
+that moved on in the gap between the two reads (`409`, `stale-target`);
+idempotent replays answer before that check. The binding is a change detector,
+not an eligibility judgment: the console still never pre-rejects on its local
+phase view, and the API's own guards remain the sole authority. The retry offer
+additionally follows the durable retry record — a run whose posture says it
+already launched its one replacement is not offered a retry, matching the action
+API's categorical refusal — and the read model's control projection lets the run
+detail report the live soft-stop record, requested, acknowledged, or none, so an
+uncertain result can be checked by reloading the run. A record is reported only
+while the soft-stop annotation still carries its id, so a superseding annotation
+never shows the predecessor's acknowledgement as the current one. An annotation
+without a matching record reports the pending state — recorded, awaiting
+projection — never an absent request, unless settled memory names it: an
+acknowledged annotation a relaunch cleared is no live request, and one a
+relaunch voided reports as disarmed, never pending. An action response reports
+a projected record only when it belongs to that request: a superseding call
+answered before the controller projects the new record reports no record, never
+the predecessor's. The console never
+pre-rejects a submitted action on its local
+phase gate — it surfaces whatever the action API answers: `requested`,
+`already-requested`, `superseding`, or `refused` with a bounded reason — and never
+claims the retry requeued a run or the stop happened. A reply the console cannot
+read as one of those (a refused credential, a namespace outside the operator, a
+missing run, a rate limit, an unreachable or failed action API) renders its own
+message, and an action API that does not answer reads as unknown with an
+idempotent-retry note. The actions pair is validated fail-closed at startup (half
+a pair is a construction error), and the chart refuses the pair in header mode and
+when the manager serves no operator action API. The console never edits a run
+object or offers a generic write: a control records a request through the same
+operator-owned annotation ingress the kubectl path uses.
 
 The console decodes each projection into its own view types rather than
 importing `internal/readapi` — production code never imports that package;
-only tests pin the mirrored path and kind constants against it — so the
+only tests pin the mirrored path and kind constants against it, and the action
+client likewise pins its composed paths and result words against
+`internal/operatorapi` only in tests — so the
 no-external-dependencies boundary holds and a projected field reaches a browser
 only through that decode. The read API
 bearer token (`operatorConsole.readAPITokenSecret`, mounted as a file and
@@ -3638,9 +3701,9 @@ that it is not configured rather than sending an unauthenticated projection
 request. The list paths are constant allowlist entries and only the run-list
 query string varies; the run-detail path is composed only after the requested
 name passes DNS-subdomain validation, so no browser-controlled value can
-redirect a request to another path or host. Secrets, including the contribution
-and read API tokens, travel as file paths read from mounted Secrets, never
-environment values.
+redirect a request to another path or host. Secrets, including the contribution,
+actions, and read API tokens, travel as file paths read from mounted Secrets,
+never environment values.
 
 One authorization model: every authenticated identity is an operator, and
 `IsOperator` in `internal/console/auth.go` is the single seam where a
@@ -3733,7 +3796,8 @@ browser-controlled redirect target: the configured callback URL must name
 the console's fixed
 `/auth/oidc/callback` route. The console is read-only in oidc mode — the
 contribution form and the other POST surfaces stay unavailable — and the
-chart fails a render that pairs the contribution credential with oidc mode.
+chart fails a render that pairs the contribution or actions credential
+with oidc mode.
 The chart validates the oidc configuration at render time with the same
 fail-closed rules as the binary's startup, mounts the session key and the
 client secret into the console container only, and follows the effective
@@ -4375,7 +4439,12 @@ authorizes the target namespace against the ownership boundary and refuses a
 namespace outside it; it reads the run through the direct (uncached) API reader
 and refuses an out-of-scope phase authoritatively (retry only for `Failed` or
 `NeedsHuman`, with `BlockedExternal` refused as `automatic-recovery-channel`;
-soft-stop only for `Running`). It reports the controller-owned record as observed,
+soft-stop only for `Running`). It also binds the confirmed target: when a
+request carries a `precondition` — the digest of the run's phase, restart
+count, head, and phase-entry stamp the caller confirmed against — the server
+recomputes it from this authoritative read and refuses a target that moved on
+in the interim (`409`, `stale-target`), after idempotent replays answer first;
+an absent precondition is the legacy wire. It reports the controller-owned record as observed,
 projected on an allowlist that omits the source attempt identity — the same
 redaction as the read model — and never claims the retry requeued or the stop
 completed. Bearer-header-only authentication means no ambient cookie credential,

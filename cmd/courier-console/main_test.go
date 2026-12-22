@@ -396,6 +396,112 @@ func TestParseFlagsContributeStatus(t *testing.T) {
 	}
 }
 
+// TestParseFlagsActions covers the operator actions pair: both flags together
+// configure the guarded run controls, half a pair or an out-of-range timeout
+// is a startup error, and the token is read from the mounted file trimmed.
+func TestParseFlagsActions(t *testing.T) {
+	dir := t.TempDir()
+	sessionKeyFile := filepath.Join(dir, "session-key")
+	tokensFile := filepath.Join(dir, "tokens")
+	if err := os.WriteFile(sessionKeyFile, []byte("key-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokensFile, []byte("token-material\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	actionsTokenFile := filepath.Join(dir, "actions-token")
+	if err := os.WriteFile(actionsTokenFile, []byte("actions-bearer-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"--session-key-file=" + sessionKeyFile, "--operator-tokens-file=" + tokensFile}
+
+	_, cfg, err := parseFlags(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ActionsURL != "" || len(cfg.ActionsToken) != 0 {
+		t.Fatalf("default actions config = %q/%q, want both empty (controls off)", cfg.ActionsURL, cfg.ActionsToken)
+	}
+
+	_, cfg, err = parseFlags(append(base,
+		"--actions-url=http://courier-operator-api:8085",
+		"--actions-token-file="+actionsTokenFile,
+		"--actions-timeout=4s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ActionsURL != "http://courier-operator-api:8085" {
+		t.Fatalf("ActionsURL = %q", cfg.ActionsURL)
+	}
+	if string(cfg.ActionsToken) != "actions-bearer-secret" {
+		t.Fatalf("ActionsToken = %q, want the trimmed token file content", cfg.ActionsToken)
+	}
+	if cfg.ActionsTimeout != 4*time.Second {
+		t.Fatalf("ActionsTimeout = %s, want 4s", cfg.ActionsTimeout)
+	}
+
+	for _, args := range [][]string{
+		{"--actions-url=http://courier-operator-api:8085"},
+		{"--actions-token-file=" + actionsTokenFile},
+	} {
+		if _, _, err := parseFlags(append(base, args...)); err == nil {
+			t.Fatalf("parseFlags %v = nil error, want the pair requirement rejected", args)
+		} else if !strings.Contains(err.Error(), "--actions-url and --actions-token-file") {
+			t.Fatalf("parseFlags %v error = %v, want it to name both flags", args, err)
+		}
+	}
+
+	for _, timeout := range []string{"0s", "0", "30s", "60s"} {
+		if _, _, err := parseFlags(append(base,
+			"--actions-url=http://courier-operator-api:8085",
+			"--actions-token-file="+actionsTokenFile,
+			"--actions-timeout="+timeout)); err == nil || !strings.Contains(err.Error(), "--actions-timeout") {
+			t.Fatalf("parseFlags --actions-timeout=%s error = %v, want a bound error", timeout, err)
+		}
+	}
+
+	// The submit's fresh run read and the action call share the write
+	// deadline, so the action timeout is bounded against both together.
+	for _, tc := range []struct {
+		backend, actions string
+		wantErr          bool
+	}{
+		{"5s", "26s", true},  // 31s >= 30s: the old solo bound accepted this
+		{"5s", "24s", false}, // 29s < 30s
+		{"5s", "25s", true},  // 30s >= 30s, bound is strict
+		{"0", "26s", true},   // zero backend budget counts as the 5s default
+		{"9s", "20s", false}, // 29s < 30s
+	} {
+		_, _, err := parseFlags(append(base,
+			"--actions-url=http://courier-operator-api:8085",
+			"--actions-token-file="+actionsTokenFile,
+			"--backend-timeout="+tc.backend,
+			"--actions-timeout="+tc.actions))
+		if tc.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "--actions-timeout") {
+				t.Fatalf("parseFlags backend=%s actions=%s error = %v, want a combined bound error", tc.backend, tc.actions, err)
+			}
+		} else if err != nil {
+			t.Fatalf("parseFlags backend=%s actions=%s error = %v, want accepted", tc.backend, tc.actions, err)
+		}
+	}
+
+	// The combined bound applies only when actions is configured. A read-only
+	// console with a long backend timeout must still start: the unused default
+	// actions timeout cannot push it past the write deadline.
+	for _, backend := range []string{"20s", "29s"} {
+		if _, _, err := parseFlags(append(base, "--backend-timeout="+backend)); err != nil {
+			t.Fatalf("parseFlags backend=%s without actions = %v, want accepted", backend, err)
+		}
+	}
+
+	if _, _, err := parseFlags(append(base,
+		"--actions-url=http://courier-operator-api:8085",
+		"--actions-token-file="+filepath.Join(dir, "absent"))); err == nil {
+		t.Fatal("parseFlags with a missing actions token file = nil, want an error")
+	}
+}
+
 // TestLoginThrottleNotice pins when the binary warns at startup: a
 // token- or oidc-mode console whose per-client limits still key on the
 // TCP peer.

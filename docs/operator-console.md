@@ -9,8 +9,9 @@ read-only detail page with status and a bounded event timeline. The console
 never talks to the Kubernetes API. It reads the operator read API over a fixed
 allowlist of GET paths: the `/healthz` probe, and the overview, lane, source,
 run-list, and named run-detail projections when `--backend-url` and a read API
-token are both configured. In token mode it can also submit contributions to
-the separate admission API, the only mutating surface.
+token are both configured. In token mode it can also submit contributions to the
+separate admission API, and record a guarded retry or soft-stop through the
+operator actions API. Those are the only mutating surfaces.
 
 ## Authentication modes
 
@@ -216,8 +217,8 @@ implementation does not complete that step by itself.
 
 CSRF groundwork is in place: each session's CSRF token is derived as
 `HMAC(sessionKey, sessionID + ":csrf")`, embedded in rendered forms, and
-verified on state-changing POSTs. Logout enforces it today; future
-mutating controls must too. The first login POST carries no CSRF token yet,
+verified on state-changing POSTs. Logout, the contribution form, and the guarded
+run controls enforce it. The first login POST carries no CSRF token yet,
 because a fresh browser session has none to present. Add login-CSRF
 protection before the console gains state a login can change.
 
@@ -601,6 +602,123 @@ stays open). If you restrict read API ingress with a NetworkPolicy of your own,
 allow the console pod as a source, or the explorer reports that the read API
 could not be reached.
 
+## Guarded run controls: retry and soft-stop (#828)
+
+The run detail page offers two guarded actions: a retry for a terminal `Failed`
+or `NeedsHuman` run, and a soft-stop for a `Running` run. The retry offer also
+follows the run's durable retry record: a run that already launched its one
+replacement (`retry-requeued` in the read model) gets no retry offer and no
+confirmation form, because the action API categorically refuses a second
+replacement. The action API stays the sole authority on every submit. Each
+records a request
+through the operator's semantic action API (see [Operator actions
+API](./operator-actions-api.md)). The console never edits a run object. The
+operator decides whether a request is honored and answers with its own state.
+
+The action API uses a credential separate from the read API token. An action
+token cannot read, and a read token cannot act. The browser never sees the
+action token, the action API URL, or a namespace field.
+
+Each control is guarded:
+
+- Confirm first. A control opens a confirmation page. The page shows the run's
+  current namespace, phase, source, lane, restart count, and pull-request number.
+  It states what the action does and what it never does. Nothing changes until
+  you confirm.
+- Authorized and CSRF-checked. Only a signed-in operator can reach a control.
+  Each request carries the session CSRF token, and the console checks it before
+  any call. The controls work only in token mode: the chart fails the render
+  when the actions pair is set with header or oidc mode, and a manually
+  deployed console in either mode renders the controls off.
+- The target comes from the server. The console reads the run detail again and
+  takes the namespace from that read. It never takes a namespace from the form,
+  so a crafted request cannot aim at another namespace.
+- The confirmation binds the target it reviewed. The form carries an opaque
+  token over the run's phase, restart count, head, and phase-entry stamp; the
+  submit recomputes it from a fresh read and refuses the request before any
+  call when the run moved on in the interim — including a relaunch that keeps
+  the phase. The token also rides to the action API, which recomputes the same
+  digest from its own authoritative read and refuses with `stale-target` when
+  the run moved on in the gap between the two reads. Reload the run and confirm
+  again to act on the new state.
+- One request is one request. Each confirmation carries one request id. A double
+  submit sends the same id, and the operator records the request once. A new
+  confirmation makes a new request.
+
+After you confirm, the page shows the operator's authoritative answer, not a
+guess:
+
+- `requested`: the operator recorded the request.
+- `already-requested`: the same request was already recorded.
+- `superseding`: the request replaces one that had not settled.
+- `refused`: the operator refused it and gives a reason, for example a run that
+  already launched its one replacement, or a phase a retry does not apply to.
+
+A reported record belongs to the request it answers: a superseding request
+answered before the operator projects the new record reports no record, rather
+than the predecessor's, and the run detail's control record tells you the state
+on reload.
+
+The page also states an answer the action API did not return. A refused
+credential, a namespace outside the operator, a missing run, a rate limit, and an
+unreachable or failed action API each read their own message. If the action API
+does not answer, the page says the result is unknown and tells you to reload the
+run to check its state before trying again; for a soft-stop, the run detail
+reports the live control record — requested, acknowledged, or none — so the
+reload tells you whether the request was recorded. It does not promise the page
+resends the same request. The console never says a retry requeued a run or a
+stop happened.
+
+An optional note rides to the operator audit log. A note over the length bound or
+that is not valid UTF-8 is refused on the confirmation page before any network
+contact, rather than sent to an action API that would reject it.
+
+To turn the controls on, the manager serves the operator action API
+(`operatorAPI.enabled` with its `keySecret`) and the operator read API
+(`readAPI.enabled` with its `keySecret`) — the controls read the target run
+fresh, so the console needs the read API too. The console and the manager must
+agree on each bearer value: the console's `tokenSecret` names the Secret holding
+the token the manager's `keySecret` expects. One install shares one Secret per
+credential; split deployments create both Secrets with the same value.
+
+```sh
+ACTION_TOKEN="$(head -c 32 /dev/urandom | base64)"
+READ_TOKEN="$(head -c 32 /dev/urandom | base64)"
+
+kubectl create secret generic courier-actions-token \
+  --from-literal=token="$ACTION_TOKEN" \
+  --namespace courier-console-ns
+kubectl create secret generic courier-readapi-token \
+  --from-literal=token="$READ_TOKEN" \
+  --namespace courier-console-ns
+
+helm upgrade --install courier charts/courier \
+  --namespace courier-console-ns \
+  --set operatorAPI.enabled=true \
+  --set operatorAPI.keySecret=courier-actions-token \
+  --set readAPI.enabled=true \
+  --set readAPI.keySecret=courier-readapi-token \
+  --set operatorConsole.enabled=true \
+  --set operatorConsole.auth.sessionKeySecret=courier-console-session \
+  --set operatorConsole.auth.operatorTokensSecret=courier-console-tokens \
+  --set operatorConsole.backendURL=http://courier-read-api \
+  --set operatorConsole.readAPITokenSecret=courier-readapi-token \
+  --set operatorConsole.actions.url=http://courier-operator-api \
+  --set operatorConsole.actions.tokenSecret=courier-actions-token
+```
+
+Set `operatorConsole.actions.url` and `operatorConsole.actions.tokenSecret`
+together. Half a pair fails the render. A raw `--actions-url` or
+`--actions-token-file` arg counts toward the pair, and the token file reaches the
+console only from a mounted Secret. The chart fails the render when the actions
+URL points at a manager that does not serve the operator action API, and when
+header or oidc mode sets the pair. Header-mode and oidc-mode consoles render the
+controls off.
+
+The console runs no client-side JavaScript, so the confirmation is a page and the
+confirm is a plain POST form. The `Content-Security-Policy` `form-action 'self'`
+rule keeps the form pointed at the console itself.
+
 ## Contribution status
 
 The console tracks one contribution run at a time. Two pages serve it.
@@ -740,6 +858,7 @@ change nothing.
 
 ## Non-goals
 
-The console does not include, yet: mutating controls beyond the contribution
-form, any JavaScript, or an Ingress. The console reads the read API but changes
-nothing; other features grow alongside it.
+The console does not include, yet: any JavaScript, or an Ingress. It reads the
+read API, submits contributions, and records a guarded retry or soft-stop through
+the operator actions API. It offers no generic write to any Kubernetes resource,
+no run delete, and no merge action. Other features grow alongside it.
