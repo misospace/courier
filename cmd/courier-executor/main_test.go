@@ -1176,7 +1176,7 @@ func runFixPRHandoff(t *testing.T, seed string, push bool, buildExtra func(prSta
 	fakeOpenCode := filepath.Join(root, "opencode")
 	client := filepath.Join(root, "forge-http")
 	writeForgeHTTPClient(t, client, pullCountingServer.URL)
-	script := fmt.Sprintf(fixPRSummaryCoordinatorScript, filepath.Join(root, "events.log"), client, fixPRSummaryCommentsPath)
+	script := fmt.Sprintf(fixPRSummaryCoordinatorScript, filepath.Join(root, "events.log"), client, fixPRSummaryCommentsPath, fixPRSummaryPublisher)
 	if !push {
 		script = strings.Replace(script, "git push origin \"$COURIER_BRANCH\" >/dev/null 2>&1\n", "", 1)
 	}
@@ -8148,22 +8148,28 @@ func forgeCommentListing(path string) ([]byte, error) {
 		}
 		return nil, err
 	}
-	var listing []json.RawMessage
+	var entries []json.RawMessage
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		listing = append(listing, json.RawMessage(line))
+		entries = append(entries, json.RawMessage(line))
 	}
-	if listing == nil {
+	if len(entries) == 0 {
 		return []byte("[]"), nil
 	}
+	// One comment per line, so a coordinator reconciling its own marker can
+	// correlate the marker line with the author authenticated on the same
+	// line.
 	var rendered bytes.Buffer
-	encoder := json.NewEncoder(&rendered)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(listing); err != nil {
-		return nil, err
+	rendered.WriteString("[\n")
+	for i, entry := range entries {
+		if i > 0 {
+			rendered.WriteString(",\n")
+		}
+		rendered.Write(entry)
 	}
+	rendered.WriteString("\n]\n")
 	return rendered.Bytes(), nil
 }
 

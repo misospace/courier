@@ -31,6 +31,11 @@ const fixPRSummaryBranch = "courier/fix-pr/acme-widgets/7"
 // fixPRSummaryRunID is the run identity the round's marker carries.
 const fixPRSummaryRunID = "coderrun-it-7"
 
+// fixPRSummaryPublisher is the login the forge authenticates the run's own
+// publishing identity as: only a marker line this author carries counts as
+// a receipt for the round's summary.
+const fixPRSummaryPublisher = "courier-publisher"
+
 // fixPRSummaryCommentsPath is the forge capability's conversation endpoint
 // for the pinned pull request.
 const fixPRSummaryCommentsPath = "/repos/acme/widgets/issues/7/comments"
@@ -38,7 +43,11 @@ const fixPRSummaryCommentsPath = "/repos/acme/widgets/issues/7/comments"
 // fixPRSummaryCoordinatorScript is the fake coordinator: it follows the
 // contract the executor composes into the goal. It finds the round's marker
 // in the prompt it was given, runs the local validation the summary reports,
-// publishes the summary once, then commits and pushes.
+// publishes the summary once, then commits and pushes. A marker line only
+// counts as a receipt when the comment's body starts with the marker (its
+// exact first line) and the comment is authenticated to the run's own
+// publishing identity; a participant quoting the marker does not suppress
+// the summary.
 const fixPRSummaryCoordinatorScript = `#!/bin/bash
 case "$1" in mcp) exit 0;; esac
 
@@ -52,16 +61,18 @@ fi
 printf 'validated\n' > "$COURIER_SCRATCH_DIR/validation.marker"
 printf 'validation\n' >> %[1]q
 
-if ! %[2]q GET %[3]s "" | grep -qF "$marker"; then
+listing=$(%[2]q GET %[3]s "")
+if ! printf '%%s' "$listing" | grep -F "\"body\":\"$marker" | grep -qF '"author":"%[4]s"'; then
   head=$(git rev-parse HEAD)
   summary=$(printf '%%s\n\nHead: %%s\nFindings addressed: the reviewer asked for the fixwork.txt change.\nChanges prepared: rewrote fixwork.txt.\nLocal validation: the repository checks passed.' "$marker" "$head")
   escaped=${summary//$'\n'/\\n}
-  envelope=$(printf '{"body":"%%s"}' "$escaped")
+  envelope=$(printf '{"body":"%%s","author":"%[4]s"}' "$escaped")
   response=$(%[2]q POST %[3]s "$envelope")
   case "$(printf '%%s' "$response" | head -1)" in
     "HTTP/1.1 2"*) ;;
     *)
-      if %[2]q GET %[3]s "" | grep -qF "$marker"; then
+      listing=$(%[2]q GET %[3]s "")
+      if printf '%%s' "$listing" | grep -F "\"body\":\"$marker" | grep -qF '"author":"%[4]s"'; then
         printf 'summary-reconciled\n' >> %[1]q
       else
         %[2]q POST %[3]s "$envelope" > /dev/null
@@ -84,7 +95,7 @@ exit 0
 // push lands: the remote runs it as the post-receive hook.
 const fixPRSummaryReviewerScript = `#!/bin/bash
 printf 'push-landed\n' >> %[1]q
-%[2]q POST %[3]s '{"body":"The reviewer answered the new head immediately."}' > /dev/null 2>&1
+%[2]q POST %[3]s '{"body":"The reviewer answered the new head immediately.","author":"reviewer"}' > /dev/null 2>&1
 exit 0
 `
 
@@ -101,6 +112,13 @@ cat <&3
 exec 3<&-
 `
 
+// summaryComment is one comment the forge stores: the author the forge
+// authenticated it to, and its body.
+type summaryComment struct {
+	author string
+	body   string
+}
+
 // summaryForge is the forge fixture the fix-pr summary workflow runs against.
 // It serves the pull-request reads the executor's guards and handoff need,
 // it stores the comments the coordinator and the reviewer publish, and it
@@ -108,15 +126,21 @@ exec 3<&-
 type summaryForge struct {
 	server   *httptest.Server
 	mu       sync.Mutex
-	comments []string
+	comments []summaryComment
+	posts    int
 }
 
 // newSummaryForge stands up the forge fixture. When loseFirstResponse is
 // set, the first comment is stored but its response is lost: the write
-// landed and the coordinator never learned that it did.
-func newSummaryForge(t *testing.T, eventsPath, pullRequestFixture string, loseFirstResponse bool) *summaryForge {
+// landed and the coordinator never learned that it did. seed pre-loads
+// comments the fixture already holds when the run starts, each recorded as
+// an event before the run's own writes.
+func newSummaryForge(t *testing.T, eventsPath, pullRequestFixture string, loseFirstResponse bool, seed []summaryComment) *summaryForge {
 	t.Helper()
-	f := &summaryForge{}
+	f := &summaryForge{comments: append([]summaryComment(nil), seed...)}
+	for _, comment := range seed {
+		appendSummaryEvent(eventsPath, summaryCommentEvent(comment.author, comment.body))
+	}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
@@ -125,11 +149,20 @@ func newSummaryForge(t *testing.T, eventsPath, pullRequestFixture string, loseFi
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
+			var envelope struct {
+				Body   string `json:"body"`
+				Author string `json:"author"`
+			}
+			if err := json.Unmarshal(body, &envelope); err != nil {
+				envelope.Body = string(body)
+			}
+			comment := summaryComment{author: envelope.Author, body: envelope.Body}
 			f.mu.Lock()
-			f.comments = append(f.comments, forgeCommentBody(string(body)))
-			lose := loseFirstResponse && len(f.comments) == 1
+			f.comments = append(f.comments, comment)
+			f.posts++
+			lose := loseFirstResponse && f.posts == 1
 			f.mu.Unlock()
-			appendSummaryEvent(eventsPath, summaryCommentEvent(forgeCommentBody(string(body))))
+			appendSummaryEvent(eventsPath, summaryCommentEvent(comment.author, comment.body))
 			if lose {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
@@ -138,21 +171,31 @@ func newSummaryForge(t *testing.T, eventsPath, pullRequestFixture string, loseFi
 			_, _ = w.Write([]byte(`{"id":1}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comments"):
 			f.mu.Lock()
-			stored := append([]string(nil), f.comments...)
+			stored := append([]summaryComment(nil), f.comments...)
 			f.mu.Unlock()
-			listing := make([]map[string]string, 0, len(stored))
-			for i, body := range stored {
-				listing = append(listing, map[string]string{"id": strconv.Itoa(i + 1), "body": body})
-			}
-			// The listing carries the comment bodies as the forge returns
-			// them, so a coordinator reading it sees the marker itself.
+			// One comment per line, HTML escaping off so the marker line
+			// survives verbatim: a coordinator reconciling its own marker
+			// correlates the marker with the author on the same line.
 			var payload bytes.Buffer
-			encoder := json.NewEncoder(&payload)
-			encoder.SetEscapeHTML(false)
-			if err := encoder.Encode(listing); err != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
+			payload.WriteString("[\n")
+			for i, comment := range stored {
+				if i > 0 {
+					payload.WriteString(",\n")
+				}
+				var entry bytes.Buffer
+				encoder := json.NewEncoder(&entry)
+				encoder.SetEscapeHTML(false)
+				if err := encoder.Encode(map[string]string{
+					"id":     strconv.Itoa(i + 1),
+					"body":   comment.body,
+					"author": comment.author,
+				}); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				payload.Write(bytes.TrimSuffix(entry.Bytes(), []byte("\n")))
 			}
+			payload.WriteString("\n]\n")
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Content-Length", strconv.Itoa(payload.Len()))
 			_, _ = w.Write(payload.Bytes())
@@ -175,28 +218,25 @@ func newSummaryForge(t *testing.T, eventsPath, pullRequestFixture string, loseFi
 func (f *summaryForge) receivedComments() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]string(nil), f.comments...)
+	bodies := make([]string, 0, len(f.comments))
+	for _, comment := range f.comments {
+		bodies = append(bodies, comment.body)
+	}
+	return bodies
 }
 
 // summaryCommentEvent names the event a received comment records: the
-// coordinator's own summary carries Courier's notice marker, and every other
-// comment is somebody else's.
-func summaryCommentEvent(body string) string {
+// round's own summary carries Courier's notice marker and is authenticated
+// to the run's publishing identity; a marker line any other author carries
+// is a participant quoting the marker, never a receipt.
+func summaryCommentEvent(author, body string) string {
 	if strings.HasPrefix(body, forge.CourierNoticeMarkerPrefix) {
-		return "summary"
+		if author == fixPRSummaryPublisher {
+			return "summary"
+		}
+		return "foreign-marker"
 	}
 	return "review"
-}
-
-// forgeCommentBody returns the comment body a forge comment request carries.
-func forgeCommentBody(request string) string {
-	var payload struct {
-		Body string `json:"body"`
-	}
-	if err := json.Unmarshal([]byte(request), &payload); err != nil {
-		return request
-	}
-	return payload.Body
 }
 
 // appendSummaryEvent records one event of the workflow in order. Several
@@ -235,14 +275,15 @@ type summaryWorkflow struct {
 
 // runFixPRSummaryWorkflow drives a whole fix-pr run whose coordinator follows
 // the follow-up contract, and returns what the forge received and the order
-// the workflow's events happened in.
-func runFixPRSummaryWorkflow(t *testing.T, loseFirstResponse bool) summaryWorkflow {
+// the workflow's events happened in. seed pre-loads comments the forge
+// already holds when the run starts.
+func runFixPRSummaryWorkflow(t *testing.T, loseFirstResponse bool, seed []summaryComment) summaryWorkflow {
 	t.Helper()
 	root := t.TempDir()
 	remote := remoteWithExistingBranch(t, root)
 	publishFixPRBranch(t, root, remote, fixPRSummaryBranch)
 	events := filepath.Join(root, "events.log")
-	fixture := newSummaryForge(t, events, fixPRPullRequestFixture(fixPRSummaryBranch), loseFirstResponse)
+	fixture := newSummaryForge(t, events, fixPRPullRequestFixture(fixPRSummaryBranch), loseFirstResponse, seed)
 
 	client := filepath.Join(root, "forge-http")
 	writeForgeHTTPClient(t, client, fixture.server.URL)
@@ -253,7 +294,7 @@ func runFixPRSummaryWorkflow(t *testing.T, loseFirstResponse bool) summaryWorkfl
 	writeExecutable(t, hook, fmt.Sprintf(fixPRSummaryReviewerScript, events, client, fixPRSummaryCommentsPath))
 
 	fakeOpenCode := filepath.Join(root, "opencode")
-	script := fmt.Sprintf(fixPRSummaryCoordinatorScript, events, client, fixPRSummaryCommentsPath)
+	script := fmt.Sprintf(fixPRSummaryCoordinatorScript, events, client, fixPRSummaryCommentsPath, fixPRSummaryPublisher)
 	writeExecutable(t, fakeOpenCode, script)
 
 	setResolveIssueEnv(t, root, remote, fixture.server.URL, fakeOpenCode)
@@ -346,7 +387,7 @@ func assertOnlyTheRoundSummary(t *testing.T, comments []string) {
 // answers the new head immediately reads a summary that describes the round
 // it is about to look at.
 func TestFixPRFollowUpSummaryReachesTheForgeBeforeTheCommitAndPush(t *testing.T) {
-	run := runFixPRSummaryWorkflow(t, false)
+	run := runFixPRSummaryWorkflow(t, false, nil)
 	if run.code != exitSuccess {
 		t.Fatalf("run exit code = %d, want %d; output=%q", run.code, exitSuccess, run.output)
 	}
@@ -383,7 +424,7 @@ func TestFixPRFollowUpSummaryReachesTheForgeBeforeTheCommitAndPush(t *testing.T)
 // and the response never arrives. The coordinator reads the pull request's
 // comments, finds its own marker, and publishes nothing a second time.
 func TestFixPRFollowUpSummaryIsNotDuplicatedWhenTheResponseIsLost(t *testing.T) {
-	run := runFixPRSummaryWorkflow(t, true)
+	run := runFixPRSummaryWorkflow(t, true, nil)
 	if run.code != exitSuccess {
 		t.Fatalf("run exit code = %d, want %d; output=%q", run.code, exitSuccess, run.output)
 	}
@@ -394,6 +435,34 @@ func TestFixPRFollowUpSummaryIsNotDuplicatedWhenTheResponseIsLost(t *testing.T) 
 	}
 	if !containsEvent(run.events, "summary-reconciled") {
 		t.Fatalf("the coordinator never reconciled the lost response: %q", run.events)
+	}
+}
+
+// TestFixPRFollowUpSummaryIgnoresAForeignMarker pins the provenance the
+// contract demands: a participant that quotes the round's marker line does
+// not suppress the summary. The forge already holds a marker-first comment
+// authenticated to another author when the round starts; the coordinator
+// must still post its own summary, and the run must still commit and push.
+func TestFixPRFollowUpSummaryIgnoresAForeignMarker(t *testing.T) {
+	marker := fixPRSummaryMarker(fixPRSummaryRunID, "")
+	run := runFixPRSummaryWorkflow(t, false, []summaryComment{{
+		author: "reviewer",
+		body:   marker + "\n\nA participant quoting the round's marker line.",
+	}})
+	if run.code != exitSuccess {
+		t.Fatalf("run exit code = %d, want %d; output=%q", run.code, exitSuccess, run.output)
+	}
+	want := []string{"foreign-marker", "validation", "summary", "commit", "push-landed", "review"}
+	if !reflect.DeepEqual(run.events, want) {
+		t.Fatalf("workflow events = %q, want %q: a foreign marker must not suppress the round's own summary", run.events, want)
+	}
+	if len(run.comments) != 3 {
+		t.Fatalf("comments = %q, want the participant's quoted marker, the round's one summary, and the reviewer's answer", run.comments)
+	}
+	for i, wantPrefix := range []string{marker, marker, "The reviewer answered"} {
+		if !strings.HasPrefix(run.comments[i], wantPrefix) {
+			t.Fatalf("comment %d = %q, want it to start with %q", i, run.comments[i], wantPrefix)
+		}
 	}
 }
 

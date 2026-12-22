@@ -32,12 +32,16 @@ func TestApplyFixPRFollowUpGoalStatesTheOrderAndTheContent(t *testing.T) {
 		"claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result",
 		// The round that already committed locally.
 		"post the summary before the push and never rewrite history to reorder them",
-		// The round's own marker, and the reconciliation an ambiguous post needs.
+		// The round's own marker, the provenance a match needs, and the
+		// reconciliation an ambiguous post needs.
 		"The summary starts with the marker line " + marker + " as its exact first line",
-		"read this pull request's comments and look for a comment whose first line is that marker line exactly",
+		"look for a comment whose first line is that marker line exactly and whose author is the publishing identity",
 		"post nothing and continue with the commit and the push",
-		"read the comments again before you retry, and post again only when no comment carries the marker",
-		"a listing you could not read completely is not proof that the summary is missing",
+		"is not a receipt",
+		"When no comment carries the marker, or the only matches are verified as somebody else's, post the summary",
+		"A marker match whose author you cannot verify, or a listing you could not read completely, settles nothing",
+		"on the first pass and on any retry alike, keep the prepared work and report the ambiguity",
+		"read the comments again before you retry and apply the same rules to the fresh listing",
 		// Retry safety.
 		"Post one summary per round and never a duplicate",
 		"keep the prepared work and report that failure",
