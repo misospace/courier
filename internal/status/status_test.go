@@ -48,6 +48,14 @@ func (f *fakePatcher) PatchStatusFenced(_ context.Context, name types.Namespaced
 	return f.err
 }
 
+func (f *fakePatcher) PatchStatusObserved(_ context.Context, name types.NamespacedName, patch []byte, _, _ string) error {
+	f.patches = append(f.patches, recordedPatch{
+		name:  name,
+		patch: append([]byte(nil), patch...),
+	})
+	return f.err
+}
+
 // TestKubePatchWriterFencedRejectsAReplacedRun pins the settlement write's
 // identity precondition (#930 review): the fenced write applies only while
 // the run is the incarnation the caller observed. A run replaced under the
@@ -90,6 +98,72 @@ func TestKubePatchWriterFencedRejectsAReplacedRun(t *testing.T) {
 	}
 	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
 		t.Fatalf("phase = %q, want NeedsHuman from the fenced patch", stored.Status.Phase)
+	}
+}
+
+// TestKubePatchWriterObservedRejectsAMovedOnRun pins the relaunch charge
+// write's precondition: the charge applies only while the run's resource
+// version stands at the observed value. An annotation ingress that commits
+// between the reconcile's read and the charge moves the version on, and the
+// charge is rejected instead of committing beside the write — the run stays
+// where the observation left it, and the next reconcile retries from a fresh
+// read that sees the annotation.
+func TestKubePatchWriterObservedRejectsAMovedOnRun(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := courierv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	run := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "run", UID: "observed-uid", ResourceVersion: "41"},
+		Status:     courierv1alpha1.CoderRunStatus{Phase: courierv1alpha1.PhaseRunning},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&courierv1alpha1.CoderRun{}).
+		WithRuntimeObjects(run).Build()
+	writer := KubePatchWriter{Client: c}
+	name := types.NamespacedName{Namespace: "default", Name: "run"}
+
+	// The snapshot the reconcile charged from: resource version 41.
+	patch, err := marshalPatch(name, OperatorPatch{Phase: courierv1alpha1.PhaseClaimed})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// An annotation ingress commits after the snapshot and moves the version
+	// on — the race the relaunch charge must not commit beside.
+	moved := &courierv1alpha1.CoderRun{}
+	if err := c.Get(ctx, name, moved); err != nil {
+		t.Fatal(err)
+	}
+	moved.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "req-1"}
+	if err := c.Update(ctx, moved); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writer.PatchStatusObserved(ctx, name, patch, "observed-uid", "41"); err == nil {
+		t.Fatal("PatchStatusObserved applied a charge beside a moved-on resource version")
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(ctx, name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseRunning {
+		t.Fatalf("phase = %q, want Running: the rejected charge must not land", stored.Status.Phase)
+	}
+	if stored.Annotations[courierv1alpha1.SoftStopAnnotation] != "req-1" {
+		t.Fatalf("annotations = %v, want the ingress write intact", stored.Annotations)
+	}
+
+	// The charge retried from a read that observes the ingress write lands.
+	if err := writer.PatchStatusObserved(ctx, name, patch, "observed-uid", stored.ResourceVersion); err != nil {
+		t.Fatalf("PatchStatusObserved for the observed version: %v", err)
+	}
+	if err := c.Get(ctx, name, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseClaimed {
+		t.Fatalf("phase = %q, want Claimed from the observed charge", stored.Status.Phase)
 	}
 }
 

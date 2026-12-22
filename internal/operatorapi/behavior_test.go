@@ -2,6 +2,7 @@ package operatorapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -11,12 +12,15 @@ import (
 	"time"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	courierlog "github.com/misospace/courier/internal/log"
+	"github.com/misospace/courier/internal/precondition"
+	"github.com/misospace/courier/internal/readapi"
 )
 
 func conflict() error {
@@ -345,6 +349,201 @@ func TestSoftStopSupersedes(t *testing.T) {
 	}
 	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-2" {
 		t.Fatalf("superseded soft-stop annotation = %q, want ss-2", v)
+	}
+}
+
+// TestSoftStopSupersedesUnprojectedAnnotation pins that supersession is
+// reported from the carried annotation, not only the projected record: a
+// second soft-stop replacing a first annotation the controller has not
+// stamped yet answers superseding, never requested.
+func TestSoftStopSupersedesUnprojectedAnnotation(t *testing.T) {
+	r := controlRun("team-a", "r1", map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-1"}, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/soft-stop", `{"requestId":"ss-2"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Result != resultSuperseding {
+		t.Fatalf("result = %q, want superseding", got.Result)
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-2" {
+		t.Fatalf("superseded soft-stop annotation = %q, want ss-2", v)
+	}
+}
+
+// --- precondition binding ---------------------------------------------------
+
+// preconditionOf stamps one action body with the digest computed for the run
+// state it targets, so a test can submit exactly the precondition a caller who
+// confirmed that state would carry.
+func preconditionOf(t *testing.T, run *courierv1alpha1.CoderRun) string {
+	t.Helper()
+	return attemptPrecondition(run)
+}
+
+// TestSoftStopPreconditionMismatchRefused pins the relaunch race the console
+// cannot see on its own: the coordinator relaunched between the console's read
+// and this read, so the run is Running again — the phase gate passes — but its
+// attempt state no longer matches what the operator confirmed. The precondition
+// refuses before any write, so the replacement is not stamped with a stop the
+// operator never confirmed.
+func TestSoftStopPreconditionMismatchRefused(t *testing.T) {
+	r := controlRun("team-a", "r1", nil, nil)
+	r.Status.Restarts = 2 // relaunched after the confirmation
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	confirmed := r.DeepCopy()
+	confirmed.Status.Restarts = 1 // the attempt state the operator confirmed against
+	resp := post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-1","precondition":"`+preconditionOf(t, confirmed)+`"}`, testToken, "")
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != reasonStaleTarget {
+		t.Fatalf("result = %q/%q, want refused/stale-target", got.Result, got.Reason)
+	}
+	if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); ok {
+		t.Fatal("a stale precondition must not write the annotation against the replacement")
+	}
+}
+
+// TestSoftStopPreconditionMatchProceeds pins the other side: a confirmation
+// that still names the run's current attempt state is recorded as usual.
+func TestSoftStopPreconditionMatchProceeds(t *testing.T) {
+	at := metav1.NewTime(time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC))
+	r := controlRun("team-a", "r1", nil, nil)
+	r.Status.Restarts = 2
+	r.Status.HeadSHA = "0123456789abcdef0123456789abcdef01234567"
+	r.Status.PhaseEnteredAt = &at
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-1","precondition":"`+preconditionOf(t, r)+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Result != resultRequested {
+		t.Fatalf("result = %q, want requested", got.Result)
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-1" {
+		t.Fatalf("annotation = %q, want ss-1", v)
+	}
+}
+
+// TestRetryPreconditionMismatchRefused pins that the binding guards retry too:
+// a head that moved since the confirmation is a target that moved on, refused
+// before any write.
+func TestRetryPreconditionMismatchRefused(t *testing.T) {
+	r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed, nil, nil)
+	r.Status.HeadSHA = "new-head" // moved since the confirmation
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	confirmed := r.DeepCopy()
+	confirmed.Status.HeadSHA = "old-head"
+	resp := post(t, srv, "/v1/runs/r1/retry",
+		`{"requestId":"req-1","precondition":"`+preconditionOf(t, confirmed)+`"}`, testToken, "")
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", resp.Code)
+	}
+	if got := bodyResult(t, resp); got.Reason != reasonStaleTarget {
+		t.Fatalf("reason = %q, want stale-target", got.Reason)
+	}
+	if _, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
+		t.Fatal("a stale precondition must not write the annotation")
+	}
+}
+
+// TestPreconditionTooLongRefused pins the shape bound: an over-long
+// precondition is a 400 shape refusal, never a write.
+func TestPreconditionTooLongRefused(t *testing.T) {
+	r := controlRun("team-a", "r1", nil, nil)
+	srv, _, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	long := strings.Repeat("a", maxPreconditionRunes+1)
+	resp := post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-1","precondition":"`+long+`"}`, testToken, "")
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.Code)
+	}
+}
+
+// TestAttemptPreconditionMatchesReadProjection pins that the console and the
+// action API compute the same digest for the same run. The console digests the
+// read model's wire projection; the API digests the run object. If those
+// diverged, every confirmed action would be either wrongly refused or wrongly
+// accepted. This reproduces the console's decode path exactly: project through
+// the read API, marshal to the wire, decode the fields as the console's view
+// type holds them, and digest.
+func TestAttemptPreconditionMatchesReadProjection(t *testing.T) {
+	at := metav1.NewTime(time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC))
+	r := run("r1", "team-a", courierv1alpha1.PhaseRunning, nil)
+	r.Status.Restarts = 2
+	r.Status.HeadSHA = "0123456789abcdef0123456789abcdef01234567"
+	r.Status.PhaseEnteredAt = &at
+
+	apiSide := attemptPrecondition(r)
+
+	detail := readapi.ProjectRunDetail(r, readapi.Options{Now: at.Time, StaleWindow: 15 * time.Minute})
+	wire, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal projection: %v", err)
+	}
+	var decoded struct {
+		Phase          string `json:"phase"`
+		Restarts       int    `json:"restarts"`
+		HeadSHA        string `json:"headSHA"`
+		PhaseEnteredAt string `json:"phaseEnteredAt"`
+	}
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatalf("decode projection: %v", err)
+	}
+	consoleSide := precondition.Token(decoded.Phase, decoded.Restarts, decoded.HeadSHA, decoded.PhaseEnteredAt)
+
+	if apiSide != consoleSide {
+		t.Fatalf("API digest %q != console digest %q (phase=%q restarts=%d head=%q entered=%q)",
+			apiSide, consoleSide, decoded.Phase, decoded.Restarts, decoded.HeadSHA, decoded.PhaseEnteredAt)
+	}
+}
+
+// --- record correlation -----------------------------------------------------
+
+// TestSupersedingOmitsPredecessorControlRecord pins that a superseding
+// soft-stop's response does not carry the predecessor's control record. The API
+// answers before the controller projects the new annotation, so the run still
+// holds the prior request's record — here acknowledged — and reporting it as
+// this request's state would tell the operator a stop was acknowledged that the
+// coordinator has not acknowledged. The record is correlated to the request; a
+// predecessor's is not reported.
+func TestSupersedingOmitsPredecessorControlRecord(t *testing.T) {
+	at := metav1.NewTime(time.Date(2026, 12, 21, 19, 0, 0, 0, time.UTC))
+	rec := &courierv1alpha1.ControlRequest{ID: "ss-1", Kind: courierv1alpha1.ControlRequestSoftStop, RequestedAt: at}
+	r := controlRun("team-a", "r1", map[string]string{courierv1alpha1.SoftStopAnnotation: "ss-1"}, rec)
+	r.Status.ControlRequestAck = &courierv1alpha1.ControlRequestAck{ID: "ss-1", At: at}
+	srv, _, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/soft-stop", `{"requestId":"ss-2"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", resp.Code)
+	}
+	got := bodyResult(t, resp)
+	if got.Result != resultSuperseding {
+		t.Fatalf("result = %q, want superseding", got.Result)
+	}
+	if got.Control != nil {
+		t.Fatalf("superseding response carried the predecessor's control record: %+v", got.Control)
+	}
+}
+
+// TestSupersedingOmitsPredecessorRetryRecord pins the same correlation for
+// retry: a superseding request does not report the predecessor's durable
+// record as its own.
+func TestSupersedingOmitsPredecessorRetryRecord(t *testing.T) {
+	at := metav1.NewTime(time.Date(2026, 12, 21, 19, 0, 0, 0, time.UTC))
+	rec := &courierv1alpha1.RetryRequest{ID: "req-1", State: courierv1alpha1.RetryRequestStateRequested, RequestedAt: at}
+	r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed, map[string]string{courierv1alpha1.RetryAnnotation: "req-1"}, rec)
+	srv, _, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+	resp := post(t, srv, "/v1/runs/r1/retry", `{"requestId":"req-2"}`, testToken, "")
+	got := bodyResult(t, resp)
+	if got.Result != resultSuperseding {
+		t.Fatalf("result = %q, want superseding", got.Result)
+	}
+	if got.Retry != nil {
+		t.Fatalf("superseding response carried the predecessor's retry record: %+v", got.Retry)
 	}
 }
 
