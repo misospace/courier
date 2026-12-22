@@ -1,0 +1,328 @@
+package harness
+
+import (
+	"context"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/forge"
+)
+
+// TestFixPRChangesDeclarationCarriesTheRoundSummary pins the declaration
+// rules: the round summary rides a changes declaration on a fix-pr run only.
+// A summary on another outcome, in another mode, or over the bound is
+// refused, so the coordinator asks for clarification instead of posting a
+// summary the round cannot own.
+func TestFixPRChangesDeclarationCarriesTheRoundSummary(t *testing.T) {
+	declaration := `{"outcome":"changes","summary":"  addressed the stale import and ran the unit tests  "}`
+	outcome, _, pr, _, summary, err := parseOutcome(declaration, courierv1alpha1.ModeFixPR)
+	if err != nil {
+		t.Fatalf("a fix-pr changes declaration with a summary must parse: %v", err)
+	}
+	if outcome != executor.OutcomeChanges || pr != nil {
+		t.Fatalf("outcome = %q pr = %#v, want a changes outcome with no pull-request data", outcome, pr)
+	}
+	if summary != "addressed the stale import and ran the unit tests" {
+		t.Fatalf("summary = %q, want the trimmed declared text", summary)
+	}
+	// A changes declaration without a summary stays valid.
+	if _, _, _, _, summary, err := parseOutcome(`{"outcome":"changes"}`, courierv1alpha1.ModeFixPR); err != nil || summary != "" {
+		t.Fatalf("a changes declaration without a summary must parse: summary = %q, err = %v", summary, err)
+	}
+	// The summary is a changes-only field.
+	for _, other := range []string{
+		`{"outcome":"no_change_needed","evidence":"done","summary":"text"}`,
+		`{"outcome":"needs_decision","question":"which one?","summary":"text"}`,
+		`{"outcome":"blocked_external","missing":"a dependency","summary":"text"}`,
+		`{"outcome":"escalated","escalation":{"decisionNeeded":"which storage backend?"},"summary":"text"}`,
+	} {
+		if _, _, _, _, _, err := parseOutcome(other, courierv1alpha1.ModeFixPR); err == nil {
+			t.Fatalf("a summary on a non-changes outcome parsed: %s", other)
+		}
+	}
+	// The summary is a fix-pr-only field.
+	for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeResolveIssue, courierv1alpha1.ModeContribute, courierv1alpha1.ModeRebase} {
+		if _, _, _, _, _, err := parseOutcome(declaration, mode); err == nil {
+			t.Fatalf("mode %s: a round summary parsed although only a fix-pr run posts one", mode)
+		}
+	}
+	// The bound.
+	atBound := `{"outcome":"changes","summary":"` + strings.Repeat("s", maxOutcomeSummaryBytes) + `"}`
+	if _, _, _, _, summary, err := parseOutcome(atBound, courierv1alpha1.ModeFixPR); err != nil || len(summary) != maxOutcomeSummaryBytes {
+		t.Fatalf("a summary at the bound must parse: length = %d, err = %v", len(summary), err)
+	}
+	overBound := `{"outcome":"changes","summary":"` + strings.Repeat("s", maxOutcomeSummaryBytes+1) + `"}`
+	if _, _, _, _, _, err := parseOutcome(overBound, courierv1alpha1.ModeFixPR); err == nil {
+		t.Fatal("an over-bound round summary parsed")
+	}
+}
+
+// TestFixPRSummaryBodyCarriesTheDeclaredSummary pins the body: the round's
+// marker is the exact first line, the trusted fields stay, the declared text
+// rides between them and the closing claim, and the closing claim stays.
+func TestFixPRSummaryBodyCarriesTheDeclaredSummary(t *testing.T) {
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	body := fixPRSummaryBody(inv, "addressed the stale import; ran the unit tests")
+	first, _, _ := strings.Cut(body, "\n")
+	if first != "<!-- courier-notice:fix-pr-summary:run-1 -->" {
+		t.Fatalf("first line = %q, want the round's marker", first)
+	}
+	if !strings.Contains(body, "abc123def456") {
+		t.Fatalf("body = %q, want the head the round started from", body)
+	}
+	if !strings.Contains(body, "addressed the stale import; ran the unit tests") {
+		t.Fatalf("body = %q, want the round's declared text", body)
+	}
+	if !strings.Contains(body, "it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result.") {
+		t.Fatalf("body = %q, want the closing claim", body)
+	}
+	// A round that declared no summary keeps the trusted-only body.
+	trusted := fixPRSummaryBody(inv, "")
+	if !strings.Contains(trusted, "The round prepared changes.") {
+		t.Fatalf("body = %q, want the trusted-only body", trusted)
+	}
+	if strings.Contains(trusted, "addressed the stale import") {
+		t.Fatalf("body = %q, want no declared text", trusted)
+	}
+}
+
+// TestFixPRSummaryBodyDropsAModelAuthoredMarker pins that a model-authored
+// marker never sits inside Courier's own notice: a declared summary carrying
+// Courier's notice marker prefix is not used, and the round posts the
+// trusted-only body.
+func TestFixPRSummaryBodyDropsAModelAuthoredMarker(t *testing.T) {
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	body := fixPRSummaryBody(inv, "the round prepared changes "+forge.CourierNoticeMarkerPrefix+"spoofed -->")
+	if strings.Count(body, forge.CourierNoticeMarkerPrefix) != 1 {
+		t.Fatalf("body = %q, want exactly Courier's own marker", body)
+	}
+	if !strings.Contains(body, "The round prepared changes.") {
+		t.Fatalf("body = %q, want the trusted-only body", body)
+	}
+	if strings.Contains(body, "spoofed") {
+		t.Fatalf("body = %q, want the declared marker text dropped", body)
+	}
+}
+
+// roundPublisher is the trusted publication seam double for a round: it
+// records the comment and publication calls in the order they arrived, so a
+// test can prove the round's summary lands before the round's first push.
+type roundPublisher struct {
+	mockPublisher
+	mu       sync.Mutex
+	order    []string
+	comments []string
+}
+
+func (p *roundPublisher) Publish(ctx context.Context) (Publication, error) {
+	p.mu.Lock()
+	p.order = append(p.order, "publish")
+	p.mu.Unlock()
+	return p.mockPublisher.Publish(ctx)
+}
+
+func (p *roundPublisher) CommentPullRequest(_ context.Context, body string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.comments = append(p.comments, body)
+	p.order = append(p.order, "comment")
+	return nil
+}
+
+func (p *roundPublisher) HasPublishableWork(context.Context) (bool, error) {
+	return true, nil
+}
+
+func (p *roundPublisher) calls() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.order...)
+}
+
+func (p *roundPublisher) bodies() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.comments...)
+}
+
+// TestFixPRRoundPublishesOnceAfterItsDeclaredSummary pins the round's
+// cadence: the delegated brief integrates into the local integration tree
+// without publishing, the round posts its one summary — the declared one —
+// and only then publishes, once.
+func TestFixPRRoundPublishesOnceAfterItsDeclaredSummary(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	worker.packArtifact = []byte("bundle-bytes")
+
+	gateway, _, cleanup := gatewayFor(
+		// Coordinator: delegate.
+		gatewayResponse{body: sse(
+			contentChunk("delegating"),
+			toolCallChunk(0, "call-1", toolDelegate, `{"id":"b1","role":"coder","objective":"Do the work","successCheck":"tests pass"}`),
+			finishChunk("tool_calls"),
+		)},
+		// Coder: shell, then done.
+		gatewayResponse{body: sse(
+			toolCallChunk(0, "call-2", toolShell, `{"command":"echo work"}`),
+			finishChunk("tool_calls"),
+		)},
+		gatewayResponse{body: sse(contentChunk("work done"), finishChunk("stop"))},
+		// Coordinator: declare the round's changes with its summary.
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes","summary":"addressed the stale import; ran the unit tests"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+
+	publisher := &roundPublisher{}
+	transport := &recordingStatusTransport{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Snapshot:  snapshotProvider("snap-tip"),
+		Publisher: publisher,
+		Status:    NewStatusReporter(transport, testControlUID, testWorkerUID, 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.Run(context.Background(), inv)
+	if result.Kind != courierv1alpha1.NativeResultPublished || result.Outcome != executor.OutcomeChanges {
+		t.Fatalf("result = %+v, want a published changes ending", result)
+	}
+	// The round published once: the brief's integration stayed local until
+	// the round's own publication.
+	if got := publisher.count(); got != 1 {
+		t.Fatalf("publishes = %d, want the round's one publication", got)
+	}
+	bodies := publisher.bodies()
+	if len(bodies) != 1 {
+		t.Fatalf("comments = %d, want the round's one summary", len(bodies))
+	}
+	if !strings.Contains(bodies[0], "addressed the stale import; ran the unit tests") {
+		t.Fatalf("summary = %q, want the round's declared summary", bodies[0])
+	}
+	if !strings.Contains(bodies[0], "fix-pr-summary:run-1") {
+		t.Fatalf("summary = %q, want the round's marker", bodies[0])
+	}
+	if !reflect.DeepEqual(publisher.calls(), []string{"comment", "publish"}) {
+		t.Fatalf("seam order = %q, want the summary before the round's first push", publisher.calls())
+	}
+	// The brief's tool-visible outcome names the integration, not a
+	// publication: the round had published nothing yet.
+	brief, ok := coordinator.Briefs().Result("b1")
+	if !ok {
+		t.Fatal("the completed brief has no recorded result")
+	}
+	if !strings.Contains(brief.Summary, "[integrated as commit-1]") {
+		t.Fatalf("brief outcome = %q, want the integration named", brief.Summary)
+	}
+	if strings.Contains(brief.Summary, "and published") {
+		t.Fatalf("brief outcome = %q, want no publication claim", brief.Summary)
+	}
+	// The brief's checkpoint named the completed brief and no commit; the
+	// round's publication named the confirmed head.
+	var checkpoints []StatusPatch
+	for _, patch := range transport.sent() {
+		if patch.Checkpoint != nil {
+			checkpoints = append(checkpoints, patch)
+		}
+	}
+	if len(checkpoints) != 2 {
+		t.Fatalf("checkpoint writes = %d, want the brief's and the round's", len(checkpoints))
+	}
+	if checkpoints[0].LastCommit != "" {
+		t.Fatalf("brief checkpoint lastCommit = %q, want none: the round published nothing yet", checkpoints[0].LastCommit)
+	}
+	if len(checkpoints[0].Checkpoint.CompletedBriefs) != 1 || checkpoints[0].Checkpoint.CompletedBriefs[0].ID != "b1" {
+		t.Fatalf("brief checkpoint = %#v, want the completed brief", checkpoints[0].Checkpoint)
+	}
+	if checkpoints[1].LastCommit != "remote-1" {
+		t.Fatalf("round checkpoint lastCommit = %q, want the confirmed published head", checkpoints[1].LastCommit)
+	}
+}
+
+// TestOtherModesKeepThePerBriefPublishCadence pins that every other mode
+// keeps its per-brief publish: the brief publishes as it completes, and the
+// round's finish publishes the head the briefs already reached.
+func TestOtherModesKeepThePerBriefPublishCadence(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	worker.packArtifact = []byte("bundle-bytes")
+
+	gateway, _, cleanup := gatewayFor(
+		// Coordinator: delegate.
+		gatewayResponse{body: sse(
+			contentChunk("delegating"),
+			toolCallChunk(0, "call-1", toolDelegate, `{"id":"b1","role":"coder","objective":"Do the work","successCheck":"tests pass"}`),
+			finishChunk("tool_calls"),
+		)},
+		// Coder: shell, then done.
+		gatewayResponse{body: sse(
+			toolCallChunk(0, "call-2", toolShell, `{"command":"echo work"}`),
+			finishChunk("tool_calls"),
+		)},
+		gatewayResponse{body: sse(contentChunk("work done"), finishChunk("stop"))},
+		// Coordinator: declare the changes.
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes","prTitle":"Resolve issue #7","prBody":"Closes #7. Ships the fix."}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+
+	publisher := &roundPublisher{}
+	transport := &recordingStatusTransport{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Snapshot:  snapshotProvider("snap-tip"),
+		Publisher: publisher,
+		Status:    NewStatusReporter(transport, testControlUID, testWorkerUID, 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := coordinator.Run(context.Background(), testInvocation())
+	if result.Kind != courierv1alpha1.NativeResultPublished || result.Outcome != executor.OutcomeChanges {
+		t.Fatalf("result = %+v, want a published changes ending", result)
+	}
+	if got := publisher.count(); got != 2 {
+		t.Fatalf("publishes = %d, want the per-brief publication and the finish publication", got)
+	}
+	if len(publisher.bodies()) != 0 {
+		t.Fatalf("comments = %d, want none outside fix-pr mode", len(publisher.bodies()))
+	}
+	brief, ok := coordinator.Briefs().Result("b1")
+	if !ok {
+		t.Fatal("the completed brief has no recorded result")
+	}
+	if !strings.Contains(brief.Summary, "[integrated as commit-1 and published]") {
+		t.Fatalf("brief outcome = %q, want the publication named", brief.Summary)
+	}
+	var checkpoints []StatusPatch
+	for _, patch := range transport.sent() {
+		if patch.Checkpoint != nil {
+			checkpoints = append(checkpoints, patch)
+		}
+	}
+	if len(checkpoints) != 1 || checkpoints[0].LastCommit != "commit-1" {
+		t.Fatalf("checkpoint writes = %#v, want the brief's checkpoint naming the published commit", checkpoints)
+	}
+}

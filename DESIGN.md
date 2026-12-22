@@ -279,17 +279,31 @@ publication: the broker's policy engine confirms the pinned pull request
 identity and exact live head before the forge write and re-verifies after
 it. The model-facing forge surface stays read-only; the summary travels the
 trusted control route, never a model-callable write. A publisher without
-the comment seam posts no summary — the seam is additive. The delegation
-path posts the summary before each integrated brief's per-brief publish, so
-no push reaches the pull request before the summary; the per-brief cadence
-stays, because the integration tree is local to the control pod and an
-unpublished brief is lost when the pod dies, and finish remains the
-backstop whose marker reconciliation makes an already-posted summary a
-no-op. The operator soft-stop ending publishes a derived changes outcome
-directly, without a summary post: in a run governed by this contract the
-remote tip beyond the anchor implies an earlier summary-bearing publish,
-and a resumed incarnation re-confirms the publication idempotently. The
-native path also suppresses the summary when a declared changes
+the comment seam posts no summary — the seam is additive.
+
+The native round's summary carries the content the model declares in its
+changes declaration: the review findings the round addressed, the changes it
+prepared, and the local validation it completed, in the model's own bounded
+words. The declaration's summary is refused outside a fix-pr run and on any
+outcome but `changes`, and a declared text that carries Courier's own notice
+marker is never used, so a model-authored marker never sits inside Courier's
+notice.
+
+The round posts one summary, and the declared summary wins: nothing posts a
+generic summary ahead of it, so no earlier comment occupies the round's
+marker and suppresses the declared one under the marker reconciliation.
+
+The native fix-pr round publishes once, after its summary. Its delegated
+briefs integrate into the local integration tree and stay there until that
+publication, so a control pod that dies before the publication loses the
+round's integrated work — the price of a summary that is the round's own and
+that lands before the round's first push. Every other mode keeps its
+per-brief publish cadence. The operator soft-stop ending publishes a derived
+changes outcome directly, without a summary post: the model never declared
+the round's summary, and in a run governed by this contract the remote tip
+beyond the anchor implies the round's own publication, which a resumed
+incarnation re-confirms idempotently.
+The native path also suppresses the summary when a declared changes
 outcome has no integrated work behind it, so a no-change attempt posts
 none; and its marker reconciliation reads the comment listing through a
 trusted route that only ever carries the authenticated publisher's own
@@ -1494,9 +1508,11 @@ non-goal.
 deletes the pod. On acceptance, the latch blocks new brief dispatches only;
 shell, brief cancellation, and forge tools stay available so the model can run
 final local validation, commit, and declare `changes`. Every in-flight brief
-reaches terminal, integrates, and publishes, preserving live partial work in
-each per-brief commit. After the last in-flight brief integrates, the model turn
-loop ends, then a dedicated soft-stop finish path reconciles status debt, flushes
+reaches terminal and integrates, preserving live partial work in each per-brief
+commit; every mode but fix-pr publishes each integrated brief as it completes,
+and a fix-pr round publishes once when it ends. After the last in-flight brief
+integrates, the model turn loop ends, then a dedicated soft-stop finish path
+reconciles status debt, flushes
 active operations, and derives the outcome from the world rather than trusting a
 model declaration: `changes` iff the run's work ref holds a tip beyond the
 admission anchor, then republish through the broker (whose re-confirm is
