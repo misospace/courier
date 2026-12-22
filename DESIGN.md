@@ -519,19 +519,22 @@ on the run branch; the declaration never substitutes for that check (#169):
       an approval pinned to another commit is not proof for the observed head.
       The deployment's own operational notices are not participant feedback (#1149). A comment on
       the pull request under settlement is such a notice when the forge attributes it to the
-      deployment's own publisher login, its body carries Courier's first-line notice marker, and
-      the forge reports a publication time for it with no edit after. It is Courier's own write, so
-      it never fences the head approval it follows. All four facts must hold. Only the
+      publisher login the deployment configures for its coordinator writes
+      (`--notice-publisher-identity`), the body's first-line notice marker binds it to a known
+      outcome scope and to this settlement's run, repository, and pull request, and the forge
+      reports a publication time for it with no edit after. It is Courier's own write, so
+      it never fences the head approval it follows. All of those facts must hold. Only the
       forge-attributed login counts. A display name, a bot suffix, or the notice marker Courier
-      writes on the first line of its own comments proves nothing on its own. A comment from another
+      writes on the first line of its own comments proves nothing on its own, and a marker bound to
+      another run, repository, or pull request is not this settlement's write. A comment from another
       account stays feedback, an ordinary comment from the publisher's own account that carries no
       marker stays feedback, and so does a notice the forge does not time or that was edited after
-      publication. The publisher login comes from the configured forge capability: a token
-      credential resolves it through `/user`, and a GitHub App installation credential resolves the
-      bot login through the app JWT (`GET /app`) because the installation transport refuses
-      non-repository-scoped requests. A deployment that cannot establish that login recognizes no
-      notice, and every comment keeps standing as feedback. The rule covers comments only. A review
-      carries a decision, so a review from the same account still counts as feedback.
+      publication. The publisher login is explicit deployment configuration: the observer's read
+      credential never resolves it, because that credential may authenticate as a different account
+      than the coordinator's forge writes, and a GitHub App installation transport refuses the
+      `/user` request an identity lookup needs. A deployment that has not configured the login
+      recognizes no notice, and every comment keeps standing as feedback. The rule covers comments
+      only. A review carries a decision, so a review from the same account still counts as feedback.
       One reading is not parked directly: the #1118 shape — comment-only reviewer
       questions (a COMMENTED review on the observed head) that the pull request's
       forge-reported author then followed with a comment created after the review,

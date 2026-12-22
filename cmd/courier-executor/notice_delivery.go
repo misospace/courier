@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"strconv"
 	"strings"
@@ -31,23 +29,6 @@ var errNoticeCapabilityUnavailable = errors.New("forge comment capability unavai
 // transport message can never be recorded unbounded.
 const maxNoticeReasonBytes = 256
 
-// computeNoticeID is the deterministic notice identity scoped to run, pod
-// incarnation, outcome scope, and intended issue/PR. A retry inside one
-// incarnation recomputes the same identity, so reconciliation recognizes it and
-// never duplicates; a different outcome, target, or incarnation is a genuinely
-// different notice.
-func computeNoticeID(runID, incarnation, scope, repo string, ref int) string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{runID, incarnation, scope, repo, strconv.Itoa(ref)}, "\x00")))
-	return hex.EncodeToString(sum[:])
-}
-
-// noticeMarkerLine is the non-secret identity marker carried in the notice body
-// so an authoritative re-read recognizes this exact notice. It is never model
-// text and never a secret, so it survives redaction unchanged.
-func noticeMarkerLine(identity string) string {
-	return forge.CourierNoticeMarkerPrefix + identity + " -->"
-}
-
 // forgeProvider resolves the configured forge capability seam for a run write.
 // Every forge read and write goes through the returned forge.Provider, never
 // through a forge-specific client method directly.
@@ -74,7 +55,7 @@ func (r reporter) postOutcomeNotice(ctx context.Context, body, outcome string) *
 // reconciles (it is not a decision notice) and keeps the legacy best-effort
 // contract: a forge failure never blocks the handoff.
 func (r reporter) postOutcomeComment(ctx context.Context, body string) {
-	r.deliverNotice(ctx, body, "coverage", false)
+	r.deliverNotice(ctx, body, forge.NoticeScopeCoverage, false)
 }
 
 // deliverNotice writes one notice through the forge capability and records its
@@ -90,7 +71,7 @@ func (r reporter) postOutcomeComment(ctx context.Context, body string) {
 // triggers a blind retry. It is best-effort for the run's ending: the receipt
 // travels on the durable handoff while the ending stands on its own.
 func (r reporter) deliverNotice(ctx context.Context, body, scope string, reconcile bool) *courierv1alpha1.NoticeDelivery {
-	identity := computeNoticeID(r.cfg.RunID, r.cfg.PodUID, scope, r.cfg.Repo, r.cfg.Ref)
+	identity := forge.ComputeNoticeID(r.cfg.RunID, r.cfg.PodUID, scope, r.cfg.Repo, r.cfg.Ref)
 	delivery := &courierv1alpha1.NoticeDelivery{State: courierv1alpha1.NoticeDeliveryNotAttempted, NoticeID: identity}
 
 	if ctx.Err() != nil {
@@ -115,7 +96,7 @@ func (r reporter) deliverNotice(ctx context.Context, body, scope string, reconci
 func (r reporter) deliverNoticeWith(ctx context.Context, delivery *courierv1alpha1.NoticeDelivery, provider noticeForge, body, identity, scope string, reconcile bool) *courierv1alpha1.NoticeDelivery {
 	// Redact the model-authored body, then carry the identity marker ahead of it
 	// so reconciliation can recognize this notice without trusting any model text.
-	notice := noticeMarkerLine(identity) + "\n\n" + r.red.Redact(body)
+	notice := forge.NoticeMarkerLine(identity) + "\n\n" + r.red.Redact(body)
 
 	if reconcile {
 		if !provider.Capabilities().Available(forge.CapabilityListComments).Available {
@@ -212,7 +193,7 @@ func findNoticeComment(ctx context.Context, provider noticeForge, repo string, r
 	if err != nil || !complete {
 		return "", noticeReadInconclusive
 	}
-	marker := noticeMarkerLine(identity)
+	marker := forge.NoticeMarkerLine(identity)
 	for _, comment := range comments {
 		if commentFirstLine(comment.Body) != marker {
 			continue

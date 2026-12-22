@@ -18,59 +18,6 @@ import (
 	"github.com/misospace/courier/internal/forge"
 )
 
-// TestInstallationClientGetViewerResolvesBotLogin pins that a GitHub App
-// installation client resolves its publisher identity through the app JWT
-// (GET /app) instead of /user, which the repository-scoped installation
-// transport refuses.
-func TestInstallationClientGetViewerResolvesBotLogin(t *testing.T) {
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-	var appCalls, userCalls int
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v3/app":
-			appCalls++
-			if r.Method != http.MethodGet {
-				t.Errorf("app lookup method = %s, want GET", r.Method)
-			}
-			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-				t.Errorf("app lookup missing app JWT authorization")
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"slug":"courier"}`)
-		case "/api/v3/user":
-			userCalls++
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = io.WriteString(w, `{"message":"Resource not accessible by installation"}`)
-		case "/api/v3/app/installations/42":
-			_, _ = io.WriteString(w, `{"account":{"login":"acme"}}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-	client, err := NewInstallationClient(InstallationAuth{AppID: 7, InstallationID: 42, Owner: "acme", PrivateKey: privateKey, Endpoint: server.URL + "/api/v3", HTTPClient: server.Client(), Now: func() time.Time { return now }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	viewer, err := client.GetViewer(context.Background())
-	if err != nil {
-		t.Fatalf("GetViewer() error = %v, want the app bot login", err)
-	}
-	if viewer.Login != "courier[bot]" {
-		t.Fatalf("GetViewer() login = %q, want %q", viewer.Login, "courier[bot]")
-	}
-	if appCalls != 1 {
-		t.Fatalf("app lookup calls = %d, want 1", appCalls)
-	}
-	if userCalls != 0 {
-		t.Fatalf("/user calls = %d, want 0 — the installation transport must not receive /user", userCalls)
-	}
-}
-
 func TestInstallationClientRefreshesRepositoryScopedReadToken(t *testing.T) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {

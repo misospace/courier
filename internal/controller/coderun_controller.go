@@ -165,6 +165,13 @@ type CoderRunReconciler struct {
 	// unchanged work is never re-offered through the queue's cooldown.
 	PRFeedback PRFeedbackResolver
 
+	// NoticePublisher is the forge login the deployment's coordinator forge
+	// credential posts its operational notices under (#1149). It is explicit
+	// deployment configuration, never resolved from the observer's read
+	// credential: when empty, no comment is recognized as the deployment's own
+	// operational notice, and every newer comment keeps standing as feedback.
+	NoticePublisher string
+
 	// ReviewerFollowUp, when set, is the optional forge write seam the
 	// declared no-change settlement uses to hand answered reviewer questions
 	// back to the reviewer (#1118): one bounded follow-up notice per run,
@@ -2332,7 +2339,10 @@ func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
 // readNoChangeEvidence reads the forge review state for a declared no-change
 // attempt. It reports false when the reading could not be taken at all — no
 // resolver, an unparseable PR identity, or a failed read — so the caller fails
-// closed rather than infer a verdict.
+// closed rather than infer a verdict. The notice posture carries the
+// deployment's configured publisher and this settlement's run, repository, and
+// pull-request context, so the reading verifies any operational notice against
+// the settlement it would excuse (#1149).
 func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, bool) {
 	if r.PRFeedback == nil {
 		return PRFeedbackEvidence{}, false
@@ -2341,7 +2351,8 @@ func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *cour
 	if err != nil || number <= 0 {
 		return PRFeedbackEvidence{}, false
 	}
-	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA)
+	notices := PRFeedbackNotices{Publisher: r.NoticePublisher, RunID: run.Name, Ref: number}
+	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA, notices)
 	if err != nil {
 		log.FromContext(ctx).V(1).Info("no-change feedback evidence unavailable; failing closed",
 			"run", run.Name, "error", err.Error())
@@ -3667,7 +3678,7 @@ func boundedNoticeDelivery(in *courierv1alpha1.NoticeDelivery) *courierv1alpha1.
 	}
 	return &courierv1alpha1.NoticeDelivery{
 		State:     in.State,
-		NoticeID:  bound(in.NoticeID, 128),
+		NoticeID:  bound(in.NoticeID, 512),
 		CommentID: bound(in.CommentID, 128),
 	}
 }

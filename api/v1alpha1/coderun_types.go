@@ -600,11 +600,14 @@ const (
 type NoticeDelivery struct {
 	// State is the bounded delivery state.
 	State NoticeDeliveryState `json:"state"`
-	// NoticeID is the deterministic identity scoped to run, incarnation,
-	// outcome, and intended target, so reconciliation recognizes the same notice
-	// and never duplicates it.
+	// NoticeID is the deterministic notice identity — the structured
+	// "scope runID incarnation repo ref" binding the forge notice marker
+	// carries (#1149) — scoped to run, incarnation, outcome, and intended
+	// target, so reconciliation recognizes the same notice and never
+	// duplicates it. The bound admits the worst-case binding of a
+	// maximum-length run name, pod UID, scope, owner/repo, and reference.
 	// +optional
-	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:MaxLength=512
 	NoticeID string `json:"noticeID,omitempty"`
 	// CommentID is the forge-assigned comment identity, recorded only when a
 	// write response or an authoritative re-read observed it.

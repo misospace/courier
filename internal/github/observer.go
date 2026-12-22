@@ -299,16 +299,20 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 // request identities: a listed reviewer's head-correlated approval may settle
 // where a human-association approval would, but an approval by the pull
 // request's own author never settles through the policy. The reading also
-// resolves the deployment's own publisher login, the only trusted evidence
-// that a comment is the operator's own write (#1149): a publisher that cannot
-// be established leaves every comment standing as participant feedback, so the
-// reading proceeds exactly as it does without one. Every listing must be
-// complete and the head current to decide: a listing that hit its page cap,
-// or a pull request head that no longer equals the observed head, is an error,
-// so the caller fails closed rather than certifying stale or partial
-// evidence. Any other error — invalid input, an unsupported capability, or a
-// failed read — likewise means the evidence is incomplete.
-func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string) (controller.PRFeedbackEvidence, error) {
+// applies the caller's notice posture (#1149): notices carries the
+// deployment's configured publisher login and the settlement context, and the
+// reading verifies any operational notice against them — the observer never
+// resolves a publisher identity from its own credential, which may
+// authenticate as a different account than the coordinator's forge writes. A
+// publisher the deployment has not configured leaves every comment standing as
+// participant feedback, so the reading proceeds exactly as it does without
+// one. Every listing must be complete and the head current to decide: a
+// listing that hit its page cap, or a pull request head that no longer equals
+// the observed head, is an error, so the caller fails closed rather than
+// certifying stale or partial evidence. Any other error — invalid input, an
+// unsupported capability, or a failed read — likewise means the evidence is
+// incomplete.
+func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string, notices controller.PRFeedbackNotices) (controller.PRFeedbackEvidence, error) {
 	if strings.TrimSpace(repo) == "" {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty repository")
 	}
@@ -344,10 +348,6 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	if !reviewComplete {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: inline-comment listing for %s#%d hit the %d-page cap; comments beyond it were never seen", repo, number, conversationListPageCap)
 	}
-	// The deployment's own publisher login is the only trusted evidence that a
-	// comment is the operator's own write (#1149); an identity that cannot be
-	// established leaves every comment standing as participant feedback.
-	notices := controller.PRFeedbackNotices{Publisher: o.publisherLogin(ctx, provider)}
 	// Head currency is read last so a commit arriving during any listing above moves the head and fails this check closed.
 	pull, err := provider.ReadPullRequest(ctx, ref)
 	if err != nil {
@@ -362,19 +362,6 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 		Author: pull.Author,
 	}, notices)
 	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
-}
-
-// publisherLogin resolves the forge login the deployment's own credential
-// authenticates as, through the provider's identity capability — the same
-// capability the executor's notice reconciliation uses. A lookup that fails
-// leaves the identity unestablished: the reading then proceeds with no
-// publisher, so no comment is recognized as the deployment's own.
-func (o Observer) publisherLogin(ctx context.Context, provider *Provider) string {
-	login, err := provider.AuthenticatedPublisher(ctx)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(login)
 }
 
 func splitRepository(repository string) (string, string, error) {

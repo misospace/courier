@@ -164,6 +164,7 @@ func main() {
 	var runNamespace string
 	var ownedNamespaces stringSliceValue
 	var trustedReviewers stringSliceValue
+	var noticePublisherIdentity string
 	var leaderElectionID string
 	var brokerTokenReviewClusterRole string
 	var harnessImage string
@@ -218,6 +219,7 @@ func main() {
 	flag.StringVar(&runNamespace, "run-namespace", "", "Secure mode: the namespace dedicated to run workloads.")
 	flag.Var(&ownedNamespaces, "owned-namespace", "Repeatable run namespace this deployment owns (#632); a run outside the owned set is a strict no-op. Empty keeps the single-controller default: secure mode owns --run-namespace, legacy mode owns every namespace.")
 	flag.Var(&trustedReviewers, "trusted-reviewer", "Repeatable opt-in trusted reviewer for no-change review settlement (#1117); shaped owner/repo=login, naming a forge identity whose current-head approvals may settle a declared no-change fix-pr attempt for exactly that repository. The policy never accepts a trusted reviewer's approval of its own pull request, and the human-association default is unchanged for repositories the policy does not name. Empty disables the policy.")
+	flag.StringVar(&noticePublisherIdentity, "notice-publisher-identity", "", "Forge login the deployment's coordinator forge credential posts its operational notices under (#1149). Explicit deployment configuration — never resolved from the observer's read credential, which may authenticate as a different account. When set, a comment the forge attributes to this login whose first-line notice marker binds it to the settling run, repository, and pull request does not fence a current-head approval. Empty disables operational-notice recognition: every newer comment stands as feedback.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Lease name for leader election. Two releases sharing an operator namespace need distinct IDs; separate operator namespaces do not (#632).")
 	flag.StringVar(&brokerTokenReviewClusterRole, "broker-tokenreview-cluster-role", defaultBrokerTokenReviewClusterRole, "Name of the chart-provided ClusterRole granting broker TokenReview creation; a side-by-side release renders a distinct name so the fixed cluster-scoped name never collides (#632).")
 	flag.StringVar(&harnessImage, "harness-image", defaultsHarnessImage, "Secure mode: image carrying courier-control, courier-worker, and courier-broker.")
@@ -1184,6 +1186,7 @@ func main() {
 		Observer:                   worldObserver,
 		PullRequests:               pullRequestReader(worldObserver),
 		PRFeedback:                 prFeedbackResolver(worldObserver),
+		NoticePublisher:            strings.TrimSpace(noticePublisherIdentity),
 		ReviewerFollowUp:           reviewerFollowUpPoster(commentObserver),
 		WorkItemComments:           workItemCommenter(commentObserver),
 		WorkItemLinks:              workItemLinker(commentObserver),

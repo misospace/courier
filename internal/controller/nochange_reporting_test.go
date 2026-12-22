@@ -138,7 +138,7 @@ func TestNoChangeResolvedForgeEvidenceReachesAlreadyAddressedOnTheWire(t *testin
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"dispatch": adapter}),
 		StatusWriter: fakeStatusWriter{client: kube},
 		Observer:     fakeWorldObserver{observation: greenObservation("unchanged-head", "test")},
-		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string, _ PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			if headSHA != "unchanged-head" {
 				t.Errorf("resolver head = %q, want unchanged-head", headSHA)
 			}
@@ -204,7 +204,7 @@ func TestNoChangeUnknownReviewParksForOperatorOnTheWire(t *testing.T) {
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"dispatch": adapter}),
 		StatusWriter: fakeStatusWriter{client: kube},
 		Observer:     fakeWorldObserver{observation: greenObservation("unchanged-head", "test")},
-		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string, _ PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			if headSHA != "unchanged-head" {
 				t.Errorf("resolver head = %q, want unchanged-head", headSHA)
 			}

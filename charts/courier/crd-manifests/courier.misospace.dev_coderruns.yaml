@@ -1389,10 +1389,13 @@ spec:
                         type: string
                       noticeID:
                         description: |-
-                          NoticeID is the deterministic identity scoped to run, incarnation,
-                          outcome, and intended target, so reconciliation recognizes the same notice
-                          and never duplicates it.
-                        maxLength: 128
+                          NoticeID is the deterministic notice identity — the structured
+                          "scope runID incarnation repo ref" binding the forge notice marker
+                          carries (#1149) — scoped to run, incarnation, outcome, and intended
+                          target, so reconciliation recognizes the same notice and never
+                          duplicates it. The bound admits the worst-case binding of a
+                          maximum-length run name, pod UID, scope, owner/repo, and reference.
+                        maxLength: 512
                         type: string
                       state:
                         description: State is the bounded delivery state.

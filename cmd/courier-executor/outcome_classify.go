@@ -9,6 +9,7 @@ import (
 	"fmt"
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/forge"
 	"github.com/misospace/courier/internal/git"
 	courierlog "github.com/misospace/courier/internal/log"
 	"io"
@@ -36,12 +37,14 @@ const (
 	terminalCategoryForgeUnavailable       = courierv1alpha1.TerminalDiagnosticCategoryForgeUnavailable
 )
 
-// The outcome kinds the coordinator may declare (#169).
+// The outcome kinds the coordinator may declare (#169). The two notice
+// scopes double as the forge notice identity vocabulary (#1149): the notice
+// delivery carries the declared outcome as its scope.
 const (
 	outcomeChanges         = "changes"
 	outcomeNoChangeNeeded  = "no_change_needed"
-	outcomeNeedsDecision   = "needs_decision"
-	outcomeBlockedExternal = "blocked_external"
+	outcomeNeedsDecision   = forge.NoticeScopeNeedsDecision
+	outcomeBlockedExternal = forge.NoticeScopeBlockedExternal
 	outcomeEscalated       = "escalated"
 )
 
