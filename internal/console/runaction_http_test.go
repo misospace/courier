@@ -527,6 +527,39 @@ func TestSoftStopSubmitTransportLossDoesNotClaimNoControlRecord(t *testing.T) {
 	assertSoftStopControlUnknown(t, body)
 }
 
+// TestSoftStopSubmitBodyLossAfterAcceptIsUncertainNotMismatch pins the
+// lost-body case the status-based classification cannot see: the API records
+// the request and sends its 202 head, but the body carrying the result is
+// lost mid-read. The page must say the request may or may not have been
+// recorded and point at the run state — not claim the configured URL is not
+// the actions API, which would send the operator chasing a misconfiguration
+// while the stop may already be on its way.
+func TestSoftStopSubmitBodyLossAfterAcceptIsUncertainNotMismatch(t *testing.T) {
+	lostBody := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		// A complete 202 head advertising far more body than ever arrives.
+		conn.Write([]byte("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"result\":\"requ"))
+		conn.Close()
+	})
+	f := newActionFixtureWithActionsHandler(t, "Running", "team-a", lostBody)
+	_, confirm := f.get(t, "/runs/r1/soft-stop")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+	_, body := f.postForm(t, "/runs/r1/soft-stop", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
+	if !strings.Contains(body, "may or may not have been recorded") {
+		t.Fatalf("body loss after accept not classified uncertain:\n%s", body)
+	}
+	if strings.Contains(body, "did not answer as the operator actions API") {
+		t.Fatalf("body loss after accept classified as URL mismatch:\n%s", body)
+	}
+	assertSoftStopControlUnknown(t, body)
+}
+
 func TestSoftStopSubmitRequestedWithoutControlObjectIsNotClaimed(t *testing.T) {
 	// The action API answers requested before the controller projects the
 	// status record, so a 2xx may omit control: that is unknown, not none.

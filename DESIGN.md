@@ -1391,9 +1391,13 @@ A request addressed to a dead incarnation is void, never handed to its
 replacement: graceful handoff is not rescue, and crash/liveness recovery remains
 the fallback. On relaunch the controller clears `status.controlRequest` and
 surfaces `SoftStopObserved`, reason `Unacknowledged`, for a request the named
-incarnation never acknowledged; the condition clears on a fresh annotation or
-acknowledgement, and the operator drops `status.controlRequest` when the run
-reaches a terminal phase. Re-targeting requires a new annotation value.
+incarnation never acknowledged. The same disarm covers an annotation written
+but not yet projected when the incarnation dies: ingress writes the annotation
+before the controller stamps the record, so an annotation left armed in that gap
+is remembered as disarmed too, and the replacement is never handed it. The
+condition clears on a fresh annotation or acknowledgement, and the operator drops
+`status.controlRequest` when the run reaches a terminal phase. Re-targeting
+requires a new annotation value.
 
 **Acknowledgement and idempotency.** The annotation value is the opaque request
 ID. If `status.controlRequest.id` already equals the current annotation value,

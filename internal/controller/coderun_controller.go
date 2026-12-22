@@ -2045,21 +2045,41 @@ func clearSoftStopCondition(run *courierv1alpha1.CoderRun) {
 func softStopBeforeRelaunch(run *courierv1alpha1.CoderRun, now time.Time) {
 	record := run.Status.ControlRequest
 	if record == nil {
+		// The annotation can outrun the record: ingress writes it before the
+		// controller projects status, so an incarnation torn down in the gap
+		// leaves the request armed with nothing to disarm. The annotation
+		// still names a request addressed to the dying incarnation, so it is
+		// remembered as disarmed unacknowledged — the same observation a
+		// projected request leaves — and the replacement is never handed it.
+		// An oversized value can never become a record and stays inert, as
+		// syncSoftStop treats it.
+		if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" &&
+			len(id) <= maxSoftStopRequestIDLength && !softStopDisarmed(run, id) {
+			observeSoftStopDisarm(run, id, now)
+		}
 		return
 	}
 	if ack := run.Status.ControlRequestAck; ack == nil || ack.ID != record.ID {
-		apimeta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
-			Type:               courierv1alpha1.ConditionSoftStopObserved,
-			Status:             metav1.ConditionTrue,
-			Reason:             courierv1alpha1.ConditionReasonUnacknowledged,
-			Message:            softStopDisarmMessage(record.ID),
-			LastTransitionTime: metav1.NewTime(now),
-		})
+		observeSoftStopDisarm(run, record.ID, now)
 	}
 	// Only the request is disarmed: an acknowledgement (matching or older)
 	// stays as the settled-value memory that keeps a repeated annotation
 	// from re-targeting the replacement.
 	run.Status.ControlRequest = nil
+}
+
+// observeSoftStopDisarm records the fixed unacknowledged observation that
+// disarms a request value. syncSoftStop refuses any re-stamp whose value
+// matches it, so a torn-down incarnation's request never reaches its
+// replacement while the observation stands.
+func observeSoftStopDisarm(run *courierv1alpha1.CoderRun, id string, now time.Time) {
+	apimeta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type:               courierv1alpha1.ConditionSoftStopObserved,
+		Status:             metav1.ConditionTrue,
+		Reason:             courierv1alpha1.ConditionReasonUnacknowledged,
+		Message:            softStopDisarmMessage(id),
+		LastTransitionTime: metav1.NewTime(now),
+	})
 }
 
 // controllerHeadRef reconstructs the run's resolved head identity from its

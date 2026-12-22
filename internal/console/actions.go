@@ -186,7 +186,16 @@ func (c *httpActionsClient) post(ctx context.Context, suffix, name string, body 
 		return actionOutcome{kind: actionUncertain}
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxActionResponse))
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxActionResponse))
+	// A 2xx means the API recorded the request. When the body carrying the
+	// result is lost mid-read, the honest answer is uncertain, not a named
+	// outcome: the request may or may not have been recorded, and the run
+	// detail is the authority on what stands. Non-2xx replies classify by
+	// status alone — their body carries only a bounded reason, and the
+	// request was not recorded.
+	if readErr != nil && (resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusOK) {
+		return actionOutcome{kind: actionUncertain}
+	}
 	return classifyActionResponse(resp.StatusCode, data)
 }
 

@@ -322,6 +322,52 @@ func TestSoftStopDisarmedValueNeverRetargets(t *testing.T) {
 	}
 }
 
+// TestSoftStopUnprojectedAnnotationDisarmedAtRelaunch pins the async gap the
+// write-side precondition cannot fence: ingress records the annotation before
+// the controller projects the record, and the incarnation dies in between, so
+// the relaunch finds no record to disarm. The annotation still names a request
+// addressed to the torn-down incarnation: it is remembered as disarmed
+// unacknowledged, and the replacement is never handed it.
+func TestSoftStopUnprojectedAnnotationDisarmedAtRelaunch(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "req-1"}
+	run.Status.Restarts = 1
+	// No projected record: the incarnation was torn down before syncSoftStop
+	// could stamp one.
+	c := phaseClient(t, run)
+	r := softStopReconciler(t, c, now)
+
+	if _, err := r.relaunchAfterInfraLoss(context.Background(), run, podLostReason, podLostEventReason, nil); err != nil {
+		t.Fatalf("relaunchAfterInfraLoss: %v", err)
+	}
+	cond := apimeta.FindStatusCondition(run.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != courierv1alpha1.ConditionReasonUnacknowledged {
+		t.Fatalf("SoftStopObserved = %+v, want True/Unacknowledged", cond)
+	}
+	if cond.Message != softStopDisarmMessage("req-1") {
+		t.Fatalf("SoftStopObserved message = %q, want the unprojected value %q recorded", cond.Message, "req-1")
+	}
+	got := getRun(t, c, "run")
+	if cond := apimeta.FindStatusCondition(got.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved); cond == nil || cond.Message != softStopDisarmMessage("req-1") {
+		t.Fatalf("persisted SoftStopObserved = %+v, want the disarm memory", cond)
+	}
+
+	// The replacement reaches Running with the annotation still armed: it must
+	// not be handed the predecessor's request.
+	replacement := getRun(t, c, "run")
+	replacement.Status.Phase = courierv1alpha1.PhaseRunning
+	replacement.ResourceVersion = ""
+	c2 := phaseClient(t, replacement, liveCoordinator(replacement, "22222222-2222-3333-4444-555555555555"))
+	r2 := softStopReconciler(t, c2, now)
+	if err := r2.syncSoftStop(context.Background(), replacement, []corev1.Pod{*liveCoordinator(replacement, "22222222-2222-3333-4444-555555555555")}); err != nil {
+		t.Fatalf("syncSoftStop: %v", err)
+	}
+	if got := getRun(t, c2, "run"); got.Status.ControlRequest != nil {
+		t.Fatalf("replacement was handed the unprojected predecessor's request: %+v", got.Status.ControlRequest)
+	}
+}
+
 func TestSoftStopTerminalClearsRequestAndAck(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)

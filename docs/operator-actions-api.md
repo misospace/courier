@@ -73,6 +73,17 @@ projection of its own record; the response then carries no record rather than
 the predecessor's, and the caller reports the new request's state as not yet
 reported.
 
+Replay detection keys on the current annotation value: a duplicate of the
+recorded request id answers idempotently. A delayed duplicate of an older
+request whose annotation has since been superseded is not a replay — its
+precondition still matches while the attempt state is unchanged, so it can
+re-arm the annotation with the older id. The outcome stays bounded: a request
+that passes the attempt precondition carries the same action intent toward the
+same attempt, so the run still receives one request toward that attempt's
+coordinator, the controller's per-incarnation fencing and consumed-id memory
+govern execution, and the run detail is the authority on what stands. The
+durable request id may attribute to the re-armed value.
+
 ## What the server checks first
 
 The server answers in order, and a failure at any step stops the action before
