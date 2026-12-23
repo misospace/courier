@@ -863,7 +863,7 @@ externalCapacity:
     - capacityID: codex-plan
       provider: codex
       baseURL: unix:///run/codex/app-server.sock
-      accountId: acc_123          # optional: pin the account the reading must belong to
+      accountId: acc_123          # required: pin the account the reading must belong to
       blockAtPercent: 20
       resumeAtPercent: 40
 ```
@@ -872,12 +872,11 @@ The check needs `baseURL`, and `baseURL` must use the `unix://` scheme with an
 absolute path. It has no `modelName`, no `query`, and no `maxSampleAgeSeconds`
 and it rejects `credentialSecretName` and `credentialSecretKey`: the provider
 presents no bearer anywhere, so a configured credential would fake an
-authentication that never happens. It takes one optional field, `accountId`,
-that pins the account the reading must belong to. The app-server names the
-account in every rate-limits read, so set `accountId`
-to that id. A response that names no account,
-or names a different one, fails the check closed: a re-signed-in app-server
-then blocks the identity instead of gating it on another account's allowance.
+authentication that never happens. `accountId` is required. It pins the account
+that every reading must belong to. The app-server names the account in each
+rate-limits read. A missing pin, a missing response account, or a different
+account fails the check closed. If the app-server signs in to a different
+account, Courier blocks the identity instead of using that account's allowance.
 
 The app-server refuses a WebSocket request that carries an `Origin` header,
 and a Go client sends none, so the handshake matches what the app-server

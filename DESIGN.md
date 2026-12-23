@@ -1142,8 +1142,9 @@ no remaining allowance. A spend cap with nothing left also reports no
 remaining allowance. The Codex plan bucket must name a known ChatGPT plan: the
 separately billed gateway path reports no plan type at all, and a plan the
 protocol does not know fails the observation closed. The response must also
-name the account the reading belongs to, and the check's optional `accountId`
-pins that account. A reading for another account is an invalid observation.
+name the account the reading belongs to, and the check must pin `accountId`
+to that account. A missing pin or a reading for another account is an invalid
+observation.
 
 A quota window, or the individual spend cap's own reset time, that reset more
 than a minute ago carries no current capacity, so the observation is stale; the
@@ -1165,8 +1166,7 @@ provider presents no bearer anywhere, so a configured credential would fake an
 authentication the transport never enforces. The operator mounts the socket
 into the manager only, and the socket file's permissions are the access
 control. The provider has no model dimension, no query, and no backend sample
-bound, and it takes an optional `accountId` that pins the account a reading must
-belong to.
+bound. It requires `accountId` to pin the account a reading must belong to.
 A fourth builtin provider, `zai`, observes the remaining allowance of a Z.ai
 Coding Plan subscription (#983). The check names a capacity identity and a
 Secret key that holds a Coding Plan API key, and it takes no model name

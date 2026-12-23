@@ -238,7 +238,7 @@ externalCapacity:
   # - capacityID: codex-plan
   #   provider: codex
   #   baseURL: unix:///run/codex/app-server.sock
-  #   accountId: acc_123          # optional: pin the account the reading must
+  #   accountId: acc_123          # required: pin the account the reading must
   #                               # belong to; a reading for another account
   #                               # fails the check closed
   #   blockAtPercent: 20        # block new work at or below this remaining percent

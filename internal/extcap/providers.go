@@ -39,8 +39,10 @@ type providerSpec struct {
 	// presents no bearer anywhere, so configuring one is a wiring mistake
 	// that would fake an authentication the transport never enforces (#985).
 	forbidsCredential bool
+	// requiresAccountID rejects an empty account pin (#985).
+	requiresAccountID bool
 	// supportsAccountID marks a provider whose reading names the account it
-	// belongs to, so a check may pin that account and a reading for another
+	// belongs to, so a check can pin that account and a reading for another
 	// account fails closed (#985).
 	supportsAccountID bool
 	newProvider       func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error)
@@ -66,6 +68,7 @@ var builtinProviders = map[string]providerSpec{
 	ProviderCodex: {
 		unixSocketEndpoint: true,
 		forbidsCredential:  true,
+		requiresAccountID:  true,
 		supportsAccountID:  true,
 		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
 			return newCodexProvider(cfg, client, lookup)

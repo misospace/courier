@@ -160,6 +160,7 @@ func codexCheck(baseURL string) CheckConfig {
 		CapacityID:   "codex-pool",
 		ProviderName: ProviderCodex,
 		BaseURL:      baseURL,
+		AccountID:    "acc_123",
 	}
 }
 
@@ -532,8 +533,7 @@ func TestCodexPlanType(t *testing.T) {
 	}
 }
 
-// TestCodexAccountBinding pins that a reading belongs to a named account, and
-// that a check may pin the account it expects.
+// TestCodexAccountBinding pins that the check and reading name the same account.
 func TestCodexAccountBinding(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -542,9 +542,10 @@ func TestCodexAccountBinding(t *testing.T) {
 		wantErr   bool
 	}{
 		{
-			name:    "response names no account",
-			frame:   codexFrameFor(`"ordinaryUsageAllowed":true`, `"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
-			wantErr: true,
+			name:      "response names no account",
+			frame:     codexFrameFor(`"ordinaryUsageAllowed":true`, `"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
+			accountID: "acc_123",
+			wantErr:   true,
 		},
 		{
 			name:      "response names another account",
@@ -556,10 +557,6 @@ func TestCodexAccountBinding(t *testing.T) {
 			name:      "response names the expected account",
 			frame:     codexFrame(`"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
 			accountID: "acc_123",
-		},
-		{
-			name:  "check pins no account",
-			frame: codexFrame(`"planType":"plus","primary":{"usedPercent":10},"secondary":null`),
 		},
 	}
 	for _, tc := range cases {
@@ -933,6 +930,14 @@ func TestCodexRegistryMovesBlockedThenAvailable(t *testing.T) {
 	posture, ok = r.Posture("codex-pool")
 	if !ok || posture.State != StateAvailable || posture.RemainingPercent != 80 {
 		t.Fatalf("posture = %+v ok=%v, want available/80", posture, ok)
+	}
+}
+
+func TestNewCodexProviderRequiresAccountID(t *testing.T) {
+	cfg := codexCheck("unix:///run/app-server/app-server.sock")
+	cfg.AccountID = " \t"
+	if _, err := newCodexProvider(cfg, NewHTTPClient(), nil); err == nil {
+		t.Fatal("newCodexProvider without an account pin = nil error, want rejection")
 	}
 }
 

@@ -411,6 +411,7 @@ func codexConfig(baseURL string) CheckConfig {
 		CapacityID:   "codex-pool",
 		ProviderName: ProviderCodex,
 		BaseURL:      baseURL,
+		AccountID:    "acc_123",
 	}
 }
 
@@ -425,6 +426,15 @@ func TestValidateCheckCodex(t *testing.T) {
 		wantErr string
 	}{
 		{"valid socket accepted", codexConfig("unix:///run/app-server/app-server.sock"), ""},
+		{
+			"blank accountId rejected",
+			func() CheckConfig {
+				c := codexConfig("unix:///run/app-server/app-server.sock")
+				c.AccountID = " \t"
+				return c
+			}(),
+			"accountId is required",
+		},
 		{"triple-slash socket carries no userinfo", codexConfig("unix:///x.sock"), ""},
 		{"107-byte socket path accepted", codexConfig("unix:///s/" + strings.Repeat("a", 104)), ""},
 		{

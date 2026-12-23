@@ -82,6 +82,9 @@ func ValidateCheck(cfg *CheckConfig) error {
 		return fmt.Errorf("%s: provider %q has no model dimension; modelName %q is not supported", name, cfg.ProviderName, cfg.ModelName)
 	}
 	cfg.AccountID = strings.TrimSpace(cfg.AccountID)
+	if spec.requiresAccountID && cfg.AccountID == "" {
+		return fmt.Errorf("%s: accountId is required provider %q", name, cfg.ProviderName)
+	}
 	if cfg.AccountID != "" {
 		if !spec.supportsAccountID {
 			return fmt.Errorf("%s: provider %q does not report an account; accountId is not supported", name, cfg.ProviderName)

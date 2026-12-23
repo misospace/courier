@@ -86,7 +86,9 @@ func TestCodexAppServerCompatibilityRateLimitsShape(t *testing.T) {
 		t.Fatalf("app-server never listened on its socket: %v\n%s", err, serverOut.String())
 	}
 
-	p, err := newCodexProvider(codexCheck("unix://"+socketPath), nil, nil)
+	cfg := codexCheck("unix://" + socketPath)
+	cfg.AccountID = "account-123"
+	p, err := newCodexProvider(cfg, nil, nil)
 	if err != nil {
 		t.Fatalf("newCodexProvider: %v", err)
 	}

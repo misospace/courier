@@ -103,10 +103,9 @@ type CheckConfig struct {
 	// pinned to one measured model defaults an empty name to it and
 	// rejects any other value.
 	ModelName string `json:"modelName" yaml:"modelName"`
-	// AccountID pins the upstream account a reading must belong to. A provider
-	// that reports which account a reading belongs to rejects a reading that
-	// names a different account; a provider that reports no account refuses a
-	// set value (#985).
+	// AccountID pins the upstream account a reading must belong to. Providers
+	// that require account binding reject an empty value; providers that report
+	// no account reject a configured value (#985).
 	AccountID string `json:"accountId,omitempty" yaml:"accountId,omitempty"`
 	// BlockAtPercent and ResumeAtPercent are pointers so an explicit 0 is
 	// distinguishable from an unset key: unset takes the default, while an

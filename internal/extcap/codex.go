@@ -78,6 +78,10 @@ type codexProvider struct {
 // and the provider presents no credential.
 func newCodexProvider(cfg CheckConfig, _ *http.Client, _ TokenFunc) (*codexProvider, error) {
 	name := fmt.Sprintf("check %q: provider %q", cfg.CapacityID, cfg.ProviderName)
+	cfg.AccountID = strings.TrimSpace(cfg.AccountID)
+	if cfg.AccountID == "" {
+		return nil, fmt.Errorf("%s: accountId is required", name)
+	}
 	socketPath, err := unixSocketPath(name, cfg.BaseURL)
 	if err != nil {
 		return nil, err
@@ -390,14 +394,17 @@ func codexPlanBucket(limits codexRateLimits) (codexBucket, error) {
 	return *limits.RateLimits, nil
 }
 
-// codexAccountMatches pins the reading to the account it belongs to: the
-// response must name an account, and a check that pins one demands the same
+// codexAccountMatches requires the check and response to name the same
 // account. The ids themselves never enter the error text.
 func codexAccountMatches(limits codexRateLimits, expectedAccountID string) error {
+	expected := strings.TrimSpace(expectedAccountID)
+	if expected == "" {
+		return fmt.Errorf("%w: the check does not pin an account", ErrInvalid)
+	}
 	if limits.AccountID == nil || strings.TrimSpace(*limits.AccountID) == "" {
 		return fmt.Errorf("%w: the response names no account", ErrInvalid)
 	}
-	if expected := strings.TrimSpace(expectedAccountID); expected != "" && *limits.AccountID != expected {
+	if *limits.AccountID != expected {
 		return fmt.Errorf("%w: the response names a different account than the check expects", ErrInvalid)
 	}
 	return nil
