@@ -2,13 +2,9 @@ package extcap
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"strings"
 )
 
@@ -22,10 +18,9 @@ const (
 	// and must never gate coding admission (#981).
 	minimaxCodingModel = "general"
 
-	miniMaxDefaultBaseURL     = "https://www.minimax.io"
-	miniMaxRemainsPath        = "/v1/token_plan/remains"
-	maxMiniMaxResponseBytes   = 1 << 20
-	miniMaxRequestContentType = "application/json"
+	miniMaxDefaultBaseURL   = "https://www.minimax.io"
+	miniMaxRemainsPath      = "/v1/token_plan/remains"
+	maxMiniMaxResponseBytes = 1 << 20
 )
 
 // minimaxProvider reads MiniMax's subscription-plan remains endpoint. The
@@ -76,44 +71,9 @@ func (p *minimaxProvider) Remaining(ctx context.Context) (float64, error) {
 		return 0, fmt.Errorf("minimax: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
 	}
 	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + miniMaxRemainsPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return 0, fmt.Errorf("minimax: build request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", miniMaxRequestContentType)
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		// Fixed-text refusal or the bare transport cause: both the
-		// redirect wrapper and url.Error quote a URL, and an admin-set
-		// baseURL path or a poisoned Location can carry credentials.
-		if errors.Is(err, errRedirectRefused) {
-			return 0, errRedirectRefused
-		}
-		var targetErr *url.Error
-		if errors.As(err, &targetErr) {
-			return 0, fmt.Errorf("minimax: request failed: %w", targetErr.Err)
-		}
-		return 0, fmt.Errorf("minimax: request failed: %w", err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxMiniMaxResponseBytes))
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("minimax: unexpected HTTP status %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMiniMaxResponseBytes+1))
-	if err != nil {
-		return 0, fmt.Errorf("minimax: read response: %w", err)
-	}
-	if len(body) > maxMiniMaxResponseBytes {
-		return 0, fmt.Errorf("minimax: response exceeds %d bytes", maxMiniMaxResponseBytes)
-	}
 	var document minimaxResponse
-	if err := json.Unmarshal(body, &document); err != nil {
-		return 0, fmt.Errorf("minimax: decode response: %w", err)
+	if err := fetchQuotaDocument(ctx, p.client, endpoint, "minimax", "Bearer "+token, maxMiniMaxResponseBytes, &document); err != nil {
+		return 0, err
 	}
 	// MiniMax rides business errors on HTTP 200; base_resp is required to be
 	// present and zero for the payload to be trusted.

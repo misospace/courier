@@ -126,27 +126,36 @@ role.
 
 ### Modes
 
-- **resolve-issue** — "Open a PR to address {{issue}}. Run relevant local
-  validation, publish the change, and hand off for external verification. Route
+- **resolve-issue** — "Open a PR to address {{issue}}. Read the requirements
+  this run was given before you change code, and check the finished change
+  against each one before you publish. Run relevant local validation, publish
+  the change, and hand off for external verification. Route
   every forge read and write through the configured forge capability, not a
   forge-specific CLI. Delegate implementation, research, and review to
   sub-agents, but you own completion: integrate and validate their work, then
   run relevant local validation against the integrated changes yourself before
   declaring completion and fix failures before declaring completion. Commit and push the run branch,
   and open or update the pull request yourself — never stop at a local commit or
-  branch when a pull request is required. Publish only to the run branch
+  branch when a pull request is required. Read the whole diff the way a
+  reviewer would, and run the repository's own lint, build, and test commands,
+  before you publish. Publish only to the run branch
   {{branch}} and never create or publish work from any other branch."
 - **fix-pr** — "Take over PR #{{pr}}. Inspect the current pull request state,
   CI/checks, and existing review feedback to determine what work is needed;
   address feedback already present without repeatedly searching for new reviews.
-  Run relevant local validation, publish the change, and hand off for external
+  Work the review's findings one by one, verify each finding against the
+  current head before you edit it, and identify the underlying invariant or
+  failure class behind each finding to inspect related paths. Run relevant local validation, publish the
+  change, and hand off for external
   verification. Route every forge read and write through the configured forge
   capability, not a forge-specific CLI. Delegate implementation, research, and
   review to sub-agents, but you own completion: integrate and validate their
   work, then run relevant local validation against the integrated changes
   yourself before declaring completion and fix failures before declaring completion. Commit and
   push the run branch, and open or update the pull request yourself — never stop
-  at a local commit or branch when a pull request is required. Publish only to
+  at a local commit or branch when a pull request is required. Read the whole
+  diff the way a reviewer would, and run the repository's own lint, build, and
+  test commands, before you publish. Publish only to
   the run branch {{branch}} and never create or publish work from any other
   branch."
 
@@ -158,6 +167,22 @@ coordinator receives them too. A `merge-conflict` assignment additionally
 requires resolving the reported conflict or truthfully reporting that it
 remains unresolved; a review approval does not complete a conflict-repair
 task.
+
+Each mode that authors code carries three contracts of its own, and they exist
+to keep a pull request out of another review round (#1155). The requirements
+contract makes the coordinator read the requirements the run was given before
+it writes code, and check the finished change against each one before it
+publishes. It renders in the resolve-issue and contribute modes. The remediation
+contract makes the coordinator work a review's findings one by one, verify
+each finding against the current head, identify the underlying invariant or
+failure class behind each finding and inspect related paths for the same
+class, and report a finding that no longer reproduces instead of guessing. It renders in every fix-pr goal, whether or not
+the reviewer's machine-readable handoff is present, because findings also
+arrive as ordinary review prose. The self-review contract makes the
+coordinator read its own diff the way a reviewer would, and run the
+repository's own lint, build, and test commands, before it publishes. It
+renders in every mode that authors code. The rebase mode carries none of the
+three, because its execution is trusted and mechanical.
 
 A secure fix-pr launch additionally consumes the pull-request reviewer's
 machine-readable remediation handoff (`review-handoff/v1`, #755) when the
@@ -174,12 +199,12 @@ published most recently: a comment's last edit (its republish) or creation, a
 native review's submission. Container order carries no precedence, and the
 payload's opaque `review_id` is never a freshness signal. The validated payload
 rides the goal verbatim, bounded, framed as
-untrusted task data: the coordinator resolves every blocker and major finding,
-handles minor findings per repository policy, and re-verifies each finding
-against the current head. No trusted handoff — unset identity, no reviewer
-body for this head, or a failed read — launches the pre-handoff goal unchanged:
-structured fix input improves the coordinator's own feedback inspection and is
-never a launch precondition.
+untrusted task data. The remediation contract tells the coordinator how to work
+the findings that payload names, and it does so whether or not the payload is
+there. No trusted handoff — unset identity, no reviewer
+body for this head, or a failed read — leaves the goal without the payload
+block: structured fix input improves the coordinator's own feedback inspection
+and is never a launch precondition.
 
 A fix-pr run whose pinned pull request the forge reports conflicting with its
 live base replays the branch onto that base mechanically before any workspace
@@ -210,9 +235,12 @@ or unreported state changes nothing, and a transiently unreadable pull request
 parks the run for the operator's bounded retry rather than replaying on an
 unobserved world.
 
-Goals stay short — a goal plus tools — but each carries one non-negotiable
-contract: delegation covers bounded work, never the coordinator's ownership
-of completion and forge publication. The publication hint names the run branch
+Each goal carries one non-negotiable contract: delegation covers bounded work,
+never the coordinator's ownership of completion and forge publication. The
+mode's own contracts add the requirements checklist, the method for working
+review findings, and the self-review step before publishing. They make the
+goal longer, and each one removes a reason for a reviewer to send the pull
+request back. The publication hint names the run branch
 as the single place work may land; it informs rather than constrains (a cheap
 nudge, enforced only at exit, below). Each goal also names the exact outcome
 file path under executor-owned, per-run scratch outside the target worktree.
@@ -324,7 +352,13 @@ check state hand off — **HandedOff** for a resolve-issue run, **Failed** for a
 fix-pr run — with the park recording why, as `exhausted` or `unsupported`.
 AI-review checks and comments, human reviews, `CHANGES_REQUESTED`, merge state,
 and pending non-mechanical checks never wake a coordinator and never extend the
-window.
+window. The loop's waits evaluate the bounded reviewer follow-up's bound as
+well: a run that holds a posted follow-up evaluates that bound on every park
+poll, and a bound that passes parks the run for an operator instead of letting
+the park window expire first (#1158). The park's source-side liability is
+settled before that ending. The same conversion settles it when the loop
+abandons a parked run (#553) and when a merged observation terminalizes the run
+(#555).
 
 The optional source-side counterpart is the `CIParkLifecycle` capability: a
 fenced, idempotent park notice, repair-opportunity reservation, and outcome
@@ -578,40 +612,79 @@ on the run branch; the declaration never substitutes for that check (#169):
   queue mark — both recoverable, neither a `BLOCKED` human park. A CI
   failure discovered after publication is not this outcome: it follows the
   operator's verification and source failure policy.
+- **`escalated`** — a design decision the coordinator cannot settle within its
+  brief (#930). The run hands the question to its lane's escalation target
+  with a bounded brief: the decision needed, the alternatives it weighed, the
+  evidence it observed, and the work it already completed. The brief is model
+  text: every field passes through the run's trusted redactor before it
+  travels in the terminal handoff, persists on `status.escalation`, or is
+  reported to the source, and the target is operator configuration, never
+  model text. A record is believed only when its target is the granted one —
+  the target the lane fixed into the observed coordinator pod's environment
+  at launch, so a later lane edit applies only to runs launched after it and
+  never turns an active run's granted escalation into a human park. A handoff
+  or pre-exit record naming any other target is dropped whole, never
+  persisted, and never forwarded to the source. The lane's
+  configuration grants the escalation, so a lane that names no escalation
+  target never offers the outcome, and an escalated declaration on such a lane
+  parks exactly as a `needs_decision` declaration parks. The executor exits
+  `2` to **NeedsHuman** with its own terminal category `escalated`, and the
+  source receives its own `escalated` lifecycle result with the brief and the
+  target. The Dispatch adapter declares the `escalation-outcome` capability on
+  every next-task poll and sends the escalated outcome only when the intake
+  acknowledgment grants it: a peer that predates the capability receives the
+  prior human-decision blocked report and queue mark, never an outcome it
+  cannot parse. The source item stays live (`in-progress`) instead of being parked
+  for a human, because the addressee is the escalation target and not a
+  person. The operator records the escalation on `status.escalation`, fenced to
+  the coordinator pod that declared it. The record rides the same fenced
+  pre-exit write as the terminal result, so a lost handoff cannot lose it.
+  The broker accepts the record only beside an escalated terminal result and
+  only when its target is the launch-time grant in the authenticated pod's
+  environment, so an ungranted or standalone record is refused before it can
+  be persisted to status.
+  The operator's stamped record is the one that persists — the settlement
+  writes it whole, replacing a fuller pre-exit record — and the settlement
+  write is fenced to the run incarnation the operator observed, so a run
+  replaced under the same name is never terminalized by the old pod's exit.
+  An escalation is a lane transfer: it
+  is not a failure, it is not a human decision, and it consumes no
+  failed-attempt budget on either side of the boundary.
 
 Outcome comments are human-attention requests the executor can authoritatively
-stand behind: `needs_decision` and `blocked_external` preserve the full declared
-question or missing explanation after redaction; they are not shortened to the
-termination reason. Each is posted through the configured forge capability seam
-— `comment` for a pull request, `comment-work-item` for an issue — never a
-forge-specific client call. Before writing, a decision or blocker notice
-reconciles against authoritative existing comments by a deterministic identity
-scoped to run, pod incarnation, outcome, and target, so a notice that already
-landed is never duplicated and a stale or cancelled run delivers nothing. That
-reconciliation read is authoritative only when it can prove absence: an
-exhaustive listing, in which the identity marker appears at its defined
-boundary — the exact first line of the body, where the producer writes it —
-under a publisher the forge attributes to the login this run's own credential
-resolves to. The seam offers that publisher identity optionally, tied to the
-credential that actually posts: a credential that cannot vouch for itself
-does not implement it, and a match it cannot vouch for stays unverifiable. A
-read that fails, stops at the bounded listing's page cap, or matches a quoted,
-unattributed, or differently-published marker never proves absence, so the
-notice is withheld as `unknown` instead of submitting a write that could
-duplicate the delivery it cannot rule out; a forge that offers no
+stand behind: `needs_decision`, `blocked_external`, and `escalated` preserve
+the full declared question, missing explanation, or escalation brief after
+redaction; they are not shortened to the termination reason. Each is posted
+through the configured forge capability seam — `comment` for a pull request,
+`comment-work-item` for an issue — never a forge-specific client call. Before
+writing, a decision or blocker notice reconciles against authoritative existing
+comments by a deterministic identity scoped to run, pod incarnation, outcome,
+and target, so a notice that already landed is never duplicated and a stale or
+cancelled run delivers nothing. That reconciliation read is authoritative only
+when it can prove absence: an exhaustive listing, in which the identity marker
+appears at its defined boundary — the exact first line of the body, where the
+producer writes it — under a publisher the forge attributes to the login this
+run's own credential resolves to. The seam offers that publisher identity
+optionally, tied to the credential that actually posts: a credential that
+cannot vouch for itself does not implement it, and a match it cannot vouch for
+stays unverifiable. A read that fails, stops at the bounded listing's page cap,
+or matches a quoted, unattributed, or differently-published marker never proves
+absence, so the notice is withheld as `unknown` instead of submitting a write
+that could duplicate the delivery it cannot rule out; a forge that offers no
 comment listing cannot reconcile at all, and the write is withheld
 `not_attempted` rather than made blind. A lost or transiently-failed write is
 likewise `unknown`, never proof of failure, and never triggers a blind retry
-(#942). Delivery is recorded on the terminal diagnostic
-as a bounded receipt — `not_attempted`, `posted`, `failed`, or `unknown` with the
-observed comment id — kept apart from the work outcome: a delivered notice never
-makes work succeed, and a missing or unknown notice never reclassifies a correct
-NeedsHuman ending. The receipt holds only that state and its identifiers, so it
-can never leak a token or unbounded model text. The executor never publishes a
-comment for a success claim (`no_change_needed`) — the controller owns that
-settlement: against the world for fix-pr, through the source's evidence-gated
-close policy or a human hold for resolve-issue, with any work-item announcement
-written by the controller (#474, #720). Comment
+(#942). Delivery is recorded on the terminal diagnostic as a bounded receipt —
+`not_attempted`, `posted`, `failed`, or `unknown` with the observed comment id
+— kept apart from the work outcome: a delivered notice never makes work
+succeed, and a missing or unknown notice never reclassifies a correct NeedsHuman
+ending. The receipt holds only that state and its identifiers, so it can never
+leak a token or unbounded model text. An escalated comment posts through the
+same seam best-effort, without the decision-notice reconciliation or receipt.
+The executor never publishes a comment for a success claim (`no_change_needed`)
+— the controller owns that settlement: against the world for fix-pr, through
+the source's evidence-gated close policy or a human hold for resolve-issue,
+with any work-item announcement written by the controller (#474, #720). Comment
 posting is best-effort: failures are logged as `outcome.comment` and do not change
 the run ending. The separate termination reason is bounded and redacted before it
 is published. An undeclared ending is not interpreted as a coordinator's human
@@ -681,7 +754,10 @@ The durable reason is code-owned per kind (`NativeResultReason`), never
 model-authored prose: the coordinator's declared evidence, question, or
 missing-dependency text keeps its established surfaces — the
 `COURIER_TERMINATION` handoff and the source report — and never lands on
-CoderRun status. When the status write fails, the pod's termination handoff
+CoderRun status. The redacted escalation brief is the one documented
+exception: an `escalated` result carries the run's bounded record in the
+same fenced write, so a lost termination handoff cannot lose the record
+(#930). When the status write fails, the pod's termination handoff
 carries the kind as `result_kind`, the operator's fallback channel; a run
 with neither keeps the legacy exit-code classification, so the absence of a
 persisted result never grants trust.
@@ -1010,7 +1086,88 @@ no credential; when a credential Secret is set the request sends
 the #981 rule that a subscription bearer never crosses in cleartext is
 preserved while the common in-cluster case works.
 
-A third builtin provider, `zai`, observes the remaining allowance of a Z.ai
+A third builtin provider, `codex`, observes the remaining ChatGPT-plan
+allowance of a Codex account (#985). It reads the allowance from a Codex
+app-server that the operator runs, over the app-server's supported Unix-socket
+transport: WebSocket framing on an explicitly configured socket path, which is
+the transport OpenAI documents as supported. The TCP WebSocket listener is
+documented experimental and unsupported, and Courier never connects to one.
+The app-server holds the ChatGPT sign-in and the plan entitlement. Courier
+holds no secret: the app-server checks no bearer on a Unix connection, so
+filesystem access to the socket is the whole capability. That access grants
+everything the app-server offers, far beyond the quota read, so the socket is
+mounted into the manager only, never into a coordinator pod, and its
+permissions belong to the operator's trust boundary. Courier never starts the
+app-server, never launches commands for it, and never copies its credentials.
+
+The adapter speaks the documented app-server protocol. That protocol is not
+JSON-RPC 2.0. The app-server neither sends nor expects a `jsonrpc` member, and
+`account/rateLimits/read` is not experimental, so the `initialize` request
+declares no experimental capability. The adapter sends one `initialize`
+request, the `initialized` notification (which carries no params upstream),
+and then `account/rateLimits/read`. The handshake result must name its user
+agent — the one handshake field carrying the app-server build version — so a
+peer that answers without it fails closed. Courier's CI replays the handshake
+and the read against a pinned real app-server release with no ChatGPT sign-in
+(Makefile `CODEX_APP_SERVER_VERSION`), so the wire contract is qualified
+against upstream itself and not only against mocks; a live signed-in account
+is still external verification. The same replay reads a successful result too.
+A local fake ChatGPT backend serves the upstream usage payload to the pinned
+app-server, and the pinned build turns that payload into a real result. The
+test asserts the fields the adapter reads, and the handshake must name the
+pinned version, so the assumed response shape and the binary under test are
+both qualified against the pinned build. The response carries a
+backward-compatible single bucket and an optional multi-bucket view keyed by
+metered feature, and each bucket carries its quota windows with the used
+percentage and the reset time in Unix seconds. The reading is bound to the
+account's Codex plan bucket: the lowest remaining percentage across that
+bucket's quota windows and its individual spend cap, so the binding constraint
+decides and unrelated metered features never gate the identity. A multi-bucket
+view with no provable Codex bucket fails closed. A used percentage above 100
+is valid upstream and yields no remaining allowance. A negative or non-numeric
+used percentage is an invalid observation.
+
+Upstream reports the spend cap in the bucket's `individualLimit` snapshot. That
+snapshot carries the cap, the amount used, the percent left, and the reset
+time. The bucket carries the reached flag beside it as `spendControlReached`.
+A bucket can also carry a `credits` snapshot. It holds whether the account has
+credits, whether they are unlimited, and the balance. That snapshot carries no
+percentage of the plan allowance, so it never bounds the reading.
+
+The app-server states whether the account may use ordinary included usage, and
+the reading requires `ordinaryUsageAllowed: true`. A null statement means the
+backend did not say, so the observation is unavailable and fails closed rather
+than being read as permission. A reached limit and a reached spend cap report
+no remaining allowance. A spend cap with nothing left also reports no
+remaining allowance. The Codex plan bucket must name a known ChatGPT plan: the
+separately billed gateway path reports no plan type at all, and a plan the
+protocol does not know fails the observation closed. The response must also
+name the account the reading belongs to, and the check must pin `accountId`
+to that account. A missing pin or a reading for another account is an invalid
+observation.
+
+A quota window, or the individual spend cap's own reset time, that reset more
+than a minute ago carries no current capacity, so the observation is stale; the
+one-minute tolerance exists because the reset instant trails the live window by
+the app-server's own lag. A missing bucket, a
+bucket without a window, and an unusable percentage are invalid observations.
+Every failure fails closed like the rest of the seam.
+
+Only a ChatGPT plan reports a plan allowance. An app-server that signs in with
+an API key serves separately billed usage instead, and the app-server refuses
+the read without a ChatGPT sign-in, so the observation fails closed and the
+identity blocks. A gateway account that answers the read names no ChatGPT plan,
+and it fails closed for the same reason. The check stays opt-in per capacity
+identity: it gates only the identity its operator writes.
+
+The `codex` check takes a `baseURL` that is a `unix://` endpoint with an
+absolute socket path, and it rejects a credential Secret reference: the
+provider presents no bearer anywhere, so a configured credential would fake an
+authentication the transport never enforces. The operator mounts the socket
+into the manager only, and the socket file's permissions are the access
+control. The provider has no model dimension, no query, and no backend sample
+bound. It requires `accountId` to pin the account a reading must belong to.
+A fourth builtin provider, `zai`, observes the remaining allowance of a Z.ai
 Coding Plan subscription (#983). The check names a capacity identity and a
 Secret key that holds a Coding Plan API key, and it takes no model name
 because the coding-plan prompt pool is shared across models. The adapter reads
@@ -1349,9 +1506,13 @@ A request addressed to a dead incarnation is void, never handed to its
 replacement: graceful handoff is not rescue, and crash/liveness recovery remains
 the fallback. On relaunch the controller clears `status.controlRequest` and
 surfaces `SoftStopObserved`, reason `Unacknowledged`, for a request the named
-incarnation never acknowledged; the condition clears on a fresh annotation or
-acknowledgement, and the operator drops `status.controlRequest` when the run
-reaches a terminal phase. Re-targeting requires a new annotation value.
+incarnation never acknowledged. The same disarm covers an annotation written
+but not yet projected when the incarnation dies: ingress writes the annotation
+before the controller stamps the record, so an annotation left armed in that gap
+is remembered as disarmed too, and the replacement is never handed it. The
+condition clears on a fresh annotation or acknowledgement, and the operator drops
+`status.controlRequest` when the run reaches a terminal phase. Re-targeting
+requires a new annotation value.
 
 **Acknowledgement and idempotency.** The annotation value is the opaque request
 ID. If `status.controlRequest.id` already equals the current annotation value,
@@ -1982,7 +2143,8 @@ never invents a cause. A concrete executor category wins; otherwise
 causal Kubernetes/container failure evidence (`OOMKilled`,
 `ContainerStatusUnknown`, authoritative eviction, scheduling, or node-loss
 reasons; a `PodFailed` with no recorded terminated state and no valid handoff;
-or a missing pod); otherwise a declared `needs_decision`/`blocked_external`;
+or a missing pod); otherwise a declared
+`needs_decision`/`blocked_external`/`escalated`;
 otherwise a non-zero exit with no valid handoff is `executor-crash`; otherwise
 `unknown`. Display allowlists for kubelet/pod reasons are broader than this
 evidence predicate: `Error` and `Completed` are safe to retain for inspection,
@@ -1990,7 +2152,7 @@ but do not alone establish infrastructure failure; pod reason `Shutdown` is
 display-only as well. Missing or
 ambiguous evidence is `unknown`. Categories: `executor-crash`,
 `model-transport-error`, `continuation-exhaustion`, `verifier-rejection`,
-`kubernetes-failure`, `needs-decision`, `blocked-external`,
+`kubernetes-failure`, `needs-decision`, `blocked-external`, `escalated`,
 `capacity-exhaustion`, `provider-unavailable`, `forge-unavailable`, `unknown`.
 
 Several endings share the recoverable capacity channel, and each names the
@@ -2955,6 +3117,15 @@ status:
     attempt: <n>
     failedChecks: [<check name>, ...]
     logs: <bounded check output>
+  escalation:                     # durable record of a lane transfer (#930)
+    target: <escalation target>   # the identity the design question was routed to
+    brief:
+      decisionNeeded: <...>
+      alternativesConsidered: [<...>, ...]
+      evidence: <...>
+      workCompleted: <...>
+    coordinatorPodUID: <uid>      # the incarnation that declared the escalation
+    at: <ts>                      # when the operator recorded it
   retryRequest:                   # operator-owned explicit-retry record (see "Operator-initiated explicit retry")
     id: <opaque request ID>
     requestedAt: <ts>
@@ -3021,6 +3192,8 @@ spec:
     mechanicalChecks: [build, test]  # exact check names, matched case-sensitively
     maxAttempts: 2                  # repair budget per run (0..5; 0 leaves the loop off)
     observationWindowSeconds: 1800  # how long a run may wait on CI (60..21600)
+  escalation:                      # optional escalation policy (#930)
+    target: <escalation target>    # opaque identity the source resolves; absent grants no escalation
 ```
 
 `runtimeImage` is an optional execution-environment selector. It is an image
@@ -3264,6 +3437,15 @@ as it does without one. The deployment-managed lane config mirrors the same
 field under the same bounds, so a bootstrap-managed lane can declare it
 without drifting from the schema.
 
+`escalation` is the lane's escalation policy: the target a run may hand an
+unresolved design question to. The target is an opaque identity the source
+resolves, so Courier never infers a lane, an agent, or a repository from it.
+An absent policy grants no escalation: a run on that lane never offers the
+`escalated` outcome, and an escalated declaration there parks exactly as it
+parks a `needs_decision` one. The deployment-managed lane config mirrors the
+same field under the same bounds, so a bootstrap-managed lane can declare it
+without drifting from the schema.
+
 Roles name whatever models the operator has configured — cloud (`anthropic/...`,
 `openai/...`, `litellm-anthropic/MiniMax-M3`), local (`litellm/qwen3.8-27b`), or
 a mix. A cloud lane's `framing` reads more like "capacity is elastic, fan out
@@ -3454,10 +3636,12 @@ via a Link header (rel="source"). Official release manager and console binaries
 embed the revision-specific source archive URL; custom builds configure
 COURIER_SOURCE_URL. The endpoint exposes no operator state or credentials.
 See [licensing](docs/licensing.md). The console is
-deliberately independent of the manager and of the Kubernetes API: its only
-non-standard-library production import outside the console package is the
-standard-library-only `internal/sourceoffer` helper. It never talks to a
-cluster and reaches the operator
+deliberately independent of the manager and of the Kubernetes API: beyond the
+standard library, its production imports are the stdlib-only
+`internal/sourceoffer` helper and — for the OIDC authentication mode alone —
+`github.com/coreos/go-oidc/v3` with `golang.org/x/oauth2`, because provider
+discovery and ID-token verification are delegated to a maintained library
+rather than hand-rolled. It never talks to a cluster and reaches the operator
 read API over fixed GET paths plus one composed run-detail path. The run explorer reads the
 read API's paginated run projection (`/v1/runs`, issue #825) and renders it
 server-side, so filters and pagination are GET query state and every view is a
@@ -3520,7 +3704,10 @@ source attempt identity are source receipts, so presence, state, timestamps,
 and the bounded refusal reason are all the projection serves: an operator
 reads which settlement a record is in and never gets a receipt handle. A
 state or reason this vocabulary does not know reads as unknown, and a repair
-count the run never recorded stays absent rather than zero. The console still
+count the run never recorded stays absent rather than zero. The detail also
+projects the live soft-stop control record — requested, acknowledged, or none —
+so the guarded control's state is readable without a mutation, and the request
+ID stays a receipt there too. The console still
 probes the read API's `/healthz` path for the page backend note when
 `--backend-url` is configured.
 The console additionally carries a bounded
@@ -3563,10 +3750,66 @@ session key: rotating that key discards an unsettled attempt. The console
 claims "nothing was admitted" only for failures proven to precede sending the
 request (DNS or dial phase); timeouts and server errors stay "may have been
 admitted".
+The console also carries guarded retry and soft-stop controls for one named run
+(#828), a second mutating, credentialed outbound-HTTP surface. It posts to the
+operator's semantic action API (`operatorConsole.actions.url`, a file-mounted
+`--actions-token-file` bearer token that is a credential separate from the read
+API token) over two constant paths composed only from a validated run name:
+`/v1/runs/{name}/retry` and `/v1/runs/{name}/soft-stop`. The console reimplements
+no retry or stop lifecycle: the operator action API stays the sole authority on
+eligibility, idempotency, source fencing, and supersession, and returns the
+controller-owned record. The controls are offered only in token mode, and
+every submit verifies the session CSRF token. Each control is a
+two-step flow: a GET confirmation page re-reads the run and shows its namespace,
+phase, and identity, and only then presents a POST that records the request. The
+namespace reaches the action API only from a fresh server-side read of the run,
+never from the browser, so a crafted form cannot aim at another namespace. Each
+confirmation mints one opaque request id and embeds it in the form; a double
+submit replays it (an idempotent `already-requested`) and a fresh confirmation
+mints a new one, while the action API's own request-id keying is what keeps the
+durable intent. The form also carries an opaque precondition over the run's
+phase, restart count, head, and phase-entry stamp; the submit recomputes it from
+its own fresh read and refuses a target that moved on in the interim —
+including a relaunch that keeps the phase — before any call reaches the action
+API. The checked token also rides on the action request, and the API recomputes
+the same digest from its own authoritative read before writing — over a shared
+dependency-free package, so the two sides never drift — and refuses a target
+that moved on in the gap between the two reads (`409`, `stale-target`);
+idempotent replays answer before that check. The binding is a change detector,
+not an eligibility judgment: the console still never pre-rejects on its local
+phase view, and the API's own guards remain the sole authority. The retry offer
+additionally follows the durable retry record — a run whose posture says it
+already launched its one replacement is not offered a retry, matching the action
+API's categorical refusal — and the read model's control projection lets the run
+detail report the live soft-stop record, requested, acknowledged, or none, so an
+uncertain result can be checked by reloading the run. A record is reported only
+while the soft-stop annotation still carries its id, so a superseding annotation
+never shows the predecessor's acknowledgement as the current one. An annotation
+without a matching record reports the pending state — recorded, awaiting
+projection — never an absent request, unless settled memory names it: an
+acknowledged annotation a relaunch cleared is no live request, and one a
+relaunch voided reports as disarmed, never pending. An action response reports
+a projected record only when it belongs to that request: a superseding call
+answered before the controller projects the new record reports no record, never
+the predecessor's. The console never
+pre-rejects a submitted action on its local
+phase gate — it surfaces whatever the action API answers: `requested`,
+`already-requested`, `superseding`, or `refused` with a bounded reason — and never
+claims the retry requeued a run or the stop happened. A reply the console cannot
+read as one of those (a refused credential, a namespace outside the operator, a
+missing run, a rate limit, an unreachable or failed action API) renders its own
+message, and an action API that does not answer reads as unknown with an
+idempotent-retry note. The actions pair is validated fail-closed at startup (half
+a pair is a construction error), and the chart refuses the pair in header mode and
+when the manager serves no operator action API. The console never edits a run
+object or offers a generic write: a control records a request through the same
+operator-owned annotation ingress the kubectl path uses.
 
 The console decodes each projection into its own view types rather than
 importing `internal/readapi` — production code never imports that package;
-only tests pin the mirrored path and kind constants against it — so the
+only tests pin the mirrored path and kind constants against it, and the action
+client likewise pins its composed paths and result words against
+`internal/operatorapi` only in tests — so the
 no-external-dependencies boundary holds and a projected field reaches a browser
 only through that decode. The read API
 bearer token (`operatorConsole.readAPITokenSecret`, mounted as a file and
@@ -3576,9 +3819,9 @@ that it is not configured rather than sending an unauthenticated projection
 request. The list paths are constant allowlist entries and only the run-list
 query string varies; the run-detail path is composed only after the requested
 name passes DNS-subdomain validation, so no browser-controlled value can
-redirect a request to another path or host. Secrets, including the contribution
-and read API tokens, travel as file paths read from mounted Secrets, never
-environment values.
+redirect a request to another path or host. Secrets, including the contribution,
+actions, and read API tokens, travel as file paths read from mounted Secrets,
+never environment values.
 
 One authorization model: every authenticated identity is an operator, and
 `IsOperator` in `internal/console/auth.go` is the single seam where a
@@ -3632,8 +3875,54 @@ raw `controllers.console` args, so an operator-supplied `--auth-mode=header`
 override can never drive the binary past the guards or the policy.
 Enforcement presumes a CNI that enforces NetworkPolicy, which the docs
 state; a hostNetwork proxy cannot be a peer and needs a companion ipBlock
-policy. Token mode renders no policy: it authenticates a token over the
-wire, not network position.
+policy. Token and oidc modes render no policy: they authenticate over the
+wire, not network position. OIDC mode (#1059) runs the authorization-code
+flow with PKCE, state, and nonce against a standard provider
+(`--auth-mode=oidc`, Authentik-compatible): discovery and ID-token
+verification — issuer, audience, signature, expiry — go through go-oidc,
+the nonce is checked against the pending authorization, and the verified
+subject becomes the session identity. Authentication alone is never
+authorization: an explicit subject allowlist or a group claim with allowed
+groups must be configured, and every configured source must pass — an
+identity failing any of them gets the forbidden page, never a session. The flow reuses the signed
+session-cookie boundary, CSRF-verified sign-out, and the 12-hour session
+lifetime; pending authorizations are bounded, single-use, and expire in ten
+minutes, so replayed and stale states are refused, a validated provider
+denial consumes its entry instead of holding a slot, discovery, key fetches,
+and the code exchange run under bounded timeouts, and no failure falls back
+to token or header sign-in. The issuer, every endpoint discovered from it,
+and the callback URL must use https — the one exception is loopback, whose
+traffic never traverses a network — because the client secret travels to
+the token endpoint, the signing keys come from the key endpoint, and the
+authorization code rides the callback; the chart refuses a plaintext issuer
+or callback at render time. A discovered endpoint that carries a URL fragment
+is refused at construction: oauth2 appends the authorization parameters to the
+raw endpoint string, so the fragment would swallow them and no sign-in could
+complete. Provider HTTP traffic runs under one
+bounded client, which also bounds go-oidc's background JWKS refreshes that
+outlive the request context, and refuses provider redirects that would
+leave https for a non-loopback target or move the sign-in off the origin of
+the endpoint it contacted. Each pending authorization is bound to the
+browser that started it with a short-lived transaction cookie validated
+before the state is consumed, so a callback URL presented from another
+browser cannot complete the flow (login CSRF); the pending table also
+bounds the authorizations one client key holds and evicts the oldest
+entry on overflow rather than refusing starts, so an unauthenticated
+client cannot fill it and lock every other sign-in out. The client key
+is the TCP peer unless --trusted-proxy names the deployment's proxies; the
+console warns at startup when the key degenerates to the peer, so every
+client behind an unnamed proxy shares the bound. Allowlist entries cannot
+be blank or contain the comma that separates them. The flow accepts no
+browser-controlled redirect target: the configured callback URL must name
+the console's fixed
+`/auth/oidc/callback` route. The console is read-only in oidc mode — the
+contribution form and the other POST surfaces stay unavailable — and the
+chart fails a render that pairs the contribution or actions credential
+with oidc mode.
+The chart validates the oidc configuration at render time with the same
+fail-closed rules as the binary's startup, mounts the session key and the
+client secret into the console container only, and follows the effective
+mode from raw args like every other mode.
 
 The `Secure` cookie posture is configured, never inferred: every supported
 deployment terminates TLS at a proxy whose hop to the console listener is
@@ -3782,6 +4071,8 @@ legitimate cluster-wide Node List per launch pass.
   committed elsewhere is not success.
   Exit `2` reaches **NeedsHuman** for a `needs_decision` declaration and the
   recoverable **BlockedExternal** phase for a `blocked_external` declaration;
+  an `escalated` declaration on a lane that grants an escalation target also
+  reaches **NeedsHuman**, with the escalation recorded on the run (#930);
   exit `3` (`no_change_needed`) parks **NeedsHuman** for the legacy shim's
   resolve-issue run — the shim records no durable close proposal, so the
   conclusion holds as evidence-incomplete with the hold explained on the work
@@ -4269,7 +4560,12 @@ authorizes the target namespace against the ownership boundary and refuses a
 namespace outside it; it reads the run through the direct (uncached) API reader
 and refuses an out-of-scope phase authoritatively (retry only for `Failed` or
 `NeedsHuman`, with `BlockedExternal` refused as `automatic-recovery-channel`;
-soft-stop only for `Running`). It reports the controller-owned record as observed,
+soft-stop only for `Running`). It also binds the confirmed target: when a
+request carries a `precondition` — the digest of the run's phase, restart
+count, head, and phase-entry stamp the caller confirmed against — the server
+recomputes it from this authoritative read and refuses a target that moved on
+in the interim (`409`, `stale-target`), after idempotent replays answer first;
+an absent precondition is the legacy wire. It reports the controller-owned record as observed,
 projected on an allowlist that omits the source attempt identity — the same
 redaction as the read model — and never claims the retry requeued or the stop
 completed. Bearer-header-only authentication means no ambient cookie credential,
@@ -4829,6 +5125,41 @@ unsupported-outcome path — automatic retries stop until an operator retry
 annotation re-publishes it once Dispatch accepts the signal. The contract
 change is tracked alongside #267; the source-neutral `blocked-external` lifecycle result and
 `BlockedExternal` phase in the operator are unchanged.
+
+#### Lane transfers across the Dispatch boundary
+
+An `escalated` run must reach Dispatch as a lane transfer, not as a failure and
+not as a human park. Dispatch's `outcome:"failed"` report advances the issued
+generation and increments `fixAttempts` until the item surfaces as
+`status:"BLOCKED", lane:"NEEDS_HUMAN"`. That would park the work for a person
+who is not its addressee, and the escalation target would never see it. The
+Dispatch adapter therefore publishes a dedicated `outcome:"escalated"` task
+report with the escalation block (`target`, `decisionNeeded`,
+`alternativesConsidered`, `evidence`, `workCompleted`), and it sends no
+queue-backed mark at all: every mark in the current vocabulary parks the item
+for a human (`BLOCKED`) or names a dependency wait (`WAITING_EXTERNAL`), and
+neither is true of a lane transfer. The report leaves the item live
+(`in-progress`), and Dispatch is expected to treat it as a no-op for
+fix-attempt accounting: do not advance the generation, do not increment
+`fixAttempts`, and do not park the item.
+
+Dispatch owns what happens next. It creates the escalation-lane item, carries
+the brief, and transfers the claimant to the escalation identity it configures
+for that target. Courier's contract ends at the declared outcome: any other
+source applies its own policy to the same result.
+
+Courier emits the signal forward-compatibly. The adapter declares the
+`escalation-outcome` capability on every next-task poll and sends the escalated
+outcome only when the intake acknowledgment grants it. A Dispatch that does not
+grant the capability receives the legacy blocked report and PR-fix queue mark —
+the prior human-decision settlement — so the work is never left pending and no
+operator action is needed. Only a peer that granted the capability and still
+rejected the outcome is treated as version skew: the controller holds the
+report as pending on the unsupported-outcome path, automatic retries stop
+until an operator retry annotation re-publishes it once Dispatch accepts the
+signal, and the run itself is never failed by that rejection: it keeps its
+terminal phase, its diagnostic, and its durable escalation record, and the
+work item never burns attempt budget it did not spend.
 
 ### Execution observations
 

@@ -60,7 +60,50 @@ const (
 	// implement task together with a non-empty close criteria set and an
 	// idempotency key, and answers with its own close resolution.
 	outcomeAlreadyDone = "already_done"
+
+	// outcomeEscalated is the Dispatch task-report outcome Courier sends for
+	// a lane transfer (source.ResultEscalated, #930): the run handed an
+	// unresolved design question to the lane's escalation target with a
+	// bounded brief. Dispatch treats it as a no-op for fix-attempt accounting
+	// exactly like waiting-external — do not advance the generation, do not
+	// increment fixAttempts, do not park the item for a human — and routes
+	// the brief to the escalation target. The outcome is sent only when the
+	// poll's intake acknowledgment grants escalation-outcome:1; a Dispatch
+	// that predates the capability keeps the prior human-decision settlement
+	// instead (blocked report and queue mark).
+	outcomeEscalated = "escalated"
+
+	// escalationOutcomeCapabilityName is the Dispatch capability that
+	// authorizes the escalated outcome (#930), declared on every next-task
+	// poll and granted per-capability in the intake acknowledgment.
+	escalationOutcomeCapabilityName    = "escalation-outcome"
+	escalationOutcomeCapabilityVersion = 1
+
+	// escalationOutcomeCapabilityRequest is the exact capabilities token this
+	// client version declares; a constant so request and verdict version
+	// cannot drift apart silently.
+	escalationOutcomeCapabilityRequest = "escalation-outcome:1"
 )
+
+// escalationOutcomeIntakeGranted reports whether an intake acknowledgment
+// carries a granted escalation-outcome verdict at the requested version. A
+// missing entry — the answer from a Dispatch that predates the capability —
+// grants nothing.
+func escalationOutcomeIntakeGranted(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var ack rebaseIntakeAck
+	if err := json.Unmarshal(raw, &ack); err != nil {
+		return false
+	}
+	for _, capability := range ack.Capabilities {
+		if capability.Name == escalationOutcomeCapabilityName && capability.Granted && capability.Requested == escalationOutcomeCapabilityVersion {
+			return true
+		}
+	}
+	return false
+}
 
 var (
 	ErrInvalidBaseURL       = errors.New("dispatch client: invalid base URL")
@@ -90,7 +133,11 @@ type Task struct {
 	// RebaseModel is Dispatch's #1674 model-assist transport block, kept raw
 	// so absent and malformed stay distinguishable and both read as denial.
 	RebaseModel json.RawMessage `json:"rebaseModel,omitempty"`
-	Reasons     []string        `json:"reasons,omitempty"`
+	// escalationOutcomeGranted records that the poll's intake acknowledgment
+	// granted the escalated outcome capability (#930); it is never on the
+	// wire and rides the encoded work descriptor to the report boundary.
+	escalationOutcomeGranted bool
+	Reasons                  []string `json:"reasons,omitempty"`
 }
 
 // PRFixItem identifies one generation of a queued PR followup. FixType is
@@ -171,6 +218,10 @@ type workDescriptor struct {
 	// the handout recipient, the pull-request author, a branch prefix, or the
 	// fix type.
 	OriginalClaimant string `json:"originalClaimant,omitempty"`
+	// EscalationOutcome records that the poll's intake acknowledgment granted
+	// the escalated outcome capability (#930), so the report sends the
+	// lane-transfer outcome only to a peer that declared it.
+	EscalationOutcome bool `json:"escalationOutcome,omitempty"`
 }
 
 // APIError reports a non-2xx Dispatch response.
@@ -606,7 +657,7 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 	// the capability existed. On rebase polls the rebase-executor declaration
 	// is prepended and the rebase-model-executor declaration appended because
 	// the rebase intake contracts require them.
-	capabilities := prOwnershipEvidenceCapabilityRequest
+	capabilities := prOwnershipEvidenceCapabilityRequest + "," + escalationOutcomeCapabilityRequest
 	if c.rebaseCapabilityEnabled {
 		// The versioned rebase-only intake declaration rides every next-task
 		// call of a rebase executor connector (#715): the rebase-only work
@@ -701,6 +752,7 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 			return nil, fmt.Errorf("dispatch client: rebase intake negotiation failed (%s); offered %s work is declined, never accepted", reason, task.Type)
 		}
 	}
+	task.escalationOutcomeGranted = escalationOutcomeIntakeGranted(response.Intake)
 	itemID, err := taskWorkItem(task)
 	if err != nil {
 		return nil, err
@@ -1321,7 +1373,7 @@ func (c *HTTPClient) markPRFixStale(ctx context.Context, pullRequest *PullReques
 	}, nil))
 }
 
-func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, outcome, failure, observedPR, idempotencyKey string, telemetry json.RawMessage, startedAt *time.Time, rebaseRefusal *source.RebaseRefusal) error {
+func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, outcome, failure string, lifecycle source.Lifecycle) error {
 	body := map[string]any{
 		"taskType":     d.Type,
 		"outcome":      outcome,
@@ -1329,11 +1381,11 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 	}
 	// The merged Dispatch tasks/report route does not consume idempotencyKey;
 	// only send it when an explicitly configured deployment supports it.
-	if idempotencyKey != "" && c.reportIdempotencyEnabled {
-		body["idempotencyKey"] = idempotencyKey
+	if lifecycle.IdempotencyKey != "" && c.reportIdempotencyEnabled {
+		body["idempotencyKey"] = lifecycle.IdempotencyKey
 	}
-	if startedAt != nil {
-		body["startedAt"] = *startedAt
+	if lifecycle.StartedAt != nil {
+		body["startedAt"] = *lifecycle.StartedAt
 	}
 	if d.Type == "followup-pr" {
 		body["pullRequestNumber"] = d.Number
@@ -1364,7 +1416,7 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 			body["externalWait"] = cooldownExternalWait(d, failure)
 		}
 	}
-	if number, rawURL := parsePullRequest(observedPR); number > 0 {
+	if number, rawURL := parsePullRequest(lifecycle.PR); number > 0 {
 		body["pullRequestNumber"] = number
 		if rawURL != "" {
 			body["pullRequestUrl"] = rawURL
@@ -1373,15 +1425,23 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 	if failure != "" {
 		body["error"] = failure
 	}
-	if len(telemetry) > 0 {
-		body["telemetry"] = telemetry
+	// An escalated report carries the brief the escalation target judges
+	// (#930). It rides only the escalated outcome: every other outcome's
+	// report shape is unchanged.
+	if outcome == outcomeEscalated {
+		if escalation := escalationBody(lifecycle.Escalation); escalation != nil {
+			body["escalation"] = escalation
+		}
+	}
+	if len(lifecycle.Telemetry) > 0 {
+		body["telemetry"] = lifecycle.Telemetry
 	}
 	// The rebase semantic-conflict refusal rides the blocked report as
 	// bounded evidence for Dispatch's episode transfer (#1077); every other
 	// outcome — and a refusal this client cannot render — keeps the ordinary
 	// blocked body byte-identical.
-	if rebaseRefusal != nil && outcome == "blocked" {
-		if refusal := rebaseRefusalBody(rebaseRefusal); refusal != nil {
+	if lifecycle.RebaseRefusal != nil && outcome == "blocked" {
+		if refusal := rebaseRefusalBody(lifecycle.RebaseRefusal); refusal != nil {
 			// A rendered refusal classifies the block as a human decision, so
 			// the queue item ends BLOCKED and needs-human, not a bare give-up.
 			body["blockReason"] = "human_decision"
@@ -1498,6 +1558,30 @@ func isInvalidOutcomeResponse(message string) bool {
 		return false
 	}
 	return strings.HasPrefix(strings.TrimSpace(response.Error), "Invalid outcome. Must be one of:")
+}
+
+// escalationBody renders the escalation block an escalated task report
+// carries (#930): the target the work was routed to and the coordinator's
+// bounded brief. The brief is model-authored text and a proposal only; the
+// escalation target applies its own policy to it.
+func escalationBody(report *source.EscalationReport) map[string]any {
+	if report == nil {
+		return nil
+	}
+	body := map[string]any{
+		"target":         report.Target,
+		"decisionNeeded": report.DecisionNeeded,
+	}
+	if len(report.AlternativesConsidered) > 0 {
+		body["alternativesConsidered"] = report.AlternativesConsidered
+	}
+	if report.Evidence != "" {
+		body["evidence"] = report.Evidence
+	}
+	if report.WorkCompleted != "" {
+		body["workCompleted"] = report.WorkCompleted
+	}
+	return body
 }
 
 // reportAlreadyAddressed settles the issued attempt through Dispatch's
@@ -1716,9 +1800,9 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 		if d.Type == "implement" {
 			outcome = "pr_opened"
 		}
-		final = c.reportTaskWithPR(ctx, d, outcome, "", lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, nil)
+		final = c.reportTaskWithPR(ctx, d, outcome, "", lifecycle)
 	case source.ResultBlocked:
-		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, lifecycle.RebaseRefusal)
+		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle)
 		if lifecycle.BlockedReportParksPRFix || rebaseRefusalBody(lifecycle.RebaseRefusal) != nil {
 			// A valid structured refusal settles the queue item exclusively
 			// through the report: Dispatch transfers the episode — which
@@ -1745,18 +1829,43 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 		// advancement, no human park). See DESIGN.md §267 for the cross-repo
 		// contract this depends on and the failure modes each signal rules
 		// out.
-		reportErr := c.reportTaskWithPR(ctx, d, outcomeWaitingExternal, lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, nil)
+		reportErr := c.reportTaskWithPR(ctx, d, outcomeWaitingExternal, lifecycle.Error, lifecycle)
 		final = errors.Join(reportErr, c.markPRFixWaitingExternal(ctx, d, lifecycle.Error))
+	case source.ResultEscalated:
+		// A lane transfer, not a failed attempt: the report carries the
+		// escalated outcome and the brief, never the failed outcome, so
+		// Dispatch's failed-attempt accounting does not fire. No queue mark
+		// rides it either — every mark in the vocabulary either parks the
+		// item for a human or advances the attempt — so the work stays live
+		// for the escalation target. The outcome is sent only when the poll's
+		// intake acknowledgment granted the capability (#930): a Dispatch
+		// that predates it keeps the prior human-decision settlement instead
+		// of rejecting an outcome it cannot parse and parking the report
+		// pending manual retry.
+		if d.EscalationOutcome {
+			final = c.reportTaskWithPR(ctx, d, outcomeEscalated, lifecycle.Error, lifecycle)
+			break
+		}
+		// A peer that did not grant the escalated outcome keeps the ordinary
+		// human-decision settlement: the controller selected the NeedsHuman
+		// park state for this item, so the report is the blocked report and
+		// the PR-fix queue mark (#930).
+		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle)
+		if lifecycle.BlockedReportParksPRFix || rebaseRefusalBody(lifecycle.RebaseRefusal) != nil {
+			final = reportErr
+		} else {
+			final = errors.Join(reportErr, c.markPRFixBlocked(ctx, d, lifecycle.Error))
+		}
 	case source.ResultFailed:
 		// Dispatch's failed report requeues eligible PR-fix work under its
 		// existing attempt cap. A separate BLOCKED mark can target a stale
 		// generation after the report advances the queue item.
-		final = c.reportTaskWithPR(ctx, d, "failed", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, nil)
+		final = c.reportTaskWithPR(ctx, d, "failed", lifecycle.Error, lifecycle)
 	case source.ResultHandedOff:
 		// This is truthful, non-parking evidence; Dispatch discovers red checks
 		// through its own PR-followup sync. It must not be Ready (green) or
 		// BLOCKED (which parks the issue).
-		final = c.reportTaskWithPR(ctx, d, "handed-off", lifecycle.Error, lifecycle.PR, lifecycle.IdempotencyKey, lifecycle.Telemetry, lifecycle.StartedAt, nil)
+		final = c.reportTaskWithPR(ctx, d, "handed-off", lifecycle.Error, lifecycle)
 	case source.ResultNoChange:
 		// Retain enum compatibility, but a bare no-change assertion carries
 		// no source-verified feedback evidence and cannot authorize FIXED.
@@ -1822,7 +1931,7 @@ func (c *HTTPClient) Resolve(ctx context.Context, id string) error {
 
 // EncodeWorkID creates the opaque source ID carried by a CoderRun.
 func EncodeWorkID(task Task) string {
-	d := workDescriptor{Type: task.Type}
+	d := workDescriptor{Type: task.Type, EscalationOutcome: task.escalationOutcomeGranted}
 	if task.Type == "followup-pr" && task.PRFixItem != nil {
 		d.PRFixID = strings.TrimSpace(task.PRFixItem.ID)
 		d.Generation = task.PRFixItem.Generation
@@ -1881,10 +1990,22 @@ func (c *HTTPClient) resolveIssue(ctx context.Context, id string) (workDescripto
 // attached to the offer; everything else keeps its opaque ID.
 func WorkIdentity(id string) string {
 	d, err := decodeWorkID(id)
-	if err != nil || d.Type != "followup-pr" || d.PRFixID == "" {
+	if err != nil {
 		return id
 	}
-	return prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation)
+	if d.Type == "followup-pr" && d.PRFixID != "" {
+		return prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation)
+	}
+	if d.EscalationOutcome {
+		// The intake grant is per-poll and can change on a Dispatch rollout
+		// or rollback; it is not part of what the work item is. Normalize it
+		// out so a reoffer of the same task keeps the same dedupe identity
+		// and run name (#930 review).
+		d.EscalationOutcome = false
+		payload, _ := json.Marshal(d)
+		return base64.RawURLEncoding.EncodeToString(payload)
+	}
+	return id
 }
 
 // prFixWorkIdentity spells the dedupe identity of one queue-backed attempt

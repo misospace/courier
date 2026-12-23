@@ -2,13 +2,10 @@ package extcap
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"strings"
 )
 
@@ -19,10 +16,9 @@ const ProviderZai = "zai"
 const (
 	// zaiDefaultBaseURL is the global Z.ai origin. A China-region account
 	// reaches its own host through the check's baseURL override.
-	zaiDefaultBaseURL     = "https://api.z.ai"
-	zaiQuotaPath          = "/api/monitor/usage/quota/limit"
-	maxZaiResponseBytes   = 1 << 20
-	zaiRequestContentType = "application/json"
+	zaiDefaultBaseURL   = "https://api.z.ai"
+	zaiQuotaPath        = "/api/monitor/usage/quota/limit"
+	maxZaiResponseBytes = 1 << 20
 	// zaiSuccessCode is the business code the quota endpoint reports for a
 	// successful read. A business failure arrives as HTTP 200 with another
 	// code.
@@ -124,46 +120,10 @@ func (p *zaiProvider) Remaining(ctx context.Context) (float64, error) {
 		return 0, fmt.Errorf("zai: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
 	}
 	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + zaiQuotaPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return 0, fmt.Errorf("zai: build request: %w", err)
-	}
-	// The endpoint takes the Coding Plan key verbatim. A Bearer prefix makes
-	// it refuse the request.
-	req.Header.Set("authorization", token)
-	req.Header.Set("Accept", zaiRequestContentType)
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		// Fixed-text refusal or the bare transport cause: both the
-		// redirect wrapper and url.Error quote a URL, and an admin-set
-		// baseURL path or a poisoned Location can carry the API key.
-		if errors.Is(err, errRedirectRefused) {
-			return 0, errRedirectRefused
-		}
-		var targetErr *url.Error
-		if errors.As(err, &targetErr) {
-			return 0, fmt.Errorf("zai: request failed: %w", targetErr.Err)
-		}
-		return 0, fmt.Errorf("zai: request failed: %w", err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxZaiResponseBytes))
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("zai: unexpected HTTP status %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxZaiResponseBytes+1))
-	if err != nil {
-		return 0, fmt.Errorf("zai: read response: %w", err)
-	}
-	if len(body) > maxZaiResponseBytes {
-		return 0, fmt.Errorf("zai: response exceeds %d bytes", maxZaiResponseBytes)
-	}
 	var document zaiQuotaResponse
-	if err := json.Unmarshal(body, &document); err != nil {
-		return 0, fmt.Errorf("zai: decode response: %w", err)
+	// The endpoint takes the Coding Plan key verbatim; a Bearer prefix makes it refuse.
+	if err := fetchQuotaDocument(ctx, p.client, endpoint, "zai", token, maxZaiResponseBytes, &document); err != nil {
+		return 0, err
 	}
 	// A business failure arrives as HTTP 200 with another code, so the code
 	// decides whether the document is a reading at all.

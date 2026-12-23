@@ -24,7 +24,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
@@ -157,6 +156,11 @@ func ParseManifest(data []byte) (*Manifest, error) {
 			return nil, fmt.Errorf("%s entry %q sri %q does not match its sha256 %s", ManifestName, name, mf.SRI, mf.SHA256)
 		}
 	}
+	for _, name := range DesignFiles {
+		if _, ok := m.Files[name]; !ok {
+			return nil, fmt.Errorf("manifest does not list required design file %q", name)
+		}
+	}
 	return &m, nil
 }
 
@@ -251,12 +255,6 @@ func VerifyTree(vendorDir string) error {
 	if manifest.Version != pin.Version {
 		return fmt.Errorf("manifest version %q does not match pin version %q", manifest.Version, pin.Version)
 	}
-	for _, name := range DesignFiles {
-		if _, ok := manifest.Files[name]; !ok {
-			return fmt.Errorf("manifest does not list required design file %q", name)
-		}
-	}
-
 	allowed := map[string]bool{ManifestName: true, PinName: true, LicenseName: true}
 	for name := range manifest.Files {
 		allowed[name] = true
@@ -363,7 +361,7 @@ func Download(url string) ([]byte, error) {
 	if !strings.HasPrefix(url, "https://") {
 		return nil, fmt.Errorf("refusing non-https url %q", url)
 	}
-	client := &http.Client{Timeout: 2 * time.Minute}
+	client := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: checkHTTPSRedirect}
 	resp, err := client.Get(url)
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", url, err)
@@ -372,11 +370,24 @@ func Download(url string) ([]byte, error) {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("download %s: unexpected status %s", url, resp.Status)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", url, err)
 	}
+	if len(data) > maxDownloadBytes {
+		return nil, fmt.Errorf("download %s: response exceeds %d bytes", url, maxDownloadBytes)
+	}
 	return data, nil
+}
+
+func checkHTTPSRedirect(req *http.Request, via []*http.Request) error {
+	if req.URL.Scheme != "https" {
+		return errors.New("refusing non-https redirect")
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
 }
 
 // Update downloads the canonical release tarball for version, verifies it
@@ -392,10 +403,13 @@ func Download(url string) ([]byte, error) {
 // the URL rewrite is true; a mismatch aborts before any write, and the
 // operator must re-vendor LICENSE with a new digest deliberately.
 //
-// Payload files listed by the previous manifest but dropped by the new
-// release are pruned, so the tree never carries files the new offline gate
-// would reject. All verification completes before any file is written.
+// The replacement tree contains only the new manifest's payload and metadata.
+// Update verifies it before atomically exchanging it with the live tree.
 func Update(vendorDir, version, digestHex string, download func(string) ([]byte, error)) error {
+	return update(vendorDir, version, digestHex, download, exchangeDirs)
+}
+
+func update(vendorDir, version, digestHex string, download func(string) ([]byte, error), exchange func(string, string) error) error {
 	if !isVersion(version) {
 		return fmt.Errorf("version %q is not X.Y.Z", version)
 	}
@@ -455,18 +469,6 @@ func Update(vendorDir, version, digestHex string, download func(string) ([]byte,
 		return fmt.Errorf("new-tag LICENSE: %w; upstream license text differs from the vendored copy — re-vendor LICENSE and update the pinned license digest before bumping", err)
 	}
 
-	previous, err := readPreviousManifest(vendorDir)
-	if err != nil {
-		return err
-	}
-	dropped := make([]string, 0)
-	for name := range previous.Files {
-		if _, ok := manifest.Files[name]; !ok {
-			dropped = append(dropped, name)
-		}
-	}
-	sort.Strings(dropped)
-
 	next := *existing
 	next.Version = version
 	next.Release = releaseTagURL(version)
@@ -482,36 +484,14 @@ func Update(vendorDir, version, digestHex string, download func(string) ([]byte,
 	}
 	pinData = append(pinData, '\n')
 
-	names := make([]string, 0, len(manifest.Files))
+	payload := map[string][]byte{ManifestName: manifestData, PinName: pinData, LicenseName: newLicense}
 	for name := range manifest.Files {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if err := writeFileAtomic(vendorDir, name, files[name]); err != nil {
-			return err
+		if _, reserved := payload[name]; reserved {
+			return fmt.Errorf("release manifest lists reserved file %q", name)
 		}
+		payload[name] = files[name]
 	}
-	if err := writeFileAtomic(vendorDir, ManifestName, manifestData); err != nil {
-		return err
-	}
-	for _, name := range dropped {
-		if err := os.Remove(filepath.Join(vendorDir, filepath.FromSlash(name))); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove dropped file %q: %w", name, err)
-		}
-	}
-	return writeFileAtomic(vendorDir, PinName, pinData)
-}
-
-func readPreviousManifest(vendorDir string) (*Manifest, error) {
-	data, err := os.ReadFile(filepath.Join(vendorDir, ManifestName))
-	if errors.Is(err, os.ErrNotExist) {
-		return &Manifest{Files: map[string]ManifestFile{}}, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", ManifestName, err)
-	}
-	return ParseManifest(data)
+	return publishTree(filepath.Clean(vendorDir), payload, exchange)
 }
 
 func openTarball(tarball []byte) (io.ReadCloser, error) {
@@ -600,31 +580,36 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func writeFileAtomic(dir, name string, data []byte) error {
-	target := filepath.Join(dir, filepath.FromSlash(name))
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return fmt.Errorf("create directory for %q: %w", name, err)
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".msui-vendor-*")
+func publishTree(vendorDir string, payload map[string][]byte, exchange func(string, string) error) error {
+	info, err := os.Lstat(vendorDir)
 	if err != nil {
-		return fmt.Errorf("create temp file for %q: %w", name, err)
+		return err
 	}
-	tmpName := tmp.Name()
-	defer func() {
-		tmp.Close()
-		os.Remove(tmpName)
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		return fmt.Errorf("write %q: %w", name, err)
+	if !info.IsDir() {
+		return fmt.Errorf("vendor tree %q is not a directory", vendorDir)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
-		return fmt.Errorf("write %q: %w", name, err)
+	stage, err := os.MkdirTemp(filepath.Dir(vendorDir), ".msui-vendor-*")
+	if err != nil {
+		return fmt.Errorf("stage vendor tree: %w", err)
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("write %q: %w", name, err)
+	defer os.RemoveAll(stage)
+	for name, data := range payload {
+		target := filepath.Join(stage, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return fmt.Errorf("stage directory for %q: %w", name, err)
+		}
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			return fmt.Errorf("stage %q: %w", name, err)
+		}
 	}
-	if err := os.Rename(tmpName, target); err != nil {
-		return fmt.Errorf("replace %q: %w", name, err)
+	if err := VerifyTree(stage); err != nil {
+		return fmt.Errorf("verify staged vendor tree: %w", err)
+	}
+	if err := os.Chmod(stage, info.Mode().Perm()); err != nil {
+		return fmt.Errorf("set staged vendor directory mode: %w", err)
+	}
+	if err := exchange(stage, vendorDir); err != nil {
+		return fmt.Errorf("atomically exchange vendor tree: %w", err)
 	}
 	return nil
 }

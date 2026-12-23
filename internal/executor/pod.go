@@ -3,6 +3,7 @@ package executor
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -161,6 +162,35 @@ type PodBuilder struct {
 // different executor is supplied later.
 func NewPodBuilder(config PodConfig) *PodBuilder {
 	return &PodBuilder{Config: config}
+}
+
+// EscalationGrantTarget returns the escalation target the coordinator pod's
+// launch-time environment grants (#930), or "" when the pod was launched with
+// no escalation policy or its environment value is malformed. The grant is
+// fixed at launch — a later LaneProfile edit never changes what an active run
+// was granted. The pod spec carries the kubelet-escaped policy JSON ("$$" for
+// each dollar); the launch-time policy is recovered by the inverse.
+func EscalationGrantTarget(pod *corev1.Pod) string {
+	if pod == nil {
+		return ""
+	}
+	for _, container := range pod.Spec.Containers {
+		if container.Name != "coordinator" {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name != EnvEscalationPolicy {
+				continue
+			}
+			decoded := strings.ReplaceAll(env.Value, "$$", "$")
+			var policy courierv1alpha1.EscalationPolicy
+			if err := json.Unmarshal([]byte(decoded), &policy); err != nil {
+				return ""
+			}
+			return EscalationTarget(&policy)
+		}
+	}
+	return ""
 }
 
 // BuildCoordinatorPod creates a Pod with an EmptyDir workspace and no durable

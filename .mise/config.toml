@@ -19,6 +19,7 @@ run = [
   "go build ./...",
   "go run ./cmd/msui-vendor verify",
   "bash hack/test-ci-images-gating.sh",
+  "bash hack/test-package-corresponding-source.sh",
   "bash hack/verify-release-metadata-labels.sh",
 ]
 

@@ -497,6 +497,7 @@
 {{- end }}
 {{- $entry := dict "capacityID" $check.capacityID "provider" $check.provider }}
 {{- if $check.modelName }}{{- $_ := set $entry "modelName" $check.modelName }}{{- end }}
+{{- if $check.accountId }}{{- $_ := set $entry "accountId" $check.accountId }}{{- end }}
 {{- if $check.credentialSecretName }}{{- $_ := set $entry "credentialSecretName" $check.credentialSecretName }}{{- end }}
 {{- if $check.credentialSecretKey }}{{- $_ := set $entry "credentialSecretKey" $check.credentialSecretKey }}{{- end }}
 {{- if $check.query }}{{- $_ := set $entry "query" $check.query }}{{- end }}
@@ -780,6 +781,7 @@ the render instead of booting a binary that exits on its missing
 {{- $effectiveSessionKeyFilePath := "" }}
 {{- $effectiveOperatorTokensFilePath := "" }}
 {{- $hasConsoleTrustedHeader := false }}
+{{- $hasConsoleTrustedProxy := false }}
 {{- $hasConsoleBackendURL := false }}
 {{- $hasConsoleForgeURL := false }}
 {{- $hasConsoleContributeURL := false }}
@@ -801,11 +803,38 @@ the pair guard below rather than an opaque template error. */}}
 {{- $effectiveContributeStatusTokenFilePath := "" }}
 {{- $effectiveContributeStatusToken := not (empty $consoleContributeStatusValues.tokenSecret) }}
 {{- $hasConsoleReadAPITokenFile := false }}
+{{- $consoleActionsValues := $operatorConsole.actions | default (dict) }}
+{{- $effectiveActionsURL := $consoleActionsValues.url }}
+{{- $hasConsoleActionsURL := false }}
+{{- $hasConsoleActionsTokenFile := false }}
+{{- $effectiveActionsTokenFilePath := "" }}
+{{- $effectiveActionsToken := not (empty $consoleActionsValues.tokenSecret) }}
 {{- $effectiveReadAPITokenFilePath := "" }}
 {{- $hasConsoleBind := false }}
 {{- $hasConsoleCookieSecure := false }}
 {{- $effectiveMode := $operatorConsole.auth.mode }}
 {{- $effectiveTrustedHeader := $operatorConsole.auth.trustedHeader }}
+{{- /* default dict keeps a values override that omits the oidc block an
+empty map instead of nil, so field access fails closed through the oidc
+guards below rather than an opaque template error. */}}
+{{- $consoleOIDCValues := $operatorConsole.auth.oidc | default (dict) }}
+{{- $effectiveOIDCIssuer := $consoleOIDCValues.issuer }}
+{{- $effectiveOIDCClientID := $consoleOIDCValues.clientID }}
+{{- $effectiveOIDCClientSecret := $consoleOIDCValues.clientSecret }}
+{{- $effectiveOIDCCallbackURL := $consoleOIDCValues.callbackURL }}
+{{- $effectiveOIDCAllowedSubjects := $consoleOIDCValues.allowedSubjects | default (list) }}
+{{- $effectiveOIDCGroupClaim := $consoleOIDCValues.groupClaim }}
+{{- $effectiveOIDCAllowedGroups := $consoleOIDCValues.allowedGroups | default (list) }}
+{{- $effectiveOIDCScopes := $consoleOIDCValues.scopes | default (list) }}
+{{- $hasConsoleOIDCIssuer := false }}
+{{- $hasConsoleOIDCClientID := false }}
+{{- $hasConsoleOIDCClientSecretFile := false }}
+{{- $hasConsoleOIDCCallbackURL := false }}
+{{- $hasConsoleOIDCAllowedSubjects := false }}
+{{- $hasConsoleOIDCGroupClaim := false }}
+{{- $hasConsoleOIDCAllowedGroups := false }}
+{{- $hasConsoleOIDCScopes := false }}
+{{- $oidcClientSecretPath := "/etc/courier/console/oidc-client-secret" }}
 {{- /* Every raw flag whose guards, injections, and Secret mounts follow the
   console binary is resolved with the same courier.scanGoFlags model as the
   manager and raw-console scans: both -flag and --flag spellings, a bare flag
@@ -814,7 +843,7 @@ the pair guard below rather than an opaque template error. */}}
   the flags counting. A scan courier-console would exit on fails the render
   rather than booting a console that exits. */}}
 {{- $consoleArgScan := dict }}
-{{- $_ := include "courier.scanConsoleArgs" (dict "args" $consoleArgs "watch" (list "auth-mode" "trusted-header" "session-key-file" "operator-tokens-file" "backend-url" "forge-base-url" "readapi-token-file" "bind" "cookie-secure" "contribute-status-url" "contribute-status-token-file" "contribute-url" "contribute-token-file") "out" $consoleArgScan) }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" $consoleArgs "watch" (list "auth-mode" "trusted-header" "trusted-proxy" "session-key-file" "operator-tokens-file" "backend-url" "forge-base-url" "readapi-token-file" "bind" "cookie-secure" "contribute-status-url" "contribute-status-token-file" "contribute-url" "contribute-token-file" "actions-url" "actions-token-file" "oidc-issuer" "oidc-client-id" "oidc-client-secret-file" "oidc-callback-url" "oidc-allowed-subjects" "oidc-group-claim" "oidc-allowed-groups" "oidc-scopes") "out" $consoleArgScan) }}
 {{- if get $consoleArgScan "broken" }}
 {{- fail "controllers.console.containers.console.args end on a bare flag, carry a malformed flag or -h/--help, or name a flag courier-console does not define: courier-console exits at startup, so a live console cannot serve the contribution status page" }}
 {{- end }}
@@ -826,9 +855,19 @@ the pair guard below rather than an opaque template error. */}}
 {{- end }}
 {{- if hasKey $consoleArgScan "auth-mode" }}{{- $hasConsoleAuthMode = true }}{{- $effectiveMode = get $consoleArgScan "auth-mode" }}{{- end }}
 {{- if hasKey $consoleArgScan "trusted-header" }}{{- $hasConsoleTrustedHeader = true }}{{- $effectiveTrustedHeader = get $consoleArgScan "trusted-header" }}{{- end }}
+{{- if hasKey $consoleArgScan "oidc-issuer" }}{{- $hasConsoleOIDCIssuer = true }}{{- $effectiveOIDCIssuer = get $consoleArgScan "oidc-issuer" }}{{- end }}
+{{- if hasKey $consoleArgScan "oidc-client-id" }}{{- $hasConsoleOIDCClientID = true }}{{- $effectiveOIDCClientID = get $consoleArgScan "oidc-client-id" }}{{- end }}
+{{- if hasKey $consoleArgScan "oidc-client-secret-file" }}{{- $hasConsoleOIDCClientSecretFile = true }}{{- end }}
+{{- if hasKey $consoleArgScan "oidc-callback-url" }}{{- $hasConsoleOIDCCallbackURL = true }}{{- $effectiveOIDCCallbackURL = get $consoleArgScan "oidc-callback-url" }}{{- end }}
+{{- /* A raw list flag replaces the values list with its own text: the guards below only ever test emptiness, and injection is skipped for a flag the raw args already carry, so the values list never reaches join. An empty raw value clears the source, mirroring the binary's last-wins parse. */}}
+{{- if hasKey $consoleArgScan "oidc-allowed-subjects" }}{{- $hasConsoleOIDCAllowedSubjects = true }}{{- $effectiveOIDCAllowedSubjects = get $consoleArgScan "oidc-allowed-subjects" }}{{- end }}
+{{- if hasKey $consoleArgScan "oidc-group-claim" }}{{- $hasConsoleOIDCGroupClaim = true }}{{- $effectiveOIDCGroupClaim = get $consoleArgScan "oidc-group-claim" }}{{- end }}
+{{- if hasKey $consoleArgScan "oidc-allowed-groups" }}{{- $hasConsoleOIDCAllowedGroups = true }}{{- $effectiveOIDCAllowedGroups = get $consoleArgScan "oidc-allowed-groups" }}{{- end }}
+{{- if hasKey $consoleArgScan "oidc-scopes" }}{{- $hasConsoleOIDCScopes = true }}{{- $effectiveOIDCScopes = get $consoleArgScan "oidc-scopes" }}{{- end }}
 {{- if hasKey $consoleArgScan "session-key-file" }}{{- $hasConsoleSessionKeyFile = true }}{{- $effectiveSessionKeyFilePath = get $consoleArgScan "session-key-file" }}{{- end }}
 {{- if hasKey $consoleArgScan "operator-tokens-file" }}{{- $hasConsoleTokensFile = true }}{{- $effectiveOperatorTokensFilePath = get $consoleArgScan "operator-tokens-file" }}{{- end }}
 {{- if hasKey $consoleArgScan "backend-url" }}{{- $hasConsoleBackendURL = true }}{{- end }}
+{{- if hasKey $consoleArgScan "trusted-proxy" }}{{- $hasConsoleTrustedProxy = true }}{{- end }}
 {{- if hasKey $consoleArgScan "forge-base-url" }}{{- $hasConsoleForgeURL = true }}{{- end }}
 {{- if hasKey $consoleArgScan "readapi-token-file" }}{{- $hasConsoleReadAPITokenFile = true }}{{- $effectiveReadAPITokenFilePath = get $consoleArgScan "readapi-token-file" }}{{- end }}
 {{- if hasKey $consoleArgScan "bind" }}{{- $hasConsoleBind = true }}{{- end }}
@@ -840,6 +879,12 @@ the pair guard below rather than an opaque template error. */}}
 {{- /* a raw token-file flag suppresses the values-derived append, so its
 last-wins parsed value — empty included — is the effective one */}}
 {{- $effectiveContributeToken = not (empty (get $consoleArgScan "contribute-token-file")) }}
+{{- end }}
+{{- if hasKey $consoleArgScan "actions-url" }}{{- $hasConsoleActionsURL = true }}{{- $effectiveActionsURL = get $consoleArgScan "actions-url" }}{{- end }}
+{{- if hasKey $consoleArgScan "actions-token-file" }}
+{{- $hasConsoleActionsTokenFile = true }}
+{{- $effectiveActionsToken = true }}
+{{- $effectiveActionsTokenFilePath = get $consoleArgScan "actions-token-file" }}
 {{- end }}
 {{- $sessionKeyPath := "/etc/courier/console/session-key" }}
 {{- $operatorTokensPath := "/etc/courier/console/tokens" }}
@@ -883,6 +928,20 @@ last-wins parsed value — empty included — is the effective one */}}
 {{- fail "operatorConsole.contribute.tokenSecret cannot reach courier-console: the injected --contribute-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
 {{- end }}
 {{- end }}
+{{- $actionsTokenPath := "/etc/courier/console/actions-token" }}
+{{- $pendingActionsArgs := list }}
+{{- if and $consoleActionsValues.url (not $hasConsoleActionsURL) }}{{- $pendingActionsArgs = append $pendingActionsArgs (printf "--actions-url=%s" $consoleActionsValues.url) }}{{- end }}
+{{- if and $consoleActionsValues.tokenSecret (not $hasConsoleActionsTokenFile) }}{{- $pendingActionsArgs = append $pendingActionsArgs (printf "--actions-token-file=%s" $actionsTokenPath) }}{{- end }}
+{{- if $pendingActionsArgs }}
+{{- $renderedActionsScan := dict }}
+{{- $_ := include "courier.scanConsoleArgs" (dict "args" (concat $consoleArgs $pendingActionsArgs) "watch" (list "actions-url" "actions-token-file") "out" $renderedActionsScan) }}
+{{- if and $consoleActionsValues.url (not (hasKey $renderedActionsScan "actions-url")) }}
+{{- fail "operatorConsole.actions.url cannot reach courier-console: the injected --actions-url rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
+{{- end }}
+{{- if and $consoleActionsValues.tokenSecret (not (hasKey $renderedActionsScan "actions-token-file")) }}
+{{- fail "operatorConsole.actions.tokenSecret cannot reach courier-console: the injected --actions-token-file rides behind a positional argument or -- in controllers.console.containers.console.args, where Go stops flag parsing, so the console never parses it" }}
+{{- end }}
+{{- end }}
 {{- /* Go stops flag parsing at a positional argument or --, and every
   values-derived flag appended after the raw args lands behind that end, so
   the console would start on its own defaults. The reachability guards above
@@ -913,8 +972,8 @@ last-wins parsed value — empty included — is the effective one */}}
 {{- if and $hasConsoleReadAPITokenFile (not (empty $effectiveReadAPITokenFilePath)) (empty $operatorConsole.readAPITokenSecret) }}
 {{- fail "operatorConsole.readAPITokenSecret must be set with a raw --readapi-token-file arg: the chart mounts the read API token only from that Secret" }}
 {{- end }}
-{{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") }}
-{{- fail (printf "operator console auth mode %q must be token or header (operatorConsole.auth.mode or a raw --auth-mode override)" $effectiveMode) }}
+{{- if and (ne $effectiveMode "token") (ne $effectiveMode "header") (ne $effectiveMode "oidc") }}
+{{- fail (printf "operator console auth mode %q must be token, header, or oidc (operatorConsole.auth.mode or a raw --auth-mode override)" $effectiveMode) }}
 {{- end }}
 {{- if eq $effectiveMode "token" }}
 {{- if not $operatorConsole.auth.sessionKeySecret }}
@@ -922,6 +981,121 @@ last-wins parsed value — empty included — is the effective one */}}
 {{- end }}
 {{- if not $operatorConsole.auth.operatorTokensSecret }}
 {{- fail "operatorConsole.enabled requires operatorConsole.auth.operatorTokensSecret" }}
+{{- end }}
+{{- else if eq $effectiveMode "oidc" }}
+{{- /* The oidc guards mirror the binary's own startup rules: the session
+key signs the session cookie the flow reuses, every provider field must
+resolve or courier-console exits at startup, the client secret reaches the
+console only from the Secret the chart mounts, and authentication alone is
+never authorization — an explicit subject allowlist or a group claim with
+allowed groups must be configured. */}}
+{{- if not $operatorConsole.auth.sessionKeySecret }}
+{{- fail "operatorConsole.enabled in oidc mode requires operatorConsole.auth.sessionKeySecret" }}
+{{- end }}
+{{- if empty $effectiveOIDCIssuer }}
+{{- fail "operatorConsole.enabled in oidc mode requires operatorConsole.auth.oidc.issuer" }}
+{{- end }}
+{{- /* Both URL guards validate the authority the same way: a bracketed
+IPv6 literal or a colon-free host, then an optional digits-only port. Go's
+URL parser rejects a non-numeric port, so letting one through would render
+a console that exits at startup. */}}
+{{- $oidcURLAuthority := `(\[[0-9a-fA-F:]+\]|[^/?#@:]+)(:[0-9]+)?` }}
+{{- /* The issuer carries the client secret and the signing keys over
+  this connection, so the chart refuses plaintext: only https renders. The
+  binary keeps a loopback exception for direct local runs; a chart install
+  pointing at loopback would find no provider in its own pod, so the render
+  refuses it instead of crash-looping the console. */}}
+{{- if not (regexMatch (printf "^https://%s(/[^?#@]*)?$" $oidcURLAuthority) (toString $effectiveOIDCIssuer)) }}
+{{- fail "operatorConsole.auth.oidc.issuer must be an absolute https URL without userinfo, query, or fragment" }}
+{{- end }}
+{{- if empty $effectiveOIDCClientID }}
+{{- fail "operatorConsole.enabled in oidc mode requires operatorConsole.auth.oidc.clientID" }}
+{{- end }}
+{{- if empty $effectiveOIDCClientSecret }}
+{{- fail "operatorConsole.enabled in oidc mode requires operatorConsole.auth.oidc.clientSecret: the chart mounts the client secret only from that Secret" }}
+{{- end }}
+{{- if empty $effectiveOIDCCallbackURL }}
+{{- fail "operatorConsole.enabled in oidc mode requires operatorConsole.auth.oidc.callbackURL" }}
+{{- end }}
+{{- /* The callback carries the authorization code, and under Secure cookies
+  the browser only presents the transaction cookie back over https; a
+  plaintext callback could never complete the flow, so the render refuses
+  it. A chart install has no loopback exception: its callback is an
+  external URL, and loopback here is a misconfiguration. */}}
+{{- if not (regexMatch (printf "^https://%s/auth/oidc/callback$" $oidcURLAuthority) (toString $effectiveOIDCCallbackURL)) }}
+{{- fail "operatorConsole.auth.oidc.callbackURL must be an absolute https URL without userinfo, query, or fragment whose path is exactly /auth/oidc/callback" }}
+{{- end }}
+{{- /* The chart mounts the client secret at exactly one path, so a raw
+secret-file arg is only usable when it names that path: any other value
+completes the binary's flag but points it at a file that is never mounted,
+and the console would exit at startup. */}}
+{{- if and $hasConsoleOIDCClientSecretFile (ne (get $consoleArgScan "oidc-client-secret-file") $oidcClientSecretPath) }}
+{{- fail (printf "operatorConsole.auth.oidc: a raw --oidc-client-secret-file arg must name the canonical path %s, the only path the chart mounts the client secret Secret at" $oidcClientSecretPath) }}
+{{- end }}
+{{- if and $effectiveOIDCGroupClaim (empty $effectiveOIDCAllowedGroups) }}
+{{- fail "operatorConsole.auth.oidc.groupClaim requires operatorConsole.auth.oidc.allowedGroups" }}
+{{- end }}
+{{- if and (empty $effectiveOIDCAllowedSubjects) (or (empty $effectiveOIDCGroupClaim) (empty $effectiveOIDCAllowedGroups)) }}
+{{- fail "operatorConsole.enabled in oidc mode requires an authorization source: operatorConsole.auth.oidc.allowedSubjects, or oidc.groupClaim with oidc.allowedGroups (authenticated is not automatically authorized)" }}
+{{- end }}
+{{- /* The binary rejects a scope set without openid at startup — the flow
+  could not verify an ID token at all — so the render refuses the pairing
+  too instead of crash-looping the console. An empty scope set is the
+  binary's default, which includes openid. A raw --oidc-scopes arg carries
+  one comma-separated string; the values list is a list. */}}
+{{- $oidcScopeList := $effectiveOIDCScopes }}
+{{- if kindIs "string" $oidcScopeList }}{{- $oidcScopeList = splitList "," $oidcScopeList }}{{- end }}
+{{- $oidcScopeNames := list }}
+{{- range $oidcScopeList }}{{- $oidcScopeNames = append $oidcScopeNames (trim (toString .)) }}{{- end }}
+{{- if and (not (empty $effectiveOIDCScopes)) (not (has "openid" $oidcScopeNames)) }}
+{{- fail "operatorConsole.auth.oidc.scopes must include openid: courier-console rejects a scope set without it at startup" }}
+{{- end }}
+{{- /* The console comma-splits the serialized scope flag and exits at
+startup on a blank entry, so a values entry carrying a comma either
+serializes into a blank entry (a trailing comma) or silently requests two
+scopes; the render refuses both, mirroring the allowlist guards below. */}}
+{{- if kindIs "slice" $effectiveOIDCScopes }}
+{{- range $entry := $effectiveOIDCScopes }}
+{{- if and (kindIs "string" $entry) (or (contains "," $entry) (empty (trim $entry))) }}
+{{- fail "operatorConsole.auth.oidc.scopes entries must not be blank or contain commas: the console comma-splits the serialized scope flag and rejects a blank entry at startup" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* The console trims and comma-splits each allowlist flag value, so a
+  blank values entry fails the binary at startup and an entry carrying a
+  comma would silently authorize two identities instead of the one
+  configured; the render refuses both. A raw arg carries the list already
+  joined as a string, where the comma is the entry delimiter by design, so
+  this guard applies to the structured form only; the parsed-arg guard
+  below covers the raw form. */}}
+{{- if kindIs "slice" $effectiveOIDCAllowedSubjects }}
+{{- range $entry := $effectiveOIDCAllowedSubjects }}
+{{- if and (kindIs "string" $entry) (or (contains "," $entry) (empty (trim $entry))) }}
+{{- fail "operatorConsole.auth.oidc.allowedSubjects entries must not be blank or contain commas: the console trims and comma-splits each flag value, so a blank entry fails startup and a comma-bearing entry would authorize two identities" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if kindIs "slice" $effectiveOIDCAllowedGroups }}
+{{- range $entry := $effectiveOIDCAllowedGroups }}
+{{- if and (kindIs "string" $entry) (or (contains "," $entry) (empty (trim $entry))) }}
+{{- fail "operatorConsole.auth.oidc.allowedGroups entries must not be blank or contain commas: the console trims and comma-splits each flag value, so a blank entry fails startup and a comma-bearing entry would authorize two identities" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* The binary parses the effective (last) value of each list flag and
+  exits at startup on a blank entry, so a raw arg carrying one would
+  crash-loop the console past the structured guards above; the scan
+  resolves the args the way the Go flag parser does. An empty value is the
+  binary's "no entries" case and passes. */}}
+{{- range $oidcListFlag := (list "oidc-allowed-subjects" "oidc-allowed-groups" "oidc-scopes") }}
+{{- $oidcListValue := default "" (get $consoleArgScan $oidcListFlag) }}
+{{- if not (empty $oidcListValue) }}
+{{- range $oidcListEntry := splitList "," $oidcListValue }}
+{{- if empty (trim $oidcListEntry) }}
+{{- fail (printf "--%s carries a blank list entry: courier-console trims and comma-splits each list value and rejects a blank entry at startup" $oidcListFlag) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- else if not $effectiveTrustedHeader }}
 {{- fail "operatorConsole.enabled requires operatorConsole.auth.trustedHeader" }}
@@ -942,11 +1116,28 @@ concurrent template rendering stays deterministic per failure class. */}}
 {{- if eq $effectiveMode "token" }}
 {{- if not $hasConsoleSessionKeyFile }}{{- $consoleArgs = append $consoleArgs (printf "--session-key-file=%s" $sessionKeyPath) }}{{- end }}
 {{- if not $hasConsoleTokensFile }}{{- $consoleArgs = append $consoleArgs (printf "--operator-tokens-file=%s" $operatorTokensPath) }}{{- end }}
+{{- else if eq $effectiveMode "oidc" }}
+{{- if not $hasConsoleSessionKeyFile }}{{- $consoleArgs = append $consoleArgs (printf "--session-key-file=%s" $sessionKeyPath) }}{{- end }}
+{{- if not $hasConsoleOIDCIssuer }}{{- $consoleArgs = append $consoleArgs (printf "--oidc-issuer=%s" $effectiveOIDCIssuer) }}{{- end }}
+{{- if not $hasConsoleOIDCClientID }}{{- $consoleArgs = append $consoleArgs (printf "--oidc-client-id=%s" $effectiveOIDCClientID) }}{{- end }}
+{{- if not $hasConsoleOIDCClientSecretFile }}{{- $consoleArgs = append $consoleArgs (printf "--oidc-client-secret-file=%s" $oidcClientSecretPath) }}{{- end }}
+{{- if not $hasConsoleOIDCCallbackURL }}{{- $consoleArgs = append $consoleArgs (printf "--oidc-callback-url=%s" $effectiveOIDCCallbackURL) }}{{- end }}
+{{- if and (not $hasConsoleOIDCAllowedSubjects) (not (empty $effectiveOIDCAllowedSubjects)) }}{{- $consoleArgs = append $consoleArgs (printf "--oidc-allowed-subjects=%s" (join "," $effectiveOIDCAllowedSubjects)) }}{{- end }}
+{{- if and (not $hasConsoleOIDCGroupClaim) (not (empty $effectiveOIDCGroupClaim)) }}{{- $consoleArgs = append $consoleArgs (printf "--oidc-group-claim=%s" $effectiveOIDCGroupClaim) }}{{- end }}
+{{- if and (not $hasConsoleOIDCAllowedGroups) (not (empty $effectiveOIDCAllowedGroups)) }}{{- $consoleArgs = append $consoleArgs (printf "--oidc-allowed-groups=%s" (join "," $effectiveOIDCAllowedGroups)) }}{{- end }}
+{{- if and (not $hasConsoleOIDCScopes) (not (empty $effectiveOIDCScopes)) }}{{- $consoleArgs = append $consoleArgs (printf "--oidc-scopes=%s" (join "," $effectiveOIDCScopes)) }}{{- end }}
 {{- else if not $hasConsoleTrustedHeader }}
 {{- $consoleArgs = append $consoleArgs (printf "--trusted-header=%s" $effectiveTrustedHeader) }}
 {{- end }}
 {{- if and $operatorConsole.backendURL (not $hasConsoleBackendURL) }}
 {{- $consoleArgs = append $consoleArgs (printf "--backend-url=%s" $operatorConsole.backendURL) }}
+{{- end }}
+{{- /* The per-client limits key on the TCP peer unless the deployment's
+  proxies are named; the binary validates each entry at startup and warns
+  when none are. The flag is ignored in header mode, so the injection is
+  mode-independent, like backend-url. */}}
+{{- if and $operatorConsole.auth.trustedProxy (not $hasConsoleTrustedProxy) }}
+{{- $consoleArgs = append $consoleArgs (printf "--trusted-proxy=%s" $operatorConsole.auth.trustedProxy) }}
 {{- end }}
 {{- if and $operatorConsole.forgeURL (not $hasConsoleForgeURL) }}
 {{- $consoleArgs = append $consoleArgs (printf "--forge-base-url=%s" $operatorConsole.forgeURL) }}
@@ -958,8 +1149,8 @@ instead of crash-looping the console. */}}
 {{- fail "operatorConsole.contribute.url and operatorConsole.contribute.tokenSecret must be set together (a raw --contribute-url or --contribute-token-file arg counts)" }}
 {{- end }}
 {{- $effectiveContribute := and (not (empty $effectiveContributeURL)) $effectiveContributeToken }}
-{{- if and $effectiveContribute (eq $effectiveMode "header") }}
-{{- fail "operatorConsole.contribute requires token mode (operatorConsole.auth.mode)" }}
+{{- if and $effectiveContribute (or (eq $effectiveMode "header") (eq $effectiveMode "oidc")) }}
+{{- fail "operatorConsole.contribute requires token mode (operatorConsole.auth.mode): header and oidc consoles stay read-only" }}
 {{- end }}
 {{- /* The chart mounts the contribution token Secret only from tokenSecret,
   so a raw token-file arg needs that Secret: without it the binary reads a
@@ -970,6 +1161,29 @@ instead of crash-looping the console. */}}
 {{- end }}
 {{- if and $consoleContributeValues.url (not $hasConsoleContributeURL) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-url=%s" $consoleContributeValues.url) }}{{- end }}
 {{- if and $consoleContributeValues.tokenSecret (not $hasConsoleContributeTokenFile) }}{{- $consoleArgs = append $consoleArgs (printf "--contribute-token-file=%s" $contributeTokenPath) }}{{- end }}
+{{- if ne (empty $effectiveActionsURL) (empty $effectiveActionsToken) }}
+{{- fail "operatorConsole.actions.url and operatorConsole.actions.tokenSecret must be set together (a raw --actions-url or --actions-token-file arg counts)" }}
+{{- end }}
+{{- if and $hasConsoleActionsTokenFile (empty $consoleActionsValues.tokenSecret) }}
+{{- fail "operatorConsole.actions.tokenSecret must be set with a raw --actions-token-file arg: the chart mounts the actions token only from that Secret" }}
+{{- end }}
+{{- if and $hasConsoleActionsTokenFile (ne $effectiveActionsTokenFilePath $actionsTokenPath) }}
+{{- fail (printf "operatorConsole.actions: a raw --actions-token-file arg must name the canonical path %s, the only path the chart mounts the actions token Secret at" $actionsTokenPath) }}
+{{- end }}
+{{- if and $consoleActionsValues.tokenSecret (hasKey $consoleActionsValues "tokenSecretKey") (empty $consoleActionsValues.tokenSecretKey) }}
+{{- fail "operatorConsole.actions.tokenSecretKey must name a Secret entry when tokenSecret is set" }}
+{{- end }}
+{{- $effectiveActions := and (not (empty $effectiveActionsURL)) $effectiveActionsToken }}
+{{- if and $effectiveActions (or (eq $effectiveMode "header") (eq $effectiveMode "oidc")) }}
+{{- fail "operatorConsole.actions requires token mode (operatorConsole.auth.mode): header and oidc consoles stay read-only" }}
+{{- end }}
+{{- $operatorAPIScan := dict }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "operator-api-bind" "operator-api-token-secret") "out" $operatorAPIScan) }}
+{{- if and (not (empty $effectiveActionsURL)) (or (empty (trim (default "" (get $operatorAPIScan "operator-api-bind")))) (empty (trim (default "" (get $operatorAPIScan "operator-api-token-secret"))))) }}
+{{- fail "operatorConsole.actions.url requires the manager to serve the operator actions API (operatorAPI.enabled with operatorAPI.keySecret, or raw --operator-api-bind and --operator-api-token-secret manager args): the semantic retry and soft-stop actions are served only by an operator action API started with a bind and its token Secret" }}
+{{- end }}
+{{- if and $consoleActionsValues.url (not $hasConsoleActionsURL) }}{{- $consoleArgs = append $consoleArgs (printf "--actions-url=%s" $consoleActionsValues.url) }}{{- end }}
+{{- if and $consoleActionsValues.tokenSecret (not $hasConsoleActionsTokenFile) }}{{- $consoleArgs = append $consoleArgs (printf "--actions-token-file=%s" $actionsTokenPath) }}{{- end }}
 {{- /* The effective contribution-status pair mirrors the binary's own startup
 rule: values and raw args both count, and half a pair fails the render
 instead of crash-looping the console. */}}
@@ -1044,8 +1258,10 @@ Secure-cookie setting without reading defaults. */}}
 {{- $_ := set $consoleContainer "probes" $consoleProbes }}
 {{- $needsConsolePersistence := false }}
 {{- if eq $effectiveMode "token" }}{{- $needsConsolePersistence = true }}{{- end }}
+{{- if eq $effectiveMode "oidc" }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if $operatorConsole.readAPITokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if and $effectiveContribute (eq $effectiveMode "token") $consoleContributeValues.tokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
+{{- if and $effectiveActions (eq $effectiveMode "token") $consoleActionsValues.tokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if $consoleContributeStatusValues.tokenSecret }}{{- $needsConsolePersistence = true }}{{- end }}
 {{- if $needsConsolePersistence }}
 {{- $persistence := deepCopy (.Values.persistence | default dict) }}
@@ -1056,17 +1272,33 @@ Secure-cookie setting without reading defaults. */}}
   "items" (list (dict "key" $consoleContributeValues.tokenSecretKey "path" "contribute-token"))
   "advancedMounts" (dict "console" (dict "console" (list (dict "path" $contributeTokenPath "subPath" "contribute-token" "readOnly" true))))) }}
 {{- end }}
-{{- if eq $effectiveMode "token" }}
+{{- if and $effectiveActions (eq $effectiveMode "token") $consoleActionsValues.tokenSecret }}
+{{- $_ := set $persistence "console-actions-token" (dict
+  "type" "secret"
+  "name" $consoleActionsValues.tokenSecret
+  "items" (list (dict "key" ($consoleActionsValues.tokenSecretKey | default "token") "path" "actions-token"))
+  "advancedMounts" (dict "console" (dict "console" (list (dict "path" $actionsTokenPath "subPath" "actions-token" "readOnly" true))))) }}
+{{- end }}
+{{- if or (eq $effectiveMode "token") (eq $effectiveMode "oidc") }}
 {{- $_ := set $persistence "console-session-key" (dict
   "type" "secret"
   "name" $operatorConsole.auth.sessionKeySecret
   "items" (list (dict "key" $operatorConsole.auth.sessionKeySecretKey "path" "session-key"))
   "advancedMounts" (dict "console" (dict "console" (list (dict "path" "/etc/courier/console/session-key" "subPath" "session-key" "readOnly" true))))) }}
+{{- end }}
+{{- if eq $effectiveMode "token" }}
 {{- $_ := set $persistence "console-tokens" (dict
   "type" "secret"
   "name" $operatorConsole.auth.operatorTokensSecret
   "items" (list (dict "key" $operatorConsole.auth.operatorTokensSecretKey "path" "tokens"))
   "advancedMounts" (dict "console" (dict "console" (list (dict "path" "/etc/courier/console/tokens" "subPath" "tokens" "readOnly" true))))) }}
+{{- end }}
+{{- if eq $effectiveMode "oidc" }}
+{{- $_ := set $persistence "console-oidc-client-secret" (dict
+  "type" "secret"
+  "name" $effectiveOIDCClientSecret
+  "items" (list (dict "key" ($consoleOIDCValues.clientSecretKey | default "client-secret") "path" "oidc-client-secret"))
+  "advancedMounts" (dict "console" (dict "console" (list (dict "path" $oidcClientSecretPath "subPath" "oidc-client-secret" "readOnly" true))))) }}
 {{- end }}
 {{- if $operatorConsole.readAPITokenSecret }}
 {{- $_ := set $persistence "console-readapi-token" (dict

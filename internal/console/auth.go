@@ -24,46 +24,55 @@ const sessionTTL = 12 * time.Hour
 // sessionIDBytes is the entropy of a session id.
 const sessionIDBytes = 32
 
-// sessionStore tracks live sessions, keyed by the id the cookie carries and
-// valued by expiry. Sessions are deliberately not durable — a console
-// restart signs everyone out, which is the honest behavior for a scaffold
-// with no persistence layer. Expiry is checked on read, so a session that
-// outlives its TTL is refused and reaped on the next request rather than
-// kept alive by a timer; every put also sweeps the expired remainder.
-type sessionStore struct {
-	mu       sync.Mutex
-	sessions map[string]time.Time
+// sessionRecord is one live session: its expiry and the operator identity
+// the session carries. Token sessions hold the empty identity; Identity
+// keeps answering "operator" for them.
+type sessionRecord struct {
+	expires  time.Time
+	identity string
 }
 
-func (s *sessionStore) put(id string, now time.Time) {
+// sessionStore tracks live sessions, keyed by the id the cookie carries and
+// valued by expiry and identity. Sessions are deliberately not durable — a
+// console restart signs everyone out, which is the honest behavior for a
+// scaffold with no persistence layer. Expiry is checked on read, so a
+// session that outlives its TTL is refused and reaped on the next request
+// rather than kept alive by a timer; every put also sweeps the expired
+// remainder.
+type sessionStore struct {
+	mu       sync.Mutex
+	sessions map[string]sessionRecord
+}
+
+func (s *sessionStore) put(id, identity string, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sessions == nil {
-		s.sessions = make(map[string]time.Time)
+		s.sessions = make(map[string]sessionRecord)
 	}
 	// Reap every expired session here, not only the one a stale cookie
 	// re-presents: logins mint entries no other code path removes, so the
 	// sweep is what keeps the map bounded by live sessions.
-	for held, expires := range s.sessions {
-		if now.After(expires) {
+	for held, record := range s.sessions {
+		if now.After(record.expires) {
 			delete(s.sessions, held)
 		}
 	}
-	s.sessions[id] = now.Add(sessionTTL)
+	s.sessions[id] = sessionRecord{expires: now.Add(sessionTTL), identity: identity}
 }
 
-func (s *sessionStore) get(id string, now time.Time) bool {
+func (s *sessionStore) get(id string, now time.Time) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	expires, ok := s.sessions[id]
+	record, ok := s.sessions[id]
 	if !ok {
-		return false
+		return "", false
 	}
-	if now.After(expires) {
+	if now.After(record.expires) {
 		delete(s.sessions, id)
-		return false
+		return "", false
 	}
-	return true
+	return record.identity, true
 }
 
 func (s *sessionStore) delete(id string) {
@@ -309,6 +318,19 @@ func newAuthenticator(cfg Config) (*Authenticator, error) {
 			return nil, fmt.Errorf("header mode requires a trusted header name")
 		}
 		a.key = nil
+	case AuthModeOIDC:
+		if len(a.key) == 0 {
+			return nil, fmt.Errorf("oidc mode requires a session key")
+		}
+		if cfg.OIDCIssuerURL == "" || cfg.OIDCClientID == "" || len(cfg.OIDCClientSecret) == 0 || cfg.OIDCRedirectURL == "" {
+			return nil, fmt.Errorf("oidc mode requires an issuer URL, client id, client secret, and callback URL")
+		}
+		if cfg.OIDCGroupClaim != "" && len(cfg.OIDCAllowedGroups) == 0 {
+			return nil, fmt.Errorf("oidc mode: a group claim requires allowed groups")
+		}
+		if len(cfg.OIDCAllowedSubjects) == 0 && cfg.OIDCGroupClaim == "" {
+			return nil, fmt.Errorf("oidc mode requires an authorization source: allowed subjects, or a group claim with allowed groups")
+		}
 	default:
 		return nil, fmt.Errorf("unknown auth mode %q", cfg.Mode)
 	}
@@ -324,8 +346,8 @@ func IsOperator(identity string) bool {
 }
 
 // Identity returns the authenticated operator identity for the request, and
-// the session id when one exists (token mode). An absent or forged identity
-// is unauthenticated.
+// the session id when one exists (token and oidc modes). An absent or forged
+// identity is unauthenticated.
 func (a *Authenticator) Identity(r *http.Request) (identity, sessionID string, ok bool) {
 	switch a.mode {
 	case AuthModeToken:
@@ -340,6 +362,13 @@ func (a *Authenticator) Identity(r *http.Request) (identity, sessionID string, o
 			return "", "", false
 		}
 		return identity, "", true
+	case AuthModeOIDC:
+		sessionID, ok := a.SessionFromRequest(r)
+		if !ok {
+			return "", "", false
+		}
+		identity, _ = a.sessions.get(sessionID, a.now())
+		return identity, sessionID, true
 	default:
 		return "", "", false
 	}
@@ -442,7 +471,25 @@ func (a *Authenticator) Login(token string) (*http.Cookie, bool) {
 	if err != nil {
 		return nil, false
 	}
-	a.sessions.put(id, a.now())
+	a.sessions.put(id, "", a.now())
+	cookie := a.sessionCookie()
+	cookie.Value = id + "." + a.sign(id)
+	cookie.Expires = a.now().Add(sessionTTL)
+	return cookie, true
+}
+
+// oidcLogin mints a session for an identity the OIDC flow already verified
+// (the token's subject), carrying the same cookie posture and signing as a
+// token-mode login.
+func (a *Authenticator) oidcLogin(identity string) (*http.Cookie, bool) {
+	if identity == "" {
+		return nil, false
+	}
+	id, err := newSessionID()
+	if err != nil {
+		return nil, false
+	}
+	a.sessions.put(id, identity, a.now())
 	cookie := a.sessionCookie()
 	cookie.Value = id + "." + a.sign(id)
 	cookie.Expires = a.now().Add(sessionTTL)
@@ -484,7 +531,7 @@ func (a *Authenticator) SessionFromRequest(r *http.Request) (string, bool) {
 	if subtle.ConstantTimeCompare([]byte(a.sign(id)), []byte(sig)) != 1 {
 		return "", false
 	}
-	if !a.sessions.get(id, a.now()) {
+	if _, ok := a.sessions.get(id, a.now()); !ok {
 		return "", false
 	}
 	return id, true

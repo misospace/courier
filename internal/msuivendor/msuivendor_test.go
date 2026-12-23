@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -192,21 +194,16 @@ func TestParsePinRejects(t *testing.T) {
 }
 
 func TestParseManifestRejectsUnsafeKeys(t *testing.T) {
-	valid := manifestJSON(t, "1.0.0", map[string][]byte{"design/tokens.css": []byte("x")})
+	valid := manifestJSON(t, "1.0.0", designPayload())
 	if _, err := ParseManifest(valid); err != nil {
 		t.Fatalf("ParseManifest on valid manifest: %v", err)
 	}
 	for _, key := range []string{"../../evil", "/etc/passwd", `design\evil.css`, "C:evil.css", "./design/tokens.css", "design/../tokens.css", "..", "design/.."} {
 		t.Run(key, func(t *testing.T) {
-			m := Manifest{Version: "1.0.0", Files: map[string]ManifestFile{
-				key: {SHA256: sha256Hex([]byte("x")), SRI: "sha256-AAA", Size: 1},
-			}}
-			data, err := json.Marshal(m)
-			if err != nil {
-				t.Fatalf("marshal: %v", err)
-			}
-			if _, err := ParseManifest(data); err == nil {
-				t.Fatalf("ParseManifest accepted unsafe key %q", key)
+			payload := designPayload()
+			payload[key] = []byte("x")
+			if _, err := ParseManifest(manifestJSON(t, "1.0.0", payload)); err == nil || !strings.Contains(err.Error(), "not a safe relative path") {
+				t.Fatalf("ParseManifest did not reject unsafe key %q: %v", key, err)
 			}
 		})
 	}
@@ -235,7 +232,7 @@ func TestParseManifestRejectsSRIDigestMismatch(t *testing.T) {
 			if err != nil {
 				t.Fatalf("marshal: %v", err)
 			}
-			if _, err := ParseManifest(data); err == nil {
+			if _, err := ParseManifest(data); err == nil || !strings.Contains(err.Error(), "does not match its sha256") {
 				t.Fatalf("ParseManifest accepted sri %q against sha256 %s", tc.sri, sum)
 			}
 		})
@@ -595,6 +592,9 @@ func TestUpdateDigestMismatchWritesNothing(t *testing.T) {
 }
 
 func TestUpdateHappyPath(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("atomic directory exchange is unavailable")
+	}
 	dir := t.TempDir()
 	writeTree(t, dir, "1.0.0", designPayload())
 
@@ -719,6 +719,9 @@ func TestUpdateRejectsDriftedTree(t *testing.T) {
 }
 
 func TestUpdatePrunesDroppedFiles(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("atomic directory exchange is unavailable")
+	}
 	dir := t.TempDir()
 	oldPayload := designPayload()
 	oldPayload["design/dropped.css"] = []byte("/* dropped later */\n")
@@ -769,6 +772,82 @@ func TestUpdateManifestVersionMismatch(t *testing.T) {
 func TestDownloadRejectsNonHTTPS(t *testing.T) {
 	if _, err := Download("http://github.com/misospace/ui/releases/download/v0.1.0/misospace-ui-0.1.0.tar.gz"); err == nil {
 		t.Fatal("Download accepted an http url")
+	}
+}
+
+func TestHTTPSRedirectPolicy(t *testing.T) {
+	https := &http.Request{URL: &url.URL{Scheme: "https"}}
+	if err := checkHTTPSRedirect(https, []*http.Request{https}); err != nil {
+		t.Fatalf("HTTPS redirect refused: %v", err)
+	}
+	if err := checkHTTPSRedirect(&http.Request{URL: &url.URL{Scheme: "http"}}, []*http.Request{https}); err == nil {
+		t.Fatal("plain HTTP redirect accepted")
+	}
+	if err := checkHTTPSRedirect(https, make([]*http.Request, 10)); err == nil {
+		t.Fatal("redirect limit not enforced")
+	}
+}
+
+func TestUpdateRejectsUnlistedRequiredFile(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, "1.0.0", designPayload())
+	before := snapshotTree(t, dir)
+	manifestPayload := designPayload()
+	delete(manifestPayload, "design/theme.js")
+	release := designPayload()
+	release[ManifestName] = manifestJSON(t, "2.0.0", manifestPayload)
+	tarball := buildTar(t, release)
+	err := Update(dir, "2.0.0", sha256Hex(tarball), func(url string) ([]byte, error) {
+		if url != CanonicalReleaseURL("2.0.0") {
+			t.Fatalf("unexpected download after invalid manifest: %s", url)
+		}
+		return tarball, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), `required design file "design/theme.js"`) {
+		t.Fatalf("expected missing manifest entry, got %v", err)
+	}
+	if snapshotTree(t, dir) != before {
+		t.Fatal("invalid manifest changed the existing tree")
+	}
+}
+
+func TestUpdateExchangeFailurePreservesTree(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "vendor")
+	writeTree(t, dir, "1.0.0", designPayload())
+	before := snapshotTree(t, dir)
+	payload := designPayload()
+	payload["design/theme.js"] = []byte("/* updated theme */\n")
+	tarball := releaseTarball(t, "2.0.0", payload)
+	refused := errors.New("exchange refused")
+	err := update(dir, "2.0.0", sha256Hex(tarball), func(url string) ([]byte, error) {
+		if url == licenseFileURL("2.0.0") {
+			return []byte(testLicense), nil
+		}
+		return tarball, nil
+	}, func(stage, dest string) error {
+		if filepath.Dir(stage) != parent || dest != dir {
+			t.Fatalf("expected sibling staging directory: %q -> %q", stage, dest)
+		}
+		if err := VerifyTree(stage); err != nil {
+			t.Fatalf("staged replacement did not verify: %v", err)
+		}
+		if err := VerifyAgainstRelease(stage, tarball); err != nil {
+			t.Fatalf("staged replacement did not match release: %v", err)
+		}
+		if snapshotTree(t, dir) != before {
+			t.Fatal("original tree changed before publication")
+		}
+		return refused
+	})
+	if !errors.Is(err, refused) {
+		t.Fatalf("expected exchange error, got %v", err)
+	}
+	if snapshotTree(t, dir) != before {
+		t.Fatal("publication failure changed the original tree")
+	}
+	if entries, err := os.ReadDir(parent); err != nil || len(entries) != 1 || entries[0].Name() != "vendor" {
+		t.Fatalf("staging directory was not cleaned up: %v, %v", entries, err)
 	}
 }
 

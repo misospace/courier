@@ -24,7 +24,7 @@ The payload lives under
 
 The console's own `static/main.css` uses only these tokens and classes for
 color. It carries local layout and app-specific states, and no palette of its
-own. Dark mode comes from the `ms-dark` class that `design/theme.js` manages.
+own. `design/theme.js` applies the `ms-dark` class to the root element.
 
 Only an allowlist of files is reachable over HTTP. `internal/console/server.go`
 maps `staticAssets` to served paths: the console stylesheet,
@@ -74,18 +74,22 @@ go run ./cmd/msui-vendor reanchor
 Update to a new release. Read the new digest from the release's `.sha256`
 asset first, then pass version and digest together. The command first runs
 the offline verify gate over the existing tree, so a drifted tree fails
-before any download or write. It then downloads the canonical release URL,
-verifies the tarball against the digest you supplied, verifies every file
-against the manifest, and only then writes. On any mismatch it writes
-nothing. It rewrites the design files, `manifest.json`, and `PIN.json`, and
-it never touches `LICENSE`:
+before any download or write. The command downloads over HTTPS and rejects
+redirects to other schemes. It verifies the tarball against the supplied
+digest and verifies the complete replacement tree before it changes the live
+tree. If the new tag's `LICENSE` differs from the pinned text, the update stops.
 
 ```sh
 go run ./cmd/msui-vendor update --version X.Y.Z --digest <64-hex-sha256>
 ```
 
-Commit the result as one deliberate change. Renovate can propose the version
-bump; moving the digest stays part of the same PR.
+The update swaps the directories in one filesystem operation. It requires
+Linux or macOS and a filesystem that supports atomic directory exchange.
+If the exchange fails, the old tree stays in place. Run one update at a time.
+
+Copy the new manifest's SRI values into the three `integrity` attributes in
+`internal/console/templates/layout.html`. Commit the layout and vendor files
+together.
 
 ## When shared functionality is missing
 

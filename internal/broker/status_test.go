@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	courier "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/topology"
 )
 
@@ -38,7 +39,7 @@ func statusFixture(t *testing.T) (*StatusWriter, client.Client, StatusIdentity) 
 	podUID := types.UID("pod-uid-a")
 	controller := true
 	run := &courier.CoderRun{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testRunName, UID: uid}}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "control-a", UID: podUID, Labels: map[string]string{"courier.misospace.dev/coderrun": testRunName, "courier.misospace.dev/component": "coordinator"}, OwnerReferences: []metav1.OwnerReference{{APIVersion: courier.GroupVersion.String(), Kind: "CoderRun", Name: testRunName, UID: uid, Controller: &controller}}}, Spec: corev1.PodSpec{ServiceAccountName: "control-sa"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "control-a", UID: podUID, Labels: map[string]string{"courier.misospace.dev/coderrun": testRunName, "courier.misospace.dev/component": "coordinator"}, OwnerReferences: []metav1.OwnerReference{{APIVersion: courier.GroupVersion.String(), Kind: "CoderRun", Name: testRunName, UID: uid, Controller: &controller}}}, Spec: corev1.PodSpec{ServiceAccountName: "control-sa", Containers: []corev1.Container{{Name: "coordinator", Env: []corev1.EnvVar{{Name: executor.EnvEscalationPolicy, Value: `{"target":"design-review-lane"}`}}}}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&courier.CoderRun{}).WithObjects(run, pod).Build()
 	w, err := NewStatusWriter(c, c, testNamespace, testRunName)
 	if err != nil {
