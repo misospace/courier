@@ -32,11 +32,11 @@
   <input type="hidden" name="requestId" value="{{.RequestID}}">
   <input type="hidden" name="precondition" value="{{.Precondition}}">
   <label for="note">Note for the operator audit log (optional, up to 280 characters)</label>
-  <textarea id="note" name="note" rows="3" maxlength="280">{{.Note}}</textarea>
+  <textarea id="note" class="ms-input" name="note" rows="3" maxlength="280">{{.Note}}</textarea>
   {{if .Message}}<p class="state {{.StateClass}}">{{.Message}}</p>{{end}}
   <p class="actions-buttons">
-    <button type="submit">Confirm {{if eq .Action "soft-stop"}}soft-stop{{else}}retry{{end}}</button>
-    <a class="action-button" href="/runs/{{.RunName}}">Cancel</a>
+    <button type="submit" class="ms-btn">Confirm {{if eq .Action "soft-stop"}}soft-stop{{else}}retry{{end}}</button>
+    <a class="ms-btn ms-btn-outline" href="/runs/{{.RunName}}">Cancel</a>
   </p>
 </form>
 {{else if eq .State "result"}}

@@ -22,7 +22,7 @@
 </header>
 {{if .ActionsEnabled}}
 <section class="actions"><h2>Run actions</h2>
-  <p class="actions-buttons">{{if .CanRetry}}<a class="action-button" href="/runs/{{.Run.Name}}/retry">Request retry</a>{{end}}{{if .CanSoftStop}}<a class="action-button" href="/runs/{{.Run.Name}}/soft-stop">Request soft-stop</a>{{end}}</p>
+  <p class="actions-buttons">{{if .CanRetry}}<a class="ms-btn ms-btn-outline" href="/runs/{{.Run.Name}}/retry">Request retry</a>{{end}}{{if .CanSoftStop}}<a class="ms-btn ms-btn-outline" href="/runs/{{.Run.Name}}/soft-stop">Request soft-stop</a>{{end}}</p>
   {{if not (or .CanRetry .CanSoftStop)}}<p class="state-note">{{if .RetryRequeued}}This run already launched its one replacement, so another retry would be refused.{{else}}No guarded action applies to a run in phase {{if .Run.Phase}}{{.Run.Phase}}{{else}}an unreported phase{{end}}.{{end}}</p>{{end}}
   <p class="state-note">Each control records a request through the operator's semantic action API. The console never edits a run directly; the operator decides whether a request is honored and returns the authoritative answer.</p>
   <p class="state-note">Soft-stop control: {{if .Run.Control}}{{if .Run.Control.Disarmed}}void: never acknowledged before the coordinator was torn down; a new request value is required{{else if .Run.Control.AwaitingProjection}}recorded, awaiting projection{{else}}requested{{if .Run.Control.RequestedAt}} at {{.Run.Control.RequestedAt}}{{end}}, {{if .Run.Control.Acknowledged}}acknowledged{{else}}not yet acknowledged{{end}}{{end}}{{else}}none recorded{{end}}.</p>

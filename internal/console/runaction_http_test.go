@@ -614,6 +614,11 @@ func TestRetrySubmitRefusesOverlongNoteLocally(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(body, "invalid or too long") {
 		t.Fatalf("over-long note not refused locally (status %d):\n%s", code, body)
 	}
+	for _, want := range []string{`class="action-form"`, `id="note" class="ms-input"`, `type="submit" class="ms-btn"`, `class="state state-warn"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("validation form missing %s", want)
+		}
+	}
 	if f.stub.last() != nil {
 		t.Fatal("actions API was contacted for a note the console should refuse locally")
 	}
