@@ -1,6 +1,7 @@
 package v1alpha1
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
 
@@ -106,6 +107,21 @@ const ConditionSoftStopObserved = "SoftStopObserved"
 // ConditionSoftStopObserved condition for a request the named incarnation
 // never acknowledged.
 const ConditionReasonUnacknowledged = "Unacknowledged"
+
+// SoftStopDisarmMessage is the fixed operator message a SoftStopObserved
+// condition carries for a request its named incarnation never acknowledged
+// (#238), and the record of which annotation value that disarmed request
+// carried. A torn-down incarnation's request is void and is never handed to
+// its replacement: re-targeting requires a new annotation value, so the same
+// value must not stamp again while the observation stands. The message is a
+// fixed operator string built only from the opaque request ID, so a
+// soft-stop observation can never carry executor or harness text. The read
+// model compares it against the soft-stop annotation to tell a disarmed
+// request from one awaiting projection, so both sides share this builder and
+// can never drift.
+func SoftStopDisarmMessage(id string) string {
+	return fmt.Sprintf("soft-stop request %q was never acknowledged by the coordinator before it was torn down; re-targeting requires a new annotation value", id)
+}
 
 // ConditionCapacityRecovery is the status condition type the operator writes
 // on a capacity-exhaustion run to record the outcome of its fenced recovery

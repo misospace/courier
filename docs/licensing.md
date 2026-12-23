@@ -4,7 +4,7 @@ Courier is licensed under the GNU Affero General Public License, version 3 only 
 
 ## Historical and third-party rights
 
-The previous Apache-2.0 license is preserved in [LICENSES/Apache-2.0.txt](../LICENSES/Apache-2.0.txt). Earlier valid grants remain in force; see [NOTICE](../NOTICE). Independent programs packaged with Courier and third-party code retain their own licenses and notices. The Courier image license label describes Courier, not every component of its base image or toolchain.
+The previous Apache-2.0 license is preserved in [LICENSES/Apache-2.0.txt](../LICENSES/Apache-2.0.txt). Earlier valid grants remain in force; see [NOTICE](../NOTICE). Independent programs packaged with Courier and third-party code retain their own licenses and notices. The Courier image license label describes Courier, not every component of its base image or toolchain. The operator console vendors the shared Misospace design system from misospace/ui (AGPL-3.0-only, the same license as Courier). Its pinned upstream license text and provenance travel in `internal/console/static/vendor/misospace-ui/`; see [Misospace design system](./misospace-ui.md).
 
 ## Corresponding source
 

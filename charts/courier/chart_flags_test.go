@@ -204,7 +204,7 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 		"done-retention", "failed-retention", "needs-human-retention", "terminal-audit-keep", "leader-election-id",
 		"owned-namespace", "broker-tokenreview-cluster-role",
 	}
-	consoleWatch := []string{"auth-mode", "backend-url", "bind", "contribute-status-token-file", "contribute-status-url", "cookie-secure", "forge-base-url", "operator-tokens-file", "readapi-token-file", "session-key-file", "trusted-header"}
+	consoleWatch := []string{"actions-token-file", "actions-url", "auth-mode", "backend-url", "bind", "contribute-status-token-file", "contribute-status-url", "contribute-token-file", "contribute-url", "cookie-secure", "forge-base-url", "oidc-allowed-groups", "oidc-allowed-subjects", "oidc-callback-url", "oidc-client-id", "oidc-client-secret-file", "oidc-group-claim", "oidc-issuer", "oidc-scopes", "operator-tokens-file", "readapi-token-file", "session-key-file", "trusted-header", "trusted-proxy"}
 	for _, name := range managerWatch {
 		if !manager.value[name] {
 			t.Fatalf("watched manager flag --%s is not registered as a value flag in cmd/main.go", name)

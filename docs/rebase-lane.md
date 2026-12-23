@@ -53,15 +53,44 @@ binary takes an explicit branch before workspace preparation:
    with reason) instead of being read or written through; every such
    episode still ends parked for a human, and no model-assisted code can
    run on that path.
-4. **Bounded repository checks** run before publication: rebase fully
-   completed, tree clean, branch identity unchanged, base contained, no commit
-   lost, plus a bounded `go build ./...` when the repository is a Go module. A
-   build failure in a PR-touched path is a semantic verdict; a failure only
-   outside them predates the replay and does not block publication. A failed
-   build whose output overflowed the capture bounds (4 MiB stdout / 1 MiB
-   stderr) stops publication instead: the discarded tail may carry the
-   PR-touched-path error, so incomplete evidence never yields an unrelated
-   verdict.
+ 4. **Bounded repository checks** run before publication: rebase fully
+    completed, tree clean, branch identity unchanged, base contained, no change
+    lost, plus a bounded `go build ./...` when the repository is a Go module.
+    The replay drops commits whose change git reads as previously applied, so
+     a commit-count fall is accepted only on a content verdict, never a commit
+     one: `merge-tree` of the pre-rebase head into the rebased branch, with the
+     single best merge base the pre-rebase head shares with the base tip, must
+     merge clean and return the rebased branch's own tree. Then every change
+     the PR makes — text, mode, or binary content alike — provably survives,
+     whichever commits the replay chose to keep, keep whole, or shrink. The
+     verdict is only sound for one fork point and a merge that cannot settle a
+     divergence on its own, so two shapes refuse instead of guessing: a history
+     with several best merge bases (the same merge answers differently under
+     each), and any merge driver that can settle a divergence on its own — a
+     configured driver, or git's built-in union, which merge=union activates
+     without a config entry. A driver is git's standing permission to keep one
+     side of a divergent path and report success, which would hand back the
+     rebased tree as proof of a change the driver discarded. The driver check
+     overrides every configured driver and the built-in union with a failing
+     command, so a divergent driver path conflicts; git never consults a driver
+     for identical or one-sided changes, so those still merge. A flattened base-sync
+    merge publishes; a flattened merge that lost a merge-only resolution does
+    not, because the merge-back brings the lost file and moves the tree. A
+    change upstream added and later reverted is dropped as previously applied
+    while the tip no longer carries it, and the merge-back re-applies it. No
+    commit-granular accounting can decide these cases: the count never says
+    which commits went missing; an intentionally empty commit reads as
+    equivalent to an empty twin; two originals sharing one context-free patch
+    identity leave a single replay ambiguous as to which it stands for; and
+    upstream taking part of a retained commit's patch shrinks its replay past
+    any patch match. A conflicted merge-back is never read as carried, and a
+    count fall that is not so explained fails the attempt before publication.
+    A build failure in a PR-touched path is a semantic verdict; a failure only
+    outside them predates the replay and does not block publication. A failed
+    build whose output overflowed the capture bounds (4 MiB stdout / 1 MiB
+    stderr) stops publication instead: the discarded tail may carry the
+    PR-touched-path error, so incomplete evidence never yields an unrelated
+    verdict.
 5. **Publication** is `git push --force-with-lease=refs/heads/<branch>:<head>`
    to the existing PR branch and nothing else. The branch must still carry the
    leased head at push time; a concurrent writer's push is refused, never

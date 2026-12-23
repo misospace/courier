@@ -14,9 +14,10 @@ import (
 )
 
 // The run explorer reads the operator read API's paginated run projection and
-// renders it server-side. There is no client-side JavaScript: filters and
-// pagination are plain GET query state, so every view is a shareable URL and
-// the console stays a thin, escaping renderer over an allowlisted projection.
+// renders it server-side. Filters and pagination are plain GET query state,
+// so every view is a shareable URL and the console stays a thin, escaping
+// renderer over an allowlisted projection; the only client-side scripts are
+// the same-origin theme files, which never touch data or navigation.
 
 // pageFuncs are the helpers page templates may call. They take only bounded,
 // already-projected inputs and return plain strings; html/template escapes

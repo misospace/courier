@@ -9,8 +9,9 @@ read-only detail page with status and a bounded event timeline. The console
 never talks to the Kubernetes API. It reads the operator read API over a fixed
 allowlist of GET paths: the `/healthz` probe, and the overview, lane, source,
 run-list, and named run-detail projections when `--backend-url` and a read API
-token are both configured. In token mode it can also submit contributions to
-the separate admission API, the only mutating surface.
+token are both configured. In token mode it can also submit contributions to the
+separate admission API, and record a guarded retry or soft-stop through the
+operator actions API. Those are the only mutating surfaces.
 
 ## Authentication modes
 
@@ -88,10 +89,136 @@ a CNI that enforces NetworkPolicy; verify your cluster enforces it before
 you rely on the boundary. The render fails when the peer list is missing or
 malformed. A request without the header gets a plain 403 page.
 
+**OIDC mode**. Operators sign in through a standard OIDC provider
+(`--auth-mode=oidc`) — Authentik or any provider that serves OIDC
+discovery. The console runs an authorization-code flow with PKCE, state,
+and nonce, verifies the returned ID token (issuer, audience, signature,
+expiry) with a maintained OIDC library, and exchanges it for the same
+HMAC-signed session cookie token mode mints. There is no fallback: a
+failed OIDC authentication never drops back to token or header sign-in.
+
+OIDC mode requires explicit configuration, and the console refuses to
+start when anything is missing:
+
+- `--oidc-issuer`: the provider's issuer URL. It must use https — the one
+  exception is a loopback host, for local development against a local
+  provider — and the authorization, token, and key endpoints the console
+  discovers from it at startup are held to the same rule, because the
+  client secret travels to the token endpoint and the signing keys come
+  from the key endpoint. A discovery failure stops startup.
+- `--oidc-client-id` and `--oidc-client-secret-file`: the client
+  registered at the provider. The secret is read from a mounted file
+  only and is never logged or rendered.
+- `--oidc-callback-url`: this deployment's external callback URL,
+  registered at the provider. Its path must be exactly
+  `/auth/oidc/callback` — the console's fixed callback route. It must use
+  https (loopback is the one exception): the provider redirects the browser
+  here with the authorization code, and under Secure cookies the browser
+  only sends the transaction cookie back over https — a plaintext callback
+  could never complete the sign-in. The flow accepts no browser-controlled
+  redirect target.
+- An authorization source: `--oidc-allowed-subjects` (a subject
+  allowlist), or `--oidc-group-claim` with `--oidc-allowed-groups`.
+  Being authenticated does not by itself grant access: every configured
+  source must pass — with both an allowlist and a group claim
+  configured, the identity must be in the subject allowlist and its
+  group claim must intersect the allowed groups. An identity failing
+  any configured source gets the forbidden page, never a session. Each
+  flag value is a comma-separated list, so an entry cannot be blank or
+  contain a comma; the chart refuses such entries at render time.
+  Group-claim authorization usually needs the provider's groups scope —
+  Authentik's `groups` — added through `--oidc-scopes`.
+
+The flow bounds its own state: pending authorizations are single-use and
+expire after ten minutes, so a replayed or stale state is refused, and
+the pending table is bounded. Each pending authorization is bound to the
+browser that started it with a short-lived transaction cookie, checked
+before the state is consumed, so a callback URL presented from another
+browser cannot complete the sign-in; a provider denial from the bound
+browser consumes its entry instead of holding a slot until the TTL
+expires. The table also bounds how many pending authorizations one client
+holds: a start beyond the bound evicts that client's oldest entry instead
+of being refused, and a full table evicts its globally oldest entry, so
+abandoned or adversarial sign-ins churn in-flight state instead of
+locking everyone out until the TTL expires. The client key is the TCP peer
+unless the deployment's proxies are named with `--trusted-proxy` (the
+chart's `operatorConsole.auth.trustedProxy`): behind an unnamed proxy the
+bound applies to the shared peer key, so name the proxy networks for
+precise per-client fairness. The console warns at startup when the key
+degenerates to the peer. Discovery, key fetches, and the code exchange
+each run under a bounded timeout, and provider redirect targets are held
+to the same https rule as the endpoints and pinned to the origin of the
+endpoint they contacted. Sessions reuse the existing
+boundary: signed
+session cookie (`HttpOnly`, `SameSite=Lax`, `Secure` per
+`--cookie-secure`), CSRF-verified sign-out, and the same twelve-hour
+session lifetime; a console restart signs everyone out. The mutating
+contribution form stays unavailable in OIDC mode — an OIDC console is
+read-only — and the chart fails a render that pairs the contribution
+credential with OIDC mode.
+
+The Helm chart validates the same configuration at render time: an
+incomplete OIDC set, a malformed issuer or callback URL (including a
+non-numeric port), a plaintext issuer or callback, a scope set without
+`openid`, a blank or comma-containing allowlist or scope entry in values,
+a blank entry in a raw list argument, or a missing authorization source
+fails the render instead of crash-looping the console. The chart mounts
+the session key and the client secret into the console container only,
+and renders no ingress NetworkPolicy: OIDC authenticates over the wire,
+not the network position.
+
+### OIDC provider setup (Authentik)
+
+1. Create an Application/Provider in Authentik for the console with
+   redirect URI `https://<console-host>/auth/oidc/callback` (the
+   `--oidc-callback-url` value) and note the client ID and secret. When
+   you authorize by group claim, make sure the application issues the
+   `groups` claim (add the `groups` scope to `--oidc-scopes`).
+2. Provision two Secrets in the release namespace: the session-signing
+   key and the OIDC client secret (entry name defaults to
+   `client-secret`).
+3. Point the chart at them and enable OIDC mode. The issuer is the
+   application's slug URL, for example
+   `https://<authentik-host>/application/o/<slug>/`:
+
+```sh
+kubectl create secret generic courier-console-session \
+  --from-literal=key="$(head -c 32 /dev/urandom | base64)" \
+  --namespace courier-console-ns
+kubectl create secret generic courier-console-oidc \
+  --from-literal=client-secret="<authentik-client-secret>" \
+  --namespace courier-console-ns
+
+helm upgrade --install courier charts/courier \
+  --namespace courier-console-ns \
+  --set operatorConsole.enabled=true \
+  --set operatorConsole.auth.mode=oidc \
+  --set operatorConsole.auth.sessionKeySecret=courier-console-session \
+  --set operatorConsole.auth.oidc.issuer="https://authentik.example.com/application/o/courier/" \
+  --set operatorConsole.auth.oidc.clientID="<client-id>" \
+  --set operatorConsole.auth.oidc.clientSecret=courier-console-oidc \
+  --set operatorConsole.auth.oidc.callbackURL="https://console.example.com/auth/oidc/callback" \
+  --set-json 'operatorConsole.auth.oidc.allowedSubjects=["<operator-subject>"]'
+```
+
+**Upgrading from token or header mode.** Switching
+`operatorConsole.auth.mode` to `oidc` (or back) is a values change plus
+an upgrade: the chart's guards validate the new mode's configuration
+before it renders, and sessions are in-memory, so a mode switch signs
+everyone out. Rotating the session key or the client secret is an
+independent Secret update plus a console restart, and also signs everyone
+out. Keep `--oidc-callback-url` stable across upgrades: the provider's
+registered redirect URI must match what the console sends.
+
+**Deployment follow-up (#1059).** After a compatible published chart,
+migrate the home-ops console to Authentik through its existing
+Terraform-managed provider/application and Secret conventions. This
+implementation does not complete that step by itself.
+
 CSRF groundwork is in place: each session's CSRF token is derived as
 `HMAC(sessionKey, sessionID + ":csrf")`, embedded in rendered forms, and
-verified on state-changing POSTs. Logout enforces it today; future
-mutating controls must too. The first login POST carries no CSRF token yet,
+verified on state-changing POSTs. Logout, the contribution form, and the guarded
+run controls enforce it. The first login POST carries no CSRF token yet,
 because a fresh browser session has none to present. Add login-CSRF
 protection before the console gains state a login can change.
 
@@ -108,8 +235,8 @@ Every response carries `Content-Security-Policy: default-src 'self';
 frame-ancestors 'none'; form-action 'self'; base-uri 'self'`,
 `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and
 `Referrer-Policy: no-referrer`; authenticated pages are
-`Cache-Control: no-store`. There is no JavaScript, no external CDN
-reference, and no font download.
+`Cache-Control: no-store`. There is no external CDN reference and no font
+download; the only scripts are the same-origin theme files (see Theme).
 
 ## Submitting contributions (#829)
 
@@ -132,7 +259,8 @@ fails the render when the contribution pair is set with header mode, so a
 header-mode release can never ship the unused write credential. All
 state-changing requests are CSRF-verified. The bearer token is a file-mounted
 Secret read only by the console process; it is never rendered or proxied to
-the browser. The console uses no JavaScript.
+the browser. The console's only client-side scripts are the same-origin theme
+files, which make no authenticated requests.
 
 A signed intent cookie carries the idempotency key per browser, bound to the
 submitted content, across reloads, retries, and console restarts; once the
@@ -219,7 +347,7 @@ The console is disabled by default. Enabling it renders a second controller
 Deployment and a ClusterIP-only Service named `courier-console` (port 80 →
 the console port). No Ingress is rendered. In header mode the chart also
 renders the `courier-console-header-ingress` NetworkPolicy described above;
-token mode renders no policy. Exposing the console is a deployment concern,
+token and oidc modes render no policy. Exposing the console is a deployment concern,
 and the default posture is ClusterIP-only with no public ingress.
 
 ```sh
@@ -275,8 +403,8 @@ are independent of tokens).
 The Overview page reads three projections on the server: the namespace
 summary (`GET /v1/overview`), the lane health list (`GET /v1/lanes`), and the
 source health list (`GET /v1/sources`). It renders them as a run summary with
-per-phase links, a lane table, and a source table. There is no JavaScript and
-no Kubernetes watch. The page reloads itself with a meta-refresh tag: every
+per-phase links, a lane table, and a source table. There is no Kubernetes
+watch. The page reloads itself with a meta-refresh tag: every
 60 seconds when the read API answers, every 300 seconds when any projection
 call fails, and never when the console has no configured read API URL or
 token.
@@ -320,9 +448,9 @@ in operator metrics, not the read API.
 ## Run explorer
 
 The Run page lists CoderRuns from the operator read API. It reads the read
-API's run projection (`GET /v1/runs`) on the server and renders it. There is
-no JavaScript, so the filters (lane, source, phase) and the page number live
-in the URL. Every view is a link an operator can share.
+API's run projection (`GET /v1/runs`) on the server and renders it. The
+filters (lane, source, phase) and the page number live in the URL. Every view
+is a link an operator can share.
 
 To turn the explorer on, point the console at the read API and give it the
 read API's bearer token. The token Secret holds the same bearer token the read
@@ -475,6 +603,123 @@ stays open). If you restrict read API ingress with a NetworkPolicy of your own,
 allow the console pod as a source, or the explorer reports that the read API
 could not be reached.
 
+## Guarded run controls: retry and soft-stop (#828)
+
+The run detail page offers two guarded actions: a retry for a terminal `Failed`
+or `NeedsHuman` run, and a soft-stop for a `Running` run. The retry offer also
+follows the run's durable retry record: a run that already launched its one
+replacement (`retry-requeued` in the read model) gets no retry offer and no
+confirmation form, because the action API categorically refuses a second
+replacement. The action API stays the sole authority on every submit. Each
+records a request
+through the operator's semantic action API (see [Operator actions
+API](./operator-actions-api.md)). The console never edits a run object. The
+operator decides whether a request is honored and answers with its own state.
+
+The action API uses a credential separate from the read API token. An action
+token cannot read, and a read token cannot act. The browser never sees the
+action token, the action API URL, or a namespace field.
+
+Each control is guarded:
+
+- Confirm first. A control opens a confirmation page. The page shows the run's
+  current namespace, phase, source, lane, restart count, and pull-request number.
+  It states what the action does and what it never does. Nothing changes until
+  you confirm.
+- Authorized and CSRF-checked. Only a signed-in operator can reach a control.
+  Each request carries the session CSRF token, and the console checks it before
+  any call. The controls work only in token mode: the chart fails the render
+  when the actions pair is set with header or oidc mode, and a manually
+  deployed console in either mode renders the controls off.
+- The target comes from the server. The console reads the run detail again and
+  takes the namespace from that read. It never takes a namespace from the form,
+  so a crafted request cannot aim at another namespace.
+- The confirmation binds the target it reviewed. The form carries an opaque
+  token over the run's phase, restart count, head, and phase-entry stamp; the
+  submit recomputes it from a fresh read and refuses the request before any
+  call when the run moved on in the interim — including a relaunch that keeps
+  the phase. The token also rides to the action API, which recomputes the same
+  digest from its own authoritative read and refuses with `stale-target` when
+  the run moved on in the gap between the two reads. Reload the run and confirm
+  again to act on the new state.
+- One request is one request. Each confirmation carries one request id. A double
+  submit sends the same id, and the operator records the request once. A new
+  confirmation makes a new request.
+
+After you confirm, the page shows the operator's authoritative answer, not a
+guess:
+
+- `requested`: the operator recorded the request.
+- `already-requested`: the same request was already recorded.
+- `superseding`: the request replaces one that had not settled.
+- `refused`: the operator refused it and gives a reason, for example a run that
+  already launched its one replacement, or a phase a retry does not apply to.
+
+A reported record belongs to the request it answers: a superseding request
+answered before the operator projects the new record reports no record, rather
+than the predecessor's, and the run detail's control record tells you the state
+on reload.
+
+The page also states an answer the action API did not return. A refused
+credential, a namespace outside the operator, a missing run, a rate limit, and an
+unreachable or failed action API each read their own message. If the action API
+does not answer, the page says the result is unknown and tells you to reload the
+run to check its state before trying again; for a soft-stop, the run detail
+reports the live control record — requested, acknowledged, or none — so the
+reload tells you whether the request was recorded. It does not promise the page
+resends the same request. The console never says a retry requeued a run or a
+stop happened.
+
+An optional note rides to the operator audit log. A note over the length bound or
+that is not valid UTF-8 is refused on the confirmation page before any network
+contact, rather than sent to an action API that would reject it.
+
+To turn the controls on, the manager serves the operator action API
+(`operatorAPI.enabled` with its `keySecret`) and the operator read API
+(`readAPI.enabled` with its `keySecret`) — the controls read the target run
+fresh, so the console needs the read API too. The console and the manager must
+agree on each bearer value: the console's `tokenSecret` names the Secret holding
+the token the manager's `keySecret` expects. One install shares one Secret per
+credential; split deployments create both Secrets with the same value.
+
+```sh
+ACTION_TOKEN="$(head -c 32 /dev/urandom | base64)"
+READ_TOKEN="$(head -c 32 /dev/urandom | base64)"
+
+kubectl create secret generic courier-actions-token \
+  --from-literal=token="$ACTION_TOKEN" \
+  --namespace courier-console-ns
+kubectl create secret generic courier-readapi-token \
+  --from-literal=token="$READ_TOKEN" \
+  --namespace courier-console-ns
+
+helm upgrade --install courier charts/courier \
+  --namespace courier-console-ns \
+  --set operatorAPI.enabled=true \
+  --set operatorAPI.keySecret=courier-actions-token \
+  --set readAPI.enabled=true \
+  --set readAPI.keySecret=courier-readapi-token \
+  --set operatorConsole.enabled=true \
+  --set operatorConsole.auth.sessionKeySecret=courier-console-session \
+  --set operatorConsole.auth.operatorTokensSecret=courier-console-tokens \
+  --set operatorConsole.backendURL=http://courier-read-api \
+  --set operatorConsole.readAPITokenSecret=courier-readapi-token \
+  --set operatorConsole.actions.url=http://courier-operator-api \
+  --set operatorConsole.actions.tokenSecret=courier-actions-token
+```
+
+Set `operatorConsole.actions.url` and `operatorConsole.actions.tokenSecret`
+together. Half a pair fails the render. A raw `--actions-url` or
+`--actions-token-file` arg counts toward the pair, and the token file reaches the
+console only from a mounted Secret. The chart fails the render when the actions
+URL points at a manager that does not serve the operator action API, and when
+header or oidc mode sets the pair. Header-mode and oidc-mode consoles render the
+controls off.
+
+The console runs no client-side JavaScript, so the confirmation is a page and the
+confirm is a plain POST form. The `Content-Security-Policy` `form-action 'self'`
+rule keeps the form pointed at the console itself.
+
 ## Contribution status
 
 The console tracks one contribution run at a time. Two pages serve it.
@@ -486,7 +731,8 @@ namespace from the admission response pinned, so an admitted or resumed run
 is one click from its status on any deployment that configures the status
 backend. Every view is a
 link, so a shared link opens the same view and a reload keeps it. The console
-renders these pages on the server and runs no client-side JavaScript. If a
+renders these pages on the server; its only client-side scripts are the
+same-origin theme files. If a
 read's `observedAt` sits far from the console's own clock — a cached or
 stalled upstream, or badly skewed clocks — the page keeps the values but
 labels the read stale; a same-name response from a different namespace, or a
@@ -601,8 +847,9 @@ The run explorer links an ad-hoc run's row, source `adhoc`, to its
 contribution status page, pinned to the namespace the row names. The console's
 other boundaries still hold: it uses the standard library and the shared
 standard-library-only `internal/sourceoffer` helper, never talks to Kubernetes,
-renders no client-side
-JavaScript, and reads tokens only from mounted files.
+and reads tokens only from mounted files. Its only client-side scripts are the
+vendored shared theme controller and a small switch that calls it; see
+[Misospace design system](./misospace-ui.md).
 
 ## Headless Courier is preserved
 
@@ -612,8 +859,19 @@ Deployment, no console Service, no secret mounts, no new flags. Headless
 deployments — operators driving Courier through `kubectl` and forge reviews —
 change nothing.
 
+## Theme
+
+The console adopts the shared Misospace design system. It loads the vendored
+tokens, primitives, and theme controller as same-origin files, and the nav
+offers Light, Dark, and System choices. The shared controller is the only
+theme preference writer; the preference persists in the browser and survives
+sign-out, because it is not auth state. See
+[Misospace design system](./misospace-ui.md) for the pin, the update and
+verify commands, and the served-file allowlist.
+
 ## Non-goals
 
-The console does not include, yet: mutating controls beyond the contribution
-form, any JavaScript, or an Ingress. The console reads the read API but changes
-nothing; other features grow alongside it.
+The console includes no frontend framework or Ingress. It reads the read API
+and submits contributions. It records guarded retry and soft-stop requests
+through the operator actions API. It cannot edit arbitrary Kubernetes
+resources, delete runs, or merge pull requests.
