@@ -713,7 +713,7 @@ The cluster canary proves the kubelet's projection and the worker pod's read
 of an asset. The checkout canary proves the chain and the model's use of the
 instruction. Neither one replaces the other.
 
-## External capacity admission (#981, #982, #983, #985)
+## External capacity admission (#981, #982, #983, #984, #985)
 
 External capacity admission gates new work on a provider's reported
 remaining quota instead of cluster resources. When enabled, the manager
@@ -974,6 +974,41 @@ Z.ai resets the 5-hour credits 5 hours after consumption, and it resets the
 weekly credits every 7 days from the order. The default origin is
 `https://api.z.ai`. A China-region account needs its own host, so set `baseURL`
 to `https://bigmodel.cn` for it.
+
+A fifth provider, `neuralwatt`, gates a capacity identity on the remaining
+included energy of a Neuralwatt Cloud subscription. The Secret entry must hold
+the account's API key, which Courier sends as `Authorization: Bearer`. The
+adapter reads the documented quota endpoint at `/v1/quota` and gates on the
+remaining percent of the subscription's included energy, lowered by the
+per-key spending allowance when the document carries one: the lower of the two
+wins, so a nearly exhausted key allowance blocks even while the subscription
+still has energy. `in_overage`, or a blocked key, means no remaining
+allowance. The credit balance is paid overage and never gates, so an account
+with no subscription fails closed instead of gating on credits. The check
+takes no model name, no `query`, and no `maxSampleAgeSeconds`, and the
+document names no account, so it takes no `accountId`.
+
+```sh
+kubectl -n <operator-namespace> create secret generic courier-neuralwatt \
+  --from-literal=token=<api key>
+```
+
+```yaml
+# charts/courier values — a neuralwatt subscription check
+externalCapacity:
+  enabled: true
+  checks:
+    - capacityID: pool-neuralwatt
+      provider: neuralwatt
+      credentialSecretName: courier-neuralwatt
+      credentialSecretKey: token
+      blockAtPercent: 20
+      resumeAtPercent: 40
+```
+
+The upstream snapshot can lag — the docs say its sections can be up to 30
+seconds old — so a reading trails live consumption by that much. Courier's own
+`maxAgeSeconds` bounds the freshness of its fetches independently.
 
 This admission is best-effort, not an atomic reservation shared with other
 clients: it does not coordinate with other agents, Dispatch, the router, or the

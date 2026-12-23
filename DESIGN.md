@@ -1193,6 +1193,22 @@ the window that the endpoint reports and never computes a reset boundary
 itself. The global origin is `https://api.z.ai`, and a China-region account
 reaches its own host through the `baseURL` override.
 
+A fifth builtin provider, `neuralwatt`, gates a capacity identity on the
+remaining included energy of a Neuralwatt Cloud subscription (#984). The
+check names a capacity identity and a Secret key that holds the account's API
+key, sent as `Authorization: Bearer`, and the adapter reads the documented
+quota endpoint at `/v1/quota`; the default origin is `https://api.neuralwatt.com`.
+The reading is the remaining percent of the subscription's included energy,
+`kwh_remaining / kwh_included * 100`, lowered by the per-key spending
+allowance when the document carries one, so the binding constraint wins as it
+does for the codex spend cap. An `in_overage` subscription or a blocked key
+reports no remaining allowance. The credit balance is paid overage and the
+daily free energy is a model-specific bonus; neither is ever read, so paid
+credits never gate as spare capacity, and an account with no subscription
+fails closed as an invalid observation. The check has no model dimension, no
+query, no backend sample bound, and no account pin: the document names no
+account.
+
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or
 terminating. A source may implement optional `CapacityRecoveryPreparer` and
