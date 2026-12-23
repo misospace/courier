@@ -366,8 +366,11 @@ func run(ctx context.Context, directory string, args ...string) ([]byte, error) 
 }
 
 // runWithEnv is run with extra environment variables layered over the
-// process environment. Only trusted, fixed values pass through it — the
-// editor pin for a scripted rebase continue — never interpolated content.
+// process environment; Go keeps the last value for duplicate keys, so the
+// layered entries win. Values must be trusted: fixed pins like the editor pin
+// for a scripted rebase continue, or merge-driver keys git itself enumerated
+// under a strict shape paired with a fixed value — never free-form repository
+// content.
 func runWithEnv(ctx context.Context, directory string, env []string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -884,6 +887,137 @@ func (w *Workspace) CommitCount(ctx context.Context, from, to string) (int, erro
 		return 0, fmt.Errorf("parse commit count %q: %w", strings.TrimSpace(string(out)), err)
 	}
 	return count, nil
+}
+
+// CarriesBranchChanges reports whether rebasedHead already carries every
+// change origHead makes over the merge base it shares with baseRef: git's own
+// three-way merge of origHead into rebasedHead is clean and leaves
+// rebasedHead's tree unchanged.
+//
+// A replay drops a commit when git reads its change as previously applied,
+// and git reads that from patch equivalence over upstream history. No
+// commit-granular accounting survives that: upstream history can carry a
+// change the tip has since reverted; two originals sharing one patch identity
+// leave a single replay ambiguous as to which it stands for; and a retained
+// commit's replay shrinks when upstream independently takes part of its patch.
+// The merge compares the changes themselves instead: any change rebasedHead
+// lacks, the merge reapplies and the trees differ; any region where the two
+// sides diverged differently, the merge conflicts. Either answer reports
+// false — a rebased head is published only on tree equality, never on a guess.
+//
+// The verdict is only sound for one fork point and for a merge that cannot
+// settle a divergence on its own or renormalize its stages: several best merge
+// bases leave the same merge answering differently under each, a merge driver —
+// configured or git's built-in union — can keep one side of a divergent path and
+// report success, handing back the rebased tree as proof of a change the driver
+// discarded, and renormalization can erase the representation difference the
+// tree comparison turns on. The first two shapes refuse instead of guessing;
+// renormalization is disabled rather than refused, so the proof merge compares
+// the stored content whatever the repository's merge.renormalize says.
+func (w *Workspace) CarriesBranchChanges(ctx context.Context, baseRef, origHead, rebasedHead string) (bool, error) {
+	out, err := run(ctx, w.Directory, "merge-base", "--all", baseRef, origHead)
+	if err != nil {
+		return false, fmt.Errorf("find the merge base of %s and %s: %w", baseRef, origHead, err)
+	}
+	bases := strings.Fields(string(out))
+	switch {
+	case len(bases) == 0:
+		return false, fmt.Errorf("git merge-base: %s and %s share no merge base", baseRef, origHead)
+	case len(bases) > 1:
+		return false, fmt.Errorf("git merge-base: %s and %s have %d best merge bases; the content verdict is defined for one fork point, so the ambiguity is refused rather than guessed", baseRef, origHead, len(bases))
+	}
+	base, ok := canonicalOID(bases[0])
+	if !ok {
+		return false, fmt.Errorf("git merge-base: unexpected output %q", strings.TrimSpace(string(out)))
+	}
+	driverEnv, err := w.mergeDriverOverrides(ctx)
+	if err != nil {
+		return false, err
+	}
+	// The built-in union driver has no config entry, so it is neutralized by
+	// name here; configured drivers ride in driverEnv. -c outranks every
+	// config scope, so the proof merge renormalizes nothing and the tree
+	// comparison reads the stored bytes, not normalized stages.
+	out, err = runWithEnv(ctx, w.Directory, driverEnv, "-c", "merge.union.driver=exit 1", "-c", "merge.renormalize=false", "merge-tree", "--write-tree", "--merge-base="+base, rebasedHead, origHead)
+	if err != nil {
+		// merge-tree exits 1 on conflicts — the one verdict it renders
+		// outside the tree comparison. Any other failure could not merge.
+		if exitCode(err) == 1 {
+			return false, nil
+		}
+		return false, err
+	}
+	merged, ok := canonicalOID(firstLine(out))
+	if !ok {
+		return false, fmt.Errorf("git merge-tree: unexpected output %q", firstLine(out))
+	}
+	head, err := w.treeOID(ctx, rebasedHead)
+	if err != nil {
+		return false, err
+	}
+	return merged == head, nil
+}
+
+// mergeDriverOverrides returns GIT_CONFIG_* environment entries that replace
+// every configured merge driver with a command that always fails: a driver is
+// git's standing permission to settle a divergent path by keeping one side and
+// reporting success, and a clean merge is exactly the proof CarriesBranchChanges
+// reads: a keep-one-side driver hands back the rebased tree even where it
+// discarded the original's change. With every driver failing, a divergent
+// driver path conflicts and the check refuses there. Git never consults a
+// driver for identical or one-sided changes, so those still merge as before.
+//
+// The entries ride in the environment, not in -c arguments: a driver name may
+// contain =, and git parses a -c argument at its first =, so -c
+// merge.foo=bar.driver=exit 1 sets an unrelated merge.foo entry and leaves the
+// real driver in place. Environment config keys are taken whole, so the name
+// git enumerated — =, ., ", \ and space included — reaches the lookup
+// verbatim, and environment config outranks every config file. Git reads these
+// entries since 2.31, below the repository's 2.41 floor.
+func (w *Workspace) mergeDriverOverrides(ctx context.Context) ([]string, error) {
+	out, err := run(ctx, w.Directory, "config", "--name-only", "--get-regexp", `^merge\..*\.driver$`)
+	if err != nil {
+		if exitCode(err) == 1 {
+			// git exits 1 when a regexp matches nothing: no driver is
+			// configured, and the proof merge then needs no override.
+			return nil, nil
+		}
+		return nil, err
+	}
+	var keys []string
+	for _, key := range strings.Split(string(out), "\n") {
+		key = strings.TrimSpace(key)
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	env := make([]string, 0, 1+2*len(keys))
+	env = append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(keys)))
+	for i, key := range keys {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, key), fmt.Sprintf("GIT_CONFIG_VALUE_%d=exit 1", i))
+	}
+	return env, nil
+}
+
+// treeOID resolves a revision's tree.
+func (w *Workspace) treeOID(ctx context.Context, rev string) (string, error) {
+	out, err := run(ctx, w.Directory, "rev-parse", "--verify", "--quiet", rev+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	oid, ok := canonicalOID(strings.TrimSpace(string(out)))
+	if !ok {
+		return "", fmt.Errorf("git rev-parse: unexpected tree %q", strings.TrimSpace(string(out)))
+	}
+	return oid, nil
+}
+
+func firstLine(out []byte) string {
+	line, _, _ := strings.Cut(string(out), "\n")
+	return strings.TrimSpace(line)
 }
 
 // RebaseConflictError reports a rebase that stopped on conflicting paths. It
