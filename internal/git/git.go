@@ -366,8 +366,11 @@ func run(ctx context.Context, directory string, args ...string) ([]byte, error) 
 }
 
 // runWithEnv is run with extra environment variables layered over the
-// process environment. Only trusted, fixed values pass through it — the
-// editor pin for a scripted rebase continue — never interpolated content.
+// process environment; Go keeps the last value for duplicate keys, so the
+// layered entries win. Values must be trusted: fixed pins like the editor pin
+// for a scripted rebase continue, or merge-driver keys git itself enumerated
+// under a strict shape paired with a fixed value — never free-form repository
+// content.
 func runWithEnv(ctx context.Context, directory string, env []string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -927,13 +930,15 @@ func (w *Workspace) CarriesBranchChanges(ctx context.Context, baseRef, origHead,
 	if !ok {
 		return false, fmt.Errorf("git merge-base: unexpected output %q", strings.TrimSpace(string(out)))
 	}
-	driverArgs, err := w.mergeDriverOverrides(ctx)
+	driverEnv, err := w.mergeDriverOverrides(ctx)
 	if err != nil {
 		return false, err
 	}
-	// -c outranks every config scope, so the proof merge renormalizes nothing
-	// and the tree comparison reads the stored bytes, not normalized stages.
-	out, err = run(ctx, w.Directory, append(driverArgs, "-c", "merge.renormalize=false", "merge-tree", "--write-tree", "--merge-base="+base, rebasedHead, origHead)...)
+	// The built-in union driver has no config entry, so it is neutralized by
+	// name here; configured drivers ride in driverEnv. -c outranks every
+	// config scope, so the proof merge renormalizes nothing and the tree
+	// comparison reads the stored bytes, not normalized stages.
+	out, err = runWithEnv(ctx, w.Directory, driverEnv, "-c", "merge.union.driver=exit 1", "-c", "merge.renormalize=false", "merge-tree", "--write-tree", "--merge-base="+base, rebasedHead, origHead)
 	if err != nil {
 		// merge-tree exits 1 on conflicts — the one verdict it renders
 		// outside the tree comparison. Any other failure could not merge.
@@ -953,35 +958,48 @@ func (w *Workspace) CarriesBranchChanges(ctx context.Context, baseRef, origHead,
 	return merged == head, nil
 }
 
-// mergeDriverOverrides returns -c overrides that replace every merge driver
-// that can settle a divergent path on its own with a command that always
-// fails: git's built-in union driver, which merge=union activates without any
-// config entry, and every configured driver. A driver is git's standing
-// permission to settle a divergent path by keeping one side and reporting
-// success, and a clean merge is exactly the proof CarriesBranchChanges reads:
-// a keep-one-side driver hands back the rebased tree even where it discarded
-// the original's change. With every driver failing, a divergent driver path
-// conflicts and the check refuses there. Git never consults a driver for
-// identical or one-sided changes, so those still merge as before.
+// mergeDriverOverrides returns GIT_CONFIG_* environment entries that replace
+// every configured merge driver with a command that always fails: a driver is
+// git's standing permission to settle a divergent path by keeping one side and
+// reporting success, and a clean merge is exactly the proof CarriesBranchChanges
+// reads: a keep-one-side driver hands back the rebased tree even where it
+// discarded the original's change. With every driver failing, a divergent
+// driver path conflicts and the check refuses there. Git never consults a
+// driver for identical or one-sided changes, so those still merge as before.
+//
+// The entries ride in the environment, not in -c arguments: a driver name may
+// contain =, and git parses a -c argument at its first =, so -c
+// merge.foo=bar.driver=exit 1 sets an unrelated merge.foo entry and leaves the
+// real driver in place. Environment config keys are taken whole, so the name
+// git enumerated — =, ., ", \ and space included — reaches the lookup
+// verbatim, and environment config outranks every config file. Git reads these
+// entries since 2.31, below the repository's 2.41 floor.
 func (w *Workspace) mergeDriverOverrides(ctx context.Context) ([]string, error) {
-	args := []string{"-c", "merge.union.driver=exit 1"}
 	out, err := run(ctx, w.Directory, "config", "--name-only", "--get-regexp", `^merge\..*\.driver$`)
 	if err != nil {
 		if exitCode(err) == 1 {
 			// git exits 1 when a regexp matches nothing: no driver is
-			// configured, and only the built-in union override remains.
-			return args, nil
+			// configured, and the proof merge then needs no override.
+			return nil, nil
 		}
 		return nil, err
 	}
+	var keys []string
 	for _, key := range strings.Split(string(out), "\n") {
 		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
+		if key != "" {
+			keys = append(keys, key)
 		}
-		args = append(args, "-c", key+"=exit 1")
 	}
-	return args, nil
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	env := make([]string, 0, 1+2*len(keys))
+	env = append(env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(keys)))
+	for i, key := range keys {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, key), fmt.Sprintf("GIT_CONFIG_VALUE_%d=exit 1", i))
+	}
+	return env, nil
 }
 
 // treeOID resolves a revision's tree.

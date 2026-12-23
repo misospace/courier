@@ -1434,6 +1434,54 @@ func TestCarriesBranchChangesRefusesAMergeDriverThatKeepsOneSide(t *testing.T) {
 	}
 }
 
+func TestCarriesBranchChangesRefusesAMergeDriverWithEqualsInItsName(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "driver.txt"), "original\n")
+	writeFile(t, filepath.Join(root, ".gitattributes"), "driver.txt merge=foo=bar\n")
+	// git's config parser reads the = in the key as a subsection name, the
+	// shape a config file's [merge "foo=bar"] header writes too.
+	git(t, root, "config", "merge.foo=bar.driver", "true")
+	commit(t, root, "base: initial")
+	fork, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "driver.txt"), "pr-text\n")
+	commit(t, root, "work: edit driver line")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream lands same edit and replaces line, so replay
+	// drops PR commit previously applied.
+	git(t, root, "checkout", "-b", "upstream", fork)
+	writeFile(t, filepath.Join(root, "driver.txt"), "pr-text\n")
+	commit(t, root, "upstream: take edit")
+	writeFile(t, filepath.Join(root, "driver.txt"), "up-text\n")
+	commit(t, root, "upstream: replace line")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	count, err := (&Workspace{Directory: root}).CommitCount(ctx, "upstream", "feature/work")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("replayed commit count = %d, want drop happened", count)
+	}
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesBranchChanges = true, want the = -named driver's silent settlement reported not carried")
+	}
+}
+
 func TestCarriesBranchChangesRefusesTheBuiltinUnionDriver(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
