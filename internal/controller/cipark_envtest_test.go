@@ -2676,6 +2676,79 @@ func TestEnvtestCIParkNoChangeGreenStillReleasesDeferral(t *testing.T) {
 	}
 }
 
+// TestEnvtestCIParkNoChangeRetryBoundAppliesToRequeues pins the retry bound
+// across CI-park waits: flapping green and repairable failures cannot keep a
+// declared no-change run's source item deferred beyond its transient-read window.
+func TestEnvtestCIParkNoChangeRetryBoundAppliesToRequeues(t *testing.T) {
+	if envtestClient == nil {
+		t.Skip("KUBEBUILDER_ASSETS is not set")
+	}
+	adapter := &ciparkSource{}
+	h := newCIParkHarnessMode(t, "cipark-nochange-retry-bound", ciparkPolicy(2), adapter, courierv1alpha1.ModeFixPR)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	h.reconciler.Now = func() time.Time { return now }
+	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
+		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
+	})
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		return PRFeedbackEvidence{}, transientResolutionError{}
+	})
+	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
+	declared := h.run()
+	declared.Status.DeclaredNoChange = true
+	if err := envtestClient.Status().Update(context.Background(), declared); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two green observations reach settlement and anchor the transient-read window.
+	h.world.set(greenObservation("sha-1", "build"))
+	h.reconcile()
+	h.reconcile()
+	anchored := h.run()
+	if anchored.Status.NoChangeSettleRetrySince == nil {
+		t.Fatal("NoChangeSettleRetrySince = nil, want transient forge read to anchor the retry window")
+	}
+	if got := h.phase(); got != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase after transient no-change settle = %q, want Verifying", got)
+	}
+
+	// A red observation and then green reset the park candidates. The green
+	// is not settled yet, so settleCIParkGreen requeues without checking the
+	// no-change deadline itself.
+	h.world.set(redObservation("sha-1", "build"))
+	h.reconcile()
+	h.world.set(greenObservation("sha-1", "build"))
+	now = anchored.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound)
+	h.reconcile()
+	if got := h.phase(); got != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase after CI-park requeue past no-change retry bound = %q, want NeedsHuman", got)
+	}
+	parked := h.run()
+	if parked.Status.CIParkDeferral != nil {
+		t.Fatalf("status.ciparkDeferral = %#v after bounded park, want nil", parked.Status.CIParkDeferral)
+	}
+	if len(adapter.parks) != 1 {
+		t.Fatalf("park notices = %d, want exactly one accepted deferral", len(adapter.parks))
+	}
+	if len(adapter.releases) != 1 {
+		t.Fatalf("releases = %#v, want exactly one source cleanup close", adapter.releases)
+	}
+	if adapter.releases[0].IdempotencyKey != adapter.parks[0].IdempotencyKey {
+		t.Fatalf("release key = %q, want the parking notice's own key %q", adapter.releases[0].IdempotencyKey, adapter.parks[0].IdempotencyKey)
+	}
+	if len(adapter.admissionSource.reports) != 1 {
+		t.Fatalf("source reports = %#v, want exactly one blocked NeedsHuman report", adapter.admissionSource.reports)
+	}
+	report := adapter.admissionSource.reports[0]
+	if report.Result != source.ResultBlocked || report.State != source.StateNeedsHuman {
+		t.Fatalf("source report = %#v, want blocked NeedsHuman", report)
+	}
+	h.reconcile()
+	if len(adapter.releases) != 1 || len(adapter.admissionSource.reports) != 1 {
+		t.Fatalf("cleanup after another reconcile = %d releases, %d reports; want one each", len(adapter.releases), len(adapter.admissionSource.reports))
+	}
+}
+
 // TestEnvtestCIParkFencedSettledEndNeverReportsRelease pins the closed
 // boundary of the release: an ending that carries the reservation's fence
 // keeps the fenced outcome as its only route, and no fence-less close is

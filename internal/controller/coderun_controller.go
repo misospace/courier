@@ -2128,6 +2128,13 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 		return ctrl.Result{}, err
 	}
 	if handled {
+		// A CI-park requeue is still a verification wait, so the anchored
+		// no-change retry window bounds it too: once the window passes a
+		// declared no-change run parks for an operator instead of requeueing
+		// and holding its source item past the bound (#1159).
+		if run.Status.Phase == courierv1alpha1.PhaseVerifying && r.noChangeSettleRetryExpired(run) {
+			return r.parkNoChangeSettleRetryExpired(ctx, run, observation.PR)
+		}
 		return result, nil
 	}
 	if state == observationFailed {
