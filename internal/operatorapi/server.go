@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/misospace/courier/internal/httpserve"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/sourceoffer"
 )
@@ -62,6 +63,17 @@ const (
 	// ride only into the audit log, never into the annotation or a response.
 	maxReasonRunes = 280
 	maxActorRunes  = 128
+
+	// maxPreconditionRunes bounds the optional attempt-state precondition the
+	// caller confirms against. It is a change detector over state the operator
+	// can see, not a credential, so the bound only keeps the shape honest; the
+	// digest itself is 64 hex characters, and this leaves room for growth.
+	maxPreconditionRunes = 128
+
+	// MaxReasonRunes is the exported form of the reason bound, so a cookie
+	// frontend (the operator console) can refuse an over-long note locally
+	// rather than send a request this server answers with a 400.
+	MaxReasonRunes = maxReasonRunes
 
 	// maxConcurrentActions caps in-flight cluster round trips. A saturated
 	// budget sheds work with an immediate 503 rather than queueing unbounded
@@ -186,8 +198,8 @@ func New(config Config) (*Server, error) {
 func (s *Server) NeedLeaderElection() bool { return false }
 
 // Start binds the listener and serves the action API until the context is done,
-// then shuts down gracefully. The disabled server never listens. The shape
-// mirrors the admission and read servers.
+// then shuts down gracefully through the shared httpserve.ServeUntil. The
+// disabled server never listens.
 func (s *Server) Start(ctx context.Context) error {
 	if s.disabled {
 		return nil
@@ -208,23 +220,7 @@ func (s *Server) Start(ctx context.Context) error {
 		IdleTimeout:       120 * time.Second,
 		Handler:           s.Handler(),
 	}
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ln) }()
-
-	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-		_ = ln.Close()
-		return nil
-	case err := <-errCh:
-		_ = ln.Close()
-		if err == http.ErrServerClosed {
-			return nil
-		}
-		return err
-	}
+	return httpserve.ServeUntil(ctx, srv, ln)
 }
 
 // Handler returns the server's HTTP handler. Authentication wraps the action

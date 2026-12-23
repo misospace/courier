@@ -74,6 +74,10 @@ staticcheck: $(LOCALBIN) ## Run the Go static analyzer over all packages.
 ci-gating-test: ## Run the image-gating truth table and the Docker build-context guard.
 	bash hack/test-ci-images-gating.sh
 
+.PHONY: packaging-test
+packaging-test: ## Run the corresponding-source packaging harness.
+	bash hack/test-package-corresponding-source.sh
+
 ##@ Build
 
 .PHONY: build

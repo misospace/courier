@@ -593,9 +593,12 @@ func TestStaleFencedProposalNeverHonored(t *testing.T) {
 	}
 }
 
-// TestNoChangeHoldOnReaderFailure fails closed: an API-server re-read error
-// must not stop terminalization, and the ending holds for a human.
-func TestNoChangeHoldOnReaderFailure(t *testing.T) {
+// TestReaderFailureBeforeClassificationRequeues pins the refresh layering
+// (#930 review): classification settles on the API server's truth, so when
+// the uncached re-read fails, nothing settles — the reconcile requeues with
+// backoff and the run stays Running for the retry. The no-change hold's own
+// fail-closed re-read stays as the downstream guard for the evidence check.
+func TestReaderFailureBeforeClassificationRequeues(t *testing.T) {
 	podUID := "pod-uid-readerr"
 	run := admissionRun("readerr", "pool-a", courierv1alpha1.PhaseRunning)
 	run.UID = types.UID("run-uid-readerr")
@@ -637,15 +640,15 @@ func TestNoChangeHoldOnReaderFailure(t *testing.T) {
 		APIReader: failingClient,
 		Sources:   NewSourceRegistry(map[string]source.Adapter{"test": s}),
 	}
-	if _, err := r.Reconcile(context.Background(), admissionRequest("readerr")); err != nil {
-		t.Fatalf("Reconcile error = %v", err)
+	if _, err := r.Reconcile(context.Background(), admissionRequest("readerr")); err == nil || !strings.Contains(err.Error(), "injected read failure") {
+		t.Fatalf("Reconcile error = %v, want the injected read failure requeued", err)
 	}
 	stored := &courierv1alpha1.CoderRun{}
 	if err := c.Get(context.Background(), admissionKey("readerr"), stored); err != nil {
 		t.Fatalf("re-read run: %v", err)
 	}
-	if stored.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
-		t.Fatalf("phase = %s; want NeedsHuman fail-closed", stored.Status.Phase)
+	if stored.Status.Phase != courierv1alpha1.PhaseRunning {
+		t.Fatalf("phase = %s; want Running — a failed re-read settles nothing", stored.Status.Phase)
 	}
 	if len(s.closeCalls) != 0 {
 		t.Fatalf("close calls = %d; want 0", len(s.closeCalls))

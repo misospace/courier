@@ -1,9 +1,18 @@
 name: Release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v[0-9]*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to (re)publish its redistribution assets for (backfill for historical releases). With the input empty the workflow instead re-runs the full release publish for the dispatched ref, so dispatch it against a release tag, draft or published: from a branch the run fails the release-version check, and from a tag it rebuilds and re-pushes the images. A full re-publish refuses to run when the release already carries its redistribution assets; use this input to re-publish the assets for a release without rebuilding its images."
+        required: false
+        type: string
+      replace_assets:
+        description: "Replace an existing redistribution asset whose regenerated content differs, instead of preserving it and failing the run. Use only for a historical release tag that moved since publication and you have confirmed the correction. Applies to the backfill job."
+        required: false
+        type: boolean
 
 permissions:
   contents: write
@@ -24,6 +33,7 @@ env:
 
 jobs:
   publish:
+    if: github.event_name == 'push' || github.event.inputs.release_tag == ''
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -38,7 +48,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
         run: |
           if [[ "$REF_TYPE" != tag ]]; then
-            echo "dispatch this workflow against a published release tag" >&2
+            echo "dispatch this workflow against a release tag" >&2
             exit 1
           fi
           version="${TAG#v}"
@@ -59,6 +69,35 @@ jobs:
             exit 1
           fi
 
+      - name: Wait for the release to exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in $(seq 1 60); do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "no release exists for tag $GITHUB_REF_NAME after 5 minutes" >&2
+          echo "release-please creates the tag just before it saves the draft release, so check the Release Please workflow run for a failure after tagging" >&2
+          echo "if the tag was created outside release-please, create the release for the tag first, then dispatch this workflow against the tag to run the pipeline" >&2
+          exit 1
+
+      - name: Refuse re-publish over published redistribution assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          published=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for asset in "courier-image-inventory-$VERSION.json" "courier-third-party-source-$VERSION.tar.gz"; do
+            if echo "$published" | grep -Fxq "$asset"; then
+              echo "release $GITHUB_REF_NAME already carries $asset; a full re-publish rebuilds the images and would move the tag past the published evidence" >&2
+              echo "re-publish the assets for the published tag with the release_tag input, or remove the published assets first when the images must be rebuilt" >&2
+              exit 1
+            fi
+          done
+
       - name: Set up Go
         uses: actions/setup-go@v7.1.0
         with:
@@ -78,10 +117,6 @@ jobs:
           revision=$(git rev-parse HEAD)
           asset="courier-source-$revision.tar.gz"
           bash hack/package-corresponding-source.sh "$RUNNER_TEMP/$asset"
-          if [[ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != false ]]; then
-            echo "source must be uploaded to a published release" >&2
-            exit 1
-          fi
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
             mkdir -p "$RUNNER_TEMP/existing-source"
             gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$RUNNER_TEMP/existing-source"
@@ -302,6 +337,10 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          manifest_args=()
+          if [ -f config/third-party-source-manifest.json ]; then
+            manifest_args=(--manifest config/third-party-source-manifest.json)
+          fi
           failures=0
           gates=(
             "--target manager --sbom courier-manager.spdx.json --image $MANAGER_IMAGE:$VERSION"
@@ -311,7 +350,7 @@ jobs:
             "--target harness-go --sbom courier-harness-go.spdx.json --image $HARNESS_GO_IMAGE:$VERSION"
           )
           for gate in "${gates[@]}"; do
-            if ! go run ./hack/redistribution --requirements config/redistribution/requirements.json $gate; then
+            if ! go run ./hack/redistribution --requirements config/redistribution/requirements.json "${manifest_args[@]}" $gate; then
               failures=$((failures + 1))
             fi
           done
@@ -375,3 +414,68 @@ jobs:
 
       - name: Push chart
         run: helm push .release/courier-*.tgz "${CHART_REGISTRY}"
+
+      - name: Publish and verify redistribution release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 hack/publish-release-assets.py \
+            --release "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --image "manager=$MANAGER_IMAGE" \
+            --image "coordinator=$COORDINATOR_IMAGE" \
+            --image "coordinator-go=$TOOLCHAIN_IMAGE" \
+            --image "harness=$HARNESS_IMAGE" \
+            --image "harness-go=$HARNESS_GO_IMAGE"
+
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  backfill-redistribution-assets:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Checkout released revision
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.inputs.release_tag }}
+          path: released-source
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish and verify redistribution release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+          REPLACE_ASSETS: ${{ github.event.inputs.replace_assets }}
+        run: |
+          replace_args=()
+          if [ "$REPLACE_ASSETS" = "true" ]; then
+            replace_args=(--replace-assets)
+          fi
+          python3 hack/publish-release-assets.py \
+            --release "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --released-dir released-source \
+            --image "manager=$MANAGER_IMAGE" \
+            --image "coordinator=$COORDINATOR_IMAGE" \
+            --image "coordinator-go=$TOOLCHAIN_IMAGE" \
+            --image "harness=$HARNESS_IMAGE" \
+            --image "harness-go=$HARNESS_GO_IMAGE" \
+            "${replace_args[@]}"

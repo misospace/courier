@@ -7,10 +7,19 @@ import (
 	"time"
 	"unicode"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 )
+
+// softStopDisarmedObservation reports whether the SoftStopObserved condition
+// names id as a request its incarnation never acknowledged: the disarm
+// observation a relaunch leaves behind when it voids the request.
+func softStopDisarmedObservation(run *courierv1alpha1.CoderRun, id string) bool {
+	cond := apimeta.FindStatusCondition(run.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved)
+	return cond != nil && cond.Message == courierv1alpha1.SoftStopDisarmMessage(id)
+}
 
 // DefaultStaleWindow is the recency window a Freshness/Availability staleness
 // judgment uses when Options.StaleWindow is unset.
@@ -931,6 +940,35 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 			ParkedAt:    park.ParkedAt.DeepCopy(),
 			Attempts:    park.Attempts,
 			LastOutcome: bound(string(park.LastOutcome)),
+		}
+	}
+
+	// The control projection mirrors the action API's response projection:
+	// the surfaces never disagree about what is live, and the request ID —
+	// a receipt — is never projected. The record projects only while the
+	// soft-stop annotation still carries its id, so a superseding annotation
+	// never shows the predecessor's state on the reload the console's
+	// uncertain outcomes recommend. An annotation without a matching record
+	// is pending — never absent — unless settled memory names it: an
+	// acknowledgement makes it un-stampable (no live request), and a disarm
+	// observation means a torn-down incarnation voided it (disarmed).
+	if ann := run.Annotations[courierv1alpha1.SoftStopAnnotation]; ann != "" {
+		rec := run.Status.ControlRequest
+		switch {
+		case rec != nil && rec.ID == ann:
+			control := &ControlView{
+				Acknowledged: run.Status.ControlRequestAck != nil && run.Status.ControlRequestAck.ID == rec.ID,
+			}
+			if !rec.RequestedAt.IsZero() {
+				control.RequestedAt = rec.RequestedAt.DeepCopy()
+			}
+			detail.Control = control
+		case run.Status.ControlRequestAck != nil && run.Status.ControlRequestAck.ID == ann:
+			// Settled-value memory: this annotation can never stamp again.
+		case softStopDisarmedObservation(run, ann):
+			detail.Control = &ControlView{Disarmed: true}
+		default:
+			detail.Control = &ControlView{AwaitingProjection: true}
 		}
 	}
 

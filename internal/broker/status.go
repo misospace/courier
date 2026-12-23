@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	courier "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/topology"
 )
 
@@ -59,6 +61,14 @@ type HarnessPatch struct {
 	// incarnation's recorded proposal is final, and replacement incarnation
 	// records its own.
 	NoChange *courier.NoChangeClose `json:"noChange,omitempty"`
+	// Escalation persists an escalated run's bounded brief (#930) alongside
+	// the terminal result, in the same fenced write: the record passed the
+	// trusted redactor before it reached the patch, so a lost termination
+	// handoff cannot lose the record. The writer fences it to the
+	// authenticated control incarnation exactly like TerminalResult: a stale
+	// incarnation cannot record one, one incarnation's record is final, and
+	// a replacement incarnation records its own.
+	Escalation *courier.Escalation `json:"escalation,omitempty"`
 	// ModelSurface persists the run's model-surface provenance digest (#730)
 	// before model execution. It is fenced exactly like TerminalResult: the
 	// authenticated incarnation's UID, one digest final per incarnation,
@@ -131,7 +141,7 @@ func (w *StatusWriter) Write(ctx context.Context, identity StatusIdentity, patch
 	if patch.Checkpoint == nil && patch.Heartbeat == nil && patch.LastCommit == nil &&
 		patch.AddOperation == nil && patch.ClearOperation == "" && !patch.ReconcileOperations &&
 		patch.ControlRequestAck == nil && patch.TerminalResult == nil && patch.NoChange == nil &&
-		patch.ModelSurface == nil && patch.PullRequest == nil {
+		patch.Escalation == nil && patch.ModelSurface == nil && patch.PullRequest == nil {
 		return fmt.Errorf("empty harness status patch")
 	}
 	// An acknowledgement names the request it acknowledges and carries its
@@ -164,6 +174,25 @@ func (w *StatusWriter) Write(ctx context.Context, identity StatusIdentity, patch
 		}
 		if patch.NoChange.CoordinatorPodUID != string(identity.ControlPodUID) {
 			return fmt.Errorf("no-change close UID does not match the authenticated control incarnation")
+		}
+	}
+	// An escalation record must carry its target and brief within the API's
+	// own bounds, its own time, and the authenticated control incarnation's
+	// UID: the fence keeps a stale or foreign writer from recording an
+	// escalation for this run (#930). The set-once check against the fresh
+	// run runs inside the CAS loop below.
+	if patch.Escalation != nil {
+		if err := validEscalation(patch.Escalation); err != nil {
+			return err
+		}
+		if patch.Escalation.CoordinatorPodUID != string(identity.ControlPodUID) {
+			return fmt.Errorf("escalation record UID does not match the authenticated control incarnation")
+		}
+		// The record rides the same fenced pre-exit write as the escalated
+		// terminal result (#930): a standalone record is not a declaration,
+		// and a write declaring another outcome cannot carry one.
+		if patch.TerminalResult == nil || patch.TerminalResult.Kind != courier.NativeResultEscalated {
+			return fmt.Errorf("escalation record must ride an escalated terminal result")
 		}
 	}
 	// A model-surface provenance record must carry a digest, a known schema
@@ -241,6 +270,14 @@ func (w *StatusWriter) Write(ctx context.Context, identity StatusIdentity, patch
 		if current != 1 {
 			return fmt.Errorf("expected exactly one live control pod for CoderRun, found %d", current)
 		}
+		// An escalation record is routing authority only for the target the
+		// authenticated incarnation was launched with (#930 review): the
+		// launch-time grant is fixed in this pod's environment, so a record
+		// naming any other target — or a pod launched with no grant — is
+		// refused before it can be persisted to status.
+		if patch.Escalation != nil && patch.Escalation.Target != executor.EscalationGrantTarget(pod) {
+			return fmt.Errorf("escalation target is not the grant the authenticated control incarnation was launched with")
+		}
 		// Fenced against the fresh run on every CAS attempt: an
 		// acknowledgement is served only when it names the live request that
 		// fences to this exact authenticated incarnation. A mismatch is a
@@ -303,6 +340,18 @@ func (w *StatusWriter) Write(ctx context.Context, identity StatusIdentity, patch
 				}
 			}
 			run.Status.NoChange = patch.NoChange.DeepCopy()
+		}
+		if patch.Escalation != nil {
+			// Set-once per incarnation, mirroring the terminal result: the
+			// identical rewrite is the idempotent retry, a different record
+			// for the same incarnation is refused, and a replacement
+			// incarnation records its own (#930).
+			if existing := run.Status.Escalation; existing != nil && existing.CoordinatorPodUID == patch.Escalation.CoordinatorPodUID {
+				if !sameEscalation(existing, patch.Escalation) {
+					return fmt.Errorf("an escalation record is already recorded for this control incarnation")
+				}
+			}
+			run.Status.Escalation = patch.Escalation.DeepCopy()
 		}
 		if patch.ModelSurface != nil {
 			// Set-once per incarnation, mirroring the terminal result (#730):
@@ -420,9 +469,9 @@ func sameOperationEvidence(a, b courier.ActiveOperation) bool {
 func validTerminalResult(result *courier.NativeResult) error {
 	switch result.Kind {
 	case courier.NativeResultPublished, courier.NativeResultNoChange,
-		courier.NativeResultNeedsHuman, courier.NativeResultBlockedExternal,
-		courier.NativeResultCapacityExhausted, courier.NativeResultBudgetExhausted,
-		courier.NativeResultWorkloadFailed,
+		courier.NativeResultNeedsHuman, courier.NativeResultEscalated,
+		courier.NativeResultBlockedExternal, courier.NativeResultCapacityExhausted,
+		courier.NativeResultBudgetExhausted, courier.NativeResultWorkloadFailed,
 		courier.NativeResultInfrastructureFailed:
 	default:
 		return fmt.Errorf("terminal result kind is malformed")
@@ -513,6 +562,37 @@ func validNoChange(proposal *courier.NoChangeClose) error {
 		}
 	}
 	return nil
+}
+
+// validEscalation reports whether an escalation record carries a target and
+// brief within the API's own bounds (#930): the grammar the operator applies
+// to the handoff record, so a record that could never be believed is refused
+// before it reaches durable status.
+func validEscalation(record *courier.Escalation) error {
+	target := strings.TrimSpace(record.Target)
+	if target == "" || utf8.RuneCountInString(target) > courier.MaxEscalationTargetChars {
+		return fmt.Errorf("escalation target is out of bounds")
+	}
+	if err := executor.ValidateEscalationBrief(&record.Brief); err != nil {
+		return fmt.Errorf("escalation brief is out of bounds: %w", err)
+	}
+	if record.At.IsZero() {
+		return fmt.Errorf("escalation record carries no time")
+	}
+	if record.CoordinatorPodUID == "" || len(record.CoordinatorPodUID) > 128 {
+		return fmt.Errorf("escalation record UID is malformed")
+	}
+	return nil
+}
+
+// sameEscalation reports whether two records of one incarnation's escalation
+// carry identical content. Timestamps compare as instants, so the idempotent
+// retry of one write resolves cleanly.
+func sameEscalation(a, b *courier.Escalation) bool {
+	if a.CoordinatorPodUID != b.CoordinatorPodUID || !a.At.Equal(&b.At) || a.Target != b.Target {
+		return false
+	}
+	return reflect.DeepEqual(a.Brief, b.Brief)
 }
 
 // sameNoChange reports whether two records of one incarnation's close

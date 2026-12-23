@@ -28,17 +28,15 @@ jobs:
       - name: Install and production-build site/
         run: npm ci --no-audit --no-fund && npm run build
         working-directory: site
-  build:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: withastro/action@v6.1.4
+      - name: Upload Pages artifact
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-pages-artifact@v5.0.1
         with:
-          path: site
+          path: site/dist
+          include-hidden-files: true
   deploy:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    needs: build
+    needs: validate
     runs-on: ubuntu-latest
     environment:
       name: github-pages

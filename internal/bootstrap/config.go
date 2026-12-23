@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/harness"
@@ -34,6 +35,10 @@ const (
 	// maxLaneSkills is the largest skill selection one lane may name,
 	// mirroring the CRD's own MaxItems on spec.skills.
 	maxLaneSkills = 16
+	// maxEscalationTarget is the longest escalation target one lane may
+	// name, mirroring the CRD's own MaxLength on spec.escalation.target,
+	// which counts Unicode code points.
+	maxEscalationTarget = 253
 )
 
 // Profile is the bootstrap-config form of a deployment-managed LaneProfile.
@@ -66,6 +71,11 @@ type Profile struct {
 	// means the lane repairs nothing and every run on it behaves exactly as
 	// it does without a policy. Same bounds as the CRD field it mirrors.
 	CIRepair *courierv1alpha1.CIRepairPolicy `json:"ciRepair,omitempty"`
+	// Escalation declares the lane's escalation target (#930); nil means the
+	// lane grants no escalation and a run that declares the escalated outcome
+	// parks as a human decision exactly as it does today. Same bounds as the
+	// CRD field it mirrors.
+	Escalation *courierv1alpha1.EscalationPolicy `json:"escalation,omitempty"`
 	// Skills names the deployment-approved skill bundles native runs on this
 	// lane load (#658). Same bounds and shadowing rule as the CRD field it
 	// mirrors: approved logical names only, resolved against the
@@ -169,6 +179,11 @@ func Parse(data []byte) ([]Profile, error) {
 				return nil, err
 			}
 		}
+		if profile.Escalation != nil {
+			if err := normalizeEscalation(name, profile.Escalation); err != nil {
+				return nil, err
+			}
+		}
 		if len(profile.Skills) > maxLaneSkills {
 			return nil, fmt.Errorf("bootstrap profile %q: skills must contain at most %d entries", name, maxLaneSkills)
 		}
@@ -196,6 +211,27 @@ func Parse(data []byte) ([]Profile, error) {
 		profiles = append(profiles, profile)
 	}
 	return profiles, nil
+}
+
+// normalizeEscalation validates the declared escalation target against the
+// same bounds the CRD enforces (#930). The target must name something, and
+// it must be canonical: the target is an opaque identity the source resolves,
+// so a target padded with whitespace is rejected rather than trimmed — the
+// CRD's own pattern rejects the same shape at admission, and trimming a typo
+// here would silently route work to a different destination. The bound
+// counts Unicode code points, like the CRD's own MaxLength, so a multibyte
+// target is never rejected for its byte length.
+func normalizeEscalation(name string, policy *courierv1alpha1.EscalationPolicy) error {
+	if policy.Target != strings.TrimSpace(policy.Target) {
+		return fmt.Errorf("bootstrap profile %q: escalation.target must not begin or end with whitespace", name)
+	}
+	if policy.Target == "" {
+		return fmt.Errorf("bootstrap profile %q: escalation.target must not be empty", name)
+	}
+	if utf8.RuneCountInString(policy.Target) > maxEscalationTarget {
+		return fmt.Errorf("bootstrap profile %q: escalation.target must be at most %d characters", name, maxEscalationTarget)
+	}
+	return nil
 }
 
 // normalizeCIRepair validates the declared repair policy against the same

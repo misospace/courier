@@ -415,3 +415,200 @@ func TestObserverPRFeedbackInvalidInputsError(t *testing.T) {
 		})
 	}
 }
+
+// timelineFeedbackObserver serves the #1117 regression timeline through the
+// forge capability: the trusted reviewer's two dismissed change requests, the
+// approval on the observed head, the worker reply, the old thread's and the
+// approval's informational inline comments, and the pull request identity
+// carrying prAuthor as its forge-reported author.
+func timelineFeedbackObserver(t *testing.T, prAuthor string) (Observer, *httptest.Server) {
+	t.Helper()
+	const (
+		repo      = "misospace/musebridge"
+		number    = 359
+		head      = "fc3552d514f9470305b7edb0e7eb8fc60a8ea4f4"
+		priorHead = "16f56db691ad7fda08bcf89592040f65f9e38aae"
+		reviewer  = "its-saffron[bot]"
+	)
+	reviews, err := json.Marshal([]map[string]any{
+		{"id": 1, "state": "DISMISSED", "body": "the eBay field group is wrong", "submitted_at": "2026-12-19T01:52:00Z", "commit_id": "9988776655443322110099887766554433221100", "author_association": "NONE", "user": map[string]string{"login": reviewer}},
+		{"id": 2, "state": "DISMISSED", "body": "the eBay field group is wrong", "submitted_at": "2026-12-19T02:38:17Z", "commit_id": priorHead, "author_association": "NONE", "user": map[string]string{"login": reviewer}},
+		{"id": 3, "state": "APPROVED", "body": "the original objection does not apply to this head; one informational finding", "submitted_at": "2026-12-19T03:44:20Z", "commit_id": head, "author_association": "NONE", "user": map[string]string{"login": reviewer}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issueComments, err := json.Marshal([]map[string]any{feedbackComment(10, "courier-local-fast[bot]", "2026-12-19T03:38:57Z")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewComments, err := json.Marshal([]map[string]any{
+		feedbackComment(20, reviewer, "2026-12-19T02:40:00Z"),
+		feedbackComment(21, reviewer, "2026-12-19T03:44:20Z"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/misospace/musebridge/pulls/359/reviews":
+			fmt.Fprint(w, string(reviews))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/misospace/musebridge/issues/359/comments":
+			fmt.Fprint(w, string(issueComments))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/misospace/musebridge/pulls/359/comments":
+			fmt.Fprint(w, string(reviewComments))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/misospace/musebridge/pulls/359":
+			fmt.Fprint(w, `{"number":359,"state":"open","head":{"sha":"`+head+`","ref":"agent/run","repo":{"full_name":"`+repo+`"}},"base":{"repo":{"full_name":"`+repo+`"},"ref":"main"},"user":{"login":"`+prAuthor+`"}}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	client, err := NewClient(server.URL, "token")
+	if err != nil {
+		server.Close()
+		t.Fatalf("build client: %v", err)
+	}
+	return Observer{Client: client}, server
+}
+
+// The #1117 regression timeline through the forge capability: with the opt-in
+// policy the trusted reviewer's head-correlated approval resolves the reading;
+// without it the human-only default reports unknown; and a trusted reviewer
+// that is the pull request's own author never settles, whatever the policy
+// says.
+func TestObserverPRFeedbackTrustedReviewerTimeline(t *testing.T) {
+	const (
+		repo      = "misospace/musebridge"
+		head      = "fc3552d514f9470305b7edb0e7eb8fc60a8ea4f4"
+		reviewer  = "its-saffron[bot]"
+		runAuthor = "courier-local-fast[bot]"
+	)
+	policy, err := controller.NewTrustedReviewerPolicy([]string{repo + "=" + reviewer})
+	if err != nil {
+		t.Fatalf("NewTrustedReviewerPolicy: %v", err)
+	}
+	tests := []struct {
+		name    string
+		author  string
+		policy  *controller.TrustedReviewerPolicy
+		want    controller.PRFeedbackVerdict
+		wantIn  string
+		wantErr bool
+	}{
+		{
+			name:   "trusted reviewer approval on the observed head resolves",
+			author: runAuthor,
+			policy: policy,
+			want:   controller.PRFeedbackResolved,
+			wantIn: "1 approval(s)",
+		},
+		{
+			name:   "without the policy the human-only default reports unknown",
+			author: runAuthor,
+			want:   controller.PRFeedbackUnknown,
+			wantIn: "approval not attributable to a human reviewer",
+		},
+		{
+			name:   "a trusted reviewer that authored the pull request is self-approval",
+			author: reviewer,
+			policy: policy,
+			want:   controller.PRFeedbackUnknown,
+			wantIn: "approval from the pull request's own author",
+		},
+		{
+			name:   "an unreported pull request author cannot be ruled out",
+			author: "",
+			policy: policy,
+			want:   controller.PRFeedbackUnknown,
+			wantIn: "pull request author unreported",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			observer, server := timelineFeedbackObserver(t, tt.author)
+			defer server.Close()
+			observer.TrustedReviewers = tt.policy
+			evidence, err := observer.PRFeedback(context.Background(), repo, 359, head)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("PRFeedback() error = nil, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+			}
+			if evidence.Verdict != tt.want {
+				t.Fatalf("Verdict = %q, want %q (evidence: %s)", evidence.Verdict, tt.want, evidence.Evidence)
+			}
+			if tt.wantIn != "" && !strings.Contains(evidence.Evidence, tt.wantIn) {
+				t.Fatalf("Evidence = %q, want it to carry %q", evidence.Evidence, tt.wantIn)
+			}
+		})
+	}
+}
+
+// The #1118 shape through the observer's read: comment-only reviewer questions
+// answered by the pull request's forge-reported author classify as
+// answered-questions, and the reading routes the declared no-change settlement
+// to its bounded reviewer follow-up. An unanswered round keeps the unknown
+// verdict.
+func TestObserverPRFeedbackAnsweredQuestions(t *testing.T) {
+	const runAuthor = "courier-worker[bot]"
+	reviews := `[{"id":1,"state":"COMMENTED","body":"does the settlement deferral window stay bounded?","submitted_at":"2026-02-01T04:05:06Z","commit_id":"` + feedbackHead + `","author_association":"NONE","user":{"login":"pr-reviewer[bot]"}}]`
+	answers, err := json.Marshal([]map[string]any{feedbackComment(1, runAuthor, "2026-02-02T04:05:06Z")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pull := `{"number":7,"state":"open","head":{"sha":"` + feedbackHead + `","ref":"agent/run","repo":{"full_name":"acme/widgets"}},"base":{"repo":{"full_name":"acme/widgets"},"ref":"main"},"user":{"login":"` + runAuthor + `"}}`
+	serve := func(issueComments string) (Observer, *httptest.Server) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
+				fmt.Fprint(w, reviews)
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/issues/7/comments":
+				fmt.Fprint(w, issueComments)
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/comments":
+				fmt.Fprint(w, `[]`)
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7":
+				fmt.Fprint(w, pull)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		client, err := NewClient(server.URL, "token")
+		if err != nil {
+			server.Close()
+			t.Fatalf("build client: %v", err)
+		}
+		return Observer{Client: client}, server
+	}
+
+	t.Run("questions answered by the author are answered-questions", func(t *testing.T) {
+		observer, server := serve(string(answers))
+		defer server.Close()
+		evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+		if err != nil {
+			t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+		}
+		if evidence.Verdict != controller.PRFeedbackAnsweredQuestions {
+			t.Fatalf("Verdict = %q, want %q (evidence: %s)", evidence.Verdict, controller.PRFeedbackAnsweredQuestions, evidence.Evidence)
+		}
+	})
+
+	t.Run("unanswered questions stay unknown", func(t *testing.T) {
+		observer, server := serve(`[]`)
+		defer server.Close()
+		evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+		if err != nil {
+			t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+		}
+		if evidence.Verdict != controller.PRFeedbackUnknown {
+			t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackUnknown)
+		}
+	})
+}

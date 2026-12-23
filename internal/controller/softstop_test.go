@@ -134,7 +134,7 @@ func TestSoftStopChangedValueReplacesAndClearsCondition(t *testing.T) {
 			Type:               courierv1alpha1.ConditionSoftStopObserved,
 			Status:             metav1.ConditionTrue,
 			Reason:             courierv1alpha1.ConditionReasonUnacknowledged,
-			Message:            softStopDisarmMessage("req-old"),
+			Message:            courierv1alpha1.SoftStopDisarmMessage("req-old"),
 			LastTransitionTime: metav1.NewTime(now.Add(-4 * time.Minute)),
 		},
 		{
@@ -219,7 +219,7 @@ func TestSoftStopRelaunchUnacknowledgedClearsAndObserves(t *testing.T) {
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != courierv1alpha1.ConditionReasonUnacknowledged {
 		t.Fatalf("SoftStopObserved = %+v, want True/Unacknowledged", cond)
 	}
-	if cond.Message != softStopDisarmMessage("req-1") {
+	if cond.Message != courierv1alpha1.SoftStopDisarmMessage("req-1") {
 		t.Fatalf("SoftStopObserved message = %q, want the disarmed value %q recorded", cond.Message, "req-1")
 	}
 	if run.Status.Phase != courierv1alpha1.PhaseClaimed {
@@ -319,6 +319,171 @@ func TestSoftStopDisarmedValueNeverRetargets(t *testing.T) {
 	got := getRun(t, c2, "run")
 	if got.Status.ControlRequest == nil || got.Status.ControlRequest.ID != "req-1" || got.Status.ControlRequest.TargetPodUID != "22222222-2222-3333-4444-555555555555" {
 		t.Fatalf("controlRequest after withdrawal = %+v, want a fresh request fenced to the replacement", got.Status.ControlRequest)
+	}
+}
+
+// TestSoftStopUnprojectedAnnotationDisarmedAtRelaunch pins the async gap the
+// write-side precondition cannot fence: ingress records the annotation before
+// the controller projects the record, and the incarnation dies in between, so
+// the relaunch finds no record to disarm. The annotation still names a request
+// addressed to the torn-down incarnation: it is remembered as disarmed
+// unacknowledged, and the replacement is never handed it.
+func TestSoftStopUnprojectedAnnotationDisarmedAtRelaunch(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "req-1"}
+	run.Status.Restarts = 1
+	// No projected record: the incarnation was torn down before syncSoftStop
+	// could stamp one.
+	c := phaseClient(t, run)
+	r := softStopReconciler(t, c, now)
+
+	if _, err := r.relaunchAfterInfraLoss(context.Background(), run, podLostReason, podLostEventReason, nil); err != nil {
+		t.Fatalf("relaunchAfterInfraLoss: %v", err)
+	}
+	cond := apimeta.FindStatusCondition(run.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != courierv1alpha1.ConditionReasonUnacknowledged {
+		t.Fatalf("SoftStopObserved = %+v, want True/Unacknowledged", cond)
+	}
+	if cond.Message != courierv1alpha1.SoftStopDisarmMessage("req-1") {
+		t.Fatalf("SoftStopObserved message = %q, want the unprojected value %q recorded", cond.Message, "req-1")
+	}
+	got := getRun(t, c, "run")
+	if cond := apimeta.FindStatusCondition(got.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved); cond == nil || cond.Message != courierv1alpha1.SoftStopDisarmMessage("req-1") {
+		t.Fatalf("persisted SoftStopObserved = %+v, want the disarm memory", cond)
+	}
+
+	// The replacement reaches Running with the annotation still armed: it must
+	// not be handed the predecessor's request.
+	replacement := getRun(t, c, "run")
+	replacement.Status.Phase = courierv1alpha1.PhaseRunning
+	replacement.ResourceVersion = ""
+	c2 := phaseClient(t, replacement, liveCoordinator(replacement, "22222222-2222-3333-4444-555555555555"))
+	r2 := softStopReconciler(t, c2, now)
+	if err := r2.syncSoftStop(context.Background(), replacement, []corev1.Pod{*liveCoordinator(replacement, "22222222-2222-3333-4444-555555555555")}); err != nil {
+		t.Fatalf("syncSoftStop: %v", err)
+	}
+	if got := getRun(t, c2, "run"); got.Status.ControlRequest != nil {
+		t.Fatalf("replacement was handed the unprojected predecessor's request: %+v", got.Status.ControlRequest)
+	}
+}
+
+// TestSoftStopSupersededUnprojectedAnnotationDisarmedAtRelaunch pins the
+// supersession gap: a newer annotation can replace a projected record before
+// the controller projects it. The relaunch sees the record, but the annotation
+// carries the newest request addressed to the dying incarnation — the value
+// syncSoftStop would hand the replacement — so it must be disarmed too.
+func TestSoftStopSupersededUnprojectedAnnotationDisarmedAtRelaunch(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Status.Restarts = 1
+	run.Status.ControlRequest = softStopRequest("req-A", "11111111-2222-3333-4444-555555555555", now.Add(-5*time.Minute))
+	// req-B superseded the projected record at the annotation ingress; the
+	// projection has not caught up.
+	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "req-B"}
+	c := phaseClient(t, run)
+	r := softStopReconciler(t, c, now)
+
+	if _, err := r.relaunchAfterInfraLoss(context.Background(), run, podLostReason, podLostEventReason, nil); err != nil {
+		t.Fatalf("relaunchAfterInfraLoss: %v", err)
+	}
+	if run.Status.ControlRequest != nil {
+		t.Fatalf("controlRequest = %+v, want cleared after relaunch", run.Status.ControlRequest)
+	}
+	cond := apimeta.FindStatusCondition(run.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != courierv1alpha1.ConditionReasonUnacknowledged {
+		t.Fatalf("SoftStopObserved = %+v, want True/Unacknowledged", cond)
+	}
+	if cond.Message != courierv1alpha1.SoftStopDisarmMessage("req-B") {
+		t.Fatalf("SoftStopObserved message = %q, want the superseding annotation %q remembered", cond.Message, "req-B")
+	}
+	got := getRun(t, c, "run")
+	if cond := apimeta.FindStatusCondition(got.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved); cond == nil || cond.Message != courierv1alpha1.SoftStopDisarmMessage("req-B") {
+		t.Fatalf("persisted SoftStopObserved = %+v, want the disarm memory", cond)
+	}
+
+	// The replacement reaches Running with the superseded annotation still
+	// armed: it must not be handed the predecessor's request.
+	replacement := getRun(t, c, "run")
+	replacement.Status.Phase = courierv1alpha1.PhaseRunning
+	replacement.ResourceVersion = ""
+	c2 := phaseClient(t, replacement, liveCoordinator(replacement, "22222222-2222-3333-4444-555555555555"))
+	r2 := softStopReconciler(t, c2, now)
+	if err := r2.syncSoftStop(context.Background(), replacement, []corev1.Pod{*liveCoordinator(replacement, "22222222-2222-3333-4444-555555555555")}); err != nil {
+		t.Fatalf("syncSoftStop: %v", err)
+	}
+	if got := getRun(t, c2, "run"); got.Status.ControlRequest != nil {
+		t.Fatalf("replacement was handed the superseded predecessor's request: %+v", got.Status.ControlRequest)
+	}
+}
+
+// observedChargeRecorder records the relaunch charge's observed write so a
+// test can pin the identity and version the charge is fenced to.
+type observedChargeRecorder struct {
+	fakeStatusWriter
+	calls int
+	uid   string
+	rv    string
+}
+
+func (w *observedChargeRecorder) PatchStatusObserved(ctx context.Context, name types.NamespacedName, patch []byte, uid, resourceVersion string) error {
+	w.calls++
+	w.uid, w.rv = uid, resourceVersion
+	return w.fakeStatusWriter.PatchStatusObserved(ctx, name, patch, uid, resourceVersion)
+}
+
+// TestSoftStopRelaunchChargeIsObservedFenced pins the race fence: the
+// relaunch charge commits only while the run stands at the observed resource
+// version, so an annotation ingress that commits between the reconcile's read
+// and the charge rejects the charge instead of committing beside it.
+func TestSoftStopRelaunchChargeIsObservedFenced(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Status.Restarts = 1
+	run.UID = "run-uid"
+	run.ResourceVersion = "41"
+	c := phaseClient(t, run)
+	w := &observedChargeRecorder{fakeStatusWriter: fakeStatusWriter{client: c}}
+	r := softStopReconciler(t, c, now)
+	r.StatusWriter = w
+
+	snapshot := getRun(t, c, "run")
+	if _, err := r.relaunchAfterInfraLoss(context.Background(), snapshot, podLostReason, podLostEventReason, nil); err != nil {
+		t.Fatalf("relaunchAfterInfraLoss: %v", err)
+	}
+	if w.calls != 1 {
+		t.Fatalf("observed charge writes = %d, want 1", w.calls)
+	}
+	if w.uid != "run-uid" {
+		t.Fatalf("charge fenced to uid %q, want run-uid", w.uid)
+	}
+	if w.rv != snapshot.ResourceVersion {
+		t.Fatalf("charge fenced to resource version %q, want the observed %q", w.rv, snapshot.ResourceVersion)
+	}
+}
+
+// TestSoftStopRelaunchChargeConflictLeavesRunUnchanged pins the convergence
+// half of the race fence: when the charge is rejected, the error propagates
+// for a requeue and the run stays where the observation left it — still
+// Running, still uncharged — so the next reconcile retries the relaunch from
+// a fresh read that sees any annotation the race wrote.
+func TestSoftStopRelaunchChargeConflictLeavesRunUnchanged(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Status.Restarts = 1
+	c := phaseClient(t, run)
+	r := softStopReconciler(t, c, now)
+	r.StatusWriter = failingStatusWriter{}
+
+	if _, err := r.relaunchAfterInfraLoss(context.Background(), run, podLostReason, podLostEventReason, nil); err == nil {
+		t.Fatal("relaunchAfterInfraLoss accepted a rejected charge")
+	}
+	got := getRun(t, c, "run")
+	if got.Status.Phase != courierv1alpha1.PhaseRunning {
+		t.Fatalf("phase = %q, want Running: a rejected charge must not move the run on", got.Status.Phase)
+	}
+	if got.Status.Restarts != 1 {
+		t.Fatalf("restarts = %d, want 1: a rejected charge must not charge a credit", got.Status.Restarts)
 	}
 }
 

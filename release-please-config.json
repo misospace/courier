@@ -57,6 +57,8 @@
       "initial-version": "0.1.0",
       "include-v-in-tag": true,
       "include-component-in-tag": false,
+      "draft": true,
+      "force-tag-creation": true,
       "extra-files": [
         {
           "type": "yaml",

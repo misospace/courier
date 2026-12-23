@@ -713,7 +713,7 @@ The cluster canary proves the kubelet's projection and the worker pod's read
 of an asset. The checkout canary proves the chain and the model's use of the
 instruction. Neither one replaces the other.
 
-## External capacity admission (#981, #982, #985)
+## External capacity admission (#981, #982, #983, #985)
 
 External capacity admission gates new work on a provider's reported
 remaining quota instead of cluster resources. When enabled, the manager
@@ -931,6 +931,50 @@ OpenAI documents the app-server's Unix-socket WebSocket transport as
 supported, and documents its TCP WebSocket listener as experimental and
 unsupported. Courier uses only the Unix socket and never connects to a TCP
 listener. The check stays opt-in, so you decide whether to use it.
+
+A fourth provider, `zai`, gates a capacity identity on a Z.ai Coding Plan
+subscription. The Secret entry must hold a Coding Plan API key. The adapter
+reads the prompt-pool quota and gates on the lower of the 5-hour window and
+the weekly window, so a fresh 5-hour window never hides a depleted weekly
+window. It sends the key verbatim in the `authorization` header, without a
+`Bearer` prefix, because the endpoint refuses a prefixed key. The check takes
+no model name, because the coding-plan pool is shared across models.
+
+```sh
+kubectl -n <operator-namespace> create secret generic courier-zai \
+  --from-literal=token=<coding plan key>
+```
+
+```yaml
+# charts/courier values
+externalCapacity:
+  enabled: true
+  checks:
+    - capacityID: pool-zai
+      provider: zai
+      credentialSecretName: courier-zai
+      credentialSecretKey: token
+      blockAtPercent: 20
+      resumeAtPercent: 40
+```
+
+The endpoint names the prompt pool `TOKENS_LIMIT` on older plans and
+`CREDIT_LIMIT` on V3 plans and on team accounts. The two types carry the same
+window semantics, so the adapter reads either and an unknown type fails
+closed. Z.ai documents the tiers as Lite, Pro, and Max.
+
+Both prompt windows must be reported. The endpoint omits the weekly prompt
+row for some accounts, and a response missing either window fails closed, so
+an identity on an account without a weekly row stays blocked.
+
+The quota endpoint is not part of the public Z.ai OpenAPI. Its contract comes
+from the Z.ai client source `zai-org/ZCode`, and it carries no public service
+guarantee, so a shape change fails closed as well.
+
+Z.ai resets the 5-hour credits 5 hours after consumption, and it resets the
+weekly credits every 7 days from the order. The default origin is
+`https://api.z.ai`. A China-region account needs its own host, so set `baseURL`
+to `https://bigmodel.cn` for it.
 
 This admission is best-effort, not an atomic reservation shared with other
 clients: it does not coordinate with other agents, Dispatch, the router, or the

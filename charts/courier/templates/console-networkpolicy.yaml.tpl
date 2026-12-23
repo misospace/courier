@@ -20,8 +20,8 @@ probes originate on nodes, and NetworkPolicy does not constrain node
 traffic. A hostNetwork proxy cannot be a peer here: NetworkPolicy cannot
 select node-traffic sources, so run the proxy as pods or add an ipBlock
 policy beside this one (docs/operator-console.md).
-Token mode renders no policy: it authenticates a shared token over the
-wire, not the network position.
+Token and oidc modes render no policy: they authenticate over the wire, not
+the network position.
 */}}
 {{- $operatorConsole := .Values.operatorConsole }}
 {{- /* The boundary follows the mode the binary will actually run, not only

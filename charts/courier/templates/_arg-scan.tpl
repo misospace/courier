@@ -12,11 +12,16 @@
   mutated here).
   out gets each watched flag's raw value — a bare watched boolean takes no
   next argument and records "true", the value the Go parser gives it —
-  "<name>.seen" once the flag parses, broken=true when the binary would
-  exit instead of running: a trailing bare flag, a malformed flag, -h/--help,
-  or a flag the binary does not define, and stopped=true when parsing ends
-  before the end of the list at a positional argument or --, the arguments
-  past it being ones the binary never sees. */ -}}
+  "<name>.seen" once the flag parses, "<name>.values" the ordered list of
+  every value a repeated watched value flag took in the parsed region, and
+  "<name>.bare" when a bare watched value flag sat at the end of the list or
+  before a flag-like argument: the binary still consumes that token as the
+  value (or runs out of arguments), but the chart cannot capture a usable
+  value, so a caller that needs one refuses the render. broken=true when the
+  binary would exit instead of running: a trailing bare flag, a malformed
+  flag, -h/--help, or a flag the binary does not define, and stopped=true
+  when parsing ends before the end of the list at a positional argument or
+  --, the arguments past it being ones the binary never sees. */ -}}
 {{- define "courier.scanGoFlags" -}}
 {{- $out := .out }}
 {{- $args := .args }}
@@ -41,13 +46,24 @@
 {{- if or (eq $name "") (hasPrefix "-" $name) (has $name $helpFlags) }}
 {{- $stop = true }}{{- $_ := set $out "broken" true }}
 {{- else if has $name $watch }}
+{{- if has $name $bools }}
+{{- if not $inline }}{{- $value = "true" }}{{- end }}
+{{- $_ := set $out $name $value }}
+{{- $_ := set $out (printf "%s.seen" $name) true }}
+{{- else }}
 {{- if not $inline }}
-{{- if has $name $bools }}{{- $value = "true" }}
-{{- else if lt (add1 $i) $count }}{{- $value = index $args (add1 $i) }}{{- $skip = true }}
-{{- else }}{{- $stop = true }}{{- $_ := set $out "broken" true }}{{- end }}
+{{- if lt (add1 $i) $count }}
+{{- $value = index $args (add1 $i) }}{{- $skip = true }}
+{{- if hasPrefix "-" $value }}{{- $_ := set $out (printf "%s.bare" $name) true }}{{- end }}
+{{- else }}
+{{- $stop = true }}{{- $_ := set $out "broken" true }}{{- $_ := set $out (printf "%s.bare" $name) true }}
+{{- end }}
 {{- end }}
 {{- $_ := set $out $name $value }}
 {{- $_ := set $out (printf "%s.seen" $name) true }}
+{{- $seenValues := default (list) (get $out (printf "%s.values" $name)) }}
+{{- $_ := set $out (printf "%s.values" $name) (append $seenValues $value) }}
+{{- end }}
 {{- else if has $name $bools }}{{- /* a boolean flag takes no separate value: the next argument still parses */ -}}
 {{- else if not (has $name $knownFlags) }}{{- /* flag.Parse refuses a flag the binary does not define and exits at startup */ -}}
 {{- $stop = true }}{{- $_ := set $out "broken" true }}
@@ -67,6 +83,6 @@
   Args: args, watch (names to resolve), out (dict mutated here). */ -}}
 {{- define "courier.scanConsoleArgs" -}}
 {{- $consoleBoolFlags := (list "cookie-secure" "login-rate-limit") }}
-{{- $consoleKnownFlags := (list "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
+{{- $consoleKnownFlags := (list "actions-timeout" "actions-token-file" "actions-url" "auth-mode" "backend-timeout" "backend-url" "bind" "contribute-status-token-file" "contribute-status-url" "contribute-timeout" "contribute-token-file" "contribute-url" "cookie-secure" "forge-base-url" "login-rate-limit" "login-rate-limit-attempts" "login-rate-limit-window" "oidc-allowed-groups" "oidc-allowed-subjects" "oidc-callback-url" "oidc-client-id" "oidc-client-secret-file" "oidc-group-claim" "oidc-issuer" "oidc-scopes" "operator-tokens-file" "readapi-token-file" "session-key-file" "trusted-header" "trusted-proxy") }}
 {{- $_ := include "courier.scanGoFlags" (dict "args" .args "boolFlags" $consoleBoolFlags "knownFlags" $consoleKnownFlags "watch" .watch "out" .out) }}
 {{- end -}}

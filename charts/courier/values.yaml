@@ -151,7 +151,7 @@ cron:
   # -- Cron discovery poll interval.
   pollInterval: 30s
 
-# -- External capacity admission (#981 minimax, #982 prometheus, #985 codex). Off
+# -- External capacity admission (#981 minimax, #982 prometheus, #983 zai, #985 codex). Off
 #    by default. When enabled, the checks are written to a release ConfigMap,
 #    mounted into the manager, and read through --external-capacity-checks-file.
 #    The manager blocks new discovery and admission for a capacity identity
@@ -159,7 +159,7 @@ cron:
 #    resumes only at or above resumeAtPercent. Unknown, stale, or invalid
 #    readings fail closed; runs already admitted finish. Each check sets
 #    capacityID (the LaneProfile capacity identity it gates) and provider
-#    (minimax, prometheus, or codex). Other fields depend on the provider, and
+#    (minimax, prometheus, zai, or codex). Other fields depend on the provider, and
 #    the manager rejects a check that is missing one it needs:
 #      minimax: modelName, credentialSecretName, and credentialSecretKey
 #        naming the Secret entry holding the subscription key. The file
@@ -181,6 +181,18 @@ cron:
 #        never into coordinator pods, and keep its permissions tight. This
 #        provider rejects credentialSecretName and credentialSecretKey, and
 #        has no model dimension.
+#      zai: credentialSecretName and credentialSecretKey naming the Secret
+#        entry that holds a Z.ai Coding Plan API key. The key reaches the
+#        provider in the authorization header, verbatim and without a Bearer
+#        prefix. The adapter gates on the lower of the 5-hour prompt window
+#        and the weekly prompt window; both must be reported, so an account
+#        the endpoint returns no weekly row for fails closed. baseURL
+#        overrides the origin, and the default is https://api.z.ai.
+#        The prompt pool is named TOKENS_LIMIT on older plans and
+#        CREDIT_LIMIT on V3 plans and team accounts; both types are read
+#        and an unknown type fails closed. The quota endpoint
+#        is not part of the public Z.ai OpenAPI, so a shape change fails
+#        closed too.
 #    Optional fields fall back to manager defaults when omitted: blockAtPercent
 #    50, resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and
 #    maxAgeSeconds 2x the poll interval. The chart forwards these fields as
@@ -232,6 +244,19 @@ externalCapacity:
   #   blockAtPercent: 20        # block new work at or below this remaining percent
   #   resumeAtPercent: 40       # resume only at or above this percent (hysteresis band)
   #   pollIntervalSeconds: 60
+  # A Z.ai Coding Plan check (Secret-backed, https). The key reaches the
+  # provider in the authorization header, verbatim and without a Bearer prefix.
+  # The prompt pool is read under either reported type name; unknown types fail closed.
+  # - capacityID: pool-zai
+  #   provider: zai
+  #   credentialSecretName: courier-zai
+  #   credentialSecretKey: token
+  #   blockAtPercent: 20        # block new work at or below this remaining percent
+  #   resumeAtPercent: 40       # resume only at or above this percent (hysteresis band)
+  #   pollIntervalSeconds: 60   # bounded provider poll interval
+  #   timeoutSeconds: 10        # bounded per-fetch timeout
+  #   maxAgeSeconds: 120        # Courier-side staleness bound, defaults to 2x poll interval
+  #   baseURL: ""               # provider origin override, defaults to https://api.z.ai
 
 # -- Secure topology (HARNESS.md). Disabled by default: the legacy
 # single-pod coordinator remains explicitly insecure. When enabled, every
@@ -279,7 +304,7 @@ secure:
   laneRuntimeImage:
     repository: ghcr.io/misospace/courier-harness-go
     tag: ""
-  probeImage: "busybox:1.38@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
+  probeImage: "busybox:1.38@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5"
   dependencyCacheService: ""
   dependencyCachePort: 0
   # -- Dedicated read-only dependency cache for secure workers (#136). When
@@ -449,25 +474,6 @@ evidence:
   #    rendered Service routes port 80 to it.
   port: 8082
 
-litellm:
-  # -- LiteLLM operator discovery (#958). Disabled by default. When enabled
-  #    the manager discovers LiteLLMProxy and LiteLLMModel resources in the
-  #    listed namespaces, and the chart renders the matching manager flags
-  #    and the namespaced read-only RBAC they need.
-  enabled: false
-  # -- Namespaces holding LiteLLM operator CRDs (LiteLLMProxy/LiteLLMModel,
-  #    group litellm.home-operations.com). Required when enabled. Each
-  #    namespace must already exist: the chart renders a namespaced Role and
-  #    RoleBinding in every listed namespace, so a missing namespace fails
-  #    the install. Drives both the rendered flags and their RBAC; an
-  #    explicit --litellm-operator-namespace arg adds to this list instead of
-  #    replacing it, and a namespace outside the list needs operator-managed
-  #    RBAC.
-  operatorNamespaces: []
-  # -- Optional label selector narrowing discovered LiteLLMProxy resources;
-  #    requires operatorNamespaces.
-  proxySelector: ""
-
 contributeAPI:
   # -- Authenticated contribution-admission API (#708). Disabled by default.
   #    When enabled the manager serves the admission listener on its bind
@@ -547,9 +553,11 @@ operatorConsole:
   port: 8084
   auth:
     # -- Authentication mode: token (shared operator tokens exchanged for a
-    #    signed session cookie) or header (the upstream proxy's identity
-    #    header). The console must only be reachable from the trusted proxy
-    #    in header mode.
+    #    signed session cookie), header (the upstream proxy's identity
+    #    header), or oidc (a standard OIDC provider, authorization-code flow
+    #    with PKCE, exchanging the verified identity for the same signed
+    #    session cookie). The console must only be reachable from the trusted
+    #    proxy in header mode.
     mode: token
     # -- Name of a Secret in the release namespace whose "sessionKeySecretKey"
     #    entry holds the HMAC session-signing key. Required in token mode.
@@ -562,6 +570,13 @@ operatorConsole:
     operatorTokensSecretKey: tokens
     # -- Trusted upstream identity header. Required in header mode.
     trustedHeader: ""
+    # -- Comma-separated CIDRs or bare IPs of the proxies whose
+    #    X-Forwarded-For may identify clients for the per-client limits
+    #    (the login throttle in token mode, pending sign-ins in oidc
+    #    mode). Without it those limits key on the TCP peer, so every
+    #    client behind a proxy shares one bucket; the binary validates
+    #    each entry at startup and warns when none are named.
+    trustedProxy: ""
     # -- Peers allowed to reach the console in header mode. Each entry is a
     #    NetworkPolicy ingress peer with an optional namespaceSelector and
     #    podSelector label map, combined with AND when both are present. At
@@ -575,6 +590,46 @@ operatorConsole:
     #    plaintext the operator controls; the token flow is not meant to
     #    run over untrusted plaintext.
     cookieSecure: true
+    # -- OIDC provider configuration. Required in oidc mode; the chart fails
+    #    the render for an incomplete set, mirroring the binary's startup
+    #    rules. sessionKeySecret stays required: the flow reuses the signed
+    #    session-cookie boundary. The console keeps its contribution and
+    #    other POST surfaces unavailable in oidc mode.
+    oidc:
+      # -- The provider's issuer URL, an absolute https URL without
+      #    userinfo, query, or fragment. The console discovers the
+      #    authorization, token, and key endpoints from it at startup and
+      #    requires https for each of them.
+      issuer: ""
+      # -- The OAuth2 client id registered at the provider.
+      clientID: ""
+      # -- Name of a Secret in the release namespace whose
+      #    "clientSecretKey" entry holds the OAuth2 client secret. The chart
+      #    mounts it into the console container only.
+      clientSecret: ""
+      clientSecretKey: client-secret
+      # -- This deployment's external callback URL, registered at the
+      #    provider. Its path must be exactly /auth/oidc/callback, the
+      #    console's fixed callback route.
+      callbackURL: ""
+      # -- Subjects allowed to sign in. Authentication alone never grants
+      #    access: either this list, or groupClaim with allowedGroups, must
+      #    be set. Entries must not contain commas: the console splits each
+      #    flag value on commas, and the render refuses a comma-bearing
+      #    entry.
+      allowedSubjects: []
+      # -- ID-token claim name carrying groups (for example "groups"). When
+      #    set, allowedGroups must be non-empty and the claim's value must
+      #    intersect it.
+      groupClaim: ""
+      # -- Allowed group values for groupClaim. Entries must not contain
+      #    commas (see allowedSubjects).
+      allowedGroups: []
+      # -- Scopes requested at the provider; empty uses the binary default
+      #    (openid, profile, email). The set must include openid. A
+      #    provider-specific scope (Authentik's "groups") may be needed for
+      #    group-claim authorization.
+      scopes: []
   # -- Base URL of the operator read API; empty renders the
   #    backend-unavailable states and leaves the run explorer off.
   backendURL: ""
@@ -605,6 +660,25 @@ operatorConsole:
     #    holds the admission bearer token. Required with contribute.url; both
     #    must be set or rendering fails (the binary also fails startup on a
     #    half-configured contribution form).
+    tokenSecret: ""
+    tokenSecretKey: token
+
+  actions:
+    # -- Guarded retry and soft-stop controls (#828). Disabled by default. When
+    #    url and tokenSecret are both set the console offers, on a run whose
+    #    phase allows it, a confirm step that records an explicit retry or a
+    #    cooperative soft-stop through the operator's semantic action API
+    #    (operatorAPI); the browser never sees the credential, the namespace,
+    #    or a generic write. It records a request and shows the operator's
+    #    authoritative answer — it never merges, deletes, or resurrects a run.
+    #    Requires operatorAPI.enabled on the manager. The controls work only
+    #    in token mode: header- and oidc-auth consoles render them off, and
+    #    the chart fails the render when the pair is set with either mode.
+    url: ""
+    # -- Name of a Secret in the release namespace whose tokenSecretKey entry
+    #    holds the operator actions API bearer token. Required with
+    #    actions.url; both must be set or rendering fails (the binary also
+    #    fails startup on a half-configured actions pair).
     tokenSecret: ""
     tokenSecretKey: token
 
@@ -718,11 +792,15 @@ controllers:
         #                               --git-token-key, or token
         #   --work-item-comment-credential-secret
         #                               Secret carrying the operator's own
-        #                               forge write credential for work-item
-        #                               close announcements; configured
-        #                               explicitly, never falls back to the
-        #                               observer/read credential; empty
-        #                               disables the announcement (#727)
+        #                               forge write credential for
+        #                               operator-authored forge comments
+        #                               (work-item close announcements and
+        #                               bounded reviewer follow-up notices);
+        #                               configured explicitly, never falls
+        #                               back to the observer/read credential;
+        #                               empty disables the announcements and
+        #                               the reviewer follow-up channel
+        #                               (#727/#1118)
         #   --work-item-comment-credential-key
         #                               Optional key within it; requires
         #                               --work-item-comment-credential-secret
@@ -748,6 +826,18 @@ controllers:
         #                               for the pinned head and feeds it to the
         #                               coordinator as structured fix input
         #                               (#755). Empty disables the read.
+        #   --trusted-reviewer          Repeatable opt-in trusted reviewer for
+        #                               no-change review settlement (#1117),
+        #                               shaped owner/repo=login: a forge
+        #                               identity whose current-head approvals
+        #                               may settle a declared no-change fix-pr
+        #                               attempt for exactly that repository. The
+        #                               policy never accepts a trusted reviewer's
+        #                               approval of its own pull request, and the
+        #                               human-association default is unchanged
+        #                               for repositories the policy does not name. Repeat the
+        #                               flag once per reviewer; empty disables
+        #                               the policy.
         args:
           - --leader-elect
           - --git-remote-template=https://github.com/%s.git
@@ -757,6 +847,7 @@ controllers:
           # - --github-token-key=token
           # - --git-author-name=bot
           # - --git-author-email=123456+bot@users.noreply.github.com
+          # - --trusted-reviewer=acme/widgets=review-bot[bot]
         probes:
           liveness:
             enabled: true

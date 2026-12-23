@@ -159,9 +159,10 @@ const (
 	// ResultAlreadyAddressed marks a fix-pr attempt whose declared no-change was
 	// verified against authoritative forge review state: a complete reading of
 	// the still-current head — reviews plus conversation and inline comments —
-	// carries a human-approved review decision submitted against that head, with
-	// no outstanding changes-requested decision and no newer human review or
-	// comment, so the queued feedback is accepted resolved without a push
+	// carries a review approval the forge attributes to a human reviewer or to
+	// the deployment's trusted reviewer policy (#1117), submitted against that
+	// head, with no outstanding changes-requested decision and no newer review
+	// or comment, so the queued feedback is accepted resolved without a push
 	// (#1025). Absence of a change request, a change request retired only by a
 	// new commit, or an approval pinned to another commit never settles. It
 	// settles the work item through the source's already-addressed path with
@@ -181,7 +182,32 @@ const (
 	// and applies its own close policy. The coordinator's assertion is a
 	// proposal, never closure authorization.
 	ResultAlreadyDone Result = "already-done"
+	// ResultEscalated marks a lane transfer: the run handed an unresolved
+	// design question to the lane's escalation target together with a bounded
+	// brief (#930). The work moved to that target, so the outcome is neither a
+	// failure nor a human park, and it must never advance a failed-attempt
+	// budget. It is meaningful only alongside Escalation.
+	ResultEscalated Result = "escalated"
 )
+
+// EscalationReport is the source-neutral carrier of an escalation (#930): the
+// target the unresolved design question was routed to and the coordinator's
+// bounded brief. The brief is model-authored text and a proposal only — the
+// escalation target applies its own policy to it, and nothing here authorizes
+// any action.
+type EscalationReport struct {
+	// Target is the escalation target the work was routed to. It is an
+	// opaque identity the source resolves; the core never interprets it.
+	Target string
+	// DecisionNeeded states the design decision the run could not settle.
+	DecisionNeeded string
+	// AlternativesConsidered lists the alternatives the run weighed.
+	AlternativesConsidered []string
+	// Evidence states what the run observed that makes the decision necessary.
+	Evidence string
+	// WorkCompleted states the work the run finished before escalating.
+	WorkCompleted string
+}
 
 // Lifecycle contains source-neutral metadata for an optional lifecycle report.
 type Lifecycle struct {
@@ -216,6 +242,10 @@ type Lifecycle struct {
 	// showed at the observed head. Adapters bound it to their source's cap
 	// before publishing. Empty for every other result.
 	Evidence string
+	// Escalation carries the escalation brief behind a ResultEscalated lane
+	// transfer (#930): where the unresolved design question was routed and
+	// what the run handed over. Nil for every other result.
+	Escalation *EscalationReport
 	// RebaseRefusal carries the bounded structured non-mechanical-conflict
 	// refusal (#1077) a blocked lifecycle report may carry: the typed
 	// conflict evidence the mechanical rebase engine stopped on. Adapters
@@ -621,12 +651,41 @@ type ExecutionObserver interface {
 // report through another endpoint.
 var ErrUnsupportedExecutionObservations = errors.New("source: execution observations are unsupported")
 
+// ObservationRetryAfter carries a source's authoritative retry guidance (a
+// parsed Retry-After hint) for a failed execution-observation report. A source
+// that receives a Retry-After hint on a retryable observations failure — a rate
+// limit (429) or an unavailable upstream (503), say — wraps the failure in this
+// type so the controller can honor the server's cooldown instead of guessing
+// one. It is retryable guidance, never proof the endpoint is unsupported: an
+// authentication failure or a payload rejection is classified elsewhere. The
+// wrapped error stays matchable with errors.Is/errors.As, so callers keep
+// seeing the underlying classification; RetryAfter is always positive, because
+// a source with no usable hint returns the bare failure rather than this type.
+type ObservationRetryAfter struct {
+	Err        error
+	RetryAfter time.Duration
+}
+
+func (e *ObservationRetryAfter) Error() string { return e.Err.Error() }
+func (e *ObservationRetryAfter) Unwrap() error { return e.Err }
+
 // WorkIdentifier optionally maps a work item ID to the identity that decides
 // whether two items are the same work. An opaque ID can carry incidental
 // metadata (a URL, say) that changes between offers of the same work; the
 // runner dedupes on this identity when an adapter provides one.
 type WorkIdentifier interface {
 	WorkIdentity(workItemID string) string
+}
+
+// EscalatedOutcomeSupporter optionally reports whether the source peer for a
+// work item accepts the escalated lifecycle result (#930). The controller
+// selects the live in-progress state for an escalated ending only when the
+// peer supports it, and the ordinary human-park state otherwise — so an older
+// peer's item is never transitioned in-progress and a retried report cannot
+// undo the park. An adapter that does not implement the interface is treated
+// as supporting the escalated outcome.
+type EscalatedOutcomeSupporter interface {
+	SupportsEscalatedOutcome(workItemID string) bool
 }
 
 // DiscoveryExcluder optionally discovers work while excluding retained items.

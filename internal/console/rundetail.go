@@ -28,6 +28,10 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data.Run = result
+	data.ActionsEnabled = s.actionsConfigured()
+	data.CanRetry = data.ActionsEnabled && retryOffered(result)
+	data.CanSoftStop = data.ActionsEnabled && actionEligible(actionSoftStop, result.Phase)
+	data.RetryRequeued = result.SourceAttempt.Posture == sourceAttemptPostureRequeued
 	s.render(w, http.StatusOK, "run", data)
 }
 

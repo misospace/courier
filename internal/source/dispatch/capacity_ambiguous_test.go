@@ -86,7 +86,7 @@ func TestIssueCapacityHandoffLostResponseWithoutAuditPreservesReplacement(t *tes
 		t.Fatalf("retry = %v, want conservative stale hold", err)
 	}
 	mu.Lock()
-	gotOwner, gotToken, gotPosts, gotClaims := owner, token, posts, claimAttempts
+	gotOwner, gotToken, gotPosts, gotClaimAttempts := owner, token, posts, claimAttempts
 	mu.Unlock()
 	if gotOwner != "worker-b" || gotToken != "issued-b" || gotPosts != 2 {
 		t.Fatalf("owner=%s token=%s posts=%d", gotOwner, gotToken, gotPosts)
@@ -94,7 +94,7 @@ func TestIssueCapacityHandoffLostResponseWithoutAuditPreservesReplacement(t *tes
 	// Adoption was attempted exactly once — only on the rotation-refused
 	// retry, never on the ambiguous first post — and the source's lease fence
 	// stopped it from touching the replacement's claim.
-	if gotClaims != 1 {
-		t.Fatalf("claimAttempts = %d, want 1", gotClaims)
+	if gotClaimAttempts != 1 {
+		t.Fatalf("claimAttempts = %d, want 1", gotClaimAttempts)
 	}
 }

@@ -19,8 +19,9 @@ import (
 // Human-attention notices (a needs-decision question or an external-blocker
 // explanation) are delivered through the configured forge capability seam —
 // never a forge-specific CLI — and their delivery is recorded apart from the
-// run's work outcome (#942).
-const noticeMarkerToken = "courier-notice"
+// run's work outcome (#942). Their first-line marker prefix is
+// forge.CourierNoticeMarkerPrefix, shared with consumers that must recognize
+// Courier's own writes.
 
 // errNoticeCapabilityUnavailable marks a pre-submit refusal: the forge write
 // capability was not offered, so nothing left the process.
@@ -44,7 +45,7 @@ func computeNoticeID(runID, incarnation, scope, repo string, ref int) string {
 // so an authoritative re-read recognizes this exact notice. It is never model
 // text and never a secret, so it survives redaction unchanged.
 func noticeMarkerLine(identity string) string {
-	return "<!-- " + noticeMarkerToken + ":" + identity + " -->"
+	return forge.CourierNoticeMarkerPrefix + identity + " -->"
 }
 
 // forgeProvider resolves the configured forge capability seam for a run write.

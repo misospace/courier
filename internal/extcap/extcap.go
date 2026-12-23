@@ -13,8 +13,12 @@ package extcap
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 )
@@ -181,6 +185,57 @@ func NewHTTPClient() *http.Client {
 	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 		return errRedirectRefused
 	}}
+}
+
+// fetchQuotaDocument GETs the endpoint and decodes its JSON document under
+// the fetch policy every builtin adapter shares: one GET carrying Accept
+// application/json and an optional bearer credential verbatim, any redirect
+// refused, the response drained and bounded at maxBytes, and error text
+// that quotes neither the endpoint nor any credential — prefix names the
+// provider in errors. bearerValue is "" when the endpoint takes no
+// credential.
+func fetchQuotaDocument(ctx context.Context, client *http.Client, endpoint, prefix, bearerValue string, maxBytes int, document any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("%s: build request: %w", prefix, err)
+	}
+	if bearerValue != "" {
+		req.Header.Set("Authorization", bearerValue)
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		// Fixed-text refusal or the bare transport cause: both the
+		// redirect wrapper and url.Error quote a URL, and an admin-set
+		// baseURL path or a poisoned Location can carry the credential.
+		if errors.Is(err, errRedirectRefused) {
+			return errRedirectRefused
+		}
+		var targetErr *url.Error
+		if errors.As(err, &targetErr) {
+			return fmt.Errorf("%s: request failed: %w", prefix, targetErr.Err)
+		}
+		return fmt.Errorf("%s: request failed: %w", prefix, err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, int64(maxBytes)))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: unexpected HTTP status %d", prefix, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+	if err != nil {
+		return fmt.Errorf("%s: read response: %w", prefix, err)
+	}
+	if len(body) > maxBytes {
+		return fmt.Errorf("%s: response exceeds %d bytes", prefix, maxBytes)
+	}
+	if err := json.Unmarshal(body, document); err != nil {
+		return fmt.Errorf("%s: decode response: %w", prefix, err)
+	}
+	return nil
 }
 
 // Provider fetches one validated remaining-percentage reading for a check

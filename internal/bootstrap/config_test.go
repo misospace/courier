@@ -864,3 +864,104 @@ func TestParseRejectsNonBooleanSuspended(t *testing.T) {
 		})
 	}
 }
+
+// TestParseAcceptsEscalationTarget pins the bootstrap half of the #930
+// escalation contract: a lane may name the target its unresolved design
+// questions are routed to, and a canonical name is stored verbatim.
+func TestParseAcceptsEscalationTarget(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+    escalation:
+      target: "design-queue"
+`)
+	profiles, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Escalation == nil {
+		t.Fatal("escalation = nil, want the declared policy")
+	}
+	if profiles[0].Escalation.Target != "design-queue" {
+		t.Fatalf("escalation.target = %q, want %q", profiles[0].Escalation.Target, "design-queue")
+	}
+}
+
+// TestParseRejectsPaddedEscalationTarget pins the canonicality bootstrap and
+// admission enforce alike (#930 review): the target is an opaque identity the
+// source resolves, so a padded target is a configuration error, not a lane
+// whose destination is the trimmed name — bootstrap must never silently
+// change where the work is routed.
+func TestParseRejectsPaddedEscalationTarget(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+    escalation:
+      target: "  design-queue  "
+`)
+	if _, err := Parse(data); err == nil {
+		t.Fatal("Parse accepted a padded escalation target")
+	}
+}
+
+// TestParseEscalationAbsentStaysNil pins that a lane that declares no
+// escalation grants none: the policy stays absent, so a run on that lane
+// parks an escalated declaration as a human decision exactly as before.
+func TestParseEscalationAbsentStaysNil(t *testing.T) {
+	data := []byte(`profiles:
+  - name: local
+    roles:
+      coordinator: claude-sonnet-4-5
+`)
+	profiles, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Escalation != nil {
+		t.Fatalf("escalation = %#v, want nil", profiles[0].Escalation)
+	}
+}
+
+// TestParseRejectsUnusableEscalationTarget pins that a lane cannot declare
+// an escalation that routes nowhere: an empty or over-long target is a
+// configuration error, not a lane that grants no escalation.
+func TestParseRejectsUnusableEscalationTarget(t *testing.T) {
+	long := strings.Repeat("t", maxEscalationTarget+1)
+	for _, tc := range []struct {
+		name string
+		doc  string
+	}{
+		{"empty", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    escalation:\n      target: \"   \"\n"},
+		{"too long", "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    escalation:\n      target: " + long + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.doc)); err == nil {
+				t.Fatalf("Parse accepted an unusable escalation target:\n%s", tc.doc)
+			}
+		})
+	}
+}
+
+// TestParseCountsEscalationTargetInCodePoints pins the shared target
+// contract: the bound counts Unicode code points, like the CRD's own
+// MaxLength, so a multibyte target within the bound is accepted even when
+// its byte length exceeds it, and one code point beyond the bound is
+// rejected (#930).
+func TestParseCountsEscalationTargetInCodePoints(t *testing.T) {
+	target := strings.Repeat("é", maxEscalationTarget)
+	doc := "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    escalation:\n      target: " + target + "\n"
+	profiles, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse rejected a valid multibyte target (%d bytes, %d code points): %v", len(target), len([]rune(target)), err)
+	}
+	if profiles[0].Escalation == nil || profiles[0].Escalation.Target != target {
+		t.Fatalf("escalation = %#v, want the declared multibyte target", profiles[0].Escalation)
+	}
+
+	overDoc := "profiles:\n  - name: local\n    roles:\n      coordinator: claude-sonnet-4-5\n    escalation:\n      target: " + target + "x\n"
+	if _, err := Parse([]byte(overDoc)); err == nil {
+		t.Fatal("Parse accepted a target one code point beyond the bound")
+	}
+}
