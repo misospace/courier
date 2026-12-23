@@ -11,9 +11,10 @@ import (
 // The overview page is a server-rendered consumer of three read API
 // projections: the namespace summary (GET /v1/overview), the per-lane health
 // list (GET /v1/lanes), and the per-source health list (GET /v1/sources).
-// There is still no client-side JavaScript and no Kubernetes watch: the page
-// reloads itself through a bounded meta-refresh tag the server stamps only
-// when there is a backend worth polling. Every state the read API names —
+// There is no Kubernetes watch: the page reloads itself through a bounded
+// meta-refresh tag the server stamps only when there is a backend worth
+// polling, and the only client-side scripts are the same-origin theme files.
+// Every state the read API names —
 // Healthy, Empty, Stale, Unavailable, Unsupported, Blocked, Unknown — renders
 // as its own labeled badge, so unavailable or stale data never reads as a
 // green board, and data the projection cannot supply renders as Unknown

@@ -17,6 +17,7 @@ run = [
   """unformatted=$(gofmt -l .); if [ -n "$unformatted" ]; then printf '%s\\n' "$unformatted" >&2; exit 1; fi""",
   "go vet ./...",
   "go build ./...",
+  "go run ./cmd/msui-vendor verify",
   "bash hack/test-ci-images-gating.sh",
   "bash hack/test-package-corresponding-source.sh",
   "bash hack/verify-release-metadata-labels.sh",

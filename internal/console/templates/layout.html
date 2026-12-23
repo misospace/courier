@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {{if gt .RefreshSeconds 0}}<meta http-equiv="refresh" content="{{.RefreshSeconds}}">{{end}}
 <title>{{.Title}} — Courier console</title>
+<script src="/static/vendor/misospace-ui/design/theme.js" integrity="sha256-Bn61KJ2HO20FwijODSUj5U52v6pKY2zrAg8dub+2YVE="></script>
+<link rel="stylesheet" href="/static/vendor/misospace-ui/design/tokens.css" integrity="sha256-2kAdxA1CnRGYQ7W/daFmR8xXkxnR7+K6F+NgXdMDIlw=">
+<link rel="stylesheet" href="/static/vendor/misospace-ui/design/primitives.css" integrity="sha256-wcjbbQIB5y6d0MnUlcUomAt6lpcKE4wmRY0Mnca6Bg0=">
 <link rel="stylesheet" href="/static/main.css">
 </head>
 <body>
@@ -14,10 +17,16 @@
   <a href="/runs"{{if eq .Active "runs"}} class="active"{{end}}>Runs</a>
   <a href="/contribute"{{if eq .Active "contribute"}} class="active"{{end}}>Contribute</a>
   <a href="/contributions"{{if eq .Active "contributions"}} class="active"{{end}}>Contributions</a>
+  <span class="theme-switch" role="group" aria-label="Color theme">
+    <span class="theme-switch-label">Theme</span>
+    <button type="button" data-ms-theme="light" aria-pressed="false">Light</button>
+    <button type="button" data-ms-theme="dark" aria-pressed="false">Dark</button>
+    <button type="button" data-ms-theme="system" aria-pressed="true">System</button>
+  </span>
   {{if .Authenticated}}
   <form method="post" action="/logout" class="signout">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <button type="submit">Sign out</button>
+    <button type="submit" class="ms-btn ms-btn-sm ms-btn-outline">Sign out</button>
   </form>
   {{end}}
 </nav>
@@ -25,6 +34,7 @@
 {{template "content" .}}
 </main>
 <footer>Courier operator console — reads the operator read API. Contributions submit through the admission API, and guarded run controls record a retry or soft-stop through the operator actions API. <a href="/source">Corresponding source (AGPL-3.0)</a></footer>
+<script src="/static/theme-controls.js"></script>
 </body>
 </html>
 {{end}}

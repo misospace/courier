@@ -3644,8 +3644,11 @@ discovery and ID-token verification are delegated to a maintained library
 rather than hand-rolled. It never talks to a cluster and reaches the operator
 read API over fixed GET paths plus one composed run-detail path. The run explorer reads the
 read API's paginated run projection (`/v1/runs`, issue #825) and renders it
-server-side, with no client-side JavaScript, so filters and pagination are GET
-query state and every view is a shareable URL. The explorer consumes the
+server-side, so filters and pagination are GET query state and every view is a
+shareable URL. The console stays server-rendered, but now ships a small
+same-origin theme controller from the vendored Misospace design system (see
+[Misospace design system](docs/misospace-ui.md)); no data, filter, or
+navigation logic runs in the browser. The explorer consumes the
 enriched list contract (#885): it offers every run-list filter (`lane`,
 `source`, `phase`, `repo`, `mode`, `ref`, `attempt`, and the inclusive
 phase-age window) as validated query state and renders each row's attempt

@@ -48,8 +48,9 @@ func (e *BackendError) Error() string {
 
 // backendAllowlist is the only backend path the console will ever GET, by
 // construction and re-checked per request. The console never proxies
-// arbitrary paths and ships no client-side JavaScript, so there is no other
-// route from a browser to the backend. The projection path is fixed; only its
+// arbitrary paths, and the only client-side scripts it ships — the same-origin
+// theme files — make no backend calls, so there is no other route from a
+// browser to the backend. The projection path is fixed; only its
 // query string varies, so a filter value can never redirect the request to a
 // different path or host.
 var backendAllowlist = map[string]bool{
