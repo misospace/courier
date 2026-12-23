@@ -81,6 +81,19 @@ func ValidateCheck(cfg *CheckConfig) error {
 	case spec.measuredModel == "" && !spec.requiresModel && cfg.ModelName != "":
 		return fmt.Errorf("%s: provider %q has no model dimension; modelName %q is not supported", name, cfg.ProviderName, cfg.ModelName)
 	}
+	cfg.AccountID = strings.TrimSpace(cfg.AccountID)
+	if spec.requiresAccountID && cfg.AccountID == "" {
+		return fmt.Errorf("%s: accountId is required provider %q", name, cfg.ProviderName)
+	}
+	if cfg.AccountID != "" {
+		if !spec.supportsAccountID {
+			return fmt.Errorf("%s: provider %q does not report an account; accountId is not supported", name, cfg.ProviderName)
+		}
+		// Rune count, matching the CRD MaxLength semantics.
+		if n := utf8.RuneCountInString(cfg.AccountID); n > maxCapacityIDLength {
+			return fmt.Errorf("%s: accountId must not exceed %d characters; got %d", name, maxCapacityIDLength, n)
+		}
+	}
 	if cfg.BlockAtPercent == nil {
 		cfg.BlockAtPercent = percent(DefaultBlockAtPercent)
 	}
@@ -144,10 +157,16 @@ func ValidateCheck(cfg *CheckConfig) error {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = spec.defaultBaseURL
 	}
-	if err := validateBaseURL(name, cfg.BaseURL, !spec.allowInsecureBaseURL || hasCredential); err != nil {
+	if spec.unixSocketEndpoint {
+		if err := validateUnixSocketBaseURL(name, cfg.BaseURL); err != nil {
+			return err
+		}
+	} else if err := validateBaseURL(name, cfg.BaseURL, !spec.allowInsecureBaseURL || hasCredential); err != nil {
 		return err
 	}
 	switch {
+	case spec.forbidsCredential && hasCredential:
+		return fmt.Errorf("%s: provider %q presents no bearer; credentialSecretName and credentialSecretKey are not supported", name, cfg.ProviderName)
 	case spec.requiresCredential && cfg.CredentialSecretName == "":
 		return fmt.Errorf("%s: credentialSecretName is required", name)
 	case spec.requiresCredential && cfg.CredentialSecretKey == "":
@@ -197,15 +216,8 @@ func validateBaseURL(name, raw string, requireHTTPS bool) error {
 	switch u.Scheme {
 	case "https":
 	case "http":
-		if requireHTTPS {
-			host := u.Hostname()
-			if ip := net.ParseIP(host); ip != nil {
-				if !ip.IsLoopback() {
-					return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
-				}
-			} else if host != "localhost" {
-				return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
-			}
+		if requireHTTPS && !hostIsLoopback(u.Hostname()) {
+			return fmt.Errorf("%s: baseURL must be https unless the host is loopback", name)
 		}
 	default:
 		return fmt.Errorf("%s: baseURL must use the https scheme (or http with a loopback host)", name)
@@ -214,4 +226,66 @@ func validateBaseURL(name, raw string, requireHTTPS bool) error {
 		return fmt.Errorf("%s: baseURL must not carry a query or fragment", name)
 	}
 	return nil
+}
+
+// maxUnixSocketPathLength is the Linux sun_path limit: a socket path must fit
+// 107 bytes plus the NUL, so a longer path could never dial.
+const maxUnixSocketPathLength = 107
+
+// validateUnixSocketBaseURL keeps a socket endpoint an explicit, absolute
+// path: the unix scheme, no userinfo, host, query, or fragment, and a path a
+// connect() can address. The socket file itself is the credential, so a
+// relative or ambient default is refused: the manager must reach exactly the
+// socket the operator named (#985).
+func validateUnixSocketBaseURL(name, raw string) error {
+	_, err := unixSocketPath(name, raw)
+	return err
+}
+
+// unixSocketPath applies the same full policy and returns the absolute socket
+// path, so a provider constructor reuses the check's validation instead of a
+// narrower duplicate.
+func unixSocketPath(name, raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("%s: baseURL is required", name)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("%s: baseURL is not a valid URL", name)
+	}
+	if u.Scheme != "unix" || !strings.HasPrefix(raw, "unix://") {
+		return "", fmt.Errorf("%s: baseURL must use the unix:// scheme", name)
+	}
+	if u.Opaque != "" {
+		return "", fmt.Errorf("%s: baseURL must be a unix:// absolute socket path", name)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("%s: baseURL must not carry userinfo; the socket file itself is the credential", name)
+	}
+	if u.Host != "" {
+		return "", fmt.Errorf("%s: baseURL must not carry a host; the socket path follows unix://", name)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("%s: baseURL must not carry a query or fragment", name)
+	}
+	if !strings.HasPrefix(u.Path, "/") {
+		return "", fmt.Errorf("%s: baseURL must carry an absolute socket path", name)
+	}
+	if len(u.Path) > maxUnixSocketPathLength {
+		return "", fmt.Errorf("%s: socket path must not exceed %d bytes; got %d", name, maxUnixSocketPathLength, len(u.Path))
+	}
+	return u.Path, nil
+}
+
+// hostIsLoopback reports whether a URL host names the loopback interface, by
+// name or by IP address, so a plaintext origin is only ever pointed at a host
+// the operator reaches locally.
+func hostIsLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }

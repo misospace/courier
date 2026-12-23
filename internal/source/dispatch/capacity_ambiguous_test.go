@@ -15,9 +15,9 @@ import (
 
 func TestIssueCapacityHandoffLostResponseWithoutAuditPreservesReplacement(t *testing.T) {
 	id := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-a", Repo: "acme/widgets", Number: 42}})
+	var mu sync.Mutex
 	owner, token := "worker-a", "issued-a"
 	posts, claimAttempts := 0, 0
-	var mu sync.Mutex
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/audit":
@@ -50,14 +50,16 @@ func TestIssueCapacityHandoffLostResponseWithoutAuditPreservesReplacement(t *tes
 			// Model the source's exact-owner fence, including a replacement claiming
 			// immediately after the original release commits but its response is lost.
 			mu.Lock()
-			if body.Token != token || body.Agent != owner {
-				mu.Unlock()
+			stale := body.Token != token || body.Agent != owner
+			if !stale {
+				owner, token = "worker-b", "issued-b"
+			}
+			mu.Unlock()
+			if stale {
 				w.WriteHeader(http.StatusConflict)
 				_ = json.NewEncoder(w).Encode(map[string]string{"code": "stale_claim_token"})
 				return
 			}
-			owner, token = "worker-b", "issued-b"
-			mu.Unlock()
 			panic(http.ErrAbortHandler)
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)

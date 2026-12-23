@@ -7560,14 +7560,17 @@ func TestChartOperatorConsoleForgeURL(t *testing.T) {
 }
 
 // TestChartExternalCapacity checks the externalCapacity checks transport
-// (#981 minimax, #982 prometheus): off by default renders no flag, ConfigMap,
-// or mount; a minimax check renders the checks.yaml ConfigMap the manager reads
-// through --external-capacity-checks-file carrying Secret references only, the
-// read-only mount, and the flag; a prometheus check renders with a query and a
-// sample-freshness bound and no model or credential; the chart forwards fields
-// faithfully and requires only capacityID and provider, since per-provider field
-// requiredness is the manager's single source of truth (internal/extcap); an
-// explicit --external-capacity-checks-file arg disables the transport.
+// (#981 minimax, #982 prometheus, #985 codex): off by default renders no flag,
+// ConfigMap, or mount; a minimax check renders the checks.yaml ConfigMap the
+// manager reads through --external-capacity-checks-file carrying Secret
+// references only, the read-only mount, and the flag; a prometheus check
+// renders with a query and a sample-freshness bound and no model or
+// credential; a codex check renders with a Unix-socket app-server endpoint
+// and the account it pins, and without any credential reference; the chart
+// forwards fields
+// faithfully and requires only capacityID and provider, since per-provider
+// field requiredness is the manager's single source of truth (internal/extcap);
+// an explicit --external-capacity-checks-file arg disables the transport.
 func TestChartExternalCapacity(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -7716,6 +7719,53 @@ func TestChartExternalCapacity(t *testing.T) {
 	for _, absent := range []string{"modelName", "credentialSecretName", "credentialSecretKey"} {
 		if _, ok := promCheck[absent]; ok {
 			t.Fatalf("prometheus checks.yaml carries model/credential key %q:\n%s", absent, promConfig)
+		}
+	}
+
+	// A codex check (#985) carries a Unix-socket app-server endpoint and the
+	// account the reading must belong to, with no credential, model, query,
+	// or backend sample bound; the chart forwards it faithfully and the
+	// manager validates it.
+	codex := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "externalCapacity.enabled=true",
+		"--set", "externalCapacity.checks[0].capacityID=codex-plan",
+		"--set", "externalCapacity.checks[0].provider=codex",
+		"--set", "externalCapacity.checks[0].baseURL=unix:///run/codex/app-server.sock",
+		"--set", "externalCapacity.checks[0].accountId=acc_123",
+		"--set", "externalCapacity.checks[0].blockAtPercent=20",
+		"--set", "externalCapacity.checks[0].resumeAtPercent=40",
+	)
+	codexConfigMap := findDocument(t, codex, "kind: ConfigMap", "name: courier-external-capacity-checks")
+	var codexRendered struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := yaml.Unmarshal([]byte(codexConfigMap), &codexRendered); err != nil {
+		t.Fatalf("parse rendered external-capacity ConfigMap: %v", err)
+	}
+	codexConfig := codexRendered.Data["checks.yaml"]
+	var codexChecksFile struct {
+		Checks []map[string]any `json:"checks"`
+	}
+	if err := yaml.Unmarshal([]byte(codexConfig), &codexChecksFile); err != nil {
+		t.Fatalf("parse rendered codex checks.yaml: %v", err)
+	}
+	if len(codexChecksFile.Checks) != 1 {
+		t.Fatalf("checks.yaml carries %d codex checks, want 1:\n%s", len(codexChecksFile.Checks), codexConfig)
+	}
+	codexCheck := codexChecksFile.Checks[0]
+	for key, want := range map[string]string{
+		"capacityID": "codex-plan",
+		"provider":   "codex",
+		"baseURL":    "unix:///run/codex/app-server.sock",
+		"accountId":  "acc_123",
+	} {
+		if got := fmt.Sprintf("%v", codexCheck[key]); got != want {
+			t.Fatalf("checks.yaml %s = %q, want %q:\n%s", key, got, want, codexConfig)
+		}
+	}
+	for _, absent := range []string{"modelName", "query", "maxSampleAgeSeconds", "credentialSecretName", "credentialSecretKey"} {
+		if _, ok := codexCheck[absent]; ok {
+			t.Fatalf("codex checks.yaml carries key %q:\n%s", absent, codexConfig)
 		}
 	}
 
