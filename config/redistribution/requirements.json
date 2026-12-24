@@ -225,7 +225,7 @@
         },
         {
           "component": "helm",
-          "version": "v3.18.6",
+          "version": "v4.3.3",
           "obligation": "notice",
           "exception": {
             "reason": "The baked controller-gen and Helm license texts reach the images with issue #1071 (PR #1072). The Go dependency notices of both binaries are collected in issue #1074.",
@@ -427,7 +427,7 @@
         },
         {
           "component": "helm",
-          "version": "v3.18.6",
+          "version": "v4.3.3",
           "obligation": "notice",
           "exception": {
             "reason": "The baked controller-gen and Helm license texts reach the images with issue #1071 (PR #1072). The Go dependency notices of both binaries are collected in issue #1074.",

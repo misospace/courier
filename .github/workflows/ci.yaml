@@ -843,6 +843,8 @@ jobs:
           cache: true
 
       - uses: azure/setup-helm@v5.1.0
+        with:
+          version: v4.3.3
 
       - name: Configure chart repository
         run: helm repo add bjw-s-labs https://bjw-s-labs.github.io/helm-charts
