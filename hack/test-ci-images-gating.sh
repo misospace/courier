@@ -329,7 +329,8 @@ dockerignore_drops() {
         while (1) {
           if (probe ~ ere[i]) { print "drops"; exit }
           if (probe !~ /\//) break
-          sub(/\/[^/]*$/, "", probe)
+          # Dynamic regex: macOS awk ends /.../ constants at unescaped / inside brackets.
+          sub("/[^/]*$", "", probe)
         }
       }
       print "keeps"
