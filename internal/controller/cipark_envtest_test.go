@@ -59,6 +59,14 @@ func (w *ciparkWorld) set(observation PRObservation) {
 	w.observation = observation
 }
 
+// unreachableWorld is the forge read failing outright: every observation
+// errors, the shape a sustained forge outage takes against the verifier.
+type unreachableWorld struct{}
+
+func (unreachableWorld) Observe(context.Context, string, HeadRef) (PRObservation, error) {
+	return PRObservation{}, errors.New("forge unreachable")
+}
+
 // ciparkHarness drives one run through the park-and-resume loop against the
 // real API server.
 type ciparkHarness struct {
@@ -2678,7 +2686,9 @@ func TestEnvtestCIParkNoChangeGreenStillReleasesDeferral(t *testing.T) {
 
 // TestEnvtestCIParkNoChangeRetryBoundAppliesToRequeues pins the retry bound
 // across CI-park waits: flapping green and repairable failures cannot keep a
-// declared no-change run's source item deferred beyond its transient-read window.
+// declared no-change run's source item deferred beyond its transient-read
+// window. The park's abandon settles the source's side first: the close
+// carries the notice's own key, idempotent against any close already delivered.
 func TestEnvtestCIParkNoChangeRetryBoundAppliesToRequeues(t *testing.T) {
 	if envtestClient == nil {
 		t.Skip("KUBEBUILDER_ASSETS is not set")
@@ -2727,14 +2737,19 @@ func TestEnvtestCIParkNoChangeRetryBoundAppliesToRequeues(t *testing.T) {
 	if parked.Status.CIParkDeferral != nil {
 		t.Fatalf("status.ciparkDeferral = %#v after bounded park, want nil", parked.Status.CIParkDeferral)
 	}
+	if parked.Status.CIPark != nil {
+		t.Fatalf("status.cipark = %#v after bounded park, want the abandon to have cleared the record", parked.Status.CIPark)
+	}
 	if len(adapter.parks) != 1 {
 		t.Fatalf("park notices = %d, want exactly one accepted deferral", len(adapter.parks))
 	}
-	if len(adapter.releases) != 1 {
-		t.Fatalf("releases = %#v, want exactly one source cleanup close", adapter.releases)
+	if len(adapter.releases) != 2 {
+		t.Fatalf("releases = %#v, want the green settle's close and the expiration park's idempotent re-close", adapter.releases)
 	}
-	if adapter.releases[0].IdempotencyKey != adapter.parks[0].IdempotencyKey {
-		t.Fatalf("release key = %q, want the parking notice's own key %q", adapter.releases[0].IdempotencyKey, adapter.parks[0].IdempotencyKey)
+	for i, release := range adapter.releases {
+		if release.IdempotencyKey != adapter.parks[0].IdempotencyKey {
+			t.Fatalf("release %d key = %q, want the parking notice's own key %q", i, release.IdempotencyKey, adapter.parks[0].IdempotencyKey)
+		}
 	}
 	if len(adapter.admissionSource.reports) != 1 {
 		t.Fatalf("source reports = %#v, want exactly one blocked NeedsHuman report", adapter.admissionSource.reports)
@@ -2744,8 +2759,98 @@ func TestEnvtestCIParkNoChangeRetryBoundAppliesToRequeues(t *testing.T) {
 		t.Fatalf("source report = %#v, want blocked NeedsHuman", report)
 	}
 	h.reconcile()
-	if len(adapter.releases) != 1 || len(adapter.admissionSource.reports) != 1 {
-		t.Fatalf("cleanup after another reconcile = %d releases, %d reports; want one each", len(adapter.releases), len(adapter.admissionSource.reports))
+	if len(adapter.releases) != 2 || len(adapter.admissionSource.reports) != 1 {
+		t.Fatalf("cleanup after another reconcile = %d releases, %d reports; want no duplication", len(adapter.releases), len(adapter.admissionSource.reports))
+	}
+}
+
+// TestEnvtestCIParkExpiryParkReleasesLiveDeferral pins the stranding the
+// expiration parks must not leave behind: the anchored no-change window
+// expiring on a failed observation while the park loop's deferral is live at
+// the source abandons the park and releases the deferral before the run ends,
+// so the source is never left deferred against a terminal run.
+func TestEnvtestCIParkExpiryParkReleasesLiveDeferral(t *testing.T) {
+	if envtestClient == nil {
+		t.Skip("KUBEBUILDER_ASSETS is not set")
+	}
+	adapter := &ciparkSource{}
+	h := newCIParkHarnessMode(t, "cipark-expiry-park-releases-deferral", ciparkPolicy(2), adapter, courierv1alpha1.ModeFixPR)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	h.reconciler.Now = func() time.Time { return now }
+	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
+		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
+	})
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		return PRFeedbackEvidence{}, transientResolutionError{}
+	})
+	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
+	declared := h.run()
+	declared.Status.DeclaredNoChange = true
+	if err := envtestClient.Status().Update(context.Background(), declared); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two green observations settle the park and anchor the transient-read
+	// window; the green settle's fence-less close is delivered with it.
+	h.world.set(greenObservation("sha-1", "build"))
+	h.reconcile()
+	h.reconcile()
+	anchored := h.run()
+	if anchored.Status.NoChangeSettleRetrySince == nil {
+		t.Fatal("NoChangeSettleRetrySince = nil, want the transient read to anchor the retry window")
+	}
+	if len(adapter.releases) != 1 {
+		t.Fatalf("releases = %d, want the green settle's close delivered before the window anchors", len(adapter.releases))
+	}
+
+	// The failure settles on two observations and spends the repair attempt,
+	// which re-acquires the lane slot (Claimed), launches, and exits back to
+	// Verifying. The republished head then re-establishes the park, and the
+	// source takes the new deferral with its notice.
+	h.world.set(redObservation("sha-1", "build"))
+	h.reconcile()
+	h.reconcile()
+	h.reconcile()
+	h.reconcile()
+	h.publishHead("sha-2")
+	h.world.set(PRObservation{PR: "42", Head: "sha-2", Checks: []CheckObservation{{Name: "build", State: CheckStatePending}}})
+	h.reconcile()
+	reestablished := h.run()
+	if reestablished.Status.CIPark == nil || reestablished.Status.CIPark.Head != "sha-2" {
+		t.Fatalf("park after the republish = %#v, want the sha-2 park record", reestablished.Status.CIPark)
+	}
+	if len(adapter.parks) != 2 {
+		t.Fatalf("park notices = %d, want the re-established park's notice delivered too", len(adapter.parks))
+	}
+
+	// The forge goes unreachable past the anchored window: the expiration park
+	// must release the live deferral before the run ends.
+	now = anchored.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound)
+	h.reconciler.Observer = unreachableWorld{}
+	h.reconcile()
+	if got := h.phase(); got != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase after the expiration park on a failed wake = %q, want NeedsHuman", got)
+	}
+	parked := h.run()
+	if parked.Status.CIPark != nil {
+		t.Fatalf("status.cipark = %#v after the expiration park, want the abandon to have cleared the record", parked.Status.CIPark)
+	}
+	if parked.Status.CIParkDeferral != nil {
+		t.Fatalf("status.ciparkDeferral = %#v, want nil", parked.Status.CIParkDeferral)
+	}
+	if len(adapter.releases) != 2 {
+		t.Fatalf("releases = %#v, want the green settle's close and the expiration park's release of the live deferral", adapter.releases)
+	}
+	if adapter.releases[1].IdempotencyKey != adapter.parks[1].IdempotencyKey {
+		t.Fatalf("release key = %q, want the live deferral's own key %q", adapter.releases[1].IdempotencyKey, adapter.parks[1].IdempotencyKey)
+	}
+	if len(adapter.admissionSource.reports) != 1 {
+		t.Fatalf("source reports = %#v, want exactly one blocked NeedsHuman report", adapter.admissionSource.reports)
+	}
+	h.reconcile()
+	if len(adapter.releases) != 2 || len(adapter.parks) != 2 || len(adapter.admissionSource.reports) != 1 {
+		t.Fatalf("after another reconcile = %d releases, %d notices, %d reports; want no duplication",
+			len(adapter.releases), len(adapter.parks), len(adapter.admissionSource.reports))
 	}
 }
 

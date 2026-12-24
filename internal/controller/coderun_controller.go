@@ -2099,12 +2099,18 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 		if r.reviewerFollowUpBoundPassed(run) {
 			log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed but the forge was unreachable; parking for an operator decision",
 				"run", run.Name, "pr", run.Status.PR)
+			// Settle the park's source side before the run ends, as every loop
+			// bail-out does (#553): the failed observation grades an in-flight
+			// attempt failed-closed and releases any live deferral.
+			if _, err := r.abandonCIPark(ctx, run, observation); err != nil {
+				return ctrl.Result{}, err
+			}
 			return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, run.Status.PR, terminalLifecycleIntent{
 				error: fmt.Sprintf("no changes pushed; the reviewer follow-up's %s bound passed, but the forge was unreachable on this wake, so whether the reviewer answered could not be verified", r.reviewerFollowUpBound()),
 			}, nil)
 		}
 		if r.noChangeSettleRetryExpired(run) {
-			return r.parkNoChangeSettleRetryExpired(ctx, run, run.Status.PR)
+			return r.parkNoChangeSettleRetryExpired(ctx, run, run.Status.PR, observation)
 		}
 		return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 	}
@@ -2141,7 +2147,7 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 		// declared no-change run parks for an operator instead of requeueing
 		// and holding its source item past the bound (#1159).
 		if run.Status.Phase == courierv1alpha1.PhaseVerifying && r.noChangeSettleRetryExpired(run) {
-			return r.parkNoChangeSettleRetryExpired(ctx, run, observation.PR)
+			return r.parkNoChangeSettleRetryExpired(ctx, run, observation.PR, observation)
 		}
 		return result, nil
 	}
@@ -2213,7 +2219,7 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	// The anchored no-change retry window bounds every verification wait,
 	// not only the retry-read path.
 	if r.noChangeSettleRetryExpired(run) {
-		return r.parkNoChangeSettleRetryExpired(ctx, run, pr)
+		return r.parkNoChangeSettleRetryExpired(ctx, run, pr, observation)
 	}
 	return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 }
@@ -2303,9 +2309,17 @@ func (r *CoderRunReconciler) noChangeSettleRetryExpired(run *courierv1alpha1.Cod
 // window passed without a completed settlement: the waits that only requeue —
 // pending checks, failed observations — are bounded by the same window, so
 // the run cannot stay an active owner past its budget.
-func (r *CoderRunReconciler) parkNoChangeSettleRetryExpired(ctx context.Context, run *courierv1alpha1.CoderRun, pr string) (ctrl.Result, error) {
+//
+// The park's source-side liability is settled before the run ends, exactly as
+// the loop's other endings and bail-outs do: an established deferral is
+// released first, so the source is never left deferred against an opportunity
+// that is already over.
+func (r *CoderRunReconciler) parkNoChangeSettleRetryExpired(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, observation PRObservation) (ctrl.Result, error) {
 	log.FromContext(ctx).V(1).Info("no-change settlement retry window exhausted without a completed settlement; parking for an operator decision",
 		"run", run.Name, "pr", pr)
+	if _, err := r.abandonCIPark(ctx, run, observation); err != nil {
+		return ctrl.Result{}, err
+	}
 	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
 		error: fmt.Sprintf("no changes pushed; the bounded %s verification retry window expired before the settlement completed, so resolution is not verified", noChangeSettleRetryBound),
 	}, nil)
