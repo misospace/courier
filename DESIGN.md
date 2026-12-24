@@ -4942,6 +4942,15 @@ exhaustion history permits rediscovery with a fresh opaque source attempt ID;
 the successor name incorporates the settled predecessor UID, and the old run
 is retained for diagnostics. Source-issued ownership is reacquired before launch.
 
+A capacity-exhaustion run whose every pod — the only handle to its pod-scoped
+workspace — is gone, while the workspace-safety evidence does not prove partial
+work is safely held remotely, carries a durable, bounded workspace-loss record
+at `status.workspaceLoss` (#1175). It distinguishes a workspace that can no
+longer be reached from one merely retained dirty. The record claims only
+inaccessibility: never a clean tree, never a dead writer, never a settlement
+change, and no workspace content or secrets. The operator read model projects
+it with the last remote head the run verified.
+
 The legacy OpenCode runtime is pinned in the image by `Dockerfile`'s
 `OPENCODE_VERSION` (currently 1.18.31). Its `run --format json` event stream
 is the only accepted exhaustion seam: `error.name=APIError` carries provider
@@ -5056,6 +5065,21 @@ Manual recovery for ambiguous or unsupported handoffs is item-specific:
   rediscovery. Capable connectors can use the implemented core settlement and
   fresh-attempt discovery path; unsupported connectors still require manual
   recovery and must not emulate atomic fencing with ordinary release calls.
+- When the workspace-loss record proves the workspace unreachable, restart only
+  from a revalidated remote head, only with explicit operator acceptance of the
+  lost unpushed edits recorded in the recovery note, and only through the
+  source's fenced item recovery (docs/capacity-exhaustion-recovery.md).
+  Settlement does not fence this manual restart: unsafe evidence stops
+  settlement before any source call, and explicit retry refuses
+  BlockedExternal, so the settlement idempotency key and the settlement
+  generation fences never run on this path. The operator first verifies the
+  source item's current attempt is the recorded one — a missing pod object
+  never proves a dead writer — and the restart confirmation must bind to that
+  attempt through the source's operator recovery: writer-liveness refusal, a
+  confirmation token pinned to the records the operator read, and a fresh
+  generation that leaves the old one fenced. When the source cannot fence the
+  release to the recorded attempt, the operator escalates instead of
+  restarting.
 
 ## Sources
 
