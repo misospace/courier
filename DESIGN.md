@@ -251,17 +251,18 @@ manipulating the git index. Scratch is disposable, not a checkpoint.
 ### The fix-pr follow-up summary
 
 A fix-pr round on an existing pull request posts one follow-up summary
-comment on that pull request. It posts the summary before it creates the fix
-commit and pushes. The summary names the head the round started from and the
-review findings it addresses, describes the changes it prepared, and reports
-the local validation it completed. It claims nothing about a commit that does
-not exist yet, about the publication, about CI, or about a review result.
+comment on that pull request. The round integrates its briefs into its own
+local tree, posts the summary, and then pushes once. The summary names the
+head the round started from and the review findings it addresses, describes
+the changes it prepared, and reports the local validation it completed. It
+claims nothing about a commit that does not exist yet, about the publication,
+about CI, or about a review result.
 
-The order is the contract: local validation, then the summary, then the
-commit, then the push. A summary that arrives after the push describes the
-preceding round, so a reader can mistake it for an answer to the findings
-that the new head raised. A round whose commits already exist posts the
-summary before the push and never rewrites history to reorder them.
+The order is the contract: the round's work is integrated and locally
+validated, then the summary, then the push. A summary that arrives after the
+push describes the preceding round, so a reader can mistake it for an answer
+to the findings that the new head raised. A round never rewrites history to
+reorder them.
 
 One summary describes the whole round. A publication that carries several
 commits therefore carries one summary. A round that prepares no change posts
@@ -281,14 +282,14 @@ reviewer's comment.
 The marker also settles the ambiguous post. Before it posts, the coordinator
 reads the pull request's comments and looks for a comment whose first line is
 the marker; such a comment means the summary already landed, so the round
-posts nothing and continues with the commit and the push. A post whose
-response is lost is the same case: the coordinator reads the comments again
-before it retries, and posts again only when no comment carries the marker. A
-listing it could not read completely is not proof that the summary is missing,
-so a round never posts on that reading alone. A marker match counts only when
-the comment's author is the run's own publishing identity; a match with
-unverified provenance is inconclusive and withholds rather than claiming a
-receipt. The forge provider resolves that identity for the repository the
+posts nothing and continues with the rest of its work and the push. A post
+whose response is lost is the same case: the coordinator reads the comments
+again before it retries, and posts again only when no comment carries the
+marker. A listing it could not read completely is not proof that the summary is
+missing, so a round never posts on that reading alone. A marker match counts
+only when the comment's author is the run's own publishing identity; a match
+with unverified provenance is inconclusive and withholds rather than claiming
+a receipt. The forge provider resolves that identity for the repository the
 summary targets: a static credential reads the account it authenticates as,
 and an installation credential reads the repository's app installation, whose
 bot login is the identity its comments carry.
@@ -305,36 +306,39 @@ capability, and only that capability writes the comment.
 
 The native control pod's model-facing forge surface is read-only, so the
 native path does not ask the model to post. Instead, trusted control posts
-the summary itself through the publisher's comment seam before the
-integration commit is created and before the publication: the broker's
-policy engine confirms the pinned pull request identity and exact live
-head before the forge write and re-verifies after it. The model-facing
-forge surface stays read-only; the summary travels the trusted control
-route, never a model-callable write. A publisher without the comment seam
-posts no summary — the seam is additive. The delegation path posts the
-summary before each integrated brief's integration commit, so the summary
-never describes a commit that does not exist yet and a summary that cannot
-post fails the brief with no integration commit behind it; the per-brief
-cadence stays, because the integration tree is local to the control pod
-and an unpublished brief is lost when the pod dies, and finish remains the
-backstop whose marker reconciliation makes an already-posted summary a
-no-op. The operator soft-stop ending publishes a derived changes outcome
+the summary itself through the publisher's comment seam, before the
+publication: the broker's policy engine confirms the pinned pull request
+identity and exact live head before the forge write and re-verifies after
+it. The model-facing forge surface stays read-only; the summary travels the
+trusted control route, never a model-callable write. A publisher without the
+comment seam posts no summary — the seam is additive. A fix-pr round
+integrates its briefs into the control pod's local integration tree, posts
+one summary that describes the whole round, and publishes once, after that
+summary: the round's single summary must describe the whole round, and it
+must reach the pull request before the round's first push. The price is that
+the round's integrated work stays in that local tree until the publication,
+so a control pod that dies before it — or a round that ends without
+publishing — loses the round's integrated work, because the integration tree
+never leaves the pod. Every other mode keeps its per-brief publish, and a
+brief that publishes per brief preserves its live partial work when the pod
+dies. The operator soft-stop ending publishes a derived changes outcome
 directly, without a summary post: in a run governed by this contract the
-remote tip beyond the anchor implies an earlier summary-bearing publish,
-and a resumed incarnation re-confirms the publication idempotently. The
-native path also suppresses the summary when a declared changes
-outcome has no integrated work behind it, so a no-change attempt posts
-none; and its marker reconciliation reads the comment listing through a
-trusted route that only ever carries the authenticated publisher's own
-comments, so a marker match with unverified provenance never suppresses the
-post.
+remote tip beyond the anchor implies an earlier summary-bearing publish, and
+a resumed incarnation re-confirms the publication idempotently. The native
+path also suppresses the summary when a declared changes outcome has no
+integrated work behind it, so a no-change attempt posts none; and its marker
+reconciliation reads the comment listing through a trusted route that only
+ever carries the authenticated publisher's own comments, so a marker match
+with unverified provenance never suppresses the post.
 
 The native body is composed by trusted control from the round's own
-evidence: the briefs the round dispatched name the findings it addresses,
-their results describe the changes it prepared, and the recorded checks
-together with the artifact validation report the local validation it
-completed. Model-authored text reaches the body only as bounded entries
-with control characters stripped, and never on the marker line.
+evidence: the briefs the round dispatched, in registration order, name the
+findings it addresses, their results describe the changes it prepared, and
+the recorded checks — which ran against the integration snapshot that
+carries the round's integrated work — together with the artifact validation
+report the local validation it completed. Model-authored text reaches the
+body only as bounded entries with control characters stripped, and never on
+the marker line.
 
 ### Terminal states
 
@@ -1634,9 +1638,10 @@ non-goal.
 deletes the pod. On acceptance, the latch blocks new brief dispatches only;
 shell, brief cancellation, and forge tools stay available so the model can run
 final local validation, commit, and declare `changes`. Every in-flight brief
-reaches terminal, integrates, and publishes, preserving live partial work in
-each per-brief commit. After the last in-flight brief integrates, the model turn
-loop ends, then a dedicated soft-stop finish path reconciles status debt, flushes
+reaches terminal and integrates, and a mode that publishes per brief publishes
+each one too, preserving live partial work in each per-brief commit. After the
+last in-flight brief integrates, the model turn loop ends, then a dedicated
+soft-stop finish path reconciles status debt, flushes
 active operations, and derives the outcome from the world rather than trusting a
 model declaration: `changes` iff the run's work ref holds a tip beyond the
 admission anchor, then republish through the broker (whose re-confirm is

@@ -49,9 +49,10 @@ type Decision struct {
 
 // BriefResult is the outcome of one brief. The summary is untrusted
 // worker/agent output — a claim, never validation input. Commit is the
-// trusted local integration commit recorded after the artifact passed §5
-// validation and the broker confirmed publication; it is empty when the
-// brief integrated no changes. A result can never publish anything.
+// trusted local integration commit the brief produced; it is empty when the
+// brief integrated no changes. A durable record names it as a pushed commit
+// only once the broker confirmed the publication. A result can never publish
+// anything.
 type BriefResult struct {
 	BriefID string `json:"briefID"`
 	Summary string `json:"summary"`

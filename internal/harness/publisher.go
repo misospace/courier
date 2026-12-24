@@ -44,9 +44,9 @@ type SnapshotProvider func(context.Context) (Snapshot, error)
 // artifacts and cannot publish (HARNESS.md §5).
 type Publisher interface {
 	// Integrate validates one completed brief's untrusted bundle against the
-	// dispatched snapshot tip and commits one local integration commit. The
-	// request's pre-commit step runs before that commit, so a step that
-	// reports on the round never reports on a commit that does not exist.
+	// dispatched snapshot tip and commits one local integration commit. It
+	// publishes nothing: publication is the round's own act, reached
+	// through Publish.
 	Integrate(ctx context.Context, req IntegrationRequest) (Integration, error)
 	// Publish fast-forwards the pinned work ref to the integration head
 	// through the broker and returns the broker-confirmed publication.

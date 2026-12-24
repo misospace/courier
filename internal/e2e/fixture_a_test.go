@@ -217,13 +217,7 @@ var _ harness.PullRequestOpener = (*fixturePublisher)(nil)
 
 // Integrate is unreachable in this fixture: the coordinator integrates only
 // a delegated brief's artifact, and the fixture's model delegates nothing.
-// The pre-commit step still runs first, the way the real engine runs it.
-func (p *fixturePublisher) Integrate(ctx context.Context, req harness.IntegrationRequest) (harness.Integration, error) {
-	if req.BeforeCommit != nil {
-		if err := req.BeforeCommit(ctx); err != nil {
-			return harness.Integration{}, err
-		}
-	}
+func (p *fixturePublisher) Integrate(context.Context, harness.IntegrationRequest) (harness.Integration, error) {
 	return harness.Integration{}, errors.New("e2e: no brief was delegated, so there is nothing to integrate")
 }
 

@@ -716,15 +716,9 @@ type pullRequestCall struct {
 	draft bool
 }
 
-// Integrate runs the request's pre-commit step before it reports the
-// integration commit, the way the real engine does: the step sees the
-// validated work and no commit yet.
-func (p *mockPublisher) Integrate(ctx context.Context, req IntegrationRequest) (Integration, error) {
-	if req.BeforeCommit != nil {
-		if err := req.BeforeCommit(ctx); err != nil {
-			return Integration{}, err
-		}
-	}
+// Integrate records the request and reports one integration commit. It
+// publishes nothing: publication is the round's own act.
+func (p *mockPublisher) Integrate(_ context.Context, req IntegrationRequest) (Integration, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.integrateErr != nil {

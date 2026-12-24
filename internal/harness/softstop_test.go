@@ -211,14 +211,9 @@ type stubPublisher struct {
 	err       error
 }
 
-// Integrate runs the request's pre-commit step before it reports anything,
-// the way the real engine does.
-func (p *stubPublisher) Integrate(ctx context.Context, req IntegrationRequest) (Integration, error) {
-	if req.BeforeCommit != nil {
-		if err := req.BeforeCommit(ctx); err != nil {
-			return Integration{}, err
-		}
-	}
+// Integrate counts the request and refuses it: the soft-stop tests delegate
+// nothing that could be integrated.
+func (p *stubPublisher) Integrate(_ context.Context, _ IntegrationRequest) (Integration, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.integrate++

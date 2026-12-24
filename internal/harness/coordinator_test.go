@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -20,12 +21,11 @@ var pullRequestDeclaration = &declaredPullRequest{
 	body:  "Closes #7. Ships the fix.",
 }
 
-// TestFixPRRoundPostsTheSummaryBeforeTheIntegrationCommit drives a fix-pr
-// round with two briefs through the real delegation path: the round's
-// summary reaches the publisher before the first integration commit is
-// created, and the second brief's summary reconciles against the round
-// marker, so the round posts exactly one comment.
-func TestFixPRRoundPostsTheSummaryBeforeTheIntegrationCommit(t *testing.T) {
+// fixPRRoundGateway scripts a fix-pr round with two briefs: each brief is
+// delegated, works on the worker, and returns its own result text, so the
+// round's summary can be checked against both briefs.
+func fixPRRoundGateway(t *testing.T) *Gateway {
+	t.Helper()
 	delegate := func(id, objective string) gatewayResponse {
 		return gatewayResponse{body: sse(
 			contentChunk("delegating"),
@@ -38,17 +38,28 @@ func TestFixPRRoundPostsTheSummaryBeforeTheIntegrationCommit(t *testing.T) {
 		toolCallChunk(0, "call-shell", toolShell, `{"command":"echo work"}`),
 		finishChunk("tool_calls"),
 	)}
-	done := gatewayResponse{body: sse(contentChunk("work done"), finishChunk("stop"))}
+	done := func(text string) gatewayResponse {
+		return gatewayResponse{body: sse(contentChunk(text), finishChunk("stop"))}
+	}
 	gateway, _, cleanup := gatewayFor(
 		delegate("b1", "Repair the parser"),
 		work,
-		done,
+		done("repaired the parser"),
 		delegate("b2", "Harden the parser"),
 		work,
-		done,
+		done("hardened the parser"),
 		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes"}`), finishChunk("stop"))},
 	)
-	defer cleanup()
+	t.Cleanup(cleanup)
+	return gateway
+}
+
+// TestFixPRRoundPostsOneSummaryAndPublishesOnce drives a fix-pr round with
+// two briefs through the real delegation path: the briefs integrate into the
+// local tree without publishing, the round posts one summary that names both
+// of them, and the round publishes once, after that summary.
+func TestFixPRRoundPostsOneSummaryAndPublishesOnce(t *testing.T) {
+	gateway := fixPRRoundGateway(t)
 	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
 	defer cleanupWorker()
 	worker.completeAll = true
@@ -73,25 +84,87 @@ func TestFixPRRoundPostsTheSummaryBeforeTheIntegrationCommit(t *testing.T) {
 	if result.Outcome != executor.OutcomeChanges || result.Err != nil {
 		t.Fatalf("result = %+v, want a declared changes ending", result)
 	}
-	if len(publisher.order) < 2 || publisher.order[0] != "comment" || publisher.order[1] != "commit" {
-		t.Fatalf("seam order = %q, want the summary before the first integration commit", publisher.order)
+	if publisher.integrations != 2 {
+		t.Fatalf("integrations = %d, want one per brief", publisher.integrations)
 	}
-	if publisher.commentPosts < 2 {
-		t.Fatalf("comment posts = %d, want a summary post per integrated brief", publisher.commentPosts)
+	if publisher.publishes != 1 {
+		t.Fatalf("publishes = %d, want the round published once", publisher.publishes)
 	}
-	if publisher.comments != 1 {
-		t.Fatalf("landed comments = %d, want exactly one summary for the round", publisher.comments)
+	if publisher.commentPosts != 1 || publisher.comments != 1 {
+		t.Fatalf("comment posts = %d landed comments = %d, want exactly one summary for the round", publisher.commentPosts, publisher.comments)
+	}
+	if !reflect.DeepEqual(publisher.order, []string{"integrate", "integrate", "comment", "publish"}) {
+		t.Fatalf("seam order = %q, want the summary before the round's single publish", publisher.order)
 	}
 	marker := fixPRSummaryMarker(inv.RunName, inv.HeadSHA)
 	if !strings.HasPrefix(publisher.commentedBody, marker) {
 		t.Fatalf("commented body = %q, want the round's marker as its first line", publisher.commentedBody)
 	}
-	// The landed summary is the first brief's: the second brief's post
-	// reconciles against the round marker and adds no comment.
-	for _, want := range []string{"Repair the parser", "abc123def456"} {
+	// The summary describes the whole round: both briefs' objectives and
+	// both briefs' results.
+	for _, want := range []string{"Repair the parser", "Harden the parser", "repaired the parser", "hardened the parser", "abc123def456"} {
 		if !strings.Contains(publisher.commentedBody, want) {
 			t.Fatalf("commented body = %q, want it to name %q", publisher.commentedBody, want)
 		}
+	}
+}
+
+// TestFixPRRoundRecordsThePublishedHeadOnlyAfterTheRoundPublishes pins the
+// durable record of a fix-pr round: while the round's briefs complete nothing
+// is pushed, so their checkpoint names no pushed commit, and the confirmed
+// publication is recorded once, when the round publishes.
+func TestFixPRRoundRecordsThePublishedHeadOnlyAfterTheRoundPublishes(t *testing.T) {
+	gateway := fixPRRoundGateway(t)
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	worker.packArtifact = []byte("bundle-bytes")
+	publisher := &summaryGatePublisher{hasWork: true}
+	transport := &recordingStatusTransport{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Publisher: publisher,
+		Snapshot:  snapshotProvider("snap-tip"),
+		Status:    NewStatusReporter(transport, testControlUID, testWorkerUID, 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	if result := coordinator.Run(context.Background(), inv); result.Err != nil {
+		t.Fatalf("result = %+v, want a declared changes ending", result)
+	}
+	var checkpoints []StatusPatch
+	for _, patch := range transport.sent() {
+		if patch.Checkpoint != nil {
+			checkpoints = append(checkpoints, patch)
+		}
+	}
+	if len(checkpoints) != 3 {
+		t.Fatalf("checkpoint patches = %d, want one per brief and one for the round's publication", len(checkpoints))
+	}
+	for _, patch := range checkpoints[:2] {
+		if patch.LastCommit != "" {
+			t.Fatalf("last commit = %q, want none: a fix-pr round has published nothing yet", patch.LastCommit)
+		}
+		for _, brief := range patch.Checkpoint.CompletedBriefs {
+			if brief.Commit != "" {
+				t.Fatalf("brief %s commit = %q, want none: nothing is pushed while the round works", brief.ID, brief.Commit)
+			}
+		}
+	}
+	final := checkpoints[2]
+	if final.LastCommit != "remote-1" {
+		t.Fatalf("last commit = %q, want the confirmed publication OID", final.LastCommit)
+	}
+	if len(final.Checkpoint.CompletedBriefs) != 2 {
+		t.Fatalf("completed briefs = %d, want the round's two briefs", len(final.Checkpoint.CompletedBriefs))
 	}
 }
 

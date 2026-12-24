@@ -41,12 +41,6 @@ type IntegrationRequest struct {
 	// Summary is the untrusted delegate result summary. It is bounded data
 	// for the commit message only and is never validation input.
 	Summary string
-	// BeforeCommit is the optional pre-commit step. It runs after the
-	// artifact is validated and proven to change the tree, and before the
-	// integration commit is created, so a step that reports on the round
-	// never reports on a commit that does not exist yet. A step that fails
-	// leaves no integration commit behind and the tree back at HEAD.
-	BeforeCommit func(context.Context) error
 }
 
 // Integration is the outcome of one integration. Commit is empty when the
@@ -329,11 +323,6 @@ func (t *Integrator) MergeBase(ctx context.Context, baseTip string) error {
 // control dispatched, applies the operator-resolved path policy, materializes
 // the validated tree, and commits exactly one integration commit. An empty
 // diff integrates nothing and is not an error.
-//
-// The order is validate → prove the work changes the tree → BeforeCommit →
-// commit: the pre-commit step runs only against work that will be committed,
-// and a step that fails leaves no integration commit — the tree is restored
-// to its committed state and the step's error is returned.
 func (t *Integrator) Integrate(ctx context.Context, req IntegrationRequest) (Integration, error) {
 	if !couriergit.ValidOID(req.DispatchedTip) {
 		return Integration{}, errors.New("harness: dispatched snapshot tip is not an object ID")
@@ -376,11 +365,6 @@ func (t *Integrator) Integrate(ctx context.Context, req IntegrationRequest) (Int
 	if quiet {
 		return Integration{Changed: false}, nil
 	}
-	if req.BeforeCommit != nil {
-		if err := req.BeforeCommit(ctx); err != nil {
-			return Integration{}, t.abandonIntegration(ctx, err)
-		}
-	}
 	message, err := integrationMessage(req)
 	if err != nil {
 		return Integration{}, err
@@ -390,17 +374,6 @@ func (t *Integrator) Integrate(ctx context.Context, req IntegrationRequest) (Int
 		return Integration{}, fmt.Errorf("harness: integration commit failed: %w", err)
 	}
 	return Integration{Commit: commit, Changed: true}, nil
-}
-
-// abandonIntegration restores the integration tree to its committed state
-// after a pre-commit step failed: the worktree holds the validated but
-// uncommitted artifact, and the failed step must leave none of it behind. A
-// restore that fails is reported alongside the step's own failure.
-func (t *Integrator) abandonIntegration(ctx context.Context, err error) error {
-	if restoreErr := couriergit.ReadTreeInto(ctx, t.Dir, "HEAD"); restoreErr != nil {
-		return fmt.Errorf("harness: pre-commit step failed: %w; the integration tree could not be restored: %v", err, restoreErr)
-	}
-	return fmt.Errorf("harness: pre-commit step failed: %w", err)
 }
 
 // integrationMessage composes the one-commit-per-brief message from trusted
