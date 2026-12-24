@@ -275,13 +275,25 @@ func TestParseOutcomePullRequestDeclaration(t *testing.T) {
 			t.Fatalf("mode %s: an over-bound prTitle parsed", mode)
 		}
 	}
-	for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeFixPR, courierv1alpha1.ModeRebase} {
+	for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeRebase, courierv1alpha1.Mode("")} {
 		if _, _, pr, _, _, err := parseOutcome(`{"outcome":"changes"}`, mode); err != nil || pr != nil {
 			t.Fatalf("mode %s: a bare changes declaration must parse with no pull-request data: pr = %#v, err = %v", mode, pr, err)
 		}
 		if _, _, _, _, _, err := parseOutcome(valid, mode); err == nil {
 			t.Fatalf("mode %s: a pr-carrying changes declaration parsed although this run never opens a pull request", mode)
 		}
+	}
+	// A fix-pr changes declaration must carry the round's summary: the posted
+	// summary names the findings, the changes, and the validation, so a bare
+	// declaration is refused rather than rendered generically.
+	if _, _, _, _, _, err := parseOutcome(`{"outcome":"changes"}`, courierv1alpha1.ModeFixPR); err == nil {
+		t.Fatal("a bare changes declaration parsed for fix-pr although its round summary is required")
+	}
+	if _, _, _, _, summary, err := parseOutcome(`{"outcome":"changes","summary":"did the work"}`, courierv1alpha1.ModeFixPR); err != nil || summary == "" {
+		t.Fatalf("the summary-carrying changes declaration must parse for fix-pr: summary = %q, err = %v", summary, err)
+	}
+	if _, _, _, _, _, err := parseOutcome(valid, courierv1alpha1.ModeFixPR); err == nil {
+		t.Fatal("a pr-carrying changes declaration parsed for fix-pr although this run never opens a pull request")
 	}
 	if _, _, _, _, _, err := parseOutcome(`{"outcome":"no_change_needed","evidence":"done","prTitle":"Resolve issue #7","prBody":"Closes #7. Ships the fix."}`, courierv1alpha1.ModeResolveIssue); err == nil {
 		t.Fatal("pull-request fields on a non-changes outcome parsed")
@@ -298,9 +310,9 @@ func TestParseOutcomePullRequestDeclaration(t *testing.T) {
 // mode's text teaches must parse for that mode, and the text for a run that
 // never opens a pull request never documents the pull-request fields as
 // declarable — the grammar the model reads is exactly the grammar
-// parseOutcome accepts for its run. A fix-pr run's text also teaches the
-// round's summary field, and the summary shape it documents parses there and
-// nowhere else.
+// parseOutcome accepts for its run. A fix-pr run's text teaches the round's
+// summary field as required, never the bare changes shape, and the summary
+// shape it documents parses there and nowhere else.
 func TestHarnessFramingCarriesTheModeGrammar(t *testing.T) {
 	const prShape = `{"outcome":"changes","prTitle":"...","prBody":"..."}`
 	const bareShape = `{"outcome":"changes"}`
@@ -320,7 +332,7 @@ func TestHarnessFramingCarriesTheModeGrammar(t *testing.T) {
 				t.Fatalf("mode %s: the mode text claims a bare changes declaration is refused, but the parser accepted it", mode)
 			}
 		}
-		for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeFixPR, courierv1alpha1.ModeRebase, courierv1alpha1.Mode("")} {
+		for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeRebase, courierv1alpha1.Mode("")} {
 			doc := text(mode)
 			if !strings.Contains(doc, bareShape) {
 				t.Fatalf("mode %s: the mode text never teaches the bare changes shape", mode)
@@ -332,11 +344,19 @@ func TestHarnessFramingCarriesTheModeGrammar(t *testing.T) {
 				t.Fatalf("mode %s: the changes shape the text teaches must parse: pr = %#v, err = %v", mode, pr, err)
 			}
 		}
-		// The fix-pr grammar teaches the round's summary field: the shape it
-		// documents parses for a fix-pr run and for no other mode.
+		// The fix-pr grammar teaches the round's summary field as required:
+		// the shape it documents parses for a fix-pr run and for no other
+		// mode, the bare shape never appears in its text, and the parser
+		// refuses the bare shape there just as the text says.
 		doc := text(courierv1alpha1.ModeFixPR)
 		if !strings.Contains(doc, summaryShape) {
 			t.Fatalf("the fix-pr text never teaches the round summary shape:\n%s", doc)
+		}
+		if strings.Contains(doc, bareShape) {
+			t.Fatalf("the fix-pr text teaches the bare changes shape although its round summary is required:\n%s", doc)
+		}
+		if _, _, _, _, _, err := parseOutcome(bareShape, courierv1alpha1.ModeFixPR); err == nil {
+			t.Fatal("the fix-pr text claims a changes declaration without a summary is refused, but the parser accepted it")
 		}
 		if _, _, _, _, summary, err := parseOutcome(summaryShape, courierv1alpha1.ModeFixPR); err != nil || summary == "" {
 			t.Fatalf("the summary shape the fix-pr text teaches must parse: summary = %q, err = %v", summary, err)

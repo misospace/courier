@@ -573,8 +573,9 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 		// Every flat outcome shape the text carries must parse through the
 		// production parser in the mode it documents (the "..." placeholders
 		// are non-empty strings, exactly as the parser sees them): a bare
-		// changes shape is a fix-pr/rebase ending, and the prTitle/prBody
-		// shape is the resolve-issue/contribute ending (#844).
+		// changes shape is a rebase ending, the prTitle/prBody shape is the
+		// resolve-issue/contribute ending (#844), and a fix-pr changes
+		// declaration carries the round's summary.
 		for _, shape := range regexp.MustCompile(`\{"outcome":[^{}]*\}`).FindAllString(text.String(), -1) {
 			_, _, _, _, _, openErr := parseOutcome(shape, courierv1alpha1.ModeResolveIssue)
 			_, _, _, _, _, actErr := parseOutcome(shape, courierv1alpha1.ModeFixPR)
@@ -584,8 +585,8 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 		}
 		// The pr fields the text teaches must be required exactly where the
 		// text claims they are: the bare changes shape must parse only for a
-		// mode that never opens a pull request, and the pr-carrying shape
-		// only for a mode that does (#844).
+		// mode that never opens a pull request and never requires a round
+		// summary, and the pr-carrying shape only for a mode that does (#844).
 		if _, _, _, _, _, err := parseOutcome(`{"outcome":"changes"}`, courierv1alpha1.ModeResolveIssue); err == nil {
 			t.Error("a bare changes declaration parses for resolve-issue although the text requires prTitle and prBody there")
 		}
@@ -594,6 +595,9 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 		}
 		if _, _, _, _, _, err := parseOutcome(`{"outcome":"changes","prTitle":"...","prBody":"..."}`, courierv1alpha1.ModeFixPR); err == nil {
 			t.Error("a pr-carrying changes declaration parses for fix-pr although that run never opens a pull request")
+		}
+		if _, _, _, _, _, err := parseOutcome(`{"outcome":"changes"}`, courierv1alpha1.ModeFixPR); err == nil {
+			t.Error("a bare changes declaration parses for fix-pr although the fix-pr text requires a round summary there")
 		}
 		// The fix-pr grammar documents the round's summary field. Its text
 		// does not enter the role's surface scan (a run pins exactly one

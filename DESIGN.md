@@ -317,9 +317,13 @@ the comment seam posts no summary — the seam is additive.
 The native round's summary carries the content the model declares in its
 changes declaration: the review findings the round addressed, the changes it
 prepared, and the local validation it completed, in the model's own bounded
-words. The declaration's summary is refused outside a fix-pr run and on any
-outcome but `changes`, and a declared text that carries Courier's own notice
-marker is never used, so a model-authored marker never sits inside Courier's
+words. The summary is required on a fix-pr changes declaration — the posted
+summary must name the findings, the changes, and the validation, so a
+declaration without a usable summary is refused and the run gets its
+clarification turn rather than a generic fallback — and it is refused outside
+a fix-pr run and on any outcome but `changes`. A declared text that carries
+Courier's own notice marker is refused with the declaration, and the renderer
+never uses one either, so a model-authored marker never sits inside Courier's
 notice.
 
 The round posts one summary, and the declared summary wins: nothing posts a

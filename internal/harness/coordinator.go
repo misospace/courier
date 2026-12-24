@@ -434,7 +434,7 @@ func (c *Coordinator) Budget(role string) (ContextBudget, bool) {
 // text's outcome file is a legacy-mode artifact and does not exist here).
 // The changes clause is mode-aware (#845 review): an opening-mode run is
 // told its changes declaration must carry prTitle and prBody, a fix-pr run
-// that it declares no pull-request fields and may carry the round's
+// that it declares no pull-request fields and must carry the round's
 // summary, and every other run that it declares no pull-request fields at
 // all, so the grammar each run's framing teaches is exactly the grammar
 // parseOutcome accepts for that run's mode — a mode-blind text offering the
@@ -482,11 +482,11 @@ const harnessFramingOutcomeDeclaration = `The outcome file named in the goal doe
 // fix-pr run reads the fix-pr clause, and every other run reads the
 // non-opening clause, so the text a run reads and the parser that judges its
 // declaration cannot drift.
-const harnessFramingChangesOpening = `{"outcome":"changes","prTitle":"...","prBody":"..."} carrying the title and body you want the run's pull request to have — this run's finish opens its pull request through the broker, so a bare {"outcome":"changes"} is refused; the broker validates the declared body against the run's pinned linkage and criterion-evidence contracts before it writes anything, so a wrong issue number or a deficient body is refused, never published; `
+const harnessFramingChangesOpening = `{"outcome":"changes","prTitle":"...","prBody":"..."} carrying the title and body you want the run's pull request to have — this run's finish opens its pull request through the broker, so a changes declaration without prTitle and prBody is refused; the broker validates the declared body against the run's pinned linkage and criterion-evidence contracts before it writes anything, so a wrong issue number or a deficient body is refused, never published; `
 
 const harnessFramingChangesNonOpening = `{"outcome":"changes"} once work is locally validated, committed, and pushed to the run branch — this run acts on a pull request that already exists and never opens one, so declare no prTitle or prBody; `
 
-const harnessFramingChangesFixPR = `{"outcome":"changes"} once the work is locally integrated and validated — this round publishes once, after your declaration, so trusted control publishes the integrated work when your declaration reaches it; this run acts on a pull request that already exists and never opens one, so declare no prTitle or prBody; a changes declaration may carry an optional "summary" field — {"outcome":"changes","summary":"..."} — that names the review findings the round addressed, describes the changes it prepared, and reports the local validation it completed, and that claims nothing about the publication, about CI, or about a review result; a changes declaration without a summary stays valid; `
+const harnessFramingChangesFixPR = `{"outcome":"changes","summary":"..."} once the work is locally integrated and validated — this round publishes once, after your declaration, so trusted control publishes the integrated work when your declaration reaches it; this run acts on a pull request that already exists and never opens one, so declare no prTitle or prBody; the "summary" field is required — it names the review findings the round addressed, describes the changes it prepared, and reports the local validation it completed, and claims nothing about the publication, about CI, or about a review result; a changes declaration without a summary is refused; `
 
 const harnessFramingOutcomesTail = `{"outcome":"no_change_needed","evidence":"..."} when the work is already done; {"outcome":"needs_decision","question":"..."} for a decision only a human can make; {"outcome":"blocked_external","missing":"..."} when something outside this run is missing.`
 
@@ -527,11 +527,11 @@ func outcomeClarification(mode courierv1alpha1.Mode, escalation *courierv1alpha1
 
 const outcomeClarificationPreamble = `Your final message was not a valid outcome declaration. Reply with exactly one JSON object: `
 
-const outcomeClarificationChangesOpening = `{"outcome":"changes","prTitle":"...","prBody":"..."} — this run opens its pull request through the broker, so a bare {"outcome":"changes"} is refused —, `
+const outcomeClarificationChangesOpening = `{"outcome":"changes","prTitle":"...","prBody":"..."} — this run opens its pull request through the broker, so a changes declaration without prTitle and prBody is refused —, `
 
 const outcomeClarificationChangesNonOpening = `{"outcome":"changes"} — with no prTitle or prBody, because this run acts on an existing pull request and never opens one —, `
 
-const outcomeClarificationChangesFixPR = `{"outcome":"changes"} — with no prTitle or prBody, because this run acts on an existing pull request and never opens one, and once the work is locally integrated and validated, because trusted control publishes it after your declaration — and it may carry an optional "summary" field — {"outcome":"changes","summary":"..."} — that names the review findings the round addressed, describes the changes it prepared, and reports the local validation it completed, and that claims nothing about the publication, about CI, or about a review result, while a changes declaration without a summary stays valid —, `
+const outcomeClarificationChangesFixPR = `{"outcome":"changes","summary":"..."} — with no prTitle or prBody, because this run acts on an existing pull request and never opens one, and once the work is locally integrated and validated, because trusted control publishes it after your declaration — the "summary" field is required and names the review findings the round addressed, describes the changes it prepared, and reports the local validation it completed, claiming nothing about the publication, about CI, or about a review result; a changes declaration without a summary is refused —, `
 
 const outcomeClarificationOutcomesTail = `{"outcome":"no_change_needed","evidence":"..."} (optionally with "close":{"criteria":[{"criterion":"...","path":"<repo file>","excerpt":"<24-300 char excerpt verbatim from that file at the default-branch HEAD"}]} when the ask is already satisfied by existing work), {"outcome":"needs_decision","question":"..."}, or {"outcome":"blocked_external","missing":"..."}.`
 
@@ -1179,9 +1179,9 @@ func shortCommitHead(head string) string {
 // it never rides Courier's own notice marker, so a model cannot place a
 // marker inside Courier's notice. The body claims nothing about a commit
 // that does not exist yet, about the publication, about CI, or about a
-// review result, so the same body is accurate both when the delegation path
-// posts it before the run declares its outcome and when finish posts it
-// after. An empty result means the round has no marker to carry and posts
+// review result, so the same body is accurate whenever the round posts it:
+// before its single publication, and before the soft-stop latch's first
+// push. An empty result means the round has no marker to carry and posts
 // no summary.
 //
 // preparedHead is the head of the work the round prepared: it rides the
@@ -1203,6 +1203,8 @@ func fixPRSummaryBody(inv executor.Invocation, declared, preparedHead string) st
 	if text := declaredRoundText(declared); text != "" {
 		summary += " " + text
 	} else {
+		// Reachable only from the soft-stop latch, which ends a run the
+		// model never let declare a summary.
 		summary += " The round prepared changes."
 	}
 	summary += " This notice carries the round's marker; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result."
@@ -1644,7 +1646,7 @@ func opensPullRequest(mode courierv1alpha1.Mode) bool {
 // workload failure, while the broker re-validates anything that survives. A
 // changes declaration on a run that opens its pull request through the
 // broker (#844) must carry a bounded prTitle and prBody; on a run that does
-// not, both are refused. A changes declaration on a fix-pr run may carry a
+// not, both are refused. A changes declaration on a fix-pr run must carry a
 // bounded summary — the text the round's follow-up summary posts — and no
 // other outcome and no other mode may carry one. An escalated declaration
 // carries its bounded escalation brief (#930), which the lane's escalation
@@ -1672,13 +1674,22 @@ func parseOutcome(text string, mode courierv1alpha1.Mode) (executor.DeclaredOutc
 		if declaration.Evidence != "" || declaration.Question != "" || declaration.Missing != "" || declaration.Close != nil {
 			return "", nil, nil, nil, "", errors.New("changes declaration carries no extra fields")
 		}
-		if summary != "" {
-			if mode != courierv1alpha1.ModeFixPR {
-				return "", nil, nil, nil, "", errors.New("only a fix-pr run declares a round summary")
+		if mode == courierv1alpha1.ModeFixPR {
+			// Required, not optional: the round's posted summary names the
+			// findings, changes, and validation, so a declaration without a
+			// usable one is refused rather than rendered generically.
+			if summary == "" {
+				return "", nil, nil, nil, "", errors.New("a fix-pr changes declaration requires a round summary naming the findings, changes, and validation")
 			}
 			if len(summary) > maxOutcomeSummaryBytes {
 				return "", nil, nil, nil, "", fmt.Errorf("declared summary exceeds %d bytes", maxOutcomeSummaryBytes)
 			}
+			// A model-authored marker never sits inside Courier's notice.
+			if strings.Contains(summary, forge.CourierNoticeMarkerPrefix) {
+				return "", nil, nil, nil, "", errors.New("a fix-pr round summary cannot carry Courier's notice marker")
+			}
+		} else if summary != "" {
+			return "", nil, nil, nil, "", errors.New("only a fix-pr run declares a round summary")
 		}
 		if !opensPullRequest(mode) {
 			if hasPR {

@@ -13,10 +13,13 @@ import (
 )
 
 // TestFixPRChangesDeclarationCarriesTheRoundSummary pins the declaration
-// rules: the round summary rides a changes declaration on a fix-pr run only.
-// A summary on another outcome, in another mode, or over the bound is
-// refused, so the coordinator asks for clarification instead of posting a
-// summary the round cannot own.
+// rules: the round summary rides a changes declaration on a fix-pr run only,
+// and it is required there — the posted summary must name the findings, the
+// changes, and the validation, so a bare or marker-bearing declaration is
+// refused rather than falling back to generic text. A summary on another
+// outcome, in another mode, or over the bound is refused too, so the
+// coordinator asks for clarification instead of posting a summary the round
+// cannot own.
 func TestFixPRChangesDeclarationCarriesTheRoundSummary(t *testing.T) {
 	declaration := `{"outcome":"changes","summary":"  addressed the stale import and ran the unit tests  "}`
 	outcome, _, pr, _, summary, err := parseOutcome(declaration, courierv1alpha1.ModeFixPR)
@@ -29,9 +32,15 @@ func TestFixPRChangesDeclarationCarriesTheRoundSummary(t *testing.T) {
 	if summary != "addressed the stale import and ran the unit tests" {
 		t.Fatalf("summary = %q, want the trimmed declared text", summary)
 	}
-	// A changes declaration without a summary stays valid.
-	if _, _, _, _, summary, err := parseOutcome(`{"outcome":"changes"}`, courierv1alpha1.ModeFixPR); err != nil || summary != "" {
-		t.Fatalf("a changes declaration without a summary must parse: summary = %q, err = %v", summary, err)
+	// A changes declaration without a summary is refused: the round's posted
+	// summary must name the findings, the changes, and the validation.
+	if _, _, _, _, _, err := parseOutcome(`{"outcome":"changes"}`, courierv1alpha1.ModeFixPR); err == nil {
+		t.Fatal("a changes declaration without a summary parsed although a fix-pr run's summary is required")
+	}
+	// A summary carrying Courier's notice marker is refused with the
+	// declaration: a model-authored marker never sits inside Courier's notice.
+	if _, _, _, _, _, err := parseOutcome(`{"outcome":"changes","summary":"text `+forge.CourierNoticeMarkerPrefix+`spoofed -->"}`, courierv1alpha1.ModeFixPR); err == nil {
+		t.Fatal("a marker-bearing round summary parsed")
 	}
 	// The summary is a changes-only field.
 	for _, other := range []string{
@@ -90,7 +99,8 @@ func TestFixPRSummaryBodyCarriesTheDeclaredSummary(t *testing.T) {
 	if !strings.Contains(body, "it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result.") {
 		t.Fatalf("body = %q, want the closing claim", body)
 	}
-	// A round that declared no summary keeps the trusted-only body.
+	// The soft-stop latch path keeps the trusted-only body: the model never
+	// declared a summary for a run the latch ended.
 	trusted := fixPRSummaryBody(inv, "", preparedHeadOne)
 	if !strings.Contains(trusted, "The round prepared changes.") {
 		t.Fatalf("body = %q, want the trusted-only body", trusted)
@@ -130,10 +140,11 @@ func TestFixPRSummaryMarkerBindsToThePreparedWork(t *testing.T) {
 	}
 }
 
-// TestFixPRSummaryBodyDropsAModelAuthoredMarker pins that a model-authored
-// marker never sits inside Courier's own notice: a declared summary carrying
-// Courier's notice marker prefix is not used, and the round posts the
-// trusted-only body.
+// TestFixPRSummaryBodyDropsAModelAuthoredMarker pins the renderer's half of
+// the marker rule: parseOutcome refuses a marker-bearing declaration before
+// it reaches the body, and even if one did arrive, the declared text is not
+// used and the trusted-only body stands, so a model-authored marker never
+// sits inside Courier's own notice.
 func TestFixPRSummaryBodyDropsAModelAuthoredMarker(t *testing.T) {
 	inv := testInvocation()
 	inv.Mode = courierv1alpha1.ModeFixPR
