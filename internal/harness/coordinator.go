@@ -715,7 +715,13 @@ func (c *Coordinator) Run(ctx context.Context, inv executor.Invocation) executor
 				if c.briefs.HasInFlight() {
 					continue
 				}
-				return c.finishSoftStop(ctx, inv)
+				// The latch owns the ending, but the final turn can
+				// still carry the round's declared summary: only a valid
+				// fix-pr changes declaration carries one, so a stopped
+				// run that declared posts its findings, changes, and
+				// validation instead of the generic fallback.
+				_, _, _, _, declaredSummary, _ := parseOutcome(turn.text, inv.Mode)
+				return c.finishSoftStop(ctx, inv, declaredSummary)
 			}
 			outcome, noChange, pr, escalation, declaredSummary, parseErr := parseOutcome(turn.text, inv.Mode)
 			if parseErr == nil {
@@ -1203,8 +1209,9 @@ func fixPRSummaryBody(inv executor.Invocation, declared, preparedHead string) st
 	if text := declaredRoundText(declared); text != "" {
 		summary += " " + text
 	} else {
-		// Reachable only from the soft-stop latch, which ends a run the
-		// model never let declare a summary.
+		// Reachable only from the soft-stop latch on a run that never
+		// declared: the stop ended the round before a valid summary
+		// existed.
 		summary += " The round prepared changes."
 	}
 	summary += " This notice carries the round's marker; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result."
@@ -1506,7 +1513,13 @@ var escalationReasonRedactor = func() *courierlog.Redactor {
 // integrated work still in the pod. Deriving the ending from the remote work
 // ref alone would report no change and lose that work with the pod, so the
 // tree is inspected before the ending is derived and its work is published.
-func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocation) executor.HarnessResult {
+//
+// declaredSummary is the round summary the model declared on its final turn,
+// when it declared one. The latch owns the ending, but the summary it posts
+// before the round's first push carries that declared text — the findings,
+// changes, and validation — exactly as the declared ending posts it; a run
+// the stop ended before any valid declaration carries the trusted fallback.
+func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocation, declaredSummary string) executor.HarnessResult {
 	if err := ctx.Err(); err != nil {
 		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: model stream failed: %w", err)}
 	}
@@ -1542,9 +1555,11 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 	if local && inv.Mode == courierv1alpha1.ModeFixPR {
 		// A round's summary precedes its first push, and this soft stop is
 		// about to make the round's first push: the summary posts first,
-		// exactly as the declared ending posts it. The model never declared
-		// the round's summary, so the body carries the trusted fallback.
-		if err := c.postFixPRSummary(ctx, fixPRSummaryBody(inv, "", c.preparedWorkHead())); err != nil {
+		// exactly as the declared ending posts it. The body carries the
+		// summary the model declared on its final turn when it declared
+		// one; a run the stop ended before any valid declaration carries
+		// the trusted fallback.
+		if err := c.postFixPRSummary(ctx, fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead())); err != nil {
 			var blocked *PublicationBlockedError
 			if errors.As(err, &blocked) {
 				return executor.HarnessResult{

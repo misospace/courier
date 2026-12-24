@@ -328,7 +328,7 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := coordinator.finishSoftStop(context.Background(), testInvocation())
+		result := coordinator.finishSoftStop(context.Background(), testInvocation(), "")
 		if result.Err != nil || result.Kind != courierv1alpha1.NativeResultNeedsHuman || result.Outcome != "" {
 			t.Fatalf("result = %+v, want a NeedsHuman park: a resolve-issue soft stop never claims published without its pull request (#844)", result)
 		}
@@ -348,7 +348,7 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		}
 		inv := testInvocation()
 		inv.Mode = courierv1alpha1.ModeFixPR
-		result := coordinator.finishSoftStop(context.Background(), inv)
+		result := coordinator.finishSoftStop(context.Background(), inv, "")
 		if result.Err != nil || result.Outcome != "changes" {
 			t.Fatalf("result = %+v, want changes", result)
 		}
@@ -366,7 +366,7 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := coordinator.finishSoftStop(context.Background(), testInvocation())
+		result := coordinator.finishSoftStop(context.Background(), testInvocation(), "")
 		if result.Err != nil || result.Outcome != "no_change_needed" {
 			t.Fatalf("result = %+v, want no_change_needed", result)
 		}
@@ -391,7 +391,7 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		}
 		inv := testInvocation()
 		inv.Mode = courierv1alpha1.ModeFixPR
-		result := coordinator.finishSoftStop(context.Background(), inv)
+		result := coordinator.finishSoftStop(context.Background(), inv, "")
 		if result.Err != nil || result.Outcome != "changes" {
 			t.Fatalf("result = %+v, want the local work published as a changes ending", result)
 		}
@@ -404,6 +404,40 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 			t.Fatalf("seam order = %q, want the summary before the round's first push", got)
 		}
 	})
+	t.Run("local-fix-pr-summary-carries-the-declared-summary", func(t *testing.T) {
+		// A soft stop can arrive on the round's final turn, after the model
+		// declared its changes and summary. The latch owns the ending, but
+		// the summary the round posts before its first push carries the
+		// declared findings, changes, and validation — not the fallback.
+		publisher := &roundPublisher{}
+		coordinator, err := NewCoordinator(CoordinatorConfig{
+			Transport: &Gateway{BaseURL: "http://unused.invalid"}, Bindings: testBindings(),
+			Publisher:           publisher,
+			WorkRefBeyondAnchor: func(context.Context) (bool, error) { return false, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv := testInvocation()
+		inv.Mode = courierv1alpha1.ModeFixPR
+		result := coordinator.finishSoftStop(context.Background(), inv, "addressed the stale import; ran the unit tests")
+		if result.Err != nil || result.Outcome != "changes" {
+			t.Fatalf("result = %+v, want the local work published as a changes ending", result)
+		}
+		bodies := publisher.bodies()
+		if len(bodies) != 1 {
+			t.Fatalf("comments = %d, want the round's one summary", len(bodies))
+		}
+		if !strings.Contains(bodies[0], "addressed the stale import; ran the unit tests") {
+			t.Fatalf("summary = %q, want the declared summary", bodies[0])
+		}
+		if strings.Contains(bodies[0], "The round prepared changes.") {
+			t.Fatalf("summary = %q, want no fallback once the round declared", bodies[0])
+		}
+		if !reflect.DeepEqual(publisher.calls(), []string{"comment", "publish"}) {
+			t.Fatalf("seam order = %q, want the summary before the round's first push", publisher.calls())
+		}
+	})
 	t.Run("blocked-promotes-to-blocked-external", func(t *testing.T) {
 		publisher := &stubPublisher{err: &PublicationBlockedError{Reason: "the live work tip is foreign"}}
 		coordinator, err := NewCoordinator(CoordinatorConfig{
@@ -414,7 +448,7 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := coordinator.finishSoftStop(context.Background(), testInvocation())
+		result := coordinator.finishSoftStop(context.Background(), testInvocation(), "")
 		if result.Err != nil || result.Outcome != "blocked_external" {
 			t.Fatalf("result = %+v, want blocked_external", result)
 		}
@@ -428,7 +462,7 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := coordinator.finishSoftStop(context.Background(), testInvocation())
+		result := coordinator.finishSoftStop(context.Background(), testInvocation(), "")
 		if result.Err == nil {
 			t.Fatalf("result = %+v, want an infrastructure error", result)
 		}
@@ -444,11 +478,94 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		result := coordinator.finishSoftStop(ctx, testInvocation())
+		result := coordinator.finishSoftStop(ctx, testInvocation(), "")
 		if result.Err == nil || result.Outcome != "" {
 			t.Fatalf("result = %+v, want the SIGTERM path to end as an error, never a soft-stop outcome", result)
 		}
 	})
+}
+
+// A soft stop ends the run through the world-derived finish, but the model's
+// final turn can still carry the round's declared summary. The run loop must
+// hand that summary to the soft-stop finish, so the publication posts the
+// round's findings, changes, and validation — not the generic fallback —
+// before the round's first push.
+func TestSoftStopRunLoopCarriesTheDeclaredSummary(t *testing.T) {
+	gateway, _, cleanup := gatewayFor(
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes","summary":"addressed the stale import; ran the unit tests"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+	watcher := NewControlWatcher(&stubControlSource{requests: []*courierv1alpha1.ControlRequest{controlRequest("req-1")}}, &stubAckWriter{})
+	watcher.Poll(context.Background()) // the request landed before the first turn
+	publisher := &roundPublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway, Bindings: testBindings(),
+		Control: watcher, Publisher: publisher,
+		WorkRefBeyondAnchor: func(context.Context) (bool, error) { return false, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	result := coordinator.Run(context.Background(), inv)
+	if result.Err != nil || result.Outcome != "changes" {
+		t.Fatalf("result = %+v, want the local work published as a changes ending", result)
+	}
+	bodies := publisher.bodies()
+	if len(bodies) != 1 {
+		t.Fatalf("comments = %d, want the round's one summary", len(bodies))
+	}
+	if !strings.Contains(bodies[0], "addressed the stale import; ran the unit tests") {
+		t.Fatalf("summary = %q, want the declared summary, not the generic fallback", bodies[0])
+	}
+	if strings.Contains(bodies[0], "The round prepared changes.") {
+		t.Fatalf("summary = %q, want no fallback once the round declared", bodies[0])
+	}
+	if !reflect.DeepEqual(publisher.calls(), []string{"comment", "publish"}) {
+		t.Fatalf("seam order = %q, want the summary before the round's first push", publisher.calls())
+	}
+}
+
+// A stopped run whose final turn declares an outcome that carries no summary
+// keeps the trusted fallback: the world-derived ending still publishes the
+// local work, and the summary posts the generic text because the round never
+// declared one. The declaration's own outcome never overrides the
+// world-derived ending.
+func TestSoftStopRunLoopKeepsTheFallbackWhenTheRoundDeclaredNoSummary(t *testing.T) {
+	gateway, _, cleanup := gatewayFor(
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"no_change_needed","evidence":"the work ref looks unchanged"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+	watcher := NewControlWatcher(&stubControlSource{requests: []*courierv1alpha1.ControlRequest{controlRequest("req-1")}}, &stubAckWriter{})
+	watcher.Poll(context.Background()) // the request landed before the first turn
+	publisher := &roundPublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway, Bindings: testBindings(),
+		Control: watcher, Publisher: publisher,
+		WorkRefBeyondAnchor: func(context.Context) (bool, error) { return false, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	result := coordinator.Run(context.Background(), inv)
+	// The world owns the ending: the local work publishes as changes even
+	// though the model's final turn declared no_change_needed.
+	if result.Err != nil || result.Outcome != "changes" {
+		t.Fatalf("result = %+v, want the world-derived changes ending, not the declaration", result)
+	}
+	bodies := publisher.bodies()
+	if len(bodies) != 1 {
+		t.Fatalf("comments = %d, want the round's one summary", len(bodies))
+	}
+	if !strings.Contains(bodies[0], "The round prepared changes.") {
+		t.Fatalf("summary = %q, want the trusted fallback for a round that declared no summary", bodies[0])
+	}
+	if !reflect.DeepEqual(publisher.calls(), []string{"comment", "publish"}) {
+		t.Fatalf("seam order = %q, want the summary before the round's first push", publisher.calls())
+	}
 }
 
 // A soft stop acknowledged at a recovered incarnation's first step boundary

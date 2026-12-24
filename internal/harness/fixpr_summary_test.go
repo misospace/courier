@@ -99,8 +99,8 @@ func TestFixPRSummaryBodyCarriesTheDeclaredSummary(t *testing.T) {
 	if !strings.Contains(body, "it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result.") {
 		t.Fatalf("body = %q, want the closing claim", body)
 	}
-	// The soft-stop latch path keeps the trusted-only body: the model never
-	// declared a summary for a run the latch ended.
+	// A stopped run that never declared keeps the trusted-only body: the
+	// fallback is what a round with no declared summary posts.
 	trusted := fixPRSummaryBody(inv, "", preparedHeadOne)
 	if !strings.Contains(trusted, "The round prepared changes.") {
 		t.Fatalf("body = %q, want the trusted-only body", trusted)
