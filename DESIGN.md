@@ -332,10 +332,14 @@ marker and suppresses the declared one under the marker reconciliation.
 
 The native fix-pr round publishes once, after its summary. Its delegated
 briefs integrate into the local integration tree and stay there until that
-publication, so a control pod that dies before the publication loses the
-round's integrated work — the price of a summary that is the round's own and
-that lands before the round's first push. Every other mode keeps its
-per-brief publish cadence.
+publication. A declared ending other than changes preserves the round's
+work: it publishes the tree before it closes — no summary posts, because a
+non-changes declaration carries none — the declared outcome is never
+overridden, and the durable checkpoint records the published head, so the
+work survives its ending and recovery never redoes it. A control pod that
+dies before any publication still loses the round's integrated work — the
+price of a summary that is the round's own and that lands before the round's
+first push. Every other mode keeps its per-brief publish cadence.
 
 Because a fix-pr round's work is local until it publishes, the round's briefs
 are not durably complete until then. The durable checkpoint records a brief
@@ -351,13 +355,15 @@ the control pod's own integration tree holding work the remote never
 received: a soft stop that finds such work publishes it instead of reporting
 no change and losing it with the pod. Because that publication is the round's
 first push, the round's summary posts before it, carrying the round summary
-the model declared on its final turn when the stopped run declared one, and
-the trusted fallback body only when the stop ended the round before a valid
-declaration existed; the latch owns the ending, not the summary's content —
-the outcome stays world-derived and a declared outcome never overrides it. A
-soft stop that only re-confirms an already-published tip posts nothing,
-because that round already posted its summary. A resumed incarnation
-re-confirms an already-published tip idempotently.
+the model declared on its final turn when the stopped run declared one. A
+stop that ended the round before a valid declaration existed posts no summary
+— the work still publishes, but a summary the round never declared is never
+fabricated in its place, and the ending's reason records the missing summary;
+the latch owns the ending, not the summary's content — the outcome stays
+world-derived and a declared outcome never overrides it. A soft stop that
+only re-confirms an already-published tip posts nothing, because that round
+already posted its summary. A resumed incarnation re-confirms an
+already-published tip idempotently.
 The native path also suppresses the summary when a declared changes
 outcome has no integrated work behind it, so a no-change attempt posts
 none; and its marker reconciliation reads the comment listing through a

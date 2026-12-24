@@ -1588,14 +1588,15 @@ func TestHasPublishableWorkTrueAfterIntegrate(t *testing.T) {
 // posted) exactly according to the publishable-work verdict. order records
 // the seam calls in the order they arrived.
 type summaryGatePublisher struct {
-	mu            sync.Mutex
-	hasWork       bool
-	comments      int
-	commentedBody string
-	commentErr    error
-	publishes     int
-	publishErr    error
-	order         []string
+	mu               sync.Mutex
+	hasWork          bool
+	alreadyPublished bool
+	comments         int
+	commentedBody    string
+	commentErr       error
+	publishes        int
+	publishErr       error
+	order            []string
 }
 
 func (p *summaryGatePublisher) Integrate(context.Context, IntegrationRequest) (Integration, error) {
@@ -1610,7 +1611,7 @@ func (p *summaryGatePublisher) Publish(context.Context) (Publication, error) {
 	if p.publishErr != nil {
 		return Publication{}, p.publishErr
 	}
-	return Publication{OID: "remote-1"}, nil
+	return Publication{OID: "remote-1", AlreadyPublished: p.alreadyPublished}, nil
 }
 
 func (p *summaryGatePublisher) HasPublishableWork(context.Context) (bool, error) {
@@ -1690,12 +1691,113 @@ func TestFinishWithholdsThePublicationWhenTheSummaryCannotPost(t *testing.T) {
 	inv.Mode = courierv1alpha1.ModeFixPR
 	inv.HeadSHA = "abc123def456"
 
-	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "", "done", nil, nil, nil)
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "addressed the stale import", "done", nil, nil, nil)
 	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
 		t.Fatalf("result = %+v, want an infrastructure failure for a summary that could not post", result)
 	}
 	if publisher.publishes != 0 {
 		t.Fatalf("publishes = %d, want none: the publish is withheld when the summary cannot post", publisher.publishes)
+	}
+}
+
+// TestFinishRefusesAChangesDeclarationWithoutAUsableSummary pins the
+// defense-in-depth half of the summary contract: parseOutcome requires a
+// usable round summary on a fix-pr changes declaration, so one that reaches
+// publication without it is a wiring bug — the run ends classified and the
+// publish is withheld, never a first push without the round's summary.
+func TestFinishRefusesAChangesDeclarationWithoutAUsableSummary(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "", "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+		t.Fatalf("result = %+v, want an infrastructure failure for an unusable round summary", result)
+	}
+	if publisher.publishes != 0 {
+		t.Fatalf("publishes = %d, want none: the publish is withheld without the summary", publisher.publishes)
+	}
+	if publisher.comments != 0 {
+		t.Fatalf("comments = %d, want none: no summary is fabricated", publisher.comments)
+	}
+}
+
+// TestFixPRPreservationNothingToPublishLeavesTheEndingUntouched pins the
+// race side of the seam: HasPublishableWork can report work that Publish then
+// refuses as nothing-to-publish, because the world caught up between the two
+// reads. The declared ending and its reason stand untouched — there is no
+// preservation to record.
+func TestFixPRPreservationNothingToPublishLeavesTheEndingUntouched(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true, publishErr: ErrNothingToPublish}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultNeedsHuman || result.Outcome != executor.OutcomeNeedsDecision {
+		t.Fatalf("result = %+v, want the declared needs-human ending", result)
+	}
+	if result.Reason != "which base?" {
+		t.Fatalf("reason = %q, want the declared message untouched", result.Reason)
+	}
+}
+
+// TestFixPRPreservationCheckpointFailureRidesTheReason pins the subtle state:
+// the preservation published, but the durable checkpoint write failed. The
+// note records the published head and the failure, and the declared ending
+// stands — the failed write is retained as status debt for the broker's
+// reconciliation, never silently dropped.
+func TestFixPRPreservationCheckpointFailureRidesTheReason(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	transport := &recordingStatusTransport{errs: []error{brokerDenied()}}
+	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
+		t.Fatalf("result = %+v, want the declared needs-human ending, never overridden", result)
+	}
+	if !strings.Contains(result.Reason, "published at remote-1") || !strings.Contains(result.Reason, "durable checkpoint failed") {
+		t.Fatalf("reason = %q, want the published head and the checkpoint failure recorded", result.Reason)
+	}
+}
+
+// TestFixPRPreservationWithoutTheWorkCheckerSeam pins the optional seam's
+// absence: a publisher that cannot report its local work keeps the world-only
+// ending — the declared outcome stands and nothing publishes.
+func TestFixPRPreservationWithoutTheWorkCheckerSeam(t *testing.T) {
+	publisher := &mockPublisher{}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
+		t.Fatalf("result = %+v, want the declared needs-human ending", result)
+	}
+	if publisher.count() != 0 {
+		t.Fatalf("publishes = %d, want none: a publisher without the seam cannot report local work", publisher.count())
+	}
+}
+
+// TestFixPRPreservationNotesAnAlreadyPublishedTip pins the re-confirm
+// variant: the world already holds the round's head, so the preservation
+// publishes nothing new and the note says the work was already published.
+func TestFixPRPreservationNotesAnAlreadyPublishedTip(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true, alreadyPublished: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
+		t.Fatalf("result = %+v, want the declared needs-human ending", result)
+	}
+	if !strings.Contains(result.Reason, "already published at remote-1") {
+		t.Fatalf("reason = %q, want the re-confirm recorded", result.Reason)
 	}
 }
 

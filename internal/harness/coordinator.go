@@ -1187,13 +1187,19 @@ func shortCommitHead(head string) string {
 // that does not exist yet, about the publication, about CI, or about a
 // review result, so the same body is accurate whenever the round posts it:
 // before its single publication, and before the soft-stop latch's first
-// push. An empty result means the round has no marker to carry and posts
-// no summary.
+// push. An empty result means the round posts no summary: it has no marker
+// to carry, or it declared no usable summary — a summary that cannot name
+// the findings, the changes, and the validation is never posted in place of
+// the round's own words.
 //
 // preparedHead is the head of the work the round prepared: it rides the
 // marker, so the reconciliation binds to the work being published rather
 // than to the run alone.
 func fixPRSummaryBody(inv executor.Invocation, declared, preparedHead string) string {
+	text := declaredRoundText(declared)
+	if text == "" {
+		return ""
+	}
 	marker := fixPRSummaryMarker(inv.RunName, inv.HeadSHA, preparedHead)
 	if marker == "" {
 		return ""
@@ -1206,14 +1212,7 @@ func fixPRSummaryBody(inv executor.Invocation, declared, preparedHead string) st
 	if head := strings.TrimSpace(inv.HeadSHA); head != "" {
 		summary += fmt.Sprintf(" The round started from head %s.", head)
 	}
-	if text := declaredRoundText(declared); text != "" {
-		summary += " " + text
-	} else {
-		// Reachable only from the soft-stop latch on a run that never
-		// declared: the stop ended the round before a valid summary
-		// existed.
-		summary += " The round prepared changes."
-	}
+	summary += " " + text
 	summary += " This notice carries the round's marker; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result."
 	return marker + "\n\n" + summary
 }
@@ -1282,7 +1281,10 @@ func (c *Coordinator) postFixPRSummary(ctx context.Context, body string) error {
 // contracts and the pinned-head duplicate guard before any forge write, so
 // a refused declaration leaves the branch published and nothing declared
 // published. The created pull request's number is recorded in run status
-// through the broker status path before the result is honored.
+// through the broker status path before the result is honored. A declared
+// ending other than changes preserves the round's locally integrated work by
+// publishing it — no summary posts, because such a declaration carries none —
+// and never overrides the declared outcome.
 func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outcome executor.DeclaredOutcome, declaredSummary, message string, noChange *courierv1alpha1.NoChangeClose, pr *declaredPullRequest, escalation *courierv1alpha1.EscalationBrief) executor.HarnessResult {
 	// The run is ending: the durable status obligations are settled here, in
 	// trusted control, before any declared outcome is honored (§7).
@@ -1321,12 +1323,24 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 				postSummary = hasWork
 			}
 			if postSummary {
+				body := fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead())
+				if body == "" {
+					// parseOutcome requires a usable summary here, so one
+					// that reaches publication is a wiring bug: the round
+					// never pushes its first head without its summary.
+					return executor.HarnessResult{
+						Kind:    courierv1alpha1.NativeResultInfrastructureFailed,
+						Outcome: outcome,
+						Reason:  "the round's changes declaration carries no usable summary",
+						Err:     errors.New("harness: a fix-pr changes declaration reached publication without a usable round summary"),
+					}
+				}
 				// The summary posts before the publication: the order is the
 				// contract, so a summary that could not post ends the run
 				// classified rather than pushing a head whose round summary is
 				// missing. The comment travels the publisher's trusted broker
 				// route, never the model-facing read-only forge surface.
-				if err := c.postFixPRSummary(ctx, fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead())); err != nil {
+				if err := c.postFixPRSummary(ctx, body); err != nil {
 					var blocked *PublicationBlockedError
 					if errors.As(err, &blocked) {
 						return executor.HarnessResult{
@@ -1441,9 +1455,13 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 		// it rides the result for trusted control to gate on mode and persist
 		// fenced. The free-form summary stays the handoff text; the proposal
 		// carries the declared evidence explicitly for the durable record.
-		return executor.HarnessResult{Kind: kind, Outcome: outcome, Reason: message, NoChange: noChange}
+		preserved := c.preserveLocalFixPRWork(ctx, inv)
+		return executor.HarnessResult{Kind: kind, Outcome: outcome, Reason: message + preserved, NoChange: noChange}
 	case executor.OutcomeEscalated:
-		return escalatedEnding(inv, escalation)
+		preserved := c.preserveLocalFixPRWork(ctx, inv)
+		result := escalatedEnding(inv, escalation)
+		result.Reason += preserved
+		return result
 	default:
 		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultWorkloadFailed, Reason: fmt.Sprintf("undeclared outcome %q", outcome)}
 	}
@@ -1518,7 +1536,8 @@ var escalationReasonRedactor = func() *courierlog.Redactor {
 // when it declared one. The latch owns the ending, but the summary it posts
 // before the round's first push carries that declared text — the findings,
 // changes, and validation — exactly as the declared ending posts it; a run
-// the stop ended before any valid declaration carries the trusted fallback.
+// the stop ended before any valid declaration posts no summary at all: the
+// work still publishes, and the ending's reason records the missing summary.
 func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocation, declaredSummary string) executor.HarnessResult {
 	if err := ctx.Err(); err != nil {
 		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: model stream failed: %w", err)}
@@ -1552,14 +1571,23 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 			Err:    errors.New("harness: publication is not configured"),
 		}
 	}
+	summaryNote := ""
 	if local && inv.Mode == courierv1alpha1.ModeFixPR {
 		// A round's summary precedes its first push, and this soft stop is
-		// about to make the round's first push: the summary posts first,
-		// exactly as the declared ending posts it. The body carries the
-		// summary the model declared on its final turn when it declared
-		// one; a run the stop ended before any valid declaration carries
-		// the trusted fallback.
-		if err := c.postFixPRSummary(ctx, fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead())); err != nil {
+		// about to make the round's first push. The body carries the
+		// summary the model declared on its final turn; a stop that ended
+		// the round before a valid declaration existed posts no summary —
+		// the work still publishes, but a summary the round never declared
+		// is never fabricated in its place.
+		if body := fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead()); body == "" {
+			// The work still publishes; a summary the round never declared
+			// is never fabricated. The note names the cause only when the
+			// declared text — the common cause — is verifiably unusable.
+			summaryNote = "; no round summary posted"
+			if declaredRoundText(declaredSummary) == "" {
+				summaryNote = "; the round ended before a valid declaration existed, so no round summary posted"
+			}
+		} else if err := c.postFixPRSummary(ctx, body); err != nil {
 			var blocked *PublicationBlockedError
 			if errors.As(err, &blocked) {
 				return executor.HarnessResult{
@@ -1587,6 +1615,7 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 	if publication.AlreadyPublished {
 		reason = "soft stop: publication already confirmed at " + publication.OID
 	}
+	reason += summaryNote
 	if opensPullRequest(inv.Mode) {
 		// The latch, not the model, owns this ending — but pull-request
 		// content is the model's declared contract: the broker validates a
@@ -1618,6 +1647,50 @@ func (c *Coordinator) publishableLocalWork(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	return checker.HasPublishableWork(ctx)
+}
+
+// preserveLocalFixPRWork publishes the round's locally integrated work before
+// a declared ending other than changes closes the run, and returns the reason
+// note recording what happened. A fix-pr round publishes once, at its end, so
+// its briefs' commits live only in this pod's tree until then: an ending that
+// returned without publishing would let that work disappear with the pod,
+// where the per-brief cadence of every other mode never could. The
+// preservation posts no summary — a non-changes declaration carries none, and
+// a summary the round never declared is never fabricated — and it records the
+// published head in the durable checkpoint exactly as the changes path does,
+// so recovery never redoes published work. The declared ending is never
+// overridden: a preservation failure rides the reason, and a relaunch re-reads
+// the world first.
+func (c *Coordinator) preserveLocalFixPRWork(ctx context.Context, inv executor.Invocation) string {
+	if inv.Mode != courierv1alpha1.ModeFixPR || c.publisher == nil {
+		return ""
+	}
+	checker, ok := c.publisher.(PublishableWorkChecker)
+	if !ok {
+		return ""
+	}
+	hasWork, err := checker.HasPublishableWork(ctx)
+	if err != nil {
+		return fmt.Sprintf(" the round's local integration could not be inspected: %v", err)
+	}
+	if !hasWork {
+		return ""
+	}
+	publication, err := c.publisher.Publish(ctx)
+	if err != nil {
+		if errors.Is(err, ErrNothingToPublish) {
+			return ""
+		}
+		return fmt.Sprintf(" the round's integrated work could not be published: %v", err)
+	}
+	checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: c.briefs.CompletedBriefs()}
+	if cerr := c.status.CheckpointPublished(ctx, checkpoint, publication.OID); cerr != nil {
+		return fmt.Sprintf(" the round's integrated work was published at %s but its durable checkpoint failed: %v", publication.OID, cerr)
+	}
+	if publication.AlreadyPublished {
+		return fmt.Sprintf(" the round's integrated work was already published at %s; no round summary posted", publication.OID)
+	}
+	return fmt.Sprintf(" the round's integrated work was published at %s without a round summary", publication.OID)
 }
 
 // declaredPullRequest is the model-declared pull request of a changes

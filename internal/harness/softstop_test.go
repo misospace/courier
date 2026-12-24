@@ -379,7 +379,8 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		// the remote work ref never received: a fix-pr round publishes once,
 		// at its end, so a soft stop can arrive with the round's work still
 		// local. The ending is derived from the tree as well as the ref, so
-		// that work is published instead of lost with the pod.
+		// that work is published instead of lost with the pod. The round
+		// declared no summary, so none posts — the work publishes alone.
 		publisher := &roundPublisher{}
 		coordinator, err := NewCoordinator(CoordinatorConfig{
 			Transport: &Gateway{BaseURL: "http://unused.invalid"}, Bindings: testBindings(),
@@ -398,10 +399,14 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		if publisher.count() != 1 {
 			t.Fatalf("publishes = %d, want the local integration published", publisher.count())
 		}
-		// The round's summary precedes the round's first push, exactly as
-		// the declared ending posts it.
-		if got := publisher.calls(); !reflect.DeepEqual(got, []string{"comment", "publish"}) {
-			t.Fatalf("seam order = %q, want the summary before the round's first push", got)
+		if bodies := publisher.bodies(); len(bodies) != 0 {
+			t.Fatalf("comments = %d, want none: a round that declared no summary posts none", len(bodies))
+		}
+		if !strings.Contains(result.Reason, "no round summary posted") {
+			t.Fatalf("reason = %q, want the missing summary recorded", result.Reason)
+		}
+		if got := publisher.calls(); !reflect.DeepEqual(got, []string{"publish"}) {
+			t.Fatalf("seam order = %q, want the publication alone", got)
 		}
 	})
 	t.Run("local-fix-pr-summary-carries-the-declared-summary", func(t *testing.T) {
@@ -528,11 +533,11 @@ func TestSoftStopRunLoopCarriesTheDeclaredSummary(t *testing.T) {
 }
 
 // A stopped run whose final turn declares an outcome that carries no summary
-// keeps the trusted fallback: the world-derived ending still publishes the
-// local work, and the summary posts the generic text because the round never
-// declared one. The declaration's own outcome never overrides the
-// world-derived ending.
-func TestSoftStopRunLoopKeepsTheFallbackWhenTheRoundDeclaredNoSummary(t *testing.T) {
+// posts no summary: the world-derived ending still publishes the local work,
+// but a summary the round never declared is never fabricated in its place —
+// the ending's reason records the missing summary. The declaration's own
+// outcome never overrides the world-derived ending.
+func TestSoftStopRunLoopPublishesWorkWithoutASummaryWhenTheRoundDeclaredNoSummary(t *testing.T) {
 	gateway, _, cleanup := gatewayFor(
 		gatewayResponse{body: sse(contentChunk(`{"outcome":"no_change_needed","evidence":"the work ref looks unchanged"}`), finishChunk("stop"))},
 	)
@@ -557,14 +562,14 @@ func TestSoftStopRunLoopKeepsTheFallbackWhenTheRoundDeclaredNoSummary(t *testing
 		t.Fatalf("result = %+v, want the world-derived changes ending, not the declaration", result)
 	}
 	bodies := publisher.bodies()
-	if len(bodies) != 1 {
-		t.Fatalf("comments = %d, want the round's one summary", len(bodies))
+	if len(bodies) != 0 {
+		t.Fatalf("comments = %d, want none: a round that declared no summary posts none", len(bodies))
 	}
-	if !strings.Contains(bodies[0], "The round prepared changes.") {
-		t.Fatalf("summary = %q, want the trusted fallback for a round that declared no summary", bodies[0])
+	if !strings.Contains(result.Reason, "no round summary posted") {
+		t.Fatalf("reason = %q, want the missing summary recorded", result.Reason)
 	}
-	if !reflect.DeepEqual(publisher.calls(), []string{"comment", "publish"}) {
-		t.Fatalf("seam order = %q, want the summary before the round's first push", publisher.calls())
+	if !reflect.DeepEqual(publisher.calls(), []string{"publish"}) {
+		t.Fatalf("seam order = %q, want the publication alone", publisher.calls())
 	}
 }
 

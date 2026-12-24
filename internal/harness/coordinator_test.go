@@ -188,8 +188,13 @@ func TestFinishOpensNoPullRequestForRunsWithoutThatPath(t *testing.T) {
 		coordinator := coordinatorWithFinishSeams(t, publisher, transport)
 		inv := testInvocation()
 		inv.Mode = mode
-
-		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "", "done", nil, nil, nil)
+		// A fix-pr changes declaration carries its round summary; a rebase
+		// declaration carries none. Neither mode opens a pull request.
+		summary := ""
+		if mode == courierv1alpha1.ModeFixPR {
+			summary = "addressed the findings"
+		}
+		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, summary, "done", nil, nil, nil)
 		if result.Kind != courierv1alpha1.NativeResultPublished {
 			t.Fatalf("mode %s: result = %+v, want a published ending", mode, result)
 		}
