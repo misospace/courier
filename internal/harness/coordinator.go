@@ -1451,9 +1451,11 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 		if inv.Mode == courierv1alpha1.ModeFixPR && c.status != nil {
 			// A fix-pr round published nothing while its briefs completed, so
 			// the confirmed publication is the run's first evidence of a
-			// pushed commit. It is recorded here, through the same trusted
-			// status seam the per-brief checkpoint used, so the run's last
-			// commit names the head the round pushed to the work branch.
+			// pushed commit — and the first durable record of the round's
+			// completed briefs. It is recorded here, through the trusted
+			// status seam, so the run's last commit names the head the round
+			// pushed and the completed briefs name integration commits the
+			// world now holds beneath it.
 			checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: c.briefs.CompletedBriefs()}
 			if err := c.status.CheckpointPublished(ctx, checkpoint, publication.OID); err != nil {
 				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: the published head was not recorded: %w", err)}
@@ -1609,11 +1611,31 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 	if err != nil {
 		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: soft stop could not observe the work ref: %w", err)}
 	}
-	if !beyond {
+	// A fix-pr round integrates its briefs into the pod-local tree and
+	// publishes once, after its summary, so the work ref can still sit at
+	// the admission anchor while the tree holds the round's unpublished
+	// work. That work is not ordinary pre-existing state: a soft stop must
+	// publish it under the round's summary, never silently drop it.
+	localWork, localWorkChecked := false, false
+	if !beyond && inv.Mode == courierv1alpha1.ModeFixPR && c.publisher != nil {
+		if checker, ok := c.publisher.(PublishableWorkChecker); ok {
+			localWorkChecked = true
+			hasWork, err := checker.HasPublishableWork(ctx)
+			if err != nil {
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: fix-pr publishable work check failed: %w", err)}
+			}
+			localWork = hasWork
+		}
+	}
+	if !beyond && !localWork {
+		reason := "soft stop: the work ref holds no tip beyond the admission anchor"
+		if localWorkChecked {
+			reason = "soft stop: the work ref holds no tip beyond the admission anchor and the integration tree holds no new work"
+		}
 		return executor.HarnessResult{
 			Kind:    courierv1alpha1.NativeResultNoChange,
 			Outcome: executor.OutcomeNoChangeNeeded,
-			Reason:  "soft stop: the work ref holds no tip beyond the admission anchor",
+			Reason:  reason,
 		}
 	}
 	if c.publisher == nil {
@@ -1649,6 +1671,16 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 			}
 		}
 		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: soft stop publication failed: %w", err)}
+	}
+	if inv.Mode == courierv1alpha1.ModeFixPR && c.status != nil {
+		// The round's completed briefs are recorded when the round
+		// publishes: before this point their commits exist only in the
+		// pod-local tree, and a checkpoint must never present work the
+		// world does not hold.
+		checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: c.briefs.CompletedBriefs()}
+		if err := c.status.CheckpointPublished(ctx, checkpoint, publication.OID); err != nil {
+			return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: the published head was not recorded: %w", err)}
+		}
 	}
 	reason := "soft stop: published through the broker"
 	if publication.AlreadyPublished {
@@ -2224,22 +2256,19 @@ func (c *Coordinator) runDelegate(ctx context.Context, call ToolCall, result Too
 	// trusted status path. The unit is not acknowledged complete until the
 	// write is durable; a persistent write failure fails the brief even
 	// though its work is on the branch, because an unacknowledged unit is
-	// re-read from the world first on resume.
-	if c.status != nil {
+	// re-read from the world first on resume. A fix-pr round is the
+	// exception: its briefs commit into the pod-local tree and the round
+	// publishes once, after its summary, so the completed-brief record is
+	// written when the round publishes. A checkpoint must never present a
+	// commit the world does not hold as completed work — the prepared tree
+	// is staging, not a durable record — and a round whose tree is lost is
+	// reopened from the world, not claimed complete from the record.
+	if c.status != nil && !c.fixPRMode {
 		lastCommit := ""
-		if integration.Changed && !c.fixPRMode {
+		if integration.Changed {
 			lastCommit = integration.Commit
 		}
 		checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: c.briefs.CompletedBriefs()}
-		if c.fixPRMode {
-			// A fix-pr round publishes once, after its summary, so nothing is
-			// pushed while its briefs complete: the checkpoint names no
-			// pushed commit, and the round's confirmed publication is
-			// recorded once, when the broker confirms it.
-			for i := range checkpoint.CompletedBriefs {
-				checkpoint.CompletedBriefs[i].Commit = ""
-			}
-		}
 		if err := c.status.CheckpointPublished(ctx, checkpoint, lastCommit); err != nil {
 			result.IsError = true
 			result.Content = noticeBriefRecordPrefix + safeToolError(err)

@@ -339,14 +339,16 @@ func (e *PublicationEngine) OpenPullRequest(ctx context.Context, title, body str
 // read-only.
 //
 // The marker dedup is what lets a lost response stop being a duplicate:
-// before posting, the comment listing is read and an existing marker
-// comment suppresses the post; a listing that could not be read completely
-// is never proof the summary is missing, so a failed listing refuses the
-// post; and a transport-class post failure — the comment may have landed —
-// is reconciled against a fresh listing before the original error is
-// returned. A body with no first line carries no marker and posts directly.
-// The post itself stays a single attempt, deliberately not wrapped in the
-// transport retry loop: a comment is not idempotent at the forge. A
+// before posting, the comment listing is read and a marker match is settled
+// as a receipt (the summary already landed, post nothing), an unverifiable
+// match (delivery uncertain — withhold the post rather than risk a duplicate),
+// or no match (post). A listing that could not be read completely is never
+// proof the summary is missing, so a failed listing refuses the post; and a
+// transport-class post failure — the comment may have landed — is reconciled
+// against a fresh listing under the same three verdicts before the original
+// error is returned. A body with no first line carries no marker and posts
+// directly. The post itself stays a single attempt, deliberately not wrapped
+// in the transport retry loop: a comment is not idempotent at the forge. A
 // transient failure is classified as a transient publication error and a
 // definite broker refusal as a blocked world, exactly like the rest of the
 // publication taxonomy; the caller decides the ending.
@@ -357,16 +359,27 @@ func (e *PublicationEngine) CommentPullRequest(ctx context.Context, body string)
 		if err != nil {
 			return e.classify(err, "the pull request comment listing")
 		}
-		if commentHasMarker(existing, marker) {
+		verdict := reconcileMarker(existing, marker)
+		if verdict == markerReceipt {
+			// This round's summary already landed: post nothing.
 			return nil
+		}
+		if verdict == markerUnverified {
+			return unverifiedMarkerBlocked()
 		}
 	}
 	if err := e.broker.CommentPullRequest(ctx, body); err != nil {
 		if marker != "" && isBrokerRetryable(err) {
 			// The comment may have landed before the response was
 			// lost: reconcile against the listing instead of guessing.
-			if landed, err := e.broker.ListPullRequestComments(ctx); err == nil && commentHasMarker(landed, marker) {
-				return nil
+			if landed, err := e.broker.ListPullRequestComments(ctx); err == nil {
+				verdict := reconcileMarker(landed, marker)
+				if verdict == markerReceipt {
+					return nil
+				}
+				if verdict == markerUnverified {
+					return unverifiedMarkerBlocked()
+				}
 			}
 		}
 		return e.classify(err, "the pull request comment")
@@ -386,15 +399,55 @@ func commentMarker(body string) string {
 	return body
 }
 
-// commentHasMarker reports whether any listed comment carries the marker as
-// its first line.
-func commentHasMarker(comments []forge.Comment, marker string) bool {
+// markerVerdict is what a comment listing says about a round marker.
+type markerVerdict int
+
+const (
+	// markerAbsent says no comment the listing carries matches the marker.
+	markerAbsent markerVerdict = iota
+	// markerReceipt says the publisher's own marker comment is on the pull
+	// request: this round's summary already landed.
+	markerReceipt
+	// markerUnverified says a marker comment is on the pull request but its
+	// author is unverifiable: the comment may be this run's own earlier post
+	// or a stranger's quotation of the marker, and the listing cannot tell
+	// the two apart, so it settles nothing either way.
+	markerUnverified
+)
+
+// reconcileMarker reports what the listing says about the marker. The trusted
+// listing carries the authenticated publisher's own comments beside any
+// comment whose author it cannot verify, so a match with a non-empty author is
+// a receipt and a match with an empty author is unverifiable. A receipt wins
+// over an unverifiable match: the summary is confirmed landed whatever else
+// the listing carries.
+func reconcileMarker(comments []forge.Comment, marker string) markerVerdict {
+	unverified := false
 	for _, comment := range comments {
-		if commentMarker(comment.Body) == marker {
-			return true
+		if commentMarker(comment.Body) != marker {
+			continue
 		}
+		if strings.TrimSpace(comment.Author) == "" {
+			unverified = true
+			continue
+		}
+		return markerReceipt
 	}
-	return false
+	if unverified {
+		return markerUnverified
+	}
+	return markerAbsent
+}
+
+// unverifiedMarkerBlocked reports the withheld post of an unverifiable marker
+// match as a blocked world: this round's summary may already be on the pull
+// request, or the marker may be a stranger's quotation of it, and the listing
+// cannot tell the two apart. Delivery is uncertain, a duplicate post is not
+// recoverable, and the condition needs a resolution the run cannot take, so
+// the run ends classified rather than posting blindly or pushing a head whose
+// round summary cannot be confirmed.
+func unverifiedMarkerBlocked() error {
+	return &PublicationBlockedError{Reason: "the round marker is on a comment whose author the listing cannot verify; the summary post is withheld and delivery is uncertain"}
 }
 
 // expectedTip derives the expected work tip for this incarnation's first

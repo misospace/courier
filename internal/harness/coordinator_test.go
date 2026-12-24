@@ -111,8 +111,10 @@ func TestFixPRRoundPostsOneSummaryAndPublishesOnce(t *testing.T) {
 
 // TestFixPRRoundRecordsThePublishedHeadOnlyAfterTheRoundPublishes pins the
 // durable record of a fix-pr round: while the round's briefs complete nothing
-// is pushed, so their checkpoint names no pushed commit, and the confirmed
-// publication is recorded once, when the round publishes.
+// is pushed and their commits exist only in the pod-local tree, so the
+// checkpoint records them only when the round publishes — a checkpoint must
+// never present a commit the world does not hold as completed work — and the
+// confirmed publication is recorded once, naming the head the round pushed.
 func TestFixPRRoundRecordsThePublishedHeadOnlyAfterTheRoundPublishes(t *testing.T) {
 	gateway := fixPRRoundGateway(t)
 	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
@@ -146,26 +148,73 @@ func TestFixPRRoundRecordsThePublishedHeadOnlyAfterTheRoundPublishes(t *testing.
 			checkpoints = append(checkpoints, patch)
 		}
 	}
-	if len(checkpoints) != 3 {
-		t.Fatalf("checkpoint patches = %d, want one per brief and one for the round's publication", len(checkpoints))
+	if len(checkpoints) != 1 {
+		t.Fatalf("checkpoint patches = %d, want exactly one: the round's completed briefs are recorded when the round publishes, never while their commits are pod-local", len(checkpoints))
 	}
-	for _, patch := range checkpoints[:2] {
-		if patch.LastCommit != "" {
-			t.Fatalf("last commit = %q, want none: a fix-pr round has published nothing yet", patch.LastCommit)
-		}
-		for _, brief := range patch.Checkpoint.CompletedBriefs {
-			if brief.Commit != "" {
-				t.Fatalf("brief %s commit = %q, want none: nothing is pushed while the round works", brief.ID, brief.Commit)
-			}
-		}
-	}
-	final := checkpoints[2]
+	final := checkpoints[0]
 	if final.LastCommit != "remote-1" {
 		t.Fatalf("last commit = %q, want the confirmed publication OID", final.LastCommit)
 	}
 	if len(final.Checkpoint.CompletedBriefs) != 2 {
 		t.Fatalf("completed briefs = %d, want the round's two briefs", len(final.Checkpoint.CompletedBriefs))
 	}
+	for _, brief := range final.Checkpoint.CompletedBriefs {
+		if brief.Commit == "" {
+			t.Fatalf("brief %s commit = %q, want the integration commit the published head now holds", brief.ID, brief.Commit)
+		}
+	}
+}
+
+// TestFixPRSummaryFailureLeavesTheRoundUnrecorded pins the recovery contract
+// of the failed summary post: the round's prepared work stays in the pod-local
+// tree, nothing publishes, and the durable record claims no completed brief —
+// the prepared tree is staging, not a completed-work record. A restart then
+// reopens the work from the world instead of trusting a claim the world cannot
+// confirm, and the run's ending surfaces the delivery failure.
+func TestFixPRSummaryFailureLeavesTheRoundUnrecorded(t *testing.T) {
+	t.Run("a transient comment failure ends the run without a record", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: true, commentErr: brokerUnavailable()}
+		transport := &recordingStatusTransport{}
+		coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+		inv := testInvocation()
+		inv.Mode = courierv1alpha1.ModeFixPR
+		inv.HeadSHA = "abc123def456"
+
+		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+		if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+			t.Fatalf("result = %+v, want an infrastructure failure", result)
+		}
+		if publisher.publishes != 0 {
+			t.Fatalf("publishes = %d, want none: a round whose summary cannot post does not push", publisher.publishes)
+		}
+		for _, patch := range transport.sent() {
+			if patch.Checkpoint != nil {
+				t.Fatal("no completed-brief record may name an unpublished round: the durable record must not present pod-local work as completed")
+			}
+		}
+	})
+
+	t.Run("a withheld summary ends the run blocked-external without a record", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: true, commentErr: &PublicationBlockedError{Reason: "summary withheld"}}
+		transport := &recordingStatusTransport{}
+		coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+		inv := testInvocation()
+		inv.Mode = courierv1alpha1.ModeFixPR
+		inv.HeadSHA = "abc123def456"
+
+		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+		if result.Kind != courierv1alpha1.NativeResultBlockedExternal || result.Outcome != executor.OutcomeBlockedExternal {
+			t.Fatalf("result = %+v, want a blocked-external ending", result)
+		}
+		if publisher.publishes != 0 {
+			t.Fatalf("publishes = %d, want none: a withheld summary does not push", publisher.publishes)
+		}
+		for _, patch := range transport.sent() {
+			if patch.Checkpoint != nil {
+				t.Fatal("no completed-brief record may name an unpublished round")
+			}
+		}
+	})
 }
 
 // TestFixPRRoundWithoutWorkPostsNoSummary pins the other side: a brief whose

@@ -433,18 +433,25 @@ func (a *ForgeAdapter) authenticatedPublisher(ctx context.Context, repo string) 
 	return login, nil
 }
 
-// publisherComments keeps only the comments the authenticated publisher
-// authored, comparing logins case-insensitively as GitHub treats account
-// names: marker reconciliation sees the publisher's own writes only, so a
-// marker anyone else posted never suppresses a post.
-func publisherComments(comments []forge.Comment, publisher string) []forge.Comment {
-	owned := make([]forge.Comment, 0, len(comments))
+// reconcilableComments keeps the comments a marker reconciliation can act on,
+// comparing logins case-insensitively as GitHub treats account names: the
+// authenticated publisher's own writes, and any comment whose author the
+// listing cannot verify. A comment with a verified foreign author is dropped —
+// anyone can quote the marker, so a stranger's marker never reaches
+// reconciliation and never suppresses a post. An unverifiable author is kept
+// rather than dropped: the provider may be describing this run's own earlier
+// post, and a reconciliation that never saw it would read the filtered listing
+// as proof the summary is missing and post a duplicate. The reconciliation
+// tells the two apart by the author field: a marker match with a non-empty
+// author is a receipt, and a match with an empty author withholds.
+func reconcilableComments(comments []forge.Comment, publisher string) []forge.Comment {
+	kept := make([]forge.Comment, 0, len(comments))
 	for _, comment := range comments {
-		if strings.EqualFold(comment.Author, publisher) {
-			owned = append(owned, comment)
+		if strings.TrimSpace(comment.Author) == "" || strings.EqualFold(comment.Author, publisher) {
+			kept = append(kept, comment)
 		}
 	}
-	return owned
+	return kept
 }
 
 // ListComments is the Observer facet of the pinned comment listing: the
@@ -453,15 +460,17 @@ func publisherComments(comments []forge.Comment, publisher string) []forge.Comme
 // number), requires the provider's comment-listing capability, resolves the
 // authenticated publisher, and reads the complete listing on the pinned base
 // repository. A provider without the capability answers forge.ErrUnsupported
-// rather than an empty listing. The listing is filtered to the authenticated
-// publisher's own comments, so the control side only ever sees comments this
-// run's credential could have written; a provider that cannot vouch for its
-// publisher identity fails the listing closed as transient. The read prefers
-// the provider's completeness facet when it exposes one, and an incomplete
-// listing fails closed as transient: a capped listing drops the newest
-// comments, so marker dedup may never read a truncated listing as proof of
-// absence. A provider without the facet is read through ListComments, whose
-// Provider contract implies completeness.
+// rather than an empty listing. The listing carries the authenticated
+// publisher's own comments beside any comment whose author it cannot verify,
+// so marker reconciliation can tell a receipt from an uncertain match; a
+// verified foreign author never reaches it, because anyone can quote the
+// marker. A provider that cannot vouch for its publisher identity fails the
+// listing closed as transient. The read prefers the provider's completeness
+// facet when it exposes one, and an incomplete listing fails closed as
+// transient: a capped listing drops the newest comments, so marker dedup may
+// never read a truncated listing as proof of absence. A provider without the
+// facet is read through ListComments, whose Provider contract implies
+// completeness.
 func (a *ForgeAdapter) ListComments(ctx context.Context, number int) ([]forge.Comment, error) {
 	if number != a.p.PRNumber || a.p.Mode != ModeFixPR {
 		return nil, errors.New("forge adapter: comment listing is outside pinned policy")
@@ -483,13 +492,13 @@ func (a *ForgeAdapter) ListComments(ctx context.Context, number int) ([]forge.Co
 		if !complete {
 			return nil, &providerFailure{message: "forge adapter: comments read failed", cause: incompleteCommentListingError{}}
 		}
-		return publisherComments(comments, publisher), nil
+		return reconcilableComments(comments, publisher), nil
 	}
 	comments, err := a.provider.ListComments(ctx, ref)
 	if err != nil {
 		return nil, &providerFailure{message: "forge adapter: comments read failed", cause: err}
 	}
-	return publisherComments(comments, publisher), nil
+	return reconcilableComments(comments, publisher), nil
 }
 
 func (a *ForgeAdapter) repository(name string) (forge.Repository, bool) {

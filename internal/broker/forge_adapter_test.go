@@ -467,11 +467,13 @@ func (f *commentListingForge) ListCommentsComplete(_ context.Context, ref forge.
 
 // TestForgeAdapterListComments pins the adapter facet of the pinned comment
 // listing: it reads the complete listing on the pinned fix-pr pull request
-// through the completeness facet, refuses a number outside the pinned policy
-// and a non-fix-pr mode before any provider call, answers a provider without
-// the listing capability as unsupported, fails closed as transient when the
-// listing is incomplete, and falls back to the bounded listing for a provider
-// without the completeness facet.
+// through the completeness facet, keeps the publisher's own comments and any
+// comment whose author cannot be verified while dropping verified foreign
+// authors, refuses a number outside the pinned policy and a non-fix-pr mode
+// before any provider call, answers a provider without the listing capability
+// as unsupported, fails closed as transient when the listing is incomplete,
+// and falls back to the bounded listing for a provider without the
+// completeness facet.
 func TestForgeAdapterListComments(t *testing.T) {
 	ctx := context.Background()
 	base := forge.Repository{ID: "1", Canonical: "org/repo", DefaultRef: "main"}
@@ -497,6 +499,43 @@ func TestForgeAdapterListComments(t *testing.T) {
 		}
 		if provider.lastRef.Repo != base.Canonical || provider.lastRef.Number != 7 {
 			t.Fatalf("provider read ref = %#v, want the pinned base repository and number", provider.lastRef)
+		}
+	})
+
+	t.Run("keeps the publisher's own comments and drops verified foreign authors", func(t *testing.T) {
+		provider := &commentListingForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, comments: []forge.Comment{
+			{ID: "1", Body: "mine", Author: "courier-bot"},
+			{ID: "2", Body: "theirs", Author: "someone-else"},
+			{ID: "3", Body: "case variant", Author: "Courier-Bot"},
+		}, complete: true}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments, err := adapter.ListComments(ctx, 7)
+		if err != nil {
+			t.Fatalf("ListComments: %v", err)
+		}
+		if len(comments) != 2 || comments[0].ID != "1" || comments[1].ID != "3" {
+			t.Fatalf("comments = %#v, want the publisher's own comments only: anyone can quote the marker, so a verified foreign author must never reach reconciliation", comments)
+		}
+	})
+
+	t.Run("keeps a comment whose author cannot be verified", func(t *testing.T) {
+		provider := &commentListingForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, comments: []forge.Comment{
+			{ID: "1", Body: "unattributed", Author: ""},
+			{ID: "2", Body: "whitespace author", Author: "  "},
+		}, complete: true}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments, err := adapter.ListComments(ctx, 7)
+		if err != nil {
+			t.Fatalf("ListComments: %v", err)
+		}
+		if len(comments) != 2 {
+			t.Fatalf("comments = %#v, want the unattributed comments kept: the provider may be describing this run's own earlier post, and dropping it would read the listing as proof the summary is missing", comments)
 		}
 	})
 

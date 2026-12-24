@@ -62,10 +62,16 @@ type remoteObserver struct {
 	// double holds and the control path's marker reconciliation reads it.
 	listComments []forge.Comment
 
+	// landAsUnverifiable makes CommentPullRequest record the landed comment
+	// with an empty author: the forge stored the write but cannot attribute
+	// it, the uncertain-delivery case the marker reconciliation withholds on
+	// instead of claiming a receipt or posting a duplicate.
+	landAsUnverifiable bool
+
 	// authenticatedPublisher is the login the double's credential publishes
-	// as: ListComments answers only that author's comments, mirroring the
-	// broker adapter's provenance filter. Empty leaves provenance
-	// unverifiable, and the listing fails.
+	// as: ListComments answers that author's comments and any comment whose
+	// author cannot be verified, mirroring the broker adapter's provenance
+	// filter. Empty leaves provenance unverifiable, and the listing fails.
 	authenticatedPublisher string
 }
 
@@ -168,21 +174,29 @@ func (o *remoteObserver) UpdatePullRequest(context.Context, int, broker.UpdatePu
 
 // CommentPullRequest records the pinned comment write so a fix-pr fixture
 // test can assert the summary reached the forge exactly once, and injects a
-// failure when commentErr is set. The write lands in listComments under the
-// double's publisher login whether or not the post fails, so a lost-response
-// test can reconcile the marker against the listing.
+// failure when commentErr is set. The write lands in listComments — under the
+// double's publisher login, or unattributed when landAsUnverifiable is set —
+// whether or not the post fails, so a lost-response test can reconcile the
+// marker against the listing.
 func (o *remoteObserver) CommentPullRequest(_ context.Context, number int, body string) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.comments++
 	o.commentedNumber, o.commentedBody = number, body
-	o.listComments = append(o.listComments, forge.Comment{Author: o.authenticatedPublisher, Body: body})
+	author := o.authenticatedPublisher
+	if o.landAsUnverifiable {
+		author = ""
+	}
+	o.listComments = append(o.listComments, forge.Comment{Author: author, Body: body})
 	return o.commentErr
 }
 
-// ListComments answers the publisher's own comments only, mirroring the
-// broker adapter's provenance filter: a listing whose authorship cannot be
-// tied to the authenticated publisher fails closed rather than answer.
+// ListComments answers the comments a marker reconciliation can act on,
+// mirroring the broker adapter's provenance filter: the authenticated
+// publisher's own comments and any comment whose author cannot be verified.
+// A comment with a verified foreign author never reaches reconciliation, and
+// a listing whose publisher identity cannot be vouched for fails closed
+// rather than answer.
 func (o *remoteObserver) ListComments(_ context.Context, _ int) ([]forge.Comment, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -191,7 +205,7 @@ func (o *remoteObserver) ListComments(_ context.Context, _ int) ([]forge.Comment
 	}
 	comments := make([]forge.Comment, 0, len(o.listComments))
 	for _, comment := range o.listComments {
-		if strings.EqualFold(comment.Author, o.authenticatedPublisher) {
+		if strings.TrimSpace(comment.Author) == "" || strings.EqualFold(comment.Author, o.authenticatedPublisher) {
 			comments = append(comments, comment)
 		}
 	}
@@ -1460,11 +1474,13 @@ func TestFixPRCommentSuppressesDuplicateSummary(t *testing.T) {
 	}
 }
 
-// TestFixPRCommentMarkerRequiresPublisherProvenance pins the provenance check
-// over marker dedup: a marker comment suppresses this round's summary only
-// when the forge attributes it to the authenticated publisher. A marker line
-// posted by anyone else never reaches reconciliation, so the post goes through
-// instead of being silenced by a stranger's comment.
+// TestFixPRCommentMarkerRequiresPublisherProvenance pins the provenance the
+// marker dedup settles on: a marker comment suppresses this round's summary
+// only when the forge attributes it to the authenticated publisher. A marker
+// line posted by anyone else never reaches reconciliation, so the post goes
+// through instead of being silenced by a stranger's comment; a marker line
+// the listing cannot attribute settles nothing, so the post is withheld
+// rather than risked as a duplicate.
 func TestFixPRCommentMarkerRequiresPublisherProvenance(t *testing.T) {
 	body := "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
 
@@ -1491,6 +1507,20 @@ func TestFixPRCommentMarkerRequiresPublisherProvenance(t *testing.T) {
 			t.Fatalf("forge comments = %d, want the publisher's own marker to suppress the post", f.observer.comments)
 		}
 	})
+
+	t.Run("a marker from an unverifiable author withholds the post", func(t *testing.T) {
+		f := newFixPRBrokerFixture(t)
+		engine := f.engineFor()
+		f.observer.listComments = append(f.observer.listComments, forge.Comment{Author: "", Body: body})
+		err := engine.CommentPullRequest(context.Background(), body)
+		var blocked *PublicationBlockedError
+		if !errors.As(err, &blocked) {
+			t.Fatalf("comment over an unverifiable marker match = %v, want a withheld post", err)
+		}
+		if f.observer.comments != 0 {
+			t.Fatalf("forge comments = %d, want none: an unverifiable marker match may be this run's own earlier post, so a second post must not be risked", f.observer.comments)
+		}
+	})
 }
 
 // lostResponseCommentError is a transient forge write failure: the write's
@@ -1515,6 +1545,28 @@ func TestFixPRCommentRecoversALostResponse(t *testing.T) {
 	}
 	if f.observer.comments != 1 || f.observer.commentedBody != body {
 		t.Fatalf("forge comments = %d body %q, want the landed summary", f.observer.comments, f.observer.commentedBody)
+	}
+}
+
+// TestFixPRCommentWithholdsWhenTheLandedCommentIsUnverifiable pins the
+// uncertain-delivery ending of the ambiguous-failure reconciliation: the post
+// fails at the transport, and the re-list finds the round marker on a comment
+// the listing cannot attribute. Delivery stays uncertain — the run gets a
+// classified withheld ending instead of a phantom success, and no second post
+// is risked against the comment that may already be this run's own.
+func TestFixPRCommentWithholdsWhenTheLandedCommentIsUnverifiable(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	f.observer.commentErr = lostResponseCommentError{}
+	f.observer.landAsUnverifiable = true
+	engine := f.engineFor()
+	body := "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
+	err := engine.CommentPullRequest(context.Background(), body)
+	var blocked *PublicationBlockedError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("comment over an unverifiable landed marker = %v, want a withheld post", err)
+	}
+	if f.observer.comments != 1 {
+		t.Fatalf("forge comments = %d, want exactly the one uncertain post", f.observer.comments)
 	}
 }
 
@@ -1605,6 +1657,12 @@ type summaryGatePublisher struct {
 	order         []string
 	integrations  int
 	landed        []string
+
+	// onPublish runs inside Publish at the instant the publication lands,
+	// the way a reviewer that answers the pushed head would: a test can read
+	// the double's state at that moment and pin what the round left on the
+	// pull request before its head moved.
+	onPublish func(p *summaryGatePublisher)
 }
 
 func (p *summaryGatePublisher) Integrate(_ context.Context, _ IntegrationRequest) (Integration, error) {
@@ -1620,6 +1678,9 @@ func (p *summaryGatePublisher) Publish(context.Context) (Publication, error) {
 	defer p.mu.Unlock()
 	p.publishes++
 	p.order = append(p.order, "publish")
+	if p.onPublish != nil {
+		p.onPublish(p)
+	}
 	if p.publishErr != nil {
 		return Publication{}, p.publishErr
 	}
@@ -1701,6 +1762,37 @@ func TestFinishPostsTheFixPRSummaryBeforeThePublication(t *testing.T) {
 	}
 	if !strings.Contains(publisher.commentedBody, "fix-pr-summary") {
 		t.Fatalf("commented body = %q, want the round's follow-up summary marker", publisher.commentedBody)
+	}
+}
+
+// TestFixPRReviewOnPushReadsTheSummaryAlreadyPosted pins the native order at
+// the instant of the push: a reviewer that answers the pushed head immediately
+// reads exactly one round summary, with the round's marker as its first line,
+// already on the pull request — the summary reached the forge before the
+// round's single publication, so the reviewer never reads a head without the
+// summary that describes it.
+func TestFixPRReviewOnPushReadsTheSummaryAlreadyPosted(t *testing.T) {
+	marker := fixPRSummaryMarker("run-1", "abc123def456")
+	var commentsAtPush int
+	var bodyAtPush string
+	publisher := &summaryGatePublisher{hasWork: true}
+	publisher.onPublish = func(p *summaryGatePublisher) {
+		commentsAtPush, bodyAtPush = p.comments, p.commentedBody
+	}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultPublished {
+		t.Fatalf("result = %+v, want a published changes ending", result)
+	}
+	if commentsAtPush != 1 {
+		t.Fatalf("comments at push = %d, want exactly one: the reviewer answering the pushed head must find the round's summary already there", commentsAtPush)
+	}
+	if !strings.HasPrefix(bodyAtPush, marker) {
+		t.Fatalf("body at push = %q, want the round's marker as its first line", bodyAtPush)
 	}
 }
 

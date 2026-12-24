@@ -317,21 +317,31 @@ one summary that describes the whole round, and publishes once, after that
 summary: the round's single summary must describe the whole round, and it
 must reach the pull request before the round's first push. The price is that
 the round's integrated work stays in that local tree until the publication,
-so a control pod that dies before it — or a round that ends without
-publishing — loses the round's integrated work, because the integration tree
-never leaves the pod. Every other mode keeps its per-brief publish, and a
+because the integration tree never leaves the pod: the prepared tree is
+staging, not a durable record. The checkpoint therefore records a fix-pr
+round's completed briefs only when the round publishes, naming integration
+commits the published head now holds — a durable record never presents a
+commit the world does not hold as completed work. A round whose summary
+cannot post ends classified without pushing, and a round whose tree is lost
+is reopened from the world on relaunch, never claimed complete from the
+record. Every other mode keeps its per-brief publish, and a
 brief that publishes per brief preserves its live partial work when the pod
 dies. The operator soft-stop ending re-observes the work ref and re-confirms
-an already-published tip idempotently. For a fix-pr round, a publisher that
+an already-published tip idempotently; a fix-pr round whose work ref still
+sits at the admission anchor while its tree holds unpublished work publishes
+that work under the round's summary, so a soft stop never silently drops it.
+For a fix-pr round, a publisher that
 reports new integrated work posts the round's summary before that publication;
 a recovered beyond-anchor tip with no new integrated work is confirmed without
 another summary. The optional observation preserves compatibility with
 publishers that do not expose it. The native path also suppresses the summary
 when a declared changes outcome has no
 integrated work behind it, so a no-change attempt posts none; and its marker
-reconciliation reads the comment listing through a trusted route that only
-ever carries the authenticated publisher's own comments, so a marker match
-with unverified provenance never suppresses the post.
+reconciliation reads the comment listing through a trusted route that carries
+the authenticated publisher's own comments and any comment whose author cannot
+be verified: a verified foreign marker never suppresses the post, and an
+unverifiable marker match withholds it, because delivery is uncertain and a
+duplicate post is not recoverable.
 
 The native body is composed by trusted control from the round's own
 evidence: the briefs the round dispatched, in registration order, name the

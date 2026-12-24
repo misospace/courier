@@ -508,6 +508,71 @@ func TestSoftStopFixPRSummaryPrecedesNewPublication(t *testing.T) {
 			t.Fatalf("publishes = %d comments = %d, want neither after the work check fails", publisher.publishes, publisher.commentPosts)
 		}
 	})
+
+	// A fix-pr round integrates its briefs into the pod-local tree and
+	// publishes once, after its summary, so the work ref can still sit at
+	// the admission anchor while the tree holds the round's unpublished
+	// work. That work is published under the round's summary — never
+	// silently dropped — and the completed briefs are recorded when it
+	// publishes.
+	t.Run("unpublished local work at the anchor is published with the summary", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: true}
+		transport := &recordingStatusTransport{}
+		coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+		coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return false, nil }
+		coordinator.setFixPRRound(inv)
+		if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+			t.Fatal(err)
+		}
+		coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+
+		result := coordinator.finishSoftStop(context.Background(), inv)
+		if result.Err != nil || result.Outcome != executor.OutcomeChanges {
+			t.Fatalf("result = %+v, want the local work published under the round's summary", result)
+		}
+		if got := strings.Join(publisher.order, ","); got != "comment,publish" {
+			t.Fatalf("seam order = %q, want the summary before publication", got)
+		}
+		var recorded []StatusPatch
+		for _, patch := range transport.sent() {
+			if patch.Checkpoint != nil {
+				recorded = append(recorded, patch)
+			}
+		}
+		if len(recorded) != 1 || recorded[0].LastCommit != "remote-1" || len(recorded[0].Checkpoint.CompletedBriefs) != 1 {
+			t.Fatalf("checkpoint patches = %+v, want the round's completed briefs recorded once with the confirmed publication", recorded)
+		}
+	})
+
+	t.Run("local work check failure withholds publication at the anchor", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWorkErr: errors.New("work check unavailable")}
+		coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+		coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return false, nil }
+		coordinator.setFixPRRound(inv)
+
+		result := coordinator.finishSoftStop(context.Background(), inv)
+		if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+			t.Fatalf("result = %+v, want an infrastructure failure", result)
+		}
+		if publisher.publishes != 0 || publisher.commentPosts != 0 {
+			t.Fatalf("publishes = %d comments = %d, want neither after the work check fails", publisher.publishes, publisher.commentPosts)
+		}
+	})
+
+	t.Run("no work at the anchor and none in the tree is no change", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: false}
+		coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+		coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return false, nil }
+		coordinator.setFixPRRound(inv)
+
+		result := coordinator.finishSoftStop(context.Background(), inv)
+		if result.Err != nil || result.Outcome != executor.OutcomeNoChangeNeeded {
+			t.Fatalf("result = %+v, want no_change_needed", result)
+		}
+		if publisher.publishes != 0 || publisher.commentPosts != 0 {
+			t.Fatalf("publishes = %d comments = %d, want neither with no work anywhere", publisher.publishes, publisher.commentPosts)
+		}
+	})
 }
 
 // A soft stop acknowledged at a recovered incarnation's first step boundary

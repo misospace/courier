@@ -1207,7 +1207,11 @@ each integrated brief where the mode publishes per brief, end the model loop,
 reconcile status debt, flush active operations, derive the
 outcome, and exit. The soft-stop finish derives `changes`, `no_change_needed`,
 or `blocked_external` from the work-ref snapshot beyond the admission anchor
-via the existing broker snapshot, not from a model declaration. For a run
+via the existing broker snapshot, not from a model declaration. A fix-pr round
+integrates locally and publishes once, so the soft-stop finish also treats
+work integrated into the round's private tree as work to publish while the
+work ref still sits at the anchor — under the round's summary — and never
+silently drops it. For a run
 whose goal opens its pull request, a derived changes ending never claims
 published: the pull-request body is the model's declaration and the latch has
 none to substitute, so the run parks `NeedsHuman` with the branch published
@@ -2100,9 +2104,13 @@ control records the completed brief and the confirmed remote OID through the
 trusted status path. The local commit is a work product; only a
 broker-confirmed remote OID is recorded as `lastCommit`. A local commit is not
 a published commit, and a failed push advances no checkpoint. A fix-pr round
-is the exception: its briefs commit into the private tree and their
-completed-brief record names no pushed commit, because the round publishes
-once with its summary; the confirmed remote OID is recorded then. If the status
+is the exception: its briefs commit into the private tree — staging, not a
+durable record — and the completed-brief record is written when the round
+publishes once with its summary, naming the confirmed remote OID and the
+integration commits the published head now holds; a checkpoint never presents
+a commit the world does not hold as completed work, so a round whose tree is
+lost is reopened from the world on relaunch rather than claimed complete. If
+the status
 write fails, retry idempotently and do not acknowledge the unit complete
 until it is durable. The durability gate is mechanical, not
 model-respected: a status write that failed through its retry budget is
