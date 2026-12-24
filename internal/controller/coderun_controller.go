@@ -28,6 +28,7 @@ import (
 	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/extcap"
 	"github.com/misospace/courier/internal/forge"
+	couriergit "github.com/misospace/courier/internal/git"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/skills"
 	"github.com/misospace/courier/internal/source"
@@ -3711,6 +3712,7 @@ type terminationMessage struct {
 	Reason          string                                   `json:"reason"`
 	Outcome         string                                   `json:"outcome"`
 	ResultKind      string                                   `json:"result_kind,omitempty"`
+	PublishedHead   string                                   `json:"published_head,omitempty"`
 	Category        string                                   `json:"category,omitempty"`
 	Summary         *courierv1alpha1.RunTelemetry            `json:"summary"`
 	WorkspaceSafety *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspace_safety,omitempty"`
@@ -4121,7 +4123,11 @@ func trustedNativeResult(run *courierv1alpha1.CoderRun, pod *corev1.Pod) (courie
 	}
 	if message, valid := parseCoordinatorTermination(pod); valid {
 		if kind := nativeResultKindOf(message); kind != "" {
-			return courierv1alpha1.NativeResult{Kind: kind, Reason: strings.TrimSpace(message.Reason)}, true
+			result := courierv1alpha1.NativeResult{Kind: kind, Reason: strings.TrimSpace(message.Reason)}
+			if kind == courierv1alpha1.NativeResultPublished && message.ExitCode == 0 && couriergit.ValidOID(message.PublishedHead) {
+				result.PublishedHead = message.PublishedHead
+			}
+			return result, true
 		}
 	}
 	return courierv1alpha1.NativeResult{}, false
