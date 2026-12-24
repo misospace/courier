@@ -326,11 +326,26 @@ briefs integrate into the local integration tree and stay there until that
 publication, so a control pod that dies before the publication loses the
 round's integrated work — the price of a summary that is the round's own and
 that lands before the round's first push. Every other mode keeps its
-per-brief publish cadence. The operator soft-stop ending publishes a derived
-changes outcome directly, without a summary post: the model never declared
-the round's summary, and in a run governed by this contract the remote tip
-beyond the anchor implies the round's own publication, which a resumed
-incarnation re-confirms idempotently.
+per-brief publish cadence.
+
+Because a fix-pr round's work is local until it publishes, the round's briefs
+are not durably complete until then. The durable checkpoint records a brief
+only once its work is published, so a checkpoint never presents a commit that
+exists only in a lost local tree as completed work for a recovery coordinator
+to skip; the round records its briefs, with the confirmed published head,
+when it publishes.
+
+The operator soft-stop ending derives its outcome from the world the pod can
+see, not from the remote work ref alone. A live work ref holding a tip beyond
+the admission anchor is one ground for a derived changes outcome, and so is
+the control pod's own integration tree holding work the remote never
+received: a soft stop that finds such work publishes it instead of reporting
+no change and losing it with the pod. Because that publication is the round's
+first push, the round's summary posts before it, carrying the trusted
+fallback body — the model never declared a summary for a run the latch
+ended. A soft stop that only re-confirms an already-published tip posts
+nothing, because that round already posted its summary. A resumed incarnation
+re-confirms an already-published tip idempotently.
 The native path also suppresses the summary when a declared changes
 outcome has no integrated work behind it, so a no-change attempt posts
 none; and its marker reconciliation reads the comment listing through a
@@ -1643,7 +1658,8 @@ integrates, the model turn loop ends, then a dedicated soft-stop finish path
 reconciles status debt, flushes
 active operations, and derives the outcome from the world rather than trusting a
 model declaration: `changes` iff the run's work ref holds a tip beyond the
-admission anchor, then republish through the broker (whose re-confirm is
+admission anchor or the control pod's own integration tree holds work the
+remote never received, then republish through the broker (whose re-confirm is
 idempotent); otherwise `no_change_needed`. A broker publication block promotes
 the outcome to `blocked_external`. The latch, not the model, owns this decision
 and enforces exit.
@@ -1815,9 +1831,12 @@ world wins on conflict.
   briefs with their compact handoffs (`id`, summary, commit). PR/phase state,
   branch, and last-pushed commit belong to ordinary run status and are recovered
   or verified from the external world where applicable; they are not checkpoint
-  fields. Compact handoffs keep this well under etcd's ~1.5 MB object limit.
-  The current `Checkpoint` type and trusted status contract are detailed in
-  [HARNESS.md](./HARNESS.md).
+  fields. A brief is recorded as completed only once its work is published: a
+  commit that exists only in a control pod's local tree is not world state, and
+  a checkpoint that presented it as completed would tell a resumed coordinator
+  to skip work the world never received. Compact handoffs keep this well under
+  etcd's ~1.5 MB object limit. The current `Checkpoint` type and trusted status
+  contract are detailed in [HARNESS.md](./HARNESS.md).
 - **Re-read on resume (the world):** git branch and commits, PR state, CI status,
   source/dispatch state. Never checkpointed; always looked up.
 - **Workspace: ephemeral `emptyDir`,** rebuilt from git on every start. Nothing
@@ -5497,7 +5516,7 @@ control code — registration grants no shell, forge, or Kubernetes authority.
   registration and to the operator's own identity — instead of duplicating it
   into two, and the chart's label-source guard accepts the seam as a
   credential argument, mirroring the Go rule.
-   GitHub App authentication can replace the static identity for operator observation and admission reads, and can supply secure brokers' forge and git credentials. The operator retains the private key, refreshes its own read-only tokens, and mints and rotates short-lived tokens into that run's credentials Secret — one token per pinned repository, each carrying only the permissions the run needs against that repository, because GitHub applies an installation token's permissions to every repository the token names: the base repository's token carries the publication writes (issues, pull requests) and the reads that gate them but no contents write, and the work repository's token carries contents write for fetch and push plus administration read so the broker can establish the pinned work ref's effective protection before serving, but no publication write; a same-repository run is the one case whose single token legitimately carries both profiles. Every secure App-mode run also mints a second, read-scoped token per pinned repository: it carries only the read permissions the model-facing `/v1/forge/call` vocabulary needs and never a write scope, and the broker serves that route through a client bound to this profile whose transport refuses a write method before any token is spent, so a regression in the route vocabulary cannot reach a write-capable credential. The read profile is a credential of its own, never a copy of the write token: an entry whose read token aliases its write token is malformed — the operator refuses it when rendering the document, and the broker's per-read validation and the launcher's freshness and create-race checks re-establish the same distinctness, so a drifted Secret can never hand the write credential to the model-facing reader. The document shape carries both profiles per entry; legacy git-transport documents omit the read profile. A document-shape version bump refuses across image generations in both directions, so an operator upgrade that moves the version breaks in-flight App-mode runs' credentials until their topology relaunches — drained like a static↔App switch, never served half-recognized. An existing credentials Secret is only trusted or updated once it is proven controlled by this exact run UID, its document owner and endpoint match the run's pinned identity, and a create that loses a race re-reads and re-validates the winner; a foreign or stale-owner object fails closed rather than being read or overwritten. The broker reads the Secret through the API server and never sees the private key or a pod-environment credential, and it asks for a token by full owner/name identity, so a fetch, push, or API request against one repository is never accompanied by a token minted for another. App mode never falls back to a static token, and a run whose pinned repositories have different owners cannot launch. The broker's git credential provider serves the token only for the run's pinned base and work repositories, and the broker refuses a token document whose shape it does not fully recognize. Rotation runs at launch and from the running-phase observer: a run that no observer supervises simply lets its tokens expire, and its broker then refuses every App-mode operation — fail-closed, never a silent fallback — until relaunch or the next supervised pass re-mints. See [HARNESS.md](./HARNESS.md) for setup and limits. Label discovery and settlement still use the static credential chain.
+   GitHub App authentication can replace the static identity for operator observation and admission reads, and can supply secure brokers' forge and git credentials. The operator retains the private key, refreshes its own read-only tokens, and mints and rotates short-lived tokens into that run's credentials Secret — one token per pinned repository, each carrying only the permissions the run needs against that repository, because GitHub applies an installation token's permissions to every repository the token names: the base repository's token carries the publication writes (issues, pull requests) and the reads that gate them but no contents write, and the work repository's token carries contents write for fetch and push plus administration read so the broker can establish the pinned work ref's effective protection before serving, but no publication write; a same-repository run is the one case whose single token legitimately carries both profiles. Every secure App-mode run also mints a second, read-scoped token per pinned repository: it carries only the read permissions the model-facing `/v1/forge/call` vocabulary needs and never a write scope, and the broker serves that route through a client bound to this profile whose transport refuses a write method before any token is spent, so a regression in the route vocabulary cannot reach a write-capable credential. The read profile is a credential of its own, never a copy of the write token: an entry whose read token aliases its write token is malformed — the operator refuses it when rendering the document, and the broker's per-read validation and the launcher's freshness and create-race checks re-establish the same distinctness, so a drifted Secret can never hand the write credential to the model-facing reader. The document shape carries both profiles per entry; legacy git-transport documents omit the read profile. The document also names the publisher the credential publishes as — the App's bot account — because an installation token cannot authenticate the account endpoint and so cannot name its own identity: the operator resolves the App slug from the installation record it already reads with the App assertion and hands the bot login to the broker, and a broker that cannot name its publisher refuses to start rather than publishing under an unverifiable identity. A document-shape version bump refuses across image generations in both directions, so an operator upgrade that moves the version breaks in-flight App-mode runs' credentials until their topology relaunches — drained like a static↔App switch, never served half-recognized. An existing credentials Secret is only trusted or updated once it is proven controlled by this exact run UID, its document owner and endpoint match the run's pinned identity, and a create that loses a race re-reads and re-validates the winner; a foreign or stale-owner object fails closed rather than being read or overwritten. The broker reads the Secret through the API server and never sees the private key or a pod-environment credential, and it asks for a token by full owner/name identity, so a fetch, push, or API request against one repository is never accompanied by a token minted for another. App mode never falls back to a static token, and a run whose pinned repositories have different owners cannot launch. The broker's git credential provider serves the token only for the run's pinned base and work repositories, and the broker refuses a token document whose shape it does not fully recognize. Rotation runs at launch and from the running-phase observer: a run that no observer supervises simply lets its tokens expire, and its broker then refuses every App-mode operation — fail-closed, never a silent fallback — until relaunch or the next supervised pass re-mints. See [HARNESS.md](./HARNESS.md) for setup and limits. Label discovery and settlement still use the static credential chain.
 - With the App configured, the legacy coordinator path (#871) gets the same
   refreshable credential shape for its git checkout, fetch, push, and rebase:
   the launcher mints the run's installation-token document with the
