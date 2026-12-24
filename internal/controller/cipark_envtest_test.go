@@ -2960,9 +2960,9 @@ func TestEnvtestCIParkCapacityWaitSurvivesReviewWindowExpiry(t *testing.T) {
 // CI failure-settlement path before the repair it authorizes. When a
 // transient review read has anchored the window and the first observation
 // of a repairable failure arrives at or after the deadline, the failure has
-// not been observed twice, so the settlement requeues — the deadline spends
-// the window instead of parking, and the second observation settles the
-// failure and launches the repair.
+// not been observed twice, so the settlement requeues — the window's park
+// skips it rather than parking, the window stays armed, and the second
+// observation settles the failure and launches the repair.
 func TestEnvtestCIParkFailureSettlementSurvivesReviewWindowExpiry(t *testing.T) {
 	if envtestClient == nil {
 		t.Skip("KUBEBUILDER_ASSETS is not set")
@@ -3010,9 +3010,8 @@ func TestEnvtestCIParkFailureSettlementSurvivesReviewWindowExpiry(t *testing.T) 
 	if got := settling.Status.Phase; got != courierv1alpha1.PhaseVerifying {
 		t.Fatalf("phase after the first failure observation past the deadline = %q, want Verifying: the failure-settlement path must not be stopped before it is exhausted", got)
 	}
-	if settling.Status.NoChangeSettleRetrySince != nil {
-		t.Fatalf("NoChangeSettleRetrySince = %#v after the settlement began past the deadline, want the anchor spent: the window bounded the settle wait, not this settlement",
-			settling.Status.NoChangeSettleRetrySince)
+	if settling.Status.NoChangeSettleRetrySince == nil {
+		t.Fatal("NoChangeSettleRetrySince = nil, want the window still anchored: the settlement is exempt from this wake's park, not a disarm of the window")
 	}
 	if settling.Status.CIPark == nil || settling.Status.CIPark.Head != "sha-1" {
 		t.Fatalf("park = %#v, want the sha-1 park still holding through the settlement", settling.Status.CIPark)
@@ -3034,6 +3033,77 @@ func TestEnvtestCIParkFailureSettlementSurvivesReviewWindowExpiry(t *testing.T) 
 	}
 	if repaired.Status.NoChangeSettleRetrySince != nil {
 		t.Fatalf("NoChangeSettleRetrySince = %#v after the repair launched, want nil", repaired.Status.NoChangeSettleRetrySince)
+	}
+}
+
+// TestEnvtestCIParkFailureSettleFlapParksAtTheReviewWindow pins the review's
+// finding on f1de6e7: exempting a failure settlement from the window's park
+// must not disarm the window. When a transient review read has anchored the
+// window and the first observation of a repairable failure arrives at or after
+// the deadline, the settlement survives the park — but if CI then returns
+// green instead of failing a second time, the flap clears the settlement's
+// recorded candidate and the still-anchored window parks the run, so a
+// recurring flap cannot keep the run in Verifying forever.
+func TestEnvtestCIParkFailureSettleFlapParksAtTheReviewWindow(t *testing.T) {
+	if envtestClient == nil {
+		t.Skip("KUBEBUILDER_ASSETS is not set")
+	}
+	adapter := &ciparkSource{}
+	policy := ciparkPolicy(2)
+	// The park window outlives the review-read bound: at the anchor's
+	// deadline the flap is still inside the park's own window, so only the
+	// review-read check could end the run.
+	policy.ObservationWindowSeconds = 3600
+	h := newCIParkHarnessMode(t, "cipark-failure-settle-flap-parks", policy, adapter, courierv1alpha1.ModeFixPR)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	h.reconciler.Now = func() time.Time { return now }
+	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
+		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
+	})
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		return PRFeedbackEvidence{}, transientResolutionError{}
+	})
+	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
+	declared := h.run()
+	declared.Status.DeclaredNoChange = true
+	if err := envtestClient.Status().Update(context.Background(), declared); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two green observations settle the park and anchor the retry window on
+	// sha-1; the green settle's fence-less close is delivered with it.
+	h.world.set(greenObservation("sha-1", "build"))
+	h.reconcile()
+	h.reconcile()
+	anchored := h.run()
+	if anchored.Status.NoChangeSettleRetrySince == nil {
+		t.Fatal("NoChangeSettleRetrySince = nil, want the transient read to anchor the retry window")
+	}
+
+	// The review-read deadline passes and the first observation of a
+	// repairable failure arrives: the settlement is exempt from the park, so
+	// the run keeps waiting.
+	now = anchored.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound)
+	h.world.set(redObservation("sha-1", "build"))
+	h.reconcile()
+	if got := h.phase(); got != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase after the first failure observation past the deadline = %q, want Verifying", got)
+	}
+
+	// CI returns green instead of failing a second time: the flap clears the
+	// settlement's recorded candidate, and the still-anchored window parks
+	// the run — the exemption did not disarm it.
+	h.world.set(greenObservation("sha-1", "build"))
+	h.reconcile()
+	if got := h.phase(); got != courierv1alpha1.PhaseNeedsHuman {
+		t.Fatalf("phase after the green flap = %q, want NeedsHuman: a recurring flap must not hold the run in Verifying forever", got)
+	}
+	parked := h.run()
+	if parked.Status.CIPark != nil {
+		t.Fatalf("status.cipark = %#v after the bounded park, want the abandon to have cleared the record", parked.Status.CIPark)
+	}
+	if len(adapter.admissionSource.reports) != 1 {
+		t.Fatalf("source reports = %#v, want exactly one blocked NeedsHuman report", adapter.admissionSource.reports)
 	}
 }
 

@@ -843,16 +843,6 @@ func (r *CoderRunReconciler) resumeCIPark(ctx context.Context, run *courierv1alp
 	if !failureSettled {
 		// The failure must be observed failing twice in a row before it may
 		// wake a coordinator, so a flapping report never spends an attempt.
-		// A settlement past the review-read deadline spends the anchor here:
-		// the window bounded the settle wait, not this settlement, which its
-		// own bounds govern — the deadline must not park it mid-flight.
-		if r.noChangeSettleRetryExpired(run) {
-			before := run.DeepCopy()
-			run.Status.NoChangeSettleRetrySince = nil
-			if err := r.patchStatus(ctx, before, run); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
 		return r.ciparkWait(ctx, run, observation, ciparkPollDelay)
 	}
 	if r.ciparkWindowExpired(park, policy) {

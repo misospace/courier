@@ -2145,8 +2145,13 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 		// A CI-park requeue is still a verification wait, so the anchored
 		// no-change retry window bounds it too: once the window passes a
 		// declared no-change run parks for an operator instead of requeueing
-		// and holding its source item past the bound (#1159).
-		if run.Status.Phase == courierv1alpha1.PhaseVerifying && r.noChangeSettleRetryExpired(run) {
+		// and holding its source item past the bound (#1159). A failure
+		// settlement awaiting its second observation is exempt, since parking
+		// would stop an authorized repair mid-recovery. The exemption reads
+		// the settlement's recorded candidate, so a green or pending flap
+		// clears it and parks at the window again.
+		if run.Status.Phase == courierv1alpha1.PhaseVerifying && r.noChangeSettleRetryExpired(run) &&
+			run.Status.FailedCheckFingerprint == "" {
 			return r.parkNoChangeSettleRetryExpired(ctx, run, observation.PR, observation)
 		}
 		return result, nil
