@@ -350,10 +350,13 @@ the admission anchor is one ground for a derived changes outcome, and so is
 the control pod's own integration tree holding work the remote never
 received: a soft stop that finds such work publishes it instead of reporting
 no change and losing it with the pod. Because that publication is the round's
-first push, the round's summary posts before it, carrying the trusted
-fallback body — the model never declared a summary for a run the latch
-ended. A soft stop that only re-confirms an already-published tip posts
-nothing, because that round already posted its summary. A resumed incarnation
+first push, the round's summary posts before it, carrying the round summary
+the model declared on its final turn when the stopped run declared one, and
+the trusted fallback body only when the stop ended the round before a valid
+declaration existed; the latch owns the ending, not the summary's content —
+the outcome stays world-derived and a declared outcome never overrides it. A
+soft stop that only re-confirms an already-published tip posts nothing,
+because that round already posted its summary. A resumed incarnation
 re-confirms an already-published tip idempotently.
 The native path also suppresses the summary when a declared changes
 outcome has no integrated work behind it, so a no-change attempt posts
