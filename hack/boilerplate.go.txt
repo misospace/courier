@@ -2,3 +2,5 @@
 Copyright 2026 The Courier Authors.
 SPDX-License-Identifier: AGPL-3.0-only
 */
+
+//lint:file-ignore SA1019 controller-gen still emits deprecated Quantity.DeepCopy calls in generated deepcopy code
