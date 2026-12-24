@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 
 	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/topology"
@@ -26,7 +26,7 @@ func TestRunLabelValueDistinguishesRunsSharingAPrefix(t *testing.T) {
 		t.Fatalf("runs sharing a 63-character prefix collide on the run label: %q", one)
 	}
 	for name, value := range map[string]string{overflowRunOne: one, overflowRunTwo: two} {
-		if errs := validation.IsValidLabelValue(value); len(errs) > 0 {
+		if errs := content.IsLabelValue(value); len(errs) > 0 {
 			t.Fatalf("RunLabelValue(%q) = %q is not a valid label value: %v", name, value, errs)
 		}
 		if again := executor.RunLabelValue(name); again != value {

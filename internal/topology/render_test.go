@@ -19,6 +19,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -1170,7 +1171,7 @@ func TestRunLabelValueStaysValidBoundedAndDistinct(t *testing.T) {
 	seen := map[string]string{}
 	for _, name := range names {
 		value := RunLabelValue(name)
-		if errs := validation.IsValidLabelValue(value); len(errs) > 0 {
+		if errs := content.IsLabelValue(value); len(errs) > 0 {
 			t.Errorf("run label value for run %q = %q: %v", name, value, errs)
 		}
 		if again := RunLabelValue(name); again != value {
