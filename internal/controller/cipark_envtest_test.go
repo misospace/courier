@@ -2849,6 +2849,112 @@ func TestEnvtestCIParkRepairClearsRetryAnchor(t *testing.T) {
 	}
 }
 
+// TestEnvtestCIParkCapacityWaitSurvivesReviewWindowExpiry pins the review's
+// finding on c5806a7: a CI-park capacity wait is not a human decision. When a
+// transient review read has anchored the retry window and CI then fails and
+// settles repairable while the lane has no room, the repair still has its
+// authorized attempts — the review-read deadline must not terminalize the
+// slot wait, which keeps its own recovery path (the slot, or the park window's
+// hand-off).
+func TestEnvtestCIParkCapacityWaitSurvivesReviewWindowExpiry(t *testing.T) {
+	if envtestClient == nil {
+		t.Skip("KUBEBUILDER_ASSETS is not set")
+	}
+	adapter := &ciparkSource{}
+	policy := ciparkPolicy(2)
+	// The park window outlives the review-read bound: at the anchor's deadline
+	// the capacity wait is still inside the park's own window, so only the
+	// review-read check could end the run.
+	policy.ObservationWindowSeconds = 3600
+	h := newCIParkHarnessMode(t, "cipark-capacity-wait-survives-review-window", policy, adapter, courierv1alpha1.ModeFixPR)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	h.reconciler.Now = func() time.Time { return now }
+	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
+		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
+	})
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		return PRFeedbackEvidence{}, transientResolutionError{}
+	})
+	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
+	declared := h.run()
+	declared.Status.DeclaredNoChange = true
+	if err := envtestClient.Status().Update(context.Background(), declared); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two green observations settle the park and anchor the retry window on
+	// sha-1; the green settle's fence-less close is delivered with it.
+	h.world.set(greenObservation("sha-1", "build"))
+	h.reconcile()
+	h.reconcile()
+	anchored := h.run()
+	if anchored.Status.NoChangeSettleRetrySince == nil {
+		t.Fatal("NoChangeSettleRetrySince = nil, want the transient read to anchor the retry window")
+	}
+
+	// The lane loses its room: suspend it so the settled repair waits for a
+	// slot instead of launching.
+	var lane courierv1alpha1.LaneProfile
+	if err := envtestClient.Get(context.Background(), client.ObjectKey{Namespace: h.run().Namespace, Name: h.laneName}, &lane); err != nil {
+		t.Fatal(err)
+	}
+	if lane.Annotations == nil {
+		lane.Annotations = map[string]string{}
+	}
+	lane.Annotations[courierv1alpha1.SuspendAnnotation] = "true"
+	if err := envtestClient.Update(context.Background(), &lane); err != nil {
+		t.Fatal(err)
+	}
+
+	// The failure settles on two observations; the repair is authorized but
+	// the lane has no room, so the run waits for the slot. The review-read
+	// window bounded the settle wait, not this slot wait: it is spent.
+	h.world.set(redObservation("sha-1", "build"))
+	h.reconcile()
+	h.reconcile()
+	waiting := h.run()
+	if got := waiting.Status.Phase; got != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase after the settled failure on a full lane = %q, want Verifying", got)
+	}
+	if waiting.Status.NoChangeSettleRetrySince != nil {
+		t.Fatalf("NoChangeSettleRetrySince = %#v after the capacity wait began, want the anchor spent: the review-read window bounded the settle wait, not the slot wait",
+			waiting.Status.NoChangeSettleRetrySince)
+	}
+
+	// Past the review-read deadline the capacity wait keeps its own recovery
+	// path: still Verifying, still parked, no report — the repair has not
+	// exhausted its authorized attempts.
+	now = anchored.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound)
+	h.reconcile()
+	if got := h.phase(); got != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase past the review-read deadline = %q, want Verifying: the capacity wait is not a human decision", got)
+	}
+	still := h.run()
+	if still.Status.NoChangeSettleRetrySince != nil {
+		t.Fatalf("NoChangeSettleRetrySince = %#v, want still nil", still.Status.NoChangeSettleRetrySince)
+	}
+	if still.Status.CIPark == nil || still.Status.CIPark.Head != "sha-1" {
+		t.Fatalf("park = %#v, want the sha-1 park still holding", still.Status.CIPark)
+	}
+	if len(adapter.admissionSource.reports) != 0 {
+		t.Fatalf("source reports = %#v, want none: the run is waiting for a slot, not parked", adapter.admissionSource.reports)
+	}
+	if len(adapter.releases) != 1 || len(adapter.parks) != 1 {
+		t.Fatalf("releases = %d, notices = %d; want the green settle's close and one notice, no duplication", len(adapter.releases), len(adapter.parks))
+	}
+
+	// The wait's own recovery path still works: the lane has room again, and
+	// the authorized repair launches.
+	delete(lane.Annotations, courierv1alpha1.SuspendAnnotation)
+	if err := envtestClient.Update(context.Background(), &lane); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if got := h.phase(); got != courierv1alpha1.PhaseClaimed {
+		t.Fatalf("phase after the lane has room again = %q, want Claimed: the capacity wait's recovery path is the repair itself", got)
+	}
+}
+
 // TestEnvtestCIParkExpiryParkAfterRepairSettlesSourceSide pins the expiration
 // park's source-side settlement across a repair: the repaired head gets its
 // own retry window (the old head's spent deadline does not carry over), and

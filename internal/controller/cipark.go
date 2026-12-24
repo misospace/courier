@@ -858,7 +858,17 @@ func (r *CoderRunReconciler) resumeCIPark(ctx context.Context, run *courierv1alp
 	}
 	if !available {
 		// The slot is reacquired, never assumed: the run stays parked until
-		// the lane has room.
+		// the lane has room. The anchored review-read window bounded the
+		// settle wait, not this slot wait, so it is spent here: the capacity
+		// wait keeps its own recovery path — the slot, or the park window's
+		// hand-off — instead of parking a repair that still has attempts.
+		if run.Status.NoChangeSettleRetrySince != nil {
+			before := run.DeepCopy()
+			run.Status.NoChangeSettleRetrySince = nil
+			if err := r.patchStatus(ctx, before, run); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		return r.ciparkWait(ctx, run, observation, capacityRequeueDelay)
 	}
 	attempt := park.Attempts + 1
