@@ -331,6 +331,12 @@ type OperatorPatch struct {
 	NoChangeSettleRetrySince *metav1.Time                             `json:"noChangeSettleRetrySince,omitempty"`
 	PR                       string                                   `json:"pr,omitempty"`
 	WorkspaceSafety          *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
+	// WorkspaceLoss is the operator-owned durable receipt that a
+	// capacity-exhaustion run's workspace is no longer accessible (#1175). It
+	// is set once — the first observation is final — and never cleared, so a
+	// patch can never re-stamp or remove a recorded loss.
+	// +optional
+	WorkspaceLoss *courierv1alpha1.WorkspaceLossRecord `json:"workspaceLoss,omitempty"`
 	// SourceReceipt is replaceable: a re-claim rotates the source fencing
 	// token and the caller re-emits the changed value so settlement fences
 	// against the live claim (#388). It is emitted only when non-empty, so a

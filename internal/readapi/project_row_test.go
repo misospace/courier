@@ -221,6 +221,7 @@ func TestRowAttemptClass(t *testing.T) {
 // hold the controller itself gates on, not just the phase exemption.
 func TestRowAttemptBasisTruthfulness(t *testing.T) {
 	const unsafeHold = "unsafe workspace evidence holds ownership of partial work"
+	const lostWorkspaceHold = "workspace is no longer accessible: edits not pushed to the remote are lost; ownership is held until an operator settles or restarts the attempt"
 
 	exhaustion := rowRun("ownership", courierv1alpha1.PhaseBlockedExternal)
 	exhaustion.Status.TerminalDiagnostic = &courierv1alpha1.TerminalDiagnostic{
@@ -229,6 +230,15 @@ func TestRowAttemptBasisTruthfulness(t *testing.T) {
 	exhaustion.Status.Conditions = []metav1.Condition{{
 		Type: courierv1alpha1.ConditionCapacityRecovery, Status: metav1.ConditionFalse, Reason: CapacityRecoveryUnsafeWork,
 	}}
+
+	lostWorkspace := rowRun("lost-workspace", courierv1alpha1.PhaseBlockedExternal)
+	lostWorkspace.Status.TerminalDiagnostic = &courierv1alpha1.TerminalDiagnostic{
+		Category: courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion,
+	}
+	lostWorkspace.Status.Conditions = []metav1.Condition{{
+		Type: courierv1alpha1.ConditionCapacityRecovery, Status: metav1.ConditionFalse, Reason: CapacityRecoveryUnsafeWork,
+	}}
+	lostWorkspace.Status.WorkspaceLoss = &courierv1alpha1.WorkspaceLossRecord{ObservedAt: metav1.NewTime(testNow)}
 
 	retryHold := rowRun("retry-hold", courierv1alpha1.PhaseFailed)
 	retryHold.Status.RetryRequest = &courierv1alpha1.RetryRequest{State: courierv1alpha1.RetryRequestStateRequested}
@@ -245,6 +255,10 @@ func TestRowAttemptBasisTruthfulness(t *testing.T) {
 		{
 			name: "capacity-ownership-hold-stated", run: exhaustion,
 			wantClass: AttemptParked, wantBasis: unsafeHold,
+		},
+		{
+			name: "lost-workspace-hold-stated", run: lostWorkspace,
+			wantClass: AttemptParked, wantBasis: lostWorkspaceHold,
 		},
 		{
 			name: "retry-hold-stated", run: retryHold,
