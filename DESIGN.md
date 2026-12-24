@@ -4943,10 +4943,14 @@ Manual recovery for ambiguous or unsupported handoffs is item-specific:
   Settlement does not fence this manual restart: unsafe evidence stops
   settlement before any source call, and explicit retry refuses
   BlockedExternal, so the settlement idempotency key and the settlement
-  generation fences never run on this path. The restart confirmation must
-  instead bind to the current attempt through the source's operator recovery:
-  writer-liveness refusal, a confirmation token pinned to the records the
-  operator read, and a fresh generation that leaves the old one fenced.
+  generation fences never run on this path. The operator first verifies the
+  source item's current attempt is the recorded one — a missing pod object
+  never proves a dead writer — and the restart confirmation must bind to that
+  attempt through the source's operator recovery: writer-liveness refusal, a
+  confirmation token pinned to the records the operator read, and a fresh
+  generation that leaves the old one fenced. When the source cannot fence the
+  release to the recorded attempt, the operator escalates instead of
+  restarting.
 
 ## Sources
 

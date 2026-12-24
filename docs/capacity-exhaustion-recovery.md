@@ -101,23 +101,36 @@ Try the least invasive option that fits what you confirmed.
       below this is the `note` field, which Dispatch records in the item
       history. The retained run, its diagnostic, and its loss record stay as
       the audit trail.
-   3. **Confirm no writer.** Confirm that every pod of the run has
-      terminated and that the source shows no live or settling writer for
-      the attempt. The source's run ledger is advisory: a worker that never
-      reported reads as `unknown`, so your own pod check is the
-      confirmation.
-   4. **Release through the fenced recovery.** For a Dispatch PR-fix item,
-      call `POST /api/pr-fix-queue/requeue`. When the item's current
-      generation was handed out, the first call returns a confirmation
-      prompt whose `confirmSnapshot` field carries the token; call again
-      with `confirmWriterDead: true` and that token as `snapshotToken`.
-      Dispatch refuses while the run ledger shows a live or settling writer,
-      refuses a token that no longer matches the hand-out records it read,
-      and mints a fresh generation under a compare-and-set pinned to those
-      records, so a stale confirmation releases nothing and the old generation
-      stays fenced. For any other item or source, use its equivalent
-      attempt-fenced operator recovery. If the source cannot fence the release
-      to the current attempt — the Dispatch issue `unclaim` endpoint is not
+   3. **Confirm the writer is gone.** A missing pod object does not prove the
+      process stopped: a force-deleted pod on a partitioned node can keep
+      running. Confirm writer death with evidence beyond the pod objects:
+      check the branch or PR on the forge and the source for any activity
+      from the old attempt since the loss record's `observedAt`, and confirm
+      the source shows no live or settling writer for the attempt. The
+      source's run ledger is advisory: a worker that never reported reads as
+      `unknown`. If you cannot establish that the writer is gone, leave the
+      hold and escalate instead of restarting.
+   4. **Release through the fenced recovery.** First verify on the source
+      that the item's current attempt is the lost run's recorded attempt: for
+      a Dispatch PR-fix item, compare the generation carried in the run's
+      `spec.workItemID` with the item's current generation on Dispatch. If
+      they differ, or the item is not QUEUED with a hand-out at that
+      generation, leave the hold and escalate. The requeue below releases
+      whatever owns the item now, and it accepts BLOCKED, PARKED, and FIXED
+      items without any writer-death confirmation. When the item is QUEUED
+      with a hand-out at the lost run's generation, call
+      `POST /api/pr-fix-queue/requeue`. The first call returns a confirmation
+      prompt that names the recorded hand-out holders when any are present
+      and carries a token in its `confirmSnapshot` field; confirm the named
+      holders are the lost run's attempt, then call again with
+      `confirmWriterDead: true` and that token as `snapshotToken`. Dispatch
+      refuses while the run ledger shows a live or settling writer, refuses a
+      token that no longer matches the hand-out records it read, and mints a
+      fresh generation under a compare-and-set pinned to those records, so a
+      stale confirmation releases nothing and the old generation stays
+      fenced. For any other item or source, use its equivalent attempt-fenced
+      operator recovery. If the source cannot fence the release to the
+      recorded attempt — the Dispatch issue `unclaim` endpoint is not
       attempt-fenced — do not restart; leave the hold and escalate.
    5. **Let discovery run.** The source offers the fresh attempt and
       Courier materializes it as a new run. The lost run stays retained.
