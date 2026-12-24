@@ -16,23 +16,23 @@
 <form method="post" action="/contribute" class="contribute">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label for="lane">Lane</label>
-  <input id="lane" name="lane" maxlength="512" required value="{{.Values.Lane}}">
+  <input id="lane" class="ms-input" name="lane" maxlength="512" required value="{{.Values.Lane}}">
   <label for="baseRepo">Base repository</label>
-  <input id="baseRepo" name="baseRepo" maxlength="512" required value="{{.Values.BaseRepo}}">
+  <input id="baseRepo" class="ms-input" name="baseRepo" maxlength="512" required value="{{.Values.BaseRepo}}">
   <label for="baseRef">Base ref</label>
-  <input id="baseRef" name="baseRef" maxlength="255" required value="{{.Values.BaseRef}}">
+  <input id="baseRef" class="ms-input" name="baseRef" maxlength="255" required value="{{.Values.BaseRef}}">
   <label for="workRepo">Work repository</label>
-  <input id="workRepo" name="workRepo" maxlength="512" required value="{{.Values.WorkRepo}}">
+  <input id="workRepo" class="ms-input" name="workRepo" maxlength="512" required value="{{.Values.WorkRepo}}">
   <label for="goal">Goal</label>
-  <textarea id="goal" name="goal" maxlength="16384" required>{{.Values.Goal}}</textarea>
+  <textarea id="goal" class="ms-input" name="goal" maxlength="16384" required>{{.Values.Goal}}</textarea>
   <label for="upstreamIssue">Upstream issue <span>(optional; untrusted context only)</span></label>
-  <input id="upstreamIssue" name="upstreamIssue" maxlength="2048" value="{{.Values.UpstreamIssue}}">
-  <button type="submit">Submit contribution</button>
+  <input id="upstreamIssue" class="ms-input" name="upstreamIssue" maxlength="2048" value="{{.Values.UpstreamIssue}}">
+  <button type="submit" class="ms-btn">Submit contribution</button>
 </form>
 {{end}}
 <form method="post" action="/contribute/new" class="contribute-new">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <button type="submit">Start a new contribution</button>
+  <button type="submit" class="ms-btn ms-btn-sm">Start a new contribution</button>
 </form>
 {{end}}
 {{end}}

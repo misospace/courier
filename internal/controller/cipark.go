@@ -699,6 +699,36 @@ func nextCIPark(current *courierv1alpha1.CIParkState, head string, attempt *cour
 	}
 }
 
+// ciparkWait is the loop's wait: the run stays parked and re-reads the world
+// on the park cadence. The bounded reviewer follow-up decides the wait: once
+// its bound passes, the run parks for an operator instead of waiting again,
+// exactly as the ordinary path's wake does (#1158).
+func (r *CoderRunReconciler) ciparkWait(ctx context.Context, run *courierv1alpha1.CoderRun, observation PRObservation, delay time.Duration) (ctrl.Result, error) {
+	if r.reviewerFollowUpBoundPassed(run) {
+		return r.parkCIParkFollowUpExpired(ctx, run, observation)
+	}
+	return ctrl.Result{RequeueAfter: delay}, nil
+}
+
+// parkCIParkFollowUpExpired parks a run whose bounded reviewer follow-up
+// passed its bound while the run waited on CI (#1158): the follow-up never
+// settled, so the open questions go to an operator.
+//
+// The park's source-side liability is settled before the run ends, exactly as
+// the loop's other bail-outs do: the deferral the park notice established is
+// released first, so the source is never left deferred against an opportunity
+// that is already over.
+func (r *CoderRunReconciler) parkCIParkFollowUpExpired(ctx context.Context, run *courierv1alpha1.CoderRun, observation PRObservation) (ctrl.Result, error) {
+	log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed while the CI park waited; parking for an operator decision",
+		"run", run.Name, "pr", observation.PR)
+	if _, err := r.abandonCIPark(ctx, run, observation); err != nil {
+		return ctrl.Result{}, err
+	}
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, observation.PR, terminalLifecycleIntent{
+		error: fmt.Sprintf("no changes pushed; the bounded follow-up did not settle within %s while the run waited on CI, so the questions remain open", r.reviewerFollowUpBound()),
+	}, nil)
+}
+
 // holdCIPark keeps the run parked while its configured mechanical checks are
 // still pending. The wait is bounded: a check that never reports must not
 // keep the run waiting forever, and it must never wake the coordinator.
@@ -709,7 +739,7 @@ func (r *CoderRunReconciler) holdCIPark(ctx context.Context, run *courierv1alpha
 		result, err := r.finishCIPark(ctx, run, observation, courierv1alpha1.CIParkOutcomeUnsupported, "")
 		return result, err
 	}
-	return ctrl.Result{RequeueAfter: ciparkPollDelay}, nil
+	return r.ciparkWait(ctx, run, observation, ciparkPollDelay)
 }
 
 // ciparkWindowExpired reports whether the park has waited longer than the
@@ -739,7 +769,7 @@ func (r *CoderRunReconciler) settleCIPark(ctx context.Context, run *courierv1alp
 		// A resolve-issue run hands off only once two consecutive failed
 		// observations carry the same fingerprint, so a single transient
 		// failure never ends the attempt.
-		return ctrl.Result{RequeueAfter: ciparkPollDelay}, nil
+		return r.ciparkWait(ctx, run, observation, ciparkPollDelay)
 	}
 	outcome := courierv1alpha1.CIParkOutcomeUnsupported
 	if remaining <= 0 {
@@ -766,7 +796,7 @@ func (r *CoderRunReconciler) settleCIParkGreen(ctx context.Context, run *courier
 		// Green settles only onto an identical candidate — two consecutive
 		// observations of the same check set — so checks that are still
 		// registering cannot pass.
-		return ctrl.Result{RequeueAfter: ciparkPollDelay}, nil
+		return r.ciparkWait(ctx, run, observation, ciparkPollDelay)
 	}
 	before := run.DeepCopy()
 	changed := false
@@ -810,17 +840,19 @@ func (r *CoderRunReconciler) settleCIParkGreen(ctx context.Context, run *courier
 // report, never exceeds the lane's concurrency, and never repairs more times
 // than the lane allows.
 func (r *CoderRunReconciler) resumeCIPark(ctx context.Context, run *courierv1alpha1.CoderRun, park *courierv1alpha1.CIParkState, policy *courierv1alpha1.CIRepairPolicy, observation PRObservation, selector MechanicalCheckSelector, failureSettled bool) (ctrl.Result, error) {
-	if !failureSettled {
-		// The failure must be observed failing twice in a row before it may
-		// wake a coordinator, so a flapping report never spends an attempt.
-		return ctrl.Result{RequeueAfter: ciparkPollDelay}, nil
-	}
 	if r.ciparkWindowExpired(park, policy) {
 		// The park window bounds every wait, not only the hold: a run that
 		// cannot wake in time hands off instead of waiting for a slot that
-		// may never free.
+		// may never free. Ahead of the settlement wait below, so a failure
+		// whose check set keeps changing — and never settles — is bounded
+		// too, while one that settles within the window still wakes.
 		result, err := r.finishCIPark(ctx, run, observation, courierv1alpha1.CIParkOutcomeUnsupported, "")
 		return result, err
+	}
+	if !failureSettled {
+		// The failure must be observed failing twice in a row before it may
+		// wake a coordinator, so a flapping report never spends an attempt.
+		return r.ciparkWait(ctx, run, observation, ciparkPollDelay)
 	}
 	available, err := r.ciparkCapacityAvailable(ctx, run)
 	if err != nil {
@@ -828,8 +860,18 @@ func (r *CoderRunReconciler) resumeCIPark(ctx context.Context, run *courierv1alp
 	}
 	if !available {
 		// The slot is reacquired, never assumed: the run stays parked until
-		// the lane has room.
-		return ctrl.Result{RequeueAfter: capacityRequeueDelay}, nil
+		// the lane has room. The anchored review-read window bounded the
+		// settle wait, not this slot wait, so it is spent here: the capacity
+		// wait keeps its own recovery path — the slot, or the park window's
+		// hand-off — instead of parking a repair that still has attempts.
+		if run.Status.NoChangeSettleRetrySince != nil {
+			before := run.DeepCopy()
+			run.Status.NoChangeSettleRetrySince = nil
+			if err := r.patchStatus(ctx, before, run); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return r.ciparkWait(ctx, run, observation, capacityRequeueDelay)
 	}
 	attempt := park.Attempts + 1
 	fenceToken, err := r.reserveCIRepair(ctx, run, observation.PR, park.Head, attempt)
@@ -849,6 +891,8 @@ func (r *CoderRunReconciler) resumeCIPark(ctx context.Context, run *courierv1alp
 	// slot the repair needs, and the next reconcile launches the coordinator.
 	before := run.DeepCopy()
 	run.Status.CIPark.Attempts = attempt
+	// The retry window bounded the head this repair replaces; the new head's waits anchor a fresh one.
+	run.Status.NoChangeSettleRetrySince = nil
 	run.Status.CIRepair = &courierv1alpha1.CIRepairContext{
 		Head:         park.Head,
 		Attempt:      attempt,

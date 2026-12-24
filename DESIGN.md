@@ -126,27 +126,36 @@ role.
 
 ### Modes
 
-- **resolve-issue** — "Open a PR to address {{issue}}. Run relevant local
-  validation, publish the change, and hand off for external verification. Route
+- **resolve-issue** — "Open a PR to address {{issue}}. Read the requirements
+  this run was given before you change code, and check the finished change
+  against each one before you publish. Run relevant local validation, publish
+  the change, and hand off for external verification. Route
   every forge read and write through the configured forge capability, not a
   forge-specific CLI. Delegate implementation, research, and review to
   sub-agents, but you own completion: integrate and validate their work, then
   run relevant local validation against the integrated changes yourself before
   declaring completion and fix failures before declaring completion. Commit and push the run branch,
   and open or update the pull request yourself — never stop at a local commit or
-  branch when a pull request is required. Publish only to the run branch
+  branch when a pull request is required. Read the whole diff the way a
+  reviewer would, and run the repository's own lint, build, and test commands,
+  before you publish. Publish only to the run branch
   {{branch}} and never create or publish work from any other branch."
 - **fix-pr** — "Take over PR #{{pr}}. Inspect the current pull request state,
   CI/checks, and existing review feedback to determine what work is needed;
   address feedback already present without repeatedly searching for new reviews.
-  Run relevant local validation, publish the change, and hand off for external
+  Work the review's findings one by one, verify each finding against the
+  current head before you edit it, and identify the underlying invariant or
+  failure class behind each finding to inspect related paths. Run relevant local validation, publish the
+  change, and hand off for external
   verification. Route every forge read and write through the configured forge
   capability, not a forge-specific CLI. Delegate implementation, research, and
   review to sub-agents, but you own completion: integrate and validate their
   work, then run relevant local validation against the integrated changes
   yourself before declaring completion and fix failures before declaring completion. Commit and
   push the run branch, and open or update the pull request yourself — never stop
-  at a local commit or branch when a pull request is required. Publish only to
+  at a local commit or branch when a pull request is required. Read the whole
+  diff the way a reviewer would, and run the repository's own lint, build, and
+  test commands, before you publish. Publish only to
   the run branch {{branch}} and never create or publish work from any other
   branch."
 
@@ -158,6 +167,22 @@ coordinator receives them too. A `merge-conflict` assignment additionally
 requires resolving the reported conflict or truthfully reporting that it
 remains unresolved; a review approval does not complete a conflict-repair
 task.
+
+Each mode that authors code carries three contracts of its own, and they exist
+to keep a pull request out of another review round (#1155). The requirements
+contract makes the coordinator read the requirements the run was given before
+it writes code, and check the finished change against each one before it
+publishes. It renders in the resolve-issue and contribute modes. The remediation
+contract makes the coordinator work a review's findings one by one, verify
+each finding against the current head, identify the underlying invariant or
+failure class behind each finding and inspect related paths for the same
+class, and report a finding that no longer reproduces instead of guessing. It renders in every fix-pr goal, whether or not
+the reviewer's machine-readable handoff is present, because findings also
+arrive as ordinary review prose. The self-review contract makes the
+coordinator read its own diff the way a reviewer would, and run the
+repository's own lint, build, and test commands, before it publishes. It
+renders in every mode that authors code. The rebase mode carries none of the
+three, because its execution is trusted and mechanical.
 
 A secure fix-pr launch additionally consumes the pull-request reviewer's
 machine-readable remediation handoff (`review-handoff/v1`, #755) when the
@@ -174,12 +199,12 @@ published most recently: a comment's last edit (its republish) or creation, a
 native review's submission. Container order carries no precedence, and the
 payload's opaque `review_id` is never a freshness signal. The validated payload
 rides the goal verbatim, bounded, framed as
-untrusted task data: the coordinator resolves every blocker and major finding,
-handles minor findings per repository policy, and re-verifies each finding
-against the current head. No trusted handoff — unset identity, no reviewer
-body for this head, or a failed read — launches the pre-handoff goal unchanged:
-structured fix input improves the coordinator's own feedback inspection and is
-never a launch precondition.
+untrusted task data. The remediation contract tells the coordinator how to work
+the findings that payload names, and it does so whether or not the payload is
+there. No trusted handoff — unset identity, no reviewer
+body for this head, or a failed read — leaves the goal without the payload
+block: structured fix input improves the coordinator's own feedback inspection
+and is never a launch precondition.
 
 A fix-pr run whose pinned pull request the forge reports conflicting with its
 live base replays the branch onto that base mechanically before any workspace
@@ -210,9 +235,12 @@ or unreported state changes nothing, and a transiently unreadable pull request
 parks the run for the operator's bounded retry rather than replaying on an
 unobserved world.
 
-Goals stay short — a goal plus tools — but each carries one non-negotiable
-contract: delegation covers bounded work, never the coordinator's ownership
-of completion and forge publication. The publication hint names the run branch
+Each goal carries one non-negotiable contract: delegation covers bounded work,
+never the coordinator's ownership of completion and forge publication. The
+mode's own contracts add the requirements checklist, the method for working
+review findings, and the self-review step before publishing. They make the
+goal longer, and each one removes a reason for a reviewer to send the pull
+request back. The publication hint names the run branch
 as the single place work may land; it informs rather than constrains (a cheap
 nudge, enforced only at exit, below). Each goal also names the exact outcome
 file path under executor-owned, per-run scratch outside the target worktree.
@@ -400,7 +428,13 @@ check state hand off — **HandedOff** for a resolve-issue run, **Failed** for a
 fix-pr run — with the park recording why, as `exhausted` or `unsupported`.
 AI-review checks and comments, human reviews, `CHANGES_REQUESTED`, merge state,
 and pending non-mechanical checks never wake a coordinator and never extend the
-window.
+window. The loop's waits evaluate the bounded reviewer follow-up's bound as
+well: a run that holds a posted follow-up evaluates that bound on every park
+poll, and a bound that passes parks the run for an operator instead of letting
+the park window expire first (#1158). The park's source-side liability is
+settled before that ending. The same conversion settles it when the loop
+abandons a parked run (#553) and when a merged observation terminalizes the run
+(#555).
 
 The optional source-side counterpart is the `CIParkLifecycle` capability: a
 fenced, idempotent park notice, repair-opportunity reservation, and outcome
@@ -587,10 +621,11 @@ on the run branch; the declaration never substitutes for that check (#169):
       and repositories the policy does not name keep the human-only default. A pending already-addressed report is never republished against stored
       evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
       that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
-      pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
-      state, or CI no longer verified green on the settled head parks; a transiently pending check set
-      or a failed observation keeps the report pending under the ordinary report-retry cadence. A
-      changes-requested decision is never retired by a different commit, and
+      pull request merged, republishes with the fresh evidence; a definite non-resolution, a permanently
+      unreadable reading, or CI no longer verified green on the settled head parks; a transiently pending
+      check set, a failed observation, or a forge review re-read that never completed (the world was
+      never observed, so it proves nothing) keeps the report pending under the ordinary report-retry
+      cadence. A changes-requested decision is never retired by a different commit, and
       an approval pinned to another commit is not proof for the observed head.
       One reading is not parked directly: the #1118 shape — comment-only reviewer
       questions (a COMMENTED review on the observed head) that the pull request's
@@ -608,10 +643,14 @@ on the run branch; the declaration never substitutes for that check (#169):
       record ends in the bound's park, not a replay. The run holds its verification
       wait, re-reading the forge review state as fresh evidence on every wake under
       the same settlement gate: a resolved reading settles the already-addressed
-      outcome, a definite non-resolution or an unreadable reading parks, and once
+      outcome, a definite non-resolution parks, and once
       the wall-clock bound passes without an answer the run parks for an operator —
       the bound is evaluated on every wake, including wakes whose check set is
-      pending or flapping. The follow-up is one generation — no retry loop, no
+      pending or flapping and wakes whose observation itself failed, so a sustained
+      forge outage cannot pin the run past the bound it promised. A forge read that never completed while the bound
+      remains keeps the existing wait — it reposts no notice, starts no second
+      generation, and launches no worker — and parks only on a permanent read
+      failure or an exhausted window. The follow-up is one generation — no retry loop, no
       second notice — and every failure of the route fails closed to the ordinary
       park: no configured comment identity (no follow-up channel), a refused post,
       an unanswered round, an unreported pull request author, a self-round, a
@@ -626,11 +665,19 @@ on the run branch; the declaration never substitutes for that check (#169):
       forge does not attribute to a repository relationship, an approval from a reviewer the repository's trust policy does not
       list, an approval on the trusted path by a reviewer that is the pull request's own author, an approval on the trusted path
       whose independence cannot be verified because the forge reported no author, or feedback
-      newer than the last head approval — and a read that could not be
-      taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
-      source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
-      full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
-      declaration against worker capacity without new evidence or a human decision. A retained pre-migration
+       newer than the last head approval — and a read that permanently could not be
+       taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
+       source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
+       full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
+       declaration against worker capacity without new evidence or a human decision. A forge read that
+       never completed transiently (a rate limit or transport failure) is not one of these parks: the
+       coordinator exited before Verifying, which reserves no worker capacity, so the run holds the
+       verification wait it is already in and retries the read alone on the loop's ordinary cadence,
+       publishing nothing until fresh evidence decides. That retry is bounded: the first incomplete read
+       anchors a wall-clock window, and the run parks the moment the failure turns permanent or the
+       window passes without a completed read, because an endpoint that stays unavailable would
+       otherwise pin a non-terminal run — and its source item — indefinitely.
+       A retained pre-migration
       no-change report without an evidence-verified settlement is the exception on Courier's side: its replay
       keeps the pre-upgrade `waiting-external` wait, and the attempt that wait re-offers is settled by this
       same evidence-gated rule. A bare declaration is never settlement authority;
@@ -1128,7 +1175,88 @@ no credential; when a credential Secret is set the request sends
 the #981 rule that a subscription bearer never crosses in cleartext is
 preserved while the common in-cluster case works.
 
-A third builtin provider, `zai`, observes the remaining allowance of a Z.ai
+A third builtin provider, `codex`, observes the remaining ChatGPT-plan
+allowance of a Codex account (#985). It reads the allowance from a Codex
+app-server that the operator runs, over the app-server's supported Unix-socket
+transport: WebSocket framing on an explicitly configured socket path, which is
+the transport OpenAI documents as supported. The TCP WebSocket listener is
+documented experimental and unsupported, and Courier never connects to one.
+The app-server holds the ChatGPT sign-in and the plan entitlement. Courier
+holds no secret: the app-server checks no bearer on a Unix connection, so
+filesystem access to the socket is the whole capability. That access grants
+everything the app-server offers, far beyond the quota read, so the socket is
+mounted into the manager only, never into a coordinator pod, and its
+permissions belong to the operator's trust boundary. Courier never starts the
+app-server, never launches commands for it, and never copies its credentials.
+
+The adapter speaks the documented app-server protocol. That protocol is not
+JSON-RPC 2.0. The app-server neither sends nor expects a `jsonrpc` member, and
+`account/rateLimits/read` is not experimental, so the `initialize` request
+declares no experimental capability. The adapter sends one `initialize`
+request, the `initialized` notification (which carries no params upstream),
+and then `account/rateLimits/read`. The handshake result must name its user
+agent — the one handshake field carrying the app-server build version — so a
+peer that answers without it fails closed. Courier's CI replays the handshake
+and the read against a pinned real app-server release with no ChatGPT sign-in
+(Makefile `CODEX_APP_SERVER_VERSION`), so the wire contract is qualified
+against upstream itself and not only against mocks; a live signed-in account
+is still external verification. The same replay reads a successful result too.
+A local fake ChatGPT backend serves the upstream usage payload to the pinned
+app-server, and the pinned build turns that payload into a real result. The
+test asserts the fields the adapter reads, and the handshake must name the
+pinned version, so the assumed response shape and the binary under test are
+both qualified against the pinned build. The response carries a
+backward-compatible single bucket and an optional multi-bucket view keyed by
+metered feature, and each bucket carries its quota windows with the used
+percentage and the reset time in Unix seconds. The reading is bound to the
+account's Codex plan bucket: the lowest remaining percentage across that
+bucket's quota windows and its individual spend cap, so the binding constraint
+decides and unrelated metered features never gate the identity. A multi-bucket
+view with no provable Codex bucket fails closed. A used percentage above 100
+is valid upstream and yields no remaining allowance. A negative or non-numeric
+used percentage is an invalid observation.
+
+Upstream reports the spend cap in the bucket's `individualLimit` snapshot. That
+snapshot carries the cap, the amount used, the percent left, and the reset
+time. The bucket carries the reached flag beside it as `spendControlReached`.
+A bucket can also carry a `credits` snapshot. It holds whether the account has
+credits, whether they are unlimited, and the balance. That snapshot carries no
+percentage of the plan allowance, so it never bounds the reading.
+
+The app-server states whether the account may use ordinary included usage, and
+the reading requires `ordinaryUsageAllowed: true`. A null statement means the
+backend did not say, so the observation is unavailable and fails closed rather
+than being read as permission. A reached limit and a reached spend cap report
+no remaining allowance. A spend cap with nothing left also reports no
+remaining allowance. The Codex plan bucket must name a known ChatGPT plan: the
+separately billed gateway path reports no plan type at all, and a plan the
+protocol does not know fails the observation closed. The response must also
+name the account the reading belongs to, and the check must pin `accountId`
+to that account. A missing pin or a reading for another account is an invalid
+observation.
+
+A quota window, or the individual spend cap's own reset time, that reset more
+than a minute ago carries no current capacity, so the observation is stale; the
+one-minute tolerance exists because the reset instant trails the live window by
+the app-server's own lag. A missing bucket, a
+bucket without a window, and an unusable percentage are invalid observations.
+Every failure fails closed like the rest of the seam.
+
+Only a ChatGPT plan reports a plan allowance. An app-server that signs in with
+an API key serves separately billed usage instead, and the app-server refuses
+the read without a ChatGPT sign-in, so the observation fails closed and the
+identity blocks. A gateway account that answers the read names no ChatGPT plan,
+and it fails closed for the same reason. The check stays opt-in per capacity
+identity: it gates only the identity its operator writes.
+
+The `codex` check takes a `baseURL` that is a `unix://` endpoint with an
+absolute socket path, and it rejects a credential Secret reference: the
+provider presents no bearer anywhere, so a configured credential would fake an
+authentication the transport never enforces. The operator mounts the socket
+into the manager only, and the socket file's permissions are the access
+control. The provider has no model dimension, no query, and no backend sample
+bound. It requires `accountId` to pin the account a reading must belong to.
+A fourth builtin provider, `zai`, observes the remaining allowance of a Z.ai
 Coding Plan subscription (#983). The check names a capacity identity and a
 Secret key that holds a Coding Plan API key, and it takes no model name
 because the coding-plan prompt pool is shared across models. The adapter reads
@@ -3605,8 +3733,11 @@ discovery and ID-token verification are delegated to a maintained library
 rather than hand-rolled. It never talks to a cluster and reaches the operator
 read API over fixed GET paths plus one composed run-detail path. The run explorer reads the
 read API's paginated run projection (`/v1/runs`, issue #825) and renders it
-server-side, with no client-side JavaScript, so filters and pagination are GET
-query state and every view is a shareable URL. The explorer consumes the
+server-side, so filters and pagination are GET query state and every view is a
+shareable URL. The console stays server-rendered, but now ships a small
+same-origin theme controller from the vendored Misospace design system (see
+[Misospace design system](docs/misospace-ui.md)); no data, filter, or
+navigation logic runs in the browser. The explorer consumes the
 enriched list contract (#885): it offers every run-list filter (`lane`,
 `source`, `phase`, `repo`, `mode`, `ref`, `attempt`, and the inclusive
 phase-age window) as validated query state and renders each row's attempt
@@ -3853,7 +3984,10 @@ and the callback URL must use https — the one exception is loopback, whose
 traffic never traverses a network — because the client secret travels to
 the token endpoint, the signing keys come from the key endpoint, and the
 authorization code rides the callback; the chart refuses a plaintext issuer
-or callback at render time. Provider HTTP traffic runs under one
+or callback at render time. A discovered endpoint that carries a URL fragment
+is refused at construction: oauth2 appends the authorization parameters to the
+raw endpoint string, so the fragment would swallow them and no sign-in could
+complete. Provider HTTP traffic runs under one
 bounded client, which also bounds go-oidc's background JWKS refreshes that
 outlive the request context, and refuses provider redirects that would
 leave https for a non-loopback target or move the sign-in off the origin of

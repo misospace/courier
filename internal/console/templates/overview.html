@@ -51,7 +51,7 @@
   <p class="state state-error">{{.LanesErr}}</p>
   {{else if .Lanes}}
   {{if .LanesTruncated}}<p class="state state-warn">The lane counts cover a truncated window: the read API's run scan stopped at its fetch cap.</p>{{end}}
-  <table class="runs">
+  <table class="runs ms-table">
     <thead>
       <tr>
         <th scope="col">Lane</th>
@@ -126,7 +126,7 @@
   <p class="state state-error">{{.SourcesErr}}</p>
   {{else if .Sources}}
   {{if .SourcesTruncated}}<p class="state state-warn">The source counts cover a truncated window: the read API's run scan stopped at its fetch cap.</p>{{end}}
-  <table class="runs">
+  <table class="runs ms-table">
     <thead>
       <tr>
         <th scope="col">Source</th>

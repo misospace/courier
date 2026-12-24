@@ -825,6 +825,10 @@ func NativeResultReason(kind NativeResultKind) string {
 // the operator's own world verification: a published result still only hands
 // the run to Verifying.
 type NativeResult struct {
+	// PublishedHead is the exact commit confirmed by the publication broker.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{40}$`
+	PublishedHead string `json:"publishedHead,omitempty"`
 	// Kind is the explicit terminal classification.
 	Kind NativeResultKind `json:"kind"`
 	// Reason is a fixed, code-owned operator label derived from Kind
@@ -1287,6 +1291,11 @@ type CoderRunStatus struct {
 	// +optional
 	HeadSHA string `json:"headSHA,omitempty"`
 
+	// VerifiedPublicationHead binds the broker publication to the incarnation that entered verification.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^([0-9a-f]{40})?$`
+	VerifiedPublicationHead string `json:"verifiedPublicationHead,omitempty"`
+
 	// NoChangeSettleHeadSHA is the PR head commit the already-addressed
 	// no-change settlement's resolved evidence reading observed. It is
 	// recorded at settlement so a delayed report retry re-reads the forge
@@ -1370,6 +1379,19 @@ type CoderRunStatus struct {
 	// started.
 	// +optional
 	ReviewerFollowUp *ReviewerFollowUpRecord `json:"reviewerFollowUp,omitempty"`
+
+	// NoChangeSettleRetrySince is when the declared no-change settlement's
+	// first forge review read never completed transiently, anchoring the
+	// bounded verification-only retry of that read: while the window holds,
+	// the run keeps its verification wait on the observation cadence and
+	// publishes nothing; once the window passes without a completed read, the
+	// run parks for an operator. Nil until the first incomplete read. Cleared
+	// when a repair replaces the head the window bounded, so a spent window
+	// never parks a run whose repaired head is still settling; otherwise a
+	// completed read ends the retry wait outright — it settles, starts the
+	// bounded follow-up, or parks.
+	// +optional
+	NoChangeSettleRetrySince *metav1.Time `json:"noChangeSettleRetrySince,omitempty"`
 
 	// NoChange is the durable, incarnation-fenced record of a resolve-issue
 	// run's grounded no-change conclusion (#720): the ask was declared

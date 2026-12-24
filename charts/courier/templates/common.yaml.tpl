@@ -497,6 +497,7 @@
 {{- end }}
 {{- $entry := dict "capacityID" $check.capacityID "provider" $check.provider }}
 {{- if $check.modelName }}{{- $_ := set $entry "modelName" $check.modelName }}{{- end }}
+{{- if $check.accountId }}{{- $_ := set $entry "accountId" $check.accountId }}{{- end }}
 {{- if $check.credentialSecretName }}{{- $_ := set $entry "credentialSecretName" $check.credentialSecretName }}{{- end }}
 {{- if $check.credentialSecretKey }}{{- $_ := set $entry "credentialSecretKey" $check.credentialSecretKey }}{{- end }}
 {{- if $check.query }}{{- $_ := set $entry "query" $check.query }}{{- end }}

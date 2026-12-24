@@ -119,6 +119,92 @@ func newFixture(t *testing.T, mainEdits, prEdits map[string]string) fixture {
 	return fixture{origin: origin, workspace: workspace, base: "main", branch: "pr-branch", head: head}
 }
 
+// newEquivalentDropFixture builds a PR branch whose first commit carries a
+// patch the upstream base already has, and whose second commit is unique to
+// the PR. The upstream twin of the first commit landed after the branch point,
+// so it is not in the PR branch's history: the replay drops the equivalent
+// commit as previously applied and the PR's commit count falls by one.
+func newEquivalentDropFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	// The dependency bump lives in go.sum. The fixture has no go.mod, so the
+	// bounded build check never runs here.
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "bump dependency")
+	writeFile(t, filepath.Join(origin, "pr.txt"), "pr content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr change")
+	// The same bump lands upstream, independently, after the branch point.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream dependency bump")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// newMergeFixture builds a PR branch that merged the base and then fell
+// behind it again: the replay flattens the sync merge, so the PR's commit
+// count falls while every PR change survives in the branch content.
+func newMergeFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "pr.txt"), "pr content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr change")
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "main.txt"), "main content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "main move")
+	// The PR branch merges the base, and the base moves again afterwards:
+	// the branch is behind the base tip and its history carries a merge.
+	runGit(t, origin, "checkout", "pr-branch")
+	runGit(t, origin, "merge", "--no-edit", "main")
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "later.txt"), "later content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "later main move")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// prepareFixture clones the origin the way the rebase lane prepares a
+// workspace — adopting the PR branch verbatim, without the base merge the
+// fix-pr path would start — and records the admission head.
+func prepareFixture(t *testing.T, origin string) fixture {
+	t.Helper()
+	head := runGit(t, origin, "rev-parse", "pr-branch")
+	workspace := filepath.Join(t.TempDir(), "ws")
+	if _, err := git.Prepare(context.Background(), git.PrepareOptions{
+		RemoteURL: origin,
+		Directory: workspace,
+		Base:      "main",
+		Branch:    "pr-branch",
+		// The rebase execution path adopts the branch verbatim: preparation
+		// must never start the merge fix-pr would (#715).
+		SkipBaseSync: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return fixture{origin: origin, workspace: workspace, base: "main", branch: "pr-branch", head: head}
+}
+
 func execute(t *testing.T, f fixture, expectedHead string) Result {
 	t.Helper()
 	result, err := Execute(context.Background(), Options{
@@ -195,6 +281,693 @@ func TestMechanicalRebasePublishesThroughLease(t *testing.T) {
 	exists, err := git.RemoteBranchExists(context.Background(), f.origin, "never-created")
 	if err != nil || exists {
 		t.Fatalf("unexpected branch creation check result %v (%v)", exists, err)
+	}
+}
+
+// A PR commit whose patch the upstream base already carries is dropped by the
+// replay as previously applied, so the PR's commit count falls by one. That
+// drop is the upstream's own patch, not lost work: the attempt publishes and
+// the published branch still carries the PR's unique commit.
+func TestRebasePublishesWhenReplayDropsAnUpstreamEquivalentCommit(t *testing.T) {
+	f := newEquivalentDropFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if got := remoteHead(t, f); got != result.Head {
+		t.Fatalf("remote head = %q, want the published head %q", got, result.Head)
+	}
+	published := reclone(t, f)
+	ws := &git.Workspace{Directory: published.workspace, Base: published.base}
+	count, err := ws.CommitCount(context.Background(), ws.BaseRevisionRef(), "HEAD")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("published commit count over the base = %d, want only the PR's unique commit", count)
+	}
+	data, err := os.ReadFile(filepath.Join(published.workspace, "pr.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "pr content\n" {
+		t.Fatalf("published pr.txt = %q, want the PR's own content", data)
+	}
+}
+
+// Flattening a base-sync merge falls the commit count, and the merge-back
+// proves nothing was lost: the attempt publishes the flattened branch with
+// every PR change intact.
+func TestRebasePublishesWhenReplayFlattensABaseSyncMerge(t *testing.T) {
+	f := newMergeFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	published := reclone(t, f)
+	data, err := os.ReadFile(filepath.Join(published.workspace, "pr.txt"))
+	if err != nil || string(data) != "pr content\n" {
+		t.Fatalf("published pr.txt = %q (%v), want the PR's own content", data, err)
+	}
+	data, err = os.ReadFile(filepath.Join(published.workspace, "later.txt"))
+	if err != nil || string(data) != "later content\n" {
+		t.Fatalf("published later.txt = %q (%v), want the moved base content", data, err)
+	}
+}
+
+// newRevertedUpstreamFixture builds a PR branch whose first commit carries a
+// dependency bump and whose second commit is unique to the PR. The upstream
+// takes the same bump independently after the branch point — so the replay
+// drops the PR's commit as previously applied and the count falls by one —
+// and then reverts it, so the upstream tip no longer carries the change.
+func newRevertedUpstreamFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "bump dependency")
+	writeFile(t, filepath.Join(origin, "pr.txt"), "pr content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr change")
+	// The same bump lands upstream independently, then upstream reverts it:
+	// git's patch equivalence still marks the PR's bump as upstream-carried,
+	// but the tip no longer carries the change.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream dependency bump")
+	runGit(t, origin, "revert", "--no-edit", "HEAD")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// newMaskedMergeFixture builds a PR branch whose history carries a merge
+// commit with a merge-only edit, plus an empty commit whose twin landed
+// upstream. The replay flattens the merge and keeps the empty commit, so the
+// count fall matches the one upstream-equivalent commit while the merge-only
+// edit is lost: matching totals cannot tell the two apart.
+func newMaskedMergeFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	runGit(t, origin, "commit", "--allow-empty", "-m", "pr empty")
+	writeFile(t, filepath.Join(origin, "f.txt"), "pr content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr change")
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "main.txt"), "main content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "main move")
+	// The PR branch merges the base with a merge-only edit, and the base moves
+	// again afterwards: the branch is behind the base tip and carries a merge.
+	runGit(t, origin, "checkout", "pr-branch")
+	runGit(t, origin, "merge", "--no-commit", "main")
+	writeFile(t, filepath.Join(origin, "merge-only.txt"), "merge-only content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "merge with merge-only edit")
+	runGit(t, origin, "checkout", "main")
+	runGit(t, origin, "commit", "--allow-empty", "-m", "upstream empty")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// A drop git's patch equivalence explains can still lose the change: upstream
+// added the PR's patch and later reverted it, so the tip no longer carries it.
+// Merging the pre-rebase head back moves the rebased tree, and the verifier
+// must refuse instead of publishing a branch with neither the commit nor its
+// change.
+func TestRebaseRefusesWhenUpstreamRevertedAnEquivalentCommit(t *testing.T) {
+	f := newRevertedUpstreamFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !strings.Contains(result.Reason, "provably carry") {
+		t.Fatalf("reason = %q, want the lost-change refusal named", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+// Flattening this merge loses the resolution made only in the merge; the
+// equivalent empty commit upstream is no compensation for that loss. The
+// merge-back re-applies the merge-only file and moves the tree, and the
+// verifier must refuse instead of publishing.
+func TestRebaseRefusesWhenAnEquivalentCommitMasksAMergeFlatten(t *testing.T) {
+	f := newMaskedMergeFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !strings.Contains(result.Reason, "provably carry") {
+		t.Fatalf("reason = %q, want the lost-change refusal named", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+// newPartialCarryFixture builds a PR branch with a dependency bump and a
+// second commit editing two files; upstream takes the bump and independently
+// makes the edit to one of them. The replay drops the bump and shrinks the
+// second commit to the other file's edit — a retained commit whose
+// upstream-carried portion no longer appears in the replayed patch.
+func newPartialCarryFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\n")
+	writeFile(t, filepath.Join(origin, "x.txt"), "x-old\n")
+	writeFile(t, filepath.Join(origin, "y.txt"), "y-old\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "bump dependency")
+	writeFile(t, filepath.Join(origin, "x.txt"), "x-new\n")
+	writeFile(t, filepath.Join(origin, "y.txt"), "y-new\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "edit X and Y")
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream dependency bump")
+	writeFile(t, filepath.Join(origin, "x.txt"), "x-new\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream edit X")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// A retained commit whose replay shrank — upstream independently carried part
+// of its patch — loses no work: the count fell once, the merge-back finds
+// every change in the branch content, and the attempt publishes.
+func TestRebasePublishesWhenUpstreamTookPartOfARetainedCommit(t *testing.T) {
+	f := newPartialCarryFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	published := reclone(t, f)
+	for path, want := range map[string]string{
+		"go.sum": "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n",
+		"x.txt":  "x-new\n",
+		"y.txt":  "y-new\n",
+	} {
+		data, err := os.ReadFile(filepath.Join(published.workspace, path))
+		if err != nil || string(data) != want {
+			t.Fatalf("published %s = %q (%v), want %q", path, data, err, want)
+		}
+	}
+}
+
+// newRevertedTwinFlipFixture builds the ambiguous case no commit-granular
+// reconciliation can decide: the PR fixes one line, moves another to the same
+// pre-fix text, then fixes it too — and upstream independently makes and
+// reverts the first fix. Git drops the PR's first commit as previously
+// applied, and the branch would publish with the first line still unfixed.
+func newRevertedTwinFlipFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "lines.txt"), "dup\nmid\nfixed\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "lines.txt"), "fixed\nmid\nfixed\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "fix the first line")
+	writeFile(t, filepath.Join(origin, "lines.txt"), "fixed\nmid\ndup\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "move the third line to dup")
+	writeFile(t, filepath.Join(origin, "lines.txt"), "fixed\nmid\nfixed\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "fix the third line too")
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "lines.txt"), "fixed\nmid\nfixed\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream fix the first line")
+	writeFile(t, filepath.Join(origin, "lines.txt"), "dup\nmid\nfixed\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream revert the first-line fix")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// When two PR commits share one context-free change identity and upstream
+// carries and reverts one of them, no ordering or tip evidence can say which
+// the dropped commit was — but the content verdict needs no such guess: the
+// first line's fix is missing from the branch, the merge-back re-applies it,
+// and the verifier refuses.
+func TestRebaseRefusesWhenAmbiguousDropLostTheFirstTwinEdit(t *testing.T) {
+	f := newRevertedTwinFlipFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !strings.Contains(result.Reason, "provably carry") {
+		t.Fatalf("reason = %q, want the lost-change refusal named", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+// newEmptyTwinFixture builds a PR branch whose history carries an
+// intentionally empty commit whose twin landed upstream, plus a commit whose
+// patch the upstream base already carries. The replay keeps the empty commit
+// and drops the equivalent one, so the commit count falls by one; git's patch
+// equivalence reads the empty commit as equivalent to its twin as well, so
+// the totals cannot say which commit went missing.
+func newEmptyTwinFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	// The dependency bump lives in go.sum. The fixture has no go.mod, so the
+	// bounded build check never runs here.
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	runGit(t, origin, "commit", "--allow-empty", "-m", "pr empty")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "bump dependency")
+	writeFile(t, filepath.Join(origin, "pr.txt"), "pr content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr change")
+	// The upstream takes the same bump independently and carries an empty
+	// commit of its own. Neither twin is in the PR branch's history.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream dependency bump")
+	runGit(t, origin, "commit", "--allow-empty", "-m", "upstream empty")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// A PR history that carries an intentionally empty commit whose twin landed
+// upstream, plus a commit whose patch the upstream base already has: the
+// replay keeps the empty commit and drops the equivalent one. The totals
+// cannot say which commit went missing, and content does not care: nothing
+// was lost, and the attempt publishes.
+func TestRebasePublishesWhenAnEmptyCommitMasksTheDroppedCommit(t *testing.T) {
+	f := newEmptyTwinFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if got := remoteHead(t, f); got != result.Head {
+		t.Fatalf("remote head = %q, want the published head %q", got, result.Head)
+	}
+	published := reclone(t, f)
+	ws := &git.Workspace{Directory: published.workspace, Base: published.base}
+	count, err := ws.CommitCount(context.Background(), ws.BaseRevisionRef(), "HEAD")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("published commit count over the base = %d, want the empty commit and the PR's own commit", count)
+	}
+	data, err := os.ReadFile(filepath.Join(published.workspace, "pr.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "pr content\n" {
+		t.Fatalf("published pr.txt = %q, want the PR's own content", data)
+	}
+}
+
+// newContextDriftFixture builds a PR branch whose first commit carries a
+// dependency bump and whose second commit edits a line, and an upstream that
+// takes the same bump independently and edits a line inside the PR commit's
+// diff context. The replay drops the bump and replays the edit with its
+// context moved: the change survived, but the patch texts no longer match.
+func newContextDriftFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\n")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "bump dependency")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ntwo\nthree\nfour\nfive-pr\nsix\nseven\neight\nnine\nten\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr change")
+	// The same bump lands upstream independently, and upstream edits a line
+	// beside the PR's edit: the replay keeps the PR's change with its context
+	// moved, so git's patch equivalence no longer pairs the two.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "go.sum"), "example.com/one v1.0.0 h1:one\nexample.com/two v2.0.0 h1:two\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream dependency bump")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight-up\nnine\nten\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream line edit")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// A replay whose diff context moved keeps the commit's change, and the count
+// fall is explained by the one commit upstream dropped. Reading the retained
+// commit as dropped would name a second commit the count never lost and
+// refuse a valid rebase: the attempt publishes.
+func TestRebasePublishesWhenAnUpstreamEditMovedTheReplayedCommitContext(t *testing.T) {
+	f := newContextDriftFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if got := remoteHead(t, f); got != result.Head {
+		t.Fatalf("remote head = %q, want the published head %q", got, result.Head)
+	}
+	published := reclone(t, f)
+	ws := &git.Workspace{Directory: published.workspace, Base: published.base}
+	count, err := ws.CommitCount(context.Background(), ws.BaseRevisionRef(), "HEAD")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("published commit count over the base = %d, want only the PR's replayed change", count)
+	}
+	data, err := os.ReadFile(filepath.Join(published.workspace, "work.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "one\ntwo\nthree\nfour\nfive-pr\nsix\nseven\neight-up\nnine\nten\n"
+	if string(data) != want {
+		t.Fatalf("published work.txt = %q, want the PR's edit on the moved context", data)
+	}
+}
+
+// newModeRevertFixture builds a PR branch whose only commit flips a file's
+// exec bit, and an upstream that flips the same bit and reverts it. The
+// replay drops the mode-only commit as previously applied, and the tip no
+// longer carries the mode change.
+func newModeRevertFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "script.sh"), "one\ntwo\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	if err := os.Chmod(filepath.Join(origin, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "commit", "-am", "flip the exec bit")
+	// Upstream takes the same flip independently, then reverts it: git's
+	// patch equivalence still marks the PR's flip as upstream-carried, but
+	// the tip no longer carries the mode change.
+	runGit(t, origin, "checkout", "main")
+	if err := os.Chmod(filepath.Join(origin, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "commit", "-am", "upstream flip")
+	if err := os.Chmod(filepath.Join(origin, "script.sh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "commit", "-am", "upstream revert")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// A mode-only drop is a real drop: upstream added the flip and reverted it,
+// so the exec bit is lost from the branch. The merge-back compares trees,
+// which see the mode, and the verifier must refuse.
+func TestRebaseRefusesWhenUpstreamRevertedAModeOnlyCommit(t *testing.T) {
+	f := newModeRevertFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !strings.Contains(result.Reason, "provably carry") {
+		t.Fatalf("reason = %q, want the lost-change refusal named", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+// newTwinEditsFixture builds a PR branch whose two commits make the same
+// context-free one-line replacement at different positions in one file, and
+// an upstream that takes the first fix independently. The replay drops the
+// first commit and keeps the second: the count falls, and both occurrences
+// are fixed in the branch content.
+func newTwinEditsFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ndup\nthree\nfour\nfive\ndup\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\nfixed\nthree\nfour\nfive\ndup\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "fix the first dup")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\nfixed\nthree\nfour\nfive\nfixed\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "fix the second dup")
+	// Upstream takes the first fix independently; the second stays the PR's.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\nfixed\nthree\nfour\nfive\ndup\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream fix the first dup")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// Twin edits at different positions need no commit-level reconciliation:
+// the count fell for the twin upstream took, the branch carries both fixes,
+// and the merge-back proves it, so the attempt publishes.
+func TestRebasePublishesWhenReplayRetainsOneOfTwoIdenticalChanges(t *testing.T) {
+	f := newTwinEditsFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if got := remoteHead(t, f); got != result.Head {
+		t.Fatalf("remote head = %q, want the published head %q", got, result.Head)
+	}
+	published := reclone(t, f)
+	ws := &git.Workspace{Directory: published.workspace, Base: published.base}
+	count, err := ws.CommitCount(context.Background(), ws.BaseRevisionRef(), "HEAD")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("published commit count over the base = %d, want only the replayed second fix", count)
+	}
+	data, err := os.ReadFile(filepath.Join(published.workspace, "work.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "one\nfixed\nthree\nfour\nfive\nfixed\nseven\neight\n" {
+		t.Fatalf("published work.txt = %q, want both occurrences fixed", data)
+	}
+}
+
+// newTwinEditsReversedFixture is newTwinEditsFixture with the upstream choice
+// reversed: upstream takes the SECOND fix independently, far enough from the
+// first that git drops the second commit and replays the first. Which
+// original the single replay stands for is unknowable and need not be known:
+// both occurrences are fixed in the branch content.
+func newTwinEditsReversedFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ndup\nthree\nfour\nfive\ndup\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\nfixed\nthree\nfour\nfive\ndup\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "fix the first dup")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\nfixed\nthree\nfour\nfive\nfixed\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "fix the second dup")
+	// Upstream takes the second fix independently; the first stays the PR's.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "work.txt"), "one\ndup\nthree\nfour\nfive\nfixed\nseven\neight\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream fix the second dup")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// The verifier must not care which twin the replay stands for: whichever
+// original git dropped, the branch content carries both fixes, the merge-back
+// changes nothing, and a rebase that lost nothing publishes.
+func TestRebasePublishesWhenUpstreamTookTheLaterOfTwoIdenticalChanges(t *testing.T) {
+	f := newTwinEditsReversedFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if got := remoteHead(t, f); got != result.Head {
+		t.Fatalf("remote head = %q, want the published head %q", got, result.Head)
+	}
+	published := reclone(t, f)
+	data, err := os.ReadFile(filepath.Join(published.workspace, "work.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "one\nfixed\nthree\nfour\nfive\nfixed\nseven\neight\n" {
+		t.Fatalf("published work.txt = %q, want both occurrences fixed", data)
+	}
+}
+
+// newDroppedContextDriftFixture builds a PR branch whose first commit edits a
+// line and whose second commit is unique, and an upstream that lands the same
+// line edit independently and then edits a line inside that edit's hunk
+// context. The replay drops the PR's edit and the tip still carries it despite
+// the drifted context.
+func newDroppedContextDriftFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(origin, "work.txt"), "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "work.txt"), "l1\nl2\nl3\nl4\nl5-pr\nl6\nl7\nl8\nl9\nl10\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "edit line five")
+	writeFile(t, filepath.Join(origin, "pr.txt"), "pr content\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr change")
+	// Upstream lands the same line edit and then edits line eight — inside
+	// the landed edit's hunk context.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "work.txt"), "l1\nl2\nl3\nl4\nl5-pr\nl6\nl7\nl8\nl9\nl10\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream edit line five")
+	writeFile(t, filepath.Join(origin, "work.txt"), "l1\nl2\nl3\nl4\nl5-pr\nl6\nl7\nl8-up\nl9\nl10\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "upstream edit line eight")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// An upstream edit beside the dropped change moves the patch's context, not
+// the change: the merge-back compares content and still finds it carried, so
+// the attempt publishes.
+func TestRebasePublishesWhenUpstreamDriftedTheDroppedCommitContext(t *testing.T) {
+	f := newDroppedContextDriftFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if got := remoteHead(t, f); got != result.Head {
+		t.Fatalf("remote head = %q, want the published head %q", got, result.Head)
+	}
+	published := reclone(t, f)
+	data, err := os.ReadFile(filepath.Join(published.workspace, "work.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "l1\nl2\nl3\nl4\nl5-pr\nl6\nl7\nl8-up\nl9\nl10\n" {
+		t.Fatalf("published work.txt = %q, want both edits on the drifted context", data)
+	}
+	if data, err := os.ReadFile(filepath.Join(published.workspace, "pr.txt")); err != nil || string(data) != "pr content\n" {
+		t.Fatalf("published pr.txt = %q (%v), want the PR's own content", data, err)
+	}
+}
+
+// newPartialModeRevertFixture builds a PR branch whose commit adds a line and
+// flips a file's exec bit, and an upstream that lands the same commit and
+// reverts only the exec bit. The replay drops the PR's commit as previously
+// applied, and the tip carries only the text part of its change.
+func newPartialModeRevertFixture(t *testing.T) fixture {
+	t.Helper()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "script.sh"), "one\ntwo\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "script.sh"), "one\ntwo\nextra\n")
+	if err := os.Chmod(filepath.Join(origin, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "commit", "-am", "add a line and flip the exec bit")
+	// Upstream lands the same commit and reverts only the exec bit: git's
+	// patch equivalence still marks the PR's commit as upstream-carried, and
+	// the tip's surviving text part proves nothing about the lost mode part.
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "script.sh"), "one\ntwo\nextra\n")
+	if err := os.Chmod(filepath.Join(origin, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "commit", "-am", "upstream same commit")
+	if err := os.Chmod(filepath.Join(origin, "script.sh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, origin, "commit", "-am", "upstream revert the exec bit")
+	runGit(t, origin, "branch", "writer-branch")
+	return prepareFixture(t, origin)
+}
+
+// A surviving part of a change does not prove the whole change: upstream
+// landed the mixed commit and reverted its mode part, so the drop would
+// publish a branch missing the executable bit. The merge-back re-applies the
+// bit and moves the tree, and the verifier must refuse.
+func TestRebaseRefusesWhenUpstreamRevertedPartOfAnEquivalentCommit(t *testing.T) {
+	f := newPartialModeRevertFixture(t)
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !strings.Contains(result.Reason, "provably carry") {
+		t.Fatalf("reason = %q, want the lost-change refusal named", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
 	}
 }
 

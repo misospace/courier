@@ -151,7 +151,7 @@ cron:
   # -- Cron discovery poll interval.
   pollInterval: 30s
 
-# -- External capacity admission (#981 minimax, #982 prometheus, #983 zai). Off
+# -- External capacity admission (#981 minimax, #982 prometheus, #983 zai, #985 codex). Off
 #    by default. When enabled, the checks are written to a release ConfigMap,
 #    mounted into the manager, and read through --external-capacity-checks-file.
 #    The manager blocks new discovery and admission for a capacity identity
@@ -159,7 +159,7 @@ cron:
 #    resumes only at or above resumeAtPercent. Unknown, stale, or invalid
 #    readings fail closed; runs already admitted finish. Each check sets
 #    capacityID (the LaneProfile capacity identity it gates) and provider
-#    (minimax, prometheus, or zai). Other fields depend on the provider, and
+#    (minimax, prometheus, zai, or codex). Other fields depend on the provider, and
 #    the manager rejects a check that is missing one it needs:
 #      minimax: modelName, credentialSecretName, and credentialSecretKey
 #        naming the Secret entry holding the subscription key. The file
@@ -174,6 +174,13 @@ cron:
 #        below does. baseURL is required, and a credential is optional: an
 #        unauthenticated in-cluster Prometheus may use plain http, but a check
 #        that carries a credential must use https or a loopback host.
+#      codex: baseURL (a unix:// endpoint: the absolute path of a Codex
+#        app-server socket mounted into the manager pod). The app-server
+#        holds the ChatGPT sign-in, Courier holds no secret, and the socket
+#        file itself is the whole capability: mount it into the manager only,
+#        never into coordinator pods, and keep its permissions tight. This
+#        provider rejects credentialSecretName and credentialSecretKey, and
+#        has no model dimension.
 #      zai: credentialSecretName and credentialSecretKey naming the Secret
 #        entry that holds a Z.ai Coding Plan API key. The key reaches the
 #        provider in the authorization header, verbatim and without a Bearer
@@ -224,6 +231,19 @@ externalCapacity:
   #   blockAtPercent: 15        # block when usable headroom falls to or below this
   #   resumeAtPercent: 25       # resume only once this much headroom is back
   #   pollIntervalSeconds: 30
+  # A codex check (ChatGPT-plan allowance read from a Codex app-server).
+  # The app-server holds the ChatGPT sign-in. Courier reads it over the
+  # mounted Unix socket and presents no credential; the socket file's
+  # permissions are the whole access control.
+  # - capacityID: codex-plan
+  #   provider: codex
+  #   baseURL: unix:///run/codex/app-server.sock
+  #   accountId: acc_123          # required: pin the account the reading must
+  #                               # belong to; a reading for another account
+  #                               # fails the check closed
+  #   blockAtPercent: 20        # block new work at or below this remaining percent
+  #   resumeAtPercent: 40       # resume only at or above this percent (hysteresis band)
+  #   pollIntervalSeconds: 60
   # A Z.ai Coding Plan check (Secret-backed, https). The key reaches the
   # provider in the authorization header, verbatim and without a Bearer prefix.
   # The prompt pool is read under either reported type name; unknown types fail closed.

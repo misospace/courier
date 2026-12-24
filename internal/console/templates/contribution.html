@@ -22,7 +22,7 @@
 
   <section>
     <h2>Run identity</h2>
-    <table class="runs">
+    <table class="runs ms-table">
       <tbody>
         <tr><th scope="row">Run</th><td>{{.Status.Run}}</td></tr>
         <tr><th scope="row">Namespace</th><td>{{if .Status.Namespace}}{{.Status.Namespace}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
@@ -36,7 +36,7 @@
   {{if .HasPublished}}
   <section>
     <h2>Published</h2>
-    <table class="runs">
+    <table class="runs ms-table">
       <tbody>
         <tr>
           <th scope="row">Pull request</th>
@@ -58,7 +58,7 @@
   {{if .Status.Cause}}
   <section>
     <h2>Recorded cause</h2>
-    <table class="runs">
+    <table class="runs ms-table">
       <tbody>
         <tr><th scope="row">Category</th><td>{{if .Status.Cause.Category}}{{.Status.Cause.Category}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
         <tr><th scope="row">Outcome</th><td>{{if .Status.Cause.Outcome}}{{.Status.Cause.Outcome}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
@@ -70,7 +70,7 @@
 
   <section>
     <h2>Lifecycle</h2>
-    <table class="runs">
+    <table class="runs ms-table">
       <tbody>
         <tr><th scope="row">Admitted</th><td>{{if .Status.AdmittedAt}}{{.Status.AdmittedAt}}{{else}}<span class="muted">not recorded</span>{{end}}</td></tr>
         <tr><th scope="row">Started</th><td>{{if .Status.StartedAt}}{{.Status.StartedAt}}{{else}}<span class="muted">not recorded</span>{{end}}</td></tr>
