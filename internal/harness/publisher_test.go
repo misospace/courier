@@ -1521,6 +1521,21 @@ func TestFixPRCommentMarkerRequiresPublisherProvenance(t *testing.T) {
 			t.Fatalf("forge comments = %d, want none: an unverifiable marker match may be this run's own earlier post, so a second post must not be risked", f.observer.comments)
 		}
 	})
+
+	t.Run("a receipt wins over an unverifiable match in the same listing", func(t *testing.T) {
+		f := newFixPRBrokerFixture(t)
+		engine := f.engineFor()
+		f.observer.listComments = append(f.observer.listComments,
+			forge.Comment{Author: "", Body: body},
+			forge.Comment{Author: f.observer.authenticatedPublisher, Body: body},
+		)
+		if err := engine.CommentPullRequest(context.Background(), body); err != nil {
+			t.Fatalf("comment: %v", err)
+		}
+		if f.observer.comments != 0 {
+			t.Fatalf("forge comments = %d, want the publisher's own receipt to suppress the post whatever else the listing carries", f.observer.comments)
+		}
+	})
 }
 
 // lostResponseCommentError is a transient forge write failure: the write's

@@ -1455,10 +1455,16 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 			// completed briefs. It is recorded here, through the trusted
 			// status seam, so the run's last commit names the head the round
 			// pushed and the completed briefs name integration commits the
-			// world now holds beneath it.
-			checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: c.briefs.CompletedBriefs()}
-			if err := c.status.CheckpointPublished(ctx, checkpoint, publication.OID); err != nil {
-				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: the published head was not recorded: %w", err)}
+			// world now holds beneath it. An incarnation that completed no
+			// briefs records nothing: the broker replaces the checkpoint
+			// wholesale, and an empty record must never erase the durable
+			// record an earlier incarnation left.
+			completed := c.briefs.CompletedBriefs()
+			if len(completed) > 0 {
+				checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: completed}
+				if err := c.status.CheckpointPublished(ctx, checkpoint, publication.OID); err != nil {
+					return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: the published head was not recorded: %w", err)}
+				}
 			}
 		}
 		if opensPullRequest(inv.Mode) {
@@ -1676,10 +1682,16 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 		// The round's completed briefs are recorded when the round
 		// publishes: before this point their commits exist only in the
 		// pod-local tree, and a checkpoint must never present work the
-		// world does not hold.
-		checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: c.briefs.CompletedBriefs()}
-		if err := c.status.CheckpointPublished(ctx, checkpoint, publication.OID); err != nil {
-			return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: the published head was not recorded: %w", err)}
+		// world does not hold. An incarnation that completed no briefs
+		// records nothing: the broker replaces the checkpoint wholesale,
+		// and an empty record must never erase the durable record an
+		// earlier incarnation left.
+		completed := c.briefs.CompletedBriefs()
+		if len(completed) > 0 {
+			checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: completed}
+			if err := c.status.CheckpointPublished(ctx, checkpoint, publication.OID); err != nil {
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: the published head was not recorded: %w", err)}
+			}
 		}
 	}
 	reason := "soft stop: published through the broker"

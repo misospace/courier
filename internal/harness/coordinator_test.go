@@ -217,6 +217,34 @@ func TestFixPRSummaryFailureLeavesTheRoundUnrecorded(t *testing.T) {
 	})
 }
 
+// TestFinishRecordsNoCheckpointWithoutCompletedBriefs pins the guard on the
+// publication record: an incarnation that completed no briefs writes no
+// checkpoint, even when its publication confirms the world's evidence. The
+// broker replaces the checkpoint wholesale, and an empty record from a
+// recovery incarnation must never erase the durable record an earlier
+// incarnation left.
+func TestFinishRecordsNoCheckpointWithoutCompletedBriefs(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: false}
+	transport := &recordingStatusTransport{}
+	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultPublished {
+		t.Fatalf("result = %+v, want the recovered publication confirmed", result)
+	}
+	if publisher.publishes != 1 {
+		t.Fatalf("publishes = %d, want the world's evidence confirmed once", publisher.publishes)
+	}
+	for _, patch := range transport.sent() {
+		if patch.Checkpoint != nil {
+			t.Fatal("an incarnation that completed no brief must not write an empty checkpoint over the record an earlier incarnation left")
+		}
+	}
+}
+
 // TestFixPRRoundWithoutWorkPostsNoSummary pins the other side: a brief whose
 // artifact carries no committed changes integrates nothing, so the round
 // posts no summary claiming it prepared changes.

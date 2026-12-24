@@ -448,7 +448,8 @@ func TestSoftStopFixPRSummaryPrecedesNewPublication(t *testing.T) {
 
 	t.Run("recovered work is confirmed without another summary", func(t *testing.T) {
 		publisher := &summaryGatePublisher{hasWork: false}
-		coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+		transport := &recordingStatusTransport{}
+		coordinator := coordinatorWithFinishSeams(t, publisher, transport)
 		coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
 		coordinator.setFixPRRound(inv)
 
@@ -461,6 +462,11 @@ func TestSoftStopFixPRSummaryPrecedesNewPublication(t *testing.T) {
 		}
 		if publisher.comments != 0 {
 			t.Fatalf("comments = %d, want no duplicate summary", publisher.comments)
+		}
+		for _, patch := range transport.sent() {
+			if patch.Checkpoint != nil {
+				t.Fatal("an incarnation that completed no brief must not write an empty checkpoint: the broker replaces the record wholesale, and an empty record would erase the durable record an earlier incarnation left")
+			}
 		}
 	})
 
@@ -556,6 +562,31 @@ func TestSoftStopFixPRSummaryPrecedesNewPublication(t *testing.T) {
 		}
 		if publisher.publishes != 0 || publisher.commentPosts != 0 {
 			t.Fatalf("publishes = %d comments = %d, want neither after the work check fails", publisher.publishes, publisher.commentPosts)
+		}
+	})
+
+	t.Run("checkpoint write failure after publication is an infrastructure failure", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: true}
+		// The broker's status route is unavailable for every attempt of the
+		// record write: the publication is confirmed in the world, but the
+		// run cannot claim an ending whose durable record never landed.
+		transport := &recordingStatusTransport{errs: []error{
+			brokerUnavailable(), brokerUnavailable(), brokerUnavailable(), brokerUnavailable(),
+		}}
+		coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+		coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
+		coordinator.setFixPRRound(inv)
+		if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+			t.Fatal(err)
+		}
+		coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+
+		result := coordinator.finishSoftStop(context.Background(), inv)
+		if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+			t.Fatalf("result = %+v, want an infrastructure failure when the published head cannot be recorded", result)
+		}
+		if publisher.publishes != 1 {
+			t.Fatalf("publishes = %d, want the publication still confirmed in the world", publisher.publishes)
 		}
 	})
 

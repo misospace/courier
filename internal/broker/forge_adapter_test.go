@@ -612,7 +612,11 @@ func TestForgeAdapterListComments(t *testing.T) {
 	})
 
 	t.Run("falls back to the bounded listing without the completeness facet", func(t *testing.T) {
-		provider := &boundedCommentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, comments: []forge.Comment{{ID: "1", Body: "marker", Author: "courier-bot"}}}
+		provider := &boundedCommentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, comments: []forge.Comment{
+			{ID: "1", Body: "marker", Author: "courier-bot"},
+			{ID: "2", Body: "theirs", Author: "someone-else"},
+			{ID: "3", Body: "unattributed", Author: ""},
+		}}
 		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
 		if err != nil {
 			t.Fatal(err)
@@ -621,8 +625,8 @@ func TestForgeAdapterListComments(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListComments: %v", err)
 		}
-		if len(comments) != 1 || comments[0].ID != "1" {
-			t.Fatalf("comments = %#v, want the bounded listing", comments)
+		if len(comments) != 2 || comments[0].ID != "1" || comments[1].ID != "3" {
+			t.Fatalf("comments = %#v, want the bounded listing under the same provenance filter: the publisher's own comment and the unattributed one, never the verified foreign author", comments)
 		}
 		if provider.listCalls != 1 {
 			t.Fatalf("bounded listing calls = %d, want one", provider.listCalls)
