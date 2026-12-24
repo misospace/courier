@@ -235,25 +235,24 @@ func TestFixPRRoundPublishesOnceAfterItsDeclaredSummary(t *testing.T) {
 	if strings.Contains(brief.Summary, "and published") {
 		t.Fatalf("brief outcome = %q, want no publication claim", brief.Summary)
 	}
-	// The brief's checkpoint named the completed brief and no commit; the
-	// round's publication named the confirmed head.
+	// The round's briefs become durably complete when the round publishes:
+	// until then their commits live only in the local tree, so the durable
+	// checkpoint carries one write — the round's, with the confirmed
+	// published head — and never the brief's local commit on its own.
 	var checkpoints []StatusPatch
 	for _, patch := range transport.sent() {
 		if patch.Checkpoint != nil {
 			checkpoints = append(checkpoints, patch)
 		}
 	}
-	if len(checkpoints) != 2 {
-		t.Fatalf("checkpoint writes = %d, want the brief's and the round's", len(checkpoints))
+	if len(checkpoints) != 1 {
+		t.Fatalf("checkpoint writes = %d, want the round's one, written after the publication", len(checkpoints))
 	}
-	if checkpoints[0].LastCommit != "" {
-		t.Fatalf("brief checkpoint lastCommit = %q, want none: the round published nothing yet", checkpoints[0].LastCommit)
+	if checkpoints[0].LastCommit != "remote-1" {
+		t.Fatalf("round checkpoint lastCommit = %q, want the confirmed published head", checkpoints[0].LastCommit)
 	}
 	if len(checkpoints[0].Checkpoint.CompletedBriefs) != 1 || checkpoints[0].Checkpoint.CompletedBriefs[0].ID != "b1" {
-		t.Fatalf("brief checkpoint = %#v, want the completed brief", checkpoints[0].Checkpoint)
-	}
-	if checkpoints[1].LastCommit != "remote-1" {
-		t.Fatalf("round checkpoint lastCommit = %q, want the confirmed published head", checkpoints[1].LastCommit)
+		t.Fatalf("round checkpoint = %#v, want the round's completed brief", checkpoints[0].Checkpoint)
 	}
 }
 

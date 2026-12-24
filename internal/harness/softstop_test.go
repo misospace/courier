@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -371,6 +372,36 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		}
 		if publisher.count() != 0 {
 			t.Fatal("a tip at the anchor is ordinary pre-existing state, never published")
+		}
+	})
+	t.Run("local-integration-is-published-before-the-ending", func(t *testing.T) {
+		// A brief that integrated into the control pod's local tree is work
+		// the remote work ref never received: a fix-pr round publishes once,
+		// at its end, so a soft stop can arrive with the round's work still
+		// local. The ending is derived from the tree as well as the ref, so
+		// that work is published instead of lost with the pod.
+		publisher := &roundPublisher{}
+		coordinator, err := NewCoordinator(CoordinatorConfig{
+			Transport: &Gateway{BaseURL: "http://unused.invalid"}, Bindings: testBindings(),
+			Publisher:           publisher,
+			WorkRefBeyondAnchor: func(context.Context) (bool, error) { return false, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv := testInvocation()
+		inv.Mode = courierv1alpha1.ModeFixPR
+		result := coordinator.finishSoftStop(context.Background(), inv)
+		if result.Err != nil || result.Outcome != "changes" {
+			t.Fatalf("result = %+v, want the local work published as a changes ending", result)
+		}
+		if publisher.count() != 1 {
+			t.Fatalf("publishes = %d, want the local integration published", publisher.count())
+		}
+		// The round's summary precedes the round's first push, exactly as
+		// the declared ending posts it.
+		if got := publisher.calls(); !reflect.DeepEqual(got, []string{"comment", "publish"}) {
+			t.Fatalf("seam order = %q, want the summary before the round's first push", got)
 		}
 	})
 	t.Run("blocked-promotes-to-blocked-external", func(t *testing.T) {

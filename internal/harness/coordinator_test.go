@@ -349,6 +349,37 @@ func TestHarnessFramingCarriesTheModeGrammar(t *testing.T) {
 	}
 }
 
+// TestFixPRFramingMatchesTheRoundCadence ties the fix-pr framing to the
+// round's real cadence: the round publishes once, after the declaration
+// reaches trusted control, so the text asks for locally integrated and
+// validated work and names the publication as control's act. A text that
+// demands a push the coordinator cannot make is a goal it can never meet,
+// and a coordinator that believes it may never declare the outcome that
+// triggers the publication. Every other mode publishes each brief as it
+// completes, so its text still names the push.
+func TestFixPRFramingMatchesTheRoundCadence(t *testing.T) {
+	text := harnessFraming(courierv1alpha1.ModeFixPR)
+	if strings.Contains(text, "pushed to the run branch") {
+		t.Fatalf("the fix-pr framing demands a push before the declaration:\n%s", text)
+	}
+	if strings.Contains(text, "integrated and published head") {
+		t.Fatalf("the fix-pr framing validates against a head this round has not published:\n%s", text)
+	}
+	if !strings.Contains(text, "locally integrated and validated") {
+		t.Fatalf("the fix-pr framing never asks for the locally integrated and validated work:\n%s", text)
+	}
+	if !strings.Contains(text, "trusted control publishes the integrated work") {
+		t.Fatalf("the fix-pr framing never names the publication as trusted control's act:\n%s", text)
+	}
+	clarification := outcomeClarification(courierv1alpha1.ModeFixPR, nil)
+	if strings.Contains(clarification, "pushed to the run branch") {
+		t.Fatalf("the fix-pr clarification demands a push before the declaration:\n%s", clarification)
+	}
+	if !strings.Contains(harnessFraming(courierv1alpha1.ModeRebase), "pushed to the run branch") {
+		t.Fatal("a mode that publishes each brief as it completes must still name the push")
+	}
+}
+
 // TestOutcomeClarificationIsLaneGated ties the correction prompt to the
 // lane's escalation grant (#930 review): a lane that grants escalation is
 // offered the escalated declaration and its bounds, and the shape the text
