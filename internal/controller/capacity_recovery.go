@@ -392,3 +392,49 @@ func (r *CoderRunReconciler) setCapacityRecovery(ctx context.Context, run *couri
 func capacitySettlementKey(run *courierv1alpha1.CoderRun) string {
 	return fmt.Sprintf("capacity/%s/%s/%s", run.Namespace, run.Name, string(run.UID))
 }
+
+// observeCapacityWorkspaceLoss records the durable fact that a
+// capacity-exhaustion run's workspace is no longer accessible (#1175): every
+// pod the run owns — the only handle to its pod-scoped workspace — is gone,
+// while the workspace-safety evidence does not prove partial work is safely
+// held remotely. A missing pod never proves a clean tree or a dead writer,
+// so the record claims only inaccessibility; settlement stays gated exactly
+// as before, and proven-safe work is never recorded as lost. The first
+// observation is final.
+func (r *CoderRunReconciler) observeCapacityWorkspaceLoss(ctx context.Context, run *courierv1alpha1.CoderRun) error {
+	if !isCapacityExhaustionRun(run) || run.Status.WorkspaceLoss != nil {
+		return nil
+	}
+	if safeCapacityWorkspace(run.Status.WorkspaceSafety, run.Status.Branch, run.Status.HeadSHA) {
+		return nil
+	}
+	var pods corev1.PodList
+	if err := r.reader().List(ctx, &pods, client.InNamespace(run.Namespace)); err != nil {
+		return err
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !podBelongsToRun(pod, run) || pod.Labels[executor.LabelComponent] == executor.GitGuardComponentName {
+			continue
+		}
+		// A pod object still exists: the workspace handle may survive with it,
+		// so loss is recorded only when the object itself is provably gone.
+		return nil
+	}
+	before := run.DeepCopy()
+	run.Status.WorkspaceLoss = &courierv1alpha1.WorkspaceLossRecord{
+		ObservedAt:             metav1.NewTime(r.clock()),
+		LastVerifiedRemoteHead: lastVerifiedRemoteHead(run),
+	}
+	return r.patchStatus(ctx, before, run)
+}
+
+// lastVerifiedRemoteHead is the last remote head the run verified: the
+// workspace evidence's fetched remote tip when present, else the run's
+// resolved PR head. Empty when neither exists.
+func lastVerifiedRemoteHead(run *courierv1alpha1.CoderRun) string {
+	if evidence := run.Status.WorkspaceSafety; evidence != nil && evidence.RemoteHead != "" {
+		return evidence.RemoteHead
+	}
+	return run.Status.HeadSHA
+}

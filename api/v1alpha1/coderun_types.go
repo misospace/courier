@@ -566,6 +566,26 @@ type WorkspaceSafetyEvidence struct {
 	RemoteHead string `json:"remoteHead,omitempty"`
 }
 
+// WorkspaceLossRecord is the durable, bounded receipt that one
+// capacity-exhaustion run's workspace is no longer accessible (#1175). The
+// controller writes it only when it observes that every pod the run owns —
+// the only handle to the run's pod-scoped workspace — is gone, while the
+// run's workspace-safety evidence does not prove partial work is safely held
+// remotely. It never claims the workspace tree was clean, never claims a
+// writer was dead, never changes settlement, and never carries workspace
+// content or secrets.
+type WorkspaceLossRecord struct {
+	// ObservedAt is when the controller observed the loss. The first
+	// observation is final: later reconciles never re-stamp or replace it.
+	ObservedAt metav1.Time `json:"observedAt"`
+	// LastVerifiedRemoteHead is the last remote head the run verified: the
+	// workspace evidence's freshly fetched remote tip when it carried one,
+	// otherwise the run's resolved PR head. Empty when the run verified no
+	// remote head at all.
+	// +optional
+	LastVerifiedRemoteHead string `json:"lastVerifiedRemoteHead,omitempty"`
+}
+
 // NoticeDeliveryState is the bounded delivery state of a human-attention
 // notice — a needs-decision question or an external-blocker explanation —
 // recorded apart from the run's work outcome: a notice that never arrived does
@@ -1468,6 +1488,16 @@ type CoderRunStatus struct {
 	// at terminal handoff. It is informational unless independently verified.
 	// +optional
 	WorkspaceSafety *WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
+
+	// WorkspaceLoss is the durable receipt that the run's workspace is no
+	// longer accessible (#1175): every pod the run owns — the only handle to
+	// its pod-scoped workspace — is gone, while the workspace-safety evidence
+	// does not prove partial work is safely held remotely. It distinguishes a
+	// retained dirty workspace from one that can no longer be reached. Its
+	// presence never changes settlement, and it never carries workspace
+	// content or secrets.
+	// +optional
+	WorkspaceLoss *WorkspaceLossRecord `json:"workspaceLoss,omitempty"`
 
 	// TerminalDiagnostic is the durable, bounded, redacted record of how the
 	// run's coordinator ended, captured by the operator before pod cleanup so
