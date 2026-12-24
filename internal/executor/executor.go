@@ -287,6 +287,7 @@ const (
 // own terminal diagnostic derives only from operator evidence, exactly as
 // before.
 type HarnessResult struct {
+	PublishedHead   string
 	Outcome         DeclaredOutcome
 	Kind            courierv1alpha1.NativeResultKind
 	Reason          string

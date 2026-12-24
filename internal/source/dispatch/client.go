@@ -90,6 +90,10 @@ const (
 // missing entry — the answer from a Dispatch that predates the capability —
 // grants nothing.
 func escalationOutcomeIntakeGranted(raw json.RawMessage) bool {
+	return reportCapabilityGranted(raw, escalationOutcomeCapabilityName, escalationOutcomeCapabilityVersion)
+}
+
+func reportCapabilityGranted(raw json.RawMessage, name string, version int) bool {
 	if len(raw) == 0 {
 		return false
 	}
@@ -98,7 +102,7 @@ func escalationOutcomeIntakeGranted(raw json.RawMessage) bool {
 		return false
 	}
 	for _, capability := range ack.Capabilities {
-		if capability.Name == escalationOutcomeCapabilityName && capability.Granted && capability.Requested == escalationOutcomeCapabilityVersion {
+		if capability.Name == name && capability.Granted && capability.Requested == version {
 			return true
 		}
 	}
@@ -137,6 +141,7 @@ type Task struct {
 	// granted the escalated outcome capability (#930); it is never on the
 	// wire and rides the encoded work descriptor to the report boundary.
 	escalationOutcomeGranted bool
+	publicationGranted       bool
 	Reasons                  []string `json:"reasons,omitempty"`
 }
 
@@ -222,6 +227,7 @@ type workDescriptor struct {
 	// the escalated outcome capability (#930), so the report sends the
 	// lane-transfer outcome only to a peer that declared it.
 	EscalationOutcome bool `json:"escalationOutcome,omitempty"`
+	Publication       bool `json:"publication,omitempty"`
 }
 
 // APIError reports a non-2xx Dispatch response.
@@ -657,7 +663,7 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 	// the capability existed. On rebase polls the rebase-executor declaration
 	// is prepended and the rebase-model-executor declaration appended because
 	// the rebase intake contracts require them.
-	capabilities := prOwnershipEvidenceCapabilityRequest + "," + escalationOutcomeCapabilityRequest
+	capabilities := prOwnershipEvidenceCapabilityRequest + "," + escalationOutcomeCapabilityRequest + ",pr-fix-publication:1"
 	if c.rebaseCapabilityEnabled {
 		// The versioned rebase-only intake declaration rides every next-task
 		// call of a rebase executor connector (#715): the rebase-only work
@@ -753,6 +759,7 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 		}
 	}
 	task.escalationOutcomeGranted = escalationOutcomeIntakeGranted(response.Intake)
+	task.publicationGranted = reportCapabilityGranted(response.Intake, "pr-fix-publication", 1)
 	itemID, err := taskWorkItem(task)
 	if err != nil {
 		return nil, err
@@ -1407,6 +1414,9 @@ func (c *HTTPClient) reportTaskWithPR(ctx context.Context, d workDescriptor, out
 		body["prFixItem"] = map[string]any{"id": d.PRFixID, "generation": d.Generation}
 		if d.HandoutToken != "" {
 			body["prFixItem"].(map[string]any)["handoutToken"] = d.HandoutToken
+			if outcome == "pr_updated" && d.Publication && lifecycle.PublishedHead != "" {
+				body["prFixPublication"] = map[string]any{"version": 1, "headSha": lifecycle.PublishedHead}
+			}
 		}
 		// A queue-backed waiting-external report settles the issued attempt
 		// through Dispatch's resolver, so it must carry the same structured
@@ -1933,6 +1943,7 @@ func (c *HTTPClient) Resolve(ctx context.Context, id string) error {
 func EncodeWorkID(task Task) string {
 	d := workDescriptor{Type: task.Type, EscalationOutcome: task.escalationOutcomeGranted}
 	if task.Type == "followup-pr" && task.PRFixItem != nil {
+		d.Publication = task.publicationGranted
 		d.PRFixID = strings.TrimSpace(task.PRFixItem.ID)
 		d.Generation = task.PRFixItem.Generation
 		d.HandoutToken = task.PRFixItem.HandoutToken

@@ -791,6 +791,11 @@ spec:
                     - workload_failed
                     - infrastructure_failed
                     type: string
+                  publishedHead:
+                    description: PublishedHead is the exact commit confirmed by the
+                      publication broker.
+                    pattern: ^[0-9a-f]{40}$
+                    type: string
                   reason:
                     description: |-
                       Reason is a fixed, code-owned operator label derived from Kind
@@ -1471,6 +1476,11 @@ spec:
                 required:
                 - category
                 type: object
+              verifiedPublicationHead:
+                description: VerifiedPublicationHead binds the broker publication
+                  to the incarnation that entered verification.
+                pattern: ^([0-9a-f]{40})?$
+                type: string
               waitDuration:
                 description: |-
                   WaitDuration is the human-readable time between creation and StartedAt,

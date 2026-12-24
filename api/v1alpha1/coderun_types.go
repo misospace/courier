@@ -825,6 +825,10 @@ func NativeResultReason(kind NativeResultKind) string {
 // the operator's own world verification: a published result still only hands
 // the run to Verifying.
 type NativeResult struct {
+	// PublishedHead is the exact commit confirmed by the publication broker.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{40}$`
+	PublishedHead string `json:"publishedHead,omitempty"`
 	// Kind is the explicit terminal classification.
 	Kind NativeResultKind `json:"kind"`
 	// Reason is a fixed, code-owned operator label derived from Kind
@@ -1286,6 +1290,11 @@ type CoderRunStatus struct {
 	// head, not an enforced pre-push gate.
 	// +optional
 	HeadSHA string `json:"headSHA,omitempty"`
+
+	// VerifiedPublicationHead binds the broker publication to the incarnation that entered verification.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^([0-9a-f]{40})?$`
+	VerifiedPublicationHead string `json:"verifiedPublicationHead,omitempty"`
 
 	// NoChangeSettleHeadSHA is the PR head commit the already-addressed
 	// no-change settlement's resolved evidence reading observed. It is
