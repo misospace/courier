@@ -1187,8 +1187,9 @@ func summaryEntryBudget(n int) int {
 
 // fixPRSummaryBody renders the round's follow-up summary from the round's
 // evidence: the marker line as its exact first line, the head the round
-// started from, the findings the round's briefs address, the changes they
-// prepared, and the local validation the round completed. The body is
+// started from, the binding line naming the round's final integration tip,
+// the findings the round's briefs address, the changes they prepared, and the
+// local validation the round completed. The body is
 // rendered once the round's work is done, so it describes the whole round:
 // every brief it dispatched, in registration order, with its objective and
 // its result. The delegate summaries are untrusted text, so every entry is
@@ -1208,6 +1209,9 @@ func (c *Coordinator) fixPRSummaryBody(round fixPRRound) string {
 	fmt.Fprintf(&b, "Courier fix-pr follow-up summary for round %s.\n\n", round.identity)
 	if round.head != "" {
 		fmt.Fprintf(&b, "Round start head: %s — the head this round's review findings were raised against.\n\n", round.head)
+	}
+	if tip != "" {
+		fmt.Fprintf(&b, "%s%s\n\n", summaryTipBindingPrefix, tip)
 	}
 	if findings := summaryFindings(entries); len(findings) > 0 {
 		b.WriteString("Findings addressed:\n")
@@ -1291,6 +1295,66 @@ func summaryFinalTip(entries []BriefHandoffEntry) string {
 		}
 	}
 	return tip
+}
+
+// summaryTipBindingPrefix names the machine-readable body line that binds a
+// follow-up summary to the integration tree it describes: the exact commit
+// the round's validation ran against and the round's publication pushes. The
+// line carries the OID alone, so a parser reads it without prose ambiguity.
+const summaryTipBindingPrefix = "Round final integration tip: "
+
+// summaryTipBinding returns the integration tip a summary body binds to, and
+// empty when the body carries no usable binding line. The binding is what
+// lets marker reconciliation tell the round's own summary for the tree it is
+// about to publish from the publisher's earlier summary for a tree it no
+// longer holds: a match that binds another tip is not a receipt for this
+// publication.
+func summaryTipBinding(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		rest, ok := strings.CutPrefix(line, summaryTipBindingPrefix)
+		if !ok {
+			continue
+		}
+		tip := strings.TrimSpace(rest)
+		if tip == "" || strings.ContainsAny(tip, " \t") {
+			return ""
+		}
+		return tip
+	}
+	return ""
+}
+
+// errFinalTreeUnvalidated reports a fix-pr round whose final integration tree
+// carries no completed local check. The round's validate → summarize →
+// publish order requires validation evidence for the exact tree the summary
+// describes and the round publishes, so an unvalidated tree posts no summary
+// and publishes nothing.
+var errFinalTreeUnvalidated = errors.New("harness: the round's final integration tree has no completed local check")
+
+// gateFixPRFinalTreeValidation enforces the validation evidence at the
+// publication boundary both the finish and the soft-stop path share: the tree
+// the round would publish must carry at least one completed local check — a
+// check that ran against another tip validated another state, and a dispatch
+// that never produced an exit status is no run at all. A round with no
+// integration tree has nothing to validate — publication decides that ending
+// — so the gate reads the tree the round's own briefs integrated.
+func (c *Coordinator) gateFixPRFinalTreeValidation() error {
+	tip := summaryFinalTip(c.briefs.HandoffEntries())
+	if tip == "" || c.finalTreeValidated(tip) {
+		return nil
+	}
+	return fmt.Errorf("%w at %s", errFinalTreeUnvalidated, shortCommitHead(tip))
+}
+
+// finalTreeValidated reports whether at least one completed local check ran
+// against the integration tip.
+func (c *Coordinator) finalTreeValidated(tip string) bool {
+	for _, outcome := range c.checks.outcomes(tip) {
+		if completedRun(outcome.status, outcome.exitCode) {
+			return true
+		}
+	}
+	return false
 }
 
 // summaryCheckCounts renders the round's recorded check outcomes for one
@@ -1390,9 +1454,12 @@ func (c *Coordinator) postFixPRSummaryForPublication(ctx context.Context, inv ex
 // publisher only here, and a publish failure classifies the run — a blocked
 // world is NeedsHuman, transport failure is an infrastructure failure for
 // the operator to relaunch, and a declared-changes-with-no-work ending is a
-// workload failure. On a fix-pr run the round's follow-up summary posts
-// through the publisher's comment seam before the publication — trusted
-// control, never the model-facing read-only forge surface — and a summary
+// workload failure. On a fix-pr run the round's final integration tree must
+// carry a completed local check before its summary posts and it publishes:
+// the validation gate precedes the summary, so an unvalidated tree posts no
+// summary and publishes nothing — a workload failure. The round's follow-up
+// summary posts through the publisher's comment seam before the publication —
+// trusted control, never the model-facing read-only forge surface — and a summary
 // that cannot post ends the run classified rather than pushing a head whose
 // round summary is missing. The summary is rendered once the round's work is
 // done, so it describes the whole round, and it reaches the pull request
@@ -1424,6 +1491,15 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 			}
 		}
 		if inv.Mode == courierv1alpha1.ModeFixPR {
+			// The round's validate → summarize → publish order is enforced
+			// at its boundary: an unvalidated final tree posts no summary
+			// and publishes nothing.
+			if err := c.gateFixPRFinalTreeValidation(); err != nil {
+				return executor.HarnessResult{
+					Kind:   courierv1alpha1.NativeResultWorkloadFailed,
+					Reason: err.Error(),
+				}
+			}
 			if err := c.postFixPRSummaryForPublication(ctx, inv); err != nil {
 				var blocked *PublicationBlockedError
 				if errors.As(err, &blocked) {
@@ -1605,7 +1681,11 @@ var escalationReasonRedactor = func() *courierlog.Redactor {
 // like finish, then derives the outcome from the world — changes iff the
 // broker's live observation shows the work ref holding a tip beyond the
 // admission anchor, confirmed through the publisher (whose re-confirm is
-// idempotent); otherwise no_change_needed. A broker publication block
+// idempotent); otherwise no_change_needed. A fix-pr round carries the same
+// validation gate as the declared finish: its tree publishes only after a
+// completed local check has validated it, under the round's summary, and an
+// unvalidated tree publishes nothing — a workload failure. A broker
+// publication block
 // promotes the outcome to blocked_external. For a run whose goal opens its
 // pull request, the derived changes ending never claims published: the
 // pull-request body is the model's declaration and the latch never has one,
@@ -1662,6 +1742,15 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 		}
 	}
 	if inv.Mode == courierv1alpha1.ModeFixPR {
+		// The soft-stop publication path carries the same guarantee as the
+		// declared finish: the round's tree publishes only after a completed
+		// local check has validated it, under the round's summary.
+		if err := c.gateFixPRFinalTreeValidation(); err != nil {
+			return executor.HarnessResult{
+				Kind:   courierv1alpha1.NativeResultWorkloadFailed,
+				Reason: err.Error(),
+			}
+		}
 		if _, ok := c.publisher.(PublishableWorkChecker); ok {
 			if err := c.postFixPRSummaryForPublication(ctx, inv); err != nil {
 				var blocked *PublicationBlockedError

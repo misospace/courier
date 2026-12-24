@@ -1210,8 +1210,8 @@ or `blocked_external` from the work-ref snapshot beyond the admission anchor
 via the existing broker snapshot, not from a model declaration. A fix-pr round
 integrates locally and publishes once, so the soft-stop finish also treats
 work integrated into the round's private tree as work to publish while the
-work ref still sits at the anchor — under the round's summary — and never
-silently drops it. For a run
+work ref still sits at the anchor — under the round's summary and its
+validation gate — and never silently drops it. For a run
 whose goal opens its pull request, a derived changes ending never claims
 published: the pull-request body is the model's declaration and the latch has
 none to substitute, so the run parks `NeedsHuman` with the branch published
@@ -1331,7 +1331,9 @@ control returns; local validation therefore runs on a freshly materialized
 snapshot of the published integration head before declaring completion, not as
 a claim that every publication was preceded by coordinator validation. A
 fix-pr round is the exception: it integrates its briefs into the local tree,
-posts the round's one summary, and publishes once with the round.
+posts the round's one summary, and publishes once with the round — and only
+after a completed local check has validated the round's final integration
+tree, on both the declared finish and the soft-stop path.
 
 **Repair resumes.** A run the operator resumes for a mechanical-CI repair is a
 new model session, not a continued one. The earlier session's transcript does

@@ -338,14 +338,24 @@ func (e *PublicationEngine) OpenPullRequest(ctx context.Context, title, body str
 // write and re-verifies after it, and the model-facing forge surface stays
 // read-only.
 //
+// A summary body that binds an integration tip (the native path's
+// "Round final integration tip" line) is checked against the tree this round
+// would publish before anything posts: a body describing another tree is an
+// internal inconsistency, refused rather than posted, because the pull
+// request would carry a receipt for a tree it never receives.
+//
 // The marker dedup is what lets a lost response stop being a duplicate:
 // before posting, the comment listing is read and a marker match is settled
-// as a receipt (the summary already landed, post nothing), an unverifiable
-// match (delivery uncertain — withhold the post rather than risk a duplicate),
-// or no match (post). A listing that could not be read completely is never
+// as a receipt (the summary already landed for this tree, post nothing), an
+// unverifiable match (delivery uncertain — withhold the post rather than risk
+// a duplicate), or no match (post). A receipt binds to a tree: the
+// publisher's own summary for a different integration tip — an earlier round
+// whose tree was lost and redone — is not a receipt for this publication, so
+// the round posts the summary describing the tree it is about to publish. A
+// listing that could not be read completely is never
 // proof the summary is missing, so a failed listing refuses the post; and a
 // transport-class post failure — the comment may have landed — is reconciled
-// against a fresh listing under the same three verdicts before the original
+// against a fresh listing under the same verdicts before the original
 // error is returned. A body with no first line carries no marker and posts
 // directly. The post itself stays a single attempt, deliberately not wrapped
 // in the transport retry loop: a comment is not idempotent at the forge. A
@@ -354,14 +364,21 @@ func (e *PublicationEngine) OpenPullRequest(ctx context.Context, title, body str
 // publication taxonomy; the caller decides the ending.
 func (e *PublicationEngine) CommentPullRequest(ctx context.Context, body string) error {
 	marker := commentMarker(body)
+	head, err := e.publicationHead(ctx)
+	if err != nil {
+		return e.classify(err, "the integration head observation")
+	}
+	if binding := summaryTipBinding(body); binding != "" && binding != head {
+		return fmt.Errorf("harness: the summary binds integration tip %s but the publication target is %s", binding, head)
+	}
 	if marker != "" {
 		existing, err := e.broker.ListPullRequestComments(ctx)
 		if err != nil {
 			return e.classify(err, "the pull request comment listing")
 		}
-		verdict := reconcileMarker(existing, marker)
+		verdict := reconcileMarker(existing, marker, head)
 		if verdict == markerReceipt {
-			// This round's summary already landed: post nothing.
+			// This round's summary for this tree already landed: post nothing.
 			return nil
 		}
 		if verdict == markerUnverified {
@@ -373,7 +390,7 @@ func (e *PublicationEngine) CommentPullRequest(ctx context.Context, body string)
 			// The comment may have landed before the response was
 			// lost: reconcile against the listing instead of guessing.
 			if landed, err := e.broker.ListPullRequestComments(ctx); err == nil {
-				verdict := reconcileMarker(landed, marker)
+				verdict := reconcileMarker(landed, marker, head)
 				if verdict == markerReceipt {
 					return nil
 				}
@@ -385,6 +402,18 @@ func (e *PublicationEngine) CommentPullRequest(ctx context.Context, body string)
 		return e.classify(err, "the pull request comment")
 	}
 	return nil
+}
+
+// publicationHead resolves the integration head this engine would publish
+// now: the tree's HEAD when the engine is prepared, and empty when it was
+// never prepared. An unprepared engine has no publication target, so a
+// binding-bearing summary refuses against it while a body without a binding
+// posts as before.
+func (e *PublicationEngine) publicationHead(ctx context.Context) (string, error) {
+	if !e.seeded {
+		return "", nil
+	}
+	return e.tree.Head(ctx)
 }
 
 // commentMarker returns the body's exact first line — the round marker a
@@ -405,8 +434,10 @@ type markerVerdict int
 const (
 	// markerAbsent says no comment the listing carries matches the marker.
 	markerAbsent markerVerdict = iota
-	// markerReceipt says the publisher's own marker comment is on the pull
-	// request: this round's summary already landed.
+	// markerReceipt says the publisher's own marker comment for this
+	// publication target is on the pull request: the summary describing the
+	// tree about to publish already landed. A match binding another tree is
+	// not a receipt.
 	markerReceipt
 	// markerUnverified says a marker comment is on the pull request but its
 	// author is unverifiable: the comment may be this run's own earlier post
@@ -415,13 +446,18 @@ const (
 	markerUnverified
 )
 
-// reconcileMarker reports what the listing says about the marker. The trusted
+// reconcileMarker reports what the listing says about the marker for the
+// publication target `head`. The trusted
 // listing carries the authenticated publisher's own comments beside any
 // comment whose author it cannot verify, so a match with a non-empty author is
-// a receipt and a match with an empty author is unverifiable. A receipt wins
+// a receipt and a match with an empty author is unverifiable. A receipt binds
+// to a tree: a publisher-authored match whose body binds a different
+// integration tip than `head` describes another tree — the publisher's own
+// earlier summary for a round whose tree was lost and redone — and settles
+// nothing for this publication. A receipt wins
 // over an unverifiable match: the summary is confirmed landed whatever else
 // the listing carries.
-func reconcileMarker(comments []forge.Comment, marker string) markerVerdict {
+func reconcileMarker(comments []forge.Comment, marker string, head string) markerVerdict {
 	unverified := false
 	for _, comment := range comments {
 		if commentMarker(comment.Body) != marker {
@@ -429,6 +465,9 @@ func reconcileMarker(comments []forge.Comment, marker string) markerVerdict {
 		}
 		if strings.TrimSpace(comment.Author) == "" {
 			unverified = true
+			continue
+		}
+		if binding := summaryTipBinding(comment.Body); binding != "" && binding != head {
 			continue
 		}
 		return markerReceipt

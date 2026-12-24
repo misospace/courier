@@ -12,6 +12,7 @@ import (
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/protocol"
 )
 
 // pullRequestDeclaration is the declared changes title/body a resolve-issue
@@ -79,6 +80,9 @@ func TestFixPRRoundPostsOneSummaryAndPublishesOnce(t *testing.T) {
 	inv := testInvocation()
 	inv.Mode = courierv1alpha1.ModeFixPR
 	inv.HeadSHA = "abc123def456"
+	// The round's final integration tree carries its completed local check:
+	// the publication boundary refuses an unvalidated tree.
+	recordCheck(coordinator, "round-check", "commit-2", protocol.ResultCompleted, 0)
 
 	result := coordinator.Run(context.Background(), inv)
 	if result.Outcome != executor.OutcomeChanges || result.Err != nil {
@@ -138,6 +142,9 @@ func TestFixPRRoundRecordsThePublishedHeadOnlyAfterTheRoundPublishes(t *testing.
 	inv := testInvocation()
 	inv.Mode = courierv1alpha1.ModeFixPR
 	inv.HeadSHA = "abc123def456"
+	// The round's final integration tree carries its completed local check:
+	// the publication boundary refuses an unvalidated tree.
+	recordCheck(coordinator, "round-check", "commit-2", protocol.ResultCompleted, 0)
 
 	if result := coordinator.Run(context.Background(), inv); result.Err != nil {
 		t.Fatalf("result = %+v, want a declared changes ending", result)
@@ -215,6 +222,35 @@ func TestFixPRSummaryFailureLeavesTheRoundUnrecorded(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestFixPRFinishRefusesAnUnvalidatedFinalTree pins the round's validate →
+// summarize → publish order at the finish boundary: a declared changes
+// outcome whose final integration tree carries no completed local check —
+// not even one that ran against another tip — posts no summary and publishes
+// nothing. The run ends classified, never with an unvalidated tree pushed.
+func TestFixPRFinishRefusesAnUnvalidatedFinalTree(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+	// A check that ran against another tip validated that other state, and
+	// a dispatch that never produced an exit status is no run at all.
+	recordCheck(coordinator, "stale-check", "commit-0", protocol.ResultCompleted, 0)
+	recordCheck(coordinator, "never-ran", "commit-1", protocol.ResultFailed, -1)
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultWorkloadFailed {
+		t.Fatalf("result = %+v, want a workload failure for an unvalidated final tree", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither: an unvalidated tree posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
 }
 
 // TestFinishRecordsNoCheckpointWithoutCompletedBriefs pins the guard on the

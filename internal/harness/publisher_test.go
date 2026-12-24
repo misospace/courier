@@ -123,8 +123,9 @@ func (o *remoteObserver) liveWorkTip() (string, bool, error) {
 }
 
 // pullRequests, pullRequest, and createPullRequest give the fixture a
-// world-truthful pull-request surface: the created record carries the exact
-// live head and base identities read at create time, and creates are
+// world-truthful pull-request surface: the created record carries the base
+// identities read at create time, the head identity is read live on every
+// call (the forge moves the PR head with its branch), and creates are
 // counted so adoption can be told apart from a second write.
 func (o *remoteObserver) PullRequest(_ context.Context, number int) (broker.PullRequestState, error) {
 	o.mu.Lock()
@@ -132,7 +133,16 @@ func (o *remoteObserver) PullRequest(_ context.Context, number int) (broker.Pull
 	if o.createdPR == nil || o.createdPR.Number != number {
 		return broker.PullRequestState{}, errors.New("unknown pull request")
 	}
-	return *o.createdPR, nil
+	pr := *o.createdPR
+	// The forge moves the pull request's head with its head branch: a push to
+	// the work ref lands as the pull request's new head, so the double reports
+	// the live work tip as the PR head the way the real forge does. A head
+	// that moved off an admitted or confirmed run tip still settles as a
+	// denial — the reporting follows the world, the policy judges it.
+	if oid, exists, err := o.tip(o.workPath, o.workRef); err == nil && exists {
+		pr.HeadOID = oid
+	}
+	return pr, nil
 }
 
 func (o *remoteObserver) FindPullRequest(_ context.Context, headRepo, headRef string) ([]broker.PullRequestState, error) {
@@ -1612,6 +1622,170 @@ func TestFixPRCommentRefusesToPostOnAnUnreadListing(t *testing.T) {
 	}
 }
 
+// TestSummaryTipBindingReadsTheBodyBinding pins the binding line's parse:
+// the exact OID on the body's binding line, and empty when the body carries
+// no binding or an unusable one — a binding is a single token, so prose
+// after the OID never becomes part of it.
+func TestSummaryTipBindingReadsTheBodyBinding(t *testing.T) {
+	marker := fixPRSummaryMarker("run-1", "abc123def456")
+	body := marker + "\n\nRound start head: abc123def456\n\n" + summaryTipBindingPrefix + "2222222222222222222222222222222222222222\n\nFindings addressed:\n"
+	if got := summaryTipBinding(body); got != "2222222222222222222222222222222222222222" {
+		t.Fatalf("binding = %q, want the body's exact OID", got)
+	}
+	if got := summaryTipBinding(marker + "\n\nsummary"); got != "" {
+		t.Fatalf("binding = %q, want empty for a body without a binding line", got)
+	}
+	if got := summaryTipBinding(summaryTipBindingPrefix + "two tokens"); got != "" {
+		t.Fatalf("binding = %q, want empty for a malformed binding line", got)
+	}
+}
+
+// TestFixPRCommentBindsTheReceiptToThePublishedTree pins the receipt's tree
+// binding: the publisher's own summary for a different integration tree is
+// not a receipt for this publication, so a round that redid its work after a
+// lost pod posts the summary describing the tree it is about to publish
+// instead of being silenced by the stale description. A summary that binds
+// the tree about to publish is still deduplicated, so a lost response never
+// duplicates it.
+func TestFixPRCommentBindsTheReceiptToThePublishedTree(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	marker := fixPRSummaryMarker("run-1", "abc123def456")
+
+	// The first incarnation integrated a tree and posted its summary; its
+	// publication never landed.
+	engine1 := f.engineFor()
+	seedTip1 := f.prepare(t, engine1)
+	bundle1 := f.workerBundle(seedTip1, "b1", "c.txt", "first tree\n", engine1)
+	int1, err := engine1.Integrate(context.Background(), f.request("b1", seedTip1, bundle1))
+	if err != nil {
+		t.Fatalf("integrate first tree: %v", err)
+	}
+	body1 := marker + "\n\n" + summaryTipBindingPrefix + int1.Commit
+	if err := engine1.CommentPullRequest(context.Background(), body1); err != nil {
+		t.Fatalf("first comment: %v", err)
+	}
+
+	// The restarted incarnation redid the work as a different tree: the
+	// stale summary is not a receipt, so this round's own summary posts.
+	engine2 := f.engineFor()
+	seedTip2 := f.prepare(t, engine2)
+	bundle2 := f.workerBundle(seedTip2, "b1", "c.txt", "redone tree\n", engine2)
+	int2, err := engine2.Integrate(context.Background(), f.request("b1", seedTip2, bundle2))
+	if err != nil {
+		t.Fatalf("integrate redone tree: %v", err)
+	}
+	body2 := marker + "\n\n" + summaryTipBindingPrefix + int2.Commit
+	if err := engine2.CommentPullRequest(context.Background(), body2); err != nil {
+		t.Fatalf("second comment: %v", err)
+	}
+	if f.observer.comments != 2 {
+		t.Fatalf("forge comments = %d, want the redone round's own summary beside the stale one: a receipt for a different tree must not suppress it", f.observer.comments)
+	}
+	if f.observer.commentedBody != body2 {
+		t.Fatalf("landed body = %q, want the redone round's summary", f.observer.commentedBody)
+	}
+
+	// The same tree's summary is still deduplicated: a retry of this round's
+	// own post reads its binding back and posts nothing.
+	if err := engine2.CommentPullRequest(context.Background(), body2); err != nil {
+		t.Fatalf("repeat comment: %v", err)
+	}
+	if f.observer.comments != 2 {
+		t.Fatalf("forge comments = %d, want the same-tree summary deduplicated", f.observer.comments)
+	}
+}
+
+// TestFixPRCommentRefusesABodyThatBindsAnotherTree pins the post-time binding
+// check: a summary that describes a tree other than the one this round would
+// publish is an internal inconsistency, refused before any forge write, so
+// the pull request never carries a receipt for a tree it does not receive.
+func TestFixPRCommentRefusesABodyThatBindsAnotherTree(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	engine := f.engineFor()
+	seedTip := f.prepare(t, engine)
+	bundle := f.workerBundle(seedTip, "b1", "c.txt", "work\n", engine)
+	if _, err := engine.Integrate(context.Background(), f.request("b1", seedTip, bundle)); err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	body := fixPRSummaryMarker("run-1", "abc123def456") + "\n\n" + summaryTipBindingPrefix + seedTip
+	err := engine.CommentPullRequest(context.Background(), body)
+	if err == nil {
+		t.Fatal("a summary binding the seed tip instead of the published tree must refuse to post")
+	}
+	if f.observer.comments != 0 {
+		t.Fatalf("forge comments = %d, want none: a mismatched binding refuses before the forge write", f.observer.comments)
+	}
+}
+
+// TestFixPRRestartReopensTheRedoneRoundUnderItsOwnSummary pins the recovery
+// the maintainer's decision requires across a summary post followed by pod
+// loss: the lost round claims nothing complete, the restarted incarnation
+// reopens the work from the world, revalidates the redone tree, and publishes
+// it under its own summary — never under the stale receipt the lost round
+// left on the pull request, and never without validation of the tree it
+// pushes.
+func TestFixPRRestartReopensTheRedoneRoundUnderItsOwnSummary(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	// Incarnation one: the round integrates its tree, posts its summary, and
+	// the pod is lost before its publication lands. Nothing is pushed, so
+	// the world keeps the anchor and no checkpoint ever records the round.
+	engine1 := f.engineFor()
+	seedTip1 := f.prepare(t, engine1)
+	bundle1 := f.workerBundle(seedTip1, "b1", "c.txt", "first tree\n", engine1)
+	int1, err := engine1.Integrate(context.Background(), f.request("b1", seedTip1, bundle1))
+	if err != nil {
+		t.Fatalf("integrate first tree: %v", err)
+	}
+	coord1 := coordinatorWithFinishSeams(t, engine1, &recordingStatusTransport{})
+	if _, err := coord1.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coord1.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: int1.Commit})
+	recordCheck(coord1, "check-1", int1.Commit, protocol.ResultCompleted, 0)
+	body1 := coord1.fixPRSummaryBody(fixPRRoundOf(inv))
+	if err := engine1.CommentPullRequest(context.Background(), body1); err != nil {
+		t.Fatalf("first incarnation's summary: %v", err)
+	}
+
+	// Incarnation two: a fresh tree from the world, the reopened work, its
+	// own validation, and the round's finish.
+	engine2 := f.engineFor()
+	seedTip2 := f.prepare(t, engine2)
+	bundle2 := f.workerBundle(seedTip2, "b1", "c.txt", "redone tree\n", engine2)
+	int2, err := engine2.Integrate(context.Background(), f.request("b1", seedTip2, bundle2))
+	if err != nil {
+		t.Fatalf("integrate redone tree: %v", err)
+	}
+	coord2 := coordinatorWithFinishSeams(t, engine2, &recordingStatusTransport{})
+	coord2.setFixPRRound(inv)
+	if _, err := coord2.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coord2.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: int2.Commit})
+	recordCheck(coord2, "check-2", int2.Commit, protocol.ResultCompleted, 0)
+
+	result := coord2.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultPublished {
+		t.Fatalf("result = %+v, want the redone round published under its own summary", result)
+	}
+	if result.PublishedHead != int2.Commit {
+		t.Fatalf("published head = %q, want the redone tree %q", result.PublishedHead, int2.Commit)
+	}
+	if f.observer.comments != 2 {
+		t.Fatalf("forge comments = %d, want the redone round's own summary beside the stale one", f.observer.comments)
+	}
+	if !strings.Contains(f.observer.commentedBody, summaryTipBindingPrefix+int2.Commit) {
+		t.Fatalf("landed body = %q, want the redone round's summary to bind its own tree", f.observer.commentedBody)
+	}
+	if strings.Contains(f.observer.commentedBody, int1.Commit) {
+		t.Fatalf("landed body = %q, want no claim about the lost tree", f.observer.commentedBody)
+	}
+}
+
 // TestHasPublishableWorkFalseWithoutIntegratedWork pins the finish flow's
 // suppression gate: a seeded engine whose integration head is still the seed
 // tip reports no publishable work — the same world state that makes Publish
@@ -1907,6 +2081,7 @@ func TestFixPRSummaryBodyNamesTheRoundEvidence(t *testing.T) {
 		"Hardened the parser's nil map read",
 		"Local validation completed:",
 		"2 recorded checks ran against the integration snapshot at 2222222, 1 passed",
+		summaryTipBindingPrefix + "2222222222222222222222222222222222222222",
 		"This notice carries the round's marker; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result.",
 	} {
 		if !strings.Contains(body, want) {

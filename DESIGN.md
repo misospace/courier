@@ -315,9 +315,14 @@ comment seam posts no summary — the seam is additive. A fix-pr round
 integrates its briefs into the control pod's local integration tree, posts
 one summary that describes the whole round, and publishes once, after that
 summary: the round's single summary must describe the whole round, and it
-must reach the pull request before the round's first push. The price is that
-the round's integrated work stays in that local tree until the publication,
-because the integration tree never leaves the pod: the prepared tree is
+must reach the pull request before the round's first push. The round's tree
+publishes only after a completed local check has validated its final
+integration tip: the validation gate precedes the summary on both the
+declared finish and the soft-stop path, so an unvalidated tree posts no
+summary and publishes nothing — a workload failure. The same gate carries a
+reopened round's revalidation of its redone tree before it publishes. The
+price is that the round's integrated work stays in that local tree until the
+publication, because the integration tree never leaves the pod: the prepared tree is
 staging, not a durable record. The checkpoint therefore records a fix-pr
 round's completed briefs only when the round publishes, naming integration
 commits the published head now holds — a durable record never presents a
@@ -341,7 +346,15 @@ reconciliation reads the comment listing through a trusted route that carries
 the authenticated publisher's own comments and any comment whose author cannot
 be verified: a verified foreign marker never suppresses the post, and an
 unverifiable marker match withholds it, because delivery is uncertain and a
-duplicate post is not recoverable.
+duplicate post is not recoverable. The summary body binds the round's final
+integration tip as a machine-readable line, and the receipt binds to a tree:
+a publisher-authored marker match whose body names a different tip than the
+tree about to publish is the round's own earlier summary for a tree it no
+longer holds, and settles nothing — the round posts the summary describing
+the tree it is about to publish, so a restart that redid the work is never
+silenced into pushing a different tree under a stale description. A body
+whose binding names another tree than the publication target is refused
+before any forge write.
 
 The native body is composed by trusted control from the round's own
 evidence: the briefs the round dispatched, in registration order, name the

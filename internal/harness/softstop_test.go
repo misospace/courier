@@ -14,6 +14,7 @@ import (
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/protocol"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -531,6 +532,9 @@ func TestSoftStopFixPRSummaryPrecedesNewPublication(t *testing.T) {
 			t.Fatal(err)
 		}
 		coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+		// The round's final integration tree carries its completed local
+		// check: the publication boundary refuses an unvalidated tree.
+		recordCheck(coordinator, "round-check", "commit-1", protocol.ResultCompleted, 0)
 
 		result := coordinator.finishSoftStop(context.Background(), inv)
 		if result.Err != nil || result.Outcome != executor.OutcomeChanges {
@@ -580,6 +584,9 @@ func TestSoftStopFixPRSummaryPrecedesNewPublication(t *testing.T) {
 			t.Fatal(err)
 		}
 		coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+		// The round's final integration tree carries its completed local
+		// check: the publication boundary refuses an unvalidated tree.
+		recordCheck(coordinator, "round-check", "commit-1", protocol.ResultCompleted, 0)
 
 		result := coordinator.finishSoftStop(context.Background(), inv)
 		if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
@@ -604,6 +611,34 @@ func TestSoftStopFixPRSummaryPrecedesNewPublication(t *testing.T) {
 			t.Fatalf("publishes = %d comments = %d, want neither with no work anywhere", publisher.publishes, publisher.commentPosts)
 		}
 	})
+}
+
+// TestSoftStopFixPRRefusesAnUnvalidatedFinalTree pins that the soft-stop
+// publication path carries the same guarantee as the declared finish: a fix-pr
+// round whose tree carries no completed local check posts no summary and
+// publishes nothing — the run ends classified rather than pushing an
+// unvalidated tree.
+func TestSoftStopFixPRRefusesAnUnvalidatedFinalTree(t *testing.T) {
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
+	coordinator.setFixPRRound(inv)
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+
+	result := coordinator.finishSoftStop(context.Background(), inv)
+	if result.Kind != courierv1alpha1.NativeResultWorkloadFailed {
+		t.Fatalf("result = %+v, want a workload failure for an unvalidated final tree", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither: an unvalidated tree posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
 }
 
 // A soft stop acknowledged at a recovered incarnation's first step boundary
