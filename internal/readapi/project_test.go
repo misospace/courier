@@ -445,6 +445,85 @@ func TestProjectRunReapCapacityOwnership(t *testing.T) {
 	}
 }
 
+// TestProjectRunWorkspaceLossProjection pins the #1175 read-model surface:
+// the durable workspace-loss record projects with its bounded fields, the
+// unsafe-work ownership hold sharpens to name the unreachable workspace, a
+// settled attempt still releases the hold, and a run without the record
+// projects nil and keeps the existing holds.
+func TestProjectRunWorkspaceLossProjection(t *testing.T) {
+	exhaustion := func() *courierv1alpha1.CoderRun {
+		run := runFixture("exhaustion", "source", "lane", courierv1alpha1.PhaseBlockedExternal, testNow.Add(-time.Hour))
+		run.Status.TerminalDiagnostic = &courierv1alpha1.TerminalDiagnostic{
+			Category: courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion,
+		}
+		return &run
+	}
+	const lostWorkspace = "workspace is no longer accessible: edits not pushed to the remote are lost; ownership is held until an operator settles or restarts the attempt"
+
+	// The record projects with its bounded fields, and the evidence-driven
+	// unsafe hold sharpens to name the unreachable workspace.
+	lost := exhaustion()
+	lost.Status.WorkspaceSafety = &courierv1alpha1.WorkspaceSafetyEvidence{State: "dirty", Branch: "b", Head: "h"}
+	lost.Status.WorkspaceLoss = &courierv1alpha1.WorkspaceLossRecord{
+		ObservedAt:             metav1.NewTime(testNow.Add(-time.Minute)),
+		LastVerifiedRemoteHead: "r",
+	}
+	detail := ProjectRunDetail(lost, testOptions())
+	if detail.WorkspaceLoss == nil {
+		t.Fatal("workspace loss record must project")
+	}
+	if detail.WorkspaceLoss.ObservedAt == nil || !detail.WorkspaceLoss.ObservedAt.Time.Equal(testNow.Add(-time.Minute)) {
+		t.Errorf("observedAt = %v, want %v", detail.WorkspaceLoss.ObservedAt, testNow.Add(-time.Minute))
+	}
+	if detail.WorkspaceLoss.LastVerifiedRemoteHead != "r" {
+		t.Errorf("lastVerifiedRemoteHead = %q, want %q", detail.WorkspaceLoss.LastVerifiedRemoteHead, "r")
+	}
+	if got := fmt.Sprint(detail.Reap.Holds); got != "[phase is not reap-eligible "+lostWorkspace+"]" {
+		t.Errorf("lost-workspace holds = %s", got)
+	}
+
+	// The controller's recorded UnsafeWork reason sharpens the same way.
+	recorded := exhaustion()
+	recorded.Status.WorkspaceLoss = &courierv1alpha1.WorkspaceLossRecord{ObservedAt: metav1.NewTime(testNow.Add(-time.Minute))}
+	recorded.Status.Conditions = []metav1.Condition{{Type: courierv1alpha1.ConditionCapacityRecovery, Status: metav1.ConditionFalse, Reason: CapacityRecoveryUnsafeWork}}
+	if got := fmt.Sprint(ProjectRunDetail(recorded, testOptions()).Reap.Holds); got != "[phase is not reap-eligible "+lostWorkspace+"]" {
+		t.Errorf("UnsafeWork-with-loss holds = %s", got)
+	}
+
+	// A settled attempt releases the hold even with a record present.
+	settled := exhaustion()
+	settled.Status.WorkspaceLoss = &courierv1alpha1.WorkspaceLossRecord{ObservedAt: metav1.NewTime(testNow.Add(-time.Minute))}
+	settled.Status.Conditions = []metav1.Condition{{Type: courierv1alpha1.ConditionCapacityRecovery, Status: metav1.ConditionTrue, Reason: CapacityRecoverySettled}}
+	if got := fmt.Sprint(ProjectRunDetail(settled, testOptions()).Reap.Holds); got != "[phase is not reap-eligible]" {
+		t.Errorf("settled-with-loss holds = %s", got)
+	}
+
+	// A run without the record projects nil and keeps the existing hold.
+	plain := exhaustion()
+	plain.Status.WorkspaceSafety = &courierv1alpha1.WorkspaceSafetyEvidence{State: "dirty", Branch: "b", Head: "h"}
+	detail = ProjectRunDetail(plain, testOptions())
+	if detail.WorkspaceLoss != nil {
+		t.Errorf("run without a loss record must project none: %+v", detail.WorkspaceLoss)
+	}
+	if got := fmt.Sprint(detail.Reap.Holds); got != "[phase is not reap-eligible unsafe workspace evidence holds ownership of partial work]" {
+		t.Errorf("no-record holds = %s", got)
+	}
+
+	// The remote head crosses bounded, never longer than the projection bound.
+	bounded := exhaustion()
+	bounded.Status.WorkspaceLoss = &courierv1alpha1.WorkspaceLossRecord{
+		ObservedAt:             metav1.NewTime(testNow.Add(-time.Minute)),
+		LastVerifiedRemoteHead: strings.Repeat("h", DefaultTextBound+50),
+	}
+	view := ProjectRunDetail(bounded, testOptions()).WorkspaceLoss
+	if view == nil {
+		t.Fatal("bounded projection lost the record")
+	}
+	if n := len([]rune(view.LastVerifiedRemoteHead)); n > DefaultTextBound {
+		t.Errorf("lastVerifiedRemoteHead = %d runes, want <= %d", n, DefaultTextBound)
+	}
+}
+
 // TestProjectRunDetailControlView pins the control projection the console's
 // run detail reads as its read-only soft-stop follow-up: a nil record projects
 // as no block even with a retained acknowledgement, a matching acknowledgement

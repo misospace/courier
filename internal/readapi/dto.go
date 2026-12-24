@@ -348,6 +348,7 @@ type RunDetail struct {
 	Admission         AdmissionHealth        `json:"admission"`
 	Reap              ReapHealth             `json:"reap"`
 	WorkspaceSafety   *WorkspaceSafetyView   `json:"workspaceSafety,omitempty"`
+	WorkspaceLoss     *WorkspaceLossView     `json:"workspaceLoss,omitempty"`
 	NativeResultKind  string                 `json:"nativeResultKind,omitempty"`
 	NativeResultAt    *metav1.Time           `json:"nativeResultAt,omitempty"`
 	Conditions        []ConditionView        `json:"conditions,omitempty"`
@@ -596,6 +597,14 @@ type WorkspaceSafetyView struct {
 	// safety gate reads it: a "pushed" state proves partial work is safely held
 	// remotely only when it matches the run's own head and branch.
 	RemoteHead string `json:"remoteHead,omitempty"`
+}
+
+// WorkspaceLossView projects the durable workspace-loss record: the run's
+// workspace is no longer accessible, when that was observed, and the last
+// remote head the run verified. Only bounded, non-secret fields cross.
+type WorkspaceLossView struct {
+	ObservedAt             *metav1.Time `json:"observedAt,omitempty"`
+	LastVerifiedRemoteHead string       `json:"lastVerifiedRemoteHead,omitempty"`
 }
 
 // ConditionView is one allowlisted status condition. Only the condition types

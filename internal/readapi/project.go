@@ -526,17 +526,18 @@ func reapHolds(run *courierv1alpha1.CoderRun, marker string, markerAt *metav1.Ti
 // the fenced settlement: the operator refuses to release ownership while the
 // attempt's partial work is not proven safely held remotely. UnsafeWork is the
 // controller's own stopping reason for exactly that, and workspace evidence the
-// controller's gate would not accept says the same thing here. A settlement that
-// has merely not run yet is reported as unsettled rather than as unsafe, and
-// Settled and Stale release the hold — the attempt settled, or a newer attempt
-// owns the work — leaving only the phase exemption, since a BlockedExternal run
-// is never reaped and never consumes an audit-floor slot. The reason vocabulary
-// mirrors the controller's; this package only reads it.
+// controller's gate would not accept says the same thing here. When the run
+// also carries the durable workspace-loss record the hold is sharpened: the
+// workspace is no longer reachable at all, not merely unproven. A settlement
+// that has merely not run yet is reported as unsettled rather than as unsafe,
+// and Settled and Stale release the hold — the attempt settled, or a newer
+// attempt owns the work — leaving only the phase exemption, since a
+// BlockedExternal run is never reaped and never consumes an audit-floor slot.
+// The reason vocabulary mirrors the controller's; this package only reads it.
 func capacityOwnershipHold(run *courierv1alpha1.CoderRun) string {
 	if !IsCapacityExhaustionRun(run) {
 		return ""
 	}
-	const unsafe = "unsafe workspace evidence holds ownership of partial work"
 	for i := range run.Status.Conditions {
 		cond := run.Status.Conditions[i]
 		if cond.Type != courierv1alpha1.ConditionCapacityRecovery {
@@ -544,7 +545,7 @@ func capacityOwnershipHold(run *courierv1alpha1.CoderRun) string {
 		}
 		switch cond.Reason {
 		case CapacityRecoveryUnsafeWork:
-			return unsafe
+			return unsafeWorkspaceHold(run)
 		case CapacityRecoveryUnsupported:
 			return "capacity recovery is unsupported: an operator must settle this attempt"
 		case CapacityRecoveryStale:
@@ -557,9 +558,21 @@ func capacityOwnershipHold(run *courierv1alpha1.CoderRun) string {
 		break
 	}
 	if run.Status.WorkspaceSafety != nil && !capacityWorkspaceProvenSafe(run) {
-		return unsafe
+		return unsafeWorkspaceHold(run)
 	}
 	return "capacity recovery has not settled this attempt"
+}
+
+// unsafeWorkspaceHold names the ownership hold for workspace evidence the
+// safety gate would not accept. The durable workspace-loss record sharpens it:
+// the workspace that could have held the partial work is no longer accessible,
+// so the edits it carried with it are gone (#1175). Only the unsafe holds read
+// the record; Settled, Stale, and Unsupported keep their own wording.
+func unsafeWorkspaceHold(run *courierv1alpha1.CoderRun) string {
+	if run.Status.WorkspaceLoss != nil {
+		return "workspace is no longer accessible: edits not pushed to the remote are lost; ownership is held until an operator settles or restarts the attempt"
+	}
+	return "unsafe workspace evidence holds ownership of partial work"
 }
 
 // capacityWorkspaceProvenSafe mirrors safeCapacityWorkspace in
@@ -1021,6 +1034,13 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 			Branch:     bound(safety.Branch),
 			Head:       bound(safety.Head),
 			RemoteHead: bound(safety.RemoteHead),
+		}
+	}
+
+	if loss := run.Status.WorkspaceLoss; loss != nil {
+		detail.WorkspaceLoss = &WorkspaceLossView{
+			ObservedAt:             loss.ObservedAt.DeepCopy(),
+			LastVerifiedRemoteHead: bound(loss.LastVerifiedRemoteHead),
 		}
 	}
 
