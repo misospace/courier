@@ -138,10 +138,14 @@ func contributionContextRejection(err error) *SecureNeedsHumanError {
 // the App private key; runs receive tokens, never key material. Identity
 // reports the installation owner and endpoint the minter signs for, so the
 // launcher can prove a run's pinned owner and registration endpoint before
-// any token exists.
+// any token exists. PublisherLogin reports the login the App's installation
+// publishes as, so the launcher can name the publisher in the document the
+// broker reads: an installation token cannot authenticate the account
+// endpoint and so cannot name its own identity.
 type InstallationTokenMinter interface {
 	Mint(ctx context.Context, repositories []string, permissions map[string]string) (token string, expiresAt time.Time, err error)
 	Identity() (owner, endpoint string)
+	PublisherLogin(ctx context.Context) (string, error)
 }
 
 // ProviderFactory constructs the forge provider facets for one selected

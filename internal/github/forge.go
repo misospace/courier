@@ -504,9 +504,22 @@ func (p *Provider) CommentWorkItem(ctx context.Context, ref forge.WorkItemRef, b
 
 // AuthenticatedPublisher reports the login this provider's credential
 // authenticates as, resolved through the same client that posts the comment.
-// An empty login leaves publisher provenance unverifiable, which a caller
-// reconciling one managed body must read as unknown rather than as a match.
+// A credential that can name its own identity — a GitHub App installation
+// token, whose account endpoint the token cannot authenticate — answers from
+// that identity; only a credential that cannot name one falls back to the
+// account lookup. An empty login leaves publisher provenance unverifiable,
+// which a caller reconciling one managed body must read as unknown rather
+// than as a match.
 func (p *Provider) AuthenticatedPublisher(ctx context.Context) (string, error) {
+	if login, ok, err := p.client.PublisherLogin(ctx); ok {
+		if err != nil {
+			return "", boundaryError(err)
+		}
+		if login == "" {
+			return "", boundaryError(errors.New("GitHub publisher identity is empty"))
+		}
+		return login, nil
+	}
 	viewer, err := p.client.GetViewer(ctx)
 	if err != nil {
 		return "", boundaryError(err)

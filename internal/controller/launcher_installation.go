@@ -158,11 +158,19 @@ func (l *CoordinatorLauncher) ensureLegacyInstallationTokenCredential(ctx contex
 	if err != nil {
 		return err
 	}
+	// The installation token cannot authenticate the account endpoint and so
+	// cannot name its own identity; the operator resolves the App's bot login
+	// from the installation record and hands it to the credential's consumer.
+	publisher, err := l.InstallationGit.Minter.PublisherLogin(ctx)
+	if err != nil {
+		return fmt.Errorf("legacy installation token: resolve publisher: %w", err)
+	}
 	document := topology.InstallationTokenDocument{
-		Version:  topology.InstallationTokenDocumentVersion,
-		Owner:    owner,
-		Endpoint: config.APIEndpoint,
-		Entries:  entries,
+		Version:   topology.InstallationTokenDocumentVersion,
+		Owner:     owner,
+		Endpoint:  config.APIEndpoint,
+		Publisher: publisher,
+		Entries:   entries,
 	}
 	secret, err := topology.InstallationTokenCredentials(run, document)
 	if err != nil {
@@ -300,16 +308,18 @@ func (l *CoordinatorLauncher) mintLegacyInstallationEntries(ctx context.Context,
 
 // legacyInstallationDocumentFresh reports that the stored document is the
 // supported version bound to this run's owner and endpoint, carries a token
-// for each named repository, and every entry outlives the refresh window.
-// Owner and endpoint are re-checked on the fast path so a document that
-// drifted away from the run's identity is refreshed rather than served.
+// for each named repository, names the publisher, and every entry outlives
+// the refresh window. Owner and endpoint are re-checked on the fast path so a
+// document that drifted away from the run's identity is refreshed rather than
+// served.
 func legacyInstallationDocumentFresh(raw []byte, owner, endpoint string, repositories []string, now time.Time) bool {
 	var document topology.InstallationTokenDocument
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return false
 	}
 	if document.Version != topology.InstallationTokenDocumentVersion ||
-		!strings.EqualFold(document.Owner, owner) || !installationEndpointMatches(document.Endpoint, endpoint) {
+		!strings.EqualFold(document.Owner, owner) || !installationEndpointMatches(document.Endpoint, endpoint) ||
+		strings.TrimSpace(document.Publisher) == "" {
 		return false
 	}
 	for _, repository := range repositories {
@@ -322,10 +332,14 @@ func legacyInstallationDocumentFresh(raw []byte, owner, endpoint string, reposit
 }
 
 // legacyInstallationDocumentCoversRepositories reports that the document
-// carries a non-empty entry for every repository the run targets, ignoring
-// expiry. The create race uses it so a winner owned by this run but missing a
-// repository is refused rather than trusted until a later pass notices.
+// carries a non-empty entry for every repository the run targets and names
+// the publisher, ignoring expiry. The create race uses it so a winner owned by
+// this run but missing a repository is refused rather than trusted until a
+// later pass notices.
 func legacyInstallationDocumentCovers(document topology.InstallationTokenDocument, repositories ...string) bool {
+	if strings.TrimSpace(document.Publisher) == "" {
+		return false
+	}
 	for _, repository := range repositories {
 		entry, ok := document.Entry(repository)
 		if !ok || entry.Token == "" {

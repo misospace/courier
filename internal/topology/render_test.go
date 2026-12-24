@@ -342,9 +342,10 @@ func TestInstallationTokenTopologyContracts(t *testing.T) {
 	run := testRun("broker-app-secret")
 	expires := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	document := InstallationTokenDocument{
-		Version:  InstallationTokenDocumentVersion,
-		Owner:    "org",
-		Endpoint: "https://api.github.com/",
+		Version:   InstallationTokenDocumentVersion,
+		Owner:     "org",
+		Endpoint:  "https://api.github.com/",
+		Publisher: "courier-app[bot]",
 		Entries: []InstallationTokenEntry{
 			{Repository: "org/widgets", Token: "secret-value", ExpiresAt: expires, ReadToken: "read-secret-value", ReadExpiresAt: expires},
 			{Repository: "org/gadgets", Token: "other-value", ExpiresAt: expires.Add(time.Hour), ReadToken: "read-other-value", ReadExpiresAt: expires.Add(time.Hour)},
@@ -373,38 +374,43 @@ func TestInstallationTokenTopologyContracts(t *testing.T) {
 	entry := InstallationTokenEntry{Repository: "org/widgets", Token: "token", ExpiresAt: expires}
 	for _, invalid := range []InstallationTokenDocument{
 		{},
-		{Version: 99, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{entry}},
-		{Version: InstallationTokenDocumentVersion, Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{entry}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{
+		{Version: 99, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{entry}},
+		{Version: InstallationTokenDocumentVersion, Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{entry}},
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher},
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{}},
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{
 			{Repository: "org/widgets", ExpiresAt: expires},
 		}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{
 			{Repository: "org/widgets", Token: "token"},
 		}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{
 			{Repository: "widgets", Token: "token", ExpiresAt: expires},
 		}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{
 			{Repository: "other/widgets", Token: "token", ExpiresAt: expires},
 		}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{
 			entry, {Repository: "ORG/widgets", Token: "second", ExpiresAt: expires},
 		}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{
 			{Repository: "org/widgets", Token: "token", ExpiresAt: expires, ReadToken: "read"},
 		}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{
 			{Repository: "org/widgets", Token: "token", ExpiresAt: expires, ReadExpiresAt: expires},
 		}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: document.Publisher, Entries: []InstallationTokenEntry{
 			{Repository: "org/widgets", Token: "token", ExpiresAt: expires, ReadToken: "token", ReadExpiresAt: expires},
 		}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: "http://api.github.com", Entries: []InstallationTokenEntry{entry}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: "https://user@api.github.com", Entries: []InstallationTokenEntry{entry}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: "https://api.github.com/?scope=repo", Entries: []InstallationTokenEntry{entry}},
-		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: "https://api.github.com/#frag", Entries: []InstallationTokenEntry{entry}},
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: "http://api.github.com", Publisher: document.Publisher, Entries: []InstallationTokenEntry{entry}},
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: "https://user@api.github.com", Publisher: document.Publisher, Entries: []InstallationTokenEntry{entry}},
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: "https://api.github.com/?scope=repo", Publisher: document.Publisher, Entries: []InstallationTokenEntry{entry}},
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: "https://api.github.com/#frag", Publisher: document.Publisher, Entries: []InstallationTokenEntry{entry}},
+		// A document without the publisher login is refused: the broker's
+		// installation token cannot name its own identity, so a document that
+		// does not carry one leaves the publisher unverifiable.
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Entries: []InstallationTokenEntry{entry}},
+		{Version: InstallationTokenDocumentVersion, Owner: "org", Endpoint: document.Endpoint, Publisher: "   ", Entries: []InstallationTokenEntry{entry}},
 	} {
 		if _, err := InstallationTokenCredentials(run, invalid); err == nil {
 			t.Fatalf("accepted invalid installation-token document: %+v", invalid)

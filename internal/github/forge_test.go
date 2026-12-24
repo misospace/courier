@@ -210,6 +210,86 @@ func TestProviderAuthenticatedPublisher(t *testing.T) {
 	}
 }
 
+// An installation credential cannot authenticate the account endpoint, so
+// the publisher identity comes from the credential itself: the provider
+// answers from it without any account request, and a static credential still
+// falls back to the account lookup.
+func TestProviderAuthenticatedPublisherPrefersTheCredentialIdentity(t *testing.T) {
+	var requests []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"login":"static-bot"}`)
+	}))
+	defer server.Close()
+
+	installation, err := NewBrokerInstallationClient(BrokerInstallationAuth{
+		Owner: "acme", Repositories: []string{"acme/demo"}, Endpoint: server.URL, HTTPClient: server.Client(),
+	}, &testInstallationSource{token: "installation-token", publisher: "courier-app[bot]"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL, CredentialRef: "secret/gh"}, installation)
+	login, err := provider.AuthenticatedPublisher(context.Background())
+	if err != nil || login != "courier-app[bot]" {
+		t.Fatalf("AuthenticatedPublisher() = %q, %v; want the credential's own identity", login, err)
+	}
+	if len(requests) != 0 {
+		t.Fatalf("installation credential made requests %v, want none", requests)
+	}
+
+	requests = nil
+	static, err := NewClient(server.URL, "token", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, err = NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL, CredentialRef: "secret/gh"}, static).AuthenticatedPublisher(context.Background())
+	if err != nil || login != "static-bot" {
+		t.Fatalf("AuthenticatedPublisher() = %q, %v; want the account lookup's answer", login, err)
+	}
+	if len(requests) != 1 || requests[0] != "/user" {
+		t.Fatalf("static credential made requests %v, want one account lookup", requests)
+	}
+}
+
+// A credential that cannot name its own identity stays unverifiable: an
+// empty answer or a failed resolution is an error, never a fall-back to the
+// account lookup the installation token cannot authenticate.
+func TestProviderAuthenticatedPublisherRefusesAnUnnameableCredential(t *testing.T) {
+	var requests []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"login":"static-bot"}`)
+	}))
+	defer server.Close()
+
+	for _, tc := range []struct {
+		name   string
+		source *testInstallationSource
+	}{
+		{name: "empty identity", source: &testInstallationSource{token: "installation-token"}},
+		{name: "failed identity", source: &testInstallationSource{token: "installation-token", publisherErr: errors.New("document names no publisher")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests = nil
+			installation, err := NewBrokerInstallationClient(BrokerInstallationAuth{
+				Owner: "acme", Repositories: []string{"acme/demo"}, Endpoint: server.URL, HTTPClient: server.Client(),
+			}, tc.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL, CredentialRef: "secret/gh"}, installation)
+			if login, err := provider.AuthenticatedPublisher(context.Background()); err == nil {
+				t.Fatalf("AuthenticatedPublisher() = %q, want an unverifiable publisher", login)
+			}
+			if len(requests) != 0 {
+				t.Fatalf("unverifiable credential made requests %v, want none", requests)
+			}
+		})
+	}
+}
+
 // A credential in an API error must not cross the provider boundary: the
 // error string and the typed *APIError fields are sanitized, and the typed
 // error itself survives the sanitization.

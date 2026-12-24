@@ -22,6 +22,9 @@ import (
 // endpoint, an entry for exactly the requested repository, and expiry lead —
 // so an operator rotation or any credential-binding drift takes effect on the
 // next call, and no credential is ever served from a prior, unaudited read.
+// The same read serves the publisher login the credential publishes as: an
+// installation token cannot authenticate the account endpoint, so the
+// operator's resolved identity in the document is the only source of it.
 // The write-capable profile serves publication routes and git transport; the
 // read-scoped profile (via ReadProfile) serves the model-facing forge-read
 // path and refuses an entry whose read token is absent or aliases the write
@@ -86,24 +89,9 @@ func (s *SecretInstallationTokenSource) InstallationToken(ctx context.Context, r
 	if repository == "" {
 		return "", time.Time{}, errors.New("broker installation token document is unusable")
 	}
-
-	secret := &corev1.Secret{}
-	if err := s.reader.Get(ctx, ctrlclient.ObjectKey{Namespace: s.namespace, Name: s.secretName}, secret); err != nil {
-		return "", time.Time{}, errors.New("broker installation token document is unavailable")
-	}
-	data, ok := secret.Data[s.documentKey]
-	if !ok {
-		return "", time.Time{}, errors.New("broker installation token document is unavailable")
-	}
-	var document topology.InstallationTokenDocument
-	decoder := json.NewDecoder(strings.NewReader(string(data)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&document); err != nil || !documentStreamComplete(decoder) {
-		return "", time.Time{}, errors.New("broker installation token document is unusable")
-	}
-	if document.Version != topology.InstallationTokenDocumentVersion ||
-		!strings.EqualFold(document.Owner, s.expectedOwner) || !sameInstallationEndpoint(document.Endpoint, s.expectedEndpoint) {
-		return "", time.Time{}, errors.New("broker installation token document is unusable")
+	document, err := s.installationDocument(ctx)
+	if err != nil {
+		return "", time.Time{}, err
 	}
 	entry, ok := document.Entry(repository)
 	now := s.now()
@@ -124,6 +112,49 @@ func (s *SecretInstallationTokenSource) InstallationToken(ctx context.Context, r
 		return "", time.Time{}, errors.New("broker installation token document is unusable")
 	}
 	return entry.Token, entry.ExpiresAt, nil
+}
+
+// PublisherLogin reports the forge login the installation credential publishes
+// as — the App's bot account the operator resolved from the installation
+// record. The document is re-read and re-validated on every call, so a rotated
+// publisher reaches the broker without a restart; a document that names no
+// publisher leaves the publisher unverifiable.
+func (s *SecretInstallationTokenSource) PublisherLogin(ctx context.Context) (string, error) {
+	document, err := s.installationDocument(ctx)
+	if err != nil {
+		return "", err
+	}
+	publisher := strings.TrimSpace(document.Publisher)
+	if publisher == "" {
+		return "", errors.New("broker installation token document names no publisher")
+	}
+	return publisher, nil
+}
+
+// installationDocument re-reads the Secret and validates the document's
+// binding to this run's identity — version, owner, endpoint — on every call,
+// so an operator rotation or any credential-binding drift takes effect on the
+// next call and no document is ever served from a prior, unaudited read.
+func (s *SecretInstallationTokenSource) installationDocument(ctx context.Context) (topology.InstallationTokenDocument, error) {
+	secret := &corev1.Secret{}
+	if err := s.reader.Get(ctx, ctrlclient.ObjectKey{Namespace: s.namespace, Name: s.secretName}, secret); err != nil {
+		return topology.InstallationTokenDocument{}, errors.New("broker installation token document is unavailable")
+	}
+	data, ok := secret.Data[s.documentKey]
+	if !ok {
+		return topology.InstallationTokenDocument{}, errors.New("broker installation token document is unavailable")
+	}
+	var document topology.InstallationTokenDocument
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&document); err != nil || !documentStreamComplete(decoder) {
+		return topology.InstallationTokenDocument{}, errors.New("broker installation token document is unusable")
+	}
+	if document.Version != topology.InstallationTokenDocumentVersion ||
+		!strings.EqualFold(document.Owner, s.expectedOwner) || !sameInstallationEndpoint(document.Endpoint, s.expectedEndpoint) {
+		return topology.InstallationTokenDocument{}, errors.New("broker installation token document is unusable")
+	}
+	return document, nil
 }
 
 // documentStreamComplete reports that the decoder consumed exactly one JSON

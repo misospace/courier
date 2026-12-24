@@ -133,6 +133,14 @@ func run(ctx context.Context, config runConfig) error {
 		if sourceErr != nil {
 			return fmt.Errorf("courier-broker: configure installation token source: %w", sourceErr)
 		}
+		// The broker's installation credential cannot authenticate the account
+		// endpoint, so it names its publisher only through the document the
+		// operator resolved it into. A broker that cannot name its publisher
+		// fails closed at startup rather than publishing under an
+		// unverifiable identity.
+		if _, publisherErr := installationTokenSource.PublisherLogin(ctx); publisherErr != nil {
+			return fmt.Errorf("courier-broker: resolve installation publisher: %w", publisherErr)
+		}
 		tokenSource = installationTokenSource
 		readSource = installationTokenSource.ReadProfile()
 	}

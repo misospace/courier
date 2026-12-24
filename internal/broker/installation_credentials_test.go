@@ -27,9 +27,10 @@ func (f installationTokenSourceFunc) InstallationToken(ctx context.Context, repo
 
 func installationDocument(now time.Time) topology.InstallationTokenDocument {
 	return topology.InstallationTokenDocument{
-		Version:  topology.InstallationTokenDocumentVersion,
-		Owner:    "ExampleOrg",
-		Endpoint: "https://api.github.com/",
+		Version:   topology.InstallationTokenDocumentVersion,
+		Owner:     "ExampleOrg",
+		Endpoint:  "https://api.github.com/",
+		Publisher: "courier-app[bot]",
 		Entries: []topology.InstallationTokenEntry{
 			{Repository: "ExampleOrg/Repo", Token: sentinelInstallationToken, ExpiresAt: now.Add(time.Hour), ReadToken: "read-" + sentinelInstallationToken, ReadExpiresAt: now.Add(time.Hour)},
 		},
@@ -350,6 +351,64 @@ func TestSecretInstallationTokenSourceNearExpiryRefusesOnlyThatRepository(t *tes
 	}
 	if got, _, err := source.InstallationToken(context.Background(), "acme/demo-work"); err != nil || got != "work-token" {
 		t.Fatalf("healthy work entry = %q, %v; want its own token despite the stale base entry", got, err)
+	}
+}
+
+func TestSecretInstallationTokenSourceServesTheDocumentPublisher(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	document := installationDocument(now)
+	source := newSourceForTest(t, installationSecretReader(t, document).Build(), "ExampleOrg", func() time.Time { return now })
+	publisher, err := source.PublisherLogin(context.Background())
+	if err != nil || publisher != "courier-app[bot]" {
+		t.Fatalf("PublisherLogin() = %q, %v; want the document's publisher", publisher, err)
+	}
+	// The publisher is a property of the App, not of the profile: the
+	// read-scoped copy serves the same identity.
+	readPublisher, err := source.ReadProfile().PublisherLogin(context.Background())
+	if err != nil || readPublisher != publisher {
+		t.Fatalf("read profile PublisherLogin() = %q, %v; want %q", readPublisher, err, publisher)
+	}
+	// A rotated document's publisher reaches the broker without a restart.
+	rotated := installationDocument(now)
+	rotated.Publisher = "rotated-app[bot]"
+	reader := installationSecretReader(t, document).Build()
+	source = newSourceForTest(t, reader, "ExampleOrg", func() time.Time { return now })
+	setInstallationDocument(t, reader, rotated)
+	publisher, err = source.PublisherLogin(context.Background())
+	if err != nil || publisher != "rotated-app[bot]" {
+		t.Fatalf("rotated PublisherLogin() = %q, %v; want the rotated publisher", publisher, err)
+	}
+}
+
+func TestSecretInstallationTokenSourceRefusesAnUnnamedPublisher(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name     string
+		document topology.InstallationTokenDocument
+	}{
+		{name: "no publisher", document: installationDocument(now)},
+		{name: "blank publisher", document: installationDocument(now)},
+		{name: "foreign owner", document: installationDocument(now)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			document := tc.document
+			switch tc.name {
+			case "no publisher":
+				document.Publisher = ""
+			case "blank publisher":
+				document.Publisher = "   "
+			case "foreign owner":
+				document.Owner = "evil"
+			}
+			source := newSourceForTest(t, installationSecretReader(t, document).Build(), "ExampleOrg", func() time.Time { return now })
+			publisher, err := source.PublisherLogin(context.Background())
+			if err == nil || publisher != "" {
+				t.Fatalf("PublisherLogin() = %q, %v; want a refusal", publisher, err)
+			}
+			if strings.Contains(err.Error(), sentinelInstallationToken) {
+				t.Fatal("error leaked installation token")
+			}
+		})
 	}
 }
 

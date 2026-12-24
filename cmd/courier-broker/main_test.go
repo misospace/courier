@@ -33,6 +33,10 @@ func (f installationSourceFunc) InstallationToken(ctx context.Context, repositor
 	return f(ctx, repository)
 }
 
+func (f installationSourceFunc) PublisherLogin(context.Context) (string, error) {
+	return "courier-app[bot]", nil
+}
+
 func TestGitCredentialsForModeBindsPinnedRepositories(t *testing.T) {
 	var asked []string
 	source := installationSourceFunc(func(_ context.Context, repository string) (string, time.Time, error) {
@@ -387,6 +391,7 @@ func TestAssembleForgeRoutesModelReadsThroughReadScopedCredential(t *testing.T) 
 
 	document, err := json.Marshal(topology.InstallationTokenDocument{
 		Version: topology.InstallationTokenDocumentVersion, Owner: "acme", Endpoint: fixture.URL,
+		Publisher: "courier-app[bot]",
 		Entries: []topology.InstallationTokenEntry{{
 			Repository: "acme/widgets", Token: "write-token", ExpiresAt: time.Now().Add(time.Hour),
 			ReadToken: "read-token", ReadExpiresAt: time.Now().Add(time.Hour),
@@ -456,5 +461,72 @@ func TestAssembleForgeRoutesModelReadsThroughReadScopedCredential(t *testing.T) 
 	}
 	if auth[http.MethodPost+" /repos/acme/widgets/pulls"] != "Bearer write-token" {
 		t.Fatalf("publication write authorization = %q, want the write-capable profile", auth[http.MethodPost+" /repos/acme/widgets/pulls"])
+	}
+}
+
+// The broker's installation credential cannot authenticate the account
+// endpoint, so the publisher identity it publishes under comes from the
+// document the operator resolved it into — never from an account lookup.
+func TestAppModeProviderNamesItsPublisherFromTheCredentialDocument(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	fixture := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":7,"full_name":"acme/widgets","default_branch":"main","owner":{"login":"acme"}}`)
+	}))
+	defer fixture.Close()
+
+	document, err := json.Marshal(topology.InstallationTokenDocument{
+		Version: topology.InstallationTokenDocumentVersion, Owner: "acme", Endpoint: fixture.URL,
+		Publisher: "courier-app[bot]",
+		Entries: []topology.InstallationTokenEntry{{
+			Repository: "acme/widgets", Token: "write-token", ExpiresAt: time.Now().Add(time.Hour),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "runs", Name: topology.CredentialsSecretName("run")},
+		Data:       map[string][]byte{topology.CredKeyInstallationToken: document},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	source, err := broker.NewSecretInstallationTokenSource(client, "runs", topology.CredentialsSecretName("run"),
+		topology.CredKeyInstallationToken, "acme", fixture.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &brokerEnv{providerName: "primary", providerType: "github", providerEndpt: fixture.URL, providerHTTPClient: fixture.Client()}
+	policyDocument := &topology.BrokerPolicyDocument{
+		Provider:          forge.Projection{Name: "primary", Type: "github", Endpoint: fixture.URL},
+		PublicationPolicy: &courierv1alpha1.PublicationPolicy{BaseRepo: "acme/widgets", WorkRepo: "acme/widgets"},
+		InstallationToken: &topology.InstallationTokenSecretRef{SecretKey: topology.CredKeyInstallationToken},
+	}
+	policy := broker.Policy{Provider: "primary", BaseRepo: "acme/widgets", WorkRepo: "acme/widgets", BaseRef: "main", WorkRef: "contribute/x"}
+	wiring, err := assembleForge(context.Background(), env, policyDocument, true, source, source.ReadProfile(), []string{"acme/widgets"}, policy)
+	if err != nil {
+		t.Fatalf("assembleForge: %v", err)
+	}
+	resolver, ok := wiring.provider.(forge.PublisherResolver)
+	if !ok {
+		t.Fatal("the App-mode provider does not resolve its publisher")
+	}
+	login, err := resolver.AuthenticatedPublisher(context.Background())
+	if err != nil || login != "courier-app[bot]" {
+		t.Fatalf("AuthenticatedPublisher() = %q, %v; want the document's publisher", login, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, path := range paths {
+		if path == "/user" {
+			t.Fatalf("the broker asked the account endpoint for its identity: %v", paths)
+		}
 	}
 }
