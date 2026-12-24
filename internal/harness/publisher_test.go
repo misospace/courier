@@ -1595,6 +1595,7 @@ func TestHasPublishableWorkTrueAfterIntegrate(t *testing.T) {
 type summaryGatePublisher struct {
 	mu            sync.Mutex
 	hasWork       bool
+	hasWorkErr    error
 	comments      int
 	commentPosts  int
 	commentedBody string
@@ -1628,7 +1629,7 @@ func (p *summaryGatePublisher) Publish(context.Context) (Publication, error) {
 func (p *summaryGatePublisher) HasPublishableWork(context.Context) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.hasWork, nil
+	return p.hasWork, p.hasWorkErr
 }
 
 func (p *summaryGatePublisher) CommentPullRequest(_ context.Context, body string) error {

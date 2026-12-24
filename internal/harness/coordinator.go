@@ -1356,6 +1356,25 @@ func (c *Coordinator) postFixPRSummary(ctx context.Context, body string) error {
 	return commenter.CommentPullRequest(ctx, body)
 }
 
+func (c *Coordinator) postFixPRSummaryForPublication(ctx context.Context, inv executor.Invocation) error {
+	if inv.Mode != courierv1alpha1.ModeFixPR {
+		return nil
+	}
+	if checker, ok := c.publisher.(PublishableWorkChecker); ok {
+		hasWork, err := checker.HasPublishableWork(ctx)
+		if err != nil {
+			return fmt.Errorf("harness: fix-pr publishable work check failed: %w", err)
+		}
+		if !hasWork {
+			return nil
+		}
+	}
+	if err := c.postFixPRSummary(ctx, c.fixPRSummaryBody(c.summaryRoundFor(inv))); err != nil {
+		return fmt.Errorf("harness: fix-pr summary comment failed: %w", err)
+	}
+	return nil
+}
+
 // finish applies the declared outcome. Publication is the coordinator's own
 // trusted act, never the model's: the declared "changes" outcome reaches the
 // publisher only here, and a publish failure classifies the run — a blocked
@@ -1395,46 +1414,16 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 			}
 		}
 		if inv.Mode == courierv1alpha1.ModeFixPR {
-			// The summary posts only behind integrated work: a declared changes
-			// outcome with no work posts none, because the publication below
-			// refuses it as nothing-to-publish and the summary must not claim
-			// prepared changes. The check is an optional seam; a publisher
-			// without it keeps the prior behavior and posts the summary.
-			postSummary := true
-			if checker, ok := c.publisher.(PublishableWorkChecker); ok {
-				hasWork, err := checker.HasPublishableWork(ctx)
-				if err != nil {
-					var blocked *PublicationBlockedError
-					if errors.As(err, &blocked) {
-						return executor.HarnessResult{
-							Kind:    courierv1alpha1.NativeResultBlockedExternal,
-							Outcome: executor.OutcomeBlockedExternal,
-							Reason:  blocked.Error(),
-						}
+			if err := c.postFixPRSummaryForPublication(ctx, inv); err != nil {
+				var blocked *PublicationBlockedError
+				if errors.As(err, &blocked) {
+					return executor.HarnessResult{
+						Kind:    courierv1alpha1.NativeResultBlockedExternal,
+						Outcome: executor.OutcomeBlockedExternal,
+						Reason:  blocked.Error(),
 					}
-					return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: fix-pr publishable work check failed: %w", err)}
 				}
-				postSummary = hasWork
-			}
-			if postSummary {
-				// The summary posts before the publication: the order is the
-				// contract, so a summary that could not post ends the run
-				// classified rather than pushing a head whose round summary is
-				// missing. The body is rendered here, after the round's work
-				// is done, so it describes the whole round. The comment
-				// travels the publisher's trusted broker route, never the
-				// model-facing read-only forge surface.
-				if err := c.postFixPRSummary(ctx, c.fixPRSummaryBody(c.summaryRoundFor(inv))); err != nil {
-					var blocked *PublicationBlockedError
-					if errors.As(err, &blocked) {
-						return executor.HarnessResult{
-							Kind:    courierv1alpha1.NativeResultBlockedExternal,
-							Outcome: executor.OutcomeBlockedExternal,
-							Reason:  blocked.Error(),
-						}
-					}
-					return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: fix-pr summary comment failed: %w", err)}
-				}
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: err}
 			}
 		}
 		publication, err := c.publisher.Publish(ctx)
@@ -1632,6 +1621,21 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 			Kind:   courierv1alpha1.NativeResultInfrastructureFailed,
 			Reason: "soft stop found work beyond the admission anchor but this build has no publication path",
 			Err:    errors.New("harness: publication is not configured"),
+		}
+	}
+	if inv.Mode == courierv1alpha1.ModeFixPR {
+		if _, ok := c.publisher.(PublishableWorkChecker); ok {
+			if err := c.postFixPRSummaryForPublication(ctx, inv); err != nil {
+				var blocked *PublicationBlockedError
+				if errors.As(err, &blocked) {
+					return executor.HarnessResult{
+						Kind:    courierv1alpha1.NativeResultBlockedExternal,
+						Outcome: executor.OutcomeBlockedExternal,
+						Reason:  blocked.Error(),
+					}
+				}
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: err}
+			}
 		}
 	}
 	publication, err := c.publisher.Publish(ctx)

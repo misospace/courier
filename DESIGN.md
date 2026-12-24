@@ -321,11 +321,13 @@ so a control pod that dies before it — or a round that ends without
 publishing — loses the round's integrated work, because the integration tree
 never leaves the pod. Every other mode keeps its per-brief publish, and a
 brief that publishes per brief preserves its live partial work when the pod
-dies. The operator soft-stop ending publishes a derived changes outcome
-directly, without a summary post: in a run governed by this contract the
-remote tip beyond the anchor implies an earlier summary-bearing publish, and
-a resumed incarnation re-confirms the publication idempotently. The native
-path also suppresses the summary when a declared changes outcome has no
+dies. The operator soft-stop ending re-observes the work ref and re-confirms
+an already-published tip idempotently. For a fix-pr round, a publisher that
+reports new integrated work posts the round's summary before that publication;
+a recovered beyond-anchor tip with no new integrated work is confirmed without
+another summary. The optional observation preserves compatibility with
+publishers that do not expose it. The native path also suppresses the summary
+when a declared changes outcome has no
 integrated work behind it, so a no-change attempt posts none; and its marker
 reconciliation reads the comment listing through a trusted route that only
 ever carries the authenticated publisher's own comments, so a marker match

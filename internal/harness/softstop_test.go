@@ -13,6 +13,7 @@ import (
 	"time"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/executor"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -418,6 +419,93 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		result := coordinator.finishSoftStop(ctx, testInvocation())
 		if result.Err == nil || result.Outcome != "" {
 			t.Fatalf("result = %+v, want the SIGTERM path to end as an error, never a soft-stop outcome", result)
+		}
+	})
+}
+
+func TestSoftStopFixPRSummaryPrecedesNewPublication(t *testing.T) {
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	t.Run("new integrated work posts before publish", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: true}
+		coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+		coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
+		coordinator.setFixPRRound(inv)
+
+		result := coordinator.finishSoftStop(context.Background(), inv)
+		if result.Err != nil || result.Outcome != executor.OutcomeChanges {
+			t.Fatalf("result = %+v, want a published changes ending", result)
+		}
+		if got := strings.Join(publisher.order, ","); got != "comment,publish" {
+			t.Fatalf("seam order = %q, want the summary before publication", got)
+		}
+		if publisher.comments != 1 {
+			t.Fatalf("comments = %d, want one round summary", publisher.comments)
+		}
+	})
+
+	t.Run("recovered work is confirmed without another summary", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: false}
+		coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+		coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
+		coordinator.setFixPRRound(inv)
+
+		result := coordinator.finishSoftStop(context.Background(), inv)
+		if result.Err != nil || result.Outcome != executor.OutcomeChanges {
+			t.Fatalf("result = %+v, want the recovered publication confirmed", result)
+		}
+		if got := strings.Join(publisher.order, ","); got != "publish" {
+			t.Fatalf("seam order = %q, want only the idempotent publication", got)
+		}
+		if publisher.comments != 0 {
+			t.Fatalf("comments = %d, want no duplicate summary", publisher.comments)
+		}
+	})
+
+	t.Run("summary failure withholds publication", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: true, commentErr: errors.New("summary unavailable")}
+		coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+		coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
+		coordinator.setFixPRRound(inv)
+
+		result := coordinator.finishSoftStop(context.Background(), inv)
+		if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+			t.Fatalf("result = %+v, want an infrastructure failure", result)
+		}
+		if publisher.publishes != 0 {
+			t.Fatalf("publishes = %d, want none after the summary failure", publisher.publishes)
+		}
+	})
+
+	t.Run("blocked summary is classified without publication", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: true, commentErr: &PublicationBlockedError{Reason: "summary denied"}}
+		coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+		coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
+		coordinator.setFixPRRound(inv)
+
+		result := coordinator.finishSoftStop(context.Background(), inv)
+		if result.Outcome != executor.OutcomeBlockedExternal {
+			t.Fatalf("result = %+v, want blocked_external", result)
+		}
+		if publisher.publishes != 0 {
+			t.Fatalf("publishes = %d, want none after a blocked summary", publisher.publishes)
+		}
+	})
+
+	t.Run("work check failure withholds publication", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWorkErr: errors.New("work check unavailable")}
+		coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+		coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
+		coordinator.setFixPRRound(inv)
+
+		result := coordinator.finishSoftStop(context.Background(), inv)
+		if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+			t.Fatalf("result = %+v, want an infrastructure failure", result)
+		}
+		if publisher.publishes != 0 || publisher.commentPosts != 0 {
+			t.Fatalf("publishes = %d comments = %d, want neither after the work check fails", publisher.publishes, publisher.commentPosts)
 		}
 	})
 }
