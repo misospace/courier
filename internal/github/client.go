@@ -526,6 +526,23 @@ func (c *Client) GetViewer(ctx context.Context) (Viewer, error) {
 	return out, err
 }
 
+// RepositoryInstallation is the app installation serving one repository. The
+// app slug names the GitHub App whose bot publishes as the installation's
+// identity.
+type RepositoryInstallation struct {
+	AppSlug string `json:"app_slug"`
+}
+
+// GetRepositoryInstallation reads the app installation serving one
+// repository. The path is repository-scoped, so an installation credential
+// serves it with the token minted for exactly that repository — an
+// installation token cannot read the account endpoint.
+func (c *Client) GetRepositoryInstallation(ctx context.Context, owner, repo string) (RepositoryInstallation, error) {
+	var out RepositoryInstallation
+	err := c.doJSON(ctx, http.MethodGet, repoEndpoint(owner, repo, "installation"), nil, &out)
+	return out, err
+}
+
 // conversationListPageCap bounds the conversation and review listings.
 // Bodies on an attacker-visible pull request can be inflated, and the
 // reviewer's handoff rides one managed body, so an unbounded paged read of

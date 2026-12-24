@@ -412,17 +412,17 @@ func (unverifiablePublisherError) Error() string {
 func (unverifiablePublisherError) TransientAvailability() bool { return true }
 
 // authenticatedPublisher resolves the forge login this adapter's provider
-// credential publishes as, so a listing's provenance can be tied to the
-// identity that writes the summary. No identity resolution, a failed
-// resolution, and an empty login all leave the publisher unverifiable, which
-// the comment listing fails closed on: a marker match with unverified
-// provenance must never suppress a post.
-func (a *ForgeAdapter) authenticatedPublisher(ctx context.Context) (string, error) {
+// credential publishes as for the canonical repository, so a listing's
+// provenance can be tied to the identity that writes the summary. No identity
+// resolution, a failed resolution, and an empty login all leave the publisher
+// unverifiable, which the comment listing fails closed on: a marker match with
+// unverified provenance must never suppress a post.
+func (a *ForgeAdapter) authenticatedPublisher(ctx context.Context, repo string) (string, error) {
 	resolver, ok := a.provider.(forge.PublisherResolver)
 	if !ok {
 		return "", unverifiablePublisherError{}
 	}
-	login, err := resolver.AuthenticatedPublisher(ctx)
+	login, err := resolver.AuthenticatedPublisher(ctx, repo)
 	if err != nil {
 		return "", unverifiablePublisherError{}
 	}
@@ -470,7 +470,7 @@ func (a *ForgeAdapter) ListComments(ctx context.Context, number int) ([]forge.Co
 	if err != nil {
 		return nil, err
 	}
-	publisher, err := a.authenticatedPublisher(ctx)
+	publisher, err := a.authenticatedPublisher(ctx, canonical.Canonical)
 	if err != nil {
 		return nil, &providerFailure{message: "forge adapter: comments read failed", cause: err}
 	}

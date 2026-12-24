@@ -217,7 +217,7 @@ func findNoticeComment(ctx context.Context, provider noticeForge, repo string, r
 		if commentFirstLine(comment.Body) != marker {
 			continue
 		}
-		publisher, verified := authenticatedPublisher(ctx, provider)
+		publisher, verified := authenticatedPublisher(ctx, provider, repo)
 		if !verified || !strings.EqualFold(comment.Author, publisher) {
 			return "", noticeReadInconclusive
 		}
@@ -227,16 +227,17 @@ func findNoticeComment(ctx context.Context, provider noticeForge, repo string, r
 }
 
 // authenticatedPublisher resolves the forge login this run's publishing
-// credential authenticates as, so a marker match can be tied to the identity
-// that writes the notice. A provider offering no identity resolution, a
-// credential that cannot answer, and an empty login all leave the publisher
-// unverifiable, which a match must never be read as.
-func authenticatedPublisher(ctx context.Context, provider noticeForge) (string, bool) {
+// credential authenticates as for the repository the notice is posted on, so a
+// marker match can be tied to the identity that writes the notice. A provider
+// offering no identity resolution, a credential that cannot answer, and an
+// empty login all leave the publisher unverifiable, which a match must never
+// be read as.
+func authenticatedPublisher(ctx context.Context, provider noticeForge, repo string) (string, bool) {
 	resolver, ok := provider.(forge.PublisherResolver)
 	if !ok {
 		return "", false
 	}
-	login, err := resolver.AuthenticatedPublisher(ctx)
+	login, err := resolver.AuthenticatedPublisher(ctx, repo)
 	if err != nil {
 		return "", false
 	}

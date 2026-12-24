@@ -474,7 +474,7 @@ type publisherStub struct {
 	err       error
 }
 
-func (s *publisherStub) AuthenticatedPublisher(context.Context) (string, error) {
+func (s *publisherStub) AuthenticatedPublisher(context.Context, string) (string, error) {
 	return s.publisher, s.err
 }
 

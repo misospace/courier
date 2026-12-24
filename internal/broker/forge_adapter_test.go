@@ -452,7 +452,7 @@ func (f *commentListingForge) ListComments(_ context.Context, ref forge.PullRequ
 	return append([]forge.Comment(nil), f.comments...), nil
 }
 
-func (f *commentListingForge) AuthenticatedPublisher(context.Context) (string, error) {
+func (f *commentListingForge) AuthenticatedPublisher(context.Context, string) (string, error) {
 	return "courier-bot", nil
 }
 
@@ -600,7 +600,7 @@ type boundedCommentForge struct {
 	listCalls int
 }
 
-func (f *boundedCommentForge) AuthenticatedPublisher(context.Context) (string, error) {
+func (f *boundedCommentForge) AuthenticatedPublisher(context.Context, string) (string, error) {
 	return "courier-bot", nil
 }
 
