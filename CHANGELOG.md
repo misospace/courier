@@ -1,5 +1,72 @@
 # Changelog
 
+## [0.1.31](https://github.com/misospace/courier/compare/v0.1.30...v0.1.31) (2026-12-24)
+
+
+### Features
+
+* **capacity:** observe ChatGPT-plan allowance through a Codex app-server ([#1097](https://github.com/misospace/courier/issues/1097)) ([137ea2d](https://github.com/misospace/courier/commit/137ea2d9d2fbe5e7437ea94a4bde8d85a3c033f7))
+* **capacity:** observe Z.ai Coding Plan allowance ([#1103](https://github.com/misospace/courier/issues/1103)) ([dde4fe6](https://github.com/misospace/courier/commit/dde4fe67fbff0dfdcd8f456376d38e995886a578))
+* **ci:** add per-digest image package inventory with Debian source mapping ([#1070](https://github.com/misospace/courier/issues/1070)) ([f7f9049](https://github.com/misospace/courier/commit/f7f9049b714d3165c99549faf3631e4fee07f2a8))
+* **ci:** gate the five images on third-party redistribution compliance ([#1093](https://github.com/misospace/courier/issues/1093)) ([d4656b1](https://github.com/misospace/courier/commit/d4656b1b603d508f42af8ddc7d5e9caa22827409))
+* **console:** adopt the Misospace design system with a light/dark/system theme ([#1134](https://github.com/misospace/courier/issues/1134)) ([a791ab8](https://github.com/misospace/courier/commit/a791ab84e25ecb5eeb92541d3ac9ca84b18c639e))
+* **console:** guarded retry and soft-stop run controls ([#1038](https://github.com/misospace/courier/issues/1038)) ([c4c8453](https://github.com/misospace/courier/commit/c4c84534d18547dd98026f7e09f1c00b7222b212))
+* **console:** native OIDC operator login (Authentik-compatible) ([#1065](https://github.com/misospace/courier/issues/1065)) ([1cabd47](https://github.com/misospace/courier/commit/1cabd470ae6537c9fea2930fda05acbdeb4ed85d))
+* **deps:** update kubernetes monorepo (v0.37.4 → v0.38.0) ([#1108](https://github.com/misospace/courier/issues/1108)) ([2d6be7b](https://github.com/misospace/courier/commit/2d6be7bdd2c8df71eb6831049c1de3037d377c8a))
+* **deps:** update module github.com/golang-jwt/jwt/v5 (v5.3.1 → v5.4.0) ([#1148](https://github.com/misospace/courier/issues/1148)) ([62515cc](https://github.com/misospace/courier/commit/62515ccff1a776d3bbcd0e79668a5eeb8047ab71))
+* **deps:** update module github.com/prometheus/common (v0.74.0 → v0.75.0) ([#1170](https://github.com/misospace/courier/issues/1170)) ([9eac468](https://github.com/misospace/courier/commit/9eac46826f8f35855c41bb53b0fcb554f3938796))
+* **dispatch:** report verified fix publication ([#1174](https://github.com/misospace/courier/issues/1174)) ([14a551b](https://github.com/misospace/courier/commit/14a551b5edf7387f67e460632d86c291602f1944))
+* **executor:** add requirements, remediation, and self-review goal contracts ([#1165](https://github.com/misospace/courier/issues/1165)) ([ae5b2d6](https://github.com/misospace/courier/commit/ae5b2d6599a80b8caf1aa810a12e2bb81e550abe))
+* **harness:** add a structured escalate run outcome ([#930](https://github.com/misospace/courier/issues/930)) ([#1063](https://github.com/misospace/courier/issues/1063)) ([cf1784e](https://github.com/misospace/courier/commit/cf1784e92245a3b1eaf826943e7dbb9e5b768abd))
+* **notices:** carry controller-gen and Helm Go dependency notices in the go images ([#1098](https://github.com/misospace/courier/issues/1098)) ([9bc7c46](https://github.com/misospace/courier/commit/9bc7c46f816ca8062dfa53ecde00b39502333d64))
+* **release:** publish per-digest inventory with release-asset verification ([#1104](https://github.com/misospace/courier/issues/1104)) ([cc85340](https://github.com/misospace/courier/commit/cc853401fb7c3776a2ac5039d48996314b1bbeeb))
+* **release:** verify redistribution assets before publishing a release ([#1121](https://github.com/misospace/courier/issues/1121)) ([388e422](https://github.com/misospace/courier/commit/388e4227480b91bb7f561aa283146d46d04b57ee))
+
+
+### Bug Fixes
+
+* **chart:** detect two-token args in the remaining scans ([#1058](https://github.com/misospace/courier/issues/1058)) ([06d287e](https://github.com/misospace/courier/commit/06d287ea324fb0d43adce8e434de85439c4254bb))
+* **chart:** refuse a raw console bind that diverges from operatorConsole.port ([#1130](https://github.com/misospace/courier/issues/1130)) ([6d80bbb](https://github.com/misospace/courier/commit/6d80bbb445a61df1baa8910465e2a4ebe4148911))
+* **chart:** refuse manager arg boundaries hiding listener flags ([#1039](https://github.com/misospace/courier/issues/1039)) ([a130e7a](https://github.com/misospace/courier/commit/a130e7aa1c8a68ee64acadd02ccda714eba3dc2d))
+* **chart:** refuse manager listener binds that diverge from their values ports ([#1131](https://github.com/misospace/courier/issues/1131)) ([26015ad](https://github.com/misospace/courier/commit/26015ad497dc88f183930a51b2573c117125702e))
+* **chart:** resolve remaining manager injection scans through Go's flag parser ([#1051](https://github.com/misospace/courier/issues/1051)) ([3468838](https://github.com/misospace/courier/commit/346883830bb13c264d9b85300c131bd071a52cad))
+* **chart:** route the owned-namespace, secure-mode, and broker scans through the boundary-aware model ([#1133](https://github.com/misospace/courier/issues/1133)) ([7f261f8](https://github.com/misospace/courier/commit/7f261f8541b943f64953042d48f1596dcfa1dd81))
+* **ci:** deploy the validated site build to GitHub Pages ([#1125](https://github.com/misospace/courier/issues/1125)) ([d95f40e](https://github.com/misospace/courier/commit/d95f40e59a203fb46da0446f946342f4141c4d9a))
+* **console:** reject a fragmented OIDC discovered endpoint ([#1162](https://github.com/misospace/courier/issues/1162)) ([683f150](https://github.com/misospace/courier/commit/683f1501a6f6df0a0a0621003779a2e53a08fcc0))
+* **controller:** enforce the reviewer follow-up bound on CI-park waits ([#1164](https://github.com/misospace/courier/issues/1164)) ([135eef9](https://github.com/misospace/courier/commit/135eef99170749542394165f4a85962c34c7701d))
+* **controller:** hand answered no-change questions back to the reviewer ([#1122](https://github.com/misospace/courier/issues/1122)) ([c01fa59](https://github.com/misospace/courier/commit/c01fa59fd73808cb571344e04e9e7cab70af2bd2))
+* **controller:** honor trusted reviewer approvals on no-change PR fixes ([#1119](https://github.com/misospace/courier/issues/1119)) ([8bb1821](https://github.com/misospace/courier/commit/8bb1821434d0f0cf6700c0b234a827f1569c4b85))
+* **controller:** keep no-change waits on transient forge reads ([#1136](https://github.com/misospace/courier/issues/1136)) ([70b8874](https://github.com/misospace/courier/commit/70b8874dbc2f2c9c2fa5362d431730d89ba35e85))
+* **controller:** require the answered-questions review to match the observed head ([#1123](https://github.com/misospace/courier/issues/1123)) ([a1e3f11](https://github.com/misospace/courier/commit/a1e3f116c77322c7c24d39c8a00727412ab62059))
+* **deps:** update dependency astro (7.5.1 → 7.5.2) ([#1106](https://github.com/misospace/courier/issues/1106)) ([dfe914c](https://github.com/misospace/courier/commit/dfe914cb0d0facf627e89b8f5e733ae2646f622e))
+* **deps:** update dependency astro (7.5.2 → 7.5.3) ([#1151](https://github.com/misospace/courier/issues/1151)) ([99f87b1](https://github.com/misospace/courier/commit/99f87b16caa65ef21c450dfbec630d6775e9bf48))
+* **deps:** update module github.com/coder/websocket (v1.8.16 → v1.8.17) ([#1171](https://github.com/misospace/courier/issues/1171)) ([c3b3ca8](https://github.com/misospace/courier/commit/c3b3ca89b64edc366eb4014251004baa0c2ebf00))
+* **hack:** match version-suffixed Python interpreters in FakeRunner ([#1127](https://github.com/misospace/courier/issues/1127)) ([1ccf295](https://github.com/misospace/courier/commit/1ccf29589ef3862e0d2996fa71d439cbf86640ee))
+* **hack:** retry transient module-proxy failures when packaging source ([#1160](https://github.com/misospace/courier/issues/1160)) ([43ec998](https://github.com/misospace/courier/commit/43ec99801d2ad0cfaac98911b90acf0c6e7c477a))
+* **observations:** bound execution observation retries across retained runs ([#1026](https://github.com/misospace/courier/issues/1026)) ([4ae35af](https://github.com/misospace/courier/commit/4ae35afce5823c5e7259fd9e5f0b889a26590f5f))
+* **rebase:** accept dropped commits on a content-carry verdict ([#1135](https://github.com/misospace/courier/issues/1135)) ([48703b2](https://github.com/misospace/courier/commit/48703b2ef7afe1f34d11ac7a24dbffcb13266814))
+* **site:** resolve css-what advisories via override to 8.1.0 ([#1124](https://github.com/misospace/courier/issues/1124)) ([5ffdb1c](https://github.com/misospace/courier/commit/5ffdb1c20d9c183b4b0bd0abb8969bd9369074e8)), refs [#1109](https://github.com/misospace/courier/issues/1109)
+* **source:** surface a PR-fix run stuck between Verifying and the queue ([#1017](https://github.com/misospace/courier/issues/1017)) ([#1062](https://github.com/misospace/courier/issues/1062)) ([300a80a](https://github.com/misospace/courier/commit/300a80aa5d63b6609802cfd4ed5e650434116e02))
+* **status:** land the fenced status patch on a run with no status member ([#1141](https://github.com/misospace/courier/issues/1141)) ([3310982](https://github.com/misospace/courier/commit/3310982b2113e7c0f5e97e89bbfd24c09b431c3d))
+
+
+### Chores
+
+* **ci:** migrate Kanmon to v4 ([#1116](https://github.com/misospace/courier/issues/1116)) ([c29f68d](https://github.com/misospace/courier/commit/c29f68dc7f686303223d8b1568338b75963df1ab))
+* **container:** update image busybox (a46257e → 850f8d5) ([#1114](https://github.com/misospace/courier/issues/1114)) ([439ecb4](https://github.com/misospace/courier/commit/439ecb4eca9726aeb6569d7d01420c9a8fac4c01))
+* **container:** update image golang (69a6673 → 3e9fdd8) ([#1168](https://github.com/misospace/courier/issues/1168)) ([c7a928d](https://github.com/misospace/courier/commit/c7a928d6b87fbb1e655a12438a581f62eebc63d3))
+* **container:** update image golang (6db9523 → 69a6673) ([#1100](https://github.com/misospace/courier/issues/1100)) ([1ba72af](https://github.com/misospace/courier/commit/1ba72afb50f033936a95e612974074d8b9620bd5))
+* **container:** update image node (4a58077 → 91800df) ([#1157](https://github.com/misospace/courier/issues/1157)) ([1ebffc2](https://github.com/misospace/courier/commit/1ebffc2628636c64d4c849641aa4d1c6ea1cdabb))
+* **deps:** lock file maintenance ([#1099](https://github.com/misospace/courier/issues/1099)) ([63ab524](https://github.com/misospace/courier/commit/63ab524539e120f5a2f23f632c5039a816095c91))
+* **deps:** lock file maintenance ([#1137](https://github.com/misospace/courier/issues/1137)) ([b4138d2](https://github.com/misospace/courier/commit/b4138d2f3c97a155624791f4c1fa93bceba9b72d))
+* **toolchain:** pin one Helm release across the image, mise, and the chart jobs ([#1144](https://github.com/misospace/courier/issues/1144)) ([494396d](https://github.com/misospace/courier/commit/494396d0aad66a8fdc505335a751348b8dc5effb))
+
+
+### Refactors
+
+* **extcap:** share one bounded quota fetch across the adapters ([#1147](https://github.com/misospace/courier/issues/1147)) ([8d9ee57](https://github.com/misospace/courier/commit/8d9ee579b865f5b5a28fd191f2eb2e9c3e7d6a43))
+* **inference:** remove LiteLLM operator coupling ([#1107](https://github.com/misospace/courier/issues/1107)) ([7d2c68a](https://github.com/misospace/courier/commit/7d2c68acd0ef57f3270245a93558926e5b28ace6))
+
 ## [0.1.30](https://github.com/misospace/courier/compare/v0.1.29...v0.1.30) (2026-12-12)
 
 
