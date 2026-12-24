@@ -311,6 +311,10 @@ func (in *CoderRunStatus) DeepCopyInto(out *CoderRunStatus) {
 		*out = new(ReviewerFollowUpRecord)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.NoChangeSettleRetrySince != nil {
+		in, out := &in.NoChangeSettleRetrySince, &out.NoChangeSettleRetrySince
+		*out = (*in).DeepCopy()
+	}
 	if in.NoChange != nil {
 		in, out := &in.NoChange, &out.NoChange
 		*out = new(NoChangeClose)

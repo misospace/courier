@@ -1371,6 +1371,19 @@ type CoderRunStatus struct {
 	// +optional
 	ReviewerFollowUp *ReviewerFollowUpRecord `json:"reviewerFollowUp,omitempty"`
 
+	// NoChangeSettleRetrySince is when the declared no-change settlement's
+	// first forge review read never completed transiently, anchoring the
+	// bounded verification-only retry of that read: while the window holds,
+	// the run keeps its verification wait on the observation cadence and
+	// publishes nothing; once the window passes without a completed read, the
+	// run parks for an operator. Nil until the first incomplete read. Cleared
+	// when a repair replaces the head the window bounded, so a spent window
+	// never parks a run whose repaired head is still settling; otherwise a
+	// completed read ends the retry wait outright — it settles, starts the
+	// bounded follow-up, or parks.
+	// +optional
+	NoChangeSettleRetrySince *metav1.Time `json:"noChangeSettleRetrySince,omitempty"`
+
 	// NoChange is the durable, incarnation-fenced record of a resolve-issue
 	// run's grounded no-change conclusion (#720): the ask was declared
 	// already satisfied by existing work, with per-criterion pinned
