@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // ProviderNeuralwatt names the builtin Neuralwatt adapter (#984). It observes
@@ -16,6 +17,14 @@ const (
 	neuralwattDefaultBaseURL   = "https://api.neuralwatt.com"
 	neuralwattQuotaPath        = "/v1/quota"
 	maxNeuralwattResponseBytes = 1 << 20
+	// neuralwattStaleTolerance forgives the quota document's own lag: it can
+	// be up to 30 seconds old, so a billing period that closed within the
+	// tolerance still describes the current allowance.
+	neuralwattStaleTolerance = time.Minute
+	// neuralwattBillingMonthly is the billing interval whose renewal
+	// refreshes the included energy. An annual interval refreshes the energy
+	// monthly too, but states only the annual period end.
+	neuralwattBillingMonthly = "month"
 )
 
 // neuralwattProvider reads the account-wide quota endpoint. The API key is
@@ -25,6 +34,9 @@ type neuralwattProvider struct {
 	cfg    CheckConfig
 	client *http.Client
 	lookup TokenFunc
+	// now is the time source for the billing-period cutoff; tests inject a
+	// fixed clock.
+	now func() time.Time
 }
 
 func newNeuralwattProvider(cfg CheckConfig, client *http.Client, lookup TokenFunc) (*neuralwattProvider, error) {
@@ -39,24 +51,27 @@ func newNeuralwattProvider(cfg CheckConfig, client *http.Client, lookup TokenFun
 	if client == nil {
 		client = NewHTTPClient()
 	}
-	return &neuralwattProvider{cfg: cfg, client: client, lookup: lookup}, nil
+	return &neuralwattProvider{cfg: cfg, client: client, lookup: lookup, now: time.Now}, nil
 }
 
 // neuralwattQuotaResponse decodes only the two sections that gate admission.
-// balance.credits_remaining_usd is paid overage and daily_free_energy is a
-// model-specific daily bonus; neither ever gates, so neither is decoded.
+// The plan name and the subscription status never change the reading.
+// balance.credits_remaining_usd is paid overage, and daily_free_energy is a
+// model-specific daily bonus. Neither ever gates, so neither is decoded.
 type neuralwattQuotaResponse struct {
 	Subscription *neuralwattSubscription `json:"subscription"`
 	Key          *neuralwattKey          `json:"key"`
 }
 
 // neuralwattSubscription is the included-energy window of the account's
-// subscription. The fields are pointers so "absent" is distinguishable from
-// null or zero.
+// subscription, measured in kWh. The fields are pointers so "absent" is
+// distinguishable from null or zero.
 type neuralwattSubscription struct {
-	KwhIncluded  *float64 `json:"kwh_included"`
-	KwhRemaining *float64 `json:"kwh_remaining"`
-	InOverage    *bool    `json:"in_overage"`
+	KwhIncluded      *float64 `json:"kwh_included"`
+	KwhRemaining     *float64 `json:"kwh_remaining"`
+	InOverage        *bool    `json:"in_overage"`
+	BillingInterval  *string  `json:"billing_interval"`
+	CurrentPeriodEnd *string  `json:"current_period_end"`
 }
 
 // neuralwattKey is the per-key view; only its spending allowance is read.
@@ -64,52 +79,63 @@ type neuralwattKey struct {
 	Allowance *neuralwattAllowance `json:"allowance"`
 }
 
-// neuralwattAllowance is the per-key USD spending allowance: the cap and how
-// much of it is left.
+// neuralwattAllowance is the per-key spending allowance, measured in USD: the
+// cap, how much of it is left, and the period it refreshes on.
 type neuralwattAllowance struct {
 	LimitUSD     *float64 `json:"limit_usd"`
 	RemainingUSD *float64 `json:"remaining_usd"`
 	Blocked      *bool    `json:"blocked"`
+	Period       *string  `json:"period"`
 }
 
-// Remaining fetches the quota endpoint and returns the remaining percent of
+// Observe fetches the quota endpoint and returns the remaining percent of
 // the subscription's included energy, lowered by the per-key spending
-// allowance when the document carries one: the binding constraint wins. A
-// subscription in overage or a blocked key reports no remaining allowance.
-// An account with no subscription has no included capacity, so its credits —
-// paid overage that never gates — cannot stand in for one.
-func (p *neuralwattProvider) Remaining(ctx context.Context) (float64, error) {
+// allowance when the document carries one: the binding constraint wins, and
+// the reset semantics reported are the binding limit's own. A subscription in
+// overage or a blocked key reports no remaining allowance. An account with no
+// subscription has no included capacity, so its credits — paid overage that
+// never gates — cannot stand in for one.
+func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 	token, err := p.lookup(ctx, p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey)
 	if err != nil {
-		return 0, fmt.Errorf("neuralwatt: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
+		return Observation{}, fmt.Errorf("neuralwatt: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
 	}
 	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + neuralwattQuotaPath
 	var document neuralwattQuotaResponse
 	if err := fetchQuotaDocument(ctx, p.client, endpoint, "neuralwatt", "Bearer "+token, maxNeuralwattResponseBytes, &document); err != nil {
-		return 0, err
+		return Observation{}, err
 	}
 	if document.Subscription == nil {
-		return 0, fmt.Errorf("%w: the account carries no subscription and no included capacity", ErrInvalid)
+		return Observation{}, fmt.Errorf("%w: the account carries no subscription and no included capacity", ErrInvalid)
 	}
 	sub := document.Subscription
+	// The included energy is a monthly allowance on every plan, so its cycle
+	// is always monthly.
+	subscription := Observation{ResetCycle: ResetCycleMonthly}
+	resetAt, err := neuralwattSubscriptionReset(sub, p.now())
+	if err != nil {
+		return Observation{}, err
+	}
+	subscription.ResetAt = resetAt
 	// An in-overage subscription has no remaining included allowance even
 	// when the energy fields are missing: paid overage never gates as spare
 	// capacity, so the reading is zero, symmetric with a blocked key.
 	if sub.InOverage != nil && *sub.InOverage {
-		return 0, nil
+		subscription.RemainingPercent = 0
+		return subscription, nil
 	}
 	if sub.KwhIncluded == nil || sub.KwhRemaining == nil {
-		return 0, fmt.Errorf("%w: the subscription is missing its included-energy fields", ErrInvalid)
+		return Observation{}, fmt.Errorf("%w: the subscription is missing its included-energy fields", ErrInvalid)
 	}
 	included, remaining := *sub.KwhIncluded, *sub.KwhRemaining
 	if math.IsNaN(included) || math.IsInf(included, 0) || math.IsNaN(remaining) || math.IsInf(remaining, 0) {
-		return 0, fmt.Errorf("%w: the subscription carries a non-finite energy value", ErrInvalid)
+		return Observation{}, fmt.Errorf("%w: the subscription carries a non-finite energy value", ErrInvalid)
 	}
 	if included <= 0 {
-		return 0, fmt.Errorf("%w: the subscription includes no energy", ErrInvalid)
+		return Observation{}, fmt.Errorf("%w: the subscription includes no energy", ErrInvalid)
 	}
 	if remaining < 0 || remaining > included {
-		return 0, fmt.Errorf("%w: remaining energy %v is outside [0,%v]", ErrInvalid, remaining, included)
+		return Observation{}, fmt.Errorf("%w: remaining energy %v is outside [0,%v]", ErrInvalid, remaining, included)
 	}
 	percent := remaining / included * 100
 	var allowance *neuralwattAllowance
@@ -117,23 +143,80 @@ func (p *neuralwattProvider) Remaining(ctx context.Context) (float64, error) {
 		allowance = document.Key.Allowance
 	}
 	if allowance == nil {
-		return percent, nil
+		subscription.RemainingPercent = percent
+		return subscription, nil
+	}
+	// The allowance states the cycle it refreshes on, never the instant.
+	allowanceCycle, err := neuralwattAllowanceCycle(allowance)
+	if err != nil {
+		return Observation{}, err
 	}
 	if allowance.Blocked != nil && *allowance.Blocked {
-		return 0, nil
+		return Observation{RemainingPercent: 0, ResetCycle: allowanceCycle}, nil
 	}
 	if allowance.LimitUSD == nil || allowance.RemainingUSD == nil {
-		return 0, fmt.Errorf("%w: the key allowance is missing its USD fields", ErrInvalid)
+		return Observation{}, fmt.Errorf("%w: the key allowance is missing its USD fields", ErrInvalid)
 	}
 	limit, keyRemaining := *allowance.LimitUSD, *allowance.RemainingUSD
 	if math.IsNaN(limit) || math.IsInf(limit, 0) || math.IsNaN(keyRemaining) || math.IsInf(keyRemaining, 0) {
-		return 0, fmt.Errorf("%w: the key allowance carries a non-finite USD value", ErrInvalid)
+		return Observation{}, fmt.Errorf("%w: the key allowance carries a non-finite USD value", ErrInvalid)
 	}
 	if limit <= 0 {
-		return 0, fmt.Errorf("%w: the key allowance carries no spending limit", ErrInvalid)
+		return Observation{}, fmt.Errorf("%w: the key allowance carries no spending limit", ErrInvalid)
 	}
 	if keyRemaining < 0 || keyRemaining > limit {
-		return 0, fmt.Errorf("%w: allowance remaining %v is outside [0,%v]", ErrInvalid, keyRemaining, limit)
+		return Observation{}, fmt.Errorf("%w: allowance remaining %v is outside [0,%v]", ErrInvalid, keyRemaining, limit)
 	}
-	return math.Min(percent, keyRemaining/limit*100), nil
+	keyPercent := keyRemaining / limit * 100
+	// The allowance binds only when its percent is strictly lower, so a tie
+	// keeps the subscription's semantics. An exhausted allowance binds even on
+	// a tie, because its zero is the binding limit.
+	if keyPercent == 0 || keyPercent < percent {
+		return Observation{RemainingPercent: keyPercent, ResetCycle: allowanceCycle}, nil
+	}
+	subscription.RemainingPercent = percent
+	return subscription, nil
+}
+
+// neuralwattSubscriptionReset returns the included-energy allowance's reset
+// instant: the billing period end, but only when the plan renews monthly. A
+// period end that already closed describes no current allowance.
+func neuralwattSubscriptionReset(sub *neuralwattSubscription, now time.Time) (time.Time, error) {
+	var resetAt time.Time
+	if sub.CurrentPeriodEnd != nil {
+		end, err := time.Parse(time.RFC3339, *sub.CurrentPeriodEnd)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("%w: the subscription period end is not an RFC 3339 timestamp", ErrInvalid)
+		}
+		if end.Before(now.Add(-neuralwattStaleTolerance)) {
+			return time.Time{}, fmt.Errorf("%w: the subscription billing period already closed", ErrStaleObservation)
+		}
+		resetAt = end
+	}
+	// An annual plan still refreshes its included energy monthly, every 30
+	// days from the billing start date, so its period end is no refresh
+	// instant: Courier never derives a reset boundary itself.
+	if sub.BillingInterval == nil || *sub.BillingInterval != neuralwattBillingMonthly {
+		return time.Time{}, nil
+	}
+	return resetAt, nil
+}
+
+// neuralwattAllowanceCycle maps the allowance's stated period onto the closed
+// reset-cycle vocabulary. A missing or unknown period is an invalid
+// observation: the document states no window for the limit that may bind.
+func neuralwattAllowanceCycle(allowance *neuralwattAllowance) (string, error) {
+	if allowance.Period == nil {
+		return "", fmt.Errorf("%w: the key allowance states no period", ErrInvalid)
+	}
+	switch *allowance.Period {
+	case "daily":
+		return ResetCycleDaily, nil
+	case "weekly":
+		return ResetCycleWeekly, nil
+	case "monthly":
+		return ResetCycleMonthly, nil
+	default:
+		return "", fmt.Errorf("%w: the key allowance states an unknown period %q", ErrInvalid, *allowance.Period)
+	}
 }

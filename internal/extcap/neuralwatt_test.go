@@ -12,16 +12,48 @@ import (
 	"time"
 )
 
+// neuralwattNow is the fixed clock the adapter tests read against.
+var neuralwattNow = time.Date(2026, time.January, 15, 12, 0, 0, 0, time.UTC)
+
+// neuralwattPeriodEndAt is the instant the shared fixture's monthly billing
+// period ends: after the fixed clock, so the document reads as current.
+var neuralwattPeriodEndAt = time.Date(2026, time.February, 1, 0, 0, 0, 0, time.UTC)
+
 // neuralwattSuccessFixture is the documented account-wide quota document: a
-// subscription with 10 of 20 included kWh left, an unblocked key allowance
-// with 80 of 100 USD left, a high paid-credit balance, and a daily free
-// energy bonus — the last two never gate admission.
-const neuralwattSuccessFixture = `{
-  "subscription": {"kwh_included": 20, "kwh_remaining": 10, "in_overage": false},
-  "key": {"allowance": {"limit_usd": 100, "remaining_usd": 80, "blocked": false}},
+// monthly subscription with 10 of 20 included kWh left, an unblocked key
+// allowance with 80 of 100 USD left on a monthly period, a high paid-credit
+// balance, and a daily free energy bonus — the last two never gate
+// admission. The plan name and the subscription status do not change the
+// reading.
+func neuralwattSuccessFixture() string {
+	return fmt.Sprintf(`{
+  "subscription": {
+    "plan": "pro",
+    "status": "active",
+    "billing_interval": "month",
+    "current_period_start": "2026-01-01T00:00:00Z",
+    "current_period_end": %q,
+    "kwh_included": 20,
+    "kwh_remaining": 10,
+    "in_overage": false
+  },
+  "key": {"allowance": {"limit_usd": 100, "period": "monthly", "spent_usd": 20, "remaining_usd": 80, "blocked": false}},
   "balance": {"credits_remaining_usd": 42.5},
-  "daily_free_energy": {"kwh_remaining": 5, "resets_in_seconds": 3600}
-}`
+  "daily_free_energy": {"kwh_remaining": 5, "reset_at": "2026-01-16T00:00:00Z"}
+}`, neuralwattPeriodEndAt.Format(time.RFC3339))
+}
+
+// newNeuralwattTestProvider builds the adapter against the fixed clock the
+// shared fixtures are dated against.
+func newNeuralwattTestProvider(t *testing.T, cfg CheckConfig, client *http.Client, lookup TokenFunc) *neuralwattProvider {
+	t.Helper()
+	p, err := newNeuralwattProvider(cfg, client, lookup)
+	if err != nil {
+		t.Fatalf("newNeuralwattProvider: %v", err)
+	}
+	p.now = func() time.Time { return neuralwattNow }
+	return p
+}
 
 func neuralwattConfig(baseURL string) CheckConfig {
 	cfg := testCheck("pool")
@@ -39,33 +71,49 @@ func TestNeuralwattRemaining(t *testing.T) {
 		status      int
 		body        string
 		want        float64
+		wantResetAt time.Time
+		wantCycle   string
 		wantErr     bool
 		wantInvalid bool
+		wantStale   bool
 	}{
 		{
-			name: "success reads the subscription percent",
-			body: neuralwattSuccessFixture,
-			want: 50,
+			name:        "success reads the subscription percent",
+			body:        neuralwattSuccessFixture(),
+			want:        50,
+			wantResetAt: neuralwattPeriodEndAt,
+			wantCycle:   ResetCycleMonthly,
 		},
 		{
-			name: "the lower key allowance percent wins",
-			body: `{"subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"remaining_usd":25,"blocked":false}}}`,
-			want: 25,
+			name:        "the plan name and the status do not change the reading",
+			body:        `{"subscription":{"plan":"team","status":"trialing","billing_interval":"month","current_period_end":"2026-02-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":80,"blocked":false}}}`,
+			want:        50,
+			wantResetAt: neuralwattPeriodEndAt,
+			wantCycle:   ResetCycleMonthly,
 		},
 		{
-			name: "a higher key allowance percent does not raise the reading",
-			body: `{"subscription":{"kwh_included":20,"kwh_remaining":2,"in_overage":false},"key":{"allowance":{"limit_usd":100,"remaining_usd":90,"blocked":false}}}`,
-			want: 10,
+			name:      "the lower key allowance percent wins",
+			body:      `{"subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":25,"blocked":false}}}`,
+			want:      25,
+			wantCycle: ResetCycleMonthly,
 		},
 		{
-			name: "in_overage reports no remaining allowance even with credits and energy left",
-			body: `{"subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":true},"balance":{"credits_remaining_usd":99}}`,
-			want: 0,
+			name:      "a higher key allowance percent does not raise the reading",
+			body:      `{"subscription":{"kwh_included":20,"kwh_remaining":2,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":90,"blocked":false}}}`,
+			want:      10,
+			wantCycle: ResetCycleMonthly,
 		},
 		{
-			name: "in_overage reports zero even when the energy fields are missing",
-			body: `{"subscription":{"in_overage":true}}`,
-			want: 0,
+			name:      "in_overage reports no remaining allowance even with credits and energy left",
+			body:      `{"subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":true},"balance":{"credits_remaining_usd":99}}`,
+			want:      0,
+			wantCycle: ResetCycleMonthly,
+		},
+		{
+			name:      "in_overage reports zero even when the energy fields are missing",
+			body:      `{"subscription":{"in_overage":true}}`,
+			want:      0,
+			wantCycle: ResetCycleMonthly,
 		},
 		{
 			name:        "a subscription-less account fails closed on high credits",
@@ -104,53 +152,128 @@ func TestNeuralwattRemaining(t *testing.T) {
 			wantInvalid: true,
 		},
 		{
-			name: "a blocked key reports no remaining allowance",
-			body: `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"remaining_usd":80,"blocked":true}}}`,
-			want: 0,
+			name:      "a blocked key reports no remaining allowance",
+			body:      `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"period":"daily","remaining_usd":80,"blocked":true}}}`,
+			want:      0,
+			wantCycle: ResetCycleDaily,
 		},
 		{
-			name: "an exhausted key allowance reports no remaining allowance",
-			body: `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"remaining_usd":0,"blocked":false}}}`,
-			want: 0,
+			name:      "an exhausted key allowance reports no remaining allowance",
+			body:      `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"period":"weekly","remaining_usd":0,"blocked":false}}}`,
+			want:      0,
+			wantCycle: ResetCycleWeekly,
 		},
 		{
-			name: "a key without an allowance reads the subscription percent",
-			body: `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":null}}`,
-			want: 50,
+			name:      "a key without an allowance reads the subscription percent",
+			body:      `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":null}}`,
+			want:      50,
+			wantCycle: ResetCycleMonthly,
 		},
 		{
-			name: "a document without a key reads the subscription percent",
-			body: `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":null}`,
-			want: 50,
+			name:      "a document without a key reads the subscription percent",
+			body:      `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":null}`,
+			want:      50,
+			wantCycle: ResetCycleMonthly,
 		},
 		{
 			name:        "key allowance missing remaining_usd",
-			body:        `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100}}}`,
+			body:        `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"period":"monthly"}}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:        "key allowance missing limit_usd",
-			body:        `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"remaining_usd":80}}}`,
+			body:        `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"period":"monthly","remaining_usd":80}}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:        "key allowance limit zero",
-			body:        `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":0,"remaining_usd":0}}}`,
+			body:        `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":0,"period":"monthly","remaining_usd":0}}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:        "key allowance remaining above limit",
-			body:        `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"remaining_usd":101}}}`,
+			body:        `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":101}}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
-			name: "daily free energy is never read",
-			body: `{"subscription":{"kwh_included":20,"kwh_remaining":10},"daily_free_energy":{"kwh_remaining":999,"kwh_included":999}}`,
-			want: 50,
+			name:      "daily free energy is never read",
+			body:      `{"subscription":{"kwh_included":20,"kwh_remaining":10},"daily_free_energy":{"kwh_remaining":999,"kwh_included":999,"reset_at":"2026-01-16T00:00:00Z"}}`,
+			want:      50,
+			wantCycle: ResetCycleMonthly,
+		},
+		{
+			name:        "a monthly billing interval carries the period end as the reset instant",
+			body:        `{"subscription":{"billing_interval":"month","current_period_start":"2026-01-01T00:00:00Z","current_period_end":"2026-02-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			want:        50,
+			wantResetAt: neuralwattPeriodEndAt,
+			wantCycle:   ResetCycleMonthly,
+		},
+		{
+			name:      "an annual billing interval reports the monthly cycle and no instant",
+			body:      `{"subscription":{"billing_interval":"year","current_period_start":"2026-01-01T00:00:00Z","current_period_end":"2027-01-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			want:      50,
+			wantCycle: ResetCycleMonthly,
+		},
+		{
+			name:      "a missing billing interval reports the monthly cycle and no instant",
+			body:      `{"subscription":{"current_period_end":"2026-02-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			want:      50,
+			wantCycle: ResetCycleMonthly,
+		},
+		{
+			name:      "a closed billing period is a stale observation",
+			body:      `{"subscription":{"billing_interval":"month","current_period_end":"2026-01-15T10:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			wantErr:   true,
+			wantStale: true,
+		},
+		{
+			name:        "a period end inside the one-minute tolerance is still a current reading",
+			body:        `{"subscription":{"billing_interval":"month","current_period_end":"2026-01-15T11:59:30Z","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			want:        50,
+			wantResetAt: neuralwattNow.Add(-30 * time.Second),
+			wantCycle:   ResetCycleMonthly,
+		},
+		{
+			name:        "an unparseable period end is an invalid observation",
+			body:        `{"subscription":{"billing_interval":"month","current_period_end":"2026-02-01","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
+			name:        "a missing allowance period is an invalid observation",
+			body:        `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"remaining_usd":80,"blocked":false}}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
+			name:        "an unknown allowance period is an invalid observation",
+			body:        `{"subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"period":"yearly","remaining_usd":80,"blocked":false}}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
+			name:      "the binding key allowance reports its own cycle and no instant",
+			body:      `{"subscription":{"billing_interval":"month","current_period_end":"2026-02-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"weekly","remaining_usd":25,"blocked":false}}}`,
+			want:      25,
+			wantCycle: ResetCycleWeekly,
+		},
+		{
+			name:        "the subscription keeps its instant when the allowance does not bind",
+			body:        `{"subscription":{"billing_interval":"month","current_period_end":"2026-02-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"daily","remaining_usd":90,"blocked":false}}}`,
+			want:        50,
+			wantResetAt: neuralwattPeriodEndAt,
+			wantCycle:   ResetCycleMonthly,
+		},
+		{
+			name:        "a tie keeps the subscription's semantics",
+			body:        `{"subscription":{"billing_interval":"month","current_period_end":"2026-02-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"weekly","remaining_usd":50,"blocked":false}}}`,
+			want:        50,
+			wantResetAt: neuralwattPeriodEndAt,
+			wantCycle:   ResetCycleMonthly,
 		},
 		{
 			name:    "401 unauthorized",
@@ -185,22 +308,30 @@ func TestNeuralwattRemaining(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			}))
 			defer srv.Close()
-			p, err := newNeuralwattProvider(neuralwattConfig(srv.URL), srv.Client(), staticToken("tok"))
-			if err != nil {
-				t.Fatalf("newNeuralwattProvider: %v", err)
-			}
-			got, err := p.Remaining(context.Background())
+			p := newNeuralwattTestProvider(t, neuralwattConfig(srv.URL), srv.Client(), staticToken("tok"))
+			obs, err := p.Observe(context.Background())
 			switch {
 			case tc.wantErr && err == nil:
-				t.Fatalf("Remaining = %v, want error", got)
+				t.Fatalf("RemainingPercent = %v, want error", obs.RemainingPercent)
 			case !tc.wantErr && err != nil:
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			case tc.wantErr:
 				if errors.Is(err, ErrInvalid) != tc.wantInvalid {
 					t.Fatalf("errors.Is(err, ErrInvalid) = %v, want %v (err %v)", errors.Is(err, ErrInvalid), tc.wantInvalid, err)
 				}
-			case got != tc.want:
-				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+				if errors.Is(err, ErrStaleObservation) != tc.wantStale {
+					t.Fatalf("errors.Is(err, ErrStaleObservation) = %v, want %v (err %v)", errors.Is(err, ErrStaleObservation), tc.wantStale, err)
+				}
+			default:
+				if obs.RemainingPercent != tc.want {
+					t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, tc.want)
+				}
+				if !obs.ResetAt.Equal(tc.wantResetAt) {
+					t.Fatalf("ResetAt = %v, want %v", obs.ResetAt, tc.wantResetAt)
+				}
+				if obs.ResetCycle != tc.wantCycle {
+					t.Fatalf("ResetCycle = %q, want %q", obs.ResetCycle, tc.wantCycle)
+				}
 			}
 		})
 	}
@@ -215,7 +346,7 @@ func TestNeuralwattOversizedBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newNeuralwattProvider: %v", err)
 	}
-	if _, err := p.Remaining(context.Background()); err == nil || errors.Is(err, ErrInvalid) {
+	if _, err := p.Observe(context.Background()); err == nil || errors.Is(err, ErrInvalid) {
 		t.Fatalf("oversized body error = %v, want plain error", err)
 	}
 }
@@ -229,7 +360,7 @@ func TestNeuralwattAuthorizationHeaderAndRotation(t *testing.T) {
 		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
 		gotAccept = append(gotAccept, r.Header.Get("Accept"))
 		mu.Unlock()
-		fmt.Fprint(w, neuralwattSuccessFixture)
+		fmt.Fprint(w, neuralwattSuccessFixture())
 	}))
 	defer srv.Close()
 
@@ -239,13 +370,10 @@ func TestNeuralwattAuthorizationHeaderAndRotation(t *testing.T) {
 		defer mu.Unlock()
 		return tokens[tokenIndex], nil
 	}
-	p, err := newNeuralwattProvider(neuralwattConfig(srv.URL), srv.Client(), lookup)
-	if err != nil {
-		t.Fatalf("newNeuralwattProvider: %v", err)
-	}
+	p := newNeuralwattTestProvider(t, neuralwattConfig(srv.URL), srv.Client(), lookup)
 	for range 2 {
-		if _, err := p.Remaining(context.Background()); err != nil {
-			t.Fatalf("Remaining: %v", err)
+		if _, err := p.Observe(context.Background()); err != nil {
+			t.Fatalf("Observe: %v", err)
 		}
 		mu.Lock()
 		tokenIndex++
@@ -276,9 +404,9 @@ func TestNeuralwattTokenFuncErrorNeverLeaksToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newNeuralwattProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want lookup error")
+		t.Fatal("Observe error = nil, want lookup error")
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("error leaked token value: %v", err)
@@ -289,7 +417,7 @@ func TestNeuralwattRedirectRefused(t *testing.T) {
 	var hit int
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hit++
-		fmt.Fprint(w, neuralwattSuccessFixture)
+		fmt.Fprint(w, neuralwattSuccessFixture())
 	}))
 	defer target.Close()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -300,15 +428,15 @@ func TestNeuralwattRedirectRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newNeuralwattProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want redirect refusal")
+		t.Fatal("Observe error = nil, want redirect refusal")
 	}
 	if !errors.Is(err, errRedirectRefused) {
-		t.Fatalf("Remaining error = %v, want errRedirectRefused", err)
+		t.Fatalf("Observe error = %v, want errRedirectRefused", err)
 	}
 	if err.Error() != errRedirectRefused.Error() {
-		t.Fatalf("Remaining error = %q, want the fixed refusal text %q", err, errRedirectRefused)
+		t.Fatalf("Observe error = %q, want the fixed refusal text %q", err, errRedirectRefused)
 	}
 	if strings.Contains(err.Error(), "SENTINEL") {
 		t.Fatalf("redirect refusal echoed the Location target: %v", err)
@@ -328,9 +456,9 @@ func TestNeuralwattTransportErrorQuotesNoURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newNeuralwattProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want transport error")
+		t.Fatal("Observe error = nil, want transport error")
 	}
 	// The bare dial cause naming host:port is fine; the url.Error quote of
 	// the full request URL is what must go.
@@ -360,7 +488,7 @@ func TestNeuralwattEndpointPathAndRegistryIntegration(t *testing.T) {
 		mu.Unlock()
 		// A reading above the default resume threshold, so the posture
 		// lands available rather than in the hysteresis band.
-		fmt.Fprint(w, `{"subscription":{"kwh_included":20,"kwh_remaining":12},"key":{"allowance":{"limit_usd":100,"remaining_usd":80}}}`)
+		fmt.Fprint(w, `{"subscription":{"kwh_included":20,"kwh_remaining":12},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":80}}}`)
 	}))
 	defer srv.Close()
 
@@ -493,5 +621,37 @@ func TestNeuralwattRegistryThresholdsStaleAndRecovery(t *testing.T) {
 	fetch()
 	if p := posture(); p.State != StateAvailable {
 		t.Fatalf("after stale: posture = %+v, want available", p)
+	}
+}
+
+// TestNeuralwattRegistryPostureCarriesReset drives the adapter through the
+// registry and asserts the posture carries the binding limit's reset instant
+// and cycle: the monthly included energy ends at the billing period end.
+func TestNeuralwattRegistryPostureCarriesReset(t *testing.T) {
+	// The adapter reads its own clock, so the period must end after it.
+	periodEnd := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"subscription":{"billing_interval":"month","current_period_end":%q,"kwh_included":20,"kwh_remaining":15,"in_overage":false}}`, periodEnd.Format(time.RFC3339))
+	}))
+	defer srv.Close()
+	r, err := New([]CheckConfig{neuralwattConfig(srv.URL)}, Options{
+		HTTPClient:  srv.Client(),
+		LookupToken: staticToken("tok"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	p, ok := r.Posture("pool")
+	if !ok || p.State != StateAvailable {
+		t.Fatalf("posture = %+v ok=%v, want available", p, ok)
+	}
+	if !p.ResetAt.Equal(periodEnd) {
+		t.Fatalf("ResetAt = %v, want %v", p.ResetAt, periodEnd)
+	}
+	if p.ResetCycle != ResetCycleMonthly {
+		t.Fatalf("ResetCycle = %q, want %q", p.ResetCycle, ResetCycleMonthly)
 	}
 }

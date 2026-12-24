@@ -54,12 +54,12 @@ func TestPrometheusFreshVector(t *testing.T) {
 		mu.Unlock()
 		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "80"))
 	})
-	got, err := p.Remaining(context.Background())
+	obs, err := p.Observe(context.Background())
 	if err != nil {
-		t.Fatalf("Remaining: %v", err)
+		t.Fatalf("Observe: %v", err)
 	}
-	if got != 80 {
-		t.Fatalf("Remaining = %v, want 80", got)
+	if obs.RemainingPercent != 80 {
+		t.Fatalf("RemainingPercent = %v, want 80", obs.RemainingPercent)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -79,12 +79,12 @@ func TestPrometheusLowValueReturnedVerbatim(t *testing.T) {
 		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "20"))
 	})
 	// Threshold folding is the Registry's job; the adapter returns the number.
-	got, err := p.Remaining(context.Background())
+	obs, err := p.Observe(context.Background())
 	if err != nil {
-		t.Fatalf("Remaining: %v", err)
+		t.Fatalf("Observe: %v", err)
 	}
-	if got != 20 {
-		t.Fatalf("Remaining = %v, want 20", got)
+	if obs.RemainingPercent != 20 {
+		t.Fatalf("RemainingPercent = %v, want 20", obs.RemainingPercent)
 	}
 }
 
@@ -92,9 +92,9 @@ func TestPrometheusEmptyVectorIsInvalid(t *testing.T) {
 	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
 	})
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if !errors.Is(err, ErrInvalid) {
-		t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+		t.Fatalf("Observe error = %v, want ErrInvalid", err)
 	}
 }
 
@@ -105,9 +105,9 @@ func TestPrometheusMultiSeriesIsInvalid(t *testing.T) {
 			{"metric":{"job":"q"},"value":[1,"20"]}
 		]}}`)
 	})
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if !errors.Is(err, ErrInvalid) {
-		t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+		t.Fatalf("Observe error = %v, want ErrInvalid", err)
 	}
 }
 
@@ -117,9 +117,9 @@ func TestPrometheusSampleValueTable(t *testing.T) {
 			p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprint(w, promVectorBody(time.Now().Unix(), value))
 			})
-			_, err := p.Remaining(context.Background())
+			_, err := p.Observe(context.Background())
 			if !errors.Is(err, ErrInvalid) {
-				t.Fatalf("Remaining(%q) error = %v, want ErrInvalid", value, err)
+				t.Fatalf("Observe(%q) error = %v, want ErrInvalid", value, err)
 			}
 		})
 	}
@@ -129,12 +129,12 @@ func TestPrometheusScalarResult(t *testing.T) {
 	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"scalar","result":[%d,"42.5"]}}`, time.Now().Unix())
 	})
-	got, err := p.Remaining(context.Background())
+	obs, err := p.Observe(context.Background())
 	if err != nil {
-		t.Fatalf("Remaining: %v", err)
+		t.Fatalf("Observe: %v", err)
 	}
-	if got != 42.5 {
-		t.Fatalf("Remaining = %v, want 42.5", got)
+	if obs.RemainingPercent != 42.5 {
+		t.Fatalf("RemainingPercent = %v, want 42.5", obs.RemainingPercent)
 	}
 }
 
@@ -142,9 +142,9 @@ func TestPrometheusUnsupportedResultType(t *testing.T) {
 	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1,"10"]]}]}}`)
 	})
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if !errors.Is(err, ErrInvalid) {
-		t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+		t.Fatalf("Observe error = %v, want ErrInvalid", err)
 	}
 }
 
@@ -152,9 +152,9 @@ func TestPrometheusQueryStatusError(t *testing.T) {
 	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"status":"error","data":{"resultType":"vector","result":[]}}`)
 	})
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if err == nil || errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want plain error", err)
+		t.Fatalf("Observe error = %v, want plain error", err)
 	}
 }
 
@@ -163,9 +163,9 @@ func TestPrometheusHTTPError(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 		fmt.Fprint(w, `{"status":"error"}`)
 	})
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if err == nil || errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want plain error", err)
+		t.Fatalf("Observe error = %v, want plain error", err)
 	}
 }
 
@@ -173,9 +173,9 @@ func TestPrometheusMalformedBody(t *testing.T) {
 	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "not json")
 	})
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if err == nil || errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want plain error", err)
+		t.Fatalf("Observe error = %v, want plain error", err)
 	}
 }
 
@@ -186,9 +186,9 @@ func TestPrometheusResultOlderThanBoundIsStale(t *testing.T) {
 		},
 		func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 10 },
 	)
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if !errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want ErrStaleObservation", err)
+		t.Fatalf("Observe error = %v, want ErrStaleObservation", err)
 	}
 }
 
@@ -209,12 +209,12 @@ func TestPrometheusResultTimestampPlausibility(t *testing.T) {
 			p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[%s,"80"]}]}}`, tc.timestamp)
 			}, func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 90 })
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			if !errors.Is(err, tc.want) {
-				t.Fatalf("Remaining error = %v, want %v", err, tc.want)
+				t.Fatalf("Observe error = %v, want %v", err, tc.want)
 			}
-			if got != 0 {
-				t.Fatalf("Remaining = %v, want 0 alongside the error", got)
+			if obs.RemainingPercent != 0 {
+				t.Fatalf("RemainingPercent = %v, want 0 alongside the error", obs.RemainingPercent)
 			}
 		})
 	}
@@ -222,9 +222,9 @@ func TestPrometheusResultTimestampPlausibility(t *testing.T) {
 		p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, promVectorBody(time.Now().Add(5*time.Second).Unix(), "80"))
 		}, func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 90 })
-		got, err := p.Remaining(context.Background())
-		if err != nil || got != 80 {
-			t.Fatalf("Remaining = %v, %v; endpoint clock skew within the bound is tolerated", got, err)
+		obs, err := p.Observe(context.Background())
+		if err != nil || obs.RemainingPercent != 80 {
+			t.Fatalf("RemainingPercent = %v, %v; endpoint clock skew within the bound is tolerated", obs.RemainingPercent, err)
 		}
 	})
 }
@@ -248,9 +248,9 @@ func TestPrometheusResultTimestampIsEvaluationTime(t *testing.T) {
 	}
 	t.Run("unguarded query reports a stale source as fresh", func(t *testing.T) {
 		p, _ := newPrometheusTestProvider(t, promEvaluate, func(cfg *CheckConfig) { cfg.MaxSampleAgeSeconds = 90 })
-		got, err := p.Remaining(context.Background())
-		if err != nil || got != 80 {
-			t.Fatalf("Remaining = %v, %v; the envelope timestamp is the evaluation time, so this reading is accepted", got, err)
+		obs, err := p.Observe(context.Background())
+		if err != nil || obs.RemainingPercent != 80 {
+			t.Fatalf("RemainingPercent = %v, %v; the envelope timestamp is the evaluation time, so this reading is accepted", obs.RemainingPercent, err)
 		}
 	})
 	t.Run("query timestamp guard fails the stale source closed", func(t *testing.T) {
@@ -258,9 +258,9 @@ func TestPrometheusResultTimestampIsEvaluationTime(t *testing.T) {
 			cfg.MaxSampleAgeSeconds = 90
 			cfg.Query = promQuery + " and on() (time() - min(timestamp(pool_usable_slots)) < 90)"
 		})
-		_, err := p.Remaining(context.Background())
+		_, err := p.Observe(context.Background())
 		if !errors.Is(err, ErrInvalid) {
-			t.Fatalf("Remaining error = %v, want ErrInvalid from the empty guarded result", err)
+			t.Fatalf("Observe error = %v, want ErrInvalid from the empty guarded result", err)
 		}
 	})
 }
@@ -272,15 +272,15 @@ func TestPrometheusContextDeadline(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	_, err := p.Remaining(ctx)
+	_, err := p.Observe(ctx)
 	if err == nil {
-		t.Fatal("Remaining error = nil, want context deadline error")
+		t.Fatal("Observe error = nil, want context deadline error")
 	}
 	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want plain context error", err)
+		t.Fatalf("Observe error = %v, want plain context error", err)
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Remaining error = %v, want context.DeadlineExceeded", err)
+		t.Fatalf("Observe error = %v, want context.DeadlineExceeded", err)
 	}
 }
 
@@ -300,8 +300,8 @@ func TestPrometheusAuthorizationHeader(t *testing.T) {
 				cfg.CredentialSecretKey = "k"
 			},
 		)
-		if _, err := p.Remaining(context.Background()); err != nil {
-			t.Fatalf("Remaining: %v", err)
+		if _, err := p.Observe(context.Background()); err != nil {
+			t.Fatalf("Observe: %v", err)
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -318,8 +318,8 @@ func TestPrometheusAuthorizationHeader(t *testing.T) {
 			mu.Unlock()
 			fmt.Fprint(w, promVectorBody(time.Now().Unix(), "80"))
 		})
-		if _, err := p.Remaining(context.Background()); err != nil {
-			t.Fatalf("Remaining: %v", err)
+		if _, err := p.Observe(context.Background()); err != nil {
+			t.Fatalf("Observe: %v", err)
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -350,9 +350,9 @@ func TestPrometheusRedirectRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newPrometheusProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if !errors.Is(err, errRedirectRefused) {
-		t.Fatalf("Remaining error = %v, want errRedirectRefused", err)
+		t.Fatalf("Observe error = %v, want errRedirectRefused", err)
 	}
 	if strings.Contains(err.Error(), "SENTINEL") {
 		t.Fatalf("redirect refusal echoed the Location target: %v", err)
@@ -367,7 +367,7 @@ func TestPrometheusOversizedBody(t *testing.T) {
 		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[%d,"80"]}],"filler":"%s"}}`,
 			time.Now().Unix(), strings.Repeat("a", maxPrometheusResponseBytes))
 	})
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if err == nil || errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
 		t.Fatalf("oversized body error = %v, want plain error", err)
 	}

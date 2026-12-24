@@ -33,28 +33,41 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type fakeProvider struct {
-	mu        sync.Mutex
-	remaining float64
-	err       error
-	calls     int
-	onCall    func()
+	mu         sync.Mutex
+	remaining  float64
+	resetAt    time.Time
+	resetCycle string
+	err        error
+	calls      int
+	onCall     func()
 }
 
-func (p *fakeProvider) Remaining(ctx context.Context) (float64, error) {
+func (p *fakeProvider) Observe(ctx context.Context) (Observation, error) {
 	p.mu.Lock()
 	p.calls++
-	remaining, err, onCall := p.remaining, p.err, p.onCall
+	observation, err, onCall := Observation{
+		RemainingPercent: p.remaining,
+		ResetAt:          p.resetAt,
+		ResetCycle:       p.resetCycle,
+	}, p.err, p.onCall
 	p.mu.Unlock()
 	if onCall != nil {
 		onCall()
 	}
-	return remaining, err
+	return observation, err
 }
 
 func (p *fakeProvider) set(remaining float64, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.remaining, p.err = remaining, err
+}
+
+// setReset arms the reset semantics the next observation carries.
+func (p *fakeProvider) setReset(resetAt time.Time, resetCycle string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resetAt, p.resetCycle = resetAt, resetCycle
 }
 
 func (p *fakeProvider) count() int {
@@ -544,5 +557,35 @@ func TestFetchFailureReasonVocabulary(t *testing.T) {
 				t.Fatalf("reason = %s, want %s", p.Reason, tc.wantReason)
 			}
 		})
+	}
+}
+
+// TestObservationResetReachesPosture pins that the reset semantics a provider
+// states ride the observation contract into the posture, and that a later
+// fetch failure keeps them: the last known reset outlives the latest failed
+// read, like the remaining percentage it accompanies.
+func TestObservationResetReachesPosture(t *testing.T) {
+	ctx := context.Background()
+	r, _, providers := newTestRegistry(t, "pool")
+	resetAt := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	providers["pool"].set(80, nil)
+	providers["pool"].setReset(resetAt, ResetCycleMonthly)
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	p, _ := r.Posture("pool")
+	if !p.ResetAt.Equal(resetAt) {
+		t.Fatalf("ResetAt = %v, want %v", p.ResetAt, resetAt)
+	}
+	if p.ResetCycle != ResetCycleMonthly {
+		t.Fatalf("ResetCycle = %q, want %q", p.ResetCycle, ResetCycleMonthly)
+	}
+	providers["pool"].set(0, errors.New("transport down"))
+	if err := r.Fetch(ctx); err == nil {
+		t.Fatal("Fetch error = nil, want provider error")
+	}
+	p, _ = r.Posture("pool")
+	if !p.ResetAt.Equal(resetAt) || p.ResetCycle != ResetCycleMonthly {
+		t.Fatalf("posture after a failed fetch = %v/%q, want the retained %v/%q", p.ResetAt, p.ResetCycle, resetAt, ResetCycleMonthly)
 	}
 }

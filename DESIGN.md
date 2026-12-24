@@ -1040,6 +1040,15 @@ Secrets. Metrics (`courier_external_capacity_*`) and the read API's
 `LaneHealth.externalCapacity` carry only the closed-vocabulary state, reason,
 age, and block duration; fetch failures log only the identity and closed reason.
 
+The provider contract carries the reset semantics of the limit that bound the
+reading, not only its remaining percent. An observation states the reset
+instant (`ResetAt`) and the reset cycle (`ResetCycle`), whose vocabulary is
+closed to `daily`, `weekly`, and `monthly`. An adapter whose provider states
+no reset reports none, and the other builtin adapters report none today. The
+registry stores the reset semantics of the latest successful observation, and
+the posture carries them (`Posture.ResetAt`, `Posture.ResetCycle`). No surface
+renders them yet.
+
 A second builtin provider, `prometheus`, observes a serving pool that other
 clients also draw from (#982). It keeps the #981 identity and fold: the check
 is still pinned to a durable capacity identity — the lane's `capacityGroup`
@@ -1208,6 +1217,33 @@ credits never gate as spare capacity, and an account with no subscription
 fails closed as an invalid observation. The check has no model dimension, no
 query, no backend sample bound, and no account pin: the document names no
 account.
+
+Neuralwatt documents four plans, Basic, Standard, Pro, and Max, each sold
+monthly or annually. Every plan carries the same allowance shape, so the
+adapter does not gate on the plan name, and it does not read the subscription
+status either. The two limits carry different units: the subscription's
+included energy in kWh (kilowatt-hours), and the per-key spending allowance in
+USD.
+
+The included energy is a monthly allowance on every plan. On a monthly plan it
+refreshes at the renewal, and the quota document reports that renewal as the
+billing period end (`current_period_end`) with the billing interval
+(`billing_interval`) set to `month`, so the adapter reports the monthly cycle
+and that instant. On an annual plan the allowance still refreshes monthly,
+every 30 days from the billing start date, and the document states only the
+annual period end, so the adapter reports the monthly cycle and no instant. The
+adapter never derives a reset boundary itself, and unused energy does not roll
+over into the next cycle. The per-key allowance states the period it refreshes
+on (`daily`, `weekly`, or `monthly`) and never a refresh instant, so the
+adapter reports the cycle only, and a missing or unknown period fails the
+observation closed as invalid. The reported reset semantics belong to the
+binding limit itself.
+
+A document whose billing period already closed more than a minute ago fails
+closed as a stale observation, because it carries no current allowance. The
+one-minute tolerance covers the documented lag of the upstream snapshot, which
+can be up to 30 seconds old. A document whose billing period closed inside
+that tolerance is still a current reading.
 
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or

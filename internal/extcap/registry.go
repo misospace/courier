@@ -39,6 +39,8 @@ type runtimeCheck struct {
 	blockedSince time.Time
 	remaining    float64
 	observedAt   time.Time
+	resetAt      time.Time
+	resetCycle   string
 	// lastFailure is the closed-vocabulary reason of the latest fetch
 	// failure; "" means the latest fetch succeeded.
 	lastFailure string
@@ -155,7 +157,7 @@ func (r *Registry) NeedLeaderElection() bool { return false }
 func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(*rc.cfg.TimeoutSeconds)*time.Second)
 	defer cancel()
-	remaining, err := rc.provider.Remaining(callCtx)
+	observation, err := rc.provider.Observe(callCtx)
 
 	logger := log.FromContext(ctx)
 	r.mu.Lock()
@@ -181,14 +183,16 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 		continuous := rc.lastFailure == "" && now.Sub(rc.observedAt) <= stalenessTTL(rc.cfg)
 		decision := rc.available && continuous
 		switch {
-		case remaining <= *rc.cfg.BlockAtPercent:
+		case observation.RemainingPercent <= *rc.cfg.BlockAtPercent:
 			decision = false
-		case remaining >= *rc.cfg.ResumeAtPercent:
+		case observation.RemainingPercent >= *rc.cfg.ResumeAtPercent:
 			decision = true
 		}
 		rc.available = decision
-		rc.remaining = remaining
+		rc.remaining = observation.RemainingPercent
 		rc.observedAt = now
+		rc.resetAt = observation.ResetAt
+		rc.resetCycle = observation.ResetCycle
 		rc.lastFailure = ""
 	}
 	after := r.postureLocked(rc, now)
@@ -206,6 +210,8 @@ func (r *Registry) postureLocked(rc *runtimeCheck, now time.Time) Posture {
 		RemainingPercent: rc.remaining,
 		ObservedAt:       rc.observedAt,
 		BlockedSince:     rc.blockedSince,
+		ResetAt:          rc.resetAt,
+		ResetCycle:       rc.resetCycle,
 	}
 	switch {
 	case rc.lastFailure != "":

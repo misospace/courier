@@ -136,18 +136,18 @@ func TestMiniMaxRemaining(t *testing.T) {
 			if err != nil {
 				t.Fatalf("newMiniMaxProvider: %v", err)
 			}
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			switch {
 			case tc.wantErr && err == nil:
-				t.Fatalf("Remaining = %v, want error", got)
+				t.Fatalf("RemainingPercent = %v, want error", obs.RemainingPercent)
 			case !tc.wantErr && err != nil:
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			case tc.wantErr:
 				if errors.Is(err, ErrInvalid) != tc.wantInvalid {
 					t.Fatalf("errors.Is(err, ErrInvalid) = %v, want %v (err %v)", errors.Is(err, ErrInvalid), tc.wantInvalid, err)
 				}
-			case got != tc.want:
-				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			case obs.RemainingPercent != tc.want:
+				t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, tc.want)
 			}
 		})
 	}
@@ -168,7 +168,7 @@ func TestMiniMaxOversizedBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newMiniMaxProvider: %v", err)
 	}
-	if _, err := p.Remaining(context.Background()); err == nil || errors.Is(err, ErrInvalid) {
+	if _, err := p.Observe(context.Background()); err == nil || errors.Is(err, ErrInvalid) {
 		t.Fatalf("oversized body error = %v, want plain error", err)
 	}
 }
@@ -197,8 +197,8 @@ func TestMiniMaxAuthorizationHeaderAndRotation(t *testing.T) {
 		t.Fatalf("newMiniMaxProvider: %v", err)
 	}
 	for range 2 {
-		if _, err := p.Remaining(context.Background()); err != nil {
-			t.Fatalf("Remaining: %v", err)
+		if _, err := p.Observe(context.Background()); err != nil {
+			t.Fatalf("Observe: %v", err)
 		}
 		mu.Lock()
 		tokenIndex++
@@ -229,9 +229,9 @@ func TestMiniMaxTokenFuncErrorNeverLeaksToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newMiniMaxProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want lookup error")
+		t.Fatal("Observe error = nil, want lookup error")
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("error leaked token value: %v", err)
@@ -253,12 +253,12 @@ func TestMiniMaxRedirectRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newMiniMaxProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want redirect refusal")
+		t.Fatal("Observe error = nil, want redirect refusal")
 	}
 	if !errors.Is(err, errRedirectRefused) {
-		t.Fatalf("Remaining error = %v, want errRedirectRefused", err)
+		t.Fatalf("Observe error = %v, want errRedirectRefused", err)
 	}
 	if strings.Contains(err.Error(), "SENTINEL") {
 		t.Fatalf("redirect refusal echoed the Location target: %v", err)
@@ -318,9 +318,9 @@ func TestMiniMaxTransportErrorQuotesNoURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newMiniMaxProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want transport error")
+		t.Fatal("Observe error = nil, want transport error")
 	}
 	// The bare dial cause naming host:port is fine; the url.Error quote of
 	// the full request URL — scheme and path included — is what must go.

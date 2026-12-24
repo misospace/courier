@@ -1010,6 +1010,31 @@ The upstream snapshot can lag — the docs say its sections can be up to 30
 seconds old — so a reading trails live consumption by that much. Courier's own
 `maxAgeSeconds` bounds the freshness of its fetches independently.
 
+A quota document whose billing period already closed more than a minute ago
+fails closed as a stale observation, because it carries no current allowance.
+The one-minute tolerance covers that documented lag, and a document whose
+billing period closed inside the tolerance is still a current reading.
+
+Neuralwatt sells four plans, Basic, Standard, Pro, and Max, each monthly or
+annually. Every plan carries the same allowance shape, so Courier reads the
+same fields on all of them, and neither the plan name nor the subscription
+status changes what the reading means. The subscription's included energy is
+measured in kWh (kilowatt-hours), and the per-key spending allowance is
+measured in USD. The credit balance is paid overage and never gates, and the
+daily free energy is a model-specific bonus that never gates either.
+
+The included energy is a monthly allowance on every plan. On a monthly plan it
+refreshes at the renewal, and the quota document reports that renewal as the
+billing period end, so Courier reports the monthly cycle together with the
+reset instant. On an annual plan the allowance still refreshes monthly, every
+30 days from the billing start date, and the document reports only the annual
+period end, so Courier reports the monthly cycle and no reset instant. The
+per-key spending allowance states only the period it refreshes on, `daily`,
+`weekly`, or `monthly`, so Courier reports that cycle and no reset instant.
+Courier never derives a reset boundary of its own, and unused energy does not
+roll over into the next cycle. The reset semantics Courier reports belong to
+whichever limit bound the reading.
+
 This admission is best-effort, not an atomic reservation shared with other
 clients: it does not coordinate with other agents, Dispatch, the router, or the
 inference server, and a residual race remains between an observation and a

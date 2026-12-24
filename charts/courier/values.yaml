@@ -199,9 +199,15 @@ cron:
 #        the subscription's included energy, lowered by the per-key spending
 #        allowance when the document carries one: the lower of the two wins.
 #        The credit balance is paid overage and never gates, so an account
-#        with no subscription fails closed. baseURL overrides the origin, and
-#        the default is https://api.neuralwatt.com. The check takes no
-#        modelName, query, maxSampleAgeSeconds, or accountId.
+#        with no subscription fails closed. Neuralwatt documents four plans
+#        (Basic, Standard, Pro, Max), each monthly or annual, and every plan
+#        carries the same allowance shape, so the adapter does not gate on the
+#        plan name. The included energy is a monthly allowance on every plan,
+#        and the key allowance states only the period it refreshes on (daily,
+#        weekly, or monthly), so a reading reports a reset cycle and a reset
+#        instant only when the document states one. baseURL overrides the
+#        origin, and the default is https://api.neuralwatt.com. The check
+#        takes no modelName, query, maxSampleAgeSeconds, or accountId.
 #    Optional fields fall back to manager defaults when omitted: blockAtPercent
 #    50, resumeAtPercent 60, pollIntervalSeconds 60, timeoutSeconds 10, and
 #    maxAgeSeconds 2x the poll interval. The chart forwards these fields as

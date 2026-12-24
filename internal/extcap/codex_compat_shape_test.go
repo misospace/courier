@@ -111,12 +111,12 @@ func TestCodexAppServerCompatibilityRateLimitsShape(t *testing.T) {
 		// the spend cap's 68% left is no tighter, and the codex_other
 		// bucket's 88%-used window measures another surface and never
 		// lowers the reading (it would report 12).
-		got, err := p.Remaining(ctx)
+		obs, err := p.Observe(ctx)
 		if err != nil {
-			t.Fatalf("Remaining: %v\n%s", err, serverOut.String())
+			t.Fatalf("Observe: %v\n%s", err, serverOut.String())
 		}
-		if got != 58 {
-			t.Fatalf("Remaining = %v, want 58\n%s", got, serverOut.String())
+		if obs.RemainingPercent != 58 {
+			t.Fatalf("RemainingPercent = %v, want 58\n%s", obs.RemainingPercent, serverOut.String())
 		}
 	})
 
@@ -131,12 +131,12 @@ func TestCodexAppServerCompatibilityRateLimitsShape(t *testing.T) {
 			t.Fatalf("rateLimitsByLimitId carries no %q bucket\n%s", codexLimitID, serverOut.String())
 		}
 		codexAssertPercent(t, "individualLimit.remainingPercent", bucket.IndividualLimit.RemainingPercent, 30, serverOut.String())
-		got, err := p.Remaining(ctx)
+		obs, err := p.Observe(ctx)
 		if err != nil {
-			t.Fatalf("Remaining: %v\n%s", err, serverOut.String())
+			t.Fatalf("Observe: %v\n%s", err, serverOut.String())
 		}
-		if got != 30 {
-			t.Fatalf("Remaining = %v, want 30: the spend cap is the tighter constraint\n%s", got, serverOut.String())
+		if obs.RemainingPercent != 30 {
+			t.Fatalf("RemainingPercent = %v, want 30: the spend cap is the tighter constraint\n%s", obs.RemainingPercent, serverOut.String())
 		}
 	})
 
@@ -151,12 +151,12 @@ func TestCodexAppServerCompatibilityRateLimitsShape(t *testing.T) {
 		if reached == nil || *reached != "workspace_member_usage_limit_reached" {
 			t.Fatalf("rateLimitReachedType = %v, want workspace_member_usage_limit_reached\n%s", reached, serverOut.String())
 		}
-		got, err := p.Remaining(ctx)
+		obs, err := p.Observe(ctx)
 		if err != nil {
-			t.Fatalf("Remaining: %v\n%s", err, serverOut.String())
+			t.Fatalf("Observe: %v\n%s", err, serverOut.String())
 		}
-		if got != 0 {
-			t.Fatalf("Remaining = %v, want 0: a reached limit leaves no ordinary allowance\n%s", got, serverOut.String())
+		if obs.RemainingPercent != 0 {
+			t.Fatalf("RemainingPercent = %v, want 0: a reached limit leaves no ordinary allowance\n%s", obs.RemainingPercent, serverOut.String())
 		}
 	})
 
