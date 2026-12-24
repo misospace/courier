@@ -1035,6 +1035,541 @@ func TestCommitsOnBranchSince(t *testing.T) {
 	}
 }
 
+// CarriesBranchChanges must answer with the changes the merge carries, not
+// the commits: the drop explained by an upstream twin is carried; the drop of
+// a change upstream added and reverted is not; a retained commit whose replay
+// shrank after upstream took part of its patch is carried.
+func TestCarriesBranchChangesAcceptsADropUpstreamAlreadyCarries(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\n")
+	commit(t, root, "base: initial")
+	base, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "work: dependency bump")
+	writeFile(t, filepath.Join(root, "work.txt"), "work\n")
+	commit(t, root, "work: unique change")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream takes the same bump independently after the fork point; the
+	// replay drops the PR's twin and keeps the unique change.
+	git(t, root, "checkout", "-b", "upstream", base)
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "upstream: dependency bump")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	count, err := (&Workspace{Directory: root}).CommitCount(ctx, "upstream", "feature/work")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("replayed commit count = %d, want the drop to have happened", count)
+	}
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesBranchChanges = false, want the branch carrying every PR change")
+	}
+}
+
+// A change upstream added and later reverted still reads as previously applied
+// to git's patch equivalence, so the replay drops the PR's commit while the
+// tip no longer carries the change: the merge-back re-applies it and moves the
+// tree, and the check must say the branch does not carry it.
+func TestCarriesBranchChangesRefusesADropUpstreamReverted(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\n")
+	commit(t, root, "base: initial")
+	base, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "work: dependency bump")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "upstream", base)
+	writeFile(t, filepath.Join(root, "go.sum"), "one\ntwo\n")
+	commit(t, root, "upstream: dependency bump")
+	git(t, root, "revert", "--no-edit", "HEAD")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesBranchChanges = true, want the reverted change reported as not carried")
+	}
+}
+
+// Upstream took one part of a retained commit's patch independently, so the
+// replay keeps only the rest. The commit's change as a whole still survives
+// in the branch, and the merge-back proves it without ever matching the
+// replayed patch to the original.
+func TestCarriesBranchChangesAcceptsAShrunkReplay(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(root, "go.sum"), "v1\n")
+	writeFile(t, filepath.Join(root, "x.txt"), "x-old\n")
+	writeFile(t, filepath.Join(root, "y.txt"), "y-old\n")
+	commit(t, root, "base: initial")
+	base, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "go.sum"), "v2\n")
+	commit(t, root, "work: dependency bump")
+	writeFile(t, filepath.Join(root, "x.txt"), "x-new\n")
+	writeFile(t, filepath.Join(root, "y.txt"), "y-new\n")
+	commit(t, root, "work: edit X and Y")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream takes the bump and independently lands the edit to X: the
+	// replay drops the bump and shrinks the second commit to the Y edit.
+	git(t, root, "checkout", "-b", "upstream", base)
+	writeFile(t, filepath.Join(root, "go.sum"), "v2\n")
+	commit(t, root, "upstream: dependency bump")
+	writeFile(t, filepath.Join(root, "x.txt"), "x-new\n")
+	commit(t, root, "upstream: edit X")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	count, err := (&Workspace{Directory: root}).CommitCount(ctx, "upstream", "feature/work")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("replayed commit count = %d, want the bump dropped and the edit shrunk", count)
+	}
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesBranchChanges = false, want the shrunk replay still accepted as carrying the PR's changes")
+	}
+}
+
+// A mode-only change upstream added and reverted is lost by the drop just
+// like a text change: the tree equality of the merge-back sees the exec bit
+// the original carries and the tip does not.
+func TestCarriesBranchChangesRefusesARevertedModeChange(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "script.sh"), "one\ntwo\n")
+	commit(t, root, "base: initial")
+	base, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "work: flip the exec bit")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "upstream", base)
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "upstream: flip the exec bit")
+	if err := os.Chmod(filepath.Join(root, "script.sh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "upstream: revert the exec bit")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesBranchChanges = true, want the lost exec bit reported as not carried")
+	}
+}
+
+// Where the original and the rebased head changed the same region differently
+// — upstream never carried the change at all — the merge-back conflicts, and
+// a conflict is never read as carried.
+func TestCarriesBranchChangesRefusesAConflictingDivergence(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "shared.txt"), "shared\n")
+	commit(t, root, "base: initial")
+	base, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "shared.txt"), "pr-line\n")
+	commit(t, root, "work: change the line")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "rebased", base)
+	writeFile(t, filepath.Join(root, "shared.txt"), "other-line\n")
+	commit(t, root, "rebased: a different line")
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "rebased", orig, "rebased")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesBranchChanges = true, want the conflicting divergence reported as not carried")
+	}
+}
+
+// The identical binary change on both sides carries like any other: the
+// replay drops it, and the merge-back finds no content left to apply.
+func TestCarriesBranchChangesAcceptsAnIdenticalBinaryChange(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	writeFile(t, filepath.Join(root, "blob.dat"), "\x00\x01\x02")
+	commit(t, root, "base: initial")
+	base, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "blob.dat"), "\x00\x01\x02\x03")
+	commit(t, root, "work: extend the blob")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "upstream", base)
+	writeFile(t, filepath.Join(root, "blob.dat"), "\x00\x01\x02\x03")
+	commit(t, root, "upstream: extend the blob")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesBranchChanges = false, want the identical binary change carried")
+	}
+}
+
+// Without a merge base there is no fork point to measure the PR's changes
+// against: the check reports the failure instead of guessing a verdict.
+func TestCarriesBranchChangesWithoutAMergeBaseFails(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	commit(t, root, "base: initial")
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "work.txt"), "work\n")
+	commit(t, root, "work: change")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "--orphan", "unrelated")
+	writeFile(t, filepath.Join(root, "other.txt"), "other\n")
+	commit(t, root, "unrelated: own root")
+
+	if _, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "unrelated", orig, "feature/work"); err == nil {
+		t.Fatal("CarriesBranchChanges with unrelated histories succeeded, want an error")
+	}
+}
+
+// A criss-cross history leaves several best merge bases, and the same merge
+// answers differently under each: one base reads the flattened PR as carrying
+// every change, the other reads it as having lost the merge resolution's undo.
+// The check refuses the ambiguous fork point instead of picking a base.
+func TestCarriesBranchChangesRefusesMultipleBestMergeBases(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "base.txt"), "base\n")
+	commit(t, root, "base: initial")
+	fork, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two distant edits branch from the fork point.
+	git(t, root, "checkout", "-b", "xedit")
+	writeFile(t, filepath.Join(root, "x.txt"), "x-change\n")
+	commit(t, root, "x: change")
+	git(t, root, "checkout", "-b", "yedit", fork)
+	writeFile(t, filepath.Join(root, "y.txt"), "y-change\n")
+	commit(t, root, "y: change")
+	// Upstream merges both edits. The PR merges yedit into xedit, and its
+	// merge resolution drops x's change: the undo lives only in the merge.
+	git(t, root, "checkout", "-b", "upstream", fork)
+	git(t, root, "merge", "--no-ff", "-m", "upstream: merge x", "xedit")
+	git(t, root, "merge", "--no-ff", "-m", "upstream: merge y", "yedit")
+	git(t, root, "checkout", "-b", "feature/work", "xedit")
+	git(t, root, "merge", "--no-ff", "--no-commit", "-m", "pr: merge y", "yedit")
+	if err := os.Remove(filepath.Join(root, "x.txt")); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, root, "pr: merge y, undo x")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The rebase flattens the PR-only merge: the branch becomes the upstream
+	// tip and the merge resolution's undo of x is gone.
+	git(t, root, "rebase", "upstream")
+
+	// The danger the refusal guards: the two best merge bases answer
+	// differently — one calls the lost undo carried, the other does not.
+	basesOut, err := gitOutput(root, "merge-base", "--all", "upstream", orig)
+	if err != nil {
+		t.Fatalf("merge-base --all: %v", err)
+	}
+	bases := strings.Fields(string(basesOut))
+	if len(bases) != 2 {
+		t.Fatalf("best merge bases = %d, want the criss-cross fixture to have two", len(bases))
+	}
+	headTree, err := gitOutput(root, "rev-parse", "feature/work^{tree}")
+	if err != nil {
+		t.Fatalf("rev-parse tree: %v", err)
+	}
+	want := strings.TrimSpace(string(headTree))
+	verdicts := make(map[bool]bool)
+	for _, base := range bases {
+		out, err := gitOutput(root, "merge-tree", "--write-tree", "--merge-base="+base, "feature/work", orig)
+		if err != nil {
+			t.Fatalf("merge-tree against base %s: %v", base, err)
+		}
+		line, _, _ := strings.Cut(string(out), "\n")
+		verdicts[strings.TrimSpace(line) == want] = true
+	}
+	if len(verdicts) != 2 {
+		t.Fatalf("best merge base verdicts = %v, want one base carried and one not: the ambiguity the refusal exists for", verdicts)
+	}
+
+	if carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work"); err == nil {
+		t.Fatalf("CarriesBranchChanges = %v with several best merge bases, want the ambiguous fork point refused", carried)
+	}
+}
+
+// A merge driver is git's standing permission to settle a divergent path by
+// keeping one side and reporting success. Upstream took the PR's edit and then
+// replaced the line: the replay drops the PR commit as previously applied, and
+// a keep-one-side driver would hand the verifier the rebased tree as proof of
+// a change the driver discarded. The check overrides configured drivers with
+// failing commands, so the divergent driver path conflicts and refuses.
+func TestCarriesBranchChangesRefusesAMergeDriverThatKeepsOneSide(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "driver.txt"), "original\n")
+	writeFile(t, filepath.Join(root, ".gitattributes"), "driver.txt merge=keepours\n")
+	git(t, root, "config", "merge.keepours.driver", "true")
+	commit(t, root, "base: initial")
+	fork, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "driver.txt"), "pr-text\n")
+	commit(t, root, "work: edit the driver line")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream lands the same edit and then replaces the line, so the replay
+	// drops the PR commit as previously applied.
+	git(t, root, "checkout", "-b", "upstream", fork)
+	writeFile(t, filepath.Join(root, "driver.txt"), "pr-text\n")
+	commit(t, root, "upstream: take the edit")
+	writeFile(t, filepath.Join(root, "driver.txt"), "up-text\n")
+	commit(t, root, "upstream: replace the line")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	count, err := (&Workspace{Directory: root}).CommitCount(ctx, "upstream", "feature/work")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("replayed commit count = %d, want the drop to have happened", count)
+	}
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesBranchChanges = true, want the driver-settled divergence reported as not carried")
+	}
+}
+
+func TestCarriesBranchChangesRefusesAMergeDriverWithEqualsInItsName(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "driver.txt"), "original\n")
+	writeFile(t, filepath.Join(root, ".gitattributes"), "driver.txt merge=foo=bar\n")
+	// git's config parser reads the = in the key as a subsection name, the
+	// shape a config file's [merge "foo=bar"] header writes too.
+	git(t, root, "config", "merge.foo=bar.driver", "true")
+	commit(t, root, "base: initial")
+	fork, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "driver.txt"), "pr-text\n")
+	commit(t, root, "work: edit driver line")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream lands same edit and replaces line, so replay
+	// drops PR commit previously applied.
+	git(t, root, "checkout", "-b", "upstream", fork)
+	writeFile(t, filepath.Join(root, "driver.txt"), "pr-text\n")
+	commit(t, root, "upstream: take edit")
+	writeFile(t, filepath.Join(root, "driver.txt"), "up-text\n")
+	commit(t, root, "upstream: replace line")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	count, err := (&Workspace{Directory: root}).CommitCount(ctx, "upstream", "feature/work")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("replayed commit count = %d, want drop happened", count)
+	}
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesBranchChanges = true, want the = -named driver's silent settlement reported not carried")
+	}
+}
+
+func TestCarriesBranchChangesRefusesTheBuiltinUnionDriver(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	writeFile(t, filepath.Join(root, "union.txt"), "A\nB\nC\n")
+	writeFile(t, filepath.Join(root, ".gitattributes"), "union.txt merge=union\n")
+	commit(t, root, "base: initial")
+	fork, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-b", "feature/work")
+	writeFile(t, filepath.Join(root, "union.txt"), "A\nC\n")
+	commit(t, root, "work: delete the line")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upstream lands the same deletion and then re-adds the line as different
+	// text, so the replay drops the PR commit as previously applied. The
+	// built-in union driver has no config entry, so it must be neutralized by
+	// name: left enabled it settles the modify-vs-delete divergence to the
+	// rebased side and reports success, hiding the lost deletion.
+	git(t, root, "checkout", "-b", "upstream", fork)
+	writeFile(t, filepath.Join(root, "union.txt"), "A\nC\n")
+	commit(t, root, "upstream: take the deletion")
+	writeFile(t, filepath.Join(root, "union.txt"), "A\nBp\nC\n")
+	commit(t, root, "upstream: re-add the line")
+	git(t, root, "checkout", "feature/work")
+	git(t, root, "rebase", "upstream")
+
+	count, err := (&Workspace{Directory: root}).CommitCount(ctx, "upstream", "feature/work")
+	if err != nil {
+		t.Fatalf("CommitCount: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("replayed commit count = %d, want the drop to have happened", count)
+	}
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "feature/work")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if carried {
+		t.Fatal("CarriesBranchChanges = true, want the built-in union driver's silent settlement reported as not carried")
+	}
+}
+
+// The proof merge must read the stored bytes, not renormalized stages. With
+// merge.renormalize enabled and a conversion rule canonicalising to LF, a repo
+// that stores a file in a non-canonical representation would otherwise have the
+// merge renormalise its stages and answer the tree comparison from the
+// normalized content, rejecting a branch that carries every change. The
+// -c merge.renormalize=false override keeps the verdict on the stored form.
+func TestCarriesBranchChangesComparesStoredContentWithRenormalizeEnabled(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	initRepo(t, root)
+	git(t, root, "config", "merge.renormalize", "true")
+	writeFile(t, filepath.Join(root, ".gitattributes"), "*.txt text eol=lf\n")
+	storeRaw(t, root, "f.txt", "a\r\nb\r\nc\r\nd\r\ne\r\n")
+	git(t, root, "add", "--", ".gitattributes")
+	git(t, root, "commit", "-m", "base: initial")
+	fork, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "branch", "upstream", fork)
+	git(t, root, "checkout", "-f", "-b", "work")
+	storeRaw(t, root, "f.txt", "a\r\nB\r\nc\r\nd\r\ne\r\n")
+	git(t, root, "commit", "-m", "work: edit the second line")
+	orig, err := HeadOID(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "checkout", "-f", "-b", "rebased", fork)
+	storeRaw(t, root, "f.txt", "a\r\nB\r\nc\r\nD\r\ne\r\n")
+	git(t, root, "commit", "-m", "rebased: edit the second and fourth lines")
+
+	carried, err := (&Workspace{Directory: root}).CarriesBranchChanges(ctx, "upstream", orig, "rebased")
+	if err != nil {
+		t.Fatalf("CarriesBranchChanges: %v", err)
+	}
+	if !carried {
+		t.Fatal("CarriesBranchChanges = false, want the stored-content verdict to carry the change despite merge.renormalize=true")
+	}
+}
+
 func initBare(t *testing.T, directory string) {
 	t.Helper()
 	git(t, filepath.Dir(directory), "init", "--bare", directory)
@@ -1061,6 +1596,20 @@ func writeFile(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// storeRaw stages path with content's exact bytes, bypassing the clean filter.
+// Renormalize only engages on a stage whose stored form is not the canonical
+// one, so the fixtures need blobs the conversion rules would not produce.
+func storeRaw(t *testing.T, directory, path, content string) {
+	t.Helper()
+	writeFile(t, filepath.Join(directory, path), content)
+	out, err := gitOutput(directory, "hash-object", "-w", "--no-filters", "--", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid := strings.TrimSpace(string(out))
+	git(t, directory, "update-index", "--add", "--cacheinfo", "100644,"+oid+","+path)
 }
 
 func mustRead(t *testing.T, path string) []byte {

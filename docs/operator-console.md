@@ -235,8 +235,8 @@ Every response carries `Content-Security-Policy: default-src 'self';
 frame-ancestors 'none'; form-action 'self'; base-uri 'self'`,
 `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and
 `Referrer-Policy: no-referrer`; authenticated pages are
-`Cache-Control: no-store`. There is no JavaScript, no external CDN
-reference, and no font download.
+`Cache-Control: no-store`. There is no external CDN reference and no font
+download; the only scripts are the same-origin theme files (see Theme).
 
 ## Submitting contributions (#829)
 
@@ -259,7 +259,8 @@ fails the render when the contribution pair is set with header mode, so a
 header-mode release can never ship the unused write credential. All
 state-changing requests are CSRF-verified. The bearer token is a file-mounted
 Secret read only by the console process; it is never rendered or proxied to
-the browser. The console uses no JavaScript.
+the browser. The console's only client-side scripts are the same-origin theme
+files, which make no authenticated requests.
 
 A signed intent cookie carries the idempotency key per browser, bound to the
 submitted content, across reloads, retries, and console restarts; once the
@@ -402,8 +403,8 @@ are independent of tokens).
 The Overview page reads three projections on the server: the namespace
 summary (`GET /v1/overview`), the lane health list (`GET /v1/lanes`), and the
 source health list (`GET /v1/sources`). It renders them as a run summary with
-per-phase links, a lane table, and a source table. There is no JavaScript and
-no Kubernetes watch. The page reloads itself with a meta-refresh tag: every
+per-phase links, a lane table, and a source table. There is no Kubernetes
+watch. The page reloads itself with a meta-refresh tag: every
 60 seconds when the read API answers, every 300 seconds when any projection
 call fails, and never when the console has no configured read API URL or
 token.
@@ -447,9 +448,9 @@ in operator metrics, not the read API.
 ## Run explorer
 
 The Run page lists CoderRuns from the operator read API. It reads the read
-API's run projection (`GET /v1/runs`) on the server and renders it. There is
-no JavaScript, so the filters (lane, source, phase) and the page number live
-in the URL. Every view is a link an operator can share.
+API's run projection (`GET /v1/runs`) on the server and renders it. The
+filters (lane, source, phase) and the page number live in the URL. Every view
+is a link an operator can share.
 
 To turn the explorer on, point the console at the read API and give it the
 read API's bearer token. The token Secret holds the same bearer token the read
@@ -730,7 +731,8 @@ namespace from the admission response pinned, so an admitted or resumed run
 is one click from its status on any deployment that configures the status
 backend. Every view is a
 link, so a shared link opens the same view and a reload keeps it. The console
-renders these pages on the server and runs no client-side JavaScript. If a
+renders these pages on the server; its only client-side scripts are the
+same-origin theme files. If a
 read's `observedAt` sits far from the console's own clock — a cached or
 stalled upstream, or badly skewed clocks — the page keeps the values but
 labels the read stale; a same-name response from a different namespace, or a
@@ -845,8 +847,9 @@ The run explorer links an ad-hoc run's row, source `adhoc`, to its
 contribution status page, pinned to the namespace the row names. The console's
 other boundaries still hold: it uses the standard library and the shared
 standard-library-only `internal/sourceoffer` helper, never talks to Kubernetes,
-renders no client-side
-JavaScript, and reads tokens only from mounted files.
+and reads tokens only from mounted files. Its only client-side scripts are the
+vendored shared theme controller and a small switch that calls it; see
+[Misospace design system](./misospace-ui.md).
 
 ## Headless Courier is preserved
 
@@ -856,9 +859,19 @@ Deployment, no console Service, no secret mounts, no new flags. Headless
 deployments — operators driving Courier through `kubectl` and forge reviews —
 change nothing.
 
+## Theme
+
+The console adopts the shared Misospace design system. It loads the vendored
+tokens, primitives, and theme controller as same-origin files, and the nav
+offers Light, Dark, and System choices. The shared controller is the only
+theme preference writer; the preference persists in the browser and survives
+sign-out, because it is not auth state. See
+[Misospace design system](./misospace-ui.md) for the pin, the update and
+verify commands, and the served-file allowlist.
+
 ## Non-goals
 
-The console does not include, yet: any JavaScript, or an Ingress. It reads the
-read API, submits contributions, and records a guarded retry or soft-stop through
-the operator actions API. It offers no generic write to any Kubernetes resource,
-no run delete, and no merge action. Other features grow alongside it.
+The console includes no frontend framework or Ingress. It reads the read API
+and submits contributions. It records guarded retry and soft-stop requests
+through the operator actions API. It cannot edit arbitrary Kubernetes
+resources, delete runs, or merge pull requests.

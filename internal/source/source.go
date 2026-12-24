@@ -211,10 +211,11 @@ type EscalationReport struct {
 
 // Lifecycle contains source-neutral metadata for an optional lifecycle report.
 type Lifecycle struct {
-	State  State
-	Result Result
-	PR     string
-	Error  string
+	PublishedHead string
+	State         State
+	Result        Result
+	PR            string
+	Error         string
 	// BlockedReportParksPRFix suppresses the separate PR-fix queue mark after a
 	// blocked task report. The report itself still parks the item as
 	// BLOCKED/needs-human; this flag does not wake a reviewer. Meaningful only

@@ -92,6 +92,36 @@ func TestTrustedNativeResultFencing(t *testing.T) {
 	}
 }
 
+func TestPublicationHeadFromTerminationFallback(t *testing.T) {
+	const head = "1111111111111111111111111111111111111111"
+	for _, tc := range []struct {
+		name string
+		kind courierv1alpha1.NativeResultKind
+		exit int32
+		head string
+		want string
+	}{
+		{"published", courierv1alpha1.NativeResultPublished, 0, head, head},
+		{"omitted", courierv1alpha1.NativeResultPublished, 0, "", ""},
+		{"malformed", courierv1alpha1.NativeResultPublished, 0, "abc123", ""},
+		{"wrong kind", courierv1alpha1.NativeResultNoChange, 0, head, ""},
+		{"failed", courierv1alpha1.NativeResultPublished, 1, head, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+				Name: coordinatorContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: tc.exit, Message: nativeHandoffPayload(tc.kind, tc.exit, tc.head),
+				}},
+			}}}}
+			got, ok := trustedNativeResult(&courierv1alpha1.CoderRun{}, pod)
+			if !ok || got.PublishedHead != tc.want {
+				t.Fatalf("result = %#v, trusted = %v; want publication %q", got, ok, tc.want)
+			}
+		})
+	}
+}
+
 func TestPhaseForNativeResult(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -426,15 +456,19 @@ func nativeResultFixture(t *testing.T, mode courierv1alpha1.Mode, spec nativeRes
 // courier-control emits for a native ending: the phase/result pair must
 // satisfy validTerminationPhaseResult for the exit code. An empty kind emits
 // the pre-#127 line, whose classification stays with the exit code.
-func nativeHandoffPayload(kind courierv1alpha1.NativeResultKind, exitCode int32) string {
+func nativeHandoffPayload(kind courierv1alpha1.NativeResultKind, exitCode int32, publication ...string) string {
 	line := struct {
-		Phase      string `json:"phase"`
-		Result     string `json:"result"`
-		ExitCode   int32  `json:"exit_code"`
-		Reason     string `json:"reason"`
-		Outcome    string `json:"outcome,omitempty"`
-		ResultKind string `json:"result_kind,omitempty"`
+		Phase         string `json:"phase"`
+		Result        string `json:"result"`
+		ExitCode      int32  `json:"exit_code"`
+		Reason        string `json:"reason"`
+		Outcome       string `json:"outcome,omitempty"`
+		ResultKind    string `json:"result_kind,omitempty"`
+		PublishedHead string `json:"published_head,omitempty"`
 	}{ExitCode: exitCode}
+	if len(publication) != 0 {
+		line.PublishedHead = publication[0]
+	}
 	switch exitCode {
 	case 0:
 		line.Phase, line.Result, line.Outcome = "Verifying", "success", "changes"

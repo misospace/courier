@@ -791,6 +791,11 @@ spec:
                     - workload_failed
                     - infrastructure_failed
                     type: string
+                  publishedHead:
+                    description: PublishedHead is the exact commit confirmed by the
+                      publication broker.
+                    pattern: ^[0-9a-f]{40}$
+                    type: string
                   reason:
                     description: |-
                       Reason is a fixed, code-owned operator label derived from Kind
@@ -883,6 +888,20 @@ spec:
                   recorded at settlement so a delayed report retry re-reads the forge
                   against the head the settlement certified, not the head resolved at
                   claim time.
+                type: string
+              noChangeSettleRetrySince:
+                description: |-
+                  NoChangeSettleRetrySince is when the declared no-change settlement's
+                  first forge review read never completed transiently, anchoring the
+                  bounded verification-only retry of that read: while the window holds,
+                  the run keeps its verification wait on the observation cadence and
+                  publishes nothing; once the window passes without a completed read, the
+                  run parks for an operator. Nil until the first incomplete read. Cleared
+                  when a repair replaces the head the window bounded, so a spent window
+                  never parks a run whose repaired head is still settling; otherwise a
+                  completed read ends the retry wait outright — it settles, starts the
+                  bounded follow-up, or parks.
+                format: date-time
                 type: string
               phase:
                 description: Phase is the current lifecycle phase.
@@ -1457,6 +1476,11 @@ spec:
                 required:
                 - category
                 type: object
+              verifiedPublicationHead:
+                description: VerifiedPublicationHead binds the broker publication
+                  to the incarnation that entered verification.
+                pattern: ^([0-9a-f]{40})?$
+                type: string
               waitDuration:
                 description: |-
                   WaitDuration is the human-readable time between creation and StartedAt,

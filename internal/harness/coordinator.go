@@ -1352,7 +1352,7 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 				reason += " with derived criterion coverage " + created.Coverage
 			}
 		}
-		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultPublished, Outcome: outcome, Reason: reason}
+		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultPublished, Outcome: outcome, Reason: reason, PublishedHead: publication.OID}
 	case executor.OutcomeNoChangeNeeded, executor.OutcomeNeedsDecision, executor.OutcomeBlockedExternal:
 		kind := courierv1alpha1.NativeResultNoChange
 		if outcome == executor.OutcomeNeedsDecision {
@@ -1490,7 +1490,7 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 			Reason: reason + ", but the run soft-stopped before declaring its pull request: the branch is published and this run opened no pull request",
 		}
 	}
-	return executor.HarnessResult{Kind: courierv1alpha1.NativeResultPublished, Outcome: executor.OutcomeChanges, Reason: reason}
+	return executor.HarnessResult{Kind: courierv1alpha1.NativeResultPublished, Outcome: executor.OutcomeChanges, Reason: reason, PublishedHead: publication.OID}
 }
 
 // declaredPullRequest is the model-declared pull request of a changes

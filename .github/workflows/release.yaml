@@ -396,6 +396,8 @@ jobs:
 
       - name: Set up Helm
         uses: azure/setup-helm@v5.1.0
+        with:
+          version: v4.3.3
 
       - name: Build chart dependency
         run: |

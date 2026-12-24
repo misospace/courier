@@ -44,6 +44,7 @@ import (
 // infrastructure failure remains distinguishable from a workload failure on
 // the fallback channel too.
 type termination struct {
+	PublishedHead   string                            `json:"published_head,omitempty"`
 	Phase           string                            `json:"phase"`
 	Result          string                            `json:"result"`
 	ExitCode        int32                             `json:"exit_code"`
@@ -823,6 +824,7 @@ func persistTerminalResult(payload termination, noChange *courierv1alpha1.NoChan
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), terminalResultWriteTimeout)
 	defer cancel()
 	result := courierv1alpha1.NativeResult{
+		PublishedHead:     payload.PublishedHead,
 		Kind:              courierv1alpha1.NativeResultKind(payload.ResultKind),
 		Reason:            courierv1alpha1.NativeResultReason(courierv1alpha1.NativeResultKind(payload.ResultKind)),
 		CoordinatorPodUID: identity.controlKubeUID,
@@ -1295,6 +1297,7 @@ func terminationFor(result executor.HarnessResult, escalationTarget string) term
 	}
 	return termination{
 		Phase:                     phase,
+		PublishedHead:             result.PublishedHead,
 		Result:                    handoffResult,
 		ExitCode:                  exit,
 		Reason:                    boundReason(reason),
