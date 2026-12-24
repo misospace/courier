@@ -1181,6 +1181,7 @@ func (c *Coordinator) fixPRSummaryBody(round fixPRRound) string {
 		return ""
 	}
 	entries := c.briefs.HandoffEntries()
+	tip := summaryFinalTip(entries)
 	var b strings.Builder
 	b.WriteString(round.marker)
 	b.WriteString("\n\n")
@@ -1202,7 +1203,7 @@ func (c *Coordinator) fixPRSummaryBody(round fixPRRound) string {
 		}
 		b.WriteString("\n")
 	}
-	fmt.Fprintf(&b, "Local validation completed: the prepared artifact passed Courier's artifact validation (bundle integrity, object budget, ref set, ancestry to the dispatched tip, and the operator's path scope); %s.\n\n", summaryCheckCounts(c.checks.outcomes()))
+	fmt.Fprintf(&b, "Local validation completed: the prepared artifact passed Courier's artifact validation (bundle integrity, object budget, ref set, ancestry to the dispatched tip, and the operator's path scope); %s.\n\n", summaryCheckCounts(c.checks.outcomes(tip), tip))
 	b.WriteString("This notice carries the round's marker; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result.")
 	return b.String()
 }
@@ -1268,13 +1269,27 @@ func summaryOmittedLine(omitted int) string {
 	return fmt.Sprintf("- %d more %s were not listed.", omitted, noun)
 }
 
-// summaryCheckCounts renders the round's recorded check outcome as the
-// sentence tail: how many completed checks ran and how many of them passed.
-// The checks ran against the integration snapshot, which at the end of the
-// round carries the round's integrated work. A completed run with a nonzero
-// exit is counted as run and not as passed, and a dispatch that never
-// produced a result is no outcome at all.
-func summaryCheckCounts(outcomes []checkOutcome) string {
+// summaryFinalTip returns the integration commit the round ended at: the
+// commit of the last brief that integrated changes. It is the tree the
+// round's summary describes, so only the checks that ran against that tip
+// validate it.
+func summaryFinalTip(entries []BriefHandoffEntry) string {
+	tip := ""
+	for _, entry := range entries {
+		if entry.Result != nil && entry.Result.Commit != "" {
+			tip = entry.Result.Commit
+		}
+	}
+	return tip
+}
+
+// summaryCheckCounts renders the round's recorded check outcomes for one
+// integration tip as the sentence tail: how many completed checks ran
+// against that tip and how many of them passed. A check that ran against
+// another tip validated another state, so it is not counted here. A
+// completed run with a nonzero exit is counted as run and not as passed, and
+// a dispatch that never produced a result is no outcome at all.
+func summaryCheckCounts(outcomes []checkOutcome, tip string) string {
 	completed, passed := 0, 0
 	for _, outcome := range outcomes {
 		if !completedRun(outcome.status, outcome.exitCode) {
@@ -1289,7 +1304,11 @@ func summaryCheckCounts(outcomes []checkOutcome) string {
 	if completed == 1 {
 		noun = "check"
 	}
-	return fmt.Sprintf("%d recorded %s ran against the integration snapshot, %d passed", completed, noun, passed)
+	where := "the round's final integration snapshot"
+	if tip != "" {
+		where = "the integration snapshot at " + shortCommitHead(tip)
+	}
+	return fmt.Sprintf("%d recorded %s ran against %s, %d passed", completed, noun, where, passed)
 }
 
 // summaryLine bounds one untrusted text to a single line: control characters

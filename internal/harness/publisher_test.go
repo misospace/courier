@@ -1755,10 +1755,11 @@ func TestSetFixPRRoundWiresTheRunIdentity(t *testing.T) {
 }
 
 // recordCheck records one completed check outcome in the coordinator's
-// registry, the way the check tool does after its dispatch returns.
-func recordCheck(coordinator *Coordinator, key, status string, exitCode int) {
+// registry, the way the check tool does after its dispatch returns. The tip
+// is the integration tip the check ran against.
+func recordCheck(coordinator *Coordinator, key, tip, status string, exitCode int) {
 	entry, _ := coordinator.checks.claim(key, false)
-	coordinator.checks.complete(entry, &checkReceipt{status: status, exitCode: exitCode})
+	coordinator.checks.complete(entry, &checkReceipt{status: status, exitCode: exitCode, tip: tip})
 }
 
 // TestFixPRSummaryBodyNamesTheRoundEvidence pins the body's evidence: the
@@ -1774,13 +1775,16 @@ func TestFixPRSummaryBodyNamesTheRoundEvidence(t *testing.T) {
 	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser's nil map read", SuccessCheck: "tests pass"}); err != nil {
 		t.Fatal(err)
 	}
-	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser's nil map read"})
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser's nil map read", Commit: "1111111111111111111111111111111111111111"})
 	if _, err := coordinator.Briefs().Register(Brief{ID: "b2", Role: "coder", Objective: "Harden the parser's bounds check", SuccessCheck: "tests pass"}); err != nil {
 		t.Fatal(err)
 	}
-	coordinator.Briefs().RecordResult("b2", BriefResult{BriefID: "b2", Summary: "Hardened the parser's nil map read"})
-	recordCheck(coordinator, "check-1", protocol.ResultCompleted, 0)
-	recordCheck(coordinator, "check-2", protocol.ResultFailed, 1)
+	coordinator.Briefs().RecordResult("b2", BriefResult{BriefID: "b2", Summary: "Hardened the parser's nil map read", Commit: "2222222222222222222222222222222222222222"})
+	recordCheck(coordinator, "check-1", "2222222222222222222222222222222222222222", protocol.ResultCompleted, 0)
+	recordCheck(coordinator, "check-2", "2222222222222222222222222222222222222222", protocol.ResultFailed, 1)
+	// A check that ran against an earlier integration tip validated that
+	// earlier state, so it is not presented as validation of the fix.
+	recordCheck(coordinator, "check-3", "1111111111111111111111111111111111111111", protocol.ResultCompleted, 0)
 
 	body := coordinator.fixPRSummaryBody(round)
 	first, _, _ := strings.Cut(body, "\n")
@@ -1794,12 +1798,15 @@ func TestFixPRSummaryBodyNamesTheRoundEvidence(t *testing.T) {
 		"Harden the parser's bounds check",
 		"Hardened the parser's nil map read",
 		"Local validation completed:",
-		"2 recorded checks ran against the integration snapshot, 1 passed",
+		"2 recorded checks ran against the integration snapshot at 2222222, 1 passed",
 		"This notice carries the round's marker; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result.",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("body = %q, want it to name %q", body, want)
 		}
+	}
+	if strings.Contains(body, "3 recorded checks") {
+		t.Fatalf("body = %q, want a check against an earlier tip left out", body)
 	}
 	if !strings.HasSuffix(body, "about a review result.") {
 		t.Fatalf("body = %q, want the closing disclaimer as its last sentence", body)
