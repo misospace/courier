@@ -3325,10 +3325,15 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	if before.Status.ReviewerFollowUp == nil && after.Status.ReviewerFollowUp != nil {
 		fields.ReviewerFollowUp = after.Status.ReviewerFollowUp
 	}
-	// NoChangeSettleRetrySince is set once: the bounded retry window is
-	// anchored by the first incomplete read and never cleared (#1136).
-	if before.Status.NoChangeSettleRetrySince == nil && after.Status.NoChangeSettleRetrySince != nil {
-		fields.NoChangeSettleRetrySince = after.Status.NoChangeSettleRetrySince
+	// NoChangeSettleRetrySince is anchored by the first incomplete read and
+	// cleared when a repair replaces the head it bounded (#1136): a spent
+	// window must never park a run that has moved on to a new head.
+	if !reflect.DeepEqual(before.Status.NoChangeSettleRetrySince, after.Status.NoChangeSettleRetrySince) {
+		if after.Status.NoChangeSettleRetrySince == nil {
+			fields.ClearNoChangeSettleRetrySince()
+		} else {
+			fields.NoChangeSettleRetrySince = after.Status.NoChangeSettleRetrySince
+		}
 	}
 	if before.Status.PR != after.Status.PR {
 		fields.PR = after.Status.PR

@@ -1376,9 +1376,11 @@ type CoderRunStatus struct {
 	// bounded verification-only retry of that read: while the window holds,
 	// the run keeps its verification wait on the observation cadence and
 	// publishes nothing; once the window passes without a completed read, the
-	// run parks for an operator. Nil until the first incomplete read. Never
-	// cleared: a completed read ends the retry wait outright — it settles,
-	// starts the bounded follow-up, or parks.
+	// run parks for an operator. Nil until the first incomplete read. Cleared
+	// when a repair replaces the head the window bounded, so a spent window
+	// never parks a run whose repaired head is still settling; otherwise a
+	// completed read ends the retry wait outright — it settles, starts the
+	// bounded follow-up, or parks.
 	// +optional
 	NoChangeSettleRetrySince *metav1.Time `json:"noChangeSettleRetrySince,omitempty"`
 

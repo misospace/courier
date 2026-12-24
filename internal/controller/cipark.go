@@ -879,6 +879,8 @@ func (r *CoderRunReconciler) resumeCIPark(ctx context.Context, run *courierv1alp
 	// slot the repair needs, and the next reconcile launches the coordinator.
 	before := run.DeepCopy()
 	run.Status.CIPark.Attempts = attempt
+	// The retry window bounded the head this repair replaces; the new head's waits anchor a fresh one.
+	run.Status.NoChangeSettleRetrySince = nil
 	run.Status.CIRepair = &courierv1alpha1.CIRepairContext{
 		Head:         park.Head,
 		Attempt:      attempt,
