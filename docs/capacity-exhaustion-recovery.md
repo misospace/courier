@@ -124,8 +124,9 @@ Try the least invasive option that fits what you confirmed.
       and carries a token in its `confirmSnapshot` field; confirm the named
       holders are the lost run's attempt, then call again with
       `confirmWriterDead: true` and that token as `snapshotToken`. Dispatch
-      refuses while the run ledger shows a live or settling writer, refuses a
-      token that no longer matches the hand-out records it read, and mints a
+      refuses while the run ledger shows a live or settling writer or cannot
+      be read, refuses a token that no longer matches the hand-out records it
+      read, and mints a
       fresh generation under a compare-and-set pinned to those records, so a
       stale confirmation releases nothing and the old generation stays
       fenced. For any other item or source, use its equivalent attempt-fenced
