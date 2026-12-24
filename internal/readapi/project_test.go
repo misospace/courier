@@ -500,8 +500,9 @@ func TestProjectRunWorkspaceLossProjection(t *testing.T) {
 		t.Errorf("loss-record-without-condition holds = %s", got)
 	}
 
-	// The same holds when a condition with an unnamed reason is present: the
-	// record is positive evidence the safety gate would not accept.
+	// The same holds when a condition carries a reason outside the read
+	// model's mirror vocabulary: the record is positive evidence the safety
+	// gate would not accept.
 	unnamed := exhaustion()
 	unnamed.Status.WorkspaceLoss = &courierv1alpha1.WorkspaceLossRecord{ObservedAt: metav1.NewTime(testNow.Add(-time.Minute))}
 	unnamed.Status.Conditions = []metav1.Condition{{Type: courierv1alpha1.ConditionCapacityRecovery, Status: metav1.ConditionFalse, Reason: "PendingWriters"}}
