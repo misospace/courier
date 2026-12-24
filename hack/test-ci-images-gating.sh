@@ -874,7 +874,7 @@ helm_setup_versions() {
       match($0, /^[[:space:]]*/)
       last_item_indent = RLENGTH
     }
-    /uses:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    /["\047]?uses["\047]?[[:space:]]*:[[:space:]]*["\047]?azure\/setup-helm@/ {
       # emit the prior step first, or an adjacent setup-helm step is dropped
       flush()
       match($0, /^[[:space:]]*/)
@@ -887,11 +887,11 @@ helm_setup_versions() {
       match($0, /^[[:space:]]*/)
       cur = RLENGTH
       if (cur <= item_indent) { flush(); next }
-      if ($0 ~ /^[[:space:]]*with:/) { in_with = 1; with_indent = cur; next }
+      if ($0 ~ /^[[:space:]]*["\047]?with["\047]?[[:space:]]*:[[:space:]]*/) { in_with = 1; with_indent = cur; next }
       if (in_with && cur <= with_indent) { in_with = 0 }
-      if (in_with && $0 ~ /^[[:space:]]*version:[[:space:]]*/) {
+      if (in_with && $0 ~ /^[[:space:]]*["\047]?version["\047]?[[:space:]]*:[[:space:]]*/) {
         value = $0
-        sub(/^[[:space:]]*version:[[:space:]]*/, "", value)
+        sub(/^[[:space:]]*["\047]?version["\047]?[[:space:]]*:[[:space:]]*/, "", value)
         gsub(/["\047]/, "", value)
         gsub(/[[:space:]]/, "", value)
         version = value
@@ -1003,23 +1003,98 @@ else
 fi
 
 # The mise lock carries the checksum and the download URL of the pinned
-# release's linux-amd64 archive, so the pinned release is verified against
-# the published artifact: a pin that names no published release fails here
-# instead of installing nothing at job runtime.
+# release's archive for every platform block, so each one is verified
+# against the published artifact: a platform left on an older release
+# fails here even when the top-level pin and the linux-x64 entry moved
+# together, instead of installing the older archive at job runtime.
+helm_lock_platform_entries() {
+  awk '
+    function emit() {
+      if (platform != "") {
+        printf "%s\t%s\t%s\n", platform, url, checksum
+      }
+      platform = ""; url = ""; checksum = ""
+    }
+    /^\[tools\.helm\."platforms\./ {
+      emit()
+      platform = $0
+      sub(/^\[tools\.helm\."platforms\./, "", platform)
+      sub(/"\]$/, "", platform)
+      next
+    }
+    platform != "" && /^\[/ { emit(); next }
+    platform != "" && /^url = "/ {
+      url = $0
+      sub(/^url = "/, "", url)
+      sub(/"$/, "", url)
+      next
+    }
+    platform != "" && /^checksum = "/ {
+      checksum = $0
+      sub(/^checksum = "/, "", checksum)
+      sub(/"$/, "", checksum)
+      next
+    }
+    END { emit() }
+  ' "$1" 2>/dev/null || true
+}
+
+# Reports why any helm platform lock entry does not name the published
+# archive of the pinned release, or nothing when they all agree.
+helm_lock_archive_divergence() {
+  local mise_config="$1" mise_lock="$2"
+  local reference entries platform url checksum archive_version published
+  reference="$(sed -n 's/^helm = "\(.*\)"$/\1/p' "$mise_config" 2>/dev/null)" || reference=
+  entries="$(helm_lock_platform_entries "$mise_lock")"
+  if [ -z "$entries" ]; then
+    echo "the mise lock carries no helm platform entries"
+    return 0
+  fi
+  while IFS=$'\t' read -r platform url checksum; do
+    [ -n "$platform" ] || continue
+    case "$url" in
+      https://get.helm.sh/helm-v*.tar.gz | https://get.helm.sh/helm-v*.zip) ;;
+      *)
+        echo "the [$platform] lock url [$url] is not a get.helm.sh helm archive"
+        return 0
+        ;;
+    esac
+    archive_version="${url#https://get.helm.sh/helm-v}"
+    archive_version="${archive_version%%-*}"
+    if ! helm_release_number "$archive_version"; then
+      echo "the [$platform] lock url [$url] names [$archive_version], which is not a release number"
+      return 0
+    fi
+    if [ "$archive_version" != "${reference#v}" ]; then
+      echo "the [$platform] lock url [$url] names helm v$archive_version, not the pinned v${reference#v}"
+      return 0
+    fi
+    published=""
+    rm -f "$work/helm-lock-archive.sha256"
+    if fetch_url "https://get.helm.sh/${url##*/}.sha256" "$work/helm-lock-archive.sha256" >/dev/null 2>&1; then
+      published="$(tr -d '[:space:]' < "$work/helm-lock-archive.sha256" 2>/dev/null || true)"
+    fi
+    if [ -z "$published" ]; then
+      echo "the published checksum for [${url##*/}] is unavailable"
+      return 0
+    fi
+    if [ "$published" != "${checksum#sha256:}" ]; then
+      echo "the [$platform] lock checksum [${checksum#sha256:}] does not match the published [${published}] for [${url##*/}]"
+      return 0
+    fi
+  done <<EOF
+$entries
+EOF
+}
+
 case_n=$((case_n + 1))
 helm_reference="$(sed -n 's/^helm = "\(.*\)"$/\1/p' "$helm_config" 2>/dev/null)" || helm_reference=
-helm_lock_block="$(sed -n '/^\[tools\.helm\."platforms\.linux-x64"\]$/,/^$/p' "$helm_lock" 2>/dev/null)" || helm_lock_block=
-helm_lock_sha="$(printf '%s\n' "$helm_lock_block" | sed -n 's/^checksum = "sha256:\(.*\)"$/\1/p')" || helm_lock_sha=
-helm_lock_url="$(printf '%s\n' "$helm_lock_block" | sed -n 's|^url = ".*/helm-v\(.*\)-linux-amd64\.tar\.gz"$|\1|p')" || helm_lock_url=
-helm_published=""
-if [ -n "$helm_reference" ] && fetch_url "https://get.helm.sh/helm-v${helm_reference}-linux-amd64.tar.gz.sha256" "$work/helm-release.sha256" >/dev/null 2>&1; then
-  helm_published="$(tr -d '[:space:]' < "$work/helm-release.sha256" 2>/dev/null || true)"
-fi
-if [ "$helm_lock_url" = "$helm_reference" ] && [ -n "$helm_published" ] && [ "$helm_published" = "$helm_lock_sha" ]; then
-  report PASS "helm pin: the mise lock names the published v$helm_reference release archive"
+helm_lock_reason="$(helm_lock_archive_divergence "$helm_config" "$helm_lock")" || true
+if [ -z "$helm_lock_reason" ]; then
+  report PASS "helm pin: every mise lock helm platform names the published v${helm_reference#v} release archive"
 else
-  report FAIL "helm pin: the mise lock names the published v$helm_reference release archive" \
-    "lock url version=[$helm_lock_url] published=[$helm_published] mise.lock=[$helm_lock_sha]"
+  report FAIL "helm pin: every mise lock helm platform names the published v${helm_reference#v} release archive" \
+    "$helm_lock_reason"
 fi
 
 # The mutations below move one pin at a time in a copy of the file that
@@ -1082,6 +1157,29 @@ else
     "$work/mise-lock-helm-moved" "$workflow" "$release_workflow"
 fi
 
+# A coordinated bump can move the top-level pin and the linux-x64 entry
+# while leaving another platform's URL and checksum on the older release;
+# locked bootstrap on that platform then installs the older archive while
+# the gate stays green. The per-platform check must reject it.
+case_n=$((case_n + 1))
+awk '
+  /^\[tools\.helm\."platforms\.macos-arm64"\]$/ { inblock = 1; print; next }
+  /^\[/ { inblock = 0 }
+  inblock && /^url = "/ { print "url = \"https://get.helm.sh/helm-v4.2.0-darwin-arm64.tar.gz\""; next }
+  inblock && /^checksum = "/ { print "checksum = \"sha256:f13f959015447b6bc309f9fd506509926543988a39035c088b52522ec95e2acb\""; next }
+  { print }
+' "$helm_lock" > "$work/mise-lock-helm-stale-platform"
+if cmp -s "$helm_lock" "$work/mise-lock-helm-stale-platform"; then
+  report FAIL "helm pin fail-closed: a lock platform left on an older release" "the mutation did not change the platform entry"
+else
+  helm_lock_reason="$(helm_lock_archive_divergence "$helm_config" "$work/mise-lock-helm-stale-platform")" || true
+  if [ -z "$helm_lock_reason" ]; then
+    report FAIL "helm pin fail-closed: a lock platform left on an older release" "the stale platform passed the archive check"
+  else
+    report PASS "helm pin fail-closed: a lock platform left on an older release" "$helm_lock_reason"
+  fi
+fi
+
 ci_pin="$(helm_setup_versions "$workflow" | sed -n '1p')"
 ci_pin_re="$(printf '%s' "$ci_pin" | sed 's/\./\\./g')"
 case_n=$((case_n + 1))
@@ -1117,9 +1215,15 @@ fi
 
 # An unpinned setup-helm step directly before a pinned one must still be
 # reported; the parser used to reset without emitting the previous step.
+# The insertion uses awk: GNU sed's same-line i\text is invalid on macOS BSD sed.
 case_n=$((case_n + 1))
-sed '/uses:[[:space:]]*azure\/setup-helm@/i\      - uses: azure/setup-helm@v5.1.0' \
-  "$workflow" > "$work/ci-helm-adjacent.yaml"
+awk '
+  !inserted && /["\047]?uses["\047]?[[:space:]]*:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    print "      - uses: azure/setup-helm@v5.1.0"
+    inserted = 1
+  }
+  { print }
+' "$workflow" > "$work/ci-helm-adjacent.yaml"
 if cmp -s "$workflow" "$work/ci-helm-adjacent.yaml"; then
   report FAIL "helm pin fail-closed: an adjacent unpinned setup-helm step" "the mutation did not add an adjacent setup-helm step"
 else
@@ -1160,6 +1264,40 @@ if cmp -s "$workflow" "$work/ci-helm-quoted-unpinned.yaml"; then
 else
   helm_reject_case "a quoted setup-helm step carries no version input" "$dockerfile" "$helm_config" "$helm_lock" \
     "$work/ci-helm-quoted-unpinned.yaml" "$release_workflow"
+fi
+
+# A quoted YAML key is the same step as an unquoted one: GitHub Actions
+# runs it either way, so the parser must see it too.
+case_n=$((case_n + 1))
+awk '
+  !inserted && /uses:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    print "      - \"uses\": azure/setup-helm@v5.1.0"
+    print "        \"with\":"
+    print "          \"version\": v4.2.0"
+    inserted = 1
+  }
+  { print }
+' "$workflow" > "$work/ci-helm-quoted-key-drift.yaml"
+if cmp -s "$workflow" "$work/ci-helm-quoted-key-drift.yaml"; then
+  report FAIL "helm pin fail-closed: a quoted-key setup-helm step pins a different version" "the mutation did not add the quoted-key step"
+else
+  helm_reject_case "a quoted-key setup-helm step pins a different version" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-quoted-key-drift.yaml" "$release_workflow"
+fi
+
+case_n=$((case_n + 1))
+awk '
+  !inserted && /uses:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    print "      - \"uses\": azure/setup-helm@v5.1.0"
+    inserted = 1
+  }
+  { print }
+' "$workflow" > "$work/ci-helm-quoted-key-unpinned.yaml"
+if cmp -s "$workflow" "$work/ci-helm-quoted-key-unpinned.yaml"; then
+  report FAIL "helm pin fail-closed: a quoted-key setup-helm step carries no version input" "the mutation did not add the quoted-key step"
+else
+  helm_reject_case "a quoted-key setup-helm step carries no version input" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-quoted-key-unpinned.yaml" "$release_workflow"
 fi
 
 release_pin="$(helm_setup_versions "$release_workflow" | sed -n '1p')"
