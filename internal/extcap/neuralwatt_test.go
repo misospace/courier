@@ -501,6 +501,157 @@ func TestNeuralwattSnapshotRespectsStricterMaxAge(t *testing.T) {
 	}
 }
 
+// TestNeuralwattObservationCarriesSnapshotExpiry pins that the observation
+// carries the snapshot's effective expiry — the snapshot instant plus the age
+// bound — so the registry can age the posture out at the provider freshness
+// bound instead of only at its own staleness TTL (#984).
+func TestNeuralwattObservationCarriesSnapshotExpiry(t *testing.T) {
+	cases := []struct {
+		name       string
+		snapshotAt time.Time
+		maxAge     int
+		allowance  string
+		want       time.Duration
+		wantPct    float64
+	}{
+		{
+			name:       "a fresh snapshot expires one policy bound ahead",
+			snapshotAt: neuralwattNow,
+			want:       neuralwattMaxSnapshotAge,
+			wantPct:    50,
+		},
+		{
+			name:       "an aged snapshot expires one bound ahead of the snapshot",
+			snapshotAt: neuralwattNow.Add(-59 * time.Second),
+			want:       neuralwattMaxSnapshotAge,
+			wantPct:    50,
+		},
+		{
+			name:       "a stricter maxAgeSeconds lowers the bound",
+			snapshotAt: neuralwattNow,
+			maxAge:     30,
+			want:       30 * time.Second,
+			wantPct:    50,
+		},
+		{
+			name:       "the binding allowance return carries the same expiry",
+			snapshotAt: neuralwattNow,
+			allowance:  `{"limit_usd":100,"remaining_usd":10,"period":"daily"}`,
+			want:       neuralwattMaxSnapshotAge,
+			wantPct:    10,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false}`
+			if tc.allowance != "" {
+				body += fmt.Sprintf(`,"key":{"allowance":%s}`, tc.allowance)
+			}
+			body += `}`
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, body, tc.snapshotAt.Format(time.RFC3339))
+			}))
+			defer srv.Close()
+			cfg := neuralwattConfig(srv.URL)
+			cfg.MaxAgeSeconds = tc.maxAge
+			p := newNeuralwattTestProvider(t, cfg, srv.Client(), staticToken("tok"))
+			obs, err := p.Observe(context.Background())
+			if err != nil {
+				t.Fatalf("Observe: %v", err)
+			}
+			if obs.RemainingPercent != tc.wantPct {
+				t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, tc.wantPct)
+			}
+			if want := tc.snapshotAt.Add(tc.want); !obs.FreshUntil.Equal(want) {
+				t.Fatalf("FreshUntil = %v, want %v", obs.FreshUntil, want)
+			}
+		})
+	}
+
+	// The zero-reading paths stamp the expiry too: a blocked key reports no
+	// remaining allowance, but its reading ages out on the same bound.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"remaining_usd":80,"period":"monthly","blocked":true}}}`,
+			neuralwattNow.Format(time.RFC3339))
+	}))
+	defer srv.Close()
+	p := newNeuralwattTestProvider(t, neuralwattConfig(srv.URL), srv.Client(), staticToken("tok"))
+	obs, err := p.Observe(context.Background())
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	if obs.RemainingPercent != 0 {
+		t.Fatalf("blocked key: RemainingPercent = %v, want 0", obs.RemainingPercent)
+	}
+	if want := neuralwattNow.Add(neuralwattMaxSnapshotAge); !obs.FreshUntil.Equal(want) {
+		t.Fatalf("blocked key: FreshUntil = %v, want %v", obs.FreshUntil, want)
+	}
+}
+
+// TestNeuralwattRegistryAgesOutAcceptedSnapshot drives the real adapter
+// through the registry: a snapshot accepted with little freshness left stops
+// authorizing work once the snapshot crosses the age bound, well inside the
+// registry's staleness TTL, and a fresh fetch restores the identity (#984).
+func TestNeuralwattRegistryAgesOutAcceptedSnapshot(t *testing.T) {
+	var mu sync.Mutex
+	snapshotAge := 40 * time.Second
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":16,"in_overage":false}}`,
+			time.Now().UTC().Add(-snapshotAge).Format(time.RFC3339))
+	}))
+	defer srv.Close()
+
+	// The adapter stamps the expiry against the wall clock, so the registry
+	// clock starts at the wall clock and only moves forward.
+	clock := &fakeClock{t: time.Now().UTC()}
+	r, err := New([]CheckConfig{neuralwattConfig(srv.URL)}, Options{
+		Now:         clock.Now,
+		HTTPClient:  srv.Client(),
+		LookupToken: staticToken("tok"),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	fetch := func() {
+		t.Helper()
+		if err := r.Fetch(context.Background()); err != nil {
+			t.Fatalf("Fetch: %v", err)
+		}
+	}
+	posture := func() Posture {
+		t.Helper()
+		p, ok := r.Posture("pool")
+		if !ok {
+			t.Fatal("Posture(pool) ok = false, want true")
+		}
+		return p
+	}
+
+	fetch()
+	if p := posture(); p.State != StateAvailable || p.Reason != ReasonWithinThreshold {
+		t.Fatalf("accepted near-bound snapshot: posture = %+v, want available/%s", p, ReasonWithinThreshold)
+	}
+
+	// The snapshot expires twenty seconds after its own instant — well
+	// inside the registry's TTL — so the posture fails closed as stale
+	// without a fetch renewing it.
+	clock.Advance(25 * time.Second)
+	if p := posture(); p.State != StateUnknown || p.Reason != ReasonStale {
+		t.Fatalf("past snapshot expiry: posture = %s/%s, want unknown/%s", p.State, p.Reason, ReasonStale)
+	}
+
+	// A fresh fetch restores the identity on its own expiry.
+	mu.Lock()
+	snapshotAge = 0
+	mu.Unlock()
+	fetch()
+	if p := posture(); p.State != StateAvailable {
+		t.Fatalf("after fresh fetch: posture = %+v, want available", p)
+	}
+}
+
 func TestNeuralwattOversizedBody(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"filler":"%s","subscription":{"kwh_included":20,"kwh_remaining":10}}`, strings.Repeat("a", maxNeuralwattResponseBytes))

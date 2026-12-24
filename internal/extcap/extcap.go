@@ -59,8 +59,10 @@ const (
 	// out-of-range remaining percentage.
 	ReasonInvalid = "invalid-observation"
 	// ReasonStale: the latest reading is too old to trust — either the
-	// latest successful observation aged past the check's staleness TTL, or
-	// the latest fetch reported a well-formed but too-old backend reading.
+	// latest successful observation aged past the check's staleness TTL or
+	// past the freshness bound its provider states on the reading's own data
+	// time, or the latest fetch reported a well-formed but too-old backend
+	// reading.
 	ReasonStale = "stale"
 )
 
@@ -267,6 +269,13 @@ type Observation struct {
 	// It is one of the ResetCycle* values: a closed vocabulary, so nothing
 	// provider-authored reaches a posture.
 	ResetCycle string
+	// FreshUntil is the instant past which the reading must not authorize
+	// work, when the provider stamps its data with a generation time and
+	// bounds that data's age. The zero time means the provider states no
+	// data-time bound and the registry ages the reading on its staleness
+	// TTL alone. The registry fails the posture closed as stale at the
+	// earlier of this instant and its own TTL.
+	FreshUntil time.Time
 }
 
 // Provider fetches one validated remaining-percentage reading for a check
@@ -274,7 +283,8 @@ type Observation struct {
 // closed-vocabulary class, and error text never reaches logs, Postures, or
 // status surfaces — adapters must keep URLs and credentials out of it. The
 // observation also carries the reset semantics of the limit that bound the
-// reading.
+// reading, and the reading's effective expiry when the provider bounds the
+// age of its own data.
 type Provider interface {
 	Observe(ctx context.Context) (Observation, error)
 }

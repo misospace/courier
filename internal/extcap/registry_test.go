@@ -37,6 +37,7 @@ type fakeProvider struct {
 	remaining  float64
 	resetAt    time.Time
 	resetCycle string
+	freshUntil time.Time
 	err        error
 	calls      int
 	onCall     func()
@@ -49,6 +50,7 @@ func (p *fakeProvider) Observe(ctx context.Context) (Observation, error) {
 		RemainingPercent: p.remaining,
 		ResetAt:          p.resetAt,
 		ResetCycle:       p.resetCycle,
+		FreshUntil:       p.freshUntil,
 	}, p.err, p.onCall
 	p.mu.Unlock()
 	if onCall != nil {
@@ -68,6 +70,14 @@ func (p *fakeProvider) setReset(resetAt time.Time, resetCycle string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.resetAt, p.resetCycle = resetAt, resetCycle
+}
+
+// setFreshUntil arms the provider-stated data-time expiry the next
+// observation carries.
+func (p *fakeProvider) setFreshUntil(freshUntil time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.freshUntil = freshUntil
 }
 
 func (p *fakeProvider) count() int {
@@ -325,6 +335,69 @@ func TestConfiguredMaxAgeOverridesDefault(t *testing.T) {
 	clock.Advance(time.Second)
 	if p, _ := r.Posture("pool"); p.State != StateUnknown || p.Reason != ReasonStale {
 		t.Fatalf("past maxAge: posture = %s/%s, want unknown/%s", p.State, p.Reason, ReasonStale)
+	}
+}
+
+// TestFreshUntilAgesPostureOutBeforeTTL pins that an observation carrying the
+// provider-stated data-time expiry ages the posture out at that expiry even
+// while the registry's own staleness TTL has not elapsed, that the decision
+// fold keeps its fetch-recency continuity across the expiry gap, and that a
+// fetch without one returns the identity to TTL-only aging (#984).
+func TestFreshUntilAgesPostureOutBeforeTTL(t *testing.T) {
+	ctx := context.Background()
+	r, clock, providers := newTestRegistry(t, "pool")
+	provider := providers["pool"]
+	posture := func() Posture {
+		t.Helper()
+		p, ok := r.Posture("pool")
+		if !ok {
+			t.Fatal("Posture(pool) ok = false, want true")
+		}
+		return p
+	}
+
+	provider.set(80, nil)
+	provider.setFreshUntil(clock.Now().Add(30 * time.Second))
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if p := posture(); p.State != StateAvailable {
+		t.Fatalf("with expiry ahead: posture = %+v, want available", p)
+	}
+
+	// Past the provider-stated expiry while the 2x-interval TTL still holds.
+	clock.Advance(31 * time.Second)
+	if p := posture(); p.State != StateUnknown || p.Reason != ReasonStale {
+		t.Fatalf("past provider expiry: posture = %s/%s, want unknown/%s", p.State, p.Reason, ReasonStale)
+	}
+
+	// An in-band reading after the expiry gap keeps the available decision,
+	// and the new observation re-arms its own expiry.
+	provider.set(55, nil)
+	provider.setFreshUntil(clock.Now().Add(30 * time.Second))
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if p := posture(); p.State != StateAvailable {
+		t.Fatalf("in-band after expiry gap: posture = %+v, want available", p)
+	}
+	clock.Advance(31 * time.Second)
+	if p := posture(); p.State != StateUnknown || p.Reason != ReasonStale {
+		t.Fatalf("second expiry: posture = %s/%s, want unknown/%s", p.State, p.Reason, ReasonStale)
+	}
+
+	// A fetch without a provider-stated expiry ages out on the TTL alone.
+	provider.set(80, nil)
+	provider.setFreshUntil(time.Time{})
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if p := posture(); p.State != StateAvailable {
+		t.Fatalf("after unbounded fetch: posture = %+v, want available", p)
+	}
+	clock.Advance(StalenessTTLMultiplier*DefaultPollInterval + time.Second)
+	if p := posture(); p.State != StateUnknown || p.Reason != ReasonStale {
+		t.Fatalf("past TTL: posture = %s/%s, want unknown/%s", p.State, p.Reason, ReasonStale)
 	}
 }
 

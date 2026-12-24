@@ -39,6 +39,7 @@ type runtimeCheck struct {
 	blockedSince time.Time
 	remaining    float64
 	observedAt   time.Time
+	freshUntil   time.Time
 	resetAt      time.Time
 	resetCycle   string
 	// lastFailure is the closed-vocabulary reason of the latest fetch
@@ -191,6 +192,7 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 		rc.available = decision
 		rc.remaining = observation.RemainingPercent
 		rc.observedAt = now
+		rc.freshUntil = observation.FreshUntil
 		rc.resetAt = observation.ResetAt
 		rc.resetCycle = observation.ResetCycle
 		rc.lastFailure = ""
@@ -218,7 +220,7 @@ func (r *Registry) postureLocked(rc *runtimeCheck, now time.Time) Posture {
 		p.Reason = rc.lastFailure
 	case rc.observedAt.IsZero():
 		p.Reason = ReasonNeverObserved
-	case now.Sub(rc.observedAt) > stalenessTTL(rc.cfg):
+	case now.Sub(rc.observedAt) > stalenessTTL(rc.cfg) || (!rc.freshUntil.IsZero() && now.After(rc.freshUntil)):
 		p.Reason = ReasonStale
 	case rc.available:
 		p.State = StateAvailable

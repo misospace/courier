@@ -110,6 +110,9 @@ type neuralwattAllowance struct {
 // The document's own snapshot time bounds the reading's age: a successful
 // response can carry an allowance that has since been spent, so a snapshot
 // older than the bound fails closed as stale before any reading is returned.
+// The returned observation carries the snapshot's effective expiry, so the
+// registry ages the posture out at the provider freshness bound instead of
+// only at its own staleness TTL.
 func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 	token, err := p.lookup(ctx, p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey)
 	if err != nil {
@@ -121,9 +124,12 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 		return Observation{}, err
 	}
 	now := p.now()
-	if err := neuralwattSnapshotFresh(document.SnapshotAt, now, p.snapshotMaxAge()); err != nil {
+	maxAge := p.snapshotMaxAge()
+	snapshotAt, err := neuralwattSnapshotFresh(document.SnapshotAt, now, maxAge)
+	if err != nil {
 		return Observation{}, err
 	}
+	freshUntil := snapshotAt.Add(maxAge)
 	if document.Subscription == nil {
 		return Observation{}, fmt.Errorf("%w: the account carries no subscription and no included capacity", ErrInvalid)
 	}
@@ -136,6 +142,7 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 		return Observation{}, err
 	}
 	subscription.ResetAt = resetAt
+	subscription.FreshUntil = freshUntil
 	// An in-overage subscription has no remaining included allowance even
 	// when the energy fields are missing: paid overage never gates as spare
 	// capacity, so the reading is zero, symmetric with a blocked key.
@@ -171,7 +178,7 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 		return Observation{}, err
 	}
 	if allowance.Blocked != nil && *allowance.Blocked {
-		return Observation{RemainingPercent: 0, ResetCycle: allowanceCycle}, nil
+		return Observation{RemainingPercent: 0, ResetCycle: allowanceCycle, FreshUntil: freshUntil}, nil
 	}
 	if allowance.LimitUSD == nil || allowance.RemainingUSD == nil {
 		return Observation{}, fmt.Errorf("%w: the key allowance is missing its USD fields", ErrInvalid)
@@ -191,7 +198,7 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 	// keeps the subscription's semantics. An exhausted allowance binds even on
 	// a tie, because its zero is the binding limit.
 	if keyPercent == 0 || keyPercent < percent {
-		return Observation{RemainingPercent: keyPercent, ResetCycle: allowanceCycle}, nil
+		return Observation{RemainingPercent: keyPercent, ResetCycle: allowanceCycle, FreshUntil: freshUntil}, nil
 	}
 	subscription.RemainingPercent = percent
 	return subscription, nil
@@ -210,26 +217,27 @@ func (p *neuralwattProvider) snapshotMaxAge() time.Duration {
 }
 
 // neuralwattSnapshotFresh validates the quota document's own generation time
-// against the local clock. A document that states no timestamp, or one that
-// is not an RFC 3339 instant, is malformed: an observation whose age cannot
-// be known cannot be trusted. A timestamp beyond the clock-skew tolerance is
-// equally implausible. A snapshot older than the bound is a stale
-// observation: it describes an allowance that may since have been spent.
-func neuralwattSnapshotFresh(snapshotAt *string, now time.Time, maxAge time.Duration) error {
+// against the local clock and returns the validated instant. A document that
+// states no timestamp, or one that is not an RFC 3339 instant, is malformed:
+// an observation whose age cannot be known cannot be trusted. A timestamp
+// beyond the clock-skew tolerance is equally implausible. A snapshot older
+// than the bound is a stale observation: it describes an allowance that may
+// since have been spent.
+func neuralwattSnapshotFresh(snapshotAt *string, now time.Time, maxAge time.Duration) (time.Time, error) {
 	if snapshotAt == nil {
-		return fmt.Errorf("%w: the quota document states no snapshot time", ErrInvalid)
+		return time.Time{}, fmt.Errorf("%w: the quota document states no snapshot time", ErrInvalid)
 	}
 	at, err := time.Parse(time.RFC3339, *snapshotAt)
 	if err != nil {
-		return fmt.Errorf("%w: the snapshot time is not an RFC 3339 timestamp", ErrInvalid)
+		return time.Time{}, fmt.Errorf("%w: the snapshot time is not an RFC 3339 timestamp", ErrInvalid)
 	}
 	if ahead := at.Sub(now); ahead > neuralwattFutureSkew {
-		return fmt.Errorf("%w: the snapshot is stamped %s ahead of this clock", ErrInvalid, ahead.Round(time.Second))
+		return time.Time{}, fmt.Errorf("%w: the snapshot is stamped %s ahead of this clock", ErrInvalid, ahead.Round(time.Second))
 	}
 	if age := now.Sub(at); age > maxAge {
-		return fmt.Errorf("%w: the snapshot was taken %s ago, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
+		return time.Time{}, fmt.Errorf("%w: the snapshot was taken %s ago, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
 	}
-	return nil
+	return at, nil
 }
 
 // neuralwattSubscriptionReset returns the included-energy allowance's reset
