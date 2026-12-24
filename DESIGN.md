@@ -1247,16 +1247,49 @@ every 30 days from the billing start date, and the document states only the
 annual period end, so the adapter reports the monthly cycle and no instant. The
 adapter never derives a reset boundary itself, and unused energy does not roll
 over into the next cycle. The per-key allowance states the period it refreshes
-on (`daily`, `weekly`, or `monthly`) and never a refresh instant, so the
-adapter reports the cycle only, and a missing or unknown period fails the
-observation closed as invalid. The reported reset semantics belong to the
-binding limit itself.
+on (`daily`, `weekly`, or `monthly`). The adapter reports that cycle only: it
+reads no reset instant for the allowance, and Courier never derives one. A
+missing or unknown period fails the observation closed as invalid. The
+reported reset semantics belong to the binding limit itself.
+
+The quota document contract comes from the Neuralwatt quota endpoint page
+(`https://docs.neuralwatt.com/api/quota.md`), the allowance refresh rules from
+the billing FAQ (`https://docs.neuralwatt.com/billing/faq.md`), and the
+per-key allowance rules from the allowances guide
+(`https://docs.neuralwatt.com/guides/allowances.md`).
+
+The quota document carries a top-level `snapshot_at`, the ISO 8601 UTC instant
+at which Neuralwatt generated the snapshot. The adapter decodes that field and
+validates it against Courier's clock before it returns any capacity.
+
+A snapshot older than one minute fails the reading closed as a stale
+observation. That one-minute bound is Courier's own policy, not a vendor
+guarantee. It covers the lag Neuralwatt documents, where the response can be
+up to 30 seconds old, plus transport and clock slack.
+
+A document that states no snapshot time, or a snapshot time that is not an
+RFC 3339 timestamp, is an invalid observation and fails closed. A snapshot
+stamped more than one minute ahead of Courier's clock is an invalid
+observation and fails closed. A snapshot up to one minute ahead is tolerated
+as clock skew.
+
+When the check sets `maxAgeSeconds` to a value stricter than one minute, that
+stricter bound applies to the document's age. The snapshot-age check is
+independent of the billing-period check and of `maxAgeSeconds`, which bounds
+Courier's own time since the last successful fetch. Each of them can fail the
+reading on its own.
 
 A document whose billing period already closed more than a minute ago fails
 closed as a stale observation, because it carries no current allowance. The
-one-minute tolerance covers the documented lag of the upstream snapshot, which
-can be up to 30 seconds old. A document whose billing period closed inside
-that tolerance is still a current reading.
+one-minute tolerance on that check is unchanged, so a document whose billing
+period closed less than a minute before the fetch is still a current reading.
+The tolerance forgives a period that closed just before the document was
+fetched, because the upstream lag is measured directly by `snapshot_at`.
+
+Because the document is at most one minute old and a closed period is
+tolerated for at most one minute, the two tolerances compose into a bounded
+exposure of about one minute. The document never carries an allowance of
+unbounded age.
 
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or

@@ -17,10 +17,19 @@ const (
 	neuralwattDefaultBaseURL   = "https://api.neuralwatt.com"
 	neuralwattQuotaPath        = "/v1/quota"
 	maxNeuralwattResponseBytes = 1 << 20
-	// neuralwattStaleTolerance forgives the quota document's own lag: it can
-	// be up to 30 seconds old, so a billing period that closed within the
-	// tolerance still describes the current allowance.
+	// neuralwattStaleTolerance forgives a billing period that closed just
+	// before the document was fetched: the reading was taken while the period
+	// was still open.
 	neuralwattStaleTolerance = time.Minute
+	// neuralwattMaxSnapshotAge bounds how old the quota document's own
+	// snapshot may be. Neuralwatt documents the response can be up to 30
+	// seconds old, so the bound allows that lag plus transport and clock
+	// slack. It is Courier's policy, not a vendor guarantee.
+	neuralwattMaxSnapshotAge = time.Minute
+	// neuralwattFutureSkew tolerates the clock difference between this
+	// process and the provider, so a snapshot stamped slightly ahead of the
+	// local clock is not malformed. A snapshot beyond it is implausible.
+	neuralwattFutureSkew = time.Minute
 	// neuralwattBillingMonthly is the billing interval whose renewal
 	// refreshes the included energy. An annual interval refreshes the energy
 	// monthly too, but states only the annual period end.
@@ -54,11 +63,13 @@ func newNeuralwattProvider(cfg CheckConfig, client *http.Client, lookup TokenFun
 	return &neuralwattProvider{cfg: cfg, client: client, lookup: lookup, now: time.Now}, nil
 }
 
-// neuralwattQuotaResponse decodes only the two sections that gate admission.
-// The plan name and the subscription status never change the reading.
-// balance.credits_remaining_usd is paid overage, and daily_free_energy is a
-// model-specific daily bonus. Neither ever gates, so neither is decoded.
+// neuralwattQuotaResponse decodes the document's own generation time and the
+// two sections that gate admission. The plan name and the subscription status
+// never change the reading. balance.credits_remaining_usd is paid overage,
+// and daily_free_energy is a model-specific daily bonus. Neither ever gates,
+// so neither is decoded.
 type neuralwattQuotaResponse struct {
+	SnapshotAt   *string                 `json:"snapshot_at"`
 	Subscription *neuralwattSubscription `json:"subscription"`
 	Key          *neuralwattKey          `json:"key"`
 }
@@ -95,6 +106,10 @@ type neuralwattAllowance struct {
 // overage or a blocked key reports no remaining allowance. An account with no
 // subscription has no included capacity, so its credits — paid overage that
 // never gates — cannot stand in for one.
+//
+// The document's own snapshot time bounds the reading's age: a successful
+// response can carry an allowance that has since been spent, so a snapshot
+// older than the bound fails closed as stale before any reading is returned.
 func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 	token, err := p.lookup(ctx, p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey)
 	if err != nil {
@@ -105,6 +120,10 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 	if err := fetchQuotaDocument(ctx, p.client, endpoint, "neuralwatt", "Bearer "+token, maxNeuralwattResponseBytes, &document); err != nil {
 		return Observation{}, err
 	}
+	now := p.now()
+	if err := neuralwattSnapshotFresh(document.SnapshotAt, now, p.snapshotMaxAge()); err != nil {
+		return Observation{}, err
+	}
 	if document.Subscription == nil {
 		return Observation{}, fmt.Errorf("%w: the account carries no subscription and no included capacity", ErrInvalid)
 	}
@@ -112,7 +131,7 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 	// The included energy is a monthly allowance on every plan, so its cycle
 	// is always monthly.
 	subscription := Observation{ResetCycle: ResetCycleMonthly}
-	resetAt, err := neuralwattSubscriptionReset(sub, p.now())
+	resetAt, err := neuralwattSubscriptionReset(sub, now)
 	if err != nil {
 		return Observation{}, err
 	}
@@ -176,6 +195,41 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 	}
 	subscription.RemainingPercent = percent
 	return subscription, nil
+}
+
+// snapshotMaxAge returns the bound on the quota document's own age:
+// Courier's policy bound, lowered to the check's maxAgeSeconds when the check
+// sets a stricter freshness policy.
+func (p *neuralwattProvider) snapshotMaxAge() time.Duration {
+	if p.cfg.MaxAgeSeconds > 0 {
+		if d := time.Duration(p.cfg.MaxAgeSeconds) * time.Second; d < neuralwattMaxSnapshotAge {
+			return d
+		}
+	}
+	return neuralwattMaxSnapshotAge
+}
+
+// neuralwattSnapshotFresh validates the quota document's own generation time
+// against the local clock. A document that states no timestamp, or one that
+// is not an RFC 3339 instant, is malformed: an observation whose age cannot
+// be known cannot be trusted. A timestamp beyond the clock-skew tolerance is
+// equally implausible. A snapshot older than the bound is a stale
+// observation: it describes an allowance that may since have been spent.
+func neuralwattSnapshotFresh(snapshotAt *string, now time.Time, maxAge time.Duration) error {
+	if snapshotAt == nil {
+		return fmt.Errorf("%w: the quota document states no snapshot time", ErrInvalid)
+	}
+	at, err := time.Parse(time.RFC3339, *snapshotAt)
+	if err != nil {
+		return fmt.Errorf("%w: the snapshot time is not an RFC 3339 timestamp", ErrInvalid)
+	}
+	if ahead := at.Sub(now); ahead > neuralwattFutureSkew {
+		return fmt.Errorf("%w: the snapshot is stamped %s ahead of this clock", ErrInvalid, ahead.Round(time.Second))
+	}
+	if age := now.Sub(at); age > maxAge {
+		return fmt.Errorf("%w: the snapshot was taken %s ago, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
+	}
+	return nil
 }
 
 // neuralwattSubscriptionReset returns the included-energy allowance's reset

@@ -1006,14 +1006,46 @@ externalCapacity:
       resumeAtPercent: 40
 ```
 
-The upstream snapshot can lag — the docs say its sections can be up to 30
-seconds old — so a reading trails live consumption by that much. Courier's own
-`maxAgeSeconds` bounds the freshness of its fetches independently.
+The quota document contract comes from the Neuralwatt quota endpoint page
+(`https://docs.neuralwatt.com/api/quota.md`), the allowance refresh rules
+from the billing FAQ (`https://docs.neuralwatt.com/billing/faq.md`), and the
+per-key allowance rules from the allowances guide
+(`https://docs.neuralwatt.com/guides/allowances.md`).
+
+The quota document carries a top-level `snapshot_at`, the ISO 8601 UTC
+instant at which Neuralwatt generated the snapshot. Courier decodes that
+field and validates it against Courier's clock before it returns any
+capacity.
+
+A snapshot older than one minute fails the reading closed as a stale
+observation. That one-minute bound is Courier's own policy, not a vendor
+guarantee. It covers the lag the docs describe, where the response can be up
+to 30 seconds old, plus transport and clock slack. A reading can trail live
+consumption by that much.
+
+A document that states no snapshot time, or a snapshot time that is not an
+RFC 3339 timestamp, is an invalid observation and fails closed. A snapshot
+stamped more than one minute ahead of Courier's clock is an invalid
+observation and fails closed. A snapshot up to one minute ahead is tolerated
+as clock skew.
+
+When a check sets `maxAgeSeconds` to a value stricter than one minute, that
+stricter bound applies to the document's age. The snapshot-age check is
+independent of the billing-period check and of `maxAgeSeconds`, which bounds
+Courier's own time since the last successful fetch. Each of them can fail
+the reading on its own.
 
 A quota document whose billing period already closed more than a minute ago
 fails closed as a stale observation, because it carries no current allowance.
-The one-minute tolerance covers that documented lag, and a document whose
-billing period closed inside the tolerance is still a current reading.
+The one-minute tolerance on that check is unchanged, so a document whose
+billing period closed less than a minute before the fetch is still a current
+reading. The tolerance forgives a period that closed just before the document
+was fetched, because the upstream lag is measured directly by `snapshot_at`.
+
+Because the document is at most one minute old and a closed period is
+tolerated for at most one minute, the two tolerances compose into a bounded
+exposure of about one minute. The document never carries an allowance of
+unbounded age.
 
 Neuralwatt sells four plans, Basic, Standard, Pro, and Max, each monthly or
 annually. Every plan carries the same allowance shape, so Courier reads the
@@ -1029,11 +1061,11 @@ billing period end, so Courier reports the monthly cycle together with the
 reset instant. On an annual plan the allowance still refreshes monthly, every
 30 days from the billing start date, and the document reports only the annual
 period end, so Courier reports the monthly cycle and no reset instant. The
-per-key spending allowance states only the period it refreshes on, `daily`,
-`weekly`, or `monthly`, so Courier reports that cycle and no reset instant.
-Courier never derives a reset boundary of its own, and unused energy does not
-roll over into the next cycle. The reset semantics Courier reports belong to
-whichever limit bound the reading.
+per-key spending allowance states the period it refreshes on, `daily`,
+`weekly`, or `monthly`. Courier reports that cycle and reads no reset instant
+for it. Courier never derives a reset boundary of its own, and unused energy
+does not roll over into the next cycle. The reset semantics Courier reports
+belong to whichever limit bound the reading.
 
 This admission is best-effort, not an atomic reservation shared with other
 clients: it does not coordinate with other agents, Dispatch, the router, or the
