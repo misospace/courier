@@ -704,24 +704,58 @@ func TestRebaseOutcomeReportPreservesReceipt(t *testing.T) {
 func TestPublicationReportRequiresGrant(t *testing.T) {
 	const head = "1111111111111111111111111111111111111111"
 	for _, granted := range []bool{false, true} {
-		var body map[string]any
+		var reports []string
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				if !strings.Contains(r.URL.Query().Get("capabilities"), "pr-fix-publication:1") {
+					t.Error("poll did not declare publication reporting")
+				}
+				task := map[string]any{
+					"type": "followup-pr", "shouldRun": true,
+					"pullRequest": map[string]any{"repoFullName": "acme/widgets", "number": 42},
+					"prFixItem":   map[string]any{"id": "fix-1", "generation": 3, "handoutToken": "hand-9"},
+					"ownership":   map[string]any{"contract": 1, "owningLane": "NORMAL", "originalClaimant": "local", "provenance": "agent-label"},
+				}
+				if granted {
+					task["intake"] = map[string]any{"version": 1, "scopeEnforced": true, "capabilities": []map[string]any{
+						{"name": "pr-fix-publication", "requested": 1, "granted": true},
+					}}
+				}
+				_ = json.NewEncoder(w).Encode(task)
+				return
+			}
+			var body json.RawMessage
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Error(err)
 			}
-			w.Header().Set("Content-Type", "application/json")
+			reports = append(reports, string(body))
 			_, _ = w.Write([]byte(`{"success":true}`))
 		}))
-		client := newTestClient(t, server.URL, false)
-		id := EncodeWorkID(Task{
-			Type: "followup-pr", publicationGranted: granted,
-			PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
-			PRFixItem:   &PRFixItem{ID: "fix-1", Generation: 3, HandoutToken: "hand-9"},
-		})
-		err := client.Report(context.Background(), id, source.Lifecycle{Result: source.ResultReady, PR: "42", PublishedHead: head})
+		defer server.Close()
+		ctx := context.Background()
+		items, err := newTestClient(t, server.URL, false).Discover(ctx)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("discover: items %v, error %v", items, err)
+		}
+		lifecycle := source.Lifecycle{Result: source.ResultReady, PR: "42", PublishedHead: head, IdempotencyKey: "run:ready"}
+		for range 2 {
+			client := newTestClient(t, server.URL, false).WithReportIdempotency(true)
+			if err := client.Report(ctx, items[0].ID, lifecycle); err != nil {
+				t.Fatal(err)
+			}
+		}
 		server.Close()
-		if err != nil {
+		if len(reports) != 2 || reports[0] != reports[1] {
+			t.Fatalf("grant %v: replay changed the report: %v", granted, reports)
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(reports[0]), &body); err != nil {
 			t.Fatal(err)
+		}
+		receipt, _ := body["prFixItem"].(map[string]any)
+		if body["outcome"] != "pr_updated" || body["idempotencyKey"] != "run:ready" || receipt["id"] != "fix-1" || receipt["generation"] != float64(3) || receipt["handoutToken"] != "hand-9" {
+			t.Fatalf("grant %v: unexpected receipt or outcome: %v", granted, body)
 		}
 		publication, present := body["prFixPublication"].(map[string]any)
 		if present != granted || (present && (publication["headSha"] != head || publication["version"] != float64(1))) {
