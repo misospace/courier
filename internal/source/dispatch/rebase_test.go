@@ -82,7 +82,7 @@ func serveRebaseOffer(t *testing.T, intake map[string]any) http.HandlerFunc {
 			return
 		}
 		q := r.URL.Query()
-		if q.Get("work_scope") != "rebase-only" || q.Get("work_scope_version") != "1" || q.Get("capabilities") != "rebase-executor:1,pr-ownership-evidence:1,escalation-outcome:1,rebase-model-executor:1" {
+		if q.Get("work_scope") != "rebase-only" || q.Get("work_scope_version") != "1" || q.Get("capabilities") != "rebase-executor:1,pr-ownership-evidence:1,escalation-outcome:1,pr-fix-publication:1,rebase-model-executor:1" {
 			t.Fatalf("rebase-only intake declaration missing or wrong: %s", r.URL.RawQuery)
 		}
 		body := map[string]any{
@@ -505,7 +505,7 @@ func TestRebaseDiscoveryNegotiationFailureWithoutReceiptReleasesNothing(t *testi
 // fails the gate closed instead of being mishandled.
 func TestOrdinaryDiscoveryDeclaresOwnershipEvidenceCapability(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("capabilities") != "pr-ownership-evidence:1,escalation-outcome:1" {
+		if r.URL.Query().Get("capabilities") != "pr-ownership-evidence:1,escalation-outcome:1,pr-fix-publication:1" {
 			t.Fatalf("ordinary connector sent the wrong intake declaration: %s", r.URL.RawQuery)
 		}
 		if r.URL.Query().Has("work_scope") || r.URL.Query().Has("work_scope_version") {
@@ -701,6 +701,69 @@ func TestRebaseOutcomeReportPreservesReceipt(t *testing.T) {
 	}
 }
 
+func TestPublicationReportRequiresGrant(t *testing.T) {
+	const head = "1111111111111111111111111111111111111111"
+	for _, granted := range []bool{false, true} {
+		var reports []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				if !strings.Contains(r.URL.Query().Get("capabilities"), "pr-fix-publication:1") {
+					t.Error("poll did not declare publication reporting")
+				}
+				task := map[string]any{
+					"type": "followup-pr", "shouldRun": true,
+					"pullRequest": map[string]any{"repoFullName": "acme/widgets", "number": 42},
+					"prFixItem":   map[string]any{"id": "fix-1", "generation": 3, "handoutToken": "hand-9"},
+					"ownership":   map[string]any{"contract": 1, "owningLane": "NORMAL", "originalClaimant": "local", "provenance": "agent-label"},
+				}
+				if granted {
+					task["intake"] = map[string]any{"version": 1, "scopeEnforced": true, "capabilities": []map[string]any{
+						{"name": "pr-fix-publication", "requested": 1, "granted": true},
+					}}
+				}
+				_ = json.NewEncoder(w).Encode(task)
+				return
+			}
+			var body json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			reports = append(reports, string(body))
+			_, _ = w.Write([]byte(`{"success":true}`))
+		}))
+		defer server.Close()
+		ctx := context.Background()
+		items, err := newTestClient(t, server.URL, false).Discover(ctx)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("discover: items %v, error %v", items, err)
+		}
+		lifecycle := source.Lifecycle{Result: source.ResultReady, PR: "42", PublishedHead: head, IdempotencyKey: "run:ready"}
+		for range 2 {
+			client := newTestClient(t, server.URL, false).WithReportIdempotency(true)
+			if err := client.Report(ctx, items[0].ID, lifecycle); err != nil {
+				t.Fatal(err)
+			}
+		}
+		server.Close()
+		if len(reports) != 2 || reports[0] != reports[1] {
+			t.Fatalf("grant %v: replay changed the report: %v", granted, reports)
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(reports[0]), &body); err != nil {
+			t.Fatal(err)
+		}
+		receipt, _ := body["prFixItem"].(map[string]any)
+		if body["outcome"] != "pr_updated" || body["idempotencyKey"] != "run:ready" || receipt["id"] != "fix-1" || receipt["generation"] != float64(3) || receipt["handoutToken"] != "hand-9" {
+			t.Fatalf("grant %v: unexpected receipt or outcome: %v", granted, body)
+		}
+		publication, present := body["prFixPublication"].(map[string]any)
+		if present != granted || (present && (publication["headSha"] != head || publication["version"] != float64(1))) {
+			t.Fatalf("grant %v: unexpected publication %v", granted, publication)
+		}
+	}
+}
+
 // rebaseCapableIntakeAckBody is the intake acknowledgment Dispatch returns
 // for an unscoped rebase-capable poll (#886): contract version 1, no scope —
 // the poll declared none — and rebase-executor granted at the requested
@@ -747,7 +810,7 @@ func serveCapableOffer(t *testing.T, intake map[string]any, offer map[string]any
 		if q.Has("work_scope") || q.Has("work_scope_version") {
 			t.Fatalf("rebase-capable poll must not declare a work scope: %s", r.URL.RawQuery)
 		}
-		if q.Get("capabilities") != "rebase-executor:1,pr-ownership-evidence:1,escalation-outcome:1,rebase-model-executor:1" {
+		if q.Get("capabilities") != "rebase-executor:1,pr-ownership-evidence:1,escalation-outcome:1,pr-fix-publication:1,rebase-model-executor:1" {
 			t.Fatalf("rebase-executor capability declaration missing or wrong: %s", r.URL.RawQuery)
 		}
 		if intake != nil {

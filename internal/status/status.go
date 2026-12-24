@@ -307,10 +307,11 @@ func statusFields(mergePatch []byte) (map[string]json.RawMessage, error) {
 // only on the transition from empty to set, so a nil or empty value is
 // omitted and a patch can never clear a recorded timestamp.
 type OperatorPatch struct {
-	Phase    courierv1alpha1.Phase `json:"phase,omitempty"`
-	Branch   *string               `json:"branch,omitempty"`
-	HeadRepo *string               `json:"headRepo,omitempty"`
-	HeadSHA  *string               `json:"headSHA,omitempty"`
+	Phase                   courierv1alpha1.Phase `json:"phase,omitempty"`
+	Branch                  *string               `json:"branch,omitempty"`
+	HeadRepo                *string               `json:"headRepo,omitempty"`
+	HeadSHA                 *string               `json:"headSHA,omitempty"`
+	VerifiedPublicationHead *string               `json:"verifiedPublicationHead,omitempty"`
 	// NoChangeSettleHeadSHA is the PR head the already-addressed no-change
 	// settlement's evidence reading observed, recorded at settlement so a
 	// delayed report retry re-reads the forge against the certified head.

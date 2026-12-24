@@ -288,7 +288,7 @@ func TestDiscoverDeclaresEscalationOutcomeCapabilityAndThreadsTheGrant(t *testin
 					t.Fatalf("unexpected path %q", r.URL.Path)
 				}
 				q := r.URL.Query()
-				if caps := q.Get("capabilities"); caps != "pr-ownership-evidence:1,escalation-outcome:1" {
+				if caps := q.Get("capabilities"); caps != "pr-ownership-evidence:1,escalation-outcome:1,pr-fix-publication:1" {
 					t.Fatalf("poll capabilities = %q, want the escalation-outcome capability declared", caps)
 				}
 				body := map[string]any{

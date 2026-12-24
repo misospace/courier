@@ -482,14 +482,19 @@ func validTerminalResult(result *courier.NativeResult) error {
 	if len(result.Reason) > courier.MaxNativeResultReasonBytes {
 		return fmt.Errorf("terminal result reason exceeds its bound")
 	}
+	if result.PublishedHead != "" && (result.Kind != courier.NativeResultPublished || !publishedHeadPattern.MatchString(result.PublishedHead)) {
+		return fmt.Errorf("terminal result carries an invalid publication head")
+	}
 	return nil
 }
+
+var publishedHeadPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // sameTerminalResult reports whether two records of one incarnation's
 // terminal result carry identical evidence. Timestamps compare as instants,
 // so the idempotent retry of one write resolves cleanly.
 func sameTerminalResult(a, b *courier.NativeResult) bool {
-	return a.Kind == b.Kind && a.Reason == b.Reason && a.CoordinatorPodUID == b.CoordinatorPodUID && a.At.Equal(&b.At)
+	return a.Kind == b.Kind && a.Reason == b.Reason && a.PublishedHead == b.PublishedHead && a.CoordinatorPodUID == b.CoordinatorPodUID && a.At.Equal(&b.At)
 }
 
 // modelSurfaceDigestPattern is the digest shape the CRD validation enforces
