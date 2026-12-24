@@ -545,10 +545,11 @@ on the run branch; the declaration never substitutes for that check (#169):
       and repositories the policy does not name keep the human-only default. A pending already-addressed report is never republished against stored
       evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
       that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
-      pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
-      state, or CI no longer verified green on the settled head parks; a transiently pending check set
-      or a failed observation keeps the report pending under the ordinary report-retry cadence. A
-      changes-requested decision is never retired by a different commit, and
+      pull request merged, republishes with the fresh evidence; a definite non-resolution, a permanently
+      unreadable reading, or CI no longer verified green on the settled head parks; a transiently pending
+      check set, a failed observation, or a forge review re-read that never completed (the world was
+      never observed, so it proves nothing) keeps the report pending under the ordinary report-retry
+      cadence. A changes-requested decision is never retired by a different commit, and
       an approval pinned to another commit is not proof for the observed head.
       One reading is not parked directly: the #1118 shape — comment-only reviewer
       questions (a COMMENTED review on the observed head) that the pull request's
@@ -566,10 +567,14 @@ on the run branch; the declaration never substitutes for that check (#169):
       record ends in the bound's park, not a replay. The run holds its verification
       wait, re-reading the forge review state as fresh evidence on every wake under
       the same settlement gate: a resolved reading settles the already-addressed
-      outcome, a definite non-resolution or an unreadable reading parks, and once
+      outcome, a definite non-resolution parks, and once
       the wall-clock bound passes without an answer the run parks for an operator —
       the bound is evaluated on every wake, including wakes whose check set is
-      pending or flapping. The follow-up is one generation — no retry loop, no
+      pending or flapping and wakes whose observation itself failed, so a sustained
+      forge outage cannot pin the run past the bound it promised. A forge read that never completed while the bound
+      remains keeps the existing wait — it reposts no notice, starts no second
+      generation, and launches no worker — and parks only on a permanent read
+      failure or an exhausted window. The follow-up is one generation — no retry loop, no
       second notice — and every failure of the route fails closed to the ordinary
       park: no configured comment identity (no follow-up channel), a refused post,
       an unanswered round, an unreported pull request author, a self-round, a
@@ -584,11 +589,19 @@ on the run branch; the declaration never substitutes for that check (#169):
       forge does not attribute to a repository relationship, an approval from a reviewer the repository's trust policy does not
       list, an approval on the trusted path by a reviewer that is the pull request's own author, an approval on the trusted path
       whose independence cannot be verified because the forge reported no author, or feedback
-      newer than the last head approval — and a read that could not be
-      taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
-      source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
-      full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
-      declaration against worker capacity without new evidence or a human decision. A retained pre-migration
+       newer than the last head approval — and a read that permanently could not be
+       taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
+       source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
+       full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
+       declaration against worker capacity without new evidence or a human decision. A forge read that
+       never completed transiently (a rate limit or transport failure) is not one of these parks: the
+       coordinator exited before Verifying, which reserves no worker capacity, so the run holds the
+       verification wait it is already in and retries the read alone on the loop's ordinary cadence,
+       publishing nothing until fresh evidence decides. That retry is bounded: the first incomplete read
+       anchors a wall-clock window, and the run parks the moment the failure turns permanent or the
+       window passes without a completed read, because an endpoint that stays unavailable would
+       otherwise pin a non-terminal run — and its source item — indefinitely.
+       A retained pre-migration
       no-change report without an evidence-verified settlement is the exception on Courier's side: its replay
       keeps the pre-upgrade `waiting-external` wait, and the attempt that wait re-offers is settled by this
       same evidence-gated rule. A bare declaration is never settlement authority;
