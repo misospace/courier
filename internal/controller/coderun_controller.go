@@ -1727,6 +1727,10 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 		}
 		if phase == courierv1alpha1.PhaseVerifying {
 			before := run.DeepCopy()
+			run.Status.VerifiedPublicationHead = ""
+			if hasTrusted && trusted.Kind == courierv1alpha1.NativeResultPublished {
+				run.Status.VerifiedPublicationHead = trusted.PublishedHead
+			}
 			// Record a declared no_change_needed fix-pr run (exit 3) so its terminal
 			// report can say no change was pushed; exit 0 also lands here but may have
 			// pushed a fix, so only the declared exit sets the flag.
@@ -1741,7 +1745,7 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 			if terminationSummary != nil {
 				run.Status.Telemetry = terminationSummary
 			}
-			if err := r.patchStatus(ctx, before, run); err != nil {
+			if err := r.patchStatusObserved(ctx, before, run); err != nil {
 				return ctrl.Result{}, err
 			}
 			r.emitPhaseTransition(run, courierv1alpha1.PhaseVerifying, map[string]any{"exit_code": exitCode})
@@ -2748,6 +2752,9 @@ func (r *CoderRunReconciler) publishSourceLifecycle(ctx context.Context, run *co
 		startedAt = &t
 	}
 	lifecycle := lifecycleForPhase(phase, run.Spec.Mode, state, run.Status.PR, startedAt, intent)
+	if run.Spec.Mode == courierv1alpha1.ModeFixPR && lifecycle.Result == source.ResultReady && !run.Status.DeclaredNoChange {
+		lifecycle.PublishedHead = run.Status.VerifiedPublicationHead
+	}
 	// The already-addressed result is a settlement claim, so it rides only the
 	// phase that settled it; a parked or failed phase keeps its own result.
 	if intent.alreadyAddressed && phase == courierv1alpha1.PhaseAwaitingReview {
@@ -3320,6 +3327,9 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	if before.Status.HeadSHA != after.Status.HeadSHA {
 		headSHA := after.Status.HeadSHA
 		fields.HeadSHA = &headSHA
+	}
+	if before.Status.VerifiedPublicationHead != after.Status.VerifiedPublicationHead {
+		fields.VerifiedPublicationHead = &after.Status.VerifiedPublicationHead
 	}
 	if before.Status.NoChangeSettleHeadSHA != after.Status.NoChangeSettleHeadSHA {
 		settleHead := after.Status.NoChangeSettleHeadSHA
