@@ -211,7 +211,14 @@ type stubPublisher struct {
 	err       error
 }
 
-func (p *stubPublisher) Integrate(context.Context, IntegrationRequest) (Integration, error) {
+// Integrate runs the request's pre-commit step before it reports anything,
+// the way the real engine does.
+func (p *stubPublisher) Integrate(ctx context.Context, req IntegrationRequest) (Integration, error) {
+	if req.BeforeCommit != nil {
+		if err := req.BeforeCommit(ctx); err != nil {
+			return Integration{}, err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.integrate++

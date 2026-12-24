@@ -20,6 +20,125 @@ var pullRequestDeclaration = &declaredPullRequest{
 	body:  "Closes #7. Ships the fix.",
 }
 
+// TestFixPRRoundPostsTheSummaryBeforeTheIntegrationCommit drives a fix-pr
+// round with two briefs through the real delegation path: the round's
+// summary reaches the publisher before the first integration commit is
+// created, and the second brief's summary reconciles against the round
+// marker, so the round posts exactly one comment.
+func TestFixPRRoundPostsTheSummaryBeforeTheIntegrationCommit(t *testing.T) {
+	delegate := func(id, objective string) gatewayResponse {
+		return gatewayResponse{body: sse(
+			contentChunk("delegating"),
+			toolCallChunk(0, "call-"+id, toolDelegate, fmt.Sprintf(`{"id":%q,"role":"coder","objective":%q,"successCheck":"tests pass"}`, id, objective)),
+			finishChunk("tool_calls"),
+		)}
+	}
+	work := gatewayResponse{body: sse(
+		contentChunk("working"),
+		toolCallChunk(0, "call-shell", toolShell, `{"command":"echo work"}`),
+		finishChunk("tool_calls"),
+	)}
+	done := gatewayResponse{body: sse(contentChunk("work done"), finishChunk("stop"))}
+	gateway, _, cleanup := gatewayFor(
+		delegate("b1", "Repair the parser"),
+		work,
+		done,
+		delegate("b2", "Harden the parser"),
+		work,
+		done,
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	worker.packArtifact = []byte("bundle-bytes")
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Publisher: publisher,
+		Snapshot:  snapshotProvider("snap-tip"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.Run(context.Background(), inv)
+	if result.Outcome != executor.OutcomeChanges || result.Err != nil {
+		t.Fatalf("result = %+v, want a declared changes ending", result)
+	}
+	if len(publisher.order) < 2 || publisher.order[0] != "comment" || publisher.order[1] != "commit" {
+		t.Fatalf("seam order = %q, want the summary before the first integration commit", publisher.order)
+	}
+	if publisher.commentPosts < 2 {
+		t.Fatalf("comment posts = %d, want a summary post per integrated brief", publisher.commentPosts)
+	}
+	if publisher.comments != 1 {
+		t.Fatalf("landed comments = %d, want exactly one summary for the round", publisher.comments)
+	}
+	marker := fixPRSummaryMarker(inv.RunName, inv.HeadSHA)
+	if !strings.HasPrefix(publisher.commentedBody, marker) {
+		t.Fatalf("commented body = %q, want the round's marker as its first line", publisher.commentedBody)
+	}
+	// The landed summary is the first brief's: the second brief's post
+	// reconciles against the round marker and adds no comment.
+	for _, want := range []string{"Repair the parser", "abc123def456"} {
+		if !strings.Contains(publisher.commentedBody, want) {
+			t.Fatalf("commented body = %q, want it to name %q", publisher.commentedBody, want)
+		}
+	}
+}
+
+// TestFixPRRoundWithoutWorkPostsNoSummary pins the other side: a brief whose
+// artifact carries no committed changes integrates nothing, so the round
+// posts no summary claiming it prepared changes.
+func TestFixPRRoundWithoutWorkPostsNoSummary(t *testing.T) {
+	gateway, _, cleanup := gatewayFor(
+		gatewayResponse{body: sse(
+			contentChunk("delegating"),
+			toolCallChunk(0, "call-b1", toolDelegate, `{"id":"b1","role":"coder","objective":"Repair the parser","successCheck":"tests pass"}`),
+			finishChunk("tool_calls"),
+		)},
+		gatewayResponse{body: sse(contentChunk("work done"), finishChunk("stop"))},
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	// No pack artifact: the brief produced no committed work, so nothing is
+	// integrated and no summary describes prepared changes.
+	publisher := &summaryGatePublisher{hasWork: false}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Publisher: publisher,
+		Snapshot:  snapshotProvider("snap-tip"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	coordinator.Run(context.Background(), inv)
+	if publisher.commentPosts != 0 {
+		t.Fatalf("comment posts = %d, want none: a brief that changed nothing prepares no summary", publisher.commentPosts)
+	}
+	if publisher.integrations != 0 {
+		t.Fatalf("integrations = %d, want none: an empty artifact integrates nothing", publisher.integrations)
+	}
+}
+
 // relaunchPublisher stands in for the broker's idempotent create route: the
 // same pinned head always resolves to the same pull request, so a relaunch
 // adopts rather than duplicates (#844).

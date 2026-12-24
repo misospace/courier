@@ -27,6 +27,7 @@ import (
 	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/forge"
 	couriergit "github.com/misospace/courier/internal/git"
+	"github.com/misospace/courier/internal/protocol"
 )
 
 // --- world-truthful forge observer ------------------------------------------
@@ -1586,20 +1587,36 @@ func TestHasPublishableWorkTrueAfterIntegrate(t *testing.T) {
 // the optional PublishableWorkChecker and PullRequestCommenter seams with
 // call counters, so a test can prove the fix-pr summary is suppressed (or
 // posted) exactly according to the publishable-work verdict. order records
-// the seam calls in the order they arrived.
+// the seam calls in the order they arrived. Integrate runs the request's
+// pre-commit step before it reports the integration commit, the way the real
+// engine does, and the comment seam reconciles a repeated round marker the
+// way the broker's comment route does: a marker already on the pull request
+// adds no comment.
 type summaryGatePublisher struct {
 	mu            sync.Mutex
 	hasWork       bool
 	comments      int
+	commentPosts  int
 	commentedBody string
 	commentErr    error
 	publishes     int
 	publishErr    error
 	order         []string
+	integrations  int
+	landed        []string
 }
 
-func (p *summaryGatePublisher) Integrate(context.Context, IntegrationRequest) (Integration, error) {
-	return Integration{}, errors.New("not used in the summary-gate test")
+func (p *summaryGatePublisher) Integrate(ctx context.Context, req IntegrationRequest) (Integration, error) {
+	if req.BeforeCommit != nil {
+		if err := req.BeforeCommit(ctx); err != nil {
+			return Integration{}, err
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.integrations++
+	p.order = append(p.order, "commit")
+	return Integration{Commit: fmt.Sprintf("commit-%d", p.integrations), Changed: true}, nil
 }
 
 func (p *summaryGatePublisher) Publish(context.Context) (Publication, error) {
@@ -1622,10 +1639,21 @@ func (p *summaryGatePublisher) HasPublishableWork(context.Context) (bool, error)
 func (p *summaryGatePublisher) CommentPullRequest(_ context.Context, body string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.commentPosts++
+	p.order = append(p.order, "comment")
+	if p.commentErr != nil {
+		return p.commentErr
+	}
+	marker := commentMarker(body)
+	for _, landed := range p.landed {
+		if commentMarker(landed) == marker {
+			return nil
+		}
+	}
+	p.landed = append(p.landed, body)
 	p.comments++
 	p.commentedBody = body
-	p.order = append(p.order, "comment")
-	return p.commentErr
+	return nil
 }
 
 // TestFinishSuppressesFixPRSummaryWithoutPublishableWork pins the review
@@ -1673,83 +1701,317 @@ func TestFinishPostsFixPRSummaryWithPublishableWork(t *testing.T) {
 	}
 }
 
-// TestPublishIntegratedBriefPostsTheSummaryBeforeThePublish pins the fix-pr
-// ordering inside the delegation path: an integrated brief's follow-up
-// summary reaches the comment seam before its publish, so a reviewer that
-// answers the push immediately reads the summary that describes the round.
-func TestPublishIntegratedBriefPostsTheSummaryBeforeThePublish(t *testing.T) {
+// TestPublishIntegratedBriefPublishesWithoutPostingTheSummary pins the
+// delegation path's order: the round's follow-up summary posted before the
+// integration commit was created, so the per-brief publish carries no
+// summary guard of its own.
+func TestPublishIntegratedBriefPublishesWithoutPostingTheSummary(t *testing.T) {
 	publisher := &summaryGatePublisher{hasWork: true}
 	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
-	coordinator.fixPRSummary = "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
 
 	if err := coordinator.publishIntegratedBrief(context.Background()); err != nil {
 		t.Fatalf("publish integrated brief: %v", err)
 	}
-	if publisher.comments != 1 || publisher.publishes != 1 {
-		t.Fatalf("comments = %d publishes = %d, want one of each", publisher.comments, publisher.publishes)
+	if publisher.commentPosts != 0 || publisher.publishes != 1 {
+		t.Fatalf("comment posts = %d publishes = %d, want no comment and one publish", publisher.commentPosts, publisher.publishes)
 	}
-	if publisher.commentedBody != coordinator.fixPRSummary {
-		t.Fatalf("commented body = %q, want the round's summary", publisher.commentedBody)
-	}
-	if !reflect.DeepEqual(publisher.order, []string{"comment", "publish"}) {
-		t.Fatalf("seam order = %q, want the summary before the publish", publisher.order)
+	if !reflect.DeepEqual(publisher.order, []string{"publish"}) {
+		t.Fatalf("seam order = %q, want the publish alone", publisher.order)
 	}
 }
 
-// TestPublishIntegratedBriefWithholdsThePublishWhenTheSummaryCannotPost pins
-// the failure side: a summary that cannot post withholds the brief's publish
-// — the integrated commit stays local and finish retries the summary — rather
-// than pushing a head whose round summary is missing.
-func TestPublishIntegratedBriefWithholdsThePublishWhenTheSummaryCannotPost(t *testing.T) {
+// TestTheSummaryFailureLeavesNoIntegrationCommit pins the failure side: a
+// summary that cannot post fails the integration before the commit is
+// created, so no commit and no publish stand behind the failure.
+func TestTheSummaryFailureLeavesNoIntegrationCommit(t *testing.T) {
 	publisher := &summaryGatePublisher{hasWork: true, commentErr: errors.New("forge unavailable")}
 	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
-	coordinator.fixPRSummary = "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	coordinator.setFixPRRound(inv)
 
-	err := coordinator.publishIntegratedBrief(context.Background())
+	_, err := publisher.Integrate(context.Background(), IntegrationRequest{
+		BriefID:      "b1",
+		Summary:      "the delegate's result",
+		BeforeCommit: coordinator.beforeIntegrationCommit("b1", "the delegate's result"),
+	})
 	if err == nil {
-		t.Fatal("a summary that cannot post must fail the brief's publication")
+		t.Fatal("a summary that cannot post must fail the integration")
+	}
+	if publisher.integrations != 0 {
+		t.Fatalf("integrations = %d, want none: the failed summary precedes the commit", publisher.integrations)
 	}
 	if publisher.publishes != 0 {
-		t.Fatalf("publishes = %d, want none: the publish is withheld when the summary cannot post", publisher.publishes)
+		t.Fatalf("publishes = %d, want none: a failed summary withholds the publish", publisher.publishes)
 	}
 }
 
-// TestPublishIntegratedBriefWithoutAFixPRSummaryPublishesDirectly pins the
-// other modes: no stored summary body means no comment, and the per-brief
-// cadence publishes directly.
-func TestPublishIntegratedBriefWithoutAFixPRSummaryPublishesDirectly(t *testing.T) {
-	publisher := &summaryGatePublisher{hasWork: true}
-	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
-
-	if err := coordinator.publishIntegratedBrief(context.Background()); err != nil {
-		t.Fatalf("publish integrated brief: %v", err)
-	}
-	if publisher.comments != 0 || publisher.publishes != 1 {
-		t.Fatalf("comments = %d publishes = %d, want no comment and one publish outside fix-pr mode", publisher.comments, publisher.publishes)
-	}
-}
-
-// TestSetFixPRSummaryWiresTheRunIdentity pins the Run-start wiring: a fix-pr
-// invocation stores the round's summary body carrying the run's marker, and
-// any other mode clears it, so a coordinator reused across runs never
-// publishes a stale summary from a previous fix-pr run.
-func TestSetFixPRSummaryWiresTheRunIdentity(t *testing.T) {
+// TestSetFixPRRoundWiresTheRunIdentity pins the Run-start wiring: a fix-pr
+// invocation stores the round's marker identity and starting head, and any
+// other mode clears it, so a coordinator reused across runs never carries a
+// stale round into a later summary.
+func TestSetFixPRRoundWiresTheRunIdentity(t *testing.T) {
 	coordinator := coordinatorWithFinishSeams(t, &summaryGatePublisher{}, &recordingStatusTransport{})
 	inv := testInvocation()
 	inv.Mode = courierv1alpha1.ModeFixPR
 	inv.HeadSHA = "abc123def456"
 
-	coordinator.setFixPRSummary(inv)
-	if !strings.Contains(coordinator.fixPRSummary, "fix-pr-summary:run-1") {
-		t.Fatalf("fixPRSummary = %q, want the round's marker naming the run", coordinator.fixPRSummary)
+	coordinator.setFixPRRound(inv)
+	if !strings.Contains(coordinator.summaryRound.marker, "fix-pr-summary:run-1") {
+		t.Fatalf("round marker = %q, want the round's marker naming the run", coordinator.summaryRound.marker)
 	}
-	if !strings.Contains(coordinator.fixPRSummary, "abc123def456") {
-		t.Fatalf("fixPRSummary = %q, want the head the round started from", coordinator.fixPRSummary)
+	if coordinator.summaryRound.head != "abc123def456" {
+		t.Fatalf("round head = %q, want the head the round started from", coordinator.summaryRound.head)
 	}
 
 	inv.Mode = courierv1alpha1.ModeResolveIssue
-	coordinator.setFixPRSummary(inv)
-	if coordinator.fixPRSummary != "" {
-		t.Fatalf("fixPRSummary = %q, want it cleared outside fix-pr mode", coordinator.fixPRSummary)
+	coordinator.setFixPRRound(inv)
+	if coordinator.summaryRound.marker != "" {
+		t.Fatalf("round marker = %q, want it cleared outside fix-pr mode", coordinator.summaryRound.marker)
+	}
+}
+
+// TestOnlyAFixPRRoundCarriesThePreCommitStep pins the mode gate: only a
+// fix-pr round posts a summary, so every other mode's integration carries no
+// pre-commit step at all.
+func TestOnlyAFixPRRoundCarriesThePreCommitStep(t *testing.T) {
+	coordinator := coordinatorWithFinishSeams(t, &summaryGatePublisher{}, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeResolveIssue
+	coordinator.setFixPRRound(inv)
+	if coordinator.beforeIntegrationCommit("b1", "the delegate's result") != nil {
+		t.Fatal("a run outside fix-pr mode must carry no pre-commit step")
+	}
+	inv.Mode = courierv1alpha1.ModeFixPR
+	coordinator.setFixPRRound(inv)
+	if coordinator.beforeIntegrationCommit("b1", "the delegate's result") == nil {
+		t.Fatal("a fix-pr round must carry the pre-commit step that posts its summary")
+	}
+}
+
+// TestIntegrateRunsThePreCommitStepBeforeTheCommit pins the integration
+// order: the pre-commit step runs against the validated work and before the
+// integration commit exists, so a step that reports on the round never
+// reports on a commit that does not exist yet.
+func TestIntegrateRunsThePreCommitStepBeforeTheCommit(t *testing.T) {
+	ctx := context.Background()
+	world := newArtifactWorld(t, nil)
+	bundle := world.simulateWorker("b1", func(dir string) {
+		writeFile(t, filepath.Join(dir, "c.txt"), "work\n")
+		gitCmd(t, dir, "add", "c.txt")
+		gitCommit(t, dir, "work")
+	})
+	before := gitRev(t, world.integrator.Dir, "rev-parse", "HEAD")
+	headAtStep := ""
+	integration, err := world.integrator.Integrate(ctx, IntegrationRequest{
+		BriefID:       "b1",
+		DispatchedTip: world.tip,
+		Bundle:        bundle,
+		Brief:         Brief{ID: "b1", Role: "coder", Objective: "do work", SuccessCheck: "tests pass"},
+		Summary:       "the delegate's result",
+		BeforeCommit: func(context.Context) error {
+			headAtStep = gitRev(t, world.integrator.Dir, "rev-parse", "HEAD")
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	if headAtStep != before {
+		t.Fatalf("head at the pre-commit step = %s, want the pre-integration head %s", headAtStep, before)
+	}
+	if !integration.Changed || integration.Commit == before {
+		t.Fatalf("integration = %+v, want a commit beyond %s", integration, before)
+	}
+}
+
+// TestIntegrateLeavesNoCommitWhenThePreCommitStepFails pins the failure side:
+// a pre-commit step that fails leaves no integration commit behind, and the
+// integration tree is back at the head it held before.
+func TestIntegrateLeavesNoCommitWhenThePreCommitStepFails(t *testing.T) {
+	ctx := context.Background()
+	world := newArtifactWorld(t, nil)
+	bundle := world.simulateWorker("b1", func(dir string) {
+		writeFile(t, filepath.Join(dir, "c.txt"), "work\n")
+		gitCmd(t, dir, "add", "c.txt")
+		gitCommit(t, dir, "work")
+	})
+	before := gitRev(t, world.integrator.Dir, "rev-parse", "HEAD")
+
+	_, err := world.integrator.Integrate(ctx, IntegrationRequest{
+		BriefID:       "b1",
+		DispatchedTip: world.tip,
+		Bundle:        bundle,
+		Brief:         Brief{ID: "b1", Role: "coder", Objective: "do work", SuccessCheck: "tests pass"},
+		Summary:       "the delegate's result",
+		BeforeCommit: func(context.Context) error {
+			return errors.New("the summary could not post")
+		},
+	})
+	if err == nil {
+		t.Fatal("a failed pre-commit step must fail the integration")
+	}
+	if !strings.Contains(err.Error(), "the summary could not post") {
+		t.Fatalf("error = %v, want the step's own failure reported", err)
+	}
+	if head := gitRev(t, world.integrator.Dir, "rev-parse", "HEAD"); head != before {
+		t.Fatalf("integration head = %s, want the unchanged head %s", head, before)
+	}
+	if _, err := os.Stat(filepath.Join(world.integrator.Dir, "c.txt")); !os.IsNotExist(err) {
+		t.Fatalf("the prepared artifact survived the failed step: %v", err)
+	}
+}
+
+// TestIntegrateSkipsThePreCommitStepForUnchangedWork pins the other side of
+// the order: an artifact that changes nothing integrates nothing, so the
+// pre-commit step never runs and no summary posts for work that was never
+// prepared.
+func TestIntegrateSkipsThePreCommitStepForUnchangedWork(t *testing.T) {
+	ctx := context.Background()
+	world := newArtifactWorld(t, nil)
+	bundle := world.simulateWorker("b1", nil)
+	called := false
+	integration, err := world.integrator.Integrate(ctx, IntegrationRequest{
+		BriefID:       "b1",
+		DispatchedTip: world.tip,
+		Bundle:        bundle,
+		Brief:         Brief{ID: "b1", Role: "coder", Objective: "do work", SuccessCheck: "tests pass"},
+		Summary:       "the delegate's result",
+		BeforeCommit: func(context.Context) error {
+			called = true
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	if integration.Changed {
+		t.Fatalf("integration = %+v, want no change for an artifact that carries none", integration)
+	}
+	if called {
+		t.Fatal("the pre-commit step ran for work that was never prepared")
+	}
+}
+
+// TestFixPRRoundPostsOneSummaryForTwoBriefs pins the round's single summary
+// over the real control->broker->forge chain: the second brief's summary
+// carries the same round marker, so the comment route reconciles it against
+// the marker already on the pull request and adds no comment.
+func TestFixPRRoundPostsOneSummaryForTwoBriefs(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	engine := f.engineFor()
+	marker := fixPRSummaryMarker("run-1", "abc123def456")
+	integrate := func(briefID string) {
+		t.Helper()
+		tip := f.prepare(t, engine)
+		req := f.request(briefID, tip, f.workerBundle(tip, briefID, briefID+".txt", "work\n", engine))
+		req.BeforeCommit = func(ctx context.Context) error {
+			return engine.CommentPullRequest(ctx, marker+"\n\nsummary of "+briefID)
+		}
+		if _, err := engine.Integrate(context.Background(), req); err != nil {
+			t.Fatalf("integrate %s: %v", briefID, err)
+		}
+	}
+	integrate("b1")
+	integrate("b2")
+	if f.observer.comments != 1 {
+		t.Fatalf("forge comments = %d, want exactly one summary for the round", f.observer.comments)
+	}
+	if !strings.HasPrefix(f.observer.commentedBody, marker) {
+		t.Fatalf("commented body = %q, want the round's marker as its first line", f.observer.commentedBody)
+	}
+}
+
+// recordCheck records one completed check outcome in the coordinator's
+// registry, the way the check tool does after its dispatch returns.
+func recordCheck(coordinator *Coordinator, key, status string, exitCode int) {
+	entry, _ := coordinator.checks.claim(key, false)
+	coordinator.checks.complete(entry, &checkReceipt{status: status, exitCode: exitCode})
+}
+
+// TestFixPRSummaryBodyNamesTheRoundEvidence pins the body's evidence: the
+// head the round started from, the finding each brief addresses, the change
+// the delegate prepared, and the local validation the round completed.
+func TestFixPRSummaryBodyNamesTheRoundEvidence(t *testing.T) {
+	coordinator := coordinatorWithFinishSeams(t, &summaryGatePublisher{}, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	round := fixPRRoundOf(inv)
+
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser's nil map read", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser's nil map read"})
+	recordCheck(coordinator, "check-1", protocol.ResultCompleted, 0)
+	recordCheck(coordinator, "check-2", protocol.ResultFailed, 1)
+
+	body := coordinator.fixPRSummaryBody(round, &pendingBrief{ID: "b2", Summary: "Hardened the parser's nil map read"})
+	first, _, _ := strings.Cut(body, "\n")
+	if first != round.marker {
+		t.Fatalf("first line = %q, want the round's marker %q", first, round.marker)
+	}
+	for _, want := range []string{
+		"abc123def456",
+		"Repair the parser's nil map read",
+		"Repaired the parser's nil map read",
+		"Hardened the parser's nil map read",
+		"Local validation completed:",
+		"2 recorded checks ran, 1 passed",
+		"This notice carries the round's marker; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result.",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body = %q, want it to name %q", body, want)
+		}
+	}
+	if !strings.HasSuffix(body, "about a review result.") {
+		t.Fatalf("body = %q, want the closing disclaimer as its last sentence", body)
+	}
+}
+
+// TestFixPRSummaryBodyIsBounded pins the body's bounds: the model text is
+// cut, the brief list is capped, and the marker stays the exact first line.
+func TestFixPRSummaryBodyIsBounded(t *testing.T) {
+	coordinator := coordinatorWithFinishSeams(t, &summaryGatePublisher{}, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	round := fixPRRoundOf(inv)
+
+	long := strings.Repeat("x", 5000)
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("b%02d", i)
+		if _, err := coordinator.Briefs().Register(Brief{ID: id, Role: "coder", Objective: long, SuccessCheck: "tests pass"}); err != nil {
+			t.Fatal(err)
+		}
+		coordinator.Briefs().RecordResult(id, BriefResult{BriefID: id, Summary: long})
+	}
+
+	body := coordinator.fixPRSummaryBody(round, &pendingBrief{ID: "b00", Summary: long})
+	first, _, _ := strings.Cut(body, "\n")
+	if first != round.marker {
+		t.Fatalf("first line = %q, want the round's marker %q", first, round.marker)
+	}
+	if strings.Contains(first, "xxxx") {
+		t.Fatalf("first line = %q, want no model text on the marker line", first)
+	}
+	listed := 0
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(line, "- ") {
+			continue
+		}
+		if len(line) > maxSummaryEntryBytes {
+			t.Fatalf("summary line = %d bytes, want at most %d", len(line), maxSummaryEntryBytes)
+		}
+		if strings.Contains(line, "(brief ") {
+			listed++
+		}
+	}
+	if listed != 2*maxSummaryBriefs {
+		t.Fatalf("named briefs = %d, want %d findings and %d changes", listed, maxSummaryBriefs, maxSummaryBriefs)
+	}
+	if strings.Count(body, "2 more briefs were not listed.") != 2 {
+		t.Fatalf("body = %q, want the unlisted briefs named as a count in both lists", body)
 	}
 }

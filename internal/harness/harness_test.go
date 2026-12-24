@@ -716,7 +716,15 @@ type pullRequestCall struct {
 	draft bool
 }
 
-func (p *mockPublisher) Integrate(_ context.Context, req IntegrationRequest) (Integration, error) {
+// Integrate runs the request's pre-commit step before it reports the
+// integration commit, the way the real engine does: the step sees the
+// validated work and no commit yet.
+func (p *mockPublisher) Integrate(ctx context.Context, req IntegrationRequest) (Integration, error) {
+	if req.BeforeCommit != nil {
+		if err := req.BeforeCommit(ctx); err != nil {
+			return Integration{}, err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.integrateErr != nil {

@@ -288,7 +288,10 @@ listing it could not read completely is not proof that the summary is missing,
 so a round never posts on that reading alone. A marker match counts only when
 the comment's author is the run's own publishing identity; a match with
 unverified provenance is inconclusive and withholds rather than claiming a
-receipt.
+receipt. The forge provider resolves that identity for the repository the
+summary targets: a static credential reads the account it authenticates as,
+and an installation credential reads the repository's app installation, whose
+bot login is the identity its comments carry.
 
 The summary is a coordinator instruction, not an executor notice. The
 executor's own outcome notices (coverage, escalation) are published by the
@@ -303,15 +306,17 @@ capability, and only that capability writes the comment.
 The native control pod's model-facing forge surface is read-only, so the
 native path does not ask the model to post. Instead, trusted control posts
 the summary itself through the publisher's comment seam before the
-publication: the broker's policy engine confirms the pinned pull request
-identity and exact live head before the forge write and re-verifies after
-it. The model-facing forge surface stays read-only; the summary travels the
-trusted control route, never a model-callable write. A publisher without
-the comment seam posts no summary — the seam is additive. The delegation
-path posts the summary before each integrated brief's per-brief publish, so
-no push reaches the pull request before the summary; the per-brief cadence
-stays, because the integration tree is local to the control pod and an
-unpublished brief is lost when the pod dies, and finish remains the
+integration commit is created and before the publication: the broker's
+policy engine confirms the pinned pull request identity and exact live
+head before the forge write and re-verifies after it. The model-facing
+forge surface stays read-only; the summary travels the trusted control
+route, never a model-callable write. A publisher without the comment seam
+posts no summary — the seam is additive. The delegation path posts the
+summary before each integrated brief's integration commit, so the summary
+never describes a commit that does not exist yet and a summary that cannot
+post fails the brief with no integration commit behind it; the per-brief
+cadence stays, because the integration tree is local to the control pod
+and an unpublished brief is lost when the pod dies, and finish remains the
 backstop whose marker reconciliation makes an already-posted summary a
 no-op. The operator soft-stop ending publishes a derived changes outcome
 directly, without a summary post: in a run governed by this contract the
@@ -323,6 +328,13 @@ none; and its marker reconciliation reads the comment listing through a
 trusted route that only ever carries the authenticated publisher's own
 comments, so a marker match with unverified provenance never suppresses the
 post.
+
+The native body is composed by trusted control from the round's own
+evidence: the briefs the round dispatched name the findings it addresses,
+their results describe the changes it prepared, and the recorded checks
+together with the artifact validation report the local validation it
+completed. Model-authored text reaches the body only as bounded entries
+with control characters stripped, and never on the marker line.
 
 ### Terminal states
 
