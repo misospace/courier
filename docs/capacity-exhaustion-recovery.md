@@ -83,14 +83,44 @@ Try the least invasive option that fits what you confirmed.
    capture is bounded and best-effort, not a claim that every edit survived.
    Only then let the operator settle or release the attempt.
 3. **Workspace lost.** If the loss record proves the workspace unreachable,
-   restart only from a revalidated remote head — re-read the branch/PR on the
-   forge, do not trust the recorded head — and only with explicit operator
-   acceptance that unpushed edits are lost. Perform the restart through the
-   source's item-specific operator recovery procedure; Courier does not
-   automate it. Three invariants fence it: never restart while a writer for
-   the attempt is still live, never restart against a stale source generation,
-   and never settle the same attempt twice — the settlement idempotency key
-   is per-attempt and the source's generation fences reject stale settlements.
+   Courier does not automate the restart. Settlement stops before any source
+   call while the evidence is unsafe, and an explicit retry request on this
+   run records a refusal (`automatic-recovery-channel`) instead of restarting
+   the work. The settlement idempotency key and the settlement generation
+   fences therefore never run on this path and do not fence a manual
+   restart. Restart only through the source's fenced operator recovery, in
+   this order:
+
+   1. **Revalidate the head.** Re-read the branch or PR on the forge and
+      compare its head with the record's `lastVerifiedRemoteHead`. A mismatch
+      means the remote moved after the run's last verification. Restart from
+      the head you just read, never from the recorded one.
+   2. **Record the acceptance.** State in the recovery call's operator note
+      that you accept the loss of the unpushed edits, and name the run, its
+      attempt, and the loss record's `observedAt`. For the Dispatch requeue
+      below this is the `note` field, which Dispatch records in the item
+      history. The retained run, its diagnostic, and its loss record stay as
+      the audit trail.
+   3. **Confirm no writer.** Confirm that every pod of the run has
+      terminated and that the source shows no live or settling writer for
+      the attempt. The source's run ledger is advisory: a worker that never
+      reported reads as `unknown`, so your own pod check is the
+      confirmation.
+   4. **Release through the fenced recovery.** For a Dispatch PR-fix item,
+      call `POST /api/pr-fix-queue/requeue`. When the item's current
+      generation was handed out, the first call returns a confirmation
+      prompt whose `confirmSnapshot` field carries the token; call again
+      with `confirmWriterDead: true` and that token as `snapshotToken`.
+      Dispatch refuses while the run ledger shows a live or settling writer,
+      refuses a token that no longer matches the hand-out records it read,
+      and mints a fresh generation under a compare-and-set pinned to those
+      records, so a stale confirmation releases nothing and the old generation
+      stays fenced. For any other item or source, use its equivalent
+      attempt-fenced operator recovery. If the source cannot fence the release
+      to the current attempt — the Dispatch issue `unclaim` endpoint is not
+      attempt-fenced — do not restart; leave the hold and escalate.
+   5. **Let discovery run.** The source offers the fresh attempt and
+      Courier materializes it as a new run. The lost run stays retained.
 
 ## What not to do
 

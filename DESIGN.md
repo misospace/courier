@@ -4937,12 +4937,16 @@ Manual recovery for ambiguous or unsupported handoffs is item-specific:
   fresh-attempt discovery path; unsupported connectors still require manual
   recovery and must not emulate atomic fencing with ordinary release calls.
 - When the workspace-loss record proves the workspace unreachable, restart only
-  from a revalidated remote head, only with explicit operator acceptance that
-  unpushed edits are lost, and only through the source's fenced item recovery.
-  Fence every restart confirmation to the current attempt: the settlement
-  idempotency key is per-attempt, source generation fences reject stale
-  settlements, and settlement never runs while any run pod is live, so stale
-  confirmations and duplicate writers are refused.
+  from a revalidated remote head, only with explicit operator acceptance of the
+  lost unpushed edits recorded in the recovery note, and only through the
+  source's fenced item recovery (docs/capacity-exhaustion-recovery.md).
+  Settlement does not fence this manual restart: unsafe evidence stops
+  settlement before any source call, and explicit retry refuses
+  BlockedExternal, so the settlement idempotency key and the settlement
+  generation fences never run on this path. The restart confirmation must
+  instead bind to the current attempt through the source's operator recovery:
+  writer-liveness refusal, a confirmation token pinned to the records the
+  operator read, and a fresh generation that leaves the old one fenced.
 
 ## Sources
 
