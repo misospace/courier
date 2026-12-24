@@ -840,17 +840,19 @@ func (r *CoderRunReconciler) settleCIParkGreen(ctx context.Context, run *courier
 // report, never exceeds the lane's concurrency, and never repairs more times
 // than the lane allows.
 func (r *CoderRunReconciler) resumeCIPark(ctx context.Context, run *courierv1alpha1.CoderRun, park *courierv1alpha1.CIParkState, policy *courierv1alpha1.CIRepairPolicy, observation PRObservation, selector MechanicalCheckSelector, failureSettled bool) (ctrl.Result, error) {
+	if r.ciparkWindowExpired(park, policy) {
+		// The park window bounds every wait, not only the hold: a run that
+		// cannot wake in time hands off instead of waiting for a slot that
+		// may never free. Ahead of the settlement wait below, so a failure
+		// whose check set keeps changing — and never settles — is bounded
+		// too, while one that settles within the window still wakes.
+		result, err := r.finishCIPark(ctx, run, observation, courierv1alpha1.CIParkOutcomeUnsupported, "")
+		return result, err
+	}
 	if !failureSettled {
 		// The failure must be observed failing twice in a row before it may
 		// wake a coordinator, so a flapping report never spends an attempt.
 		return r.ciparkWait(ctx, run, observation, ciparkPollDelay)
-	}
-	if r.ciparkWindowExpired(park, policy) {
-		// The park window bounds every wait, not only the hold: a run that
-		// cannot wake in time hands off instead of waiting for a slot that
-		// may never free.
-		result, err := r.finishCIPark(ctx, run, observation, courierv1alpha1.CIParkOutcomeUnsupported, "")
-		return result, err
 	}
 	available, err := r.ciparkCapacityAvailable(ctx, run)
 	if err != nil {

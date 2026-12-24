@@ -3107,6 +3107,78 @@ func TestEnvtestCIParkFailureSettleFlapParksAtTheReviewWindow(t *testing.T) {
 	}
 }
 
+// TestEnvtestCIParkAlternatingFailuresHitTheParkWindow pins the review's
+// finding on d314395: the deadline exemption must not become a hole. When two
+// different failed check sets alternate, each observation replaces the
+// recorded candidate, so neither ever settles; every wake was exempt from the
+// no-change deadline and the settlement wait was not bounded by the CI-park
+// window, leaving the run in Verifying indefinitely. The CI-park window now
+// bounds the settlement wait too, so the alternating candidates hit it and hand
+// off — while a failure that settles within the window still wakes a repair.
+func TestEnvtestCIParkAlternatingFailuresHitTheParkWindow(t *testing.T) {
+	if envtestClient == nil {
+		t.Skip("KUBEBUILDER_ASSETS is not set")
+	}
+	adapter := &ciparkSource{}
+	policy := ciparkPolicy(2)
+	// Two mechanical checks so two distinct all-mechanical failed sets can
+	// alternate (a mixed or non-mechanical failure set finishes instead of
+	// waking). The park window outlives the review-read bound, so the
+	// review-read exemption is what would otherwise hold the run.
+	policy.MechanicalChecks = []string{"build", "lint"}
+	policy.ObservationWindowSeconds = 3600
+	h := newCIParkHarnessMode(t, "cipark-alternating-failures-hit-park-window", policy, adapter, courierv1alpha1.ModeFixPR)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	h.reconciler.Now = func() time.Time { return now }
+	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
+		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
+	})
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		return PRFeedbackEvidence{}, transientResolutionError{}
+	})
+	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
+	declared := h.run()
+	declared.Status.DeclaredNoChange = true
+	if err := envtestClient.Status().Update(context.Background(), declared); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two green observations settle the park and anchor the retry window on
+	// sha-1; the green settle's fence-less close is delivered with it.
+	h.world.set(greenObservation("sha-1", "build", "lint"))
+	h.reconcile()
+	h.reconcile()
+	anchored := h.run()
+	if anchored.Status.NoChangeSettleRetrySince == nil {
+		t.Fatal("NoChangeSettleRetrySince = nil, want the transient read to anchor the retry window")
+	}
+	parkedAt := anchored.Status.CIPark.ParkedAt.Time
+
+	// The review-read deadline passes. Two alternating failed check sets each
+	// replace the recorded candidate, so neither settles, yet every wake is
+	// exempt from the no-change deadline: the run keeps waiting.
+	now = anchored.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound)
+	h.world.set(redObservation("sha-1", "build"))
+	h.reconcile()
+	h.world.set(redObservation("sha-1", "lint"))
+	h.reconcile()
+	if got := h.phase(); got != courierv1alpha1.PhaseVerifying {
+		t.Fatalf("phase after alternating failures past the review-read deadline = %q, want Verifying: the exemption holds while the park window is open", got)
+	}
+
+	// Past the CI-park window the alternating candidates hit the window and
+	// hand off — the settlement wait is bounded, not exempt forever.
+	now = parkedAt.Add(time.Duration(policy.ObservationWindowSeconds) * time.Second).Add(time.Minute)
+	h.world.set(redObservation("sha-1", "build"))
+	h.reconcile()
+	if got := h.phase(); got != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase after the alternating failures hit the park window = %q, want Failed: the settlement wait must be bounded, not exempt forever", got)
+	}
+	if got := h.run().Status.CIPark; got == nil || got.LastOutcome != courierv1alpha1.CIParkOutcomeUnsupported {
+		t.Fatalf("status.cipark = %#v after the window hand-off, want the park ended with the unsupported outcome", got)
+	}
+}
+
 // TestEnvtestCIParkExpiryParkAfterRepairSettlesSourceSide pins the expiration
 // park's source-side settlement across a repair: the repaired head gets its
 // own retry window (the old head's spent deadline does not carry over), and
