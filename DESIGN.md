@@ -350,7 +350,10 @@ the recorded checks — which ran against the integration snapshot that
 carries the round's integrated work — together with the artifact validation
 report the local validation it completed. Model-authored text reaches the
 body only as bounded entries with control characters stripped, and never on
-the marker line.
+the marker line. Every dispatched brief keeps an entry: the per-line text
+budget shrinks as the round grows, so the body names the whole round inside
+its bound, and an oversized summary is refused loudly by the forge's own
+comment bound rather than silently dropping briefs.
 
 ### Terminal states
 

@@ -1922,7 +1922,8 @@ func TestFixPRSummaryBodyNamesTheRoundEvidence(t *testing.T) {
 }
 
 // TestFixPRSummaryBodyIsBounded pins the body's bounds: the model text is
-// cut, the brief list is capped, and the marker stays the exact first line.
+// cut to the round's per-line budget, every brief keeps an entry, and the
+// marker stays the exact first line.
 func TestFixPRSummaryBodyIsBounded(t *testing.T) {
 	coordinator := coordinatorWithFinishSeams(t, &summaryGatePublisher{}, &recordingStatusTransport{})
 	inv := testInvocation()
@@ -1931,7 +1932,8 @@ func TestFixPRSummaryBodyIsBounded(t *testing.T) {
 	round := fixPRRoundOf(inv)
 
 	long := strings.Repeat("x", 5000)
-	for i := 0; i < 12; i++ {
+	const briefs = 12
+	for i := 0; i < briefs; i++ {
 		id := fmt.Sprintf("b%02d", i)
 		if _, err := coordinator.Briefs().Register(Brief{ID: id, Role: "coder", Objective: long, SuccessCheck: "tests pass"}); err != nil {
 			t.Fatal(err)
@@ -1947,22 +1949,76 @@ func TestFixPRSummaryBodyIsBounded(t *testing.T) {
 	if strings.Contains(first, "xxxx") {
 		t.Fatalf("first line = %q, want no model text on the marker line", first)
 	}
+	budget := summaryEntryBudget(briefs)
+	if budget != maxSummaryEntryBytes {
+		t.Fatalf("per-line budget for %d briefs = %d, want the full %d-byte bound", briefs, budget, maxSummaryEntryBytes)
+	}
 	listed := 0
 	for _, line := range strings.Split(body, "\n") {
 		if !strings.HasPrefix(line, "- ") {
 			continue
 		}
-		if len(line) > maxSummaryEntryBytes {
-			t.Fatalf("summary line = %d bytes, want at most %d", len(line), maxSummaryEntryBytes)
+		if len(line) > budget {
+			t.Fatalf("summary line = %d bytes, want at most the round's %d-byte budget", len(line), budget)
 		}
 		if strings.Contains(line, "(brief ") {
 			listed++
 		}
 	}
-	if listed != 2*maxSummaryBriefs {
-		t.Fatalf("named briefs = %d, want %d findings and %d changes", listed, maxSummaryBriefs, maxSummaryBriefs)
+	if listed != 2*briefs {
+		t.Fatalf("named briefs = %d, want every one of the round's %d briefs in both lists", listed, briefs)
 	}
-	if strings.Count(body, "2 more briefs were not listed.") != 2 {
-		t.Fatalf("body = %q, want the unlisted briefs named as a count in both lists", body)
+	if strings.Contains(body, "were not listed") {
+		t.Fatalf("body = %q, want no briefs left out of the summary", body)
+	}
+}
+
+// TestFixPRSummaryNamesEveryBriefOfALargeRound pins the whole-round contract
+// past any fixed count: a round with more briefs than the old cap still
+// names every one of them, inside the shrunken per-line budget.
+func TestFixPRSummaryNamesEveryBriefOfALargeRound(t *testing.T) {
+	coordinator := coordinatorWithFinishSeams(t, &summaryGatePublisher{}, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	round := fixPRRoundOf(inv)
+
+	const briefs = 40
+	long := strings.Repeat("y", 5000)
+	for i := 0; i < briefs; i++ {
+		id := fmt.Sprintf("b%02d", i)
+		if _, err := coordinator.Briefs().Register(Brief{ID: id, Role: "coder", Objective: long, SuccessCheck: "tests pass"}); err != nil {
+			t.Fatal(err)
+		}
+		coordinator.Briefs().RecordResult(id, BriefResult{BriefID: id, Summary: long})
+	}
+
+	body := coordinator.fixPRSummaryBody(round)
+	budget := summaryEntryBudget(briefs)
+	if budget >= maxSummaryEntryBytes {
+		t.Fatalf("per-line budget for %d briefs = %d, want it shrunk below the full bound", briefs, budget)
+	}
+	listed := 0
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(line, "- ") {
+			continue
+		}
+		if len(line) > budget {
+			t.Fatalf("summary line = %d bytes, want at most the round's %d-byte budget", len(line), budget)
+		}
+		if strings.Contains(line, "(brief ") {
+			listed++
+		}
+	}
+	if listed != 2*briefs {
+		t.Fatalf("named briefs = %d, want every one of the round's %d briefs in both lists", listed, briefs)
+	}
+	for i := 0; i < briefs; i++ {
+		if !strings.Contains(body, fmt.Sprintf("(brief b%02d)", i)) {
+			t.Fatalf("body does not name brief b%02d", i)
+		}
+	}
+	if strings.Contains(body, "were not listed") {
+		t.Fatalf("body = %q, want no briefs left out of the summary", body)
 	}
 }

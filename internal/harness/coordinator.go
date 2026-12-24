@@ -1158,12 +1158,32 @@ func (c *Coordinator) summaryRoundFor(inv executor.Invocation) fixPRRound {
 	return fixPRRoundOf(inv)
 }
 
-// maxSummaryBriefs bounds how many briefs the summary names. A round with
-// more briefs than this names the rest as a count instead of listing them.
-const maxSummaryBriefs = 10
-
-// maxSummaryEntryBytes bounds one summary line, its brief ID included.
+// maxSummaryEntryBytes bounds one summary line, its brief ID included, in a
+// round small enough for the full bound.
 const maxSummaryEntryBytes = 800
+
+// maxSummaryListBytes bounds one of the summary's two brief lists. The
+// per-line text budget shrinks as the round grows, so every dispatched brief
+// keeps an entry and the summary names the whole round even past any fixed
+// count — inside the body's bound, well under the forge's own comment limit.
+const maxSummaryListBytes = 24 * 1024
+
+// summaryEntryBudget is the per-line bound for a round of n briefs: the full
+// entry bound while the round is small, shrinking with the round so no
+// dispatched brief is left out. A line never drops below its fixed shape —
+// the brief ID — so even a pathological round names every brief, and the
+// forge's own comment bound refuses an oversized summary loudly instead of
+// the summary silently dropping briefs.
+func summaryEntryBudget(n int) int {
+	if n <= 0 {
+		return maxSummaryEntryBytes
+	}
+	budget := maxSummaryListBytes / n
+	if budget > maxSummaryEntryBytes {
+		budget = maxSummaryEntryBytes
+	}
+	return budget
+}
 
 // fixPRSummaryBody renders the round's follow-up summary from the round's
 // evidence: the marker line as its exact first line, the head the round
@@ -1209,36 +1229,42 @@ func (c *Coordinator) fixPRSummaryBody(round fixPRRound) string {
 }
 
 // summaryFindings renders the findings the round's briefs address: one line
-// per brief, in registration order, naming the brief's objective and its
-// brief ID. A brief with no objective is skipped, and a round with more
-// briefs than the bound names the rest as a count.
+// per brief with an objective, in registration order, naming the brief's
+// objective and its brief ID. Every brief with an objective keeps an entry —
+// the per-line budget shrinks with the round — so the summary names the
+// whole round instead of stopping at a fixed count.
 func summaryFindings(entries []BriefHandoffEntry) []string {
-	lines := make([]string, 0, len(entries))
-	omitted := 0
+	renderable := 0
+	for _, entry := range entries {
+		if summaryLine(entry.Objective) != "" {
+			renderable++
+		}
+	}
+	budget := summaryEntryBudget(renderable)
+	lines := make([]string, 0, renderable)
 	for _, entry := range entries {
 		objective := summaryLine(entry.Objective)
 		if objective == "" {
 			continue
 		}
-		if len(lines) >= maxSummaryBriefs {
-			omitted++
-			continue
-		}
-		lines = append(lines, summaryEntry(objective, entry.ID))
-	}
-	if omitted > 0 {
-		lines = append(lines, summaryOmittedLine(omitted))
+		lines = append(lines, summaryEntry(objective, entry.ID, budget))
 	}
 	return lines
 }
 
 // summaryChanges renders the changes the round prepared: one line per brief
-// that has a result, naming the brief's result summary and its brief ID. The
-// list is capped like the findings list, and the briefs left out are named as
-// a count.
+// that has a result, naming the brief's result summary and its brief ID.
+// Every brief with a result keeps an entry, inside the same shrinking
+// per-line budget as the findings list.
 func summaryChanges(entries []BriefHandoffEntry) []string {
-	lines := make([]string, 0, len(entries))
-	omitted := 0
+	renderable := 0
+	for _, entry := range entries {
+		if entry.Result != nil && summaryLine(entry.Result.Summary) != "" {
+			renderable++
+		}
+	}
+	budget := summaryEntryBudget(renderable)
+	lines := make([]string, 0, renderable)
 	for _, entry := range entries {
 		text := ""
 		if entry.Result != nil {
@@ -1248,25 +1274,9 @@ func summaryChanges(entries []BriefHandoffEntry) []string {
 		if text == "" {
 			continue
 		}
-		if len(lines) >= maxSummaryBriefs {
-			omitted++
-			continue
-		}
-		lines = append(lines, summaryEntry(text, entry.ID))
-	}
-	if omitted > 0 {
-		lines = append(lines, summaryOmittedLine(omitted))
+		lines = append(lines, summaryEntry(text, entry.ID, budget))
 	}
 	return lines
-}
-
-// summaryOmittedLine names the briefs the summary left out.
-func summaryOmittedLine(omitted int) string {
-	noun := "briefs"
-	if omitted == 1 {
-		noun = "brief"
-	}
-	return fmt.Sprintf("- %d more %s were not listed.", omitted, noun)
 }
 
 // summaryFinalTip returns the integration commit the round ended at: the
@@ -1329,12 +1339,12 @@ func summaryLine(value string) string {
 }
 
 // summaryEntry renders one bounded summary line: the text, then the brief
-// ID it belongs to. The whole line stays within the entry bound, so no
-// untrusted text can grow the summary without limit.
-func summaryEntry(text, briefID string) string {
+// ID it belongs to. The whole line stays within the round's per-line budget,
+// so no untrusted text can grow the summary without limit.
+func summaryEntry(text, briefID string, budget int) string {
 	prefix := "- "
 	suffix := " (brief " + briefID + ")"
-	limit := maxSummaryEntryBytes - len(prefix) - len(suffix) - len(truncatedMark)
+	limit := budget - len(prefix) - len(suffix) - len(truncatedMark)
 	if limit < 0 {
 		limit = 0
 	}
