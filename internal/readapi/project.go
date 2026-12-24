@@ -528,12 +528,18 @@ func reapHolds(run *courierv1alpha1.CoderRun, marker string, markerAt *metav1.Ti
 // controller's own stopping reason for exactly that, and workspace evidence the
 // controller's gate would not accept says the same thing here. When the run
 // also carries the durable workspace-loss record the hold is sharpened: the
-// workspace is no longer reachable at all, not merely unproven. A settlement
-// that has merely not run yet is reported as unsettled rather than as unsafe,
-// and Settled and Stale release the hold — the attempt settled, or a newer
-// attempt owns the work — leaving only the phase exemption, since a
-// BlockedExternal run is never reaped and never consumes an audit-floor slot.
-// The reason vocabulary mirrors the controller's; this package only reads it.
+// workspace is no longer reachable at all, not merely unproven. The record
+// alone is enough to sharpen the hold: the controller writes it only when the
+// workspace-safety evidence does not prove the work safe, and the first
+// observation is final, so its presence is positive evidence the gate would
+// not accept — even before the UnsafeWork condition is written, because the
+// lifecycle-report gate can hold the reconcile that would write it. A
+// settlement that has merely not run yet, with no unsafe evidence and no
+// record, is reported as unsettled rather than as unsafe, and Settled and
+// Stale release the hold — the attempt settled, or a newer attempt owns the
+// work — leaving only the phase exemption, since a BlockedExternal run is
+// never reaped and never consumes an audit-floor slot. The reason vocabulary
+// mirrors the controller's; this package only reads it.
 func capacityOwnershipHold(run *courierv1alpha1.CoderRun) string {
 	if !IsCapacityExhaustionRun(run) {
 		return ""
@@ -557,7 +563,7 @@ func capacityOwnershipHold(run *courierv1alpha1.CoderRun) string {
 		}
 		break
 	}
-	if run.Status.WorkspaceSafety != nil && !capacityWorkspaceProvenSafe(run) {
+	if run.Status.WorkspaceLoss != nil || (run.Status.WorkspaceSafety != nil && !capacityWorkspaceProvenSafe(run)) {
 		return unsafeWorkspaceHold(run)
 	}
 	return "capacity recovery has not settled this attempt"

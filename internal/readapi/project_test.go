@@ -490,6 +490,25 @@ func TestProjectRunWorkspaceLossProjection(t *testing.T) {
 		t.Errorf("UnsafeWork-with-loss holds = %s", got)
 	}
 
+	// The record alone sharpens the hold before the UnsafeWork condition is
+	// written: the controller records it while the lifecycle-report gate still
+	// holds the reconcile, and with no evidence at all the fallback used to
+	// report only an unsettled settlement.
+	unrecorded := exhaustion()
+	unrecorded.Status.WorkspaceLoss = &courierv1alpha1.WorkspaceLossRecord{ObservedAt: metav1.NewTime(testNow.Add(-time.Minute))}
+	if got := fmt.Sprint(ProjectRunDetail(unrecorded, testOptions()).Reap.Holds); got != "[phase is not reap-eligible "+lostWorkspace+"]" {
+		t.Errorf("loss-record-without-condition holds = %s", got)
+	}
+
+	// The same holds when a condition with an unnamed reason is present: the
+	// record is positive evidence the safety gate would not accept.
+	unnamed := exhaustion()
+	unnamed.Status.WorkspaceLoss = &courierv1alpha1.WorkspaceLossRecord{ObservedAt: metav1.NewTime(testNow.Add(-time.Minute))}
+	unnamed.Status.Conditions = []metav1.Condition{{Type: courierv1alpha1.ConditionCapacityRecovery, Status: metav1.ConditionFalse, Reason: "PendingWriters"}}
+	if got := fmt.Sprint(ProjectRunDetail(unnamed, testOptions()).Reap.Holds); got != "[phase is not reap-eligible "+lostWorkspace+"]" {
+		t.Errorf("loss-record-with-unnamed-reason holds = %s", got)
+	}
+
 	// A settled attempt releases the hold even with a record present.
 	settled := exhaustion()
 	settled.Status.WorkspaceLoss = &courierv1alpha1.WorkspaceLossRecord{ObservedAt: metav1.NewTime(testNow.Add(-time.Minute))}
