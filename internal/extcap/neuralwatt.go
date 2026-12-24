@@ -137,9 +137,14 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 	// The included energy is a monthly allowance on every plan, so its cycle
 	// is always monthly.
 	subscription := Observation{ResetCycle: ResetCycleMonthly}
-	resetAt, err := neuralwattSubscriptionReset(sub, now)
+	resetAt, expiryBound, err := neuralwattSubscriptionReset(sub, now)
 	if err != nil {
 		return Observation{}, err
+	}
+	// The billing period bounds the expiry too: past the period end plus its
+	// tolerance the document describes a closed period, not a current allowance.
+	if !expiryBound.IsZero() && expiryBound.Before(freshUntil) {
+		freshUntil = expiryBound
 	}
 	subscription.ResetAt = resetAt
 	subscription.FreshUntil = freshUntil
@@ -241,27 +246,28 @@ func neuralwattSnapshotFresh(snapshotAt *string, now time.Time, maxAge time.Dura
 }
 
 // neuralwattSubscriptionReset returns the included-energy allowance's reset
-// instant: the billing period end, but only when the plan renews monthly. A
-// period end that already closed describes no current allowance.
-func neuralwattSubscriptionReset(sub *neuralwattSubscription, now time.Time) (time.Time, error) {
-	var resetAt time.Time
-	if sub.CurrentPeriodEnd != nil {
-		end, err := time.Parse(time.RFC3339, *sub.CurrentPeriodEnd)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("%w: the subscription period end is not an RFC 3339 timestamp", ErrInvalid)
-		}
-		if end.Before(now.Add(-neuralwattStaleTolerance)) {
-			return time.Time{}, fmt.Errorf("%w: the subscription billing period already closed", ErrStaleObservation)
-		}
-		resetAt = end
+// instant — the billing period end, but only when the plan renews monthly —
+// and the billing-period expiry bound: the period end plus its tolerance, past
+// which the document describes a closed period, not a current allowance.
+func neuralwattSubscriptionReset(sub *neuralwattSubscription, now time.Time) (time.Time, time.Time, error) {
+	if sub.CurrentPeriodEnd == nil {
+		return time.Time{}, time.Time{}, nil
+	}
+	end, err := time.Parse(time.RFC3339, *sub.CurrentPeriodEnd)
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("%w: the subscription period end is not an RFC 3339 timestamp", ErrInvalid)
+	}
+	expiryBound := end.Add(neuralwattStaleTolerance)
+	if expiryBound.Before(now) {
+		return time.Time{}, time.Time{}, fmt.Errorf("%w: the subscription billing period already closed", ErrStaleObservation)
 	}
 	// An annual plan still refreshes its included energy monthly, every 30
 	// days from the billing start date, so its period end is no refresh
 	// instant: Courier never derives a reset boundary itself.
-	if sub.BillingInterval == nil || *sub.BillingInterval != neuralwattBillingMonthly {
-		return time.Time{}, nil
+	if sub.BillingInterval != nil && *sub.BillingInterval == neuralwattBillingMonthly {
+		return end, expiryBound, nil
 	}
-	return resetAt, nil
+	return time.Time{}, expiryBound, nil
 }
 
 // neuralwattAllowanceCycle maps the allowance's stated period onto the closed

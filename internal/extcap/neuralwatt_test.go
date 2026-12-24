@@ -588,6 +588,46 @@ func TestNeuralwattObservationCarriesSnapshotExpiry(t *testing.T) {
 	}
 }
 
+// TestNeuralwattBillingPeriodBoundsExpiry pins that the observation's expiry
+// is the earlier of the snapshot-age bound and the billing period end plus its
+// tolerance: a fresh snapshot whose period closed shortly before the fetch stops
+// authorizing work at the period boundary, not a snapshot-age ahead (#984).
+func TestNeuralwattBillingPeriodBoundsExpiry(t *testing.T) {
+	cases := []struct {
+		name      string
+		periodEnd time.Time
+		wantBound time.Duration // FreshUntil minus the snapshot instant
+	}{
+		{
+			name:      "a period that closed within tolerance bounds the expiry",
+			periodEnd: neuralwattNow.Add(-30 * time.Second),
+			wantBound: 30 * time.Second,
+		},
+		{
+			name:      "a period far ahead leaves the snapshot-age bound",
+			periodEnd: neuralwattNow.Add(30 * 24 * time.Hour),
+			wantBound: neuralwattMaxSnapshotAge,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"billing_interval":"month","current_period_end":%q,"kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+					neuralwattNow.Format(time.RFC3339), tc.periodEnd.Format(time.RFC3339))
+			}))
+			defer srv.Close()
+			p := newNeuralwattTestProvider(t, neuralwattConfig(srv.URL), srv.Client(), staticToken("tok"))
+			obs, err := p.Observe(context.Background())
+			if err != nil {
+				t.Fatalf("Observe: %v", err)
+			}
+			if want := neuralwattNow.Add(tc.wantBound); !obs.FreshUntil.Equal(want) {
+				t.Fatalf("FreshUntil = %v, want %v", obs.FreshUntil, want)
+			}
+		})
+	}
+}
+
 // TestNeuralwattRegistryAgesOutAcceptedSnapshot drives the real adapter
 // through the registry: a snapshot accepted with little freshness left stops
 // authorizing work once the snapshot crosses the age bound, well inside the

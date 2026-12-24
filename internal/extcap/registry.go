@@ -178,10 +178,12 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 		// provider error strings can quote URLs that carry credentials.
 		logger.V(1).Info("external capacity fetch failed", "capacityID", rc.cfg.CapacityID, "provider", rc.cfg.ProviderName, "reason", rc.lastFailure)
 	} else {
-		// The fold forgets available across a fetch failure or a stale
-		// gap: releasing a fail-closed identity requires a reading at or
-		// above resumeAtPercent, never a retained bit plus an in-band one.
-		continuous := rc.lastFailure == "" && now.Sub(rc.observedAt) <= stalenessTTL(rc.cfg)
+		// The fold forgets available across a fetch failure, a TTL gap, or a
+		// provider-stated expiry: release from fail-closed requires a reading
+		// at or above resumeAtPercent, never a retained bit plus an in-band one.
+		continuous := rc.lastFailure == "" &&
+			now.Sub(rc.observedAt) <= stalenessTTL(rc.cfg) &&
+			(rc.freshUntil.IsZero() || !now.After(rc.freshUntil))
 		decision := rc.available && continuous
 		switch {
 		case observation.RemainingPercent <= *rc.cfg.BlockAtPercent:

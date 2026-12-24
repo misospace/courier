@@ -1279,15 +1279,20 @@ independent of the billing-period check and of `maxAgeSeconds`, which bounds
 Courier's own time since the last successful fetch. Each of them can fail the
 reading on its own.
 
-The registry also carries the snapshot's effective expiry — the snapshot
-instant plus the age bound — into the posture: a reading fails closed as
-stale at the earlier of that expiry and the check's staleness TTL, so a
-document accepted near the bound never authorizes work after its data has
-aged past it, even before the next fetch. Because a poll can land after an
-accepted document's remaining freshness is spent, the identity can hold stale
-between fetches until the next one refreshes it. The fetch decision fold keeps
-its own fetch-recency continuity, so a reading inside the hysteresis band
-still keeps the current decision.
+The registry also carries the reading's effective expiry into the posture:
+the earlier of the snapshot instant plus the age bound and — when the
+subscription states a period end — the billing period end plus its tolerance.
+A reading fails closed as stale at the earlier of that expiry and the check's
+staleness TTL, so a document accepted near the bound never authorizes work
+after its data has aged past it, even before the next fetch. Because a poll
+can land after an accepted document's remaining freshness is spent, the
+identity can hold stale between fetches until the next one refreshes it. That
+expiry breaks the decision fold's continuity: an in-band reading after an
+expiry gap fails closed instead of retaining the stale available decision,
+and releasing the identity requires a reading at or above `resumeAtPercent`.
+The break is per-observation: the band still retains a decision while the
+previous reading is fresh, so retaining across polls requires polling faster
+than the freshness bound.
 
 A document whose billing period already closed more than a minute ago fails
 closed as a stale observation, because it carries no current allowance. The
