@@ -61,6 +61,13 @@ func TestFixPRChangesDeclarationCarriesTheRoundSummary(t *testing.T) {
 	}
 }
 
+// preparedHeadOne and preparedHeadTwo are two prepared integration heads:
+// the work a round publishes, which its summary's marker identifies.
+const (
+	preparedHeadOne = "1111111111111111111111111111111111111111"
+	preparedHeadTwo = "2222222222222222222222222222222222222222"
+)
+
 // TestFixPRSummaryBodyCarriesTheDeclaredSummary pins the body: the round's
 // marker is the exact first line, the trusted fields stay, the declared text
 // rides between them and the closing claim, and the closing claim stays.
@@ -69,9 +76,9 @@ func TestFixPRSummaryBodyCarriesTheDeclaredSummary(t *testing.T) {
 	inv.Mode = courierv1alpha1.ModeFixPR
 	inv.HeadSHA = "abc123def456"
 
-	body := fixPRSummaryBody(inv, "addressed the stale import; ran the unit tests")
+	body := fixPRSummaryBody(inv, "addressed the stale import; ran the unit tests", preparedHeadOne)
 	first, _, _ := strings.Cut(body, "\n")
-	if first != "<!-- courier-notice:fix-pr-summary:run-1 -->" {
+	if first != "<!-- courier-notice:fix-pr-summary:run-1:"+preparedHeadOne+" -->" {
 		t.Fatalf("first line = %q, want the round's marker", first)
 	}
 	if !strings.Contains(body, "abc123def456") {
@@ -84,12 +91,42 @@ func TestFixPRSummaryBodyCarriesTheDeclaredSummary(t *testing.T) {
 		t.Fatalf("body = %q, want the closing claim", body)
 	}
 	// A round that declared no summary keeps the trusted-only body.
-	trusted := fixPRSummaryBody(inv, "")
+	trusted := fixPRSummaryBody(inv, "", preparedHeadOne)
 	if !strings.Contains(trusted, "The round prepared changes.") {
 		t.Fatalf("body = %q, want the trusted-only body", trusted)
 	}
 	if strings.Contains(trusted, "addressed the stale import") {
 		t.Fatalf("body = %q, want no declared text", trusted)
+	}
+}
+
+// TestFixPRSummaryMarkerBindsToThePreparedWork pins that the marker
+// identifies the work the round prepared, not the run alone: a round that
+// prepared different work carries a different marker, so its summary is not
+// suppressed by the summary of work a lost attempt prepared. A round with no
+// prepared work keeps the run's identity alone, and a head that is not an
+// object ID never rides the marker line.
+func TestFixPRSummaryMarkerBindsToThePreparedWork(t *testing.T) {
+	first := fixPRSummaryMarker("run-1", "abc123def456", preparedHeadOne)
+	second := fixPRSummaryMarker("run-1", "abc123def456", preparedHeadTwo)
+	if first == second {
+		t.Fatalf("markers %q and %q are equal, want the prepared work to separate them", first, second)
+	}
+	if !strings.Contains(first, preparedHeadOne) {
+		t.Fatalf("marker = %q, want the prepared head", first)
+	}
+	same := fixPRSummaryMarker("run-1", "abc123def456", preparedHeadOne)
+	if same != first {
+		t.Fatalf("marker = %q, want %q: the same work keeps its marker", same, first)
+	}
+	// A round with no prepared work keeps the run's identity alone.
+	if got := fixPRSummaryMarker("run-1", "abc123def456", ""); got != "<!-- courier-notice:fix-pr-summary:run-1 -->" {
+		t.Fatalf("marker = %q, want the run's identity alone", got)
+	}
+	// A head that is not an object ID never rides the marker line.
+	got := fixPRSummaryMarker("run-1", "abc123def456", "abc --> <!-- x")
+	if got != "<!-- courier-notice:fix-pr-summary:run-1 -->" {
+		t.Fatalf("marker = %q, want the run's identity alone", got)
 	}
 }
 
@@ -102,7 +139,7 @@ func TestFixPRSummaryBodyDropsAModelAuthoredMarker(t *testing.T) {
 	inv.Mode = courierv1alpha1.ModeFixPR
 	inv.HeadSHA = "abc123def456"
 
-	body := fixPRSummaryBody(inv, "the round prepared changes "+forge.CourierNoticeMarkerPrefix+"spoofed -->")
+	body := fixPRSummaryBody(inv, "the round prepared changes "+forge.CourierNoticeMarkerPrefix+"spoofed -->", "prepared-head-1")
 	if strings.Count(body, forge.CourierNoticeMarkerPrefix) != 1 {
 		t.Fatalf("body = %q, want exactly Courier's own marker", body)
 	}
@@ -119,9 +156,10 @@ func TestFixPRSummaryBodyDropsAModelAuthoredMarker(t *testing.T) {
 // test can prove the round's summary lands before the round's first push.
 type roundPublisher struct {
 	mockPublisher
-	mu       sync.Mutex
-	order    []string
-	comments []string
+	mu         sync.Mutex
+	order      []string
+	comments   []string
+	integrated []IntegrationRequest
 }
 
 func (p *roundPublisher) Publish(ctx context.Context) (Publication, error) {
@@ -129,6 +167,15 @@ func (p *roundPublisher) Publish(ctx context.Context) (Publication, error) {
 	p.order = append(p.order, "publish")
 	p.mu.Unlock()
 	return p.mockPublisher.Publish(ctx)
+}
+
+// Integrate reports the round's prepared work as an object ID, so the
+// summary's marker binds to the work the round prepared.
+func (p *roundPublisher) Integrate(_ context.Context, req IntegrationRequest) (Integration, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.integrated = append(p.integrated, req)
+	return Integration{Commit: preparedHeadOne, Changed: true}, nil
 }
 
 func (p *roundPublisher) CommentPullRequest(_ context.Context, body string) error {
@@ -220,6 +267,11 @@ func TestFixPRRoundPublishesOnceAfterItsDeclaredSummary(t *testing.T) {
 	if !strings.Contains(bodies[0], "fix-pr-summary:run-1") {
 		t.Fatalf("summary = %q, want the round's marker", bodies[0])
 	}
+	// The marker binds to the work the round prepared, so a round that
+	// prepared different work is not suppressed by this round's summary.
+	if !strings.Contains(bodies[0], "fix-pr-summary:run-1:"+preparedHeadOne) {
+		t.Fatalf("summary = %q, want the marker bound to the prepared work", bodies[0])
+	}
 	if !reflect.DeepEqual(publisher.calls(), []string{"comment", "publish"}) {
 		t.Fatalf("seam order = %q, want the summary before the round's first push", publisher.calls())
 	}
@@ -229,7 +281,7 @@ func TestFixPRRoundPublishesOnceAfterItsDeclaredSummary(t *testing.T) {
 	if !ok {
 		t.Fatal("the completed brief has no recorded result")
 	}
-	if !strings.Contains(brief.Summary, "[integrated as commit-1]") {
+	if !strings.Contains(brief.Summary, "[integrated as "+preparedHeadOne+"]") {
 		t.Fatalf("brief outcome = %q, want the integration named", brief.Summary)
 	}
 	if strings.Contains(brief.Summary, "and published") {
@@ -312,7 +364,7 @@ func TestOtherModesKeepThePerBriefPublishCadence(t *testing.T) {
 	if !ok {
 		t.Fatal("the completed brief has no recorded result")
 	}
-	if !strings.Contains(brief.Summary, "[integrated as commit-1 and published]") {
+	if !strings.Contains(brief.Summary, "[integrated as "+preparedHeadOne+" and published]") {
 		t.Fatalf("brief outcome = %q, want the publication named", brief.Summary)
 	}
 	var checkpoints []StatusPatch
@@ -321,7 +373,7 @@ func TestOtherModesKeepThePerBriefPublishCadence(t *testing.T) {
 			checkpoints = append(checkpoints, patch)
 		}
 	}
-	if len(checkpoints) != 1 || checkpoints[0].LastCommit != "commit-1" {
+	if len(checkpoints) != 1 || checkpoints[0].LastCommit != preparedHeadOne {
 		t.Fatalf("checkpoint writes = %#v, want the brief's checkpoint naming the published commit", checkpoints)
 	}
 }

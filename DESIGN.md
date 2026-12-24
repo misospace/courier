@@ -270,10 +270,15 @@ gets no such instruction, because it has no prior head and no prior finding
 to name.
 
 The summary carries the round's marker as its exact first line: Courier's own
-notice marker, with the run that owns the round as its identity. The marker is
-what makes the summary this round's own. A resumed or retried round keeps the
-marker and therefore recognizes the summary it already published, while the
-next round on the same pull request runs under a new run and a new marker.
+notice marker, with the run that owns the round and the head the round
+prepared as its identity. The marker is what makes the summary this round's
+own, and it answers one question: has this work already been summarised? A
+round that prepared the same work keeps the marker and therefore recognizes
+the summary it already published, while a round that prepared different work
+— a retry after the control pod lost the previous attempt's local tree —
+carries a different marker and posts its own summary instead of inheriting
+the lost attempt's description of the round. The next round on the same pull
+request runs under a new run and a new marker.
 Because it rides Courier's notice marker, a consumer that must not read
 Courier's own writes as participant feedback never reads the summary as a
 reviewer's comment.

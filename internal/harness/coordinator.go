@@ -16,6 +16,7 @@ import (
 	"github.com/misospace/courier/internal/devenv"
 	"github.com/misospace/courier/internal/executor"
 	"github.com/misospace/courier/internal/forge"
+	couriergit "github.com/misospace/courier/internal/git"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/protocol"
 )
@@ -1095,22 +1096,36 @@ func (c *Coordinator) BudgetConsumption() (BudgetConsumption, bool) {
 
 // fixPRSummaryScope names the producer of the follow-up summary's marker
 // line. It mirrors the legacy executor's scope (cmd/courier-executor/
-// followup_goal.go) so both paths mint the same round identity.
+// followup_goal.go) so both paths mark the same producer.
 const fixPRSummaryScope = "fix-pr-summary"
 
 // fixPRSummaryMarker returns the marker line that identifies one fix-pr
-// round's follow-up summary, in the exact format the legacy executor path
-// composes. It rides Courier's own notice marker prefix, so a consumer that
-// must not read Courier's writes as participant feedback never reads the
-// summary as a reviewer's comment, and a resumed or retried round recognizes
-// the summary it already published. The identity is the run that owns the
-// round; a run without an identity falls back to the head the round started
-// from. An empty result means the round has no marker to carry, and the path
-// posts no summary rather than one it cannot identify.
-func fixPRSummaryMarker(runID, startHead string) string {
+// round's follow-up summary. It rides Courier's own notice marker prefix, so
+// a consumer that must not read Courier's writes as participant feedback
+// never reads the summary as a reviewer's comment, and a resumed or retried
+// round recognizes the summary of the work it already published.
+//
+// The identity is the run that owns the round and the head the round
+// prepared, because the reconciliation answers one question: has this work
+// already been summarised? A round that prepared different work — a retry
+// after the control pod lost the previous attempt's local tree — carries a
+// different marker and posts its own summary instead of inheriting the lost
+// attempt's description of the round. A run without an identity falls back
+// to the head the round started from. An empty result means the round has no
+// marker to carry, and the path posts no summary rather than one it cannot
+// identify.
+func fixPRSummaryMarker(runID, startHead, preparedHead string) string {
 	identity := markerIdentity(runID)
 	if identity == "" {
 		identity = shortCommitHead(strings.TrimSpace(startHead))
+	}
+	prepared := markerHead(preparedHead)
+	if prepared != "" {
+		if identity == "" {
+			identity = prepared
+		} else {
+			identity += ":" + prepared
+		}
 	}
 	if identity == "" {
 		return ""
@@ -1118,10 +1133,21 @@ func fixPRSummaryMarker(runID, startHead string) string {
 	return forge.CourierNoticeMarkerPrefix + fixPRSummaryScope + ":" + identity + " -->"
 }
 
+// markerHead reduces a prepared head to the characters a marker line may
+// carry. Only a git object ID may ride the marker line, so anything that is
+// not one is dropped rather than trusted into the marker's first line.
+func markerHead(head string) string {
+	trimmed := strings.TrimSpace(head)
+	if !couriergit.ValidOID(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
 // markerIdentity reduces a run identity to the characters a marker line may
-// carry, mirroring the legacy executor's reduction so both paths mint the
-// same marker: a newline or a comment terminator inside the identity would
-// break the marker as a first line.
+// carry, mirroring the legacy executor's reduction so both paths reduce an
+// identity the same way: a newline or a comment terminator inside the
+// identity would break the marker as a first line.
 func markerIdentity(runID string) string {
 	var b strings.Builder
 	for _, r := range strings.TrimSpace(runID) {
@@ -1157,8 +1183,12 @@ func shortCommitHead(head string) string {
 // posts it before the run declares its outcome and when finish posts it
 // after. An empty result means the round has no marker to carry and posts
 // no summary.
-func fixPRSummaryBody(inv executor.Invocation, declared string) string {
-	marker := fixPRSummaryMarker(inv.RunName, inv.HeadSHA)
+//
+// preparedHead is the head of the work the round prepared: it rides the
+// marker, so the reconciliation binds to the work being published rather
+// than to the run alone.
+func fixPRSummaryBody(inv executor.Invocation, declared, preparedHead string) string {
+	marker := fixPRSummaryMarker(inv.RunName, inv.HeadSHA, preparedHead)
 	if marker == "" {
 		return ""
 	}
@@ -1189,6 +1219,20 @@ func declaredRoundText(declared string) string {
 		return ""
 	}
 	return text
+}
+
+// preparedWorkHead reports the head of the work this incarnation prepared:
+// the last integration commit the round's briefs produced. It identifies the
+// round's work for the summary's marker, so a round that prepared different
+// work posts its own summary instead of inheriting a lost attempt's.
+func (c *Coordinator) preparedWorkHead() string {
+	briefs := c.briefs.CompletedBriefs()
+	for i := len(briefs) - 1; i >= 0; i-- {
+		if commit := strings.TrimSpace(briefs[i].Commit); commit != "" {
+			return commit
+		}
+	}
+	return ""
 }
 
 // postFixPRSummary posts one follow-up summary body on the run's pinned
@@ -1273,7 +1317,7 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 				// classified rather than pushing a head whose round summary is
 				// missing. The comment travels the publisher's trusted broker
 				// route, never the model-facing read-only forge surface.
-				if err := c.postFixPRSummary(ctx, fixPRSummaryBody(inv, declaredSummary)); err != nil {
+				if err := c.postFixPRSummary(ctx, fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead())); err != nil {
 					var blocked *PublicationBlockedError
 					if errors.As(err, &blocked) {
 						return executor.HarnessResult{
@@ -1498,7 +1542,7 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 		// about to make the round's first push: the summary posts first,
 		// exactly as the declared ending posts it. The model never declared
 		// the round's summary, so the body carries the trusted fallback.
-		if err := c.postFixPRSummary(ctx, fixPRSummaryBody(inv, "")); err != nil {
+		if err := c.postFixPRSummary(ctx, fixPRSummaryBody(inv, "", c.preparedWorkHead())); err != nil {
 			var blocked *PublicationBlockedError
 			if errors.As(err, &blocked) {
 				return executor.HarnessResult{
