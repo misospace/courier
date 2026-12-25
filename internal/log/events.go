@@ -184,7 +184,10 @@ const (
 	// replay the engine declines at its publication boundary — the pinned
 	// request was retargeted, closed, or unreadable while the bounded checks
 	// ran — carries detail status "not-authorized" and stops the run without
-	// publishing.
+	// publishing. A conflict whose file is over the model prompt bound
+	// carries detail status "full-context" and the reason (#1095): the file
+	// was never sent truncated, so the conflict needs the full-context
+	// coordinator and the run continues on the ordinary path.
 	EventRebasePreflight = "rebase.preflight"
 	// EventRunSurface reports the run's model-surface provenance (#730):
 	// the schema version, the digest, and the canonical encoding that

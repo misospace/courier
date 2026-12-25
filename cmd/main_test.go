@@ -1615,10 +1615,12 @@ func TestDefaultProbeImageMatchesChartValue(t *testing.T) {
 
 func TestValidateRebaseModelAssistFlags(t *testing.T) {
 	tests := []struct {
-		name       string
-		enabled    bool
-		gatewayURL string
-		wantErr    string // substring required in the error; empty means no error
+		name         string
+		enabled      bool
+		gatewayURL   string
+		maxFileBytes int
+		maxDiffBytes int
+		wantErr      string // substring required in the error; empty means no error
 	}{
 		{name: "disabled needs no gateway"},
 		{name: "enabled with gateway", enabled: true, gatewayURL: "http://gateway:4000/v1"},
@@ -1633,10 +1635,27 @@ func TestValidateRebaseModelAssistFlags(t *testing.T) {
 			gatewayURL: "   ",
 			wantErr:    "--rebase-model-gateway-url is not set",
 		},
+		{
+			name:         "configured bounds",
+			enabled:      true,
+			gatewayURL:   "http://gateway:4000/v1",
+			maxFileBytes: 131072,
+			maxDiffBytes: 65536,
+		},
+		{
+			name:         "negative file bound",
+			maxFileBytes: -1,
+			wantErr:      "--rebase-model-assist-max-file-bytes must not be negative",
+		},
+		{
+			name:         "negative diff bound",
+			maxDiffBytes: -1,
+			wantErr:      "--rebase-model-assist-max-diff-bytes must not be negative",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			err := validateRebaseModelAssistFlags(test.enabled, test.gatewayURL)
+			err := validateRebaseModelAssistFlags(test.enabled, test.gatewayURL, test.maxFileBytes, test.maxDiffBytes)
 			if test.wantErr == "" {
 				if err != nil {
 					t.Fatalf("validateRebaseModelAssistFlags() error = %v, want nil", err)

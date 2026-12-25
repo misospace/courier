@@ -15,7 +15,10 @@ forge reports conflicting with its live base replays the branch before any
 workspace preparation, under the same lease and the same mechanical rules
 described below. This is why a conflicting pull request that carries review
 feedback is not handed to the rebase queue — the replay happens inside the fix
-run.
+run. A conflict the replay cannot resolve because a file is over the model
+prompt bound is not a decision at all (#1095). The file is never sent
+truncated. The pre-flight falls through to the ordinary path, and the merge
+preparation leaves the conflict for the full-context coordinator to resolve.
 
 ## What a rebase run is
 
@@ -486,6 +489,34 @@ published and unresolved endings alike.
 
 Because these variables are rendered only on rebase-mode pods, a fix-pr run's
 pre-flight replay always runs the closed mechanical rules alone.
+
+### Prompt bounds (#1095)
+
+The prompt carries a bounded amount of repository content. It carries at most
+64 KiB of one conflicted file and at most 32 KiB of one side's diff. The
+operator configures both bounds with the manager flags
+`--rebase-model-assist-max-file-bytes` and
+`--rebase-model-assist-max-diff-bytes`. The pods that resolve conflicts
+(rebase and fix-pr) receive the values as
+`COURIER_REBASE_ASSIST_MAX_FILE_BYTES` and `COURIER_REBASE_ASSIST_MAX_DIFF_BYTES`.
+Zero is the default and keeps the built-in bound. The manager refuses a
+negative value at startup, and the executor fails the run closed when an
+environment value is malformed.
+
+A bound is a prompt bound, never a resolution bound. The diff evidence is
+truncated at its bound and marked as truncated. The engine never sends a
+conflicted file over the file bound as a truncated prefix. A truncated file
+cannot be resolved whole, so the engine does not ask the model to resolve it.
+The engine stops the round and reports the conflict as an oversized input with
+the file, its size, and the bound.
+
+An input-size limitation is not a decision for a human. In the fix-pr
+pre-flight, an oversized conflict falls through to the ordinary path instead
+of ending the run for a human. The merge preparation leaves the conflict
+markers, and the full-context coordinator resolves the conflict with the whole
+file in its context. The pre-flight reports the routing on the
+`rebase.preflight` run event with detail status "full-context" and the reason.
+If a deployment wants the model to carry bigger files, it raises the bound.
 
 The cross-repository capability negotiation that would let Dispatch route
 model-backed rebase work is not settled yet (misospace/dispatch#1540). The

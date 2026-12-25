@@ -109,6 +109,99 @@ func TestBuildCoordinatorPodCarriesRebaseModelAssistEnv(t *testing.T) {
 	}
 }
 
+// The prompt bounds ride the pods that resolve conflicts: a rebase pod and
+// the fix-pr pod whose pre-flight replays the branch. They are emitted only
+// when the capability is enabled and a bound is configured — absence means
+// the built-in default — and never on a resolve-issue or contribute pod.
+func TestBuildCoordinatorPodCarriesRebaseAssistBounds(t *testing.T) {
+	lane := &courierv1alpha1.LaneProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "local", Namespace: "runs"},
+		Spec:       courierv1alpha1.LaneProfileSpec{Roles: map[string]string{"coordinator": "test/model"}},
+	}
+	envByName := func(pod *corev1.Pod) map[string]corev1.EnvVar {
+		values := map[string]corev1.EnvVar{}
+		for _, env := range pod.Spec.Containers[0].Env {
+			values[env.Name] = env
+		}
+		return values
+	}
+	runFor := func(mode courierv1alpha1.Mode) *courierv1alpha1.CoderRun {
+		ref := 42
+		if mode == courierv1alpha1.ModeContribute {
+			ref = 0
+		}
+		return &courierv1alpha1.CoderRun{
+			ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "runs", UID: types.UID("uid-1")},
+			Spec: courierv1alpha1.CoderRunSpec{
+				Mode: mode, Repo: "acme/widgets", Ref: ref, Lane: "local",
+			},
+		}
+	}
+	const fileEnv = EnvRebaseAssistMaxFileBytes
+	const diffEnv = EnvRebaseAssistMaxDiffBytes
+
+	// Enabled with bounds: both the rebase pod and the fix-pr pod carry them.
+	for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeRebase, courierv1alpha1.ModeFixPR} {
+		pod, err := BuildCoordinatorPod(runFor(mode), lane, PodConfig{
+			Image:                    "example/test",
+			RebaseModelAssist:        true,
+			ModelGatewayURL:          "http://gateway:4000/v1",
+			RebaseAssistMaxFileBytes: 131072,
+			RebaseAssistMaxDiffBytes: 65536,
+		})
+		if err != nil {
+			t.Fatalf("BuildCoordinatorPod(%s) error = %v", mode, err)
+		}
+		values := envByName(pod)
+		if got := values[fileEnv]; got.Value != "131072" {
+			t.Fatalf("%s pod %s = %+v, want the configured file bound", mode, fileEnv, got)
+		}
+		if got := values[diffEnv]; got.Value != "65536" {
+			t.Fatalf("%s pod %s = %+v, want the configured diff bound", mode, diffEnv, got)
+		}
+	}
+
+	// A pod of another mode never carries the bounds: they configure the
+	// rebase conflict path only.
+	for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeResolveIssue, courierv1alpha1.ModeContribute} {
+		pod, err := BuildCoordinatorPod(runFor(mode), lane, PodConfig{
+			Image:                    "example/test",
+			RebaseModelAssist:        true,
+			ModelGatewayURL:          "http://gateway:4000/v1",
+			RebaseAssistMaxFileBytes: 131072,
+			RebaseAssistMaxDiffBytes: 65536,
+			Contribution:             ContributionExecution{Goal: "contribute the change", BaseRef: "main"},
+		})
+		if err != nil {
+			t.Fatalf("BuildCoordinatorPod(%s) error = %v", mode, err)
+		}
+		values := envByName(pod)
+		for _, name := range []string{fileEnv, diffEnv} {
+			if _, ok := values[name]; ok {
+				t.Fatalf("a %s pod must not carry %s", mode, name)
+			}
+		}
+	}
+
+	// No bound configured and a disabled capability both render nothing:
+	// the built-in default is the fail-closed absence.
+	for name, cfg := range map[string]PodConfig{
+		"no bound": {Image: "example/test", RebaseModelAssist: true, ModelGatewayURL: "http://gateway:4000/v1"},
+		"disabled": {Image: "example/test", RebaseAssistMaxFileBytes: 131072, RebaseAssistMaxDiffBytes: 65536},
+	} {
+		pod, err := BuildCoordinatorPod(runFor(courierv1alpha1.ModeRebase), lane, cfg)
+		if err != nil {
+			t.Fatalf("BuildCoordinatorPod(%s) error = %v", name, err)
+		}
+		values := envByName(pod)
+		for _, variable := range []string{fileEnv, diffEnv} {
+			if _, ok := values[variable]; ok {
+				t.Fatalf("%s configuration must not emit %s", name, variable)
+			}
+		}
+	}
+}
+
 // The assist flag must reach the rendered goal, not just the environment:
 // the goal the pod carries is what the coordinator model reads as its
 // contract, so an assist-enabled rebase pod must carry the assist-authorized

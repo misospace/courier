@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,7 +37,15 @@ func (f *fakeResolver) Resolve(ctx context.Context, req AssistRequest) (*AssistR
 
 func executeAssisted(t *testing.T, f fixture, expectedHead string, resolver ModelResolver) Result {
 	t.Helper()
-	result, err := Execute(context.Background(), Options{
+	return executeAssistedWith(t, f, expectedHead, resolver, nil)
+}
+
+// executeAssistedWith runs one assisted attempt and lets the caller adjust
+// the options — the operator-configurable prompt bounds among them — before
+// the engine sees them.
+func executeAssistedWith(t *testing.T, f fixture, expectedHead string, resolver ModelResolver, adjust func(*Options)) Result {
+	t.Helper()
+	opts := Options{
 		Repo:            "acme/widgets",
 		Base:            f.base,
 		Branch:          f.branch,
@@ -47,11 +56,29 @@ func executeAssisted(t *testing.T, f fixture, expectedHead string, resolver Mode
 		ModelResolver:   resolver,
 		LockfileTimeout: 30 * time.Second,
 		CheckTimeout:    30 * time.Second,
-	})
+	}
+	if adjust != nil {
+		adjust(&opts)
+	}
+	result, err := Execute(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 	return result
+}
+
+// oversizedConflictFile renders one conflicted file whose size is past the
+// default model prompt bound: the filler lines grow the file, and the tail
+// marker proves that a request carried the whole file rather than a prefix.
+func oversizedConflictFile(value string) string {
+	var b strings.Builder
+	b.WriteString("package main\n\nfunc main() {\n")
+	for i := 0; i < 2000; i++ {
+		fmt.Fprintf(&b, "\t// filler %d keeps the conflicted file past the model prompt bound\n", i)
+	}
+	fmt.Fprintf(&b, "\tx := %s\n\t_ = x\n}\n", value)
+	b.WriteString("// TAIL-MARKER\n")
+	return b.String()
 }
 
 // A two-sided code conflict the mechanical rules reject is resolved by the
@@ -226,6 +253,111 @@ func TestNilResolverLeavesNoAssistReport(t *testing.T) {
 	}
 	if result.Assist != nil {
 		t.Fatalf("assist report = %#v, want nil for a nil resolver", result.Assist)
+	}
+}
+
+// A conflicted file over the model prompt bound is an input-size limitation,
+// not a decision: the model is never asked, so no truncated content ever
+// reaches it, and the conflict is routed to a full-context worker instead of
+// ending the attempt as a human question.
+func TestAssistOversizedConflictIsNotSentTruncated(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"big.go": oversizedConflictFile("3")},
+		map[string]string{"big.go": oversizedConflictFile("2")},
+	)
+	resolver := &fakeResolver{res: &AssistResolution{
+		Files: map[string]string{"big.go": oversizedConflictFile("5")},
+		Model: "litellm/test-model",
+	}}
+	result := executeAssisted(t, f, f.head, resolver)
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if resolver.calls != 0 {
+		t.Fatalf("resolver calls = %d, want no model turn: the conflict never fits one prompt", resolver.calls)
+	}
+	if result.Assist != nil {
+		t.Fatalf("assist report = %#v, want none: no ask was issued", result.Assist)
+	}
+	if result.Conflict == nil || !result.Conflict.OversizedInput {
+		t.Fatalf("conflict = %#v, want the oversized-input verdict", result.Conflict)
+	}
+	if len(result.Conflict.Files) != 1 || result.Conflict.Files[0] != "big.go" {
+		t.Fatalf("conflict files = %v, want big.go", result.Conflict.Files)
+	}
+	if !strings.Contains(result.Reason, "prompt bound") || !strings.Contains(result.Reason, "full-context") {
+		t.Fatalf("reason = %q, want the prompt-bound and full-context routing", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched lease head", got)
+	}
+}
+
+// The prompt bound is operator configuration: a bound past the conflicted
+// file's size lets the very same conflict reach the model whole, with no
+// truncation note, and the model's resolution publishes.
+func TestAssistOversizedConflictResolvesUnderRaisedBound(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"big.go": oversizedConflictFile("3")},
+		map[string]string{"big.go": oversizedConflictFile("2")},
+	)
+	resolver := &fakeResolver{res: &AssistResolution{
+		Files: map[string]string{"big.go": oversizedConflictFile("5")},
+		Model: "litellm/test-model",
+	}}
+	result := executeAssistedWith(t, f, f.head, resolver, func(opts *Options) {
+		opts.AssistMaxFileBytes = 1 << 20
+	})
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if resolver.calls != 1 {
+		t.Fatalf("resolver calls = %d, want exactly one turn", resolver.calls)
+	}
+	if len(resolver.last.Conflicts) != 1 || resolver.last.Conflicts[0].Path != "big.go" {
+		t.Fatalf("request conflicts = %#v, want the marked big.go conflict", resolver.last.Conflicts)
+	}
+	content := resolver.last.Conflicts[0].Content
+	if len(content) <= DefaultAssistMaxFileBytes {
+		t.Fatalf("request conflict content is %d bytes, want the whole file past the default bound", len(content))
+	}
+	if !strings.Contains(content, "TAIL-MARKER") {
+		t.Fatalf("request conflict content is missing the tail marker: the file was truncated")
+	}
+	if strings.Contains(content, "truncated") {
+		t.Fatalf("request conflict content carries a truncation note: the file was truncated")
+	}
+	data, err := os.ReadFile(filepath.Join(f.workspace, "big.go"))
+	if err != nil || !strings.Contains(string(data), "x := 5") {
+		t.Fatalf("resolved file = %q (%v), want the model's content", data, err)
+	}
+	if got := remoteHead(t, f); got != result.Head {
+		t.Fatalf("remote head = %q, want the published rebased head", got)
+	}
+}
+
+// The diff bound is operator configuration too: a smaller bound truncates
+// the prompt's diff evidence to exactly that many bytes.
+func TestAssistDiffBoundIsConfigurable(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"code.go": "package main\n\nfunc main() {\n\tx := 3\n\t_ = x\n}\n"},
+		map[string]string{"code.go": "package main\n\nfunc main() {\n\tx := 2\n\t_ = x\n}\n"},
+	)
+	resolver := &fakeResolver{res: &AssistResolution{
+		Files: map[string]string{"code.go": "package main\n\nfunc main() {\n\tx := 5\n\t_ = x\n}\n"},
+		Model: "litellm/test-model",
+	}}
+	result := executeAssistedWith(t, f, f.head, resolver, func(opts *Options) {
+		opts.AssistMaxDiffBytes = 32
+	})
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if len(resolver.last.PRDiff) > 32 {
+		t.Fatalf("PR diff is %d bytes, want the configured 32-byte bound", len(resolver.last.PRDiff))
+	}
+	if len(resolver.last.BaseDiff) > 32 {
+		t.Fatalf("base diff is %d bytes, want the configured 32-byte bound", len(resolver.last.BaseDiff))
 	}
 }
 

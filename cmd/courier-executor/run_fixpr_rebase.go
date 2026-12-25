@@ -29,8 +29,12 @@ import (
 // rules, its bounded checks, and its publication leased to the head admission
 // pinned: never a merge, never an unleased rewrite. A semantic conflict ends
 // the run for a human with the conflicting files named and the remote branch
-// untouched; a writer that moved the branch declines the replay, and the run
-// continues on the ordinary path, whose pushes are fast-forward only. Because a
+// untouched; a conflict whose file is over the model prompt bound is not a
+// decision at all (#1095) — the file was never sent truncated — so the
+// pre-flight falls through to the ordinary path, whose merge preparation
+// leaves the conflict markers for the full-context coordinator to resolve. A
+// writer that moved the branch declines the replay, and the run continues on
+// the ordinary path, whose pushes are fast-forward only. Because a
 // retarget or a close leaves the head OID the lease checks unchanged, the engine
 // re-reads the pinned request at its publication seam and stops with nothing
 // published if it is no longer open or no longer names this head and base — a
@@ -168,17 +172,19 @@ func rebaseConflictingFixPRBranch(ctx context.Context, report reporter, cfg conf
 		return ""
 	}
 	result, err := rebase.Execute(ctx, rebase.Options{
-		Repo:            cfg.Repo,
-		Base:            cfg.Base,
-		Branch:          cfg.Branch,
-		ExpectedHead:    leaseHead,
-		Workspace:       workspace.Directory,
-		RemoteURL:       cfg.RemoteURL,
-		BaseRemoteURL:   cfg.BaseRemoteURL,
-		Goal:            cfg.Goal,
-		ModelResolver:   resolver,
-		LockfileTimeout: rebase.DefaultLockfileTimeout,
-		Authorize:       authorize,
+		Repo:               cfg.Repo,
+		Base:               cfg.Base,
+		Branch:             cfg.Branch,
+		ExpectedHead:       leaseHead,
+		Workspace:          workspace.Directory,
+		RemoteURL:          cfg.RemoteURL,
+		BaseRemoteURL:      cfg.BaseRemoteURL,
+		Goal:               cfg.Goal,
+		ModelResolver:      resolver,
+		AssistMaxFileBytes: cfg.RebaseAssistMaxFileBytes,
+		AssistMaxDiffBytes: cfg.RebaseAssistMaxDiffBytes,
+		LockfileTimeout:    rebase.DefaultLockfileTimeout,
+		Authorize:          authorize,
 	})
 	if err != nil {
 		report.terminate(termination{Phase: "Failed", Result: "failure", ExitCode: exitFailed, Reason: err.Error(), Category: terminalCategoryExecutorCrash})
@@ -194,6 +200,18 @@ func rebaseConflictingFixPRBranch(ctx context.Context, report reporter, cfg conf
 		report.eventVerbose(courierlog.EventRebasePreflight, courierlog.StatusOK, preflightEventPayload(result))
 		return 0, false
 	case rebase.OutcomeSemanticConflict:
+		if result.Conflict != nil && result.Conflict.OversizedInput {
+			// A conflicted file over the model prompt bound is an
+			// input-size limitation, not a decision a human has to make:
+			// the file was never sent truncated, and the ordinary path
+			// prepares the merge with its conflict markers for the
+			// full-context coordinator to resolve.
+			payload := preflightEventPayload(result)
+			payload["status"] = "full-context"
+			payload["reason"] = result.Reason
+			report.eventVerbose(courierlog.EventRebasePreflight, courierlog.StatusOK, payload)
+			return 0, false
+		}
 		reason := result.Reason
 		if result.Conflict != nil && len(result.Conflict.Files) > 0 {
 			reason = fmt.Sprintf("%s (files: %s)", reason, strings.Join(result.Conflict.Files, ", "))
