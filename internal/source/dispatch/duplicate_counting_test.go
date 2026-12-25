@@ -153,7 +153,7 @@ func duplicateCountingCounter(t *testing.T, reg *prometheus.Registry, name strin
 func TestNoDoubleCountBetweenCoreAndConnectorDiagnostics(t *testing.T) {
 	f := newDuplicateCountingFixture(t)
 
-	coreLabels := map[string]string{"source": duplicateCountingSource, "lane": duplicateCountingLane, "queue": duplicateCountingQueue}
+	coreLabels := map[string]string{"source": duplicateCountingSource, "lane": duplicateCountingLane, "queue": duplicateCountingQueue, "agent": ""}
 	connectorLabels := map[string]string{
 		"connector": defaultConnectorName,
 		"signal":    connector.SignalProtocolError,
@@ -201,7 +201,7 @@ func TestNoDoubleCountBetweenCoreAndConnectorDiagnostics(t *testing.T) {
 	expectedCore := `
 # HELP courier_source_discovery_failures_total Source calls that returned an error.
 # TYPE courier_source_discovery_failures_total counter
-courier_source_discovery_failures_total{lane="local",queue="test-queue",source="dispatch"} 1
+courier_source_discovery_failures_total{agent="",lane="local",queue="test-queue",source="dispatch"} 1
 `
 	if err := testutil.CollectAndCompare(f.reg, strings.NewReader(expectedCore), metricDiscoveryFailuresTotal); err != nil {
 		t.Fatalf("core discovery failure series: %v", err)
@@ -229,7 +229,7 @@ courier_connector_diagnostics_total{connector="dispatch",reason="unknown",signal
 func TestNoDoubleCountJoinsOneFailurePerCycle(t *testing.T) {
 	f := newDuplicateCountingFixture(t)
 
-	coreLabels := map[string]string{"source": duplicateCountingSource, "lane": duplicateCountingLane, "queue": duplicateCountingQueue}
+	coreLabels := map[string]string{"source": duplicateCountingSource, "lane": duplicateCountingLane, "queue": duplicateCountingQueue, "agent": ""}
 	connectorLabels := map[string]string{
 		"connector": defaultConnectorName,
 		"signal":    connector.SignalProtocolError,

@@ -238,6 +238,38 @@ func assertNaNIdentity(t *testing.T, v promql.Vector, want map[string]string) {
 	}
 }
 
+// assertNaNIdentities asserts that the vector holds exactly one NaN sample per
+// requested identity and no other samples: every missing state keeps its own
+// marker, and none of them is a measured zero.
+func assertNaNIdentities(t *testing.T, v promql.Vector, wants []map[string]string) {
+	t.Helper()
+	if len(v) != len(wants) {
+		t.Fatalf("want %d NaN samples, got %v", len(wants), sampleKeys(v))
+	}
+	for _, want := range wants {
+		found := false
+		for _, s := range v {
+			if !math.IsNaN(s.F) {
+				continue
+			}
+			match := true
+			for label, value := range want {
+				if s.Metric.Get(label) != value {
+					match = false
+					break
+				}
+			}
+			if match {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("want a NaN sample for %v, got %v", want, sampleKeys(v))
+		}
+	}
+}
+
 // assertSingleIdentity asserts that the vector holds exactly one sample and
 // that it belongs to the given identity.
 func assertSingleIdentity(t *testing.T, v promql.Vector, want map[string]string) {
@@ -278,26 +310,33 @@ func TestDashboardHasNoGlobalAbsentFallback(t *testing.T) {
 
 // TestDashboardMissingStateKeepsEveryIdentity covers the three panels that
 // render a state with no metric of its own. The missing state must be shown
-// per identity: a source/lane binding that never succeeded, a lane whose
-// unsettled report has no age, a lane with no unsettled report, a phase
-// retained without an age, a phase with no retained run. A global absent()
-// would drop the missing identity as soon as any peer identity had a series.
+// per identity: a binding that never succeeded, a lane whose unsettled report
+// has no age, a lane with no unsettled report, a phase retained without an
+// age, a phase with no retained run. A global absent() would drop the missing
+// identity as soon as any peer identity had a series.
 func TestDashboardMissingStateKeepsEveryIdentity(t *testing.T) {
 	d := loadDashboard(t)
 
 	t.Run("discovery freshness keeps the never-succeeded binding", func(t *testing.T) {
 		script := `load 30s
-  courier_source_discovery_attempts_total{source="dispatch",lane="main",queue="q"} 4x20
+  courier_source_discovery_attempts_total{source="dispatch",lane="main",queue="qa"} 4x20
+  courier_source_discovery_attempts_total{source="dispatch",lane="main",queue="qb"} 7x20
   courier_source_discovery_attempts_total{source="dispatch",lane="other",queue="q"} 7x20
-  courier_source_last_success_timestamp_seconds{source="dispatch",lane="main",queue="q"} 1700000000x20
+  courier_source_last_success_timestamp_seconds{source="dispatch",lane="main",queue="qa"} 1700000000x20
 `
 		st := loadStorage(t, script)
 		panel := panelByID(t, d, 3)
 		primary := evalAt(t, st, targetByRefID(t, panel, "A").Expr, 300*time.Second)
-		assertSingleIdentity(t, primary, map[string]string{"source": "dispatch", "lane": "main"})
+		assertSingleIdentity(t, primary, map[string]string{"source": "dispatch", "lane": "main", "queue": "qa"})
+		assertNoIdentity(t, primary, "queue", "qb")
 		assertNoIdentity(t, primary, "lane", "other")
-		assertNaNIdentity(t, evalAt(t, st, targetByRefID(t, panel, "B").Expr, 300*time.Second),
-			map[string]string{"source": "dispatch", "lane": "other"})
+		// Both never-succeeded bindings keep their own NaN marker: a
+		// (source, lane)-only join would let qa's success suppress the
+		// sibling queue qb's missing state on the same lane.
+		assertNaNIdentities(t, evalAt(t, st, targetByRefID(t, panel, "B").Expr, 300*time.Second), []map[string]string{
+			{"source": "dispatch", "lane": "main", "queue": "qb"},
+			{"source": "dispatch", "lane": "other", "queue": "q"},
+		})
 	})
 
 	t.Run("lifecycle keeps the lane with an unknown age and the lane with no unsettled report", func(t *testing.T) {

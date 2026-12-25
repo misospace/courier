@@ -17,20 +17,20 @@ import (
 
 const transitionGaugeName = "courier_source_last_transition_timestamp_seconds"
 
-// bindingLabels names one binding's {source, lane, queue} series.
-func bindingLabels(sourceName, laneName, queueName string) map[string]string {
-	return map[string]string{"source": sourceName, "lane": laneName, "queue": queueName}
+// bindingLabels names one binding's {source, lane, queue, agent} series.
+func bindingLabels(sourceName, laneName, queueName, agentName string) map[string]string {
+	return map[string]string{"source": sourceName, "lane": laneName, "queue": queueName, "agent": agentName}
 }
 
 // pausedSeriesLabels names one binding's paused-gauge series for a reason.
-func pausedSeriesLabels(sourceName, laneName, queueName, reason string) map[string]string {
-	return map[string]string{"source": sourceName, "lane": laneName, "queue": queueName, "reason": reason}
+func pausedSeriesLabels(sourceName, laneName, queueName, agentName, reason string) map[string]string {
+	return map[string]string{"source": sourceName, "lane": laneName, "queue": queueName, "agent": agentName, "reason": reason}
 }
 
 // transitionValue reads the binding's last-transition gauge.
-func transitionValue(t *testing.T, reg *prometheus.Registry, sourceName, laneName, queueName string) (float64, bool) {
+func transitionValue(t *testing.T, reg *prometheus.Registry, sourceName, laneName, queueName, agentName string) (float64, bool) {
 	t.Helper()
-	return gaugeSeriesIfPresent(t, reg, transitionGaugeName, bindingLabels(sourceName, laneName, queueName))
+	return gaugeSeriesIfPresent(t, reg, transitionGaugeName, bindingLabels(sourceName, laneName, queueName, agentName))
 }
 
 // waitForCondition polls cond until it holds or the deadline passes.
@@ -66,7 +66,7 @@ func (a *olderSourceAdapter) Resolve(context.Context, WorkItem) error           
 // transitionPresent reports whether the binding carries a transition series in
 // already-gathered families, so a concurrent scraper can assert the
 // paused-gauge/transition pairing on one snapshot.
-func transitionPresent(families []*dto.MetricFamily, sourceName, laneName, queueName string) bool {
+func transitionPresent(families []*dto.MetricFamily, sourceName, laneName, queueName, agentName string) bool {
 	for _, f := range families {
 		if f.GetName() != transitionGaugeName {
 			continue
@@ -76,7 +76,7 @@ func transitionPresent(families []*dto.MetricFamily, sourceName, laneName, queue
 			for _, lp := range m.GetLabel() {
 				byName[lp.GetName()] = lp.GetValue()
 			}
-			if byName["source"] == sourceName && byName["lane"] == laneName && byName["queue"] == queueName {
+			if byName["source"] == sourceName && byName["lane"] == laneName && byName["queue"] == queueName && byName["agent"] == agentName {
 				return true
 			}
 		}
@@ -98,40 +98,40 @@ func TestBindingAvailabilityTransitionGauge(t *testing.T) {
 		laneName   = "local"
 	)
 
-	if _, ok := transitionValue(t, reg, sourceName, laneName, testQueue); ok {
+	if _, ok := transitionValue(t, reg, sourceName, laneName, testQueue, testSourceAgent); ok {
 		t.Fatal("transition gauge present before any observation, want absent")
 	}
 
-	metrics.SetPaused(sourceName, laneName, testQueue, "lane-waiting")
-	if v, ok := transitionValue(t, reg, sourceName, laneName, testQueue); !ok || v != float64(clock.Unix()) {
+	metrics.SetPaused(sourceName, laneName, testQueue, testSourceAgent, "lane-waiting")
+	if v, ok := transitionValue(t, reg, sourceName, laneName, testQueue, testSourceAgent); !ok || v != float64(clock.Unix()) {
 		t.Fatalf("transition after first observation = (%v, %v), want (%v, true)", v, ok, float64(clock.Unix()))
 	}
 
 	// A repeat of the same reason is not a transition, even when the clock
 	// moves: the stamp must not advance.
 	clock = clock.Add(time.Hour)
-	metrics.SetPaused(sourceName, laneName, testQueue, "lane-waiting")
-	if v, ok := transitionValue(t, reg, sourceName, laneName, testQueue); !ok || v != float64(metricsClock.Unix()) {
+	metrics.SetPaused(sourceName, laneName, testQueue, testSourceAgent, "lane-waiting")
+	if v, ok := transitionValue(t, reg, sourceName, laneName, testQueue, testSourceAgent); !ok || v != float64(metricsClock.Unix()) {
 		t.Fatalf("transition after repeat reason = (%v, %v), want unchanged (%v, true)", v, ok, float64(metricsClock.Unix()))
 	}
 
 	clock = clock.Add(time.Hour)
-	metrics.SetPaused(sourceName, laneName, testQueue, "lane-suspended")
-	if v, ok := transitionValue(t, reg, sourceName, laneName, testQueue); !ok || v != float64(clock.Unix()) {
+	metrics.SetPaused(sourceName, laneName, testQueue, testSourceAgent, "lane-suspended")
+	if v, ok := transitionValue(t, reg, sourceName, laneName, testQueue, testSourceAgent); !ok || v != float64(clock.Unix()) {
 		t.Fatalf("transition after reason change = (%v, %v), want (%v, true)", v, ok, float64(clock.Unix()))
 	}
 
 	// Resuming is a transition too.
 	clock = clock.Add(time.Hour)
-	metrics.ClearPaused(sourceName, laneName, testQueue)
-	if v, ok := transitionValue(t, reg, sourceName, laneName, testQueue); !ok || v != float64(clock.Unix()) {
+	metrics.ClearPaused(sourceName, laneName, testQueue, testSourceAgent)
+	if v, ok := transitionValue(t, reg, sourceName, laneName, testQueue, testSourceAgent); !ok || v != float64(clock.Unix()) {
 		t.Fatalf("transition after resume = (%v, %v), want (%v, true)", v, ok, float64(clock.Unix()))
 	}
 
 	// A repeated clear is not a transition either.
 	clock = clock.Add(time.Hour)
-	metrics.ClearPaused(sourceName, laneName, testQueue)
-	if v, ok := transitionValue(t, reg, sourceName, laneName, testQueue); !ok || v != float64(clock.Add(-time.Hour).Unix()) {
+	metrics.ClearPaused(sourceName, laneName, testQueue, testSourceAgent)
+	if v, ok := transitionValue(t, reg, sourceName, laneName, testQueue, testSourceAgent); !ok || v != float64(clock.Add(-time.Hour).Unix()) {
 		t.Fatalf("transition after repeat clear = (%v, %v), want unchanged", v, ok)
 	}
 }
@@ -150,19 +150,19 @@ func TestBindingAvailabilityRetireBinding(t *testing.T) {
 		keptLane    = "kept"
 	)
 
-	metrics.SetPaused(sourceName, retiredLane, testQueue, "lane-waiting")
-	metrics.SetPaused(sourceName, keptLane, testQueue, "lane-suspended")
-	metrics.IncAttempts(sourceName, retiredLane, testQueue)
-	metrics.IncSuccesses(sourceName, retiredLane, testQueue)
-	metrics.SetLastAttempt(sourceName, retiredLane, testQueue, metricsClock.Unix())
-	metrics.SetLastSuccess(sourceName, retiredLane, testQueue, metricsClock.Unix())
-	metrics.IncAttempts(sourceName, keptLane, testQueue)
+	metrics.SetPaused(sourceName, retiredLane, testQueue, testSourceAgent, "lane-waiting")
+	metrics.SetPaused(sourceName, keptLane, testQueue, testSourceAgent, "lane-suspended")
+	metrics.IncAttempts(sourceName, retiredLane, testQueue, testSourceAgent)
+	metrics.IncSuccesses(sourceName, retiredLane, testQueue, testSourceAgent)
+	metrics.SetLastAttempt(sourceName, retiredLane, testQueue, testSourceAgent, metricsClock.Unix())
+	metrics.SetLastSuccess(sourceName, retiredLane, testQueue, testSourceAgent, metricsClock.Unix())
+	metrics.IncAttempts(sourceName, keptLane, testQueue, testSourceAgent)
 
-	metrics.RetireBinding(sourceName, retiredLane, testQueue)
+	metrics.RetireBinding(sourceName, retiredLane, testQueue, testSourceAgent)
 
-	retired := bindingLabels(sourceName, retiredLane, testQueue)
+	retired := bindingLabels(sourceName, retiredLane, testQueue, testSourceAgent)
 	for _, reason := range DiscoveryPauseReasons {
-		if _, ok := gaugeSeriesIfPresent(t, reg, "courier_source_discovery_paused", pausedSeriesLabels(sourceName, retiredLane, testQueue, reason)); ok {
+		if _, ok := gaugeSeriesIfPresent(t, reg, "courier_source_discovery_paused", pausedSeriesLabels(sourceName, retiredLane, testQueue, testSourceAgent, reason)); ok {
 			t.Fatalf("paused gauge[%s] present after retirement, want absent", reason)
 		}
 	}
@@ -178,18 +178,18 @@ func TestBindingAvailabilityRetireBinding(t *testing.T) {
 		t.Fatalf("successes after retirement = (%v, %v), want (1, true)", v, ok)
 	}
 
-	kept := bindingLabels(sourceName, keptLane, testQueue)
+	kept := bindingLabels(sourceName, keptLane, testQueue, testSourceAgent)
 	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_attempts_total", kept); !ok || v != 1 {
 		t.Fatalf("kept binding attempts = (%v, %v), want (1, true)", v, ok)
 	}
-	assertExactlyOnePausedReason(t, reg, sourceName, keptLane, testQueue, "lane-suspended")
-	if _, ok := transitionValue(t, reg, sourceName, keptLane, testQueue); !ok {
+	assertExactlyOnePausedReason(t, reg, sourceName, keptLane, testQueue, testSourceAgent, "lane-suspended")
+	if _, ok := transitionValue(t, reg, sourceName, keptLane, testQueue, testSourceAgent); !ok {
 		t.Fatal("kept binding transition gauge absent, want present")
 	}
 
 	// A nil metrics is a no-op and must not panic.
 	var nilMetrics *DiscoveryMetrics
-	nilMetrics.RetireBinding(sourceName, retiredLane, testQueue)
+	nilMetrics.RetireBinding(sourceName, retiredLane, testQueue, testSourceAgent)
 }
 
 // TestBindingAvailabilityRunnerStartRetiresBinding pins that a stopped runner
@@ -210,7 +210,7 @@ func TestBindingAvailabilityRunnerStartRetiresBinding(t *testing.T) {
 	// Wait for the first poll to observe the binding before cancelling, so the
 	// retirement has something real to remove.
 	if !waitForCondition(t, 10*time.Second, func() bool {
-		_, ok := transitionValue(t, reg, "dispatch", "local", testQueue)
+		_, ok := transitionValue(t, reg, "dispatch", "local", testQueue, testSourceAgent)
 		return ok
 	}) {
 		t.Fatal("first poll did not observe the binding in time")
@@ -226,9 +226,9 @@ func TestBindingAvailabilityRunnerStartRetiresBinding(t *testing.T) {
 		t.Fatal("Start did not return after cancel")
 	}
 
-	labels := bindingLabels("dispatch", "local", testQueue)
+	labels := bindingLabels("dispatch", "local", testQueue, testSourceAgent)
 	for _, reason := range DiscoveryPauseReasons {
-		if _, ok := gaugeSeriesIfPresent(t, reg, "courier_source_discovery_paused", pausedSeriesLabels("dispatch", "local", testQueue, reason)); ok {
+		if _, ok := gaugeSeriesIfPresent(t, reg, "courier_source_discovery_paused", pausedSeriesLabels("dispatch", "local", testQueue, testSourceAgent, reason)); ok {
 			t.Fatalf("paused gauge[%s] present after Start returned, want absent", reason)
 		}
 	}
@@ -236,6 +236,80 @@ func TestBindingAvailabilityRunnerStartRetiresBinding(t *testing.T) {
 		if _, ok := gaugeSeriesIfPresent(t, reg, name, labels); ok {
 			t.Fatalf("%s present after Start returned, want absent", name)
 		}
+	}
+}
+
+// TestBindingAvailabilitySiblingRunnerRetirementKeepsSurvivor pins the
+// configured-worker retirement scenario end to end: two runners configured
+// with the same queue lane and LaneProfile but distinct agent identities are
+// separate bindings, so stopping one runner retires only its own current-state
+// series and the surviving runner's series remain.
+func TestBindingAvailabilitySiblingRunnerRetirementKeepsSurvivor(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	clock := metricsClock
+	kubeClient := newTestClient(t, testLane())
+	const (
+		sourceName = "dispatch"
+		laneName   = "local"
+		workerA    = "worker-a"
+		workerB    = "worker-b"
+	)
+	siblingConfig := func(agent string) RunnerConfig {
+		return RunnerConfig{Source: sourceName, LaneProfile: laneName, QueueLane: testQueue, SourceAgent: agent, Namespace: "courier"}
+	}
+
+	survivor := newInstrumentedRunner(t, reg, kubeClient, &testAdapter{}, siblingConfig(workerB))
+	survivor.Now = func() time.Time { return clock }
+	survivor.Metrics.Now = func() time.Time { return clock }
+	if err := survivor.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Both siblings share one metrics layer, as the manager wires every
+	// runner's metrics to the process registry.
+	retiring := NewRunner(kubeClient, &testAdapter{}, siblingConfig(workerA))
+	retiring.Metrics = survivor.Metrics
+	retiring.Now = func() time.Time { return clock }
+	done := make(chan error, 1)
+	go func() { done <- retiring.Start(ctx) }()
+	if !waitForCondition(t, 10*time.Second, func() bool {
+		_, ok := transitionValue(t, reg, sourceName, laneName, testQueue, workerA)
+		return ok
+	}) {
+		t.Fatal("first poll did not observe the retiring sibling in time")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return after cancel")
+	}
+
+	retiredLabels := bindingLabels(sourceName, laneName, testQueue, workerA)
+	for _, reason := range DiscoveryPauseReasons {
+		if _, ok := gaugeSeriesIfPresent(t, reg, "courier_source_discovery_paused", pausedSeriesLabels(sourceName, laneName, testQueue, workerA, reason)); ok {
+			t.Fatalf("retired sibling paused gauge[%s] present, want absent", reason)
+		}
+	}
+	for _, name := range []string{transitionGaugeName, "courier_source_last_attempt_timestamp_seconds", "courier_source_last_success_timestamp_seconds"} {
+		if _, ok := gaugeSeriesIfPresent(t, reg, name, retiredLabels); ok {
+			t.Fatalf("%s present for the retired sibling, want absent", name)
+		}
+	}
+
+	survivorLabels := bindingLabels(sourceName, laneName, testQueue, workerB)
+	assertPausedAllZero(t, reg, sourceName, laneName, testQueue, workerB)
+	if _, ok := transitionValue(t, reg, sourceName, laneName, testQueue, workerB); !ok {
+		t.Fatal("surviving sibling transition gauge absent, want present")
+	}
+	if _, ok := gaugeSeriesIfPresent(t, reg, "courier_source_last_success_timestamp_seconds", survivorLabels); !ok {
+		t.Fatal("surviving sibling last success absent, want present")
 	}
 }
 
@@ -287,8 +361,8 @@ func TestBindingAvailabilityScenarios(t *testing.T) {
 			if err := runner.Poll(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			assertExactlyOnePausedReason(t, reg, "dispatch", tc.lane, testQueue, tc.reason)
-			if v, ok := transitionValue(t, reg, "dispatch", tc.lane, testQueue); !ok || v != float64(clock.Unix()) {
+			assertExactlyOnePausedReason(t, reg, "dispatch", tc.lane, testQueue, testSourceAgent, tc.reason)
+			if v, ok := transitionValue(t, reg, "dispatch", tc.lane, testQueue, testSourceAgent); !ok || v != float64(clock.Unix()) {
 				t.Fatalf("transition = (%v, %v), want (%v, true)", v, ok, float64(clock.Unix()))
 			}
 		})
@@ -309,7 +383,7 @@ func TestBindingAvailabilityRecoveryAfterResume(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	assertExactlyOnePausedReason(t, reg, "dispatch", "local", testQueue, "lane-waiting")
+	assertExactlyOnePausedReason(t, reg, "dispatch", "local", testQueue, testSourceAgent, "lane-waiting")
 
 	clock = clock.Add(time.Hour)
 	if err := kubeClient.Create(context.Background(), testLane()); err != nil {
@@ -318,8 +392,8 @@ func TestBindingAvailabilityRecoveryAfterResume(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	assertPausedAllZero(t, reg, "dispatch", "local", testQueue)
-	if v, ok := transitionValue(t, reg, "dispatch", "local", testQueue); !ok || v != float64(clock.Unix()) {
+	assertPausedAllZero(t, reg, "dispatch", "local", testQueue, testSourceAgent)
+	if v, ok := transitionValue(t, reg, "dispatch", "local", testQueue, testSourceAgent); !ok || v != float64(clock.Unix()) {
 		t.Fatalf("transition after resume = (%v, %v), want (%v, true)", v, ok, float64(clock.Unix()))
 	}
 }
@@ -332,22 +406,57 @@ func TestBindingAvailabilityMultipleBindingsKeepSeparateSeries(t *testing.T) {
 	metrics := NewDiscoveryMetrics(reg)
 	metrics.Now = func() time.Time { return metricsClock }
 
-	metrics.SetPaused("dispatch", "lane-a", testQueue, "lane-waiting")
-	metrics.SetPaused("dispatch", "lane-b", testQueue, "lane-suspended")
+	metrics.SetPaused("dispatch", "lane-a", testQueue, testSourceAgent, "lane-waiting")
+	metrics.SetPaused("dispatch", "lane-b", testQueue, testSourceAgent, "lane-suspended")
 
-	assertExactlyOnePausedReason(t, reg, "dispatch", "lane-a", testQueue, "lane-waiting")
-	assertExactlyOnePausedReason(t, reg, "dispatch", "lane-b", testQueue, "lane-suspended")
+	assertExactlyOnePausedReason(t, reg, "dispatch", "lane-a", testQueue, testSourceAgent, "lane-waiting")
+	assertExactlyOnePausedReason(t, reg, "dispatch", "lane-b", testQueue, testSourceAgent, "lane-suspended")
 
-	metrics.RetireBinding("dispatch", "lane-a", testQueue)
-	if samples := pausedGaugeSamples(t, reg, "dispatch", "lane-a", testQueue); len(samples) != 0 {
+	metrics.RetireBinding("dispatch", "lane-a", testQueue, testSourceAgent)
+	if samples := pausedGaugeSamples(t, reg, "dispatch", "lane-a", testQueue, testSourceAgent); len(samples) != 0 {
 		t.Fatalf("retired binding paused samples = %v, want absent", samples)
 	}
-	if _, ok := transitionValue(t, reg, "dispatch", "lane-a", testQueue); ok {
+	if _, ok := transitionValue(t, reg, "dispatch", "lane-a", testQueue, testSourceAgent); ok {
 		t.Fatal("retired binding transition gauge present, want absent")
 	}
-	assertExactlyOnePausedReason(t, reg, "dispatch", "lane-b", testQueue, "lane-suspended")
-	if _, ok := transitionValue(t, reg, "dispatch", "lane-b", testQueue); !ok {
+	assertExactlyOnePausedReason(t, reg, "dispatch", "lane-b", testQueue, testSourceAgent, "lane-suspended")
+	if _, ok := transitionValue(t, reg, "dispatch", "lane-b", testQueue, testSourceAgent); !ok {
 		t.Fatal("kept binding transition gauge absent, want present")
+	}
+}
+
+// TestBindingAvailabilitySiblingBindingsKeepSeparateSeries pins the
+// configured-worker scenario: two bindings sharing one queue lane and
+// LaneProfile but carrying distinct agent identities are separate bindings,
+// so their availability series never overwrite one another, and retiring one
+// never removes the other's current state.
+func TestBindingAvailabilitySiblingBindingsKeepSeparateSeries(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics := NewDiscoveryMetrics(reg)
+	metrics.Now = func() time.Time { return metricsClock }
+	const (
+		sourceName = "dispatch"
+		laneName   = "local"
+		workerA    = "worker-a"
+		workerB    = "worker-b"
+	)
+
+	metrics.SetPaused(sourceName, laneName, testQueue, workerA, "lane-waiting")
+	metrics.SetPaused(sourceName, laneName, testQueue, workerB, "lane-suspended")
+
+	assertExactlyOnePausedReason(t, reg, sourceName, laneName, testQueue, workerA, "lane-waiting")
+	assertExactlyOnePausedReason(t, reg, sourceName, laneName, testQueue, workerB, "lane-suspended")
+
+	metrics.RetireBinding(sourceName, laneName, testQueue, workerA)
+	if samples := pausedGaugeSamples(t, reg, sourceName, laneName, testQueue, workerA); len(samples) != 0 {
+		t.Fatalf("retired sibling paused samples = %v, want absent", samples)
+	}
+	if _, ok := transitionValue(t, reg, sourceName, laneName, testQueue, workerA); ok {
+		t.Fatal("retired sibling transition gauge present, want absent")
+	}
+	assertExactlyOnePausedReason(t, reg, sourceName, laneName, testQueue, workerB, "lane-suspended")
+	if _, ok := transitionValue(t, reg, sourceName, laneName, testQueue, workerB); !ok {
+		t.Fatal("surviving sibling transition gauge absent, want present")
 	}
 }
 
@@ -381,8 +490,8 @@ func TestBindingAvailabilityOlderSourceAdapter(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	assertExactlyOnePausedReason(t, reg, "legacy", "local", testQueue, "lane-waiting")
-	if v, ok := transitionValue(t, reg, "legacy", "local", testQueue); !ok || v != float64(clock.Unix()) {
+	assertExactlyOnePausedReason(t, reg, "legacy", "local", testQueue, testSourceAgent, "lane-waiting")
+	if v, ok := transitionValue(t, reg, "legacy", "local", testQueue, testSourceAgent); !ok || v != float64(clock.Unix()) {
 		t.Fatalf("transition = (%v, %v), want (%v, true)", v, ok, float64(clock.Unix()))
 	}
 
@@ -394,8 +503,8 @@ func TestBindingAvailabilityOlderSourceAdapter(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	assertPausedAllZero(t, reg, "legacy", "local", testQueue)
-	if v, ok := transitionValue(t, reg, "legacy", "local", testQueue); !ok || v != float64(clock.Unix()) {
+	assertPausedAllZero(t, reg, "legacy", "local", testQueue, testSourceAgent)
+	if v, ok := transitionValue(t, reg, "legacy", "local", testQueue, testSourceAgent); !ok || v != float64(clock.Unix()) {
 		t.Fatalf("transition after resume = (%v, %v), want (%v, true)", v, ok, float64(clock.Unix()))
 	}
 	if adapter.discoverCalls != 1 {
@@ -404,8 +513,8 @@ func TestBindingAvailabilityOlderSourceAdapter(t *testing.T) {
 }
 
 // TestBindingAvailabilitySharedBindingRetireAndRestore pins the shared-binding
-// retirement edge: two runners can share one (source, lane) pair, so when one
-// stops and retires the pair's state, the remaining runner's next poll
+// retirement edge: two runners can share one binding identity, so when one
+// stops and retires the identity's state, the remaining runner's next poll
 // re-observes the binding and restores its series within one poll interval.
 func TestBindingAvailabilitySharedBindingRetireAndRestore(t *testing.T) {
 	reg := prometheus.NewRegistry()
@@ -421,15 +530,15 @@ func TestBindingAvailabilitySharedBindingRetireAndRestore(t *testing.T) {
 	if err := waiting.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	assertExactlyOnePausedReason(t, reg, sourceName, laneName, testQueue, "lane-waiting")
+	assertExactlyOnePausedReason(t, reg, sourceName, laneName, testQueue, testSourceAgent, "lane-waiting")
 
 	// One runner of the shared pair stops: the pair's state is retired even
 	// though the other runner is still polling.
-	metrics.RetireBinding(sourceName, laneName, testQueue)
-	if samples := pausedGaugeSamples(t, reg, sourceName, laneName, testQueue); len(samples) != 0 {
+	metrics.RetireBinding(sourceName, laneName, testQueue, testSourceAgent)
+	if samples := pausedGaugeSamples(t, reg, sourceName, laneName, testQueue, testSourceAgent); len(samples) != 0 {
 		t.Fatalf("paused samples after retire = %v, want absent", samples)
 	}
-	if _, ok := transitionValue(t, reg, sourceName, laneName, testQueue); ok {
+	if _, ok := transitionValue(t, reg, sourceName, laneName, testQueue, testSourceAgent); ok {
 		t.Fatal("transition gauge present after retire, want absent")
 	}
 
@@ -437,8 +546,8 @@ func TestBindingAvailabilitySharedBindingRetireAndRestore(t *testing.T) {
 	if err := waiting.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	assertExactlyOnePausedReason(t, reg, sourceName, laneName, testQueue, "lane-waiting")
-	if _, ok := transitionValue(t, reg, sourceName, laneName, testQueue); !ok {
+	assertExactlyOnePausedReason(t, reg, sourceName, laneName, testQueue, testSourceAgent, "lane-waiting")
+	if _, ok := transitionValue(t, reg, sourceName, laneName, testQueue, testSourceAgent); !ok {
 		t.Fatal("transition gauge absent after the shared binding was re-observed, want present")
 	}
 }
@@ -470,11 +579,11 @@ func TestBindingAvailabilityConcurrentRetireAndScrape(t *testing.T) {
 				}
 				switch worker % 3 {
 				case 0:
-					metrics.SetPaused(sourceName, laneName, testQueue, DiscoveryPauseReasons[worker%len(DiscoveryPauseReasons)])
+					metrics.SetPaused(sourceName, laneName, testQueue, testSourceAgent, DiscoveryPauseReasons[worker%len(DiscoveryPauseReasons)])
 				case 1:
-					metrics.ClearPaused(sourceName, laneName, testQueue)
+					metrics.ClearPaused(sourceName, laneName, testQueue, testSourceAgent)
 				case 2:
-					metrics.RetireBinding(sourceName, laneName, testQueue)
+					metrics.RetireBinding(sourceName, laneName, testQueue, testSourceAgent)
 				}
 				runtime.Gosched()
 			}
@@ -487,11 +596,11 @@ func TestBindingAvailabilityConcurrentRetireAndScrape(t *testing.T) {
 		if err != nil {
 			t.Fatalf("gather: %v", err)
 		}
-		samples := pausedSamplesFromFamilies(families, sourceName, laneName, testQueue)
+		samples := pausedSamplesFromFamilies(families, sourceName, laneName, testQueue, testSourceAgent)
 		if len(samples) == 0 {
 			// The binding was retired; absence is a legal snapshot, and the
 			// transition series leaves with it.
-			if transitionPresent(families, sourceName, laneName, testQueue) {
+			if transitionPresent(families, sourceName, laneName, testQueue, testSourceAgent) {
 				t.Fatal("transition series present while the binding is retired")
 			}
 			continue
@@ -501,7 +610,7 @@ func TestBindingAvailabilityConcurrentRetireAndScrape(t *testing.T) {
 		}
 		// Both series come from one locked snapshot, so a live binding always
 		// carries its transition series too.
-		if !transitionPresent(families, sourceName, laneName, testQueue) {
+		if !transitionPresent(families, sourceName, laneName, testQueue, testSourceAgent) {
 			t.Fatal("transition series absent while the binding is live")
 		}
 	}
