@@ -117,7 +117,7 @@ controller-runtime additionally exposes `go_*`, `process_*`, and
 `ServiceMonitor`; it is off by default, so scraping is opt-in.
 
 **Discovery signals** (`internal/source/metrics.go`), registered on the same
-registry and emitted by the discovery runner for each `(source, lane)` binding:
+registry and emitted by the discovery runner for each `(source, lane, queue)` binding:
 `courier_source_discovery_attempts_total`,
 `courier_source_discovery_successes_total`,
 `courier_source_discovery_failures_total`,
@@ -127,9 +127,10 @@ registry and emitted by the discovery runner for each `(source, lane)` binding:
 `courier_source_items_materialized_total`,
 `courier_source_last_attempt_timestamp_seconds`, and
 `courier_source_last_success_timestamp_seconds` (absent until the first
-success). Every series carries the bounded `source` and `lane` labels —
-`source` is the configured source identity, never the agent name — plus a
-closed `reason` on the skipped and paused series.
+success). Every series carries the bounded `source`, `lane`, and `queue`
+labels — `source` is the configured source identity, never the agent name,
+and `queue` is the binding's configured queue lane, empty for bindings
+without one — plus a closed `reason` on the skipped and paused series.
 
 **Structured stdout log events** (`internal/log/events.go`): one JSON line per
 event, carrying `time`, `event`, `run_id`, `repo`, `ref`, `mode`, `brief`,

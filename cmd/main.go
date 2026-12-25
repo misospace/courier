@@ -1092,6 +1092,7 @@ func main() {
 				Source:       "dispatch",
 				SourceAgent:  binding.sourceAgent,
 				LaneProfile:  binding.laneProfile,
+				QueueLane:    binding.queueLane,
 				Namespace:    namespace,
 				PollInterval: dispatchPollInterval,
 			})

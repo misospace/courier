@@ -110,19 +110,19 @@ func gatherFamilies(t *testing.T, reg *prometheus.Registry) []*dto.MetricFamily 
 // pausedGaugeSamples gathers every paused-gauge sample for the binding keyed
 // by reason, so tests can assert the exactly-one-reason invariant and the
 // all-zero unpaused state without hard-coding the reason list twice.
-func pausedGaugeSamples(t *testing.T, reg *prometheus.Registry, sourceName, lane string) map[string]float64 {
+func pausedGaugeSamples(t *testing.T, reg *prometheus.Registry, sourceName, lane, queue string) map[string]float64 {
 	t.Helper()
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatalf("gather: %v", err)
 	}
-	return pausedSamplesFromFamilies(families, sourceName, lane)
+	return pausedSamplesFromFamilies(families, sourceName, lane, queue)
 }
 
 // pausedSamplesFromFamilies extracts the paused-gauge samples of one binding
 // from already-gathered families, so a concurrent scraper can assert on a
 // snapshot without gathering the registry a second time.
-func pausedSamplesFromFamilies(families []*dto.MetricFamily, sourceName, lane string) map[string]float64 {
+func pausedSamplesFromFamilies(families []*dto.MetricFamily, sourceName, lane, queue string) map[string]float64 {
 	samples := map[string]float64{}
 	for _, f := range families {
 		if f.GetName() != "courier_source_discovery_paused" {
@@ -133,7 +133,7 @@ func pausedSamplesFromFamilies(families []*dto.MetricFamily, sourceName, lane st
 			for _, lp := range m.GetLabel() {
 				byName[lp.GetName()] = lp.GetValue()
 			}
-			if byName["source"] != sourceName || byName["lane"] != lane {
+			if byName["source"] != sourceName || byName["lane"] != lane || byName["queue"] != queue {
 				continue
 			}
 			if m.GetGauge() != nil {
@@ -205,7 +205,7 @@ func checkPausedSum(samples map[string]float64, want float64) string {
 // calls apply — which only pauses or only clears the binding — while the
 // scraper gathers the registry. It returns the first invariant violation, or
 // an empty string when every snapshot held.
-func pausedGaugePhase(t *testing.T, reg *prometheus.Registry, sourceName, laneName string, wantSum float64, seed func(), apply func(worker int)) string {
+func pausedGaugePhase(t *testing.T, reg *prometheus.Registry, sourceName, laneName, queueName string, wantSum float64, seed func(), apply func(worker int)) string {
 	t.Helper()
 	seed()
 
@@ -237,7 +237,7 @@ func pausedGaugePhase(t *testing.T, reg *prometheus.Registry, sourceName, laneNa
 			failure = fmt.Sprintf("gather: %v", err)
 			break
 		}
-		samples := pausedSamplesFromFamilies(families, sourceName, laneName)
+		samples := pausedSamplesFromFamilies(families, sourceName, laneName, queueName)
 		if msg := checkPausedSum(samples, wantSum); msg != "" {
 			failure = msg
 			break
@@ -251,9 +251,9 @@ func pausedGaugePhase(t *testing.T, reg *prometheus.Registry, sourceName, laneNa
 // assertExactlyOnePausedReason asserts the current-state invariant: while
 // paused, exactly one reason series is 1 and it is wantReason; all others are
 // 0.
-func assertExactlyOnePausedReason(t *testing.T, reg *prometheus.Registry, sourceName, lane, wantReason string) {
+func assertExactlyOnePausedReason(t *testing.T, reg *prometheus.Registry, sourceName, lane, queue, wantReason string) {
 	t.Helper()
-	samples := pausedGaugeSamples(t, reg, sourceName, lane)
+	samples := pausedGaugeSamples(t, reg, sourceName, lane, queue)
 	// Absent is not zero (§4.3): every reason of the closed vocabulary must
 	// exist, so a helper that never created the non-active series cannot pass
 	// vacuously.
@@ -278,9 +278,9 @@ func assertExactlyOnePausedReason(t *testing.T, reg *prometheus.Registry, source
 
 // assertPausedAllZero asserts the unpaused invariant: every reason series is
 // present and 0.
-func assertPausedAllZero(t *testing.T, reg *prometheus.Registry, sourceName, lane string) {
+func assertPausedAllZero(t *testing.T, reg *prometheus.Registry, sourceName, lane, queue string) {
 	t.Helper()
-	samples := pausedGaugeSamples(t, reg, sourceName, lane)
+	samples := pausedGaugeSamples(t, reg, sourceName, lane, queue)
 	if len(samples) != len(DiscoveryPauseReasons) {
 		t.Fatalf("paused gauge samples %v, want one series per reason %v", samples, DiscoveryPauseReasons)
 	}
@@ -301,7 +301,7 @@ func TestRunnerMetricsSuccessfulPoll(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	labels := map[string]string{"source": "dispatch", "lane": "local"}
+	labels := map[string]string{"source": "dispatch", "lane": "local", "queue": ""}
 	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_attempts_total", labels); !ok || v != 1 {
 		t.Fatalf("attempts = (%v, %v), want (1, true)", v, ok)
 	}
@@ -320,7 +320,7 @@ func TestRunnerMetricsSuccessfulPoll(t *testing.T) {
 	if v, ok := gaugeSeriesIfPresent(t, reg, "courier_source_last_success_timestamp_seconds", labels); !ok || v != float64(metricsClock.Unix()) {
 		t.Fatalf("last success = (%v, %v), want (%v, true)", v, ok, float64(metricsClock.Unix()))
 	}
-	assertPausedAllZero(t, reg, "dispatch", "local")
+	assertPausedAllZero(t, reg, "dispatch", "local", "")
 
 	// A second poll re-offers the same item: it attempts and succeeds again
 	// but materializes nothing new.
@@ -347,7 +347,7 @@ func TestRunnerMetricsFailedDiscoverCountsFailureNotSuccess(t *testing.T) {
 	if err := runner.Poll(context.Background()); !errors.Is(err, want) {
 		t.Fatalf("Poll() error = %v, want %v", err, want)
 	}
-	labels := map[string]string{"source": "test", "lane": "local"}
+	labels := map[string]string{"source": "test", "lane": "local", "queue": ""}
 	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_failures_total", labels); !ok || v != 1 {
 		t.Fatalf("failures = (%v, %v), want (1, true)", v, ok)
 	}
@@ -375,7 +375,7 @@ func TestRunnerMetricsZeroItemSuccessKeepsOfferedAtZero(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	labels := map[string]string{"source": "test", "lane": "local"}
+	labels := map[string]string{"source": "test", "lane": "local", "queue": ""}
 	if v, ok := counterValueIfPresent(t, reg, "courier_source_items_offered_total", labels); !ok || v != 0 {
 		t.Fatalf("offered = (%v, %v), want (0, true)", v, ok)
 	}
@@ -403,7 +403,7 @@ func TestRunnerMetricsOfferedSkippedAndMaterialized(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	labels := map[string]string{"source": "test", "lane": "local"}
+	labels := map[string]string{"source": "test", "lane": "local", "queue": ""}
 	if v, ok := counterValueIfPresent(t, reg, "courier_source_items_offered_total", labels); !ok || v != 5 {
 		t.Fatalf("offered = (%v, %v), want (5, true): offered counts pre-validation items", v, ok)
 	}
@@ -411,12 +411,12 @@ func TestRunnerMetricsOfferedSkippedAndMaterialized(t *testing.T) {
 	// duplicate reason belongs to the dedupe path and its series stays
 	// absent here.
 	for _, reason := range []string{"missing-id", "unsupported-mode", "invalid-ref"} {
-		reasonLabels := map[string]string{"source": "test", "lane": "local", "reason": reason}
+		reasonLabels := map[string]string{"source": "test", "lane": "local", "queue": "", "reason": reason}
 		if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_skipped_total", reasonLabels); !ok || v != 1 {
 			t.Fatalf("skipped[%s] = (%v, %v), want (1, true)", reason, v, ok)
 		}
 	}
-	if _, ok := counterValueIfPresent(t, reg, "courier_source_discovery_skipped_total", map[string]string{"source": "test", "lane": "local", "reason": "duplicate"}); ok {
+	if _, ok := counterValueIfPresent(t, reg, "courier_source_discovery_skipped_total", map[string]string{"source": "test", "lane": "local", "queue": "", "reason": "duplicate"}); ok {
 		t.Fatal("skipped[duplicate] series present, want absent: this fixture never dedupes")
 	}
 	if v, ok := counterValueIfPresent(t, reg, "courier_source_items_materialized_total", labels); !ok || v != 2 {
@@ -439,7 +439,7 @@ func TestRunnerMetricsMaterializedCountsCreatedRunsOnly(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := counterValueIfPresent(t, reg, "courier_source_items_materialized_total", map[string]string{"source": "test", "lane": "local"}); !ok || v != 1 {
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_items_materialized_total", map[string]string{"source": "test", "lane": "local", "queue": ""}); !ok || v != 1 {
 		t.Fatalf("materialized = (%v, %v), want (1, true)", v, ok)
 	}
 }
@@ -471,10 +471,10 @@ func TestRunnerMetricsMaterializedIgnoresAlreadyExists(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := counterValueIfPresent(t, reg, "courier_source_items_materialized_total", map[string]string{"source": "test", "lane": "local"}); ok && v != 0 {
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_items_materialized_total", map[string]string{"source": "test", "lane": "local", "queue": ""}); ok && v != 0 {
 		t.Fatalf("materialized = (%v, %v), want absent or 0", v, ok)
 	}
-	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_successes_total", map[string]string{"source": "test", "lane": "local"}); !ok || v != 1 {
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_successes_total", map[string]string{"source": "test", "lane": "local", "queue": ""}); !ok || v != 1 {
 		t.Fatalf("successes = (%v, %v), want (1, true)", v, ok)
 	}
 }
@@ -568,15 +568,15 @@ func TestRunnerMetricsPausedGatesAndResume(t *testing.T) {
 			if adapter.discoverCalls != 0 {
 				t.Fatalf("discover calls while paused for %s = %d, want 0", tc.reason, adapter.discoverCalls)
 			}
-			pausedLabels := map[string]string{"source": "dispatch", "lane": tc.lane, "reason": tc.reason}
+			pausedLabels := map[string]string{"source": "dispatch", "lane": tc.lane, "queue": "", "reason": tc.reason}
 			if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_paused_total", pausedLabels); !ok || v != 1 {
 				t.Fatalf("paused_total[%s] = (%v, %v), want (1, true)", tc.reason, v, ok)
 			}
-			assertExactlyOnePausedReason(t, reg, "dispatch", tc.lane, tc.reason)
-			if _, ok := counterValueIfPresent(t, reg, "courier_source_discovery_attempts_total", map[string]string{"source": "dispatch", "lane": tc.lane}); ok {
+			assertExactlyOnePausedReason(t, reg, "dispatch", tc.lane, "", tc.reason)
+			if _, ok := counterValueIfPresent(t, reg, "courier_source_discovery_attempts_total", map[string]string{"source": "dispatch", "lane": tc.lane, "queue": ""}); ok {
 				t.Fatal("attempts series exists for a skipped poll, want absent")
 			}
-			if _, ok := gaugeSeriesIfPresent(t, reg, "courier_source_last_attempt_timestamp_seconds", map[string]string{"source": "dispatch", "lane": tc.lane}); ok {
+			if _, ok := gaugeSeriesIfPresent(t, reg, "courier_source_last_attempt_timestamp_seconds", map[string]string{"source": "dispatch", "lane": tc.lane, "queue": ""}); ok {
 				t.Fatal("last attempt series exists for a skipped poll, want absent")
 			}
 
@@ -584,12 +584,12 @@ func TestRunnerMetricsPausedGatesAndResume(t *testing.T) {
 			if err := runner.Poll(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			assertPausedAllZero(t, reg, "dispatch", tc.lane)
+			assertPausedAllZero(t, reg, "dispatch", tc.lane, "")
 			// The pause counter is cumulative across pause and resume.
 			if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_paused_total", pausedLabels); !ok || v != 1 {
 				t.Fatalf("paused_total[%s] after resume = (%v, %v), want (1, true)", tc.reason, v, ok)
 			}
-			if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_attempts_total", map[string]string{"source": "dispatch", "lane": tc.lane}); !ok || v != 1 {
+			if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_attempts_total", map[string]string{"source": "dispatch", "lane": tc.lane, "queue": ""}); !ok || v != 1 {
 				t.Fatalf("attempts after resume = (%v, %v), want (1, true)", v, ok)
 			}
 		})
@@ -612,10 +612,10 @@ func TestRunnerMetricsLastSuccessAbsentBeforeFirstSuccess(t *testing.T) {
 		}
 	}
 	// A paused poll never calls the source: no attempt timestamp either.
-	if _, ok := gaugeSeriesIfPresent(t, reg, "courier_source_last_attempt_timestamp_seconds", map[string]string{"source": "dispatch", "lane": "local"}); ok {
+	if _, ok := gaugeSeriesIfPresent(t, reg, "courier_source_last_attempt_timestamp_seconds", map[string]string{"source": "dispatch", "lane": "local", "queue": ""}); ok {
 		t.Fatal("last attempt series exists for a paused poll, want absent")
 	}
-	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_paused_total", map[string]string{"source": "dispatch", "lane": "local", "reason": "lane-waiting"}); !ok || v != 1 {
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_paused_total", map[string]string{"source": "dispatch", "lane": "local", "queue": "", "reason": "lane-waiting"}); !ok || v != 1 {
 		t.Fatalf("paused_total[lane-waiting] = (%v, %v), want (1, true)", v, ok)
 	}
 
@@ -626,7 +626,7 @@ func TestRunnerMetricsLastSuccessAbsentBeforeFirstSuccess(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := gaugeSeriesIfPresent(t, reg, "courier_source_last_success_timestamp_seconds", map[string]string{"source": "dispatch", "lane": "local"}); !ok || v != float64(metricsClock.Unix()) {
+	if v, ok := gaugeSeriesIfPresent(t, reg, "courier_source_last_success_timestamp_seconds", map[string]string{"source": "dispatch", "lane": "local", "queue": ""}); !ok || v != float64(metricsClock.Unix()) {
 		t.Fatalf("last success = (%v, %v), want (%v, true)", v, ok, float64(metricsClock.Unix()))
 	}
 }
@@ -637,14 +637,14 @@ func TestDiscoveryMetricsFreshRegistryStartsAtZero(t *testing.T) {
 	runner := newInstrumentedRunner(t, reg, kubeClient, &testAdapter{}, RunnerConfig{Source: "dispatch", LaneProfile: "local", Namespace: "courier"})
 	// No poll has happened: counter series for the binding do not exist, so
 	// nothing can leak in from another registry or test.
-	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_attempts_total", map[string]string{"source": "dispatch", "lane": "local"}); ok {
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_attempts_total", map[string]string{"source": "dispatch", "lane": "local", "queue": ""}); ok {
 		t.Fatalf("attempts series on a fresh registry = %v, want absent", v)
 	}
-	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_paused_total", map[string]string{"source": "dispatch", "lane": "local", "reason": "lane-waiting"}); ok {
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_paused_total", map[string]string{"source": "dispatch", "lane": "local", "queue": "", "reason": "lane-waiting"}); ok {
 		t.Fatalf("paused_total series on a fresh registry = %v, want absent", v)
 	}
 	for _, reason := range DiscoveryPauseReasons {
-		if v, ok := gaugeSeriesIfPresent(t, reg, "courier_source_discovery_paused", map[string]string{"source": "dispatch", "lane": "local", "reason": reason}); ok && v != 0 {
+		if v, ok := gaugeSeriesIfPresent(t, reg, "courier_source_discovery_paused", map[string]string{"source": "dispatch", "lane": "local", "queue": "", "reason": reason}); ok && v != 0 {
 			t.Fatalf("paused gauge[%s] on a fresh registry = %v, want absent or 0", reason, v)
 		}
 	}
@@ -654,7 +654,7 @@ func TestDiscoveryMetricsFreshRegistryStartsAtZero(t *testing.T) {
 	if err := runner.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := counterValueIfPresent(t, reg, "courier_source_items_offered_total", map[string]string{"source": "dispatch", "lane": "local"}); !ok || v != 0 {
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_items_offered_total", map[string]string{"source": "dispatch", "lane": "local", "queue": ""}); !ok || v != 0 {
 		t.Fatalf("offered on a fresh registry = (%v, %v), want (0, true)", v, ok)
 	}
 }
@@ -678,14 +678,15 @@ func TestDiscoveryMetricsPausedGaugeConcurrentTransitions(t *testing.T) {
 	const (
 		sourceName = "dispatch"
 		laneName   = "local"
+		queueName  = ""
 	)
 
 	// Phase 1: paused. The writers rotate over the reasons of the closed
 	// vocabulary, so the active reason keeps changing under the scraper.
-	if failure := pausedGaugePhase(t, reg, sourceName, laneName, 1,
-		func() { metrics.SetPaused(sourceName, laneName, DiscoveryPauseReasons[0]) },
+	if failure := pausedGaugePhase(t, reg, sourceName, laneName, queueName, 1,
+		func() { metrics.SetPaused(sourceName, laneName, queueName, DiscoveryPauseReasons[0]) },
 		func(worker int) {
-			metrics.SetPaused(sourceName, laneName, DiscoveryPauseReasons[worker%len(DiscoveryPauseReasons)])
+			metrics.SetPaused(sourceName, laneName, queueName, DiscoveryPauseReasons[worker%len(DiscoveryPauseReasons)])
 		},
 	); failure != "" {
 		t.Fatalf("paused gauge invariant violated under concurrent pauses: %s", failure)
@@ -693,9 +694,9 @@ func TestDiscoveryMetricsPausedGaugeConcurrentTransitions(t *testing.T) {
 
 	// Phase 2: unpaused. The writers only clear the binding, so every
 	// snapshot must show every reason at 0.
-	if failure := pausedGaugePhase(t, reg, sourceName, laneName, 0,
-		func() { metrics.ClearPaused(sourceName, laneName) },
-		func(int) { metrics.ClearPaused(sourceName, laneName) },
+	if failure := pausedGaugePhase(t, reg, sourceName, laneName, queueName, 0,
+		func() { metrics.ClearPaused(sourceName, laneName, queueName) },
+		func(int) { metrics.ClearPaused(sourceName, laneName, queueName) },
 	); failure != "" {
 		t.Fatalf("paused gauge invariant violated under concurrent clears: %s", failure)
 	}
@@ -750,7 +751,7 @@ func TestDiscoveryMetricsPausedGaugeSharedBindingTwoRunners(t *testing.T) {
 				}
 				return
 			}
-			samples := pausedSamplesFromFamilies(families, sourceName, laneName)
+			samples := pausedSamplesFromFamilies(families, sourceName, laneName, "")
 			if msg := checkPausedInvariant(samples); msg != "" {
 				select {
 				case violation <- msg:
@@ -784,7 +785,7 @@ func TestDiscoveryMetricsPausedGaugeSharedBindingTwoRunners(t *testing.T) {
 	default:
 	}
 	// The settled state of the shared binding is a single reason at 1.
-	samples := pausedGaugeSamples(t, reg, sourceName, laneName)
+	samples := pausedGaugeSamples(t, reg, sourceName, laneName, "")
 	sum := 0.0
 	for _, value := range samples {
 		sum += value
@@ -794,20 +795,71 @@ func TestDiscoveryMetricsPausedGaugeSharedBindingTwoRunners(t *testing.T) {
 	}
 }
 
+// TestDiscoveryMetricsSameLaneDistinctQueuesStaySeparate pins the #1198
+// collision case: two Dispatch bindings sharing one LaneProfile but serving
+// different queue lanes never collide on one series. The polling binding's
+// counter series exist under its own queue label while the paused binding's
+// stay absent, and each binding keeps its own pause state.
+func TestDiscoveryMetricsSameLaneDistinctQueuesStaySeparate(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	const (
+		sourceName = "dispatch"
+		laneName   = "local"
+		queueA     = "queue-a"
+		queueB     = "queue-b"
+	)
+
+	// The waiting binding polls a namespace whose LaneProfile does not
+	// exist, so it stays paused at lane-waiting and never calls the source.
+	waiting := newInstrumentedRunner(t, reg, newTestClient(t), &testAdapter{}, RunnerConfig{Source: sourceName, LaneProfile: laneName, QueueLane: queueA, Namespace: "missing-ns"})
+	// The polling binding shares one registry and one DiscoveryMetrics: the
+	// two bindings are the collision case the queue label separates.
+	polling := NewRunner(newTestClient(t, testLane()), &testAdapter{items: []WorkItem{{ID: "opaque-a", Mode: "resolve-issue", Repo: "acme/widgets", Ref: 1}}}, RunnerConfig{Source: sourceName, LaneProfile: laneName, QueueLane: queueB, Namespace: "courier"})
+	polling.Metrics = waiting.Metrics
+	polling.Now = func() time.Time { return metricsClock }
+
+	if err := waiting.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := polling.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The polling binding's counter series exist under its own queue label;
+	// the paused binding never called the source, so its series stay absent.
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_attempts_total", map[string]string{"source": sourceName, "lane": laneName, "queue": queueB}); !ok || v != 1 {
+		t.Fatalf("attempts[queue-b] = (%v, %v), want (1, true)", v, ok)
+	}
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_successes_total", map[string]string{"source": sourceName, "lane": laneName, "queue": queueB}); !ok || v != 1 {
+		t.Fatalf("successes[queue-b] = (%v, %v), want (1, true)", v, ok)
+	}
+	if _, ok := counterValueIfPresent(t, reg, "courier_source_discovery_attempts_total", map[string]string{"source": sourceName, "lane": laneName, "queue": queueA}); ok {
+		t.Fatal("attempts series exists for the paused binding, want absent")
+	}
+	if _, ok := counterValueIfPresent(t, reg, "courier_source_discovery_successes_total", map[string]string{"source": sourceName, "lane": laneName, "queue": queueA}); ok {
+		t.Fatal("successes series exists for the paused binding, want absent")
+	}
+
+	// Each binding keeps its own pause state: the waiting binding carries
+	// lane-waiting at 1, the polling binding is unpaused across every reason.
+	assertExactlyOnePausedReason(t, reg, sourceName, laneName, queueA, "lane-waiting")
+	assertPausedAllZero(t, reg, sourceName, laneName, queueB)
+}
+
 // discoveryLabelSets pins the label keys every discovery family carries. The
-// binding families carry source and lane; the per-reason families carry
-// source, lane, and reason. Nothing else may appear on them.
+// binding families carry source, lane, and queue; the per-reason families
+// carry source, lane, queue, and reason. Nothing else may appear on them.
 var discoveryLabelSets = map[string][]string{
-	"courier_source_discovery_attempts_total":       {"source", "lane"},
-	"courier_source_discovery_successes_total":      {"source", "lane"},
-	"courier_source_discovery_failures_total":       {"source", "lane"},
-	"courier_source_items_offered_total":            {"source", "lane"},
-	"courier_source_items_materialized_total":       {"source", "lane"},
-	"courier_source_last_attempt_timestamp_seconds": {"source", "lane"},
-	"courier_source_last_success_timestamp_seconds": {"source", "lane"},
-	"courier_source_discovery_skipped_total":        {"source", "lane", "reason"},
-	"courier_source_discovery_paused_total":         {"source", "lane", "reason"},
-	"courier_source_discovery_paused":               {"source", "lane", "reason"},
+	"courier_source_discovery_attempts_total":       {"source", "lane", "queue"},
+	"courier_source_discovery_successes_total":      {"source", "lane", "queue"},
+	"courier_source_discovery_failures_total":       {"source", "lane", "queue"},
+	"courier_source_items_offered_total":            {"source", "lane", "queue"},
+	"courier_source_items_materialized_total":       {"source", "lane", "queue"},
+	"courier_source_last_attempt_timestamp_seconds": {"source", "lane", "queue"},
+	"courier_source_last_success_timestamp_seconds": {"source", "lane", "queue"},
+	"courier_source_discovery_skipped_total":        {"source", "lane", "queue", "reason"},
+	"courier_source_discovery_paused_total":         {"source", "lane", "queue", "reason"},
+	"courier_source_discovery_paused":               {"source", "lane", "queue", "reason"},
 }
 
 // discoveryReasonVocabularies pins the closed vocabulary of every reason
@@ -820,10 +872,10 @@ var discoveryReasonVocabularies = map[string][]string{
 
 // assertDiscoveryLabelVocabulary pins the label vocabulary of the discovery
 // layer: every courier_source_* family carries exactly its documented label
-// keys, the source and lane labels name the binding the runner was built
-// with, and every reason label is a member of that family's closed
+// keys, the source, lane, and queue labels name the binding the runner was
+// built with, and every reason label is a member of that family's closed
 // vocabulary.
-func assertDiscoveryLabelVocabulary(t *testing.T, families []*dto.MetricFamily, sourceName, lane string) {
+func assertDiscoveryLabelVocabulary(t *testing.T, families []*dto.MetricFamily, sourceName, lane, queueName string) {
 	t.Helper()
 	seen := 0
 	for _, f := range families {
@@ -859,6 +911,9 @@ func assertDiscoveryLabelVocabulary(t *testing.T, families []*dto.MetricFamily, 
 			if labels["lane"] != lane {
 				t.Fatalf("family %q lane label = %q, want %q", name, labels["lane"], lane)
 			}
+			if labels["queue"] != queueName {
+				t.Fatalf("family %q queue label = %q, want %q", name, labels["queue"], queueName)
+			}
 			if hasReason && !slices.Contains(vocabulary, labels["reason"]) {
 				t.Fatalf("family %q reason label = %q, want a member of %v", name, labels["reason"], vocabulary)
 			}
@@ -870,8 +925,8 @@ func assertDiscoveryLabelVocabulary(t *testing.T, families []*dto.MetricFamily, 
 }
 
 // TestDiscoveryMetricsLabelVocabulary pins the label vocabulary of the
-// discovery layer: the source and lane labels name the binding the runner
-// was built with, and every reason label is a member of its closed
+// discovery layer: the source, lane, and queue labels name the binding the
+// runner was built with, and every reason label is a member of its closed
 // vocabulary.
 func TestDiscoveryMetricsLabelVocabulary(t *testing.T) {
 	reg := prometheus.NewRegistry()
@@ -879,6 +934,7 @@ func TestDiscoveryMetricsLabelVocabulary(t *testing.T) {
 	const (
 		sourceName = "dispatch"
 		laneName   = "local"
+		queueName  = "queue-a"
 	)
 
 	// A successful poll with a skipped item: exercises the binding families
@@ -889,7 +945,7 @@ func TestDiscoveryMetricsLabelVocabulary(t *testing.T) {
 		{ID: "invalid-ref", Mode: "resolve-issue", Repo: "", Ref: 0},
 		{ID: "opaque-a", Mode: "resolve-issue", Repo: "acme/widgets", Ref: 1},
 	}}
-	runner := NewRunner(newTestClient(t, testLane()), adapter, RunnerConfig{Source: sourceName, LaneProfile: laneName, Namespace: "courier"})
+	runner := NewRunner(newTestClient(t, testLane()), adapter, RunnerConfig{Source: sourceName, LaneProfile: laneName, QueueLane: queueName, Namespace: "courier"})
 	runner.Metrics = metrics
 	runner.Now = func() time.Time { return metricsClock }
 	if err := runner.Poll(context.Background()); err != nil {
@@ -897,7 +953,7 @@ func TestDiscoveryMetricsLabelVocabulary(t *testing.T) {
 	}
 
 	// A failing poll: exercises the failure family.
-	failing := NewRunner(newTestClient(t, testLane()), &testAdapter{err: errors.New("upstream failure")}, RunnerConfig{Source: sourceName, LaneProfile: laneName, Namespace: "courier"})
+	failing := NewRunner(newTestClient(t, testLane()), &testAdapter{err: errors.New("upstream failure")}, RunnerConfig{Source: sourceName, LaneProfile: laneName, QueueLane: queueName, Namespace: "courier"})
 	failing.Metrics = metrics
 	failing.Now = func() time.Time { return metricsClock }
 	if err := failing.Poll(context.Background()); err == nil {
@@ -905,7 +961,7 @@ func TestDiscoveryMetricsLabelVocabulary(t *testing.T) {
 	}
 
 	// A paused poll: exercises the paused families.
-	paused := NewRunner(newTestClient(t), &testAdapter{}, RunnerConfig{Source: sourceName, LaneProfile: laneName, Namespace: "courier"})
+	paused := NewRunner(newTestClient(t), &testAdapter{}, RunnerConfig{Source: sourceName, LaneProfile: laneName, QueueLane: queueName, Namespace: "courier"})
 	paused.Metrics = metrics
 	paused.Now = func() time.Time { return metricsClock }
 	if err := paused.Poll(context.Background()); err != nil {
@@ -913,7 +969,7 @@ func TestDiscoveryMetricsLabelVocabulary(t *testing.T) {
 	}
 
 	families := gatherFamilies(t, reg)
-	assertDiscoveryLabelVocabulary(t, families, sourceName, laneName)
+	assertDiscoveryLabelVocabulary(t, families, sourceName, laneName, queueName)
 
 	// Every documented family was gathered, so the vocabulary check above
 	// covered the whole discovery layer and not just part of it.
