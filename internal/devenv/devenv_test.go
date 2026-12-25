@@ -286,6 +286,10 @@ func TestBootstrapAndEnvCaptureScripts(t *testing.T) {
 		`toolchain="${COURIER_MISE_TOOLCHAIN_DIR:-` + DefaultToolchainDir + `}"`,
 		"MISE_OFFLINE=true\n",
 		"export MISE_OFFLINE\n",
+		// The overlay leaves the mutable mise entries absent instead of
+		// symlinking them onto the root-owned bake, so mise recreates them
+		// writable in the overlay (#1185).
+		"shims|command-wrappers|downloads) continue ;;\n",
 		// The state dir rides the same writable overlay: the image bake runs
 		// mise as root with the task user's HOME, leaving the trusted-configs
 		// registry root-owned — a task user's trust write there is refused
@@ -569,8 +573,10 @@ func runScriptEnv(t *testing.T, script, repo, binDir, scratch string, extra ...s
 }
 
 // bakedToolchainDir writes a stand-in for the worker image's baked toolchain
-// contract: a mise data-dir shape with one installed tool, so the hermetic
-// wiring has entries to symlink.
+// contract: a mise data-dir shape with one installed tool and the shims farm
+// the real bake leaves behind, so the hermetic wiring has entries to symlink.
+// The shims dir is mode 0555: the image bake owns it as root, so the runtime
+// UID cannot write into it (#1185), and the wiring must not symlink it.
 func bakedToolchainDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "mise-data")
@@ -581,6 +587,13 @@ func bakedToolchainDir(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(tool, "go"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	shims := filepath.Join(dir, "shims")
+	if err := os.MkdirAll(shims, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shims, 0o555); err != nil {
+		t.Fatal(err)
+	}
 	return dir
 }
 
@@ -589,7 +602,10 @@ func bakedToolchainDir(t *testing.T) string {
 // script is still running, because the EXIT trap removes a temp-fallback
 // overlay before the test could inspect it — the entries of the wired data
 // dir with their symlink targets (`overlay=<target>`, or the entry path
-// itself when it is not a symlink).
+// itself when it is not a symlink). It also simulates the reshim write mise
+// performs at task time — staging a temp dir inside the data dir's shims
+// farm — so a wiring that symlinks the read-only baked shims into the
+// overlay fails exactly like the real EACCES did (#1185).
 func offlineEchoStandIn(t *testing.T, dir string) string {
 	t.Helper()
 	bin := filepath.Join(dir, "mise-bin")
@@ -597,6 +613,18 @@ func offlineEchoStandIn(t *testing.T, dir string) string {
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\n" +
+		"stage_shims() {\n" +
+		"  [ -n \"${MISE_DATA_DIR:-}\" ] || return 0\n" +
+		"  mkdir -p \"$MISE_DATA_DIR/shims\" 2>/dev/null || {\n" +
+		"    printf 'failed to create shim staging directory in %s\\n' \"$MISE_DATA_DIR/shims\" >&2\n" +
+		"    exit 1\n" +
+		"  }\n" +
+		"  stage=\"$(mktemp -d \"$MISE_DATA_DIR/shims/.mise-shims-stage-XXXXXX\" 2>/dev/null)\" || {\n" +
+		"    printf 'failed to create shim staging directory in %s\\n' \"$MISE_DATA_DIR/shims\" >&2\n" +
+		"    exit 1\n" +
+		"  }\n" +
+		"  rmdir \"$stage\" 2>/dev/null || true\n" +
+		"}\n" +
 		"case \"$1\" in\n" +
 		"  --version) printf 'mise 2024.10.29 (stand-in)\\n' ;;\n" +
 		"  run) printf 'offline=%s\\n' \"${MISE_OFFLINE:-unset}\"; printf 'data=%s\\n' \"${MISE_DATA_DIR:-unset}\"; \\\n" +
@@ -605,8 +633,10 @@ func offlineEchoStandIn(t *testing.T, dir string) string {
 		"        [ -e \"$entry\" ] || continue; \\\n" +
 		"        printf 'overlay=%s\\n' \"$(readlink \"$entry\" || printf '%s' \"$entry\")\"; \\\n" +
 		"      done; \\\n" +
-		"    fi; printf 'bootstrap-ran\\n' ;;\n" +
-		"  x) printf 'MISE_OFFLINE_SEEN=%s\\000MISE_DATA_DIR_SEEN=%s\\000' \"${MISE_OFFLINE:-unset}\" \"${MISE_DATA_DIR:-unset}\" ;;\n" +
+		"    fi; \\\n" +
+		"    stage_shims; \\\n" +
+		"    printf 'bootstrap-ran\\n' ;;\n" +
+		"  x) stage_shims; printf 'MISE_OFFLINE_SEEN=%s\\000MISE_DATA_DIR_SEEN=%s\\000' \"${MISE_OFFLINE:-unset}\" \"${MISE_DATA_DIR:-unset}\" ;;\n" +
 		"  *) printf 'unexpected mise invocation: %s\\n' \"$*\" >&2; exit 64 ;;\n" +
 		"esac\n"
 	path := filepath.Join(bin, "mise")
@@ -703,10 +733,10 @@ func TestScriptsExecuteForReal(t *testing.T) {
 		if !strings.Contains(stdout, "offline=true\n") {
 			t.Errorf("bootstrap stdout missing offline=true: %s", stdout)
 		}
-		// The writable overlay lives outside the baked dir and symlinks
-		// every baked entry, so mise reads the baked installs without the
-		// image layer ever being written. The stand-in reports the overlay's
-		// entries while the script runs — the EXIT trap removes a
+		// The writable overlay lives outside the baked dir and symlinks the
+		// baked read-only entries, so mise reads the baked installs without
+		// the image layer ever being written. The stand-in reports the
+		// overlay's entries while the script runs — the EXIT trap removes a
 		// temp-fallback overlay before the test could read it from disk.
 		var dataDir string
 		for _, line := range strings.Split(stdout, "\n") {
@@ -728,6 +758,14 @@ func TestScriptsExecuteForReal(t *testing.T) {
 		}
 		if !symlinked[filepath.Join(baked, "installs")] {
 			t.Errorf("wired data dir entries %v do not symlink the baked installs %q", symlinked, filepath.Join(baked, "installs"))
+		}
+		// The mutable entries are not symlinked: the baked shims farm is
+		// root-owned in the image, and a symlink into it redirects mise's
+		// reshim writes into the image layer, where they die EACCES (#1185).
+		// The stand-in's staging simulation fails the run on that symlink;
+		// pin the absent target too, so the regression names itself.
+		if symlinked[filepath.Join(baked, "shims")] {
+			t.Errorf("wired data dir symlinks the baked shims %q; the overlay must leave the shims farm for mise to recreate writable (#1185)", filepath.Join(baked, "shims"))
 		}
 		// The trusted diagnostics report the wiring.
 		if !strings.Contains(stdout, "courier-mise-toolchain="+baked+"\n") ||

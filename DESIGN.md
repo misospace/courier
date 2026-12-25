@@ -2575,13 +2575,16 @@ and the legacy executor's classification through `internal/devenv`:
   `/usr/local/share/courier/tools` so `hack/tools.sh` copies them instead of
   running a network-bound `go install` — and a pre-materialized envtest
   asset store), the wiring pins mise to a per-run
-  writable overlay that symlinks the baked data dir — on the per-run
+  writable overlay that symlinks the baked data dir's read-only entries;
+  the entries mise writes at runtime (the shims farm included) stay
+  absent, so mise recreates them writable instead of writing the
+  root-owned image layer. The overlay sits on the per-run
   `toolchain-cache` volume when one is writable, so the environment
-  capture's `MISE_DATA_DIR` survives into every later task — and sets
-  `MISE_OFFLINE=true`: mise never issues an HTTP request, a pin the bake
-  cannot satisfy fails fast and locally with an actionable error instead of
-  stalling into the worker's network-policy black hole and dying as an
-  opaque exit 1, and the image layer is never written. When the image
+  capture's `MISE_DATA_DIR` survives into every later task, and the
+  wiring sets `MISE_OFFLINE=true`: mise never issues an HTTP request, a
+  pin the bake cannot satisfy fails fast and locally with an actionable
+  error instead of stalling into the worker's network-policy black hole
+  and dying as an opaque exit 1, and the image layer is never written. When the image
   carries no bake the wiring exports nothing and mise behaves networked,
   as before #797. The worker environment carries
   `COURIER_ENVTEST_STORE` naming the baked envtest store so a contract's
