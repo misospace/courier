@@ -104,6 +104,7 @@ source runner is not configured emits nothing.
 | `courier_source_items_materialized_total` | counter | runs | `source`, `lane` | Items that became `CoderRun`s. Dedupe and exclusions may make this smaller than `items_offered_total` (`internal/source/runner.go:350-443`). |
 | `courier_source_last_attempt_timestamp_seconds` | gauge | unix seconds | `source`, `lane` | When the source was last called. |
 | `courier_source_last_success_timestamp_seconds` | gauge | unix seconds | `source`, `lane` | When discovery last succeeded. **Absent until the first success** — absence is `starting`/`unknown`, never `idle`. |
+| `courier_source_last_transition_timestamp_seconds` | gauge | unix seconds | `source`, `lane` | When the binding's availability state last changed: a pause-reason change, a pause-to-resume, or the binding's first observation. **Absent until the binding is first observed**; a repeat poll in the same state never advances it. Emitted from the same locked snapshot as `discovery_paused` (`internal/source/metrics.go`), so one scrape pairs the reason with its transition time. |
 | `courier_source_discovery_paused_total` | counter | polls | `source`, `lane`, `reason` | Polls skipped before the source was called; `reason` ∈ `lane-waiting`, `lane-suspended`, `lane-at-capacity`, `capacity-cooldown` (`internal/source/runner.go:174-250`). |
 | `courier_source_discovery_paused` | gauge | 0/1 | `source`, `lane`, `reason` | 1 while the runner is currently paused before calling the source, 0 otherwise. Exactly one reason is 1 per paused binding; all are 0 when not paused. This is the current-state half of the counter above. |
 
@@ -122,6 +123,23 @@ per owner posture — and names the operator action that ends the repeats
 class, malformed response) is deliberately **not** a core label: it is the
 connector's `connector.diagnostic` breakdown (#291 §3.3, §6.2), joined by the
 shared adapter name.
+
+When a binding disappears — its runner stops — `RetireBinding`
+(`internal/source/metrics.go`, called from the runner's `Start` exit path)
+retires its current-state series: the paused gauge, the transition gauge, and
+the last attempt/success timestamps. Counters are retained as history, so a
+binding that reappears starts its current state fresh while its cumulative
+counts continue; a binding that never returns is simply `absent`, which §4.3
+renders as `unknown`, never idle. Several runners may share one `(source, lane)`
+pair: when one of them stops, the pair's series are retired and the remaining
+runner's next poll restores them within one poll interval, with a fresh
+transition stamp. Operators read current availability from
+`discovery_paused` (the active reason and, via the transition gauge, when that
+state began) together with `last_success`; stale data is an `absent` series or
+a `last_success` older than the §5 freshness window while the paused gauge
+reads all zero — the `SourceDiscoveryStalled` shape — never an idle reading.
+Emission is nil-safe and cannot fail: reporting never blocks discovery,
+admission, or settlement.
 
 The `reason` tokens in this catalogue are a **structured metric vocabulary**
 owned by the emitter. They are deliberately kebab-case and distinct from the

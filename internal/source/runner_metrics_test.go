@@ -798,16 +798,17 @@ func TestDiscoveryMetricsPausedGaugeSharedBindingTwoRunners(t *testing.T) {
 // binding families carry source and lane; the per-reason families carry
 // source, lane, and reason. Nothing else may appear on them.
 var discoveryLabelSets = map[string][]string{
-	"courier_source_discovery_attempts_total":       {"source", "lane"},
-	"courier_source_discovery_successes_total":      {"source", "lane"},
-	"courier_source_discovery_failures_total":       {"source", "lane"},
-	"courier_source_items_offered_total":            {"source", "lane"},
-	"courier_source_items_materialized_total":       {"source", "lane"},
-	"courier_source_last_attempt_timestamp_seconds": {"source", "lane"},
-	"courier_source_last_success_timestamp_seconds": {"source", "lane"},
-	"courier_source_discovery_skipped_total":        {"source", "lane", "reason"},
-	"courier_source_discovery_paused_total":         {"source", "lane", "reason"},
-	"courier_source_discovery_paused":               {"source", "lane", "reason"},
+	"courier_source_discovery_attempts_total":          {"source", "lane"},
+	"courier_source_discovery_successes_total":         {"source", "lane"},
+	"courier_source_discovery_failures_total":          {"source", "lane"},
+	"courier_source_items_offered_total":               {"source", "lane"},
+	"courier_source_items_materialized_total":          {"source", "lane"},
+	"courier_source_last_attempt_timestamp_seconds":    {"source", "lane"},
+	"courier_source_last_success_timestamp_seconds":    {"source", "lane"},
+	"courier_source_last_transition_timestamp_seconds": {"source", "lane"},
+	"courier_source_discovery_skipped_total":           {"source", "lane", "reason"},
+	"courier_source_discovery_paused_total":            {"source", "lane", "reason"},
+	"courier_source_discovery_paused":                  {"source", "lane", "reason"},
 }
 
 // discoveryReasonVocabularies pins the closed vocabulary of every reason

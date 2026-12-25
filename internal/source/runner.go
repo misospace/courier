@@ -182,6 +182,7 @@ func (r *Runner) Start(ctx context.Context) error {
 	if err := r.validate(); err != nil {
 		return err
 	}
+	defer r.Metrics.RetireBinding(r.Config.Source, r.Config.LaneProfile)
 
 	interval := r.Config.PollInterval
 	if interval <= 0 {

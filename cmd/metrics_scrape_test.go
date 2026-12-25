@@ -94,6 +94,7 @@ var scrapeExpectedFamilies = []string{
 	"courier_source_items_materialized_total",
 	"courier_source_last_attempt_timestamp_seconds",
 	"courier_source_last_success_timestamp_seconds",
+	"courier_source_last_transition_timestamp_seconds",
 	// The controller's scrape-time collectors (cmd/main.go).
 	"courier_coderuns_in_flight",
 	"courier_lane_suspended",
