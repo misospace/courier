@@ -235,6 +235,32 @@ func registrationMatches(r *Registration, repo string) bool {
 	return false
 }
 
+// ServesOwner reports whether any of the registration's serves patterns can
+// match a repository under the exact owner: the bare "*" pattern, or a pattern
+// whose owner half is "*" or equal to owner (case-insensitive, the registry's
+// own match rules). A trust scope bound to this registration is reachable only
+// when it answers true, so a binding that can never serve the owner's
+// repositories fails startup instead of running as a posture no approval can
+// settle through.
+func (r *Registration) ServesOwner(owner string) bool {
+	if r == nil {
+		return false
+	}
+	for _, pattern := range r.Serves {
+		if pattern == "*" {
+			return true
+		}
+		parts := strings.Split(pattern, "/")
+		if len(parts) != 2 {
+			continue
+		}
+		if parts[0] == "*" || strings.EqualFold(parts[0], owner) {
+			return true
+		}
+	}
+	return false
+}
+
 // SelectContribution returns the unique registration serving both the base
 // repository and the approved fork of a contribute run. The registration
 // serving a contribution must cover both repositories in its serves

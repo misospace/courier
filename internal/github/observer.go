@@ -30,7 +30,7 @@ type Observer struct {
 	// whose current-head approvals may settle a declared no-change attempt,
 	// either for exactly the repositories a listing names or, under the
 	// global posture (#1180), for every repository under one exact owner
-	// scope. Nil keeps the human-only
+	// scope on one exact forge registration. Nil keeps the human-only
 	// default. The policy is consulted only while classifying a review
 	// reading, from the forge-reported review and pull request identities —
 	// never from review or comment text.
@@ -72,6 +72,16 @@ func (o Observer) ProviderForRepository(repository string) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	return o.providerFor(registration)
+}
+
+// providerFor builds the forge provider for one repository's reads from the
+// registration serving it: the registration's endpoint and identity when a
+// registry is loaded, otherwise the observer's own client. The seam lets a
+// caller that already resolved the registration — the PR feedback read, whose
+// trust scope (#1180) is bound to the registration serving the read — build
+// the provider without selecting twice.
+func (o Observer) providerFor(registration *forge.Registration) (*Provider, error) {
 	if registration == nil {
 		return NewProvider(forge.ProviderConfig{Name: "github"}, o.Client), nil
 	}
@@ -299,7 +309,11 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 // trusted reviewer policy (#1117) to the forge-reported review and pull
 // request identities: a listed reviewer's head-correlated approval may settle
 // where a human-association approval would, but an approval by the pull
-// request's own author never settles through the policy. Every listing must be complete and the head
+// request's own author never settles through the policy. The classification
+// carries the registration serving the read, so the global trust posture
+// (#1180) settles only on the forge registration the deployment bound it to:
+// an approval read through another endpoint — where the same login names a
+// different account — never settles. Every listing must be complete and the head
 // current to decide: a listing that hit its page cap, or a pull request head
 // that no longer equals the observed head, is an error, so the caller fails
 // closed rather than certifying stale or partial evidence. Any other error —
@@ -315,7 +329,11 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	if strings.TrimSpace(headSHA) == "" {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty head")
 	}
-	provider, err := o.ProviderForRepository(repo)
+	registration, err := o.registrationFor(repo)
+	if err != nil {
+		return controller.PRFeedbackEvidence{}, err
+	}
+	provider, err := o.providerFor(registration)
 	if err != nil {
 		return controller.PRFeedbackEvidence{}, err
 	}
@@ -350,9 +368,18 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	if current == "" || !strings.EqualFold(current, headSHA) {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: pull request %s#%d head moved from %s; the review reading is not current", repo, number, headSHA)
 	}
+	// The trust scope (#1180) is bound to the registration serving the read:
+	// the registration's key when a registry is loaded, and empty when the
+	// deployment loaded none, so a global posture never matches through an
+	// unregistered read.
+	servingRegistration := ""
+	if registration != nil {
+		servingRegistration = registration.Name
+	}
 	verdict, evidence := controller.ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, controller.PRFeedbackTrust{
-		Policy: o.TrustedReviewers,
-		Author: pull.Author,
+		Policy:       o.TrustedReviewers,
+		Author:       pull.Author,
+		Registration: servingRegistration,
 	})
 	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
 }

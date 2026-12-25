@@ -607,7 +607,9 @@ func TestClassifyPRFeedbackTrustedReviewers(t *testing.T) {
 // head-correlation and newer-feedback fences and the same independence guard
 // the repository-scoped policy carries — an approval by the author itself is
 // self-approval, and an unreported author cannot be ruled out, so both still
-// fail closed. A repository outside the owner scope keeps the default.
+// fail closed. A repository outside the owner scope, and a read through a
+// registration the posture is not bound to — where the same login names a
+// different account — keep the default.
 func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 	const (
 		bot       = "review-bot[bot]"
@@ -615,7 +617,7 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		approveAt = "2026-02-03T04:05:06Z"
 	)
 	var nilPolicy *TrustedReviewerPolicy
-	policy, err := nilPolicy.WithGlobalTrust("zeke", bot)
+	policy, err := nilPolicy.WithGlobalTrust("zeke", bot, "ghe")
 	if err != nil {
 		t.Fatalf("WithGlobalTrust: %v", err)
 	}
@@ -624,6 +626,7 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		name           string
 		repo           string
 		trustAuthor    string
+		registration   string
 		reviews        []forge.Review
 		issueComments  []forge.Comment
 		want           PRFeedbackVerdict
@@ -632,6 +635,7 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		{
 			name:           "a globally trusted bot settles for a repository under the scoped owner the policy never names",
 			trustAuthor:    runAuthor,
+			registration:   "ghe",
 			reviews:        []forge.Review{approval},
 			want:           PRFeedbackResolved,
 			wantEvidenceIn: "1 approval(s)",
@@ -639,6 +643,7 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		{
 			name:           "self-approval by a globally trusted reviewer still fails closed",
 			trustAuthor:    bot,
+			registration:   "ghe",
 			reviews:        []forge.Review{approval},
 			want:           PRFeedbackUnknown,
 			wantEvidenceIn: "approval from the pull request's own author",
@@ -646,6 +651,7 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		{
 			name:           "an unreported author still fails closed under global trust",
 			trustAuthor:    "",
+			registration:   "ghe",
 			reviews:        []forge.Review{approval},
 			want:           PRFeedbackUnknown,
 			wantEvidenceIn: "pull request author unreported",
@@ -653,6 +659,7 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		{
 			name:           "feedback newer than a global approval still fails closed",
 			trustAuthor:    runAuthor,
+			registration:   "ghe",
 			reviews:        []forge.Review{approval},
 			issueComments:  []forge.Comment{{Author: "someone", CreatedAt: "2026-02-03T05:00:00Z"}},
 			want:           PRFeedbackUnknown,
@@ -661,13 +668,15 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		{
 			name:           "a global approval on another commit still fails closed",
 			trustAuthor:    runAuthor,
+			registration:   "ghe",
 			reviews:        []forge.Review{{Author: bot, State: "APPROVED", SubmittedAt: approveAt, Commit: "older-head", AuthorAssociation: "NONE"}},
 			want:           PRFeedbackUnknown,
 			wantEvidenceIn: "approval not on the observed head",
 		},
 		{
-			name:        "a standing changes-requested still blocks under global trust",
-			trustAuthor: runAuthor,
+			name:         "a standing changes-requested still blocks under global trust",
+			trustAuthor:  runAuthor,
+			registration: "ghe",
 			reviews: []forge.Review{
 				approval,
 				{Author: "human-reviewer", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:06:07Z", Commit: testHead, AuthorAssociation: "MEMBER"},
@@ -678,6 +687,7 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		{
 			name:           "an untrusted approval in a globally configured repository names the trust posture",
 			trustAuthor:    runAuthor,
+			registration:   "ghe",
 			reviews:        []forge.Review{{Author: "other-bot[bot]", State: "APPROVED", SubmittedAt: approveAt, Commit: testHead, AuthorAssociation: "NONE"}},
 			want:           PRFeedbackUnknown,
 			wantEvidenceIn: "approval from a reviewer not trusted for this repository",
@@ -685,6 +695,22 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		{
 			name:           "an approval in a repository outside the owner scope still fails closed",
 			repo:           "acme/tools",
+			trustAuthor:    runAuthor,
+			registration:   "ghe",
+			reviews:        []forge.Review{approval},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval not attributable to a human reviewer",
+		},
+		{
+			name:           "an approval read through another registration fails closed even under the owner scope",
+			trustAuthor:    runAuthor,
+			registration:   "github",
+			reviews:        []forge.Review{approval},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval not attributable to a human reviewer",
+		},
+		{
+			name:           "an approval read with no registration fails closed under global trust",
 			trustAuthor:    runAuthor,
 			reviews:        []forge.Review{approval},
 			want:           PRFeedbackUnknown,
@@ -697,7 +723,7 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 			if repo == "" {
 				repo = "zeke/tools"
 			}
-			trust := PRFeedbackTrust{Policy: policy, Author: tc.trustAuthor}
+			trust := PRFeedbackTrust{Policy: policy, Author: tc.trustAuthor, Registration: tc.registration}
 			verdict, evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, nil, testHead, trust)
 			if verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", verdict, tc.want, evidence)

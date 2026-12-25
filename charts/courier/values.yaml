@@ -848,14 +848,19 @@ controllers:
         #                               is set, that reviewer identity is
         #                               trusted for no-change review
         #                               settlement across every repository
-        #                               owned by --trust-pr-reviewer-owner,
+        #                               owned by --trust-pr-reviewer-owner
+        #                               and served by
+        #                               --trust-pr-reviewer-registration,
         #                               not only the repositories
         #                               --trusted-reviewer names (#1180).
-        #                               Enabling it requires both
-        #                               --pr-reviewer-identity and
-        #                               --trust-pr-reviewer-owner; startup
-        #                               fails closed when either is missing
-        #                               or malformed. The default false keeps
+        #                               Enabling it requires
+        #                               --pr-reviewer-identity,
+        #                               --trust-pr-reviewer-owner, and
+        #                               --trust-pr-reviewer-registration;
+        #                               startup fails closed when any is
+        #                               missing, malformed, or names no
+        #                               loaded registration serving the
+        #                               owner scope. The default false keeps
         #                               the repository-scoped behavior
         #                               unchanged.
         #                               Migration: to replace existing
@@ -864,11 +869,16 @@ controllers:
         #                               set --pr-reviewer-identity to the login
         #                               those grants name, set
         #                               --trust-pr-reviewer-owner to their
-        #                               exact shared owner, and enable this
-        #                               flag. Then remove the grants you
-        #                               replaced. The global posture trusts
-        #                               only the one --pr-reviewer-identity
-        #                               login, so grants for other logins stay
+        #                               exact shared owner, set
+        #                               --trust-pr-reviewer-registration to
+        #                               the forge provider registration whose
+        #                               endpoint serves those repositories,
+        #                               and enable this flag. Then remove the
+        #                               grants you replaced. The global posture
+        #                               trusts only the one
+        #                               --pr-reviewer-identity login on the
+        #                               bound registration, so grants for
+        #                               other logins or other endpoints stay
         #                               effective until you remove them.
         #                               Rollback: set this flag to false to end
         #                               the global posture. Any
@@ -893,6 +903,26 @@ controllers:
         #                               no pattern characters or embedded
         #                               whitespace. Startup rejects any other
         #                               value when the posture is enabled.
+        #   --trust-pr-reviewer-registration
+        #                               Required with
+        #                               --trust-pr-reviewer-approvals=true:
+        #                               the name of the forge provider
+        #                               registration in --forge-providers-file
+        #                               whose endpoint the configured
+        #                               --pr-reviewer-identity is authenticated
+        #                               on (#1180). A forge login names one
+        #                               account per endpoint, so the posture
+        #                               settles only for repositories the
+        #                               named registration serves: a
+        #                               same-login account on another endpoint
+        #                               is a different account and never
+        #                               settles under the owner scope. Startup
+        #                               fails closed when the value is empty,
+        #                               malformed, or names no loaded
+        #                               registration that can serve
+        #                               --trust-pr-reviewer-owner. The name is
+        #                               compared byte-exactly with the
+        #                               registry's own key.
         args:
           - --leader-elect
           - --git-remote-template=https://github.com/%s.git
@@ -903,9 +933,11 @@ controllers:
           # - --git-author-name=bot
           # - --git-author-email=123456+bot@users.noreply.github.com
           # The owner-wide posture trusts the --pr-reviewer-identity login in
-          # every repository under --trust-pr-reviewer-owner. To replace
+          # every repository under --trust-pr-reviewer-owner that the
+          # --trust-pr-reviewer-registration endpoint serves. To replace
           # per-repository grants with it, set --pr-reviewer-identity to the
-          # login those grants name, enable both global flags, and remove the
+          # login those grants name, set the registration to the one serving
+          # their repositories, enable the three global flags, and remove the
           # grants you replaced. To roll back, set
           # --trust-pr-reviewer-approvals=false. Retained --trusted-reviewer
           # grants stay effective.
@@ -913,6 +945,7 @@ controllers:
           # - --trusted-reviewer=acme/widgets=review-bot[bot]
           # - --trust-pr-reviewer-approvals
           # - --trust-pr-reviewer-owner=acme
+          # - --trust-pr-reviewer-registration=github
         probes:
           liveness:
             enabled: true

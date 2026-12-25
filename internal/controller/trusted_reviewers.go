@@ -10,14 +10,15 @@ import (
 // review settlement (#1117): the forge login identities whose current-head
 // approvals may settle a declared no-change fix-pr attempt, either for exactly
 // the repositories a specification names or, under the deployment's opt-in
-// global posture (#1180), for every repository under one exact owner scope.
-// Trust is an operator decision made at deployment configuration time; the
-// code never hardcodes a login, never infers trust from review or comment
-// text, and never trusts an account the policy does not list. The
-// human-association default is unchanged — the policy only adds identities
-// that may stand in for review authority, only where it lists them, and only
-// where the approval is head-correlated, independent of the pull request's
-// author, and unchallenged by newer feedback.
+// global posture (#1180), for every repository under one exact owner scope on
+// one exact forge registration. Trust is an operator decision made at
+// deployment configuration time; the code never hardcodes a login, never
+// infers trust from review or comment text, and never trusts an account the
+// policy does not list. The human-association default is unchanged — the
+// policy only adds identities that may stand in for review authority, only
+// where it lists them, and only where the approval is head-correlated,
+// independent of the pull request's author, and unchallenged by newer
+// feedback.
 type TrustedReviewerPolicy struct {
 	// trusted maps the lowercased "owner/repo" identity to the set of
 	// lowercased trusted logins for that repository. Every repository the
@@ -26,21 +27,32 @@ type TrustedReviewerPolicy struct {
 	trusted map[string]map[string]struct{}
 	// global carries the deployment's opt-in global posture (#1180): the
 	// reviewer logins trusted for no-change review settlement across every
-	// repository under one exact owner scope. Nil carries no global posture.
+	// repository under one exact owner scope on one exact forge
+	// registration. Nil carries no global posture.
 	global *globalTrust
 }
 
 // globalTrust is the #1180 owner-scoped global posture: the logins trusted
 // for no-change review settlement in every repository the forge reports under
-// exactly owner. The owner is one exact identity — never a pattern or a
-// suffix — so a lookalike owner or an unrelated organization keeps the
-// human-only default.
+// exactly owner, reached only through the one forge registration the operator
+// binds the posture to. A forge login names one account per endpoint: the
+// same login on a second endpoint is a different account, so the posture is
+// scoped to the registration the configured reviewer identity is authenticated
+// on and never reaches a repository that registration does not serve. The
+// owner is one exact identity — never a pattern or a suffix — so a lookalike
+// owner or an unrelated organization keeps the human-only default.
 type globalTrust struct {
 	// owner is the lowercased exact repository owner (organization or user)
 	// the global trust is scoped to.
 	owner string
 	// logins carries the lowercased trusted logins for that owner.
 	logins map[string]struct{}
+	// registration is the exact forge registration key whose endpoint the
+	// trusted reviewer identity is authenticated on, byte-equal to the
+	// registry's own key. An empty value never matches: the posture fails
+	// closed rather than reaching a repository through a registration the
+	// operator did not bind it to.
+	registration string
 }
 
 // NewTrustedReviewerPolicy builds the policy from the deployment's
@@ -95,17 +107,21 @@ func NewTrustedReviewerPolicy(specs []string) (*TrustedReviewerPolicy, error) {
 }
 
 // WithGlobalTrust returns a copy of the policy whose global posture (#1180)
-// trusts the given login across every repository under exactly owner: the
-// deployment's opt-in posture that its configured reviewer identity stands in
-// for review authority across one exact organization or user, not only where a
-// --trusted-reviewer specification names a repository. It takes exactly one
-// owner and one login and replaces any global trust the receiver already
-// carries. Both must be one exact forge identity, validated with the same
-// rules as a specification. A malformed owner or login is an error — the
-// policy fails closed at startup rather than half-apply. A nil receiver — no
-// --trusted-reviewer specifications — yields a policy carrying only the global
-// trust.
-func (p *TrustedReviewerPolicy) WithGlobalTrust(owner, login string) (*TrustedReviewerPolicy, error) {
+// trusts the given login across every repository under exactly owner and
+// served by exactly registration: the deployment's opt-in posture that its
+// configured reviewer identity stands in for review authority across one exact
+// organization or user on one exact forge, not only where a --trusted-reviewer
+// specification names a repository. The registration names the forge the
+// reviewer identity is authenticated on, so an account carrying the same login
+// on a different endpoint — a different account — never settles through this
+// posture. It takes exactly one owner, one login, and one registration and
+// replaces any global trust the receiver already carries. All three must be
+// one exact identity, validated with the same rules as a specification (the
+// registration with the registry's own key rules). A malformed value is an
+// error — the policy fails closed at startup rather than half-apply. A nil
+// receiver — no --trusted-reviewer specifications — yields a policy carrying
+// only the global trust.
+func (p *TrustedReviewerPolicy) WithGlobalTrust(owner, login, registration string) (*TrustedReviewerPolicy, error) {
 	normalizedOwner, err := normalizeTrustedOwner(owner)
 	if err != nil {
 		return nil, fmt.Errorf("global trusted reviewer: %w", err)
@@ -114,9 +130,14 @@ func (p *TrustedReviewerPolicy) WithGlobalTrust(owner, login string) (*TrustedRe
 	if err != nil {
 		return nil, fmt.Errorf("global trusted reviewer: %w", err)
 	}
+	normalizedRegistration, err := normalizeTrustedRegistration(registration)
+	if err != nil {
+		return nil, fmt.Errorf("global trusted reviewer: %w", err)
+	}
 	global := &globalTrust{
-		owner:  strings.ToLower(normalizedOwner),
-		logins: map[string]struct{}{strings.ToLower(normalizedLogin): {}},
+		owner:        strings.ToLower(normalizedOwner),
+		logins:       map[string]struct{}{strings.ToLower(normalizedLogin): {}},
+		registration: normalizedRegistration,
 	}
 	extended := &TrustedReviewerPolicy{global: global}
 	if p != nil {
@@ -165,6 +186,23 @@ func normalizeTrustedLogin(login string) (string, error) {
 	return login, nil
 }
 
+// normalizeTrustedRegistration validates the registration that scopes the
+// global trust (#1180): it must be one forge registration key, following the
+// registry's own name rules — non-empty, no surrounding whitespace, no control
+// characters — so it can name the registration serving the reviewer's forge.
+// The comparison against the serving registration stays byte-exact: registry
+// keys are byte-exact, and two registrations differing only in case can
+// coexist.
+func normalizeTrustedRegistration(registration string) (string, error) {
+	if registration != strings.TrimSpace(registration) || registration == "" {
+		return "", fmt.Errorf("empty or padded registration")
+	}
+	if strings.ContainsAny(registration, "\x00\r\n") {
+		return "", fmt.Errorf("registration %q contains control characters", registration)
+	}
+	return registration, nil
+}
+
 // isForgeIdentity reports whether value is one exact forge identity, an
 // owner, a repository name, or a login: non-empty and built only from the
 // ASCII letters, digits, '-', '_', and '.' those identities share across
@@ -192,14 +230,19 @@ func isForgeIdentityChar(r rune) bool {
 }
 
 // Trusts reports whether the policy lists login as a trusted reviewer for
-// repo: either under the repository's own listings or, when the deployment
-// carries the global posture (#1180), under the policy's global trust — which
-// reaches a repository only when the repository's owner is exactly the scoped
-// owner, so a lookalike owner or an unrelated organization keeps the default.
-// Repository and login are matched case-insensitively: forge identities and
-// repository names are case-insensitive, and a policy entry is an exact
-// identity, never a pattern or a suffix.
-func (p *TrustedReviewerPolicy) Trusts(repo, login string) bool {
+// repo, read from the forge registration named registration: either under the
+// repository's own listings or, when the deployment carries the global posture
+// (#1180), under the policy's global trust — which reaches a repository only
+// when the repository's owner is exactly the scoped owner and the registration
+// serving the read is exactly the bound registration, so a lookalike owner, an
+// unrelated organization, or a same-login account on another endpoint keeps the
+// default. The repository-scoped listings are keyed by the repository identity
+// the registry routes to one registration, so they need no registration
+// argument. Repository and login are matched case-insensitively: forge
+// identities and repository names are case-insensitive, and a policy entry is
+// an exact identity, never a pattern or a suffix. The registration binding is
+// compared byte-exactly, the registry's own key semantics.
+func (p *TrustedReviewerPolicy) Trusts(repo, login, registration string) bool {
 	if p == nil {
 		return false
 	}
@@ -210,7 +253,7 @@ func (p *TrustedReviewerPolicy) Trusts(repo, login string) bool {
 	}
 	if p.global != nil {
 		if _, ok := p.global.logins[strings.ToLower(login)]; ok {
-			if owner, _, valid := cutRepository(repo); valid && strings.EqualFold(owner, p.global.owner) {
+			if owner, _, valid := cutRepository(repo); valid && strings.EqualFold(owner, p.global.owner) && registration == p.global.registration {
 				return true
 			}
 		}
@@ -224,11 +267,13 @@ func (p *TrustedReviewerPolicy) Trusts(repo, login string) bool {
 }
 
 // Configured reports whether the policy carries an explicit trust posture for
-// repo: a configured repository has one the operator can be told about, while
-// an unlisted repository keeps the human-only default and is never described
-// as trusted or untrusted by policy. The global posture (#1180) configures
-// every repository under its exact owner scope.
-func (p *TrustedReviewerPolicy) Configured(repo string) bool {
+// repo, read from the forge registration named registration: a configured
+// repository has one the operator can be told about, while an unlisted
+// repository keeps the human-only default and is never described as trusted or
+// untrusted by policy. The global posture (#1180) configures every repository
+// under its exact owner scope only when the registration serving the read is
+// the bound registration.
+func (p *TrustedReviewerPolicy) Configured(repo, registration string) bool {
 	if p == nil {
 		return false
 	}
@@ -237,7 +282,7 @@ func (p *TrustedReviewerPolicy) Configured(repo string) bool {
 		return false
 	}
 	if p.global != nil {
-		if owner, _, valid := cutRepository(repo); valid && strings.EqualFold(owner, p.global.owner) {
+		if owner, _, valid := cutRepository(repo); valid && strings.EqualFold(owner, p.global.owner) && registration == p.global.registration {
 			return true
 		}
 	}
