@@ -50,7 +50,10 @@ type globalTrust struct {
 // An empty specification carries no reviewer and is ignored; a list of only
 // empty specifications yields a nil policy — trust disabled, the human-only
 // default. A malformed specification is an error: a trust policy fails closed
-// at startup rather than half-apply.
+// at startup rather than half-apply. The owner, repository name, and login
+// must each be one exact forge identity; a value carrying any other character
+// can never match a real identity, so it is rejected instead of accepted as a
+// listing no approval can ever settle.
 func NewTrustedReviewerPolicy(specs []string) (*TrustedReviewerPolicy, error) {
 	trimmed := make([]string, 0, len(specs))
 	for _, spec := range specs {
@@ -73,6 +76,9 @@ func NewTrustedReviewerPolicy(specs []string) (*TrustedReviewerPolicy, error) {
 		if !valid {
 			return nil, fmt.Errorf("trusted reviewer %q: repository %q is not owner/name", spec, repoPart)
 		}
+		if !isForgeIdentity(owner) || !isForgeIdentity(name) {
+			return nil, fmt.Errorf("trusted reviewer %q: repository %q is not an exact owner/name identity", spec, repoPart)
+		}
 		loginPart, err := normalizeTrustedLogin(loginPart)
 		if err != nil {
 			return nil, fmt.Errorf("trusted reviewer %q: %w", spec, err)
@@ -94,10 +100,9 @@ func NewTrustedReviewerPolicy(specs []string) (*TrustedReviewerPolicy, error) {
 // for review authority across one exact organization or user, not only where a
 // --trusted-reviewer specification names a repository. It takes exactly one
 // owner and one login and replaces any global trust the receiver already
-// carries. The owner must be a single non-empty identity carrying no
-// whitespace, '=', or '/'; the login is validated with the same rules as a
-// specification login. A malformed owner or login is an error — the policy
-// fails closed at startup rather than half-apply. A nil receiver — no
+// carries. Both must be one exact forge identity, validated with the same
+// rules as a specification. A malformed owner or login is an error — the
+// policy fails closed at startup rather than half-apply. A nil receiver — no
 // --trusted-reviewer specifications — yields a policy carrying only the global
 // trust.
 func (p *TrustedReviewerPolicy) WithGlobalTrust(owner, login string) (*TrustedReviewerPolicy, error) {
@@ -128,32 +133,62 @@ func (p *TrustedReviewerPolicy) WithGlobalTrust(owner, login string) (*TrustedRe
 }
 
 // normalizeTrustedOwner validates the owner that scopes the global trust
-// (#1180): it must be non-empty and carry no whitespace, '=', or '/', because
-// the scope is one exact owner identity, never a pattern, a repository path,
-// or a suffix.
+// (#1180): it must be one exact forge owner identity. A value carrying any
+// character outside the shared identity vocabulary, such as a pattern
+// metacharacter or an embedded newline, can never match a real owner, so it
+// is rejected at startup instead of being accepted as a scope whose intended
+// approvals cannot settle.
 func normalizeTrustedOwner(owner string) (string, error) {
 	owner = strings.TrimSpace(owner)
 	if owner == "" {
 		return "", fmt.Errorf("empty owner")
 	}
-	if strings.ContainsAny(owner, "= /\t") {
-		return "", fmt.Errorf("owner %q contains whitespace, '=', or '/'", owner)
+	if !isForgeIdentity(owner) {
+		return "", fmt.Errorf("owner %q is not one exact forge owner identity", owner)
 	}
 	return owner, nil
 }
 
 // normalizeTrustedLogin validates one forge login for the policy: it must be
-// non-empty and carry no whitespace, '=', or '/', because a listed login is
-// an exact identity, never a pattern or a repository path.
+// one exact forge login identity. A GitHub App bot login carries the literal
+// "[bot]" suffix the policy already accepts, so that suffix is the one
+// bracketed form a login may take.
 func normalizeTrustedLogin(login string) (string, error) {
 	login = strings.TrimSpace(login)
 	if login == "" {
 		return "", fmt.Errorf("empty login")
 	}
-	if strings.ContainsAny(login, "= /\t") {
-		return "", fmt.Errorf("login %q contains whitespace, '=', or '/'", login)
+	base := strings.TrimSuffix(login, "[bot]")
+	if base == "" || !isForgeIdentity(base) {
+		return "", fmt.Errorf("login %q is not one exact forge login identity", login)
 	}
 	return login, nil
+}
+
+// isForgeIdentity reports whether value is one exact forge identity, an
+// owner, a repository name, or a login: non-empty and built only from the
+// ASCII letters, digits, '-', '_', and '.' those identities share across
+// forges. Any other character makes the value unable to match a real
+// identity, so the policy rejects it at startup rather than accepting a
+// listing that can never match.
+func isForgeIdentity(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if !isForgeIdentityChar(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// isForgeIdentityChar reports whether r may appear in a forge identity.
+func isForgeIdentityChar(r rune) bool {
+	return r >= 'a' && r <= 'z' ||
+		r >= 'A' && r <= 'Z' ||
+		r >= '0' && r <= '9' ||
+		r == '-' || r == '_' || r == '.'
 }
 
 // Trusts reports whether the policy lists login as a trusted reviewer for

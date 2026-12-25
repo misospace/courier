@@ -74,6 +74,26 @@ func TestNewTrustedReviewerPolicy(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "login with a pattern character is rejected",
+			specs:   []string{"acme/widgets=bo*t"},
+			wantErr: true,
+		},
+		{
+			name:    "login with an embedded newline is rejected",
+			specs:   []string{"acme/widgets=bo\nt"},
+			wantErr: true,
+		},
+		{
+			name:    "repository owner with a pattern character is rejected",
+			specs:   []string{"ac*me/widgets=bot-a"},
+			wantErr: true,
+		},
+		{
+			name:    "repository name with a pattern character is rejected",
+			specs:   []string{"acme/wid*gets=bot-a"},
+			wantErr: true,
+		},
+		{
 			name:  "empty specification is ignored",
 			specs: []string{"  "},
 			want:  nil,
@@ -279,19 +299,21 @@ func TestTrustedReviewerPolicyGlobalTrustNilReceiver(t *testing.T) {
 }
 
 // TestTrustedReviewerPolicyGlobalTrustRejectsMalformed pins that the global
-// posture fails closed at startup on a malformed owner or login: the owner is
-// one exact identity, and the login follows the --trusted-reviewer rules.
+// posture fails closed at startup on a malformed owner or login: each must be
+// one exact forge identity, and the login follows the --trusted-reviewer
+// rules. A pattern metacharacter or an embedded newline can never match a
+// real identity, so the deployment must not start with such a scope.
 func TestTrustedReviewerPolicyGlobalTrustRejectsMalformed(t *testing.T) {
 	base, err := NewTrustedReviewerPolicy([]string{"acme/widgets=repo-bot"})
 	if err != nil {
 		t.Fatalf("NewTrustedReviewerPolicy: %v", err)
 	}
-	for _, owner := range []string{"", "   ", "ac me", "ac/me", "ac=me", "ac\tme"} {
+	for _, owner := range []string{"", "   ", "ac me", "ac/me", "ac=me", "ac\tme", "*", "acme*", "ac*me", "ac\nme", "ac\rme", "acme[bot]", "acme?corp"} {
 		if _, err := base.WithGlobalTrust(owner, "global-bot"); err == nil {
 			t.Fatalf("WithGlobalTrust(%q, global-bot) accepted a malformed owner", owner)
 		}
 	}
-	for _, login := range []string{"", "   ", "bot a", "bot/other", "bot=name", "bot\tx"} {
+	for _, login := range []string{"", "   ", "bot a", "bot/other", "bot=name", "bot\tx", "*", "bo*t", "bo\nt", "[bot]", "bot[bot][bot]", "bot[x]", "bot[bot", "bot[BOT]"} {
 		if _, err := base.WithGlobalTrust("acme", login); err == nil {
 			t.Fatalf("WithGlobalTrust(acme, %q) accepted a malformed login", login)
 		}
@@ -302,6 +324,26 @@ func TestTrustedReviewerPolicyGlobalTrustRejectsMalformed(t *testing.T) {
 	}
 	if _, err := nilPolicy.WithGlobalTrust("acme", "bad login"); err == nil {
 		t.Fatal("WithGlobalTrust on a nil receiver accepted a malformed login")
+	}
+}
+
+// TestTrustedReviewerPolicyGlobalTrustBotLogin pins that a GitHub App bot
+// login keeps working as the global trusted identity: the "[bot]" suffix is
+// the one bracketed form a login may carry.
+func TestTrustedReviewerPolicyGlobalTrustBotLogin(t *testing.T) {
+	var nilPolicy *TrustedReviewerPolicy
+	global, err := nilPolicy.WithGlobalTrust("acme", "review-bot[bot]")
+	if err != nil {
+		t.Fatalf("WithGlobalTrust with a bot login: %v", err)
+	}
+	if !global.Trusts("acme/widgets", "review-bot[bot]") {
+		t.Fatal("the global posture does not trust the configured bot login under its owner scope")
+	}
+	if !global.Trusts("acme/widgets", "Review-Bot[bot]") {
+		t.Fatal("the bot login does not match case-insensitively")
+	}
+	if global.Trusts("other/widgets", "review-bot[bot]") {
+		t.Fatal("the bot login leaked outside the owner scope")
 	}
 }
 

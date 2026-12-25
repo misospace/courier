@@ -837,7 +837,12 @@ controllers:
         #                               human-association default is unchanged
         #                               for repositories the policy does not name. Repeat the
         #                               flag once per reviewer; empty disables
-        #                               the policy.
+        #                               the policy. The owner, repository name,
+        #                               and login must each be one exact forge
+        #                               identity: ASCII letters, digits, '-',
+        #                               '_', and '.', and a login may carry the
+        #                               "[bot]" suffix of a GitHub App bot.
+        #                               Startup rejects any other value.
         #   --trust-pr-reviewer-approvals
         #                               When true and --pr-reviewer-identity
         #                               is set, that reviewer identity is
@@ -853,6 +858,25 @@ controllers:
         #                               or malformed. The default false keeps
         #                               the repository-scoped behavior
         #                               unchanged.
+        #                               Migration: to replace existing
+        #                               --trusted-reviewer=owner/repo=login
+        #                               grants with this owner-wide posture,
+        #                               set --pr-reviewer-identity to the login
+        #                               those grants name, set
+        #                               --trust-pr-reviewer-owner to their
+        #                               exact shared owner, and enable this
+        #                               flag. Then remove the grants you
+        #                               replaced. The global posture trusts
+        #                               only the one --pr-reviewer-identity
+        #                               login, so grants for other logins stay
+        #                               effective until you remove them.
+        #                               Rollback: set this flag to false to end
+        #                               the global posture. Any
+        #                               --trusted-reviewer grants still in the
+        #                               configuration remain effective, so
+        #                               restore the previous approval authority
+        #                               by restoring the grants it had before
+        #                               the migration.
         #   --trust-pr-reviewer-owner
         #                               Required with
         #                               --trust-pr-reviewer-approvals=true:
@@ -863,7 +887,12 @@ controllers:
         #                               for (#1180). One exact identity —
         #                               never a pattern or suffix — so
         #                               approvals in a lookalike or unrelated
-        #                               owner never settle.
+        #                               owner never settle. The value must be
+        #                               one exact forge identity: ASCII
+        #                               letters, digits, '-', '_', and '.', with
+        #                               no pattern characters or embedded
+        #                               whitespace. Startup rejects any other
+        #                               value when the posture is enabled.
         args:
           - --leader-elect
           - --git-remote-template=https://github.com/%s.git
@@ -873,6 +902,14 @@ controllers:
           # - --github-token-key=token
           # - --git-author-name=bot
           # - --git-author-email=123456+bot@users.noreply.github.com
+          # The owner-wide posture trusts the --pr-reviewer-identity login in
+          # every repository under --trust-pr-reviewer-owner. To replace
+          # per-repository grants with it, set --pr-reviewer-identity to the
+          # login those grants name, enable both global flags, and remove the
+          # grants you replaced. To roll back, set
+          # --trust-pr-reviewer-approvals=false. Retained --trusted-reviewer
+          # grants stay effective.
+          # - --pr-reviewer-identity=review-bot[bot]
           # - --trusted-reviewer=acme/widgets=review-bot[bot]
           # - --trust-pr-reviewer-approvals
           # - --trust-pr-reviewer-owner=acme
