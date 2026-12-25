@@ -398,7 +398,7 @@ func TestOIDCSuccess(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
 		}
-		if !strings.Contains(body, "Courier console") {
+		if !strings.Contains(body, `<span class="brand-name">Courier</span>`) {
 			t.Fatalf("GET %s body is missing the console chrome", path)
 		}
 	}
