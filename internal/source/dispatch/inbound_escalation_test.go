@@ -117,6 +117,37 @@ func TestParseInboundEscalationBriefAcceptsANelEdgeTargetLikeThePeer(t *testing.
 	}
 }
 
+func TestTrimEscalationSpaceMatchesThePeerTrim(t *testing.T) {
+	// Pins both directions of the peer-trim boundary so a future narrowing of
+	// isEscalationTrimSpace cannot pass unnoticed: every rune JavaScript trim
+	// removes must go, and U+0085 (NEL), which JavaScript trim keeps, must stay.
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"ascii space trimmed", "  x  ", "x"},
+		{"tab newline and vertical tab trimmed", "\t\r\nx\v\f", "x"},
+		{"nbsp trimmed", "\u00a0x\u00a0", "x"},
+		{"ogham space mark trimmed", "\u1680x", "x"},
+		{"unicode space separators trimmed", "\u2000x\u200a", "x"},
+		{"ideographic space trimmed", "\u3000x", "x"},
+		{"line and paragraph separators trimmed", "\u2028x\u2029", "x"},
+		{"zwsp/bom trimmed", "\ufeffx\ufeff", "x"},
+		{"nel preserved because js trim keeps u+0085", "\u0085x\u0085", "\u0085x\u0085"},
+		{"interior whitespace preserved", "a\u00a0b  c", "a\u00a0b  c"},
+		{"non-space unicode preserved", "héllo wörld", "héllo wörld"},
+		{"empty stays empty", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := trimEscalationSpace(tc.in); got != tc.want {
+				t.Fatalf("trimEscalationSpace(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestParseInboundEscalationBriefMalformedIsDistinguishable(t *testing.T) {
 	cases := []struct {
 		name string
