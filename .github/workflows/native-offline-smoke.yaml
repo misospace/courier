@@ -14,6 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v7.1.0
         with:
@@ -40,7 +41,7 @@ jobs:
             --mount "type=bind,src=$RUNNER_TEMP/courier.bundle,dst=/opt/courier.bundle,readonly" \
             --env GOPROXY=off --env GOSUMDB=off \
             --entrypoint /bin/sh courier-harness-go:offline-smoke -ec '
-              git clone -q /opt/courier.bundle /tmp/repo
+              git clone -q --branch test/native-offline-bootstrap-1190 /opt/courier.bundle /tmp/repo
               cd /tmp/repo
               git checkout -q --detach "$1"
               /opt/native-smoke
