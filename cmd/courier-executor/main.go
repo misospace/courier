@@ -117,6 +117,12 @@ type config struct {
 	// model-assisted conflict resolution (#732); parsed by the resolver
 	// adapter, not here, so the on/off vocabulary lives beside the transport.
 	RebaseAssist string
+	// RebaseAssistMaxFileBytes and RebaseAssistMaxDiffBytes are the
+	// operator's prompt bounds for the model-assisted rebase (#1095): zero
+	// means the built-in default, and a conflicted file over the file bound
+	// is never sent truncated — it routes to a full-context worker instead.
+	RebaseAssistMaxFileBytes int
+	RebaseAssistMaxDiffBytes int
 	// ModelGatewayURL/ModelGatewayAPIKey are the OpenAI-compatible gateway
 	// the rebase assist resolves through. The key is credential material:
 	// it reaches only the gateway adapter's HTTP header.
@@ -249,43 +255,56 @@ func readConfig(getenv func(string) string) (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	// The prompt bounds are operator configuration (#1095): an absent value
+	// keeps the built-in default, and a malformed one fails the run closed
+	// rather than silently resolving under a bound nobody chose.
+	assistMaxFileBytes, err := positiveByteBound(getenv, executor.EnvRebaseAssistMaxFileBytes)
+	if err != nil {
+		return config{}, err
+	}
+	assistMaxDiffBytes, err := positiveByteBound(getenv, executor.EnvRebaseAssistMaxDiffBytes)
+	if err != nil {
+		return config{}, err
+	}
 	cfg := config{
-		RemoteURL:              remoteURL,
-		BaseRemoteURL:          strings.TrimSpace(getenv("COURIER_BASE_REPO_URL")),
-		Directory:              strings.TrimSpace(getenv("COURIER_WORKSPACE")),
-		ScratchDirectory:       strings.TrimSpace(getenv("COURIER_SCRATCH_DIR")),
-		Base:                   strings.TrimSpace(getenv("COURIER_BASE")),
-		Branch:                 strings.TrimSpace(getenv("COURIER_BRANCH")),
-		Repo:                   strings.TrimSpace(getenv("COURIER_REPO")),
-		HeadRepo:               strings.TrimSpace(getenv("COURIER_HEAD_REPO")),
-		HeadSHA:                strings.TrimSpace(getenv("COURIER_HEAD_SHA")),
-		Goal:                   strings.TrimSpace(getenv("COURIER_GOAL")),
-		Model:                  strings.TrimSpace(getenv("COURIER_MODEL")),
-		Framing:                getenv("COURIER_FRAMING"),
-		Mode:                   strings.TrimSpace(getenv("COURIER_MODE")),
-		RunID:                  strings.TrimSpace(getenv("COURIER_RUN_NAME")),
-		Ref:                    ref,
-		OpenCodeBinary:         strings.TrimSpace(getenv("COURIER_OPENCODE_BINARY")),
-		OpenCodeFormat:         strings.TrimSpace(getenv("COURIER_OPENCODE_FORMAT")),
-		OpenCodeAgent:          strings.TrimSpace(getenv("COURIER_OPENCODE_AGENT")),
-		MaxContinuations:       maxContinuations,
-		ResumeBackoff:          time.Duration(resumeBackoff * float64(time.Second)),
-		MaxAvailabilityRetries: availabilityRetries,
-		TerminationFile:        strings.TrimSpace(getenv("COURIER_TERMINATION_FILE")),
-		GitUsername:            getenv("COURIER_GIT_USERNAME"),
-		GitToken:               getenv("COURIER_GIT_TOKEN"),
-		GitHubToken:            getenv("GITHUB_TOKEN"),
-		GitHubAPIBase:          strings.TrimSpace(getenv("COURIER_GITHUB_API_BASE")),
-		EvidenceURL:            strings.TrimSpace(getenv(executor.EnvEvidenceURL)),
-		EvidenceToken:          strings.TrimSpace(getenv(executor.EnvEvidenceToken)),
-		PodUID:                 strings.TrimSpace(getenv(executor.EnvPodUID)),
-		ExhaustionCodes:        getenv("COURIER_MODEL_EXHAUSTION_CODES"),
-		ExhaustionTypes:        getenv("COURIER_MODEL_EXHAUSTION_TYPES"),
-		Criteria:               strings.TrimSpace(getenv(executor.EnvCriteria)),
-		Escalation:             escalation,
-		RebaseAssist:           getenv("COURIER_REBASE_MODEL_ASSIST"),
-		ModelGatewayURL:        strings.TrimSpace(getenv("COURIER_MODEL_GATEWAY_URL")),
-		ModelGatewayAPIKey:     getenv("COURIER_MODEL_GATEWAY_API_KEY"),
+		RemoteURL:                remoteURL,
+		BaseRemoteURL:            strings.TrimSpace(getenv("COURIER_BASE_REPO_URL")),
+		Directory:                strings.TrimSpace(getenv("COURIER_WORKSPACE")),
+		ScratchDirectory:         strings.TrimSpace(getenv("COURIER_SCRATCH_DIR")),
+		Base:                     strings.TrimSpace(getenv("COURIER_BASE")),
+		Branch:                   strings.TrimSpace(getenv("COURIER_BRANCH")),
+		Repo:                     strings.TrimSpace(getenv("COURIER_REPO")),
+		HeadRepo:                 strings.TrimSpace(getenv("COURIER_HEAD_REPO")),
+		HeadSHA:                  strings.TrimSpace(getenv("COURIER_HEAD_SHA")),
+		Goal:                     strings.TrimSpace(getenv("COURIER_GOAL")),
+		Model:                    strings.TrimSpace(getenv("COURIER_MODEL")),
+		Framing:                  getenv("COURIER_FRAMING"),
+		Mode:                     strings.TrimSpace(getenv("COURIER_MODE")),
+		RunID:                    strings.TrimSpace(getenv("COURIER_RUN_NAME")),
+		Ref:                      ref,
+		OpenCodeBinary:           strings.TrimSpace(getenv("COURIER_OPENCODE_BINARY")),
+		OpenCodeFormat:           strings.TrimSpace(getenv("COURIER_OPENCODE_FORMAT")),
+		OpenCodeAgent:            strings.TrimSpace(getenv("COURIER_OPENCODE_AGENT")),
+		MaxContinuations:         maxContinuations,
+		ResumeBackoff:            time.Duration(resumeBackoff * float64(time.Second)),
+		MaxAvailabilityRetries:   availabilityRetries,
+		TerminationFile:          strings.TrimSpace(getenv("COURIER_TERMINATION_FILE")),
+		GitUsername:              getenv("COURIER_GIT_USERNAME"),
+		GitToken:                 getenv("COURIER_GIT_TOKEN"),
+		GitHubToken:              getenv("GITHUB_TOKEN"),
+		GitHubAPIBase:            strings.TrimSpace(getenv("COURIER_GITHUB_API_BASE")),
+		EvidenceURL:              strings.TrimSpace(getenv(executor.EnvEvidenceURL)),
+		EvidenceToken:            strings.TrimSpace(getenv(executor.EnvEvidenceToken)),
+		PodUID:                   strings.TrimSpace(getenv(executor.EnvPodUID)),
+		ExhaustionCodes:          getenv("COURIER_MODEL_EXHAUSTION_CODES"),
+		ExhaustionTypes:          getenv("COURIER_MODEL_EXHAUSTION_TYPES"),
+		Criteria:                 strings.TrimSpace(getenv(executor.EnvCriteria)),
+		Escalation:               escalation,
+		RebaseAssist:             getenv("COURIER_REBASE_MODEL_ASSIST"),
+		RebaseAssistMaxFileBytes: assistMaxFileBytes,
+		RebaseAssistMaxDiffBytes: assistMaxDiffBytes,
+		ModelGatewayURL:          strings.TrimSpace(getenv("COURIER_MODEL_GATEWAY_URL")),
+		ModelGatewayAPIKey:       getenv("COURIER_MODEL_GATEWAY_API_KEY"),
 	}
 	if strings.TrimSpace(cfg.GitHubToken) == "" {
 		cfg.GitHubToken = cfg.GitToken
@@ -386,6 +405,22 @@ func escalationPolicy(getenv func(string) string) (*courierv1alpha1.EscalationPo
 		return nil, fmt.Errorf("%s is not a valid escalation policy: %w", executor.EnvEscalationPolicy, err)
 	}
 	return &policy, nil
+}
+
+// positiveByteBound reads one operator-configured prompt bound (#1095). An
+// absent value means the built-in default (zero), and a present one must be
+// a positive integer: a malformed or non-positive bound is a configuration
+// failure the run refuses to start on, never a silently different bound.
+func positiveByteBound(getenv func(string) string, name string) (int, error) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return 0, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer number of bytes, got %q", name, raw)
+	}
+	return value, nil
 }
 
 // reporter emits the run's structured events and the terminal handoff. Every

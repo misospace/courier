@@ -90,6 +90,122 @@ func remoteWithMechanicallyConflictingBranch(t *testing.T, root string) string {
 	return remote
 }
 
+// oversizedConflictFile renders one conflicted file whose size is past the
+// model prompt bound, so the rebase engine's conflict can never fit one
+// model prompt whole.
+func oversizedConflictFile(value string) string {
+	var b strings.Builder
+	b.WriteString("package main\n\nfunc main() {\n")
+	for i := 0; i < 2000; i++ {
+		fmt.Fprintf(&b, "\t// filler %d keeps the conflicted file past the model prompt bound\n", i)
+	}
+	fmt.Fprintf(&b, "\tx := %s\n\t_ = x\n}\n", value)
+	b.WriteString("// TAIL-MARKER\n")
+	return b.String()
+}
+
+// remoteWithOversizedConflictingBranch is a bare remote whose PR branch and
+// a later main commit edit the same line of a file that is past the model
+// prompt bound: the conflict is real, and no single model prompt can carry
+// the file whole.
+func remoteWithOversizedConflictingBranch(t *testing.T, root string) string {
+	t.Helper()
+	remote := filepath.Join(root, "remote.git")
+	source := filepath.Join(root, "source")
+	runGit(t, root, "init", "--bare", remote)
+	runGit(t, root, "init", source)
+	configureGit(t, source)
+	write(t, filepath.Join(source, "big.go"), oversizedConflictFile("1"))
+	commit(t, source, "base: shared big file")
+	runGit(t, source, "branch", "-M", "main")
+	runGit(t, source, "remote", "add", "origin", remote)
+	runGit(t, source, "push", "-u", "origin", "main")
+	runGit(t, source, "checkout", "-b", rebasePreflightBranch)
+	write(t, filepath.Join(source, "big.go"), oversizedConflictFile("2"))
+	commit(t, source, "work: pr big file")
+	runGit(t, source, "push", "origin", rebasePreflightBranch)
+	runGit(t, source, "checkout", "main")
+	write(t, filepath.Join(source, "big.go"), oversizedConflictFile("3"))
+	commit(t, source, "base: main big file")
+	runGit(t, source, "push", "origin", "main")
+	return remote
+}
+
+// writeFixPRMergeResolvingCoordinator writes the fake coordinator that
+// resolves the mid-merge conflict the oversized conflict left behind, commits
+// the merge, publishes it, and lets the forge recompute the pull request
+// clean at the published head.
+func writeFixPRMergeResolvingCoordinator(t *testing.T, root, prState string) string {
+	t.Helper()
+	binary := filepath.Join(root, "opencode")
+	script := "#!/bin/sh\ncase \"$1\" in mcp) exit 0;; esac\nmkdir -p \"$COURIER_SCRATCH_DIR\"\nprintf 'coordinator ran\\n' > \"$COURIER_SCRATCH_DIR/coordinator-ran\"\n"
+	script += "git checkout --ours -- big.go\ngit add --all -- .\ngit commit --no-edit >/dev/null\ngit push origin \"$COURIER_BRANCH\" >/dev/null 2>&1\n"
+	script += fmt.Sprintf("sha=$(git rev-parse HEAD)\nprintf '[{\"number\":7,\"state\":\"open\",\"mergeable\":true,\"mergeable_state\":\"clean\",\"title\":\"Work\",\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/widgets\"}},\"head\":{\"ref\":%q,\"sha\":\"%%s\",\"repo\":{\"full_name\":\"acme/widgets\"}}}]' \"$sha\" > '%s'\n", rebasePreflightBranch, prState)
+	script += "printf '{\"outcome\":\"changes\",\"evidence\":\"the oversized conflict was resolved in the merge\"}' > \"$COURIER_SCRATCH_DIR/outcome.json\"\nexit 0\n"
+	writeExecutable(t, binary, script)
+	return binary
+}
+
+// TestRunFixPRConflictingBranchOversizedInputRoutesToFullContext pins the
+// #1095 routing: a conflict whose file is over the model prompt bound is an
+// input-size limitation, not a human decision. The pre-flight never sends the
+// file truncated and never ends the run for a human; it falls through to the
+// ordinary path, whose merge preparation leaves the conflict for the
+// full-context coordinator, which resolves it, commits the merge, and
+// publishes it.
+func TestRunFixPRConflictingBranchOversizedInputRoutesToFullContext(t *testing.T) {
+	root := t.TempDir()
+	remote := remoteWithOversizedConflictingBranch(t, root)
+	preRunHead := remoteHeadSHA(t, remote, rebasePreflightBranch)
+
+	prServer, prState := fakeForgePullRequestServer(t)
+	write(t, prState, fixPRMergeStateFixtureJSON(preRunHead, false, "dirty"))
+
+	fakeOpenCode := writeFixPRMergeResolvingCoordinator(t, root, prState)
+	setFixPREnv(t, root, remote, prServer.URL, fakeOpenCode)
+
+	var output bytes.Buffer
+	var errorsOut bytes.Buffer
+	if code := run(context.Background(), &output, &errorsOut); code != exitSuccess {
+		t.Fatalf("run exit code = %d, want %d; stdout=%q stderr=%q", code, exitSuccess, output.String(), errorsOut.String())
+	}
+	stdout := output.String()
+	if !strings.Contains(stdout, `"event":"rebase.preflight"`) || !strings.Contains(stdout, `"status":"full-context"`) {
+		t.Fatalf("output missing the full-context pre-flight event: %q", stdout)
+	}
+	if !strings.Contains(stdout, "prompt bound") {
+		t.Fatalf("the full-context event must carry its reason: %q", stdout)
+	}
+	if strings.Contains(stdout, `"phase":"NeedsHuman"`) || strings.Contains(stdout, `"outcome":"needs_decision"`) {
+		t.Fatalf("an oversized conflict must never end the run for a human: %q", stdout)
+	}
+	if !strings.Contains(stdout, `"phase":"Verifying"`) {
+		t.Fatalf("the resolved merge must hand off as Verifying: %q", stdout)
+	}
+	if _, err := os.Stat(filepath.Join(root, "scratch", "coordinator-ran")); err != nil {
+		t.Fatalf("coordinator did not run: the conflict must reach the full-context worker (stat error %v)", err)
+	}
+
+	finalHead := remoteHeadSHA(t, remote, rebasePreflightBranch)
+	if finalHead == preRunHead {
+		t.Fatalf("remote head = %q, want the published merge commit", finalHead)
+	}
+	parents, code := gitResult(t, remote, "rev-list", "--parents", "-n", "1", finalHead)
+	if code != 0 {
+		t.Fatalf("git rev-list on %q exited %d, want 0: %q", finalHead, code, parents)
+	}
+	if !strings.Contains(parents, preRunHead) {
+		t.Fatalf("published head %q does not carry the pre-run head %q as a parent: %q", finalHead, preRunHead, parents)
+	}
+	if fields := strings.Fields(parents); len(fields) != 3 {
+		t.Fatalf("published head %q is not a merge commit: %q", finalHead, parents)
+	}
+	content, code := gitResult(t, remote, "show", finalHead+":big.go")
+	if code != 0 || strings.Contains(content, "<<<<<<<") {
+		t.Fatalf("published big.go still carries conflict markers (code %d): %q", code, content)
+	}
+}
+
 // TestRunFixPRConflictingBranchRebasesMechanicallyBeforeCoordinator pins the
 // #887 pre-flight: a fix-pr run whose pull request the forge reports dirty
 // replays the branch onto the live base with the mechanical engine and

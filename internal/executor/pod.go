@@ -50,6 +50,13 @@ const (
 	EnvtestStorePath = "/usr/local/share/courier/envtest-store"
 	// EnvtestStoreEnv carries EnvtestStorePath into the worker environment.
 	EnvtestStoreEnv = "COURIER_ENVTEST_STORE"
+	// EnvRebaseAssistMaxFileBytes and EnvRebaseAssistMaxDiffBytes carry the
+	// operator's prompt bounds for the model-assisted rebase (#1095). They
+	// are emitted only on the pods that resolve conflicts — rebase and
+	// fix-pr — and only when the capability is enabled and a bound is
+	// configured; absence means the built-in default.
+	EnvRebaseAssistMaxFileBytes = "COURIER_REBASE_ASSIST_MAX_FILE_BYTES"
+	EnvRebaseAssistMaxDiffBytes = "COURIER_REBASE_ASSIST_MAX_DIFF_BYTES"
 )
 
 // PodConfig controls runtime-specific details without putting provider or
@@ -110,6 +117,15 @@ type PodConfig struct {
 	// configuration or any non-rebase run emits neither the flag nor its
 	// supporting variables.
 	RebaseModelAssist bool
+	// RebaseAssistMaxFileBytes and RebaseAssistMaxDiffBytes are the
+	// operator's prompt bounds for the model-assisted rebase (#1095),
+	// rendered as COURIER_REBASE_ASSIST_MAX_FILE_BYTES and
+	// COURIER_REBASE_ASSIST_MAX_DIFF_BYTES on the pods that resolve
+	// conflicts. A conflicted file over the file bound is never sent
+	// truncated: the conflict routes to a full-context worker instead.
+	// Zero means the built-in default and renders nothing.
+	RebaseAssistMaxFileBytes int
+	RebaseAssistMaxDiffBytes int
 	// ModelGatewayURL is the OpenAI-compatible model gateway API root the
 	// rebase assist resolves conflicts through, emitted as
 	// COURIER_MODEL_GATEWAY_URL (trimmed) only when RebaseModelAssist is
@@ -503,6 +519,20 @@ func podEnvironment(invocation Invocation, executorName string, config PodConfig
 		values = append(values, corev1.EnvVar{Name: "COURIER_REBASE_MODEL_ASSIST", Value: "enabled"})
 		if gatewayURL := strings.TrimSpace(config.ModelGatewayURL); gatewayURL != "" {
 			values = append(values, corev1.EnvVar{Name: "COURIER_MODEL_GATEWAY_URL", Value: gatewayURL})
+		}
+	}
+	// The prompt bounds ride the pods that resolve conflicts (#1095): a
+	// rebase pod and the fix-pr pod whose pre-flight replays the branch.
+	// The fix-pr pod carries the bounds without the assist flag, because
+	// its pre-flight still runs the closed mechanical rules — the bounds
+	// decide which conflicts a model prompt could never carry whole.
+	if config.RebaseModelAssist &&
+		(invocation.Mode == courierv1alpha1.ModeRebase || invocation.Mode == courierv1alpha1.ModeFixPR) {
+		if config.RebaseAssistMaxFileBytes > 0 {
+			values = append(values, corev1.EnvVar{Name: EnvRebaseAssistMaxFileBytes, Value: strconv.Itoa(config.RebaseAssistMaxFileBytes)})
+		}
+		if config.RebaseAssistMaxDiffBytes > 0 {
+			values = append(values, corev1.EnvVar{Name: EnvRebaseAssistMaxDiffBytes, Value: strconv.Itoa(config.RebaseAssistMaxDiffBytes)})
 		}
 	}
 	// App-mode pods (#871 as enforced by #902) carry neither the installation

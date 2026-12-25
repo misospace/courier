@@ -128,6 +128,14 @@ type Options struct {
 	// still ends parked for a human, and no model-assisted code can run on
 	// that path.
 	ModelResolver ModelResolver
+	// AssistMaxFileBytes bounds one conflicted file's content included in
+	// the model-assisted prompt; zero uses DefaultAssistMaxFileBytes. It is
+	// operator configuration: a conflicted file over the bound is never sent
+	// truncated, and the conflict is routed to a full-context worker instead.
+	AssistMaxFileBytes int
+	// AssistMaxDiffBytes bounds one side's diff included in the
+	// model-assisted prompt; zero uses DefaultAssistMaxDiffBytes.
+	AssistMaxDiffBytes int
 	// LockfileTimeout bounds the allowlisted lockfile regeneration inside a
 	// model-assisted episode; zero uses DefaultLockfileTimeout. It never
 	// bounds a model-assisted turn — the run's own context governs that.
@@ -149,6 +157,27 @@ type Options struct {
 	Authorize func(ctx context.Context) (decline string)
 }
 
+// AssistFileByteLimit returns the effective per-file prompt bound: the
+// operator's configured value when it is positive, the built-in default
+// otherwise. A non-positive configured value falls back to the default rather
+// than widening or narrowing the bound silently.
+func (o Options) AssistFileByteLimit() int {
+	if o.AssistMaxFileBytes > 0 {
+		return o.AssistMaxFileBytes
+	}
+	return DefaultAssistMaxFileBytes
+}
+
+// AssistDiffByteLimit returns the effective per-side diff prompt bound: the
+// operator's configured value when it is positive, the built-in default
+// otherwise.
+func (o Options) AssistDiffByteLimit() int {
+	if o.AssistMaxDiffBytes > 0 {
+		return o.AssistMaxDiffBytes
+	}
+	return DefaultAssistMaxDiffBytes
+}
+
 // ConflictReport is the human decision evidence a semantic-conflict outcome
 // carries: which files conflicted and why they are not mechanical.
 type ConflictReport struct {
@@ -159,6 +188,11 @@ type ConflictReport struct {
 	// Reason is a bounded, human-readable summary of why each file needs a
 	// decision.
 	Reason string `json:"reason"`
+	// OversizedInput reports that the conflict was not a decision at all:
+	// a conflicted file was over the model prompt bound, so it was never
+	// sent truncated and the conflict needs a full-context worker instead
+	// of a human ruling.
+	OversizedInput bool `json:"oversizedInput,omitempty"`
 }
 
 // Result is the terminal record of one attempt.
@@ -304,7 +338,7 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 				}
 				return Result{Outcome: OutcomeSemanticConflict,
 					Reason:    semantic.reason,
-					Conflict:  &ConflictReport{Base: opts.Base, Files: semantic.files, Reason: semantic.reason},
+					Conflict:  &ConflictReport{Base: opts.Base, Files: semantic.files, Reason: semantic.reason, OversizedInput: semantic.oversized},
 					LeaseHead: result.LeaseHead,
 				}, nil
 			}
