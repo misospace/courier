@@ -28,7 +28,11 @@ views. Where this document answers a question #292 recorded as open, it says so.
   The discovery layer additionally carries the binding's configured Dispatch
   queue lane as a `queue` label, so bindings sharing one `(source, lane)` pair
   stay separately visible (#1198); a binding without a queue lane emits
-  `queue=""`. A deployment whose only source is a non-Dispatch adapter emits
+  `queue=""`. Two bindings may not share a `(queueLane, laneProfile)` pair:
+  the metric families are keyed by `(source, lane, queue)` and the agent name
+  is a forbidden label, so such bindings would collide on one series.
+  `resolveDispatchBindings` rejects the configuration at startup.
+  A deployment whose only source is a non-Dispatch adapter emits
   a complete core signal set.
 - **Core is source-neutral.** Everything defined in §3.2–§3.8 lives behind the
   `internal/source` boundary. A source's protocol, request/response shapes, and
@@ -98,8 +102,11 @@ Emitted by the discovery runner for each configured binding, where a **binding**
 is a `(source, lane, queue)` triple (`internal/source/runner.go:65-76`): the
 `queue` label carries the binding's configured Dispatch queue lane, empty for
 bindings without one, so bindings sharing a `(source, lane)` pair stay
-separately visible (#1198). A binding whose source runner is not configured
-emits nothing.
+separately visible (#1198). Two Dispatch bindings may not share a
+`(queueLane, laneProfile)` pair — `resolveDispatchBindings` rejects the
+configuration at startup, because the metric families are keyed by
+`(source, lane, queue)` and the agent name is a forbidden label. A binding
+whose source runner is not configured emits nothing.
 
 | Signal | Kind | Unit | Labels | Semantics |
 | --- | --- | --- | --- | --- |

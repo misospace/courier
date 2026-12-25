@@ -171,6 +171,16 @@ func TestResolveDispatchBindings(t *testing.T) {
 			wantErr:  true,
 		},
 		{
+			name:     "duplicate queue and lane profile rejected",
+			repeated: []string{"queue-a:lane-x:worker-a", "queue-a:lane-x:worker-b"},
+			wantErr:  true,
+		},
+		{
+			name:     "duplicate queue and lane profile without explicit agents rejected",
+			repeated: []string{"queue-a:lane-x", "queue-a:lane-x"},
+			wantErr:  true,
+		},
+		{
 			name:     "duplicate lane profile accepted",
 			repeated: []string{"queue-a:lane-x", "queue-b:lane-x"},
 			want:     []dispatchBinding{{queueLane: "queue-a", laneProfile: "lane-x", agentName: "courier-queue-a", sourceAgent: "courier-queue-a"}, {queueLane: "queue-b", laneProfile: "lane-x", agentName: "courier-queue-b", sourceAgent: "courier-queue-b"}},
