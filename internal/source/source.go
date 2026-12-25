@@ -107,8 +107,10 @@ type WorkItem struct {
 	// data, never dedupe identity: it must not affect ID or WorkIdentity.
 	Assignment Assignment
 	// InboundEscalationBrief is the bounded brief the source delivered with
-	// this transferred item (#1169). It is durable run data, never dedupe
-	// identity: it must not affect ID or WorkIdentity.
+	// this transferred item (#1169). It is durable run data the claim echoes
+	// back to acknowledge the hand-off. The work ID and dedupe identity carry
+	// only its non-reversible digest as the transfer-epoch marker, never this
+	// text, so the identifier stays safe for diagnostic consumers (#1169 review).
 	InboundEscalationBrief *InboundEscalationBrief
 }
 

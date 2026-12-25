@@ -2,6 +2,8 @@ package dispatch
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,38 +168,43 @@ func inboundOptionalText(entry map[string]json.RawMessage, name string, maxRunes
 	return value, nil
 }
 
-// validateInboundEscalationBrief re-checks a brief decoded from a persisted
-// work descriptor against the same bounds and trimmed form the parser
-// enforces (trimmed with the peer's JavaScript trim semantics), so a corrupted
-// or foreign work ID fails closed instead of reaching a claim.
-func validateInboundEscalationBrief(brief *source.InboundEscalationBrief) error {
+// inboundBriefDigest returns the non-reversible digest a delivered brief
+// contributes to the work identity (#1169 review). The brief itself is model
+// text and may carry credentials, so it never rides the encoded work ID that
+// diagnostic consumers log; the digest distinguishes transfer epochs — a
+// re-transfer with a changed brief is a different delivery that must not be
+// absorbed by a run retained for the earlier one — without exposing the text.
+// It is a truncation of the SHA-256 over the brief's canonical JSON, never
+// inverted back to the brief. An absent brief digests to the empty string.
+func inboundBriefDigest(brief *source.InboundEscalationBrief) string {
 	if brief == nil {
-		return nil
+		return ""
 	}
-	if trimEscalationSpace(brief.Target) == "" || brief.Target != trimEscalationSpace(brief.Target) ||
-		utf8.RuneCountInString(brief.Target) > courierv1alpha1.MaxInboundEscalationTargetRunes {
-		return errors.New("escalation.target is outside the delivered contract")
+	// The struct marshals deterministically (fixed field order, omitempty on
+	// the optional fields), and nil and empty alternatives collapse to the same
+	// value — the equivalence the delivering peer's own brief comparison uses.
+	payload, err := json.Marshal(brief)
+	if err != nil {
+		return ""
 	}
-	if trimEscalationSpace(brief.DecisionNeeded) == "" ||
-		brief.DecisionNeeded != trimEscalationSpace(brief.DecisionNeeded) ||
-		utf8.RuneCountInString(brief.DecisionNeeded) > courierv1alpha1.MaxInboundEscalationDecisionRunes {
-		return errors.New("escalation.decisionNeeded is outside the delivered contract")
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:16])
+}
+
+// validInboundBriefDigest reports whether digest is the shape a brief digest
+// takes: the 32 hex characters inboundBriefDigest produces. A work ID whose
+// digest is present but malformed is corrupted or foreign and fails closed.
+func validInboundBriefDigest(digest string) bool {
+	if len(digest) != 32 {
+		return false
 	}
-	if len(brief.AlternativesConsidered) > courierv1alpha1.MaxInboundEscalationAlternatives {
-		return errors.New("escalation.alternativesConsidered is outside the delivered contract")
-	}
-	for _, alternative := range brief.AlternativesConsidered {
-		if trimEscalationSpace(alternative) == "" ||
-			alternative != trimEscalationSpace(alternative) ||
-			utf8.RuneCountInString(alternative) > courierv1alpha1.MaxInboundEscalationAlternativeRunes {
-			return errors.New("escalation.alternativesConsidered is outside the delivered contract")
+	for _, c := range digest {
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
 		}
+		return false
 	}
-	if utf8.RuneCountInString(brief.Evidence) > courierv1alpha1.MaxInboundEscalationEvidenceRunes ||
-		utf8.RuneCountInString(brief.WorkCompleted) > courierv1alpha1.MaxInboundEscalationWorkCompletedRunes {
-		return errors.New("escalation optional text is outside the delivered contract")
-	}
-	return nil
+	return true
 }
 
 // escalationBriefBody renders the exact delivered values the claim must echo

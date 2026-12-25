@@ -621,7 +621,7 @@ func TestHTTPClientClaimResolvesImplementIssueIDFromState(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "stale-client-id", Repo: "acme/widgets", Number: 42}})
-	receipt, err := client.ClaimWithReceipt(context.Background(), id, "")
+	receipt, err := client.ClaimWithReceipt(context.Background(), id, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

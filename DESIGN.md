@@ -4987,13 +4987,16 @@ Pluggable adapters over a generic interface. An adapter both *creates* runs and
   distinguishable, and a malformed brief skips the offer without failing the
   poll. The brief persists on the immutable `spec.inboundEscalationBrief`,
   bounded in runes, and passes through the run's trusted redactor before it
-  reaches the coordinator prompt. It also rides inside the encoded work
-  identity so the claim echoes it back exactly as `escalationBrief`, and it is
-  kept out of work identity and fencing like every other delivery field. A
-  claim the peer refuses with its acknowledgment error is terminal for the
-  run: the refusal happens before any lease or label write, so there is
-  nothing to release. A peer that sends no brief keeps byte-identical
-  behavior in both directions.
+  reaches the coordinator prompt. The claim echoes the delivered brief back
+  exactly as `escalationBrief`, threaded from the run's durable spec; the
+  encoded work ID and its dedupe identity carry only a non-reversible digest
+  of the brief — the transfer-epoch marker that keeps a re-transfer carrying a
+  changed brief from being absorbed by a run retained for the earlier one —
+  never the model-authored text, so the identifier stays safe for the
+  diagnostic consumers that log it. A claim the peer refuses with its
+  acknowledgment error is terminal for the run: the refusal happens before any
+  lease or label write, so there is nothing to release. A peer that sends no
+  brief keeps byte-identical behavior in both directions.
 - **github-label (implemented; gitlab / forgejo / tangled planned)** — a
   labeled issue becomes a resolve-issue run and a labeled pull request becomes
   a fix-pr run. Both labels are configurable (defaults `courier` and

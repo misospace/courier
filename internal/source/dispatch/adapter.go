@@ -287,12 +287,12 @@ func (a *Adapter) ClaimWithReceipt(ctx context.Context, item source.WorkItem) (s
 		return source.WorkItem{}, err
 	}
 	claimer, ok := a.client.(interface {
-		ClaimWithReceipt(context.Context, string, string) (string, error)
+		ClaimWithReceipt(context.Context, string, string, *source.InboundEscalationBrief) (string, error)
 	})
 	if !ok {
 		return source.WorkItem{}, fmt.Errorf("dispatch source: client does not support claim receipts")
 	}
-	receipt, err := claimer.ClaimWithReceipt(ctx, item.ID, item.Context)
+	receipt, err := claimer.ClaimWithReceipt(ctx, item.ID, item.Context, item.InboundEscalationBrief)
 	if err != nil {
 		return source.WorkItem{}, err
 	}

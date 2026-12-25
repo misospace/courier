@@ -187,7 +187,7 @@ func TestParseInboundEscalationBriefMalformedIsDistinguishable(t *testing.T) {
 	}
 }
 
-func TestDiscoverDeliversTheBriefIntoTheWorkDescriptorAndItem(t *testing.T) {
+func TestDiscoverDeliversTheBriefIntoTheItemAndDigestsTheWorkID(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/agents/worker/next-task" {
 			t.Fatalf("unexpected path %q", r.URL.Path)
@@ -222,8 +222,11 @@ func TestDiscoverDeliversTheBriefIntoTheWorkDescriptorAndItem(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode work ID: %v", err)
 	}
-	if d.InboundEscalation == nil || d.InboundEscalation.Target != want.Target {
-		t.Fatalf("work descriptor brief = %#v, want the delivered brief riding to the claim", d.InboundEscalation)
+	// The work ID carries the brief's digest, never its text (#1169 review): the
+	// digest distinguishes the transfer epoch, and the model-authored brief stays
+	// out of the identifier diagnostic consumers log.
+	if d.InboundEscalationDigest != inboundBriefDigest(want) {
+		t.Fatalf("work descriptor digest = %q, want the delivered brief's digest", d.InboundEscalationDigest)
 	}
 }
 
@@ -254,8 +257,8 @@ func TestDiscoverWithoutBriefKeepsOrdinaryOfferUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode work ID: %v", err)
 	}
-	if d.InboundEscalation != nil {
-		t.Fatalf("work descriptor brief = %#v, want none", d.InboundEscalation)
+	if d.InboundEscalationDigest != "" {
+		t.Fatalf("work descriptor digest = %q, want none for a peer that delivers no brief", d.InboundEscalationDigest)
 	}
 }
 
@@ -286,8 +289,8 @@ func TestDiscoverNullBriefKeepsOrdinaryOffer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode work ID: %v", err)
 	}
-	if d.InboundEscalation != nil {
-		t.Fatalf("work descriptor brief = %#v, want none", d.InboundEscalation)
+	if d.InboundEscalationDigest != "" {
+		t.Fatalf("work descriptor digest = %q, want none for a peer that delivers no brief", d.InboundEscalationDigest)
 	}
 }
 
@@ -406,7 +409,7 @@ func TestClaimEchoesTheExactDeliveredBrief(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
-	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, ""); err != nil {
+	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, "", items[0].InboundEscalationBrief); err != nil {
 		t.Fatalf("ClaimWithReceipt: %v", err)
 	}
 	echo, ok := claimBody["escalationBrief"].(map[string]any)
@@ -460,7 +463,7 @@ func TestClaimEchoPreservesTheDeliveredNELByteForByte(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
-	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, ""); err != nil {
+	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, "", items[0].InboundEscalationBrief); err != nil {
 		t.Fatalf("ClaimWithReceipt: %v", err)
 	}
 	echo, ok := claimBody["escalationBrief"].(map[string]any)
@@ -508,7 +511,7 @@ func TestClaimEchoOmitsAbsentOptionalText(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
-	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, ""); err != nil {
+	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, "", items[0].InboundEscalationBrief); err != nil {
 		t.Fatalf("ClaimWithReceipt: %v", err)
 	}
 	echo, ok := claimBody["escalationBrief"].(map[string]any)
@@ -556,7 +559,7 @@ func TestClaimWithoutBriefSendsNoAcknowledgment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
-	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, ""); err != nil {
+	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, "", items[0].InboundEscalationBrief); err != nil {
 		t.Fatalf("ClaimWithReceipt: %v", err)
 	}
 	if _, present := claimBody["escalationBrief"]; present {
@@ -592,7 +595,7 @@ func TestClaimAcknowledgmentRefusalIsClassifiedTerminal(t *testing.T) {
 		Issue:             &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42},
 		inboundEscalation: inboundTestBrief(),
 	})
-	_, err = client.ClaimWithReceipt(context.Background(), id, "")
+	_, err = client.ClaimWithReceipt(context.Background(), id, "", inboundTestBrief())
 	if !errors.Is(err, source.ErrEscalationBriefRefused) {
 		t.Fatalf("ClaimWithReceipt error = %v, want source.ErrEscalationBriefRefused", err)
 	}
@@ -620,7 +623,7 @@ func TestClaimOther409KeepsItsOrdinaryClassification(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}})
-	_, err = client.ClaimWithReceipt(context.Background(), id, "")
+	_, err = client.ClaimWithReceipt(context.Background(), id, "", nil)
 	if err == nil {
 		t.Fatal("ClaimWithReceipt error = nil, want the lease refusal")
 	}
@@ -629,57 +632,111 @@ func TestClaimOther409KeepsItsOrdinaryClassification(t *testing.T) {
 	}
 }
 
-func TestWorkIdentityIgnoresTheInboundBrief(t *testing.T) {
-	// The brief is per-delivery metadata (#1169), like the intake grant: a
-	// reoffer of the same work keeps the same dedupe identity and run name
-	// whether or not the delivery carried a brief.
-	without := Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}}
-	with := without
-	with.inboundEscalation = inboundTestBrief()
-	plainID, briefID := EncodeWorkID(without), EncodeWorkID(with)
-	if plainID == briefID {
-		t.Fatal("fixture did not embed the brief in the work ID")
+func TestEncodeWorkIDNeverCarriesTheBriefText(t *testing.T) {
+	// The encoded work ID is diagnostic metadata consumers log (#1169 review):
+	// it must never carry the model-authored brief text — or any credential the
+	// brief holds — in a form a reader can recover. Base64 is reversible, so the
+	// brief used to ride the ID and reach operator logs verbatim; only its
+	// non-reversible digest rides it now.
+	brief := inboundTestBrief()
+	id := EncodeWorkID(Task{
+		Type:              "implement",
+		Issue:             &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42},
+		inboundEscalation: brief,
+	})
+	payload, err := base64.RawURLEncoding.DecodeString(id)
+	if err != nil {
+		t.Fatalf("decode work ID: %v", err)
 	}
-	if got, want := WorkIdentity(briefID), WorkIdentity(plainID); got != want {
-		t.Fatalf("WorkIdentity(brief) = %q, want the unbriefed identity %q", got, want)
+	decoded := string(payload)
+	for _, field := range []string{brief.Target, brief.DecisionNeeded, brief.Evidence, brief.WorkCompleted, "Postgres", "DynamoDB"} {
+		if field != "" && strings.Contains(decoded, field) {
+			t.Fatalf("work ID carries the brief text %q in a recoverable form", field)
+		}
 	}
-	if got, want := WorkIdentity(briefID), plainID; got != want {
-		t.Fatalf("WorkIdentity(brief) = %q, want the canonical unbriefed ID %q", got, want)
+	if !strings.Contains(decoded, inboundBriefDigest(brief)) {
+		t.Fatal("work ID carries no brief digest")
 	}
 }
 
-func TestDecodeWorkIDRejectsAnOutOfContractBrief(t *testing.T) {
+func TestWorkIdentityDistinguishesBriefEpochs(t *testing.T) {
+	// The delivered brief is transfer-epoch identity (#1169 review): a re-transfer
+	// carrying a changed brief is a different delivery that must not be absorbed by
+	// a run retained for the earlier brief, while a reoffer of the same brief keeps
+	// the same identity. The work ID itself carries only the digest, never the
+	// brief text (#1169 review), so the identity is safe to log. The intake grant
+	// stays per-poll delivery metadata: it is normalized out, so a rollout or
+	// rollback reoffer of the same brief keeps the same identity and run name
+	// (#930 review).
+	base := Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}}
+	plainID := EncodeWorkID(base)
+
+	withBrief := base
+	withBrief.inboundEscalation = inboundTestBrief()
+	briefID := EncodeWorkID(withBrief)
+
+	// The same brief digests to the same identity: a reoffer is absorbed.
+	sameBrief := base
+	sameBrief.inboundEscalation = inboundTestBrief()
+	if WorkIdentity(briefID) != WorkIdentity(EncodeWorkID(sameBrief)) {
+		t.Fatal("a reoffer of the same brief must keep the same dedupe identity")
+	}
+	// A changed brief is a new epoch: it must not collide with unbriefed work or
+	// with a different brief.
+	if WorkIdentity(briefID) == WorkIdentity(plainID) {
+		t.Fatal("a delivered brief must distinguish its epoch from unbriefed work")
+	}
+	other := base
+	other.inboundEscalation = &source.InboundEscalationBrief{Target: "other-lane", DecisionNeeded: "another decision"}
+	if WorkIdentity(briefID) == WorkIdentity(EncodeWorkID(other)) {
+		t.Fatal("different briefs must not share a dedupe identity")
+	}
+	// The intake grant is normalized out: the same brief with the grant keeps the
+	// identity it has without it.
+	granted := withBrief
+	granted.escalationOutcomeGranted = true
+	if WorkIdentity(EncodeWorkID(granted)) != WorkIdentity(briefID) {
+		t.Fatal("the intake grant must not change the dedupe identity")
+	}
+	// The identity never carries the brief text: it is the digest bearing form.
+	if strings.Contains(WorkIdentity(briefID), inboundTestBrief().DecisionNeeded) {
+		t.Fatal("the dedupe identity must not carry the delivered brief text")
+	}
+}
+
+func TestDecodeWorkIDRejectsAMalformedBriefDigest(t *testing.T) {
+	// The work ID carries the brief's digest, never its text (#1169 review). A
+	// digest present but malformed — the wrong length or a non-lowercase-hex
+	// character — is a corrupted or foreign work ID and fails closed instead of
+	// reaching a claim; a well-formed digest, or no digest at all, decodes.
 	cases := []struct {
-		name  string
-		brief *source.InboundEscalationBrief
+		name   string
+		digest string
+		valid  bool
 	}{
-		{"padded over-bound target", &source.InboundEscalationBrief{
-			Target:         " " + strings.Repeat("t", 300) + " ",
-			DecisionNeeded: "a decision",
-		}},
-		{"padded decision", &source.InboundEscalationBrief{
-			Target:         "design-review-lane",
-			DecisionNeeded: " a decision ",
-		}},
-		{"padded alternative", &source.InboundEscalationBrief{
-			Target:                 "design-review-lane",
-			DecisionNeeded:         "a decision",
-			AlternativesConsidered: []string{" Postgres "},
-		}},
+		{"absent", "", true},
+		{"too short", "abc123", false},
+		{"too long", strings.Repeat("a", 33), false},
+		{"non-hex character", strings.Repeat("g", 32), false},
+		{"uppercase hex", strings.Repeat("A", 32), false},
+		{"well formed", strings.Repeat("a1", 16), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			d := workDescriptor{
-				Type:              "implement",
-				Repo:              "acme/widgets",
-				Number:            42,
-				IssueID:           "issue-1",
-				InboundEscalation: tc.brief,
+				Type:                    "implement",
+				Repo:                    "acme/widgets",
+				Number:                  42,
+				InboundEscalationDigest: tc.digest,
 			}
 			payload, _ := json.Marshal(d)
 			id := base64.RawURLEncoding.EncodeToString(payload)
-			if _, err := decodeWorkID(id); !errors.Is(err, ErrUnknownWorkID) {
-				t.Fatalf("decodeWorkID error = %v, want ErrUnknownWorkID for a brief outside the delivered contract", err)
+			_, err := decodeWorkID(id)
+			if tc.valid && err != nil {
+				t.Fatalf("decodeWorkID error = %v, want it to decode", err)
+			}
+			if !tc.valid && !errors.Is(err, ErrUnknownWorkID) {
+				t.Fatalf("decodeWorkID error = %v, want ErrUnknownWorkID for a malformed digest", err)
 			}
 		})
 	}

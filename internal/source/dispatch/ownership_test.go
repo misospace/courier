@@ -451,7 +451,7 @@ func TestOwnershipGateSkipsLaneEqualityForRebaseAttemptThroughTheLifecycle(t *te
 		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
 		PRFixItem:   &PRFixItem{ID: "fix-9", Generation: 4, HandoutToken: "hand-4", FixType: "REBASE", OriginalClaimant: "local"},
 	})
-	if _, err := client.ClaimWithReceipt(context.Background(), id, ""); err != nil {
+	if _, err := client.ClaimWithReceipt(context.Background(), id, "", nil); err != nil {
 		t.Fatalf("ClaimWithReceipt() error = %v, want the rebase-path acceptance", err)
 	}
 	if err := client.AckHandout(context.Background(), source.WorkItem{ID: id}); err != nil {
@@ -479,7 +479,7 @@ func TestOwnershipGateRechecksLaneEqualityForRebaseAttemptOnNormalConnector(t *t
 		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
 		PRFixItem:   &PRFixItem{ID: "fix-9", Generation: 4, HandoutToken: "hand-4", FixType: "REBASE", OriginalClaimant: "local"},
 	})
-	_, err := client.ClaimWithReceipt(context.Background(), id, "")
+	_, err := client.ClaimWithReceipt(context.Background(), id, "", nil)
 	if !errors.Is(err, ErrOwnershipDeclined) || !errors.Is(err, source.ErrStaleWork) {
 		t.Fatalf("ClaimWithReceipt() error = %v, want the terminal ownership refusal", err)
 	}
@@ -567,7 +567,7 @@ func TestOwnershipGateRechecksOwnershipAtClaimBoundary(t *testing.T) {
 	}
 	// The deployment's binding map changes before the attempt is admitted.
 	client.WithOwnershipBindings(map[string]string{"cloud": "frontier"})
-	_, err = client.ClaimWithReceipt(context.Background(), items[0].ID, items[0].Context)
+	_, err = client.ClaimWithReceipt(context.Background(), items[0].ID, items[0].Context, items[0].InboundEscalationBrief)
 	if !errors.Is(err, ErrOwnershipDeclined) {
 		t.Fatalf("ClaimWithReceipt() error = %v, want the ownership decline", err)
 	}
@@ -673,7 +673,7 @@ func TestOwnershipGateAcceptsSharedLaneClaimantThroughTheLifecycle(t *testing.T)
 		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
 		PRFixItem:   &PRFixItem{ID: "fix-9", Generation: 4, HandoutToken: "hand-4", OriginalClaimant: "cloud"},
 	})
-	if _, err := client.ClaimWithReceipt(context.Background(), id, ""); err != nil {
+	if _, err := client.ClaimWithReceipt(context.Background(), id, "", nil); err != nil {
 		t.Fatalf("ClaimWithReceipt() error = %v, want the shared-lane acceptance", err)
 	}
 	if err := client.AckHandout(context.Background(), source.WorkItem{ID: id}); err != nil {
@@ -742,7 +742,7 @@ func TestOwnershipGateKeepsRebaseOnOwningLaneThroughTheLifecycleOnCapableConnect
 		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
 		PRFixItem:   &PRFixItem{ID: "fix-9", Generation: 4, HandoutToken: "hand-4", FixType: "REBASE", OriginalClaimant: "local"},
 	})
-	if _, err := client.ClaimWithReceipt(context.Background(), id, ""); err != nil {
+	if _, err := client.ClaimWithReceipt(context.Background(), id, "", nil); err != nil {
 		t.Fatalf("ClaimWithReceipt() error = %v, want the owning-lane acceptance", err)
 	}
 	if err := client.AckHandout(context.Background(), source.WorkItem{ID: id}); err != nil {
@@ -767,7 +767,7 @@ func TestOwnershipGateRefusesCrossLaneRebaseAttemptOnCapableConnector(t *testing
 		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42},
 		PRFixItem:   &PRFixItem{ID: "fix-9", Generation: 4, HandoutToken: "hand-4", FixType: "REBASE", OriginalClaimant: "local"},
 	})
-	_, err := client.ClaimWithReceipt(context.Background(), id, "")
+	_, err := client.ClaimWithReceipt(context.Background(), id, "", nil)
 	if !errors.Is(err, ErrOwnershipDeclined) || !errors.Is(err, source.ErrStaleWork) {
 		t.Fatalf("ClaimWithReceipt() error = %v, want the terminal ownership refusal", err)
 	}

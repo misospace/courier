@@ -166,7 +166,7 @@ func TestIssueCapacityHandoffUsesClaimReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt, err := c.ClaimWithReceipt(context.Background(), id, "")
+	receipt, err := c.ClaimWithReceipt(context.Background(), id, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
