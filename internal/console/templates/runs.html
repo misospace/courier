@@ -68,6 +68,7 @@
   {{if .More}}More runs follow.{{else}}End of results.{{end}}
 </p>
 {{if .Runs}}
+<div class="ms-table-scroll" tabindex="0" role="region" aria-label="Runs">
 <table class="runs ms-table">
   <thead>
     <tr>
@@ -144,6 +145,7 @@
     {{end}}
   </tbody>
 </table>
+</div>
 {{else}}
 <p class="state">No runs matched{{if .Filtered}} these filters{{end}}.</p>
 {{end}}
