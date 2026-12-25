@@ -872,14 +872,17 @@ controllers:
         #                               exact shared owner, set
         #                               --trust-pr-reviewer-registration to
         #                               the forge provider registration whose
-        #                               endpoint serves those repositories,
-        #                               and enable this flag. Then remove the
-        #                               grants you replaced. The global posture
-        #                               trusts only the one
-        #                               --pr-reviewer-identity login on the
-        #                               bound registration, so grants for
-        #                               other logins or other endpoints stay
-        #                               effective until you remove them.
+        #                               endpoint serves those repositories — or
+        #                               legacy on a deployment that loaded no
+        #                               registry, whose single forge endpoint
+        #                               serves all of them — and enable this
+        #                               flag. Then remove the grants you
+        #                               replaced. The global posture trusts
+        #                               only the one --pr-reviewer-identity
+        #                               login on the bound registration, so
+        #                               grants for other logins or other
+        #                               endpoints stay effective until you
+        #                               remove them.
         #                               Rollback: set this flag to false to end
         #                               the global posture. Any
         #                               --trusted-reviewer grants still in the
@@ -910,19 +913,23 @@ controllers:
         #                               registration in --forge-providers-file
         #                               whose endpoint the configured
         #                               --pr-reviewer-identity is authenticated
-        #                               on (#1180). A forge login names one
-        #                               account per endpoint, so the posture
-        #                               settles only for repositories the
-        #                               named registration serves: a
+        #                               on (#1180). A deployment that loaded no
+        #                               registry must set legacy, the
+        #                               registration its own single forge
+        #                               endpoint is served under, so the opt-in
+        #                               also works on the legacy topology
+        #                               without a registry. A forge login names
+        #                               one account per endpoint, so the
+        #                               posture settles only for repositories
+        #                               the named registration serves: a
         #                               same-login account on another endpoint
         #                               is a different account and never
         #                               settles under the owner scope. Startup
         #                               fails closed when the value is empty,
-        #                               malformed, or names no loaded
-        #                               registration that can serve
-        #                               --trust-pr-reviewer-owner. The name is
-        #                               compared byte-exactly with the
-        #                               registry's own key.
+        #                               malformed, or names no registration
+        #                               that can serve --trust-pr-reviewer-owner.
+        #                               The name is compared byte-exactly with
+        #                               the registry's own key.
         args:
           - --leader-elect
           - --git-remote-template=https://github.com/%s.git
@@ -938,7 +945,9 @@ controllers:
           # per-repository grants with it, set --pr-reviewer-identity to the
           # login those grants name, set the registration to the one serving
           # their repositories, enable the three global flags, and remove the
-          # grants you replaced. To roll back, set
+          # grants you replaced. On a deployment that loaded no registry, set
+          # --trust-pr-reviewer-registration=legacy instead: it names the
+          # deployment's own single forge endpoint. To roll back, set
           # --trust-pr-reviewer-approvals=false. Retained --trusted-reviewer
           # grants stay effective.
           # - --pr-reviewer-identity=review-bot[bot]

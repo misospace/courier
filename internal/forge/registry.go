@@ -29,6 +29,15 @@ type CredentialRef struct {
 	Key        string `json:"key"`
 }
 
+// LegacyRegistration is the registration key the reads of a deployment that
+// loaded no forge provider registry are served under (#1180). Such a
+// deployment — the legacy topology — has exactly one forge endpoint: the
+// observer client's own destination. The global trusted reviewer posture
+// binds to this key to settle on that deployment's own forge without a
+// registry; the binding is compared byte-exactly like a registry key, and a
+// posture bound to any other key never settles a registry-less read.
+const LegacyRegistration = "legacy"
+
 // Registration is one administrator-configured forge provider in the
 // deployment-level registry (HARNESS.md §4). It is deliberately not a
 // Kubernetes object: a namespaced registration that broader subjects could

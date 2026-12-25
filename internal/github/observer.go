@@ -369,10 +369,11 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: pull request %s#%d head moved from %s; the review reading is not current", repo, number, headSHA)
 	}
 	// The trust scope (#1180) is bound to the registration serving the read:
-	// the registration's key when a registry is loaded, and empty when the
-	// deployment loaded none, so a global posture never matches through an
-	// unregistered read.
-	servingRegistration := ""
+	// the registration's key when a registry is loaded, and the legacy
+	// registration — the deployment's own single forge endpoint — when it
+	// loaded none, so a global posture settles only on the endpoint it is
+	// bound to.
+	servingRegistration := forge.LegacyRegistration
 	if registration != nil {
 		servingRegistration = registration.Name
 	}

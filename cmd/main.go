@@ -221,9 +221,9 @@ func main() {
 	flag.StringVar(&runNamespace, "run-namespace", "", "Secure mode: the namespace dedicated to run workloads.")
 	flag.Var(&ownedNamespaces, "owned-namespace", "Repeatable run namespace this deployment owns (#632); a run outside the owned set is a strict no-op. Empty keeps the single-controller default: secure mode owns --run-namespace, legacy mode owns every namespace.")
 	flag.Var(&trustedReviewers, "trusted-reviewer", "Repeatable opt-in trusted reviewer for no-change review settlement (#1117); shaped owner/repo=login, naming a forge identity whose current-head approvals may settle a declared no-change fix-pr attempt for exactly that repository. The policy never accepts a trusted reviewer's approval of its own pull request, and the human-association default is unchanged for repositories the policy does not name. Empty disables the policy.")
-	flag.BoolVar(&trustPRReviewerApprovals, "trust-pr-reviewer-approvals", false, "When true and --pr-reviewer-identity is set, that reviewer identity is trusted for no-change review settlement across every repository owned by --trust-pr-reviewer-owner and served by --trust-pr-reviewer-registration, not only the repositories --trusted-reviewer names (#1180). Enabling it requires --pr-reviewer-identity, --trust-pr-reviewer-owner, and --trust-pr-reviewer-registration; startup fails closed when any is missing, malformed, or names no loaded registration. The default false keeps the repository-scoped behavior unchanged.")
+	flag.BoolVar(&trustPRReviewerApprovals, "trust-pr-reviewer-approvals", false, "When true and --pr-reviewer-identity is set, that reviewer identity is trusted for no-change review settlement across every repository owned by --trust-pr-reviewer-owner and served by --trust-pr-reviewer-registration, not only the repositories --trusted-reviewer names (#1180). Enabling it requires --pr-reviewer-identity, --trust-pr-reviewer-owner, and --trust-pr-reviewer-registration; startup fails closed when any is missing, malformed, or names no registration that can serve the owner scope. The default false keeps the repository-scoped behavior unchanged.")
 	flag.StringVar(&trustPROwner, "trust-pr-reviewer-owner", "", "Required with --trust-pr-reviewer-approvals=true: the exact repository owner (organization or user) whose repositories the trusted --pr-reviewer-identity may settle no-change reviews for (#1180). One exact identity — never a pattern or suffix — so approvals in a lookalike or unrelated owner never settle. Startup fails closed when --trust-pr-reviewer-approvals is true and this is empty or malformed.")
-	flag.StringVar(&trustPRRegistration, "trust-pr-reviewer-registration", "", "Required with --trust-pr-reviewer-approvals=true: the name of the forge provider registration in --forge-providers-file whose endpoint the configured --pr-reviewer-identity is authenticated on (#1180). The global posture settles only for repositories that registration serves, so a same-login account on another endpoint — a different account — never settles under the owner scope. Startup fails closed when --trust-pr-reviewer-approvals is true and this is empty, malformed, or names no loaded registration serving the owner scope.")
+	flag.StringVar(&trustPRRegistration, "trust-pr-reviewer-registration", "", "Required with --trust-pr-reviewer-approvals=true: the name of the forge provider registration in --forge-providers-file whose endpoint the configured --pr-reviewer-identity is authenticated on (#1180); a deployment that loaded no registry must set legacy, the registration its own single forge endpoint is served under. The global posture settles only for repositories that registration serves, so a same-login account on another endpoint — a different account — never settles under the owner scope. Startup fails closed when --trust-pr-reviewer-approvals is true and this is empty, malformed, or names no registration that can serve the owner scope.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Lease name for leader election. Two releases sharing an operator namespace need distinct IDs; separate operator namespaces do not (#632).")
 	flag.StringVar(&brokerTokenReviewClusterRole, "broker-tokenreview-cluster-role", defaultBrokerTokenReviewClusterRole, "Name of the chart-provided ClusterRole granting broker TokenReview creation; a side-by-side release renders a distinct name so the fixed cluster-scoped name never collides (#632).")
 	flag.StringVar(&harnessImage, "harness-image", defaultsHarnessImage, "Secure mode: image carrying courier-control, courier-worker, and courier-broker.")
@@ -799,10 +799,12 @@ func main() {
 	// no-change review settlement, reached only through the one forge
 	// registration the operator binds it to. A forge login names one account
 	// per endpoint, so the posture fails closed at startup unless the reviewer
-	// identity, the owner scope, and the registration binding are all present,
-	// the registry is loaded, and the named registration exists and can serve
-	// the owner scope. Its log line carries only the owner, login, and
-	// registration identities, never a credential.
+	// identity, the owner scope, and the registration binding are all present
+	// and the binding can serve the owner scope: a deployment that loaded a
+	// registry names one of its registrations, and a registry-less deployment
+	// names the legacy registration its own single endpoint is served under.
+	// Its log line carries only the owner, login, and registration identities,
+	// never a credential.
 	if trustPRReviewerApprovals {
 		identity := strings.TrimSpace(prReviewerIdentity)
 		if identity == "" {
@@ -819,24 +821,8 @@ func main() {
 			setupLog.Error(fmt.Errorf("--trust-pr-reviewer-registration is empty"), "unable to configure global trusted reviewer: --trust-pr-reviewer-approvals requires the registration the reviewer identity is authenticated on")
 			os.Exit(1)
 		}
-		if forgeRegistry == nil {
-			setupLog.Error(fmt.Errorf("no forge provider registry is loaded"), "unable to configure global trusted reviewer: the global posture binds the reviewer identity to a forge registration; enable secure mode with --forge-providers-file")
-			os.Exit(1)
-		}
-		var bound *forge.Registration
-		registrations := forgeRegistry.Registrations()
-		for i := range registrations {
-			if registrations[i].Name == registration {
-				bound = &registrations[i]
-				break
-			}
-		}
-		if bound == nil {
-			setupLog.Error(fmt.Errorf("registration %q is not in the forge provider registry", registration), "unable to configure global trusted reviewer")
-			os.Exit(1)
-		}
-		if !bound.ServesOwner(owner) {
-			setupLog.Error(fmt.Errorf("registration %q serves no repository under owner %q", registration, owner), "unable to configure global trusted reviewer: the binding cannot reach the owner scope")
+		if err := resolveGlobalTrustBinding(forgeRegistry, owner, registration); err != nil {
+			setupLog.Error(err, "unable to configure global trusted reviewer")
 			os.Exit(1)
 		}
 		extended, err := trustedReviewerPolicy.WithGlobalTrust(owner, identity, registration)
@@ -2438,6 +2424,39 @@ func loadForgeRegistry(path string) (*forge.Registry, error) {
 		return nil, fmt.Errorf("read forge providers file: %w", err)
 	}
 	return forge.Load(data, "github")
+}
+
+// resolveGlobalTrustBinding validates that the registration the global trust
+// posture (#1180) binds to can serve the owner scope, so startup never accepts
+// a binding whose intended approvals cannot settle. A deployment that loaded a
+// forge provider registry must name one of its registrations, and that
+// registration's serves patterns must be able to reach the owner. A
+// registry-less deployment — the legacy topology, whose single forge endpoint
+// is the observer client's own destination — has no registry to name, so it
+// must bind to the legacy registration that endpoint is served under; the
+// owner scope still filters the repositories the posture reaches.
+func resolveGlobalTrustBinding(registry *forge.Registry, owner, registration string) error {
+	if registry == nil {
+		if registration != forge.LegacyRegistration {
+			return fmt.Errorf("--trust-pr-reviewer-registration is %q: no forge provider registry is loaded, so the global posture can bind only to %q, the registration the deployment's own forge endpoint is served under; enable secure mode with --forge-providers-file to bind to a registry registration", registration, forge.LegacyRegistration)
+		}
+		return nil
+	}
+	var bound *forge.Registration
+	registrations := registry.Registrations()
+	for i := range registrations {
+		if registrations[i].Name == registration {
+			bound = &registrations[i]
+			break
+		}
+	}
+	if bound == nil {
+		return fmt.Errorf("registration %q is not in the forge provider registry", registration)
+	}
+	if !bound.ServesOwner(owner) {
+		return fmt.Errorf("registration %q serves no repository under owner %q: the binding cannot reach the owner scope", registration, owner)
+	}
+	return nil
 }
 
 // validateSkillBundleRegistration rejects a registry whose bundles could not

@@ -527,7 +527,9 @@ on the run branch; the declaration never substitutes for that check (#169):
      the deployment's configured `--pr-reviewer-identity` trusted across every repository the
      `--trust-pr-reviewer-owner` exact owner scope names under `--trust-pr-reviewer-approvals=true`,
      reached only through the `--trust-pr-reviewer-registration` forge registration the posture is
-     bound to (#1180) —
+     bound to (#1180; a deployment that loaded no provider registry binds to the `legacy`
+     registration naming its own single forge endpoint, so the opt-in reaches the legacy topology
+     too) —
      submitted against the observed head, no reviewer
      holding a changes-requested decision, and no review or comment more recent than that
      approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
@@ -4214,7 +4216,8 @@ legitimate cluster-wide Node List per launch pass.
     exact owner scope names under `--trust-pr-reviewer-approvals=true`, reached only through the
     `--trust-pr-reviewer-registration` forge registration the posture is bound to — a forge login
     names one account per endpoint, so a same-login account on another endpoint never settles
-    (#1180) —
+    (#1180; a deployment that loaded no provider registry binds to the `legacy` registration
+    naming its own single forge endpoint, so the opt-in reaches the legacy topology too) —
     submitted against the observed head, no reviewer holding a changes-requested decision,
     no review or comment newer than that approval, and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
