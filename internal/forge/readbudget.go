@@ -28,15 +28,29 @@ type readBudgetKey struct{}
 // provider whose read fans out into paginated responses accounts every
 // response body it reads against the budget with ConsumeReadBytes and stops
 // with ErrReadTooLarge once the sum crosses maxBytes, instead of materializing
-// the whole listing. A context without a budget carries no aggregate bound,
-// so only callers that must hold the materialized value inside their own
-// response bound — the broker's model-facing reads — set one. A maxBytes of
-// zero or less installs no budget.
+// the whole listing. Callers that must hold the materialized value inside
+// their own response bound install one explicitly. A provider whose
+// operator-side walk materializes a listing installs a default with
+// WithDefaultReadByteBudget, which never replaces an explicit caller budget.
+// A maxBytes of zero or less installs no budget.
 func WithReadByteBudget(ctx context.Context, maxBytes int64) context.Context {
 	if maxBytes <= 0 {
 		return ctx
 	}
 	return context.WithValue(ctx, readBudgetKey{}, &readBudget{limit: maxBytes})
+}
+
+// WithDefaultReadByteBudget returns ctx with a maxBytes read budget only when
+// ctx carries none, so a provider default never replaces a caller's own bound.
+// A maxBytes of zero or less changes nothing.
+func WithDefaultReadByteBudget(ctx context.Context, maxBytes int64) context.Context {
+	if maxBytes <= 0 {
+		return ctx
+	}
+	if budget, _ := ctx.Value(readBudgetKey{}).(*readBudget); budget != nil {
+		return ctx
+	}
+	return WithReadByteBudget(ctx, maxBytes)
 }
 
 // ConsumeReadBytes accounts n response bytes against the read budget on ctx,

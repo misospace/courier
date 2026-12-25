@@ -517,13 +517,9 @@ func TestGetCheckRunsStopsAtPageCap(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		w.Header().Set("Content-Type", "application/json")
-		runs := make([]CheckRun, 100)
-		for i := range runs {
-			runs[i] = CheckRun{ID: int64(i + 1)}
-		}
-		// total_count sits one page beyond the cap, so full pages alone can
-		// never reach it and the cap is the only thing that ends the walk.
-		_ = json.NewEncoder(w).Encode(CheckRuns{TotalCount: maxCheckPages*100 + 100, CheckRuns: runs})
+		// One small check per page keeps the aggregate byte bound out of the
+		// way, so the page cap is the only thing that ends the walk.
+		_ = json.NewEncoder(w).Encode(CheckRuns{TotalCount: maxCheckPages + 1, CheckRuns: []CheckRun{{ID: int64(requests)}}})
 	}))
 	defer server.Close()
 	client, err := NewClient(server.URL, "")
@@ -544,13 +540,9 @@ func TestGetCommitStatusesStopsAtPageCap(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		w.Header().Set("Content-Type", "application/json")
-		statuses := make([]CommitStatus, 100)
-		for i := range statuses {
-			statuses[i] = CommitStatus{State: "success"}
-		}
-		// total_count sits one page beyond the cap, so full pages alone can
-		// never reach it and the cap is the only thing that ends the walk.
-		_ = json.NewEncoder(w).Encode(CommitStatuses{TotalCount: maxCheckPages*100 + 100, Statuses: statuses})
+		// One small status per page keeps the aggregate byte bound out of the
+		// way, so the page cap is the only thing that ends the walk.
+		_ = json.NewEncoder(w).Encode(CommitStatuses{TotalCount: maxCheckPages + 1, Statuses: []CommitStatus{{State: "success"}}})
 	}))
 	defer server.Close()
 	client, err := NewClient(server.URL, "")
@@ -563,6 +555,74 @@ func TestGetCommitStatusesStopsAtPageCap(t *testing.T) {
 	}
 	if requests != maxCheckPages {
 		t.Fatalf("requests = %d, want %d", requests, maxCheckPages)
+	}
+}
+
+func TestGetCheckRunsStopsAtAggregateReadBound(t *testing.T) {
+	const totalPages = 20
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		runs := make([]CheckRun, 100)
+		for i := range runs {
+			runs[i] = CheckRun{ID: int64(i + 1), Name: "ci", Status: "completed", Conclusion: "success", Output: &CheckRunOutput{Text: strings.Repeat("x", 8<<10)}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(CheckRuns{TotalCount: totalPages * 100, CheckRuns: runs}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.GetCheckRuns(context.Background(), "acme", "demo", "abc")
+	if !errors.Is(err, forge.ErrReadTooLarge) {
+		t.Fatalf("error = %v, want ErrReadTooLarge", err)
+	}
+	if !strings.Contains(err.Error(), "check-runs") || !strings.Contains(err.Error(), "byte bound") {
+		t.Fatalf("error = %v, want the check-runs byte-bound context", err)
+	}
+	if forge.IsTransientAvailability(err) {
+		t.Fatalf("aggregate read bound classified as transient availability: %v", err)
+	}
+	if requests < 2 || requests >= totalPages {
+		t.Fatalf("requests = %d, want the walk stopped by the aggregate bound before all %d pages", requests, totalPages)
+	}
+}
+
+func TestGetCommitStatusesStopsAtAggregateReadBound(t *testing.T) {
+	const totalPages = 20
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		statuses := make([]CommitStatus, 100)
+		for i := range statuses {
+			statuses[i] = CommitStatus{State: "success", Context: strings.Repeat("x", 8<<10)}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(CommitStatuses{TotalCount: totalPages * 100, Statuses: statuses}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.GetCommitStatuses(context.Background(), "acme", "demo", "abc")
+	if !errors.Is(err, forge.ErrReadTooLarge) {
+		t.Fatalf("error = %v, want ErrReadTooLarge", err)
+	}
+	if !strings.Contains(err.Error(), "commit-status") || !strings.Contains(err.Error(), "byte bound") {
+		t.Fatalf("error = %v, want the commit-status byte-bound context", err)
+	}
+	if forge.IsTransientAvailability(err) {
+		t.Fatalf("aggregate read bound classified as transient availability: %v", err)
+	}
+	if requests < 2 || requests >= totalPages {
+		t.Fatalf("requests = %d, want the walk stopped by the aggregate bound before all %d pages", requests, totalPages)
 	}
 }
 
