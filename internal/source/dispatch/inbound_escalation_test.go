@@ -1,0 +1,565 @@
+package dispatch
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/misospace/courier/internal/source"
+)
+
+// The inbound half of the escalation lane transfer (#1169, peer contract
+// misospace/dispatch#1918): a transferred work item arrives carrying the
+// bounded brief a previous run handed to this lane. These tests pin the
+// parsing (absent versus malformed distinguishable), the exact claim echo,
+// the terminal classification of the acknowledgment refusal, the dedupe
+// invariant, and both release orders — a peer that sends no brief keeps
+// byte-identical behavior, and a peer that delivers one is acknowledged.
+
+const inboundTestBriefJSON = `{"target":"design-review-lane","decisionNeeded":"Which persistence backend should the service use?","alternativesConsidered":["Postgres","DynamoDB"],"evidence":"the repository documents both","workCompleted":"the read path is implemented"}`
+
+func inboundTestBrief() *source.InboundEscalationBrief {
+	return &source.InboundEscalationBrief{
+		Target:                 "design-review-lane",
+		DecisionNeeded:         "Which persistence backend should the service use?",
+		AlternativesConsidered: []string{"Postgres", "DynamoDB"},
+		Evidence:               "the repository documents both",
+		WorkCompleted:          "the read path is implemented",
+	}
+}
+
+// implementOfferBody renders the next-task response body for an implement
+// offer, with the escalation block included only when briefJSON is non-empty.
+func implementOfferBody(briefJSON string) map[string]any {
+	body := map[string]any{
+		"type":      "implement",
+		"shouldRun": true,
+		"issue":     map[string]any{"id": "issue-1", "repoFullName": "acme/widgets", "number": 42},
+	}
+	if briefJSON != "" {
+		body["escalation"] = json.RawMessage(briefJSON)
+	}
+	return body
+}
+
+func TestParseInboundEscalationBriefValidNormalizesLikeThePeer(t *testing.T) {
+	brief, err := parseInboundEscalationBrief(json.RawMessage(`{
+		"target": "design-review-lane",
+		"decisionNeeded": "  Which backend?  ",
+		"alternativesConsidered": [ " Postgres ", "DynamoDB"],
+		"evidence": "",
+		"workCompleted": "the read path is implemented",
+		"unknownFutureKey": {"nested": true}
+	}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if brief.Target != "design-review-lane" {
+		t.Fatalf("target = %q", brief.Target)
+	}
+	if brief.DecisionNeeded != "Which backend?" {
+		t.Fatalf("decisionNeeded = %q, want the trimmed decision", brief.DecisionNeeded)
+	}
+	if len(brief.AlternativesConsidered) != 2 || brief.AlternativesConsidered[0] != "Postgres" || brief.AlternativesConsidered[1] != "DynamoDB" {
+		t.Fatalf("alternatives = %#v, want the trimmed alternatives", brief.AlternativesConsidered)
+	}
+	if brief.Evidence != "" {
+		t.Fatalf("evidence = %q, want absent for an empty optional text", brief.Evidence)
+	}
+	if brief.WorkCompleted != "the read path is implemented" {
+		t.Fatalf("workCompleted = %q", brief.WorkCompleted)
+	}
+}
+
+func TestParseInboundEscalationBriefMalformedIsDistinguishable(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"not an object", `"a string"`},
+		{"an array", `[1,2]`},
+		{"missing target", `{"decisionNeeded":"d"}`},
+		{"blank target", `{"target":"  ","decisionNeeded":"d"}`},
+		{"padded target", `{"target":" design-review-lane ","decisionNeeded":"d"}`},
+		{"over-bound target", `{"target":"` + strings.Repeat("t", 254) + `","decisionNeeded":"d"}`},
+		{"missing decision", `{"target":"t"}`},
+		{"blank decision", `{"target":"t","decisionNeeded":"  "}`},
+		{"over-bound decision", `{"target":"t","decisionNeeded":"` + strings.Repeat("d", 8193) + `"}`},
+		{"non-string decision", `{"target":"t","decisionNeeded":42}`},
+		{"alternatives not an array", `{"target":"t","decisionNeeded":"d","alternativesConsidered":"x"}`},
+		{"too many alternatives", `{"target":"t","decisionNeeded":"d","alternativesConsidered":["a","b","c","d","e","f","g","h","i"]}`},
+		{"blank alternative", `{"target":"t","decisionNeeded":"d","alternativesConsidered":["  "]}`},
+		{"over-bound alternative", `{"target":"t","decisionNeeded":"d","alternativesConsidered":["` + strings.Repeat("a", 2049) + `"]}`},
+		{"non-string alternative", `{"target":"t","decisionNeeded":"d","alternativesConsidered":[7]}`},
+		{"non-string evidence", `{"target":"t","decisionNeeded":"d","evidence":{}}`},
+		{"over-bound evidence", `{"target":"t","decisionNeeded":"d","evidence":"` + strings.Repeat("e", 4097) + `"}`},
+		{"over-bound workCompleted", `{"target":"t","decisionNeeded":"d","workCompleted":"` + strings.Repeat("w", 4097) + `"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if brief, err := parseInboundEscalationBrief(json.RawMessage(tc.raw)); err == nil {
+				t.Fatalf("parse(%s) = %#v, want a malformed error", tc.raw, brief)
+			}
+		})
+	}
+	// Absence is the caller's distinction: no raw bytes means no brief, and a
+	// JSON null reads as no brief either — a peer that serializes an optional
+	// block as null must not have its ordinary offer dropped.
+	if brief, err := parseInboundEscalationBrief(json.RawMessage(`null`)); err != nil || brief != nil {
+		t.Fatalf("parse(null) = %#v, %v; want nil, nil (absent)", brief, err)
+	}
+}
+
+func TestDiscoverDeliversTheBriefIntoTheWorkDescriptorAndItem(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/agents/worker/next-task" {
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(implementOfferBody(inboundTestBriefJSON))
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("items = %#v, want one offer", items)
+	}
+	if items[0].InboundEscalationBrief == nil {
+		t.Fatal("work item carries no inbound brief, want the delivered one")
+	}
+	got := items[0].InboundEscalationBrief
+	want := inboundTestBrief()
+	if got.Target != want.Target || got.DecisionNeeded != want.DecisionNeeded || got.Evidence != want.Evidence || got.WorkCompleted != want.WorkCompleted {
+		t.Fatalf("brief = %#v, want %#v", got, want)
+	}
+	if len(got.AlternativesConsidered) != 2 || got.AlternativesConsidered[0] != "Postgres" {
+		t.Fatalf("alternatives = %#v", got.AlternativesConsidered)
+	}
+	d, err := decodeWorkID(items[0].ID)
+	if err != nil {
+		t.Fatalf("decode work ID: %v", err)
+	}
+	if d.InboundEscalation == nil || d.InboundEscalation.Target != want.Target {
+		t.Fatalf("work descriptor brief = %#v, want the delivered brief riding to the claim", d.InboundEscalation)
+	}
+}
+
+func TestDiscoverWithoutBriefKeepsOrdinaryOfferUnchanged(t *testing.T) {
+	// Release order "Courier before Dispatch": a peer that predates the
+	// inbound half sends no escalation block, and the offer is byte-identical
+	// to the ordinary one — no brief on the item or the work descriptor.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(implementOfferBody(""))
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("items = %#v, want one offer", items)
+	}
+	if items[0].InboundEscalationBrief != nil {
+		t.Fatalf("item brief = %#v, want none for a peer that delivers no brief", items[0].InboundEscalationBrief)
+	}
+	d, err := decodeWorkID(items[0].ID)
+	if err != nil {
+		t.Fatalf("decode work ID: %v", err)
+	}
+	if d.InboundEscalation != nil {
+		t.Fatalf("work descriptor brief = %#v, want none", d.InboundEscalation)
+	}
+}
+
+func TestDiscoverNullBriefKeepsOrdinaryOffer(t *testing.T) {
+	// A peer that serializes the optional block as JSON null rather than
+	// omitting it delivers no brief: the offer proceeds as ordinary work with
+	// no acknowledgment on the claim, exactly as when the key is absent.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(implementOfferBody(`null`))
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("items = %#v, want one offer", items)
+	}
+	if items[0].InboundEscalationBrief != nil {
+		t.Fatalf("item brief = %#v, want none for a null block", items[0].InboundEscalationBrief)
+	}
+	d, err := decodeWorkID(items[0].ID)
+	if err != nil {
+		t.Fatalf("decode work ID: %v", err)
+	}
+	if d.InboundEscalation != nil {
+		t.Fatalf("work descriptor brief = %#v, want none", d.InboundEscalation)
+	}
+}
+
+func TestDiscoverMalformedBriefSkipsTheOfferAndKeepsPolling(t *testing.T) {
+	// A malformed block is a contract violation: the offer is skipped without
+	// failing the poll, so the item stays available at the source and the
+	// lane keeps serving other work. Running the work without its brief
+	// would only produce a claim refusal later.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"padded target", `{"target":" design-review-lane ","decisionNeeded":"d"}`},
+		{"not an object", `"nope"`},
+		{"over-bound decision", `{"target":"t","decisionNeeded":"` + strings.Repeat("d", 8193) + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(implementOfferBody(tc.raw))
+			}))
+			defer server.Close()
+			client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			items, err := client.Discover(context.Background())
+			if err != nil {
+				t.Fatalf("Discover: %v, want the poll to keep going", err)
+			}
+			if len(items) != 0 {
+				t.Fatalf("items = %#v, want the malformed offer skipped", items)
+			}
+		})
+	}
+}
+
+func TestDiscoverIdleParsesEscalationAndPendingEscalations(t *testing.T) {
+	// An idle response carries the oldest brief in escalation and every
+	// deliverable brief in pendingEscalations. Idle polls produce no work
+	// item either way; the fields are parsed so absent and malformed stay
+	// distinguishable instead of passing silently.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"type": "idle", "shouldRun": false, "reason": "no work",
+			"escalation":         json.RawMessage(inboundTestBriefJSON),
+			"pendingEscalations": []any{json.RawMessage(inboundTestBriefJSON), json.RawMessage(`{"target":"t","decisionNeeded":"d"}`)},
+		})
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("items = %#v, want no work from an idle response", items)
+	}
+}
+
+func TestDiscoverIdleMalformedBriefsAreNotWork(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"type": "idle", "shouldRun": false, "reason": "no work",
+			"escalation":         json.RawMessage(`{"target":" padded ","decisionNeeded":"d"}`),
+			"pendingEscalations": json.RawMessage(`"not-an-array"`),
+		})
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("Discover: %v, want the idle poll to keep going", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("items = %#v, want no work from an idle response", items)
+	}
+}
+
+func TestClaimEchoesTheExactDeliveredBrief(t *testing.T) {
+	// Release order "Dispatch before Courier": the peer delivered the brief,
+	// and the claim must echo it back exactly — target, decision, alternatives,
+	// and the optional text — or the hand-off stays unacknowledged.
+	var claimBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agents/worker/next-task":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(implementOfferBody(inboundTestBriefJSON))
+		case "/api/issues/state":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"issueId": "issue-1"})
+		case "/api/issues/claim":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &claimBody)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"claimToken": "claim-receipt"})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, ""); err != nil {
+		t.Fatalf("ClaimWithReceipt: %v", err)
+	}
+	echo, ok := claimBody["escalationBrief"].(map[string]any)
+	if !ok {
+		t.Fatalf("claim body = %#v, want the escalationBrief acknowledgment", claimBody)
+	}
+	want := inboundTestBrief()
+	if echo["target"] != want.Target || echo["decisionNeeded"] != want.DecisionNeeded {
+		t.Fatalf("echo = %#v, want the exact delivered target and decision", echo)
+	}
+	alternatives, ok := echo["alternativesConsidered"].([]any)
+	if !ok || len(alternatives) != 2 || alternatives[0] != "Postgres" || alternatives[1] != "DynamoDB" {
+		t.Fatalf("echo alternatives = %#v, want the exact delivered order", echo["alternativesConsidered"])
+	}
+	if echo["evidence"] != want.Evidence || echo["workCompleted"] != want.WorkCompleted {
+		t.Fatalf("echo = %#v, want the exact delivered optional text", echo)
+	}
+}
+
+func TestClaimEchoOmitsAbsentOptionalText(t *testing.T) {
+	// A brief delivered without optional text is echoed without it: the
+	// delivering peer reads an absent field as absent, the same value it
+	// stored, and an empty alternatives list still travels as an array.
+	var claimBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agents/worker/next-task":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(implementOfferBody(`{"target":"design-review-lane","decisionNeeded":"Which queue?"}`))
+		case "/api/issues/state":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"issueId": "issue-1"})
+		case "/api/issues/claim":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &claimBody)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"claimToken": "claim-receipt"})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, ""); err != nil {
+		t.Fatalf("ClaimWithReceipt: %v", err)
+	}
+	echo, ok := claimBody["escalationBrief"].(map[string]any)
+	if !ok {
+		t.Fatalf("claim body = %#v, want the escalationBrief acknowledgment", claimBody)
+	}
+	if _, present := echo["evidence"]; present {
+		t.Fatalf("echo = %#v, want evidence omitted when the delivery had none", echo)
+	}
+	if _, present := echo["workCompleted"]; present {
+		t.Fatalf("echo = %#v, want workCompleted omitted when the delivery had none", echo)
+	}
+	if alternatives, ok := echo["alternativesConsidered"].([]any); !ok || len(alternatives) != 0 {
+		t.Fatalf("echo alternatives = %#v, want an empty array", echo["alternativesConsidered"])
+	}
+}
+
+func TestClaimWithoutBriefSendsNoAcknowledgment(t *testing.T) {
+	// An ordinary offer carries no brief, so the claim body stays exactly as
+	// it was before the inbound half existed.
+	var claimBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agents/worker/next-task":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(implementOfferBody(""))
+		case "/api/issues/state":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"issueId": "issue-1"})
+		case "/api/issues/claim":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &claimBody)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"claimToken": "claim-receipt"})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, ""); err != nil {
+		t.Fatalf("ClaimWithReceipt: %v", err)
+	}
+	if _, present := claimBody["escalationBrief"]; present {
+		t.Fatalf("claim body = %#v, want no escalationBrief for an ordinary offer", claimBody)
+	}
+}
+
+func TestClaimAcknowledgmentRefusalIsClassifiedTerminal(t *testing.T) {
+	// The mismatched-echo refusal: the peer refuses the claim with HTTP 409
+	// before any lease or label write because the acknowledgment does not
+	// match the stored brief. Retrying the same claim can never succeed, so
+	// the client classifies it as the terminal brief refusal.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/issues/state":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"issueId": "issue-1"})
+		case "/api/issues/claim":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "Escalation brief acknowledgment required; claim again with the exact escalationBrief from the task"})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := EncodeWorkID(Task{
+		Type:              "implement",
+		Issue:             &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42},
+		inboundEscalation: inboundTestBrief(),
+	})
+	_, err = client.ClaimWithReceipt(context.Background(), id, "")
+	if !errors.Is(err, source.ErrEscalationBriefRefused) {
+		t.Fatalf("ClaimWithReceipt error = %v, want source.ErrEscalationBriefRefused", err)
+	}
+}
+
+func TestClaimOther409KeepsItsOrdinaryClassification(t *testing.T) {
+	// A 409 that is not the acknowledgment refusal — a lease held by another
+	// agent, say — keeps its ordinary retryable classification.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/issues/state":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"issueId": "issue-1"})
+		case "/api/issues/claim":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "Issue is actively leased to other-agent. Use force=true to override."})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := EncodeWorkID(Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}})
+	_, err = client.ClaimWithReceipt(context.Background(), id, "")
+	if err == nil {
+		t.Fatal("ClaimWithReceipt error = nil, want the lease refusal")
+	}
+	if errors.Is(err, source.ErrEscalationBriefRefused) {
+		t.Fatalf("error = %v, must not classify an ordinary 409 as the brief refusal", err)
+	}
+}
+
+func TestWorkIdentityIgnoresTheInboundBrief(t *testing.T) {
+	// The brief is per-delivery metadata (#1169), like the intake grant: a
+	// reoffer of the same work keeps the same dedupe identity and run name
+	// whether or not the delivery carried a brief.
+	without := Task{Type: "implement", Issue: &Issue{ID: "issue-1", Repo: "acme/widgets", Number: 42}}
+	with := without
+	with.inboundEscalation = inboundTestBrief()
+	plainID, briefID := EncodeWorkID(without), EncodeWorkID(with)
+	if plainID == briefID {
+		t.Fatal("fixture did not embed the brief in the work ID")
+	}
+	if got, want := WorkIdentity(briefID), WorkIdentity(plainID); got != want {
+		t.Fatalf("WorkIdentity(brief) = %q, want the unbriefed identity %q", got, want)
+	}
+	if got, want := WorkIdentity(briefID), plainID; got != want {
+		t.Fatalf("WorkIdentity(brief) = %q, want the canonical unbriefed ID %q", got, want)
+	}
+}
+
+func TestDecodeWorkIDRejectsAnOutOfContractBrief(t *testing.T) {
+	cases := []struct {
+		name  string
+		brief *source.InboundEscalationBrief
+	}{
+		{"padded over-bound target", &source.InboundEscalationBrief{
+			Target:         " " + strings.Repeat("t", 300) + " ",
+			DecisionNeeded: "a decision",
+		}},
+		{"padded decision", &source.InboundEscalationBrief{
+			Target:         "design-review-lane",
+			DecisionNeeded: " a decision ",
+		}},
+		{"padded alternative", &source.InboundEscalationBrief{
+			Target:                 "design-review-lane",
+			DecisionNeeded:         "a decision",
+			AlternativesConsidered: []string{" Postgres "},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := workDescriptor{
+				Type:              "implement",
+				Repo:              "acme/widgets",
+				Number:            42,
+				IssueID:           "issue-1",
+				InboundEscalation: tc.brief,
+			}
+			payload, _ := json.Marshal(d)
+			id := base64.RawURLEncoding.EncodeToString(payload)
+			if _, err := decodeWorkID(id); !errors.Is(err, ErrUnknownWorkID) {
+				t.Fatalf("decodeWorkID error = %v, want ErrUnknownWorkID for a brief outside the delivered contract", err)
+			}
+		})
+	}
+}

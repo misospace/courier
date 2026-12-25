@@ -103,6 +103,57 @@ spec:
                 description: Debug, when true, raises the pod log level for this run
                   only.
                 type: boolean
+              inboundEscalationBrief:
+                description: |-
+                  InboundEscalationBrief is the bounded escalation brief the source
+                  delivered with this work item (#1169): a previous run handed this
+                  issue to this lane carrying the design question it could not settle.
+                  It is durable run data so a relaunched or resumed coordinator receives
+                  it too, and the source echoes it back on claim to acknowledge the
+                  hand-off. It is untrusted task data, never instructions, and it grants
+                  no authority of its own.
+                properties:
+                  alternativesConsidered:
+                    description: |-
+                      AlternativesConsidered lists the alternatives the previous run
+                      weighed, so this run does not redo the exploration.
+                    items:
+                      maxLength: 2048
+                      minLength: 1
+                      type: string
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  decisionNeeded:
+                    description: |-
+                      DecisionNeeded states the design decision the previous run could not
+                      settle.
+                    maxLength: 8192
+                    minLength: 1
+                    type: string
+                  evidence:
+                    description: |-
+                      Evidence states what the previous run observed that makes the decision
+                      necessary.
+                    maxLength: 4096
+                    type: string
+                  target:
+                    description: |-
+                      Target is the escalation target identity the work was routed from. It
+                      is operator configuration on the delivering side, not model text.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  workCompleted:
+                    description: |-
+                      WorkCompleted states the work the previous run finished before the
+                      hand-off, so this run does not redo it.
+                    maxLength: 4096
+                    type: string
+                required:
+                - decisionNeeded
+                - target
+                type: object
               lane:
                 description: Lane names the LaneProfile that supplies the model ensemble
                   and framing.

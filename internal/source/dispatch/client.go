@@ -137,12 +137,26 @@ type Task struct {
 	// RebaseModel is Dispatch's #1674 model-assist transport block, kept raw
 	// so absent and malformed stay distinguishable and both read as denial.
 	RebaseModel json.RawMessage `json:"rebaseModel,omitempty"`
+	// Escalation is the bounded brief Dispatch delivers with a transferred
+	// work item (#1169), kept raw so an absent block and a malformed one stay
+	// distinguishable: absent means an ordinary offer, malformed fails the
+	// offer closed instead of running it without its brief.
+	Escalation json.RawMessage `json:"escalation,omitempty"`
+	// PendingEscalations is the idle response's list of every deliverable
+	// brief addressed to this identity (#1169), kept raw for the same
+	// absent-versus-malformed distinction. It is delivery metadata only: an
+	// idle poll produces no work item from it.
+	PendingEscalations json.RawMessage `json:"pendingEscalations,omitempty"`
 	// escalationOutcomeGranted records that the poll's intake acknowledgment
 	// granted the escalated outcome capability (#930); it is never on the
 	// wire and rides the encoded work descriptor to the report boundary.
 	escalationOutcomeGranted bool
-	publicationGranted       bool
-	Reasons                  []string `json:"reasons,omitempty"`
+	// inboundEscalation is the parsed brief of Escalation, validated against
+	// the delivering peer's contract. It rides the encoded work descriptor to
+	// the claim boundary, which echoes it back as the acknowledgment.
+	inboundEscalation  *source.InboundEscalationBrief
+	publicationGranted bool
+	Reasons            []string `json:"reasons,omitempty"`
 }
 
 // PRFixItem identifies one generation of a queued PR followup. FixType is
@@ -227,7 +241,12 @@ type workDescriptor struct {
 	// the escalated outcome capability (#930), so the report sends the
 	// lane-transfer outcome only to a peer that declared it.
 	EscalationOutcome bool `json:"escalationOutcome,omitempty"`
-	Publication       bool `json:"publication,omitempty"`
+	// InboundEscalation is the bounded brief the peer delivered with this
+	// work item (#1169), so the claim can echo it back as the escalationBrief
+	// acknowledgment the hand-off requires. It is delivery metadata, never
+	// dedupe identity: WorkIdentity normalizes it out.
+	InboundEscalation *source.InboundEscalationBrief `json:"inboundEscalation,omitempty"`
+	Publication       bool                           `json:"publication,omitempty"`
 }
 
 // APIError reports a non-2xx Dispatch response.
@@ -716,6 +735,13 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 	}
 	task := response.Task
 	if !task.ShouldRun || task.Type == "idle" {
+		// An idle response can still carry the briefs addressed to this
+		// identity (#1169): the oldest in escalation and every deliverable
+		// one in pendingEscalations. They produce no work item, but they are
+		// parsed so an absent block and a malformed one stay distinguishable
+		// and a malformed block surfaces as a protocol error instead of
+		// passing silently.
+		c.observeIdleEscalations(ctx, &response)
 		if c.rebaseCapabilityEnabled {
 			// Idle answers nothing about the intake contract, so idleness is
 			// never read as negotiation success. When the server did not
@@ -760,6 +786,20 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 	}
 	task.escalationOutcomeGranted = escalationOutcomeIntakeGranted(response.Intake)
 	task.publicationGranted = reportCapabilityGranted(response.Intake, "pr-fix-publication", 1)
+	if len(task.Escalation) > 0 {
+		// A transferred work item arrives with its brief (#1169). A malformed
+		// block is a contract violation: the offer is skipped and the poll
+		// keeps going rather than running the work without the brief its
+		// claim acknowledgment would require — the item stays available at
+		// the source and is offered again once the block is well-formed.
+		brief, err := parseInboundEscalationBrief(task.Escalation)
+		if err != nil {
+			c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonMalformedResponse)
+			log.FromContext(ctx).Info("dispatch client: task carries a malformed escalation brief; offer skipped", "error", err.Error())
+			return nil, nil
+		}
+		task.inboundEscalation = brief
+	}
 	itemID, err := taskWorkItem(task)
 	if err != nil {
 		return nil, err
@@ -865,7 +905,15 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 		encoded, _ := json.Marshal(receipt)
 		context = string(encoded)
 	}
-	return []source.WorkItem{{ID: itemID, Context: context, Mode: mode, Repo: repo, Ref: ref, Assignment: newAssignment(task.Reasons)}}, nil
+	return []source.WorkItem{{
+		ID:                     itemID,
+		Context:                context,
+		Mode:                   mode,
+		Repo:                   repo,
+		Ref:                    ref,
+		Assignment:             newAssignment(task.Reasons),
+		InboundEscalationBrief: task.inboundEscalation,
+	}}, nil
 }
 
 type dispatchContext struct {
@@ -1086,11 +1134,17 @@ func (c *HTTPClient) ClaimWithReceipt(ctx context.Context, id, existingContext s
 		return existingContext, nil
 	}
 	body := map[string]any{"issueId": d.IssueID, "repoFullName": d.IssueRepo, "issueNumber": d.IssueNumber, "agentName": c.agentName}
+	if d.InboundEscalation != nil {
+		// A transferred work item's claim must echo the exact brief the
+		// peer delivered (#1169): the hand-off stays available and the claim
+		// is refused with HTTP 409 until the acknowledgment matches.
+		body["escalationBrief"] = escalationBriefBody(d.InboundEscalation)
+	}
 	var response struct {
 		ClaimToken string `json:"claimToken"`
 	}
 	if err := c.do(ctx, http.MethodPost, "/api/issues/claim", body, &response); err != nil {
-		return "", err
+		return "", escalationClaimRefusal(err)
 	}
 	if strings.TrimSpace(response.ClaimToken) == "" {
 		// Older servers can execute ordinary work but cannot fence recovery.
@@ -1209,11 +1263,17 @@ func claimLeaseRotated(err error) bool {
 // Any refusal fails here and settlement stays on its original error.
 func (c *HTTPClient) reacquireClaimToken(ctx context.Context, d workDescriptor) (string, error) {
 	body := map[string]any{"issueId": d.IssueID, "repoFullName": d.IssueRepo, "issueNumber": d.IssueNumber, "agentName": c.agentName}
+	if d.InboundEscalation != nil {
+		// A transferred work item's claim must echo the exact brief the
+		// peer delivered (#1169): the hand-off stays available and the claim
+		// is refused with HTTP 409 until the acknowledgment matches.
+		body["escalationBrief"] = escalationBriefBody(d.InboundEscalation)
+	}
 	var response struct {
 		ClaimToken string `json:"claimToken"`
 	}
 	if err := c.do(ctx, http.MethodPost, "/api/issues/claim", body, &response); err != nil {
-		return "", err
+		return "", escalationClaimRefusal(err)
 	}
 	return strings.TrimSpace(response.ClaimToken), nil
 }
@@ -1941,7 +2001,7 @@ func (c *HTTPClient) Resolve(ctx context.Context, id string) error {
 
 // EncodeWorkID creates the opaque source ID carried by a CoderRun.
 func EncodeWorkID(task Task) string {
-	d := workDescriptor{Type: task.Type, EscalationOutcome: task.escalationOutcomeGranted}
+	d := workDescriptor{Type: task.Type, EscalationOutcome: task.escalationOutcomeGranted, InboundEscalation: task.inboundEscalation}
 	if task.Type == "followup-pr" && task.PRFixItem != nil {
 		d.Publication = task.publicationGranted
 		d.PRFixID = strings.TrimSpace(task.PRFixItem.ID)
@@ -2007,12 +2067,14 @@ func WorkIdentity(id string) string {
 	if d.Type == "followup-pr" && d.PRFixID != "" {
 		return prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation)
 	}
-	if d.EscalationOutcome {
-		// The intake grant is per-poll and can change on a Dispatch rollout
-		// or rollback; it is not part of what the work item is. Normalize it
-		// out so a reoffer of the same task keeps the same dedupe identity
-		// and run name (#930 review).
+	if d.EscalationOutcome || d.InboundEscalation != nil {
+		// The intake grant and the delivered brief are per-poll delivery
+		// metadata (#930 review, #1169): they can change on a Dispatch
+		// rollout, rollback, or re-transfer, but the work item is the same
+		// task. Normalize them out so a reoffer keeps the same dedupe
+		// identity and run name.
 		d.EscalationOutcome = false
+		d.InboundEscalation = nil
 		payload, _ := json.Marshal(d)
 		return base64.RawURLEncoding.EncodeToString(payload)
 	}
@@ -2040,6 +2102,9 @@ func decodeWorkID(id string) (workDescriptor, error) {
 		return workDescriptor{}, ErrUnknownWorkID
 	}
 	if (d.PRFixID == "") != (d.Generation == 0) {
+		return workDescriptor{}, ErrUnknownWorkID
+	}
+	if err := validateInboundEscalationBrief(d.InboundEscalation); err != nil {
 		return workDescriptor{}, ErrUnknownWorkID
 	}
 	return d, nil

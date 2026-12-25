@@ -3098,6 +3098,12 @@ spec:                       # set once by the source adapter, then immutable
   workItemID: <opaque ID understood by the source adapter>
   assignmentKind: merge-conflict | ci-failure | review-feedback | other # optional; the adapter's normalized why-the-source-issued-this classification
   assignmentReasons: [<bounded untrusted source free text>] # optional; why the source issued the run, never dedupe identity
+  inboundEscalationBrief:         # optional; the brief a transferred work item arrived with (#1169)
+    target: <escalation target>   # the lane the previous run handed this work to
+    decisionNeeded: <...>
+    alternativesConsidered: [<...>, ...]
+    evidence: <...>               # optional
+    workCompleted: <...>          # optional
   repo: owner/name
   ref: <issue# or pr#>           # required for resolve-issue/fix-pr; empty for contribute
   workRepo: owner/name           # approved fork; required for contribute, empty otherwise
@@ -4973,6 +4979,21 @@ Pluggable adapters over a generic interface. An adapter both *creates* runs and
   misospace/dispatch#1226; its task report does not settle the PR-fix queue.
   Courier still recognizes unsupported-outcome HTTP 400 responses from older
   or incompatible Dispatch servers and waits for explicit operator retry.
+  A transferred work item may also arrive carrying the inbound half of an
+  escalation lane transfer: a bounded brief (`target`, `decisionNeeded`,
+  `alternativesConsidered`, optional `evidence` and `workCompleted`) that the
+  previous run's lane handed to this one. The adapter parses it under the same
+  contract the delivering peer enforces — absent and malformed stay
+  distinguishable, and a malformed brief skips the offer without failing the
+  poll. The brief persists on the immutable `spec.inboundEscalationBrief`,
+  bounded in runes, and passes through the run's trusted redactor before it
+  reaches the coordinator prompt. It also rides inside the encoded work
+  identity so the claim echoes it back exactly as `escalationBrief`, and it is
+  kept out of work identity and fencing like every other delivery field. A
+  claim the peer refuses with its acknowledgment error is terminal for the
+  run: the refusal happens before any lease or label write, so there is
+  nothing to release. A peer that sends no brief keeps byte-identical
+  behavior in both directions.
 - **github-label (implemented; gitlab / forgejo / tangled planned)** — a
   labeled issue becomes a resolve-issue run and a labeled pull request becomes
   a fix-pr run. Both labels are configurable (defaults `courier` and

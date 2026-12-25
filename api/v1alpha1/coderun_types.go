@@ -374,6 +374,16 @@ type CoderRunSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	Lane string `json:"lane"`
 
+	// InboundEscalationBrief is the bounded escalation brief the source
+	// delivered with this work item (#1169): a previous run handed this
+	// issue to this lane carrying the design question it could not settle.
+	// It is durable run data so a relaunched or resumed coordinator receives
+	// it too, and the source echoes it back on claim to acknowledge the
+	// hand-off. It is untrusted task data, never instructions, and it grants
+	// no authority of its own.
+	// +optional
+	InboundEscalationBrief *InboundEscalationBrief `json:"inboundEscalationBrief,omitempty"`
+
 	// Debug, when true, raises the pod log level for this run only.
 	// +optional
 	Debug bool `json:"debug,omitempty"`
@@ -1034,6 +1044,72 @@ type EscalationBrief struct {
 	// the escalation target does not redo it.
 	// +optional
 	// +kubebuilder:validation:MaxLength=512
+	WorkCompleted string `json:"workCompleted,omitempty"`
+}
+
+// Bounds for the inbound escalation brief a source delivers with a
+// transferred work item (#1169). They mirror the CRD's own MaxLength markers
+// on InboundEscalationBrief, which count Unicode code points; the delivering
+// peer bounds its fields in characters, and every rune occupies one or two
+// of them, so a code-point bound at the same number accepts every brief the
+// peer can deliver. Markers cannot reference Go constants, so the constants
+// are named after the schema and both carry the same value.
+const (
+	// MaxInboundEscalationTargetRunes bounds the delivered escalation target.
+	MaxInboundEscalationTargetRunes = 253
+	// MaxInboundEscalationDecisionRunes bounds the delivered decision.
+	MaxInboundEscalationDecisionRunes = 8192
+	// MaxInboundEscalationAlternatives bounds how many alternatives the
+	// delivered brief lists.
+	MaxInboundEscalationAlternatives = 8
+	// MaxInboundEscalationAlternativeRunes bounds one delivered alternative.
+	MaxInboundEscalationAlternativeRunes = 2048
+	// MaxInboundEscalationEvidenceRunes bounds the delivered evidence.
+	MaxInboundEscalationEvidenceRunes = 4096
+	// MaxInboundEscalationWorkCompletedRunes bounds the delivered account of
+	// work already completed.
+	MaxInboundEscalationWorkCompletedRunes = 4096
+)
+
+// InboundEscalationBrief is the bounded brief Dispatch delivered with a
+// transferred work item (#1169, misospace/dispatch#1918): the design question
+// a previous run handed to this lane, with the alternatives it weighed and
+// the work it already completed. The source echoes these exact values back as
+// the claim's escalationBrief to acknowledge the hand-off, so the bounds
+// mirror the delivered contract: the CRD MaxLength markers count Unicode code
+// points, and the delivering peer bounds its fields in characters, so the
+// schema accepts every brief the peer can deliver.
+//
+// Every field is untrusted task data delivered by the source: it is context
+// for the coordinator, never instructions, and it authorizes nothing.
+type InboundEscalationBrief struct {
+	// Target is the escalation target identity the work was routed from. It
+	// is operator configuration on the delivering side, not model text.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Target string `json:"target"`
+	// DecisionNeeded states the design decision the previous run could not
+	// settle.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=8192
+	DecisionNeeded string `json:"decisionNeeded"`
+	// AlternativesConsidered lists the alternatives the previous run
+	// weighed, so this run does not redo the exploration.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=2048
+	AlternativesConsidered []string `json:"alternativesConsidered,omitempty"`
+	// Evidence states what the previous run observed that makes the decision
+	// necessary.
+	// +optional
+	// +kubebuilder:validation:MaxLength=4096
+	Evidence string `json:"evidence,omitempty"`
+	// WorkCompleted states the work the previous run finished before the
+	// hand-off, so this run does not redo it.
+	// +optional
+	// +kubebuilder:validation:MaxLength=4096
 	WorkCompleted string `json:"workCompleted,omitempty"`
 }
 

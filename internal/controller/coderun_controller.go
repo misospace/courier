@@ -588,6 +588,9 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				}
 				return ctrl.Result{}, r.Delete(ctx, &run)
 			}
+			if errors.Is(err, source.ErrEscalationBriefRefused) {
+				return r.terminateEscalationBriefRefused(ctx, &run, err)
+			}
 			return ctrl.Result{}, err
 		}
 		if claimed.Context != "" && len(claimed.Context) > source.MaxSourceContextBytes {
@@ -1474,6 +1477,27 @@ func (r *CoderRunReconciler) terminateNeedsHuman(ctx context.Context, run *couri
 	releaseErr := adapter.Release(ctx, item)
 	terminalResult, terminalErr := r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, "", terminalLifecycleIntent{error: cause.Detail}, nil)
 	return terminalResult, errors.Join(releaseErr, terminalErr)
+}
+
+// terminateEscalationBriefRefused ends a run whose claim the source refused
+// because the escalation brief delivered with the transferred work could not
+// be acknowledged (#1169): the delivering peer keeps the hand-off available
+// and refuses any claim that does not echo the exact stored brief, so retrying
+// the same claim can never succeed and the run fails terminally with an
+// infrastructure-failure diagnostic while the work stays available. The claim
+// was refused, so nothing is held: unlike terminateNeedsHuman there is no
+// release to attempt, and transitionTerminal publishes the terminal lifecycle
+// report itself. The cause is handled here, so it is logged and not returned
+// as a reconcile error.
+func (r *CoderRunReconciler) terminateEscalationBriefRefused(ctx context.Context, run *courierv1alpha1.CoderRun, cause error) (ctrl.Result, error) {
+	log.FromContext(ctx).Info("terminating run: source refused the escalation brief acknowledgment",
+		"run", run.Name, "cause", cause.Error())
+	diagnostic := &courierv1alpha1.TerminalDiagnostic{
+		Category:   courierv1alpha1.TerminalDiagnosticCategoryInfrastructureFailure,
+		Reason:     boundedDiagnosticReason(cause.Error()),
+		ObservedAt: &metav1.Time{Time: r.clock().UTC()},
+	}
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseFailed, "", terminalLifecycleIntent{error: cause.Error(), diagnostic: diagnostic}, nil)
 }
 
 // terminateStuckTerminatingCollision bounds the stuck-terminating provisioning
