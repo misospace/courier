@@ -287,9 +287,9 @@ func TestDashboardMissingStateKeepsEveryIdentity(t *testing.T) {
 
 	t.Run("discovery freshness keeps the never-succeeded binding", func(t *testing.T) {
 		script := `load 30s
-  courier_source_discovery_attempts_total{source="dispatch",lane="main"} 4x20
-  courier_source_discovery_attempts_total{source="dispatch",lane="other"} 7x20
-  courier_source_last_success_timestamp_seconds{source="dispatch",lane="main"} 1700000000x20
+  courier_source_discovery_attempts_total{source="dispatch",lane="main",queue="q"} 4x20
+  courier_source_discovery_attempts_total{source="dispatch",lane="other",queue="q"} 7x20
+  courier_source_last_success_timestamp_seconds{source="dispatch",lane="main",queue="q"} 1700000000x20
 `
 		st := loadStorage(t, script)
 		panel := panelByID(t, d, 3)

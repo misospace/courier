@@ -83,7 +83,8 @@ produces no `CoderRun`.
 
 Every label in the catalogue is drawn from a **closed, bounded vocabulary**:
 `source` (the configured source identity — the `CoderRun.spec.source` value,
-never the agent name), `lane` (configured profiles), `mode`
+never the agent name), `lane` (configured profiles), `queue` (the source's queue
+identity, e.g. Dispatch's queue lane), `mode`
 (`resolve-issue` | `fix-pr`), `phase` (§3.4), `from`/`to` (phase), `category`
 (§3.5), `result` (§3.5, §3.6), and per-signal `reason` enums. §7 states the
 forbidden values and the budget.
@@ -91,28 +92,30 @@ forbidden values and the budget.
 ### 3.2 Discovery (core, source-neutral)
 
 Emitted by the discovery runner for each configured binding, where a **binding**
-is a `(source, lane)` pair (`internal/source/runner.go:33-39`). A binding whose
+is a `(source, lane, queue)` triple (`internal/source/runner.go:65-73`). The
+`queue` label carries the source's queue identity (e.g. Dispatch's queue lane)
+so bindings sharing one LaneProfile keep separate metric series. A binding whose
 source runner is not configured emits nothing.
 
 | Signal | Kind | Unit | Labels | Semantics |
 | --- | --- | --- | --- | --- |
-| `courier_source_discovery_attempts_total` | counter | attempts | `source`, `lane` | One per poll that actually called the source. A poll skipped for lane-waiting/suspended/capacity is **not** an attempt (§3.3). |
-| `courier_source_discovery_successes_total` | counter | polls | `source`, `lane` | Source calls that returned without error, **including zero items**. This is what makes an idle queue observable as healthy. |
-| `courier_source_discovery_failures_total` | counter | polls | `source`, `lane` | Source calls that returned an error. The authoritative discovery-failure rate (#291 §6.2). |
-| `courier_source_items_offered_total` | counter | items | `source`, `lane` | Items returned by discovery before core validation and dedupe. |
-| `courier_source_discovery_skipped_total` | counter | items | `source`, `lane`, `reason` | Items dropped by runner validation or by dedupe against a retained run; `reason` ∈ `missing-id`, `unsupported-mode`, `invalid-ref`, `duplicate` (`internal/source/runner.go:349-434`). |
-| `courier_source_items_materialized_total` | counter | runs | `source`, `lane` | Items that became `CoderRun`s. Dedupe and exclusions may make this smaller than `items_offered_total` (`internal/source/runner.go:350-443`). |
-| `courier_source_last_attempt_timestamp_seconds` | gauge | unix seconds | `source`, `lane` | When the source was last called. |
-| `courier_source_last_success_timestamp_seconds` | gauge | unix seconds | `source`, `lane` | When discovery last succeeded. **Absent until the first success** — absence is `starting`/`unknown`, never `idle`. |
-| `courier_source_last_transition_timestamp_seconds` | gauge | unix seconds | `source`, `lane` | When the binding's availability state last changed: a pause-reason change, a pause-to-resume, or the binding's first observation. **Absent until the binding is first observed**; a repeat poll in the same state never advances it. Emitted from the same locked snapshot as `discovery_paused` (`internal/source/metrics.go`), so one scrape pairs the reason with its transition time. |
-| `courier_source_discovery_paused_total` | counter | polls | `source`, `lane`, `reason` | Polls skipped before the source was called; `reason` ∈ `lane-waiting`, `lane-suspended`, `lane-at-capacity`, `capacity-cooldown` (`internal/source/runner.go:174-250`). |
-| `courier_source_discovery_paused` | gauge | 0/1 | `source`, `lane`, `reason` | 1 while the runner is currently paused before calling the source, 0 otherwise. Exactly one reason is 1 per paused binding; all are 0 when not paused. This is the current-state half of the counter above. |
+| `courier_source_discovery_attempts_total` | counter | attempts | `source`, `lane`, `queue` | One per poll that actually called the source. A poll skipped for lane-waiting/suspended/capacity is **not** an attempt (§3.3). |
+| `courier_source_discovery_successes_total` | counter | polls | `source`, `lane`, `queue` | Source calls that returned without error, **including zero items**. This is what makes an idle queue observable as healthy. |
+| `courier_source_discovery_failures_total` | counter | polls | `source`, `lane`, `queue` | Source calls that returned an error. The authoritative discovery-failure rate (#291 §6.2). |
+| `courier_source_items_offered_total` | counter | items | `source`, `lane`, `queue` | Items returned by discovery before core validation and dedupe. |
+| `courier_source_discovery_skipped_total` | counter | items | `source`, `lane`, `queue`, `reason` | Items dropped by runner validation or by dedupe against a retained run; `reason` ∈ `missing-id`, `unsupported-mode`, `invalid-ref`, `duplicate` (`internal/source/runner.go:349-434`). |
+| `courier_source_items_materialized_total` | counter | runs | `source`, `lane`, `queue` | Items that became `CoderRun`s. Dedupe and exclusions may make this smaller than `items_offered_total` (`internal/source/runner.go:350-443`). |
+| `courier_source_last_attempt_timestamp_seconds` | gauge | unix seconds | `source`, `lane`, `queue` | When the source was last called. |
+| `courier_source_last_success_timestamp_seconds` | gauge | unix seconds | `source`, `lane`, `queue` | When discovery last succeeded. **Absent until the first success** — absence is `starting`/`unknown`, never `idle`. |
+| `courier_source_last_transition_timestamp_seconds` | gauge | unix seconds | `source`, `lane`, `queue` | When the binding's availability state last changed: a pause-reason change, a pause-to-resume, or the binding's first observation. **Absent until the binding is first observed**; a repeat poll in the same state never advances it. Emitted from the same locked snapshot as `discovery_paused` (`internal/source/metrics.go`), so one scrape pairs the reason with its transition time. |
+| `courier_source_discovery_paused_total` | counter | polls | `source`, `lane`, `queue`, `reason` | Polls skipped before the source was called; `reason` ∈ `lane-waiting`, `lane-suspended`, `lane-at-capacity`, `capacity-cooldown` (`internal/source/runner.go:174-250`). |
+| `courier_source_discovery_paused` | gauge | 0/1 | `source`, `lane`, `queue`, `reason` | 1 while the runner is currently paused before calling the source, 0 otherwise. Exactly one reason is 1 per paused binding; all are 0 when not paused. This is the current-state half of the counter above. |
 
 `attempts = successes + failures` at steady state; skipped polls are counted
 under `discovery_paused_total`, not as attempts. The current-state
 `discovery_paused` gauge is published as one atomic snapshot per binding: a
 scrape never observes two reasons at 1, nor a half-applied reason transition,
-even when several runners share one `(source, lane)` pair. The gap between
+even when several runners share one `(source, lane, queue)` triple. The gap between
 `items_offered_total` and `items_materialized_total` is the observable cost of
 dedupe/exclusion, not an error. Dedupe counts every absorbed re-offer under
 `reason="duplicate"`. When the retained run has already reached a concluded
@@ -130,8 +133,8 @@ retires its current-state series: the paused gauge, the transition gauge, and
 the last attempt/success timestamps. Counters are retained as history, so a
 binding that reappears starts its current state fresh while its cumulative
 counts continue; a binding that never returns is simply `absent`, which §4.3
-renders as `unknown`, never idle. Several runners may share one `(source, lane)`
-pair: when one of them stops, the pair's series are retired and the remaining
+renders as `unknown`, never idle. Several runners may share one `(source, lane,
+queue)` triple: when one of them stops, the triple's series are retired and the remaining
 runner's next poll restores them within one poll interval, with a fresh
 transition stamp. Operators read current availability from
 `discovery_paused` (the active reason and, via the transition gauge, when that

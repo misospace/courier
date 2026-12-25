@@ -227,15 +227,15 @@ func knownMetricNames(t *testing.T) map[string]struct{} {
 	rec.VerificationOutcomes.WithLabelValues("l", "m", "green").Inc()
 	rec.Tokens.WithLabelValues("l", "m", "input").Inc()
 	rec.LifecycleReportOutcomes.WithLabelValues("s", "l", "m", "published").Inc()
-	dm.IncAttempts("s", "l")
-	dm.IncSuccesses("s", "l")
-	dm.IncFailures("s", "l")
-	dm.AddOffered("s", "l", 1)
-	dm.IncSkipped("s", "l", source.DiscoverySkipReasons[0])
-	dm.IncMaterialized("s", "l")
-	dm.SetLastAttempt("s", "l", 1)
-	dm.SetLastSuccess("s", "l", 1)
-	dm.SetPaused("s", "l", source.DiscoveryPauseReasons[0])
+	dm.IncAttempts("s", "l", "q")
+	dm.IncSuccesses("s", "l", "q")
+	dm.IncFailures("s", "l", "q")
+	dm.AddOffered("s", "l", "q", 1)
+	dm.IncSkipped("s", "l", "q", source.DiscoverySkipReasons[0])
+	dm.IncMaterialized("s", "l", "q")
+	dm.SetLastAttempt("s", "l", "q", 1)
+	dm.SetLastSuccess("s", "l", "q", 1)
+	dm.SetPaused("s", "l", "q", source.DiscoveryPauseReasons[0])
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatalf("gather probe registry: %v", err)
@@ -478,9 +478,9 @@ func laneValue(t *testing.T, st storage.Queryable, expr string, at time.Duration
 func TestAlertScenarios(t *testing.T) {
 	t.Run("A1 healthy idle stays silent", func(t *testing.T) {
 		script := `load 30s
-  courier_source_discovery_failures_total{source="src",lane="main"} 0x44
-  courier_source_last_success_timestamp_seconds{source="src",lane="main"} 30+30x44
-  courier_source_discovery_paused{source="src",lane="main",reason="lane-suspended"} 0x44
+  courier_source_discovery_failures_total{source="src",lane="main",queue="q"} 0x44
+  courier_source_last_success_timestamp_seconds{source="src",lane="main",queue="q"} 30+30x44
+  courier_source_discovery_paused{source="src",lane="main",queue="q",reason="lane-suspended"} 0x44
 ` + baseLane
 		st := loadStorage(t, script)
 		assertSilent(t, evalAt(t, st, exprFor(t, "CourierSourceDiscoveryFailing"), 600*time.Second))
@@ -488,10 +488,10 @@ func TestAlertScenarios(t *testing.T) {
 
 	t.Run("A1 discovery outage fires and recovers after a success", func(t *testing.T) {
 		script := `load 30s
-  courier_source_discovery_attempts_total{source="src",lane="main"} 0x44
-  courier_source_discovery_failures_total{source="src",lane="main"} 0+1x44
-  courier_source_last_success_timestamp_seconds{source="src",lane="main"} ` + stalePrefix(21) + `630+30x23
-  courier_source_discovery_paused{source="src",lane="main",reason="lane-suspended"} 0x44
+  courier_source_discovery_attempts_total{source="src",lane="main",queue="q"} 0x44
+  courier_source_discovery_failures_total{source="src",lane="main",queue="q"} 0+1x44
+  courier_source_last_success_timestamp_seconds{source="src",lane="main",queue="q"} ` + stalePrefix(21) + `630+30x23
+  courier_source_discovery_paused{source="src",lane="main",queue="q",reason="lane-suspended"} 0x44
 ` + baseLane
 		st := loadStorage(t, script)
 		assertFiring(t, evalAt(t, st, exprFor(t, "CourierSourceDiscoveryFailing"), 300*time.Second),
@@ -501,9 +501,9 @@ func TestAlertScenarios(t *testing.T) {
 
 	t.Run("A1 transient blip stays silent", func(t *testing.T) {
 		script := `load 30s
-  courier_source_discovery_failures_total{source="src",lane="main"} 0x9 1x35
-  courier_source_last_success_timestamp_seconds{source="src",lane="main"} 30+30x44
-  courier_source_discovery_paused{source="src",lane="main",reason="lane-suspended"} 0x44
+  courier_source_discovery_failures_total{source="src",lane="main",queue="q"} 0x9 1x35
+  courier_source_last_success_timestamp_seconds{source="src",lane="main",queue="q"} 30+30x44
+  courier_source_discovery_paused{source="src",lane="main",queue="q",reason="lane-suspended"} 0x44
 ` + baseLane
 		st := loadStorage(t, script)
 		for _, at := range []time.Duration{300 * time.Second, 330 * time.Second, 390 * time.Second} {
@@ -513,8 +513,8 @@ func TestAlertScenarios(t *testing.T) {
 
 	t.Run("A1 suspended source stays silent", func(t *testing.T) {
 		script := `load 30s
-  courier_source_discovery_failures_total{source="src",lane="main"} 0+1x44
-  courier_source_discovery_paused{source="src",lane="main",reason="lane-suspended"} 1x44
+  courier_source_discovery_failures_total{source="src",lane="main",queue="q"} 0+1x44
+  courier_source_discovery_paused{source="src",lane="main",queue="q",reason="lane-suspended"} 1x44
   courier_lane_reservations{lane="main"} 0x44
   courier_lane_concurrency{lane="main"} 2x44
   courier_lane_suspended{lane="main"} 1x44
@@ -525,9 +525,9 @@ func TestAlertScenarios(t *testing.T) {
 
 	t.Run("A1 ever-succeeded source on paused binding stays silent", func(t *testing.T) {
 		script := `load 30s
-  courier_source_discovery_failures_total{source="src",lane="main"} 0+1x44
-  courier_source_last_success_timestamp_seconds{source="src",lane="main"} 30+30x44
-  courier_source_discovery_paused{source="src",lane="main",reason="lane-at-capacity"} 1x44
+  courier_source_discovery_failures_total{source="src",lane="main",queue="q"} 0+1x44
+  courier_source_last_success_timestamp_seconds{source="src",lane="main",queue="q"} 30+30x44
+  courier_source_discovery_paused{source="src",lane="main",queue="q",reason="lane-at-capacity"} 1x44
   courier_lane_reservations{lane="main"} 2x44
   courier_lane_concurrency{lane="main"} 2x44
   courier_lane_suspended{lane="main"} 0x44
@@ -538,9 +538,9 @@ func TestAlertScenarios(t *testing.T) {
 
 	t.Run("A1 ever-succeeded source on failing lane fires", func(t *testing.T) {
 		script := `load 30s
-  courier_source_discovery_failures_total{source="src",lane="main"} 0+1x44
-  courier_source_last_success_timestamp_seconds{source="src",lane="main"} 100x44
-  courier_source_discovery_paused{source="src",lane="main",reason="lane-suspended"} 0x44
+  courier_source_discovery_failures_total{source="src",lane="main",queue="q"} 0+1x44
+  courier_source_last_success_timestamp_seconds{source="src",lane="main",queue="q"} 100x44
+  courier_source_discovery_paused{source="src",lane="main",queue="q",reason="lane-suspended"} 0x44
 ` + baseLane
 		st := loadStorage(t, script)
 		assertFiring(t, evalAt(t, st, exprFor(t, "CourierSourceDiscoveryFailing"), 300*time.Second),
@@ -549,9 +549,9 @@ func TestAlertScenarios(t *testing.T) {
 
 	t.Run("A1 never-successful source stays silent during the 300s startup grace then fires", func(t *testing.T) {
 		script := `load 30s
-  courier_source_discovery_attempts_total{source="src",lane="main"} 0x44
-  courier_source_discovery_failures_total{source="src",lane="main"} 0+1x44
-  courier_source_discovery_paused{source="src",lane="main",reason="lane-suspended"} 0x44
+  courier_source_discovery_attempts_total{source="src",lane="main",queue="q"} 0x44
+  courier_source_discovery_failures_total{source="src",lane="main",queue="q"} 0+1x44
+  courier_source_discovery_paused{source="src",lane="main",queue="q",reason="lane-suspended"} 0x44
 ` + baseLane
 		st := loadStorage(t, script)
 		for _, at := range []time.Duration{120 * time.Second, 240 * time.Second, 285 * time.Second} {
@@ -565,7 +565,7 @@ func TestAlertScenarios(t *testing.T) {
 
 	t.Run("A1 never-successful source without any attempt stays silent past the grace", func(t *testing.T) {
 		script := `load 30s
-  courier_source_discovery_paused{source="src",lane="main",reason="lane-suspended"} 0x44
+  courier_source_discovery_paused{source="src",lane="main",queue="q",reason="lane-suspended"} 0x44
 ` + baseLane
 		st := loadStorage(t, script)
 		for _, at := range []time.Duration{300 * time.Second, 600 * time.Second} {

@@ -65,6 +65,8 @@ const (
 	scrapeSource = "dispatch"
 	// scrapeLane is the lane the fixture's cluster state belongs to.
 	scrapeLane = "local"
+	// scrapeQueue is the queue lane identity the fixture's binding carries.
+	scrapeQueue = "test-queue"
 	// scrapeNamespace is the namespace the fixture's objects live in.
 	scrapeNamespace = "courier"
 )
@@ -268,15 +270,15 @@ func buildScrapeFixture() (*scrapeFixture, error) {
 	scoped.Availability(scrapeConnector, connector.AvailabilityAvailable)
 
 	// The core discovery families.
-	discovery.IncAttempts(scrapeSource, scrapeLane)
-	discovery.IncSuccesses(scrapeSource, scrapeLane)
-	discovery.IncFailures(scrapeSource, scrapeLane)
-	discovery.AddOffered(scrapeSource, scrapeLane, 3)
-	discovery.IncSkipped(scrapeSource, scrapeLane, "missing-id")
-	discovery.IncMaterialized(scrapeSource, scrapeLane)
-	discovery.SetLastAttempt(scrapeSource, scrapeLane, time.Now().Unix())
-	discovery.SetLastSuccess(scrapeSource, scrapeLane, time.Now().Unix())
-	discovery.SetPaused(scrapeSource, scrapeLane, "lane-waiting")
+	discovery.IncAttempts(scrapeSource, scrapeLane, scrapeQueue)
+	discovery.IncSuccesses(scrapeSource, scrapeLane, scrapeQueue)
+	discovery.IncFailures(scrapeSource, scrapeLane, scrapeQueue)
+	discovery.AddOffered(scrapeSource, scrapeLane, scrapeQueue, 3)
+	discovery.IncSkipped(scrapeSource, scrapeLane, scrapeQueue, "missing-id")
+	discovery.IncMaterialized(scrapeSource, scrapeLane, scrapeQueue)
+	discovery.SetLastAttempt(scrapeSource, scrapeLane, scrapeQueue, time.Now().Unix())
+	discovery.SetLastSuccess(scrapeSource, scrapeLane, scrapeQueue, time.Now().Unix())
+	discovery.SetPaused(scrapeSource, scrapeLane, scrapeQueue, "lane-waiting")
 
 	// The controller's run recorder.
 	terminal := scrapeTerminalRun()

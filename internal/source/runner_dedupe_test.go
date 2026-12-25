@@ -100,7 +100,7 @@ func dedupeFixture(t *testing.T, phase courierv1alpha1.Phase) (client.Client, *R
 	kubeClient := newTestClient(t, lane, dedupeRetainedRun(phase))
 	adapter := &testAdapter{items: []WorkItem{{ID: "opaque-a", Mode: "resolve-issue", Repo: "acme/widgets", Ref: 1}}}
 	reg := prometheus.NewRegistry()
-	runner := newInstrumentedRunner(t, reg, kubeClient, adapter, RunnerConfig{Source: "test", LaneProfile: "local", Namespace: "courier"})
+	runner := newInstrumentedRunner(t, reg, kubeClient, adapter, RunnerConfig{Source: "test", LaneProfile: "local", QueueLane: testQueue, Namespace: "courier"})
 	return kubeClient, runner, reg
 }
 
@@ -124,12 +124,12 @@ func TestRunnerPollReOfferCountsDuplicate(t *testing.T) {
 			if len(runs.Items) != 1 {
 				t.Fatalf("coder runs = %d, want exactly 1: the retained run must stay the only run", len(runs.Items))
 			}
-			if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_skipped_total", map[string]string{"source": "test", "lane": "local", "reason": "duplicate"}); !ok || v != 3 {
+			if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_skipped_total", map[string]string{"source": "test", "lane": "local", "queue": testQueue, "reason": "duplicate"}); !ok || v != 3 {
 				t.Fatalf("skipped[duplicate] = (%v, %v), want (3, true)", v, ok)
 			}
 			// The retained run is pre-created, not materialized by the
 			// runner, so the materialized counter never fires.
-			if v, ok := counterValueIfPresent(t, reg, "courier_source_items_materialized_total", map[string]string{"source": "test", "lane": "local"}); ok && v != 0 {
+			if v, ok := counterValueIfPresent(t, reg, "courier_source_items_materialized_total", map[string]string{"source": "test", "lane": "local", "queue": testQueue}); ok && v != 0 {
 				t.Fatalf("materialized = %v, want absent or 0: the retained run was pre-created", v)
 			}
 		})
@@ -183,7 +183,7 @@ func TestRunnerPollReOfferLogsOncePerPassAndReappearance(t *testing.T) {
 	if lines := sink.lines(); len(lines) != 1 {
 		t.Fatalf("lines after doubled offer = %d, want 1: %#v", len(lines), lines)
 	}
-	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_skipped_total", map[string]string{"source": "test", "lane": "local", "reason": "duplicate"}); !ok || v != 2 {
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_skipped_total", map[string]string{"source": "test", "lane": "local", "queue": testQueue, "reason": "duplicate"}); !ok || v != 2 {
 		t.Fatalf("skipped[duplicate] = (%v, %v), want (2, true): every absorbed offer is counted", v, ok)
 	}
 	// The source stops offering the identity: the pass replaces the posture
@@ -425,13 +425,13 @@ func TestRunnerPollReOfferNamesNewestOwnerWhenIdentitiesCollide(t *testing.T) {
 		items: []WorkItem{{ID: "attempt-2", Mode: "resolve-issue", Repo: "acme/widgets", Ref: 1}},
 	}, identity: "shared"}
 	reg := prometheus.NewRegistry()
-	runner := newInstrumentedRunner(t, reg, kubeClient, adapter, RunnerConfig{Source: "test", LaneProfile: "local", Namespace: "courier"})
+	runner := newInstrumentedRunner(t, reg, kubeClient, adapter, RunnerConfig{Source: "test", LaneProfile: "local", QueueLane: testQueue, Namespace: "courier"})
 	sink := &recordingSink{verbosity: 0}
 	ctx := crlog.IntoContext(context.Background(), logr.New(sink))
 	if err := runner.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_skipped_total", map[string]string{"source": "test", "lane": "local", "reason": "duplicate"}); !ok || v != 1 {
+	if v, ok := counterValueIfPresent(t, reg, "courier_source_discovery_skipped_total", map[string]string{"source": "test", "lane": "local", "queue": testQueue, "reason": "duplicate"}); !ok || v != 1 {
 		t.Fatalf("skipped[duplicate] = (%v, %v), want (1, true)", v, ok)
 	}
 	lines := sink.lines()

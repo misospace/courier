@@ -26,7 +26,7 @@ var DiscoveryPauseReasons = []string{"lane-waiting", "lane-suspended", "lane-at-
 var pausedDesc = prometheus.NewDesc(
 	"courier_source_discovery_paused",
 	"1 while the binding is currently paused before calling the source, 0 otherwise; exactly one reason is 1 per paused binding.",
-	[]string{"source", "lane", "reason"},
+	[]string{"source", "lane", "queue", "reason"},
 	nil,
 )
 
@@ -36,7 +36,7 @@ var pausedDesc = prometheus.NewDesc(
 var lastTransitionDesc = prometheus.NewDesc(
 	"courier_source_last_transition_timestamp_seconds",
 	"Unix time of the binding's last availability-state transition: pause reason change, pause-to-resume, or first observation.",
-	[]string{"source", "lane"},
+	[]string{"source", "lane", "queue"},
 	nil,
 )
 
@@ -69,39 +69,39 @@ func NewDiscoveryMetrics(reg prometheus.Registerer) *DiscoveryMetrics {
 		attempts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "courier_source_discovery_attempts_total",
 			Help: "Polls that actually called the source; polls skipped for lane-waiting, suspension, cooldown, or capacity are not attempts.",
-		}, []string{"source", "lane"}),
+		}, []string{"source", "lane", "queue"}),
 		successes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "courier_source_discovery_successes_total",
 			Help: "Source calls that returned without error, including zero items, so an idle queue is observable as healthy.",
-		}, []string{"source", "lane"}),
+		}, []string{"source", "lane", "queue"}),
 		failures: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "courier_source_discovery_failures_total",
 			Help: "Source calls that returned an error.",
-		}, []string{"source", "lane"}),
+		}, []string{"source", "lane", "queue"}),
 		offered: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "courier_source_items_offered_total",
 			Help: "Items returned by discovery before core validation and dedupe.",
-		}, []string{"source", "lane"}),
+		}, []string{"source", "lane", "queue"}),
 		skipped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "courier_source_discovery_skipped_total",
 			Help: "Items dropped by runner validation or by same-identity dedupe, by reason.",
-		}, []string{"source", "lane", "reason"}),
+		}, []string{"source", "lane", "queue", "reason"}),
 		materialized: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "courier_source_items_materialized_total",
 			Help: "Items that became CoderRuns; dedupe and exclusions may make this smaller than items offered.",
-		}, []string{"source", "lane"}),
+		}, []string{"source", "lane", "queue"}),
 		lastAttempt: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "courier_source_last_attempt_timestamp_seconds",
 			Help: "Unix time of the last poll that called the source.",
-		}, []string{"source", "lane"}),
+		}, []string{"source", "lane", "queue"}),
 		lastSuccess: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "courier_source_last_success_timestamp_seconds",
 			Help: "Unix time of the last successful discovery; absent until the first success — absence is starting, never idle.",
-		}, []string{"source", "lane"}),
+		}, []string{"source", "lane", "queue"}),
 		pausedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "courier_source_discovery_paused_total",
 			Help: "Polls skipped before the source was called, by reason.",
-		}, []string{"source", "lane", "reason"}),
+		}, []string{"source", "lane", "queue", "reason"}),
 		paused: newPausedCollector(),
 	}
 	m.paused.now = func() time.Time {
@@ -118,68 +118,68 @@ func NewDiscoveryMetrics(reg prometheus.Registerer) *DiscoveryMetrics {
 }
 
 // IncAttempts records a poll that called the source.
-func (m *DiscoveryMetrics) IncAttempts(source, lane string) {
+func (m *DiscoveryMetrics) IncAttempts(source, lane, queue string) {
 	if m == nil {
 		return
 	}
-	m.attempts.WithLabelValues(source, lane).Inc()
+	m.attempts.WithLabelValues(source, lane, queue).Inc()
 }
 
 // IncSuccesses records a source call that returned without error.
-func (m *DiscoveryMetrics) IncSuccesses(source, lane string) {
+func (m *DiscoveryMetrics) IncSuccesses(source, lane, queue string) {
 	if m == nil {
 		return
 	}
-	m.successes.WithLabelValues(source, lane).Inc()
+	m.successes.WithLabelValues(source, lane, queue).Inc()
 }
 
 // IncFailures records a source call that returned an error.
-func (m *DiscoveryMetrics) IncFailures(source, lane string) {
+func (m *DiscoveryMetrics) IncFailures(source, lane, queue string) {
 	if m == nil {
 		return
 	}
-	m.failures.WithLabelValues(source, lane).Inc()
+	m.failures.WithLabelValues(source, lane, queue).Inc()
 }
 
 // AddOffered records items returned by discovery before validation.
-func (m *DiscoveryMetrics) AddOffered(source, lane string, items int) {
+func (m *DiscoveryMetrics) AddOffered(source, lane, queue string, items int) {
 	if m == nil {
 		return
 	}
-	m.offered.WithLabelValues(source, lane).Add(float64(items))
+	m.offered.WithLabelValues(source, lane, queue).Add(float64(items))
 }
 
 // IncSkipped records one offered item dropped by validation.
-func (m *DiscoveryMetrics) IncSkipped(source, lane, reason string) {
+func (m *DiscoveryMetrics) IncSkipped(source, lane, queue, reason string) {
 	if m == nil {
 		return
 	}
-	m.skipped.WithLabelValues(source, lane, reason).Inc()
+	m.skipped.WithLabelValues(source, lane, queue, reason).Inc()
 }
 
 // IncMaterialized records one item that became a CoderRun.
-func (m *DiscoveryMetrics) IncMaterialized(source, lane string) {
+func (m *DiscoveryMetrics) IncMaterialized(source, lane, queue string) {
 	if m == nil {
 		return
 	}
-	m.materialized.WithLabelValues(source, lane).Inc()
+	m.materialized.WithLabelValues(source, lane, queue).Inc()
 }
 
 // SetLastAttempt records the unix time of the last poll that called the source.
-func (m *DiscoveryMetrics) SetLastAttempt(source, lane string, unixSeconds int64) {
+func (m *DiscoveryMetrics) SetLastAttempt(source, lane, queue string, unixSeconds int64) {
 	if m == nil {
 		return
 	}
-	m.lastAttempt.WithLabelValues(source, lane).Set(float64(unixSeconds))
+	m.lastAttempt.WithLabelValues(source, lane, queue).Set(float64(unixSeconds))
 }
 
 // SetLastSuccess records the unix time of the last successful discovery. The
 // series is created by this call, so it stays absent until the first success.
-func (m *DiscoveryMetrics) SetLastSuccess(source, lane string, unixSeconds int64) {
+func (m *DiscoveryMetrics) SetLastSuccess(source, lane, queue string, unixSeconds int64) {
 	if m == nil {
 		return
 	}
-	m.lastSuccess.WithLabelValues(source, lane).Set(float64(unixSeconds))
+	m.lastSuccess.WithLabelValues(source, lane, queue).Set(float64(unixSeconds))
 }
 
 // SetPaused marks the binding paused for exactly one reason: that reason's
@@ -192,46 +192,48 @@ func (m *DiscoveryMetrics) SetLastSuccess(source, lane string, unixSeconds int64
 // the new one, never both at 1. The binding's transition timestamp advances
 // only on a reason change or first observation, never on a repeat of the same
 // reason.
-func (m *DiscoveryMetrics) SetPaused(source, lane, reason string) {
+func (m *DiscoveryMetrics) SetPaused(source, lane, queue, reason string) {
 	if m == nil {
 		return
 	}
-	m.pausedTotal.WithLabelValues(source, lane, reason).Inc()
-	m.paused.set(source, lane, reason)
+	m.pausedTotal.WithLabelValues(source, lane, queue, reason).Inc()
+	m.paused.set(source, lane, queue, reason)
 }
 
 // ClearPaused marks the binding not paused: every reason's gauge series is 0.
 // It is a transition to the unpaused state, so the transition timestamp
 // advances unless the binding was already unpaused.
-func (m *DiscoveryMetrics) ClearPaused(source, lane string) {
+func (m *DiscoveryMetrics) ClearPaused(source, lane, queue string) {
 	if m == nil {
 		return
 	}
-	m.paused.set(source, lane, "")
+	m.paused.set(source, lane, queue, "")
 }
 
 // RetireBinding drops a binding's current-state series — its paused gauge,
 // transition timestamp, and last attempt/success timestamps — when the binding
 // disappears. Counters are retained as history. It is nil-safe.
-func (m *DiscoveryMetrics) RetireBinding(source, lane string) {
+func (m *DiscoveryMetrics) RetireBinding(source, lane, queue string) {
 	if m == nil {
 		return
 	}
-	m.paused.retire(source, lane)
-	m.lastAttempt.DeleteLabelValues(source, lane)
-	m.lastSuccess.DeleteLabelValues(source, lane)
+	m.paused.retire(source, lane, queue)
+	m.lastAttempt.DeleteLabelValues(source, lane, queue)
+	m.lastSuccess.DeleteLabelValues(source, lane, queue)
 }
 
-// bindingKey identifies one binding — the (source, lane) pair a pause state
-// belongs to.
+// bindingKey identifies one binding — the (source, queue, lane) triple a pause
+// state belongs to.
 type bindingKey struct {
 	source string
+	queue  string
 	lane   string
 }
 
 // pausedBinding is one snapshot entry of the collector's pause states.
 type pausedBinding struct {
 	source string
+	queue  string
 	lane   string
 	// reason is the binding's active pause reason; "" means not paused.
 	reason string
@@ -277,9 +279,9 @@ func (c *pausedCollector) Collect(ch chan<- prometheus.Metric) {
 			if binding.reason == reason {
 				value = 1
 			}
-			ch <- prometheus.MustNewConstMetric(pausedDesc, prometheus.GaugeValue, value, binding.source, binding.lane, reason)
+			ch <- prometheus.MustNewConstMetric(pausedDesc, prometheus.GaugeValue, value, binding.source, binding.lane, binding.queue, reason)
 		}
-		ch <- prometheus.MustNewConstMetric(lastTransitionDesc, prometheus.GaugeValue, float64(binding.since), binding.source, binding.lane)
+		ch <- prometheus.MustNewConstMetric(lastTransitionDesc, prometheus.GaugeValue, float64(binding.since), binding.source, binding.lane, binding.queue)
 	}
 }
 
@@ -288,22 +290,22 @@ func (c *pausedCollector) Collect(ch chan<- prometheus.Metric) {
 // the binding's old and new reason are both live. A repeat of the binding's
 // current reason keeps the existing transition time, so only a real reason
 // change or first observation advances it.
-func (c *pausedCollector) set(source, lane, reason string) {
+func (c *pausedCollector) set(source, lane, queue, reason string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	key := bindingKey{source: source, lane: lane}
+	key := bindingKey{source: source, lane: lane, queue: queue}
 	if prev, ok := c.states[key]; ok && prev.reason == reason {
 		return
 	}
-	c.states[key] = pausedBinding{source: source, lane: lane, reason: reason, since: c.now().Unix()}
+	c.states[key] = pausedBinding{source: source, lane: lane, queue: queue, reason: reason, since: c.now().Unix()}
 }
 
 // retire drops the binding's entry, removing its paused and transition series
 // from future Collect calls.
-func (c *pausedCollector) retire(source, lane string) {
+func (c *pausedCollector) retire(source, lane, queue string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.states, bindingKey{source: source, lane: lane})
+	delete(c.states, bindingKey{source: source, lane: lane, queue: queue})
 }
 
 // snapshot copies the pause states under the lock, so the emission phase runs
@@ -319,7 +321,10 @@ func (c *pausedCollector) snapshot() []pausedBinding {
 		if states[i].source != states[j].source {
 			return states[i].source < states[j].source
 		}
-		return states[i].lane < states[j].lane
+		if states[i].lane != states[j].lane {
+			return states[i].lane < states[j].lane
+		}
+		return states[i].queue < states[j].queue
 	})
 	return states
 }

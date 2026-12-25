@@ -1091,6 +1091,7 @@ func main() {
 			runner := source.NewRunner(mgr.GetClient(), adapter, source.RunnerConfig{
 				Source:       "dispatch",
 				SourceAgent:  binding.sourceAgent,
+				QueueLane:    binding.queueLane,
 				LaneProfile:  binding.laneProfile,
 				Namespace:    namespace,
 				PollInterval: dispatchPollInterval,

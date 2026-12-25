@@ -63,10 +63,13 @@ const (
 )
 
 // RunnerConfig controls one source discovery loop. LaneProfile, when set, is
-// the Courier LaneProfile assigned to every discovered item.
+// the Courier LaneProfile assigned to every discovered item. QueueLane carries
+// the source's queue identity (e.g. Dispatch's queue lane) so bindings sharing
+// one LaneProfile keep separate metric series.
 type RunnerConfig struct {
 	Source       string
 	SourceAgent  string
+	QueueLane    string
 	LaneProfile  string
 	Namespace    string
 	PollInterval time.Duration
@@ -182,7 +185,7 @@ func (r *Runner) Start(ctx context.Context) error {
 	if err := r.validate(); err != nil {
 		return err
 	}
-	defer r.Metrics.RetireBinding(r.Config.Source, r.Config.LaneProfile)
+	defer r.Metrics.RetireBinding(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane)
 
 	interval := r.Config.PollInterval
 	if interval <= 0 {
@@ -221,7 +224,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 				log.FromContext(ctx).Info("waiting for LaneProfile before source discovery", "laneProfile", r.Config.LaneProfile, "namespace", r.Config.Namespace)
 				r.laneWaiting = true
 			}
-			r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, "lane-waiting")
+			r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, "lane-waiting")
 			return nil
 		}
 		return fmt.Errorf("get LaneProfile %s/%s: %w", r.Config.Namespace, r.Config.LaneProfile, err)
@@ -236,7 +239,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 			log.FromContext(ctx).Info("lane suspended, pausing source discovery", "laneProfile", r.Config.LaneProfile, "annotation", courierv1alpha1.SuspendAnnotation)
 			r.laneSuspended = true
 		}
-		r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, "lane-suspended")
+		r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, "lane-suspended")
 		return nil
 	}
 	if r.laneSuspended {
@@ -261,7 +264,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 				"nextEligibleAt", cooldown.NextEligibleAt.Time)
 			r.laneCooling = true
 		}
-		r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, "capacity-cooldown")
+		r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, "capacity-cooldown")
 		return nil
 	}
 	if r.laneCooling {
@@ -281,7 +284,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 					"state", posture.State, "reason", posture.Reason)
 				r.laneExtBlocked = true
 			}
-			r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, "external-capacity")
+			r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, "external-capacity")
 			return nil
 		}
 		if r.laneExtBlocked {
@@ -304,7 +307,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 			log.FromContext(ctx).Info("lane at capacity, pausing source discovery", "laneProfile", r.Config.LaneProfile, "capacity", capacity, "reserved", reserved)
 			r.laneAtCapacity = true
 		}
-		r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, "lane-at-capacity")
+		r.Metrics.SetPaused(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, "lane-at-capacity")
 		return nil
 	}
 	if r.laneAtCapacity {
@@ -312,7 +315,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 		r.laneAtCapacity = false
 	}
 	// All four pause gates passed: the binding is not paused for any reason.
-	r.Metrics.ClearPaused(r.Config.Source, r.Config.LaneProfile)
+	r.Metrics.ClearPaused(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane)
 
 	type rankedExclusion struct {
 		item      WorkItem
@@ -369,8 +372,8 @@ func (r *Runner) Poll(ctx context.Context) error {
 	}
 	var items []WorkItem
 	var err error
-	r.Metrics.IncAttempts(r.Config.Source, r.Config.LaneProfile)
-	r.Metrics.SetLastAttempt(r.Config.Source, r.Config.LaneProfile, r.clock().Unix())
+	r.Metrics.IncAttempts(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane)
+	r.Metrics.SetLastAttempt(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, r.clock().Unix())
 	// The gate above guarantees at least one free slot, so remaining >= 1
 	// here. A capacity-bounded adapter gets that budget at discovery time and
 	// offers no more than it, so due work the lane cannot admit this poll
@@ -386,15 +389,15 @@ func (r *Runner) Poll(ctx context.Context) error {
 		items, err = r.Adapter.Discover(ctx)
 	}
 	if err != nil {
-		r.Metrics.IncFailures(r.Config.Source, r.Config.LaneProfile)
+		r.Metrics.IncFailures(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane)
 		return err
 	}
 	// The source call itself returned: count the success before any abort
 	// checks, so attempts = successes + failures holds even when item
 	// processing is cut short by a cancelled context.
-	r.Metrics.IncSuccesses(r.Config.Source, r.Config.LaneProfile)
-	r.Metrics.SetLastSuccess(r.Config.Source, r.Config.LaneProfile, r.clock().Unix())
-	r.Metrics.AddOffered(r.Config.Source, r.Config.LaneProfile, len(items))
+	r.Metrics.IncSuccesses(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane)
+	r.Metrics.SetLastSuccess(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, r.clock().Unix())
+	r.Metrics.AddOffered(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, len(items))
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -402,17 +405,17 @@ func (r *Runner) Poll(ctx context.Context) error {
 	for _, item := range items {
 		if strings.TrimSpace(item.ID) == "" {
 			log.FromContext(ctx).Info("skipping malformed source work item", "reason", "missing ID")
-			r.Metrics.IncSkipped(r.Config.Source, r.Config.LaneProfile, "missing-id")
+			r.Metrics.IncSkipped(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, "missing-id")
 			continue
 		}
 		if item.Mode != string(courierv1alpha1.ModeResolveIssue) && item.Mode != string(courierv1alpha1.ModeFixPR) && item.Mode != string(courierv1alpha1.ModeRebase) {
 			log.FromContext(ctx).Info("skipping malformed source work item", "workItemID", item.ID, "reason", "unsupported mode", "mode", item.Mode)
-			r.Metrics.IncSkipped(r.Config.Source, r.Config.LaneProfile, "unsupported-mode")
+			r.Metrics.IncSkipped(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, "unsupported-mode")
 			continue
 		}
 		if strings.TrimSpace(item.Repo) == "" || item.Ref < 1 {
 			log.FromContext(ctx).Info("skipping malformed source work item", "workItemID", item.ID, "reason", "invalid repository or reference")
-			r.Metrics.IncSkipped(r.Config.Source, r.Config.LaneProfile, "invalid-ref")
+			r.Metrics.IncSkipped(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, "invalid-ref")
 			continue
 		}
 		validItems = append(validItems, item)
@@ -479,7 +482,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 			// retained owner's posture with the operator action that ends
 			// the repeats, so a source re-offering work a prior run already
 			// concluded is visible at default verbosity (#665).
-			r.Metrics.IncSkipped(r.Config.Source, r.Config.LaneProfile, "duplicate")
+			r.Metrics.IncSkipped(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane, "duplicate")
 			ownerRun := existing[key]
 			if !hasExistingRun {
 				ownerRun = legacyIdentities[itemIdentity]
@@ -523,7 +526,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 		if err := r.Create(ctx, run); err != nil && !apierrors.IsAlreadyExists(err) {
 			return fmt.Errorf("create CoderRun for %q: %w", item.ID, err)
 		} else if err == nil {
-			r.Metrics.IncMaterialized(r.Config.Source, r.Config.LaneProfile)
+			r.Metrics.IncMaterialized(r.Config.Source, r.Config.LaneProfile, r.Config.QueueLane)
 		}
 		// The run now durably owns the attempt: acknowledge the stamped
 		// hand-out so the source can tell a live attempt from a lost one
