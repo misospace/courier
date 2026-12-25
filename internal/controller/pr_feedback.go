@@ -34,7 +34,8 @@ const (
 	// decision is an approval attributable to a human reviewer — a non-bot
 	// account the forge attributes to a repository relationship — or listed
 	// by the deployment's opt-in trusted reviewer policy for the repository
-	// or under its global posture for every repository (#1117/#1180), and
+	// or under its global posture for every repository under one exact owner
+	// scope (#1117/#1180), and
 	// independent of the pull request's author — and submitted against the
 	// observed head, no reviewer's current decision requests changes, and no
 	// review or comment is more recent than that approval.
@@ -101,7 +102,7 @@ func (f PRFeedbackResolverFunc) PRFeedback(ctx context.Context, repo string, num
 // PRFeedbackTrust carries the opt-in trusted reviewer posture for one
 // classification (#1117). Policy is the deployment's trust policy —
 // repository-scoped listings, plus the global posture (#1180) that trusts a
-// login across every repository; Author is the forge-reported login of the
+// login across every repository under one exact owner scope; Author is the forge-reported login of the
 // pull request's author, so a trusted approval can be checked for
 // independence. The zero value keeps the human-only default: no approval
 // settles on trust alone, and a policy never widens trust beyond what it
@@ -157,7 +158,8 @@ type reviewerDecision struct {
 //   - a bot can hold a changes-requested decision that blocks a settlement,
 //     but it can grant one only under the deployment's opt-in trust policy:
 //     an approval from a reviewer the policy lists for this repository
-//     (#1117), or under its global posture for every repository (#1180),
+//     (#1117), or under its global posture for every repository under one
+//     exact owner scope (#1180),
 //     stands in for human review authority when it is submitted against the
 //     observed head by an account independent of the pull request's author —
 //     an approval by the author itself is self-approval, and an author the

@@ -166,95 +166,141 @@ func TestTrustedReviewerPolicySpecsNeverRendersCredentials(t *testing.T) {
 	}
 }
 
-// TestTrustedReviewerPolicyGlobalTrust pins the #1180 global posture: a login
-// added with WithGlobalTrust is trusted for every repository, the policy
-// reports every repository configured, and the repository-scoped listings and
-// the human-only default are untouched.
+// TestTrustedReviewerPolicyGlobalTrust pins the #1180 owner-scoped global
+// posture: a login added with WithGlobalTrust is trusted for every repository
+// under exactly the scoped owner — including repositories the policy never
+// names — while lookalike owners, unrelated organizations, and unlisted logins
+// keep the human-only default, and the repository-scoped listings and the
+// receiver are untouched.
 func TestTrustedReviewerPolicyGlobalTrust(t *testing.T) {
 	base, err := NewTrustedReviewerPolicy([]string{"acme/widgets=repo-bot"})
 	if err != nil {
 		t.Fatalf("NewTrustedReviewerPolicy: %v", err)
 	}
-	global, err := base.WithGlobalTrust("global-bot")
+	global, err := base.WithGlobalTrust("acme", "global-bot")
 	if err != nil {
 		t.Fatalf("WithGlobalTrust: %v", err)
 	}
-	for _, repo := range []string{"acme/widgets", "zeke/tools", "any/repo", "ACME/Widgets"} {
+	for _, repo := range []string{"acme/widgets", "acme/new-repo", "ACME/Widgets", "acme/any-repo"} {
 		if !global.Trusts(repo, "global-bot") {
-			t.Fatalf("Trusts(%q, global-bot) = false, want the global posture to reach every repository", repo)
+			t.Fatalf("Trusts(%q, global-bot) = false, want the owner-scoped posture to reach every repository under acme", repo)
 		}
 	}
-	if !global.Trusts("any/repo", "GLOBAL-BOT") {
+	if !global.Trusts("acme/widgets", "GLOBAL-BOT") {
 		t.Fatal("Trusts() does not match a global login case-insensitively")
+	}
+	if !global.Trusts("ACME/NEW-REPO", "Global-Bot") {
+		t.Fatal("Trusts() does not match the owner and login case-insensitively")
+	}
+	upper, err := base.WithGlobalTrust("ACME", "global-bot")
+	if err != nil {
+		t.Fatalf("WithGlobalTrust with a mixed-case owner: %v", err)
+	}
+	if !upper.Trusts("acme/widgets", "global-bot") {
+		t.Fatal("an owner scope configured in any case does not match the repository's owner")
+	}
+	for _, repo := range []string{"acme-corp/widgets", "acme-enterprises/tools", "zeke/tools", "other/repo"} {
+		if global.Trusts(repo, "global-bot") {
+			t.Fatalf("Trusts(%q, global-bot) = true, want no global trust outside the exact acme owner scope", repo)
+		}
 	}
 	if !global.Trusts("acme/widgets", "repo-bot") {
 		t.Fatal("adding global trust dropped the repository-scoped listing")
 	}
-	if global.Trusts("any/repo", "other-bot") {
+	if global.Trusts("zeke/tools", "repo-bot") {
+		t.Fatal("a repository-scoped login leaked into a repository the listing does not name")
+	}
+	if global.Trusts("acme/widgets", "other-bot") {
 		t.Fatal("Trusts() trusts a login the policy does not list")
 	}
-	if !global.Configured("zeke/tools") || !global.Configured("acme/widgets") {
-		t.Fatal("Configured() does not report every repository under a global posture")
+	if !global.Configured("acme/widgets") || !global.Configured("ACME/new-repo") {
+		t.Fatal("Configured() does not report every repository under the owner scope")
+	}
+	for _, repo := range []string{"acme-corp/widgets", "zeke/tools"} {
+		if global.Configured(repo) {
+			t.Fatalf("Configured(%q) = true, want the owner scope to exclude lookalike and unrelated owners", repo)
+		}
 	}
 	for _, spec := range global.Specs() {
 		if strings.Contains(spec, "global-bot") {
 			t.Fatalf("Specs() rendered the global login as a repository specification: %q", spec)
 		}
 	}
-	if base.Trusts("zeke/tools", "global-bot") {
+	if base.Trusts("acme/new-repo", "global-bot") {
 		t.Fatal("WithGlobalTrust mutated the receiver's trust")
 	}
-	if base.Configured("zeke/tools") {
-		t.Fatal("WithGlobalTrust made the receiver configured everywhere")
+	if base.Configured("acme/new-repo") {
+		t.Fatal("WithGlobalTrust made the receiver configured")
 	}
-	chained, err := global.WithGlobalTrust("second-bot")
+	replaced, err := global.WithGlobalTrust("zeke", "second-bot")
 	if err != nil {
-		t.Fatalf("WithGlobalTrust chained: %v", err)
+		t.Fatalf("WithGlobalTrust replacing an existing scope: %v", err)
 	}
-	if !chained.Trusts("any/repo", "global-bot") || !chained.Trusts("any/repo", "second-bot") {
-		t.Fatal("chaining WithGlobalTrust dropped the receiver's global trust")
+	if replaced.Trusts("acme/widgets", "global-bot") {
+		t.Fatal("a second WithGlobalTrust did not replace the first owner scope")
+	}
+	if !replaced.Trusts("zeke/tools", "second-bot") {
+		t.Fatal("the replacing global trust does not reach the new owner scope")
+	}
+	if !replaced.Trusts("acme/widgets", "repo-bot") {
+		t.Fatal("replacing the global trust dropped the repository-scoped listing")
 	}
 }
 
 // TestTrustedReviewerPolicyGlobalTrustNilReceiver pins that a deployment with
-// no --trusted-reviewer specifications can still carry the #1180 global
-// posture: WithGlobalTrust on a nil receiver yields a base policy trusting the
-// global logins everywhere, with no repository-scoped listing.
+// no --trusted-reviewer specifications can still carry the #1180 owner-scoped
+// global posture: WithGlobalTrust on a nil receiver yields a base policy
+// trusting the global login under its owner scope, with no repository-scoped
+// listing.
 func TestTrustedReviewerPolicyGlobalTrustNilReceiver(t *testing.T) {
 	var nilPolicy *TrustedReviewerPolicy
-	global, err := nilPolicy.WithGlobalTrust("global-bot")
+	global, err := nilPolicy.WithGlobalTrust("acme", "global-bot")
 	if err != nil {
 		t.Fatalf("WithGlobalTrust on a nil receiver: %v", err)
 	}
 	if global == nil {
 		t.Fatal("WithGlobalTrust on a nil receiver returned nil")
 	}
-	if !global.Trusts("any/repo", "global-bot") {
-		t.Fatal("a nil-receiver policy with global trust trusts nobody")
+	if !global.Trusts("acme/any-repo", "global-bot") {
+		t.Fatal("a nil-receiver policy with global trust trusts nobody under its owner scope")
 	}
-	if !global.Configured("any/repo") {
-		t.Fatal("a nil-receiver policy with global trust configures no repository")
+	if global.Trusts("other/any-repo", "global-bot") {
+		t.Fatal("a nil-receiver global posture reached an unrelated owner")
+	}
+	if !global.Configured("acme/any-repo") {
+		t.Fatal("a nil-receiver policy with global trust configures no repository under its owner scope")
+	}
+	if global.Configured("other/any-repo") {
+		t.Fatal("a nil-receiver global posture configured an unrelated owner")
 	}
 	if specs := global.Specs(); len(specs) != 0 {
 		t.Fatalf("a nil-receiver policy with global trust rendered repository specifications: %v", specs)
 	}
 }
 
-// TestTrustedReviewerPolicyGlobalTrustRejectsMalformedLogins pins that the
-// global posture fails closed at startup on a malformed login, with the same
-// rules as a --trusted-reviewer specification login.
-func TestTrustedReviewerPolicyGlobalTrustRejectsMalformedLogins(t *testing.T) {
+// TestTrustedReviewerPolicyGlobalTrustRejectsMalformed pins that the global
+// posture fails closed at startup on a malformed owner or login: the owner is
+// one exact identity, and the login follows the --trusted-reviewer rules.
+func TestTrustedReviewerPolicyGlobalTrustRejectsMalformed(t *testing.T) {
 	base, err := NewTrustedReviewerPolicy([]string{"acme/widgets=repo-bot"})
 	if err != nil {
 		t.Fatalf("NewTrustedReviewerPolicy: %v", err)
 	}
+	for _, owner := range []string{"", "   ", "ac me", "ac/me", "ac=me", "ac\tme"} {
+		if _, err := base.WithGlobalTrust(owner, "global-bot"); err == nil {
+			t.Fatalf("WithGlobalTrust(%q, global-bot) accepted a malformed owner", owner)
+		}
+	}
 	for _, login := range []string{"", "   ", "bot a", "bot/other", "bot=name", "bot\tx"} {
-		if _, err := base.WithGlobalTrust(login); err == nil {
-			t.Fatalf("WithGlobalTrust(%q) accepted a malformed login", login)
+		if _, err := base.WithGlobalTrust("acme", login); err == nil {
+			t.Fatalf("WithGlobalTrust(acme, %q) accepted a malformed login", login)
 		}
 	}
 	var nilPolicy *TrustedReviewerPolicy
-	if _, err := nilPolicy.WithGlobalTrust("bad login"); err == nil {
+	if _, err := nilPolicy.WithGlobalTrust("ac me", "global-bot"); err == nil {
+		t.Fatal("WithGlobalTrust on a nil receiver accepted a malformed owner")
+	}
+	if _, err := nilPolicy.WithGlobalTrust("acme", "bad login"); err == nil {
 		t.Fatal("WithGlobalTrust on a nil receiver accepted a malformed login")
 	}
 }

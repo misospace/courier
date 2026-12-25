@@ -842,13 +842,28 @@ controllers:
         #                               When true and --pr-reviewer-identity
         #                               is set, that reviewer identity is
         #                               trusted for no-change review
-        #                               settlement across every repository,
+        #                               settlement across every repository
+        #                               owned by --trust-pr-reviewer-owner,
         #                               not only the repositories
-        #                               --trusted-reviewer names (#1180). The
-        #                               default false keeps the
-        #                               repository-scoped behavior unchanged;
-        #                               an empty --pr-reviewer-identity makes
-        #                               this flag a no-op.
+        #                               --trusted-reviewer names (#1180).
+        #                               Enabling it requires both
+        #                               --pr-reviewer-identity and
+        #                               --trust-pr-reviewer-owner; startup
+        #                               fails closed when either is missing
+        #                               or malformed. The default false keeps
+        #                               the repository-scoped behavior
+        #                               unchanged.
+        #   --trust-pr-reviewer-owner
+        #                               Required with
+        #                               --trust-pr-reviewer-approvals=true:
+        #                               the exact repository owner
+        #                               (organization or user) whose
+        #                               repositories the trusted reviewer
+        #                               identity may settle no-change reviews
+        #                               for (#1180). One exact identity —
+        #                               never a pattern or suffix — so
+        #                               approvals in a lookalike or unrelated
+        #                               owner never settle.
         args:
           - --leader-elect
           - --git-remote-template=https://github.com/%s.git
@@ -860,6 +875,7 @@ controllers:
           # - --git-author-email=123456+bot@users.noreply.github.com
           # - --trusted-reviewer=acme/widgets=review-bot[bot]
           # - --trust-pr-reviewer-approvals
+          # - --trust-pr-reviewer-owner=acme
         probes:
           liveness:
             enabled: true

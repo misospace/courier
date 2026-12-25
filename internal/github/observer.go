@@ -29,7 +29,8 @@ type Observer struct {
 	// reviewer policy for no-change review settlement (#1117): forge logins
 	// whose current-head approvals may settle a declared no-change attempt,
 	// either for exactly the repositories a listing names or, under the
-	// global posture (#1180), for every repository. Nil keeps the human-only
+	// global posture (#1180), for every repository under one exact owner
+	// scope. Nil keeps the human-only
 	// default. The policy is consulted only while classifying a review
 	// reading, from the forge-reported review and pull request identities —
 	// never from review or comment text.

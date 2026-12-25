@@ -601,12 +601,13 @@ func TestClassifyPRFeedbackTrustedReviewers(t *testing.T) {
 	}
 }
 
-// The #1180 global posture: a reviewer the deployment trusts across every
-// repository settles a no-change reading for a repository the policy never
-// names, under the same head-correlation and newer-feedback fences and the
-// same independence guard the repository-scoped policy carries — an approval
-// by the author itself is self-approval, and an unreported author cannot be
-// ruled out, so both still fail closed.
+// The #1180 owner-scoped global posture: a reviewer the deployment trusts for
+// every repository under one exact owner settles a no-change reading for a
+// repository the policy never names under that owner, under the same
+// head-correlation and newer-feedback fences and the same independence guard
+// the repository-scoped policy carries — an approval by the author itself is
+// self-approval, and an unreported author cannot be ruled out, so both still
+// fail closed. A repository outside the owner scope keeps the default.
 func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 	const (
 		bot       = "review-bot[bot]"
@@ -614,13 +615,14 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		approveAt = "2026-02-03T04:05:06Z"
 	)
 	var nilPolicy *TrustedReviewerPolicy
-	policy, err := nilPolicy.WithGlobalTrust(bot)
+	policy, err := nilPolicy.WithGlobalTrust("zeke", bot)
 	if err != nil {
 		t.Fatalf("WithGlobalTrust: %v", err)
 	}
 	approval := forge.Review{Author: bot, State: "APPROVED", SubmittedAt: approveAt, Commit: testHead, AuthorAssociation: "NONE"}
 	tests := []struct {
 		name           string
+		repo           string
 		trustAuthor    string
 		reviews        []forge.Review
 		issueComments  []forge.Comment
@@ -628,7 +630,7 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 		wantEvidenceIn string
 	}{
 		{
-			name:           "a globally trusted bot settles for a repository the policy never names",
+			name:           "a globally trusted bot settles for a repository under the scoped owner the policy never names",
 			trustAuthor:    runAuthor,
 			reviews:        []forge.Review{approval},
 			want:           PRFeedbackResolved,
@@ -680,11 +682,23 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 			want:           PRFeedbackUnknown,
 			wantEvidenceIn: "approval from a reviewer not trusted for this repository",
 		},
+		{
+			name:           "an approval in a repository outside the owner scope still fails closed",
+			repo:           "acme/tools",
+			trustAuthor:    runAuthor,
+			reviews:        []forge.Review{approval},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval not attributable to a human reviewer",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			repo := tc.repo
+			if repo == "" {
+				repo = "zeke/tools"
+			}
 			trust := PRFeedbackTrust{Policy: policy, Author: tc.trustAuthor}
-			verdict, evidence := ClassifyPRFeedback("zeke/tools", tc.reviews, tc.issueComments, nil, testHead, trust)
+			verdict, evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, nil, testHead, trust)
 			if verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", verdict, tc.want, evidence)
 			}
