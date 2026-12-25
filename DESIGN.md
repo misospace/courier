@@ -330,40 +330,46 @@ The round posts one summary, and the declared summary wins: nothing posts a
 generic summary ahead of it, so no earlier comment occupies the round's
 marker and suppresses the declared one under the marker reconciliation.
 
-The native fix-pr round publishes once, after its summary. Its delegated
-briefs integrate into the local integration tree and stay there until that
-publication. A declared ending other than changes preserves the round's
-work: it publishes the tree before it closes — no summary posts, because a
-non-changes declaration carries none — the declared outcome is never
-overridden, and the durable checkpoint records the published head, so the
-work survives its ending and recovery never redoes it. A control pod that
-dies before any publication still loses the round's integrated work — the
-price of a summary that is the round's own and that lands before the round's
+The native fix-pr round publishes once, after its summary: a fix-pr round
+publishes only behind its declared round summary, and its delegated briefs
+integrate into the local integration tree and stay there until that
+publication. A declared ending other than changes never publishes the
+round's work — the run loop refuses such a declaration over a round that
+holds locally integrated work, when the publisher's work-checker seam can
+report it, and injects its clarification turn, teaching the changes shape
+that publishes behind the round's summary — and if the declaration stands
+after the clarification bound, the declared outcome is never overridden and,
+when the seam can report the work, the reason records that it was not
+published and remains only in the pod's local integration tree. A control pod that dies
+before any publication still loses the round's integrated work — the price
+of a summary that is the round's own and that lands before the round's
 first push. Every other mode keeps its per-brief publish cadence.
 
 Because a fix-pr round's work is local until it publishes, the round's briefs
 are not durably complete until then. The durable checkpoint records a brief
 only once its work is published, so a checkpoint never presents a commit that
 exists only in a lost local tree as completed work for a recovery coordinator
-to skip; the round records its briefs, with the confirmed published head,
-when it publishes.
+to skip; the round records its briefs, with the confirmed published head, at
+every fix-pr publication — the declared changes publication and the
+soft-stop publication alike.
 
 The operator soft-stop ending derives its outcome from the world the pod can
 see, not from the remote work ref alone. A live work ref holding a tip beyond
 the admission anchor is one ground for a derived changes outcome, and so is
 the control pod's own integration tree holding work the remote never
-received: a soft stop that finds such work publishes it instead of reporting
-no change and losing it with the pod. Because that publication is the round's
-first push, the round's summary posts before it, carrying the round summary
-the model declared on its final turn when the stopped run declared one. A
-stop that ended the round before a valid declaration existed posts no summary
-— the work still publishes, but a summary the round never declared is never
-fabricated in its place, and the ending's reason records the missing summary;
-the latch owns the ending, not the summary's content — the outcome stays
-world-derived and a declared outcome never overrides it. A soft stop that
-only re-confirms an already-published tip posts nothing, because that round
-already posted its summary. A resumed incarnation re-confirms an
-already-published tip idempotently.
+received. A soft stop publishes such locally integrated work only when the
+round's final turn declared a summary: the publication is the round's first
+push, and a fix-pr round publishes only behind its declared round summary,
+which posts before the push carrying the round summary the model declared on
+its final turn. A stop that ended the round before a valid declaration
+existed publishes nothing — a summary the round never declared is never
+fabricated in its place — so the ending parks NeedsHuman and records that
+the work remains only in the pod's local integration tree; the latch owns
+the ending, not the summary's content — the outcome stays world-derived and
+a declared outcome never overrides it. A soft stop that only re-confirms an
+already-published tip posts nothing, because that round already posted its
+summary. A resumed incarnation re-confirms an already-published tip
+idempotently.
 The native path also suppresses the summary when a declared changes
 outcome has no integrated work behind it, so a no-change attempt posts
 none; and its marker reconciliation reads the comment listing through a
@@ -1671,14 +1677,18 @@ shell, brief cancellation, and forge tools stay available so the model can run
 final local validation, commit, and declare `changes`. Every in-flight brief
 reaches terminal and integrates, preserving live partial work in each per-brief
 commit; every mode but fix-pr publishes each integrated brief as it completes,
-and a fix-pr round publishes once when it ends. After the last in-flight brief
+and a fix-pr round publishes once when it ends — only behind its declared
+round summary. After the last in-flight brief
 integrates, the model turn loop ends, then a dedicated soft-stop finish path
 reconciles status debt, flushes
 active operations, and derives the outcome from the world rather than trusting a
 model declaration: `changes` iff the run's work ref holds a tip beyond the
 admission anchor or the control pod's own integration tree holds work the
 remote never received, then republish through the broker (whose re-confirm is
-idempotent); otherwise `no_change_needed`. A broker publication block promotes
+idempotent); a fix-pr round publishes such local work only behind its
+declared round summary, and a stop over integrated work with no declared
+summary parks NeedsHuman and records the unpublished work; otherwise
+`no_change_needed`. A broker publication block promotes
 the outcome to `blocked_external`. The latch, not the model, owns this decision
 and enforces exit.
 

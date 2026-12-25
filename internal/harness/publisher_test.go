@@ -1724,50 +1724,10 @@ func TestFinishRefusesAChangesDeclarationWithoutAUsableSummary(t *testing.T) {
 	}
 }
 
-// TestFixPRPreservationNothingToPublishLeavesTheEndingUntouched pins the
-// race side of the seam: HasPublishableWork can report work that Publish then
-// refuses as nothing-to-publish, because the world caught up between the two
-// reads. The declared ending and its reason stand untouched — there is no
-// preservation to record.
-func TestFixPRPreservationNothingToPublishLeavesTheEndingUntouched(t *testing.T) {
-	publisher := &summaryGatePublisher{hasWork: true, publishErr: ErrNothingToPublish}
-	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
-	inv := testInvocation()
-	inv.Mode = courierv1alpha1.ModeFixPR
-
-	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
-	if result.Kind != courierv1alpha1.NativeResultNeedsHuman || result.Outcome != executor.OutcomeNeedsDecision {
-		t.Fatalf("result = %+v, want the declared needs-human ending", result)
-	}
-	if result.Reason != "which base?" {
-		t.Fatalf("reason = %q, want the declared message untouched", result.Reason)
-	}
-}
-
-// TestFixPRPreservationCheckpointFailureRidesTheReason pins the subtle state:
-// the preservation published, but the durable checkpoint write failed. The
-// note records the published head and the failure, and the declared ending
-// stands — the failed write is retained as status debt for the broker's
-// reconciliation, never silently dropped.
-func TestFixPRPreservationCheckpointFailureRidesTheReason(t *testing.T) {
-	publisher := &summaryGatePublisher{hasWork: true}
-	transport := &recordingStatusTransport{errs: []error{brokerDenied()}}
-	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
-	inv := testInvocation()
-	inv.Mode = courierv1alpha1.ModeFixPR
-
-	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
-	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
-		t.Fatalf("result = %+v, want the declared needs-human ending, never overridden", result)
-	}
-	if !strings.Contains(result.Reason, "published at remote-1") || !strings.Contains(result.Reason, "durable checkpoint failed") {
-		t.Fatalf("reason = %q, want the published head and the checkpoint failure recorded", result.Reason)
-	}
-}
-
 // TestFixPRPreservationWithoutTheWorkCheckerSeam pins the optional seam's
 // absence: a publisher that cannot report its local work keeps the world-only
-// ending — the declared outcome stands and nothing publishes.
+// ending — the declared outcome and its reason stand untouched, the note
+// helper returns empty, and nothing publishes.
 func TestFixPRPreservationWithoutTheWorkCheckerSeam(t *testing.T) {
 	publisher := &mockPublisher{}
 	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
@@ -1781,23 +1741,8 @@ func TestFixPRPreservationWithoutTheWorkCheckerSeam(t *testing.T) {
 	if publisher.count() != 0 {
 		t.Fatalf("publishes = %d, want none: a publisher without the seam cannot report local work", publisher.count())
 	}
-}
-
-// TestFixPRPreservationNotesAnAlreadyPublishedTip pins the re-confirm
-// variant: the world already holds the round's head, so the preservation
-// publishes nothing new and the note says the work was already published.
-func TestFixPRPreservationNotesAnAlreadyPublishedTip(t *testing.T) {
-	publisher := &summaryGatePublisher{hasWork: true, alreadyPublished: true}
-	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
-	inv := testInvocation()
-	inv.Mode = courierv1alpha1.ModeFixPR
-
-	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
-	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
-		t.Fatalf("result = %+v, want the declared needs-human ending", result)
-	}
-	if !strings.Contains(result.Reason, "already published at remote-1") {
-		t.Fatalf("reason = %q, want the re-confirm recorded", result.Reason)
+	if result.Reason != "which base?" {
+		t.Fatalf("reason = %q, want the declared message untouched: without the seam the note is empty", result.Reason)
 	}
 }
 

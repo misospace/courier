@@ -603,8 +603,10 @@ func TestModelVisibleSurfaceContract(t *testing.T) {
 		// does not enter the role's surface scan (a run pins exactly one
 		// mode's framing), so it is checked here: every shape it documents
 		// must parse in the mode it documents, and the summary shape must
-		// parse there and nowhere else.
-		for _, doc := range []string{harnessFraming(courierv1alpha1.ModeFixPR), outcomeClarification(courierv1alpha1.ModeFixPR, nil)} {
+		// parse there and nowhere else. The integrated-work clarification
+		// rides the same check: its only outcome shape must parse in
+		// fix-pr mode, the mode the refusal that injects it runs in.
+		for _, doc := range []string{harnessFraming(courierv1alpha1.ModeFixPR), outcomeClarification(courierv1alpha1.ModeFixPR, nil), fixPRIntegratedWorkClarification} {
 			for _, shape := range regexp.MustCompile(`\{"outcome":[^{}]*\}`).FindAllString(doc, -1) {
 				if _, _, _, _, _, err := parseOutcome(shape, courierv1alpha1.ModeFixPR); err != nil {
 					t.Errorf("the fix-pr coordinator text documents an outcome shape the parser rejects in fix-pr mode: %s: %v", shape, err)

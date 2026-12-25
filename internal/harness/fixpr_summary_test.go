@@ -310,21 +310,92 @@ func TestFixPRRoundPublishesOnceAfterItsDeclaredSummary(t *testing.T) {
 	}
 }
 
-// TestFixPRNonChangesEndingPreservesTheIntegratedWork pins the preservation
-// rule: a fix-pr round publishes once, at its end, so a declared ending other
-// than changes still publishes the round's locally integrated work — no
-// summary posts, because a non-changes declaration carries none — the
-// declared outcome is never overridden, and the durable checkpoint records
-// the published head, so the work never disappears with the pod and recovery
-// never redoes it.
-func TestFixPRNonChangesEndingPreservesTheIntegratedWork(t *testing.T) {
+// TestFixPRNonChangesEndingDoesNotPublishTheIntegratedWork pins the
+// non-changes arm: a declared ending other than changes never publishes the
+// round's locally integrated work — a fix-pr round publishes only behind its
+// declared round summary, and the run loop clarifies such a declaration
+// instead — the declared outcome is never overridden, and the reason records
+// that the work was not published and remains only in this pod's local
+// integration tree.
+func TestFixPRNonChangesEndingDoesNotPublishTheIntegratedWork(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which storage backend?", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultNeedsHuman || result.Outcome != executor.OutcomeNeedsDecision {
+		t.Fatalf("result = %+v, want the declared needs-human ending, never overridden", result)
+	}
+	if publisher.publishes != 0 {
+		t.Fatalf("publishes = %d, want none: a declared non-changes ending never publishes the round's local work", publisher.publishes)
+	}
+	if publisher.comments != 0 {
+		t.Fatalf("comments = %d, want none: a non-changes declaration carries no summary", publisher.comments)
+	}
+	if !strings.HasPrefix(result.Reason, "which storage backend?") {
+		t.Fatalf("reason = %q, want the declared message to stand", result.Reason)
+	}
+	if !strings.Contains(result.Reason, "was not published") || !strings.Contains(result.Reason, "local integration tree") {
+		t.Fatalf("reason = %q, want the unpublished work recorded", result.Reason)
+	}
+}
+
+// TestPreservationIsFixPROnly pins the mode gate: every other mode publishes
+// each brief as it integrates, so its declared endings carry no unpublished-
+// work note and publish nothing — the world already holds the work.
+func TestPreservationIsFixPROnly(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
+		t.Fatalf("result = %+v, want the declared needs-human ending", result)
+	}
+	if publisher.publishes != 0 {
+		t.Fatalf("publishes = %d, want none: the note never publishes", publisher.publishes)
+	}
+	if result.Reason != "which base?" {
+		t.Fatalf("reason = %q, want the declared message untouched: the note is a fix-pr behavior", result.Reason)
+	}
+}
+
+// TestFixPREscalatedEndingDoesNotPublishTheIntegratedWork pins the escalated
+// wiring: the unpublished-work note rides the escalation handoff, so the
+// escalation target sees both the decision and the fact that the round's
+// locally integrated work was never published.
+func TestFixPREscalatedEndingDoesNotPublishTheIntegratedWork(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+
+	brief := &courierv1alpha1.EscalationBrief{DecisionNeeded: "which storage backend?"}
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeEscalated, "", "summary", nil, nil, brief)
+	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
+		t.Fatalf("result = %+v, want the no-target escalation park", result)
+	}
+	if publisher.publishes != 0 {
+		t.Fatalf("publishes = %d, want none: a declared escalated ending never publishes the round's local work", publisher.publishes)
+	}
+	if !strings.Contains(result.Reason, "was not published") || !strings.Contains(result.Reason, "local integration tree") {
+		t.Fatalf("reason = %q, want the unpublished work recorded", result.Reason)
+	}
+}
+
+// TestFixPRNonChangesDeclarationWithIntegratedWorkGetsAClarification pins the
+// run loop's refusal: a fix-pr round that holds locally integrated work cannot
+// end on a non-changes declaration — the loop injects its clarification turn,
+// and the model's follow-up changes declaration publishes the work behind its
+// declared summary, summary before push.
+func TestFixPRNonChangesDeclarationWithIntegratedWorkGetsAClarification(t *testing.T) {
 	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
 	defer cleanupWorker()
 	worker.completeAll = true
 	worker.snapshotTip = "snap-tip"
 	worker.packArtifact = []byte("bundle-bytes")
 
-	gateway, _, cleanup := gatewayFor(
+	gateway, mocker, cleanup := gatewayFor(
 		// Coordinator: delegate.
 		gatewayResponse{body: sse(
 			contentChunk("delegating"),
@@ -337,20 +408,20 @@ func TestFixPRNonChangesEndingPreservesTheIntegratedWork(t *testing.T) {
 			finishChunk("tool_calls"),
 		)},
 		gatewayResponse{body: sse(contentChunk("work done"), finishChunk("stop"))},
-		// Coordinator: the brief integrated, but a human decision is needed.
-		gatewayResponse{body: sse(contentChunk(`{"outcome":"needs_decision","question":"which storage backend?"}`), finishChunk("stop"))},
+		// Coordinator: declare no_change_needed over the integrated work.
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"no_change_needed","evidence":"the work ref looks unchanged"}`), finishChunk("stop"))},
+		// Coordinator: after the clarification, declare the changes with its summary.
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes","summary":"addressed the stale import; ran the unit tests"}`), finishChunk("stop"))},
 	)
 	defer cleanup()
 
 	publisher := &roundPublisher{}
-	transport := &recordingStatusTransport{}
 	coordinator, err := NewCoordinator(CoordinatorConfig{
 		Transport: gateway,
 		Bindings:  testBindings(),
 		Worker:    delegator,
 		Snapshot:  snapshotProvider("snap-tip"),
 		Publisher: publisher,
-		Status:    NewStatusReporter(transport, testControlUID, testWorkerUID, 0),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -360,86 +431,181 @@ func TestFixPRNonChangesEndingPreservesTheIntegratedWork(t *testing.T) {
 	inv.HeadSHA = "abc123def456"
 
 	result := coordinator.Run(context.Background(), inv)
-	if result.Kind != courierv1alpha1.NativeResultNeedsHuman || result.Outcome != executor.OutcomeNeedsDecision {
-		t.Fatalf("result = %+v, want the declared needs-human ending, never overridden by the preservation", result)
+	if result.Kind != courierv1alpha1.NativeResultPublished || result.Outcome != executor.OutcomeChanges {
+		t.Fatalf("result = %+v, want the clarified changes ending published", result)
+	}
+	// The clarification turn was injected and answered: the refused
+	// declaration cost one extra model request.
+	if got := mocker.requestCount(); got != 5 {
+		t.Fatalf("gateway requests = %d, want the clarification turn's extra request", got)
 	}
 	if got := publisher.count(); got != 1 {
-		t.Fatalf("publishes = %d, want the preserved integration published once", got)
+		t.Fatalf("publishes = %d, want the clarified changes published once", got)
 	}
-	if bodies := publisher.bodies(); len(bodies) != 0 {
-		t.Fatalf("comments = %d, want none: a non-changes declaration carries no summary", len(bodies))
+	bodies := publisher.bodies()
+	if len(bodies) != 1 || !strings.Contains(bodies[0], "addressed the stale import; ran the unit tests") {
+		t.Fatalf("comments = %q, want the declared summary", bodies)
 	}
-	if !strings.Contains(result.Reason, "published at remote-1") || !strings.Contains(result.Reason, "without a round summary") {
-		t.Fatalf("reason = %q, want the preservation recorded", result.Reason)
-	}
-	var checkpoints []StatusPatch
-	for _, patch := range transport.sent() {
-		if patch.Checkpoint != nil {
-			checkpoints = append(checkpoints, patch)
-		}
-	}
-	if len(checkpoints) != 1 || checkpoints[0].LastCommit != "remote-1" {
-		t.Fatalf("checkpoint writes = %#v, want the preservation's one, naming the published head", checkpoints)
-	}
-	if len(checkpoints[0].Checkpoint.CompletedBriefs) != 1 || checkpoints[0].Checkpoint.CompletedBriefs[0].ID != "b1" {
-		t.Fatalf("preservation checkpoint = %#v, want the round's completed brief", checkpoints[0].Checkpoint)
+	if !reflect.DeepEqual(publisher.calls(), []string{"comment", "publish"}) {
+		t.Fatalf("seam order = %q, want the summary before the publish", publisher.calls())
 	}
 }
 
-// TestFixPRPreservationFailureNeverOverridesTheDeclaredEnding pins the
-// preservation's failure side: a publication the world refuses rides the
-// ending's reason, and the declared outcome stands — the preservation never
-// masks the decision the run needs a human for.
-func TestFixPRPreservationFailureNeverOverridesTheDeclaredEnding(t *testing.T) {
-	publisher := &summaryGatePublisher{hasWork: true, publishErr: &PublicationBlockedError{Reason: "the live work tip is foreign"}}
-	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+// TestFixPRInsistedNonChangesEndingStandsWithTheWorkUnpublished pins the
+// clarification bound's other side: when the model insists on a non-changes
+// declaration after the clarification turn, the declared ending stands — the
+// round's locally integrated work was never published, and the reason records
+// that honestly.
+func TestFixPRInsistedNonChangesEndingStandsWithTheWorkUnpublished(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	worker.packArtifact = []byte("bundle-bytes")
+
+	gateway, mocker, cleanup := gatewayFor(
+		// Coordinator: delegate.
+		gatewayResponse{body: sse(
+			contentChunk("delegating"),
+			toolCallChunk(0, "call-1", toolDelegate, `{"id":"b1","role":"coder","objective":"Do the work","successCheck":"tests pass"}`),
+			finishChunk("tool_calls"),
+		)},
+		// Coder: shell, then done.
+		gatewayResponse{body: sse(
+			toolCallChunk(0, "call-2", toolShell, `{"command":"echo work"}`),
+			finishChunk("tool_calls"),
+		)},
+		gatewayResponse{body: sse(contentChunk("work done"), finishChunk("stop"))},
+		// Coordinator: declare no_change_needed over the integrated work.
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"no_change_needed","evidence":"the work ref looks unchanged"}`), finishChunk("stop"))},
+		// Coordinator: insists after the clarification.
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"no_change_needed","evidence":"the work ref looks unchanged"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+
+	publisher := &roundPublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Snapshot:  snapshotProvider("snap-tip"),
+		Publisher: publisher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.Run(context.Background(), inv)
+	if result.Kind != courierv1alpha1.NativeResultNoChange || result.Outcome != executor.OutcomeNoChangeNeeded {
+		t.Fatalf("result = %+v, want the declared no-change ending to stand", result)
+	}
+	if got := mocker.requestCount(); got != 5 {
+		t.Fatalf("gateway requests = %d, want the clarification turn's extra request", got)
+	}
+	if got := publisher.count(); got != 0 {
+		t.Fatalf("publishes = %d, want none: the insisted declaration never publishes the local work", got)
+	}
+	if !strings.Contains(result.Reason, "was not published") || !strings.Contains(result.Reason, "local integration tree") {
+		t.Fatalf("reason = %q, want the unpublished work recorded", result.Reason)
+	}
+}
+
+// TestFixPRNonChangesDeclarationWithoutIntegratedWorkEndsImmediately pins the
+// regression side of the refusal: a non-changes declaration over a round that
+// holds no locally integrated work ends immediately — no clarification turn,
+// no publication — because there is no work the declaration could strand.
+func TestFixPRNonChangesDeclarationWithoutIntegratedWorkEndsImmediately(t *testing.T) {
+	gateway, mocker, cleanup := gatewayFor(
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"no_change_needed","evidence":"the work ref looks unchanged"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+	publisher := &summaryGatePublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway, Bindings: testBindings(),
+		Publisher: publisher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	inv := testInvocation()
 	inv.Mode = courierv1alpha1.ModeFixPR
 
-	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
-	if result.Kind != courierv1alpha1.NativeResultNeedsHuman || result.Outcome != executor.OutcomeNeedsDecision {
-		t.Fatalf("result = %+v, want the declared needs-human ending, never overridden", result)
+	result := coordinator.Run(context.Background(), inv)
+	if result.Kind != courierv1alpha1.NativeResultNoChange || result.Outcome != executor.OutcomeNoChangeNeeded {
+		t.Fatalf("result = %+v, want the declared no-change ending", result)
 	}
-	if !strings.Contains(result.Reason, "could not be published") {
-		t.Fatalf("reason = %q, want the preservation failure recorded", result.Reason)
-	}
-}
-
-// TestPreservationIsFixPROnly pins the mode gate: every other mode publishes
-// each brief as it integrates, so its declared endings preserve nothing —
-// the world already holds the work.
-func TestPreservationIsFixPROnly(t *testing.T) {
-	publisher := &summaryGatePublisher{hasWork: true}
-	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
-
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
-	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
-		t.Fatalf("result = %+v, want the declared needs-human ending", result)
+	if got := mocker.requestCount(); got != 1 {
+		t.Fatalf("gateway requests = %d, want no clarification turn: the round holds no integrated work", got)
 	}
 	if publisher.publishes != 0 {
-		t.Fatalf("publishes = %d, want none: preservation is a fix-pr behavior", publisher.publishes)
+		t.Fatalf("publishes = %d, want none", publisher.publishes)
+	}
+	if strings.Contains(result.Reason, "was not published") {
+		t.Fatalf("reason = %q, want no unpublished-work note: the round holds no integrated work", result.Reason)
 	}
 }
 
-// TestFixPREscalatedEndingPreservesTheIntegratedWork pins the escalated
-// wiring: the preservation note rides the escalation handoff, so the
-// escalation target sees both the decision and where the round's work stands.
-func TestFixPREscalatedEndingPreservesTheIntegratedWork(t *testing.T) {
-	publisher := &summaryGatePublisher{hasWork: true}
-	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+// TestFixPRRefusalFailsOpenWithoutTheWorkCheckerSeam pins the refusal's
+// fail-open side at the run loop: a publisher that integrates work but
+// cannot report it — no PublishableWorkChecker seam — never triggers the
+// clarification, the declared ending stands immediately, and the note
+// helper is equally silent, because a run whose publication path cannot
+// report its local tree is never trapped or recorded on a guess.
+func TestFixPRRefusalFailsOpenWithoutTheWorkCheckerSeam(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	worker.packArtifact = []byte("bundle-bytes")
+
+	gateway, mocker, cleanup := gatewayFor(
+		// Coordinator: delegate.
+		gatewayResponse{body: sse(
+			contentChunk("delegating"),
+			toolCallChunk(0, "call-1", toolDelegate, `{"id":"b1","role":"coder","objective":"Do the work","successCheck":"tests pass"}`),
+			finishChunk("tool_calls"),
+		)},
+		// Coder: shell, then done.
+		gatewayResponse{body: sse(
+			toolCallChunk(0, "call-2", toolShell, `{"command":"echo work"}`),
+			finishChunk("tool_calls"),
+		)},
+		gatewayResponse{body: sse(contentChunk("work done"), finishChunk("stop"))},
+		// Coordinator: declare no_change_needed over the integrated work.
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"no_change_needed","evidence":"the work ref looks unchanged"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+
+	publisher := &mockPublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Snapshot:  snapshotProvider("snap-tip"),
+		Publisher: publisher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	inv := testInvocation()
 	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
 
-	brief := &courierv1alpha1.EscalationBrief{DecisionNeeded: "which storage backend?"}
-	result := coordinator.finish(context.Background(), inv, executor.OutcomeEscalated, "", "summary", nil, nil, brief)
-	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
-		t.Fatalf("result = %+v, want the no-target escalation park", result)
+	result := coordinator.Run(context.Background(), inv)
+	if result.Kind != courierv1alpha1.NativeResultNoChange || result.Outcome != executor.OutcomeNoChangeNeeded {
+		t.Fatalf("result = %+v, want the declared no-change ending to stand", result)
 	}
-	if publisher.publishes != 1 {
-		t.Fatalf("publishes = %d, want the preserved integration published once", publisher.publishes)
+	if got := mocker.requestCount(); got != 4 {
+		t.Fatalf("gateway requests = %d, want no clarification turn: a seam-less publisher cannot report local work", got)
 	}
-	if !strings.Contains(result.Reason, "published at remote-1") {
-		t.Fatalf("reason = %q, want the preservation recorded", result.Reason)
+	if publisher.publishes != 0 {
+		t.Fatalf("publishes = %d, want none", publisher.publishes)
+	}
+	if strings.Contains(result.Reason, "was not published") || strings.Contains(result.Reason, "could not be inspected") {
+		t.Fatalf("reason = %q, want no note: without the seam the note is silent", result.Reason)
 	}
 }
 
