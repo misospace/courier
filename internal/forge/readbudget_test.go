@@ -40,6 +40,25 @@ func TestConsumeReadBytesCrossingTheBound(t *testing.T) {
 	}
 }
 
+func TestWithDefaultReadByteBudgetInstallsWhenUnset(t *testing.T) {
+	t.Parallel()
+	ctx := WithDefaultReadByteBudget(context.Background(), 5)
+	if err := ConsumeReadBytes(ctx, 5); err != nil {
+		t.Fatalf("5 of 5 bytes failed: %v", err)
+	}
+	if err := ConsumeReadBytes(ctx, 1); !errors.Is(err, ErrReadTooLarge) {
+		t.Fatalf("crossing error = %v, want ErrReadTooLarge", err)
+	}
+}
+
+func TestWithDefaultReadByteBudgetPreservesCallerBudget(t *testing.T) {
+	t.Parallel()
+	ctx := WithDefaultReadByteBudget(WithReadByteBudget(context.Background(), 5), 100)
+	if err := ConsumeReadBytes(ctx, 6); !errors.Is(err, ErrReadTooLarge) {
+		t.Fatalf("default budget replaced the caller's tighter bound: %v", err)
+	}
+}
+
 func TestReadBudgetsArePerRead(t *testing.T) {
 	t.Parallel()
 	first := WithReadByteBudget(context.Background(), 10)
