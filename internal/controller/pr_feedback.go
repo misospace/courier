@@ -34,9 +34,10 @@ const (
 	// decision is an approval attributable to a human reviewer — a non-bot
 	// account the forge attributes to a repository relationship — or listed
 	// by the deployment's opt-in trusted reviewer policy for the repository
-	// and independent of the pull request's author (#1117) — and submitted
-	// against the observed head, no reviewer's current decision requests
-	// changes, and no review or comment is more recent than that approval.
+	// or under its global posture for every repository (#1117/#1180), and
+	// independent of the pull request's author — and submitted against the
+	// observed head, no reviewer's current decision requests changes, and no
+	// review or comment is more recent than that approval.
 	// Absence of a changes-requested review proves nothing on its own; an
 	// approval against another commit does not certify this head; only an
 	// accepted, head-correlated decision with no newer feedback settles.
@@ -98,11 +99,13 @@ func (f PRFeedbackResolverFunc) PRFeedback(ctx context.Context, repo string, num
 }
 
 // PRFeedbackTrust carries the opt-in trusted reviewer posture for one
-// classification (#1117). Policy is the deployment's repository-scoped trust
-// policy; Author is the forge-reported login of the pull request's author, so
-// a trusted approval can be checked for independence. The zero value keeps the
-// human-only default: no approval settles on trust alone, and a policy never
-// widens trust beyond the repository it names.
+// classification (#1117). Policy is the deployment's trust policy —
+// repository-scoped listings, plus the global posture (#1180) that trusts a
+// login across every repository; Author is the forge-reported login of the
+// pull request's author, so a trusted approval can be checked for
+// independence. The zero value keeps the human-only default: no approval
+// settles on trust alone, and a policy never widens trust beyond what it
+// lists.
 type PRFeedbackTrust struct {
 	Policy *TrustedReviewerPolicy
 	Author string
@@ -154,11 +157,11 @@ type reviewerDecision struct {
 //   - a bot can hold a changes-requested decision that blocks a settlement,
 //     but it can grant one only under the deployment's opt-in trust policy:
 //     an approval from a reviewer the policy lists for this repository
-//     (#1117) stands in for human review authority when it is submitted
-//     against the observed head by an account independent of the pull
-//     request's author — an approval by the author itself is self-approval,
-//     and an author the forge does not report cannot be ruled out, so both
-//     fail closed;
+//     (#1117), or under its global posture for every repository (#1180),
+//     stands in for human review authority when it is submitted against the
+//     observed head by an account independent of the pull request's author —
+//     an approval by the author itself is self-approval, and an author the
+//     forge does not report cannot be ruled out, so both fail closed;
 //   - anything else — no decision, an approval attributable only to a forge
 //     bot the policy does not list, an anonymous author, or an account with
 //     no attributed repository relationship, an approval pinned to another

@@ -164,6 +164,7 @@ func main() {
 	var runNamespace string
 	var ownedNamespaces stringSliceValue
 	var trustedReviewers stringSliceValue
+	var trustPRReviewerApprovals bool
 	var leaderElectionID string
 	var brokerTokenReviewClusterRole string
 	var harnessImage string
@@ -218,6 +219,7 @@ func main() {
 	flag.StringVar(&runNamespace, "run-namespace", "", "Secure mode: the namespace dedicated to run workloads.")
 	flag.Var(&ownedNamespaces, "owned-namespace", "Repeatable run namespace this deployment owns (#632); a run outside the owned set is a strict no-op. Empty keeps the single-controller default: secure mode owns --run-namespace, legacy mode owns every namespace.")
 	flag.Var(&trustedReviewers, "trusted-reviewer", "Repeatable opt-in trusted reviewer for no-change review settlement (#1117); shaped owner/repo=login, naming a forge identity whose current-head approvals may settle a declared no-change fix-pr attempt for exactly that repository. The policy never accepts a trusted reviewer's approval of its own pull request, and the human-association default is unchanged for repositories the policy does not name. Empty disables the policy.")
+	flag.BoolVar(&trustPRReviewerApprovals, "trust-pr-reviewer-approvals", false, "When true and --pr-reviewer-identity is set, that reviewer identity is trusted for no-change review settlement across every repository, not only the repositories --trusted-reviewer names (#1180). The default false keeps the repository-scoped behavior unchanged; an empty --pr-reviewer-identity makes this flag a no-op.")
 	flag.StringVar(&leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Lease name for leader election. Two releases sharing an operator namespace need distinct IDs; separate operator namespaces do not (#632).")
 	flag.StringVar(&brokerTokenReviewClusterRole, "broker-tokenreview-cluster-role", defaultBrokerTokenReviewClusterRole, "Name of the chart-provided ClusterRole granting broker TokenReview creation; a side-by-side release renders a distinct name so the fixed cluster-scoped name never collides (#632).")
 	flag.StringVar(&harnessImage, "harness-image", defaultsHarnessImage, "Secure mode: image carrying courier-control, courier-worker, and courier-broker.")
@@ -334,6 +336,27 @@ func main() {
 	}
 	if trustedReviewerPolicy != nil {
 		setupLog.Info("trusted reviewer policy configured", "reviewers", strings.Join(trustedReviewerPolicy.Specs(), ","))
+	}
+
+	// The global trust posture (#1180) extends the deployment's configured
+	// reviewer identity to every repository for no-change review settlement.
+	// It fails closed at startup on a malformed identity rather than
+	// half-apply; an empty --pr-reviewer-identity is a no-op that leaves the
+	// policy unchanged. Its log line carries only the login identity, never
+	// a credential.
+	if trustPRReviewerApprovals {
+		identity := strings.TrimSpace(prReviewerIdentity)
+		if identity == "" {
+			setupLog.Info("trust-pr-reviewer-approvals enabled but --pr-reviewer-identity is empty; no global trust added")
+		} else {
+			extended, err := trustedReviewerPolicy.WithGlobalTrust(identity)
+			if err != nil {
+				setupLog.Error(err, "unable to configure global trusted reviewer")
+				os.Exit(1)
+			}
+			trustedReviewerPolicy = extended
+			setupLog.Info("global trusted reviewer configured", "reviewer", identity)
+		}
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{

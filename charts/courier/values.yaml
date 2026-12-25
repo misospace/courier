@@ -838,6 +838,17 @@ controllers:
         #                               for repositories the policy does not name. Repeat the
         #                               flag once per reviewer; empty disables
         #                               the policy.
+        #   --trust-pr-reviewer-approvals
+        #                               When true and --pr-reviewer-identity
+        #                               is set, that reviewer identity is
+        #                               trusted for no-change review
+        #                               settlement across every repository,
+        #                               not only the repositories
+        #                               --trusted-reviewer names (#1180). The
+        #                               default false keeps the
+        #                               repository-scoped behavior unchanged;
+        #                               an empty --pr-reviewer-identity makes
+        #                               this flag a no-op.
         args:
           - --leader-elect
           - --git-remote-template=https://github.com/%s.git
@@ -848,6 +859,7 @@ controllers:
           # - --git-author-name=bot
           # - --git-author-email=123456+bot@users.noreply.github.com
           # - --trusted-reviewer=acme/widgets=review-bot[bot]
+          # - --trust-pr-reviewer-approvals
         probes:
           liveness:
             enabled: true

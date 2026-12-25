@@ -25,14 +25,14 @@ type Observer struct {
 	// When nil (legacy wiring), reads use the client's base URL unchanged, so
 	// default GitHub.com deployments stay behaviorally unchanged.
 	Registrations *forge.Registry
-	// TrustedReviewers optionally carries the deployment's opt-in,
-	// repository-scoped trusted reviewer policy for no-change review
-	// settlement (#1117): forge logins whose current-head approvals may
-	// settle a declared no-change attempt for exactly the repositories they
-	// are listed under. Nil keeps the human-only default. The policy is
-	// consulted only while classifying a review reading, from the
-	// forge-reported review and pull request identities — never from review
-	// or comment text.
+	// TrustedReviewers optionally carries the deployment's opt-in trusted
+	// reviewer policy for no-change review settlement (#1117): forge logins
+	// whose current-head approvals may settle a declared no-change attempt,
+	// either for exactly the repositories a listing names or, under the
+	// global posture (#1180), for every repository. Nil keeps the human-only
+	// default. The policy is consulted only while classifying a review
+	// reading, from the forge-reported review and pull request identities —
+	// never from review or comment text.
 	TrustedReviewers *controller.TrustedReviewerPolicy
 }
 
