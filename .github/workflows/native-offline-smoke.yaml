@@ -40,6 +40,7 @@ jobs:
             --mount "type=bind,src=$RUNNER_TEMP/native-smoke,dst=/opt/native-smoke,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/courier.bundle,dst=/opt/courier.bundle,readonly" \
             --env GOPROXY=off --env GOSUMDB=off \
+            --env COURIER_ENVTEST_STORE=/usr/local/share/courier/envtest-store \
             --entrypoint /bin/sh courier-harness-go:offline-smoke -ec '
               git clone -q --branch test/native-offline-bootstrap-1190 /opt/courier.bundle /tmp/repo
               cd /tmp/repo
