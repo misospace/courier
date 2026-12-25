@@ -223,13 +223,18 @@ func parseOIDCAbsoluteURL(raw string) (*url.URL, error) {
 }
 
 // requireOIDCDiscoveredEndpoint validates one discovered endpoint: it must
-// name a host, must carry no URL fragment (oauth2 appends the authorization
-// parameters to the raw endpoint string, so a fragment swallows them and the
-// provider never sees them), and must use a secure transport.
+// use an http or https scheme, name a host, carry no URL fragment (oauth2
+// appends the authorization parameters to the raw endpoint string, so a
+// fragment swallows them and the provider never sees them), and use a secure
+// transport.
 func requireOIDCDiscoveredEndpoint(name, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || u.Hostname() == "" {
 		return fmt.Errorf("console: OIDC discovery returned an invalid %s: %q", name, raw)
+	}
+	// Any other scheme parses with a host but fails every fetch.
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("console: the OIDC %s must use an http or https scheme: %q", name, raw)
 	}
 	if u.Fragment != "" || strings.Contains(raw, "#") {
 		return fmt.Errorf("console: the OIDC %s must not carry a URL fragment: %q", name, raw)
