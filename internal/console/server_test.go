@@ -179,7 +179,7 @@ func TestTokenLoginRendersPages(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
 		}
-		for _, want := range []string{`href="/"`, `href="/runs"`, "Courier console"} {
+		for _, want := range []string{`<a class="brand" href="/">`, `<span class="brand-name">Courier</span>`, `href="/runs"`} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("GET %s body is missing the nav fragment %q", path, want)
 			}

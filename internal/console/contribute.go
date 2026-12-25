@@ -386,6 +386,7 @@ func mintContributeKey() (string, error) {
 type contributeData struct {
 	Title         string
 	Active        string
+	Version       string
 	Authenticated bool
 	CSRF          string
 	// RefreshSeconds stays zero: the layout's meta-refresh only applies to
@@ -413,7 +414,7 @@ type contributeData struct {
 
 func (s *Server) contributePage(r *http.Request, sessionID string) contributeData {
 	common := s.pageData(r, "Contribute", "contribute")
-	data := contributeData{Title: common.Title, Active: common.Active, Authenticated: common.Authenticated, CSRF: common.CSRF}
+	data := contributeData{Title: common.Title, Active: common.Active, Version: common.Version, Authenticated: common.Authenticated, CSRF: common.CSRF}
 	switch {
 	case s.auth.mode == AuthModeHeader || s.auth.mode == AuthModeOIDC:
 		data.State = "requires token-mode sign-in"
