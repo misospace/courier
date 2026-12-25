@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
@@ -27,12 +28,14 @@ import (
 // with a transferred work item, mirroring the delivering peer's parser so a
 // brief Courier accepts is a brief it can route and an echo of it matches the
 // stored values exactly: the target is never trimmed (a padded target is
-// malformed, never trimmed), the decision and each alternative are trimmed,
-// and an empty optional text reads as absent. Unknown keys are ignored for
-// forward compatibility. The caller distinguishes an absent block (no raw
-// bytes, or a JSON null, which reads as no brief) from a malformed one (a
-// parse error), and fails closed on the malformed case rather than running
-// the work without its brief.
+// malformed, never trimmed), the decision and each alternative are trimmed
+// with the peer's JavaScript trim semantics (trimEscalationSpace, not Go's
+// strings.TrimSpace — see that helper for why the two diverge), and an empty
+// optional text reads as absent. Unknown keys are ignored for forward
+// compatibility. The caller distinguishes an absent block (no raw bytes, or a
+// JSON null, which reads as no brief) from a malformed one (a parse error),
+// and fails closed on the malformed case rather than running the work without
+// its brief.
 func parseInboundEscalationBrief(raw json.RawMessage) (*source.InboundEscalationBrief, error) {
 	if string(raw) == "null" {
 		return nil, nil
@@ -45,10 +48,10 @@ func parseInboundEscalationBrief(raw json.RawMessage) (*source.InboundEscalation
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(target) == "" {
+	if trimEscalationSpace(target) == "" {
 		return nil, errors.New("escalation.target must be a non-empty string")
 	}
-	if target != strings.TrimSpace(target) {
+	if target != trimEscalationSpace(target) {
 		return nil, errors.New("escalation.target must not have surrounding whitespace")
 	}
 	if utf8.RuneCountInString(target) > courierv1alpha1.MaxInboundEscalationTargetRunes {
@@ -61,7 +64,7 @@ func parseInboundEscalationBrief(raw json.RawMessage) (*source.InboundEscalation
 	if utf8.RuneCountInString(decision) > courierv1alpha1.MaxInboundEscalationDecisionRunes {
 		return nil, fmt.Errorf("escalation.decisionNeeded exceeds the maximum length (%d characters)", courierv1alpha1.MaxInboundEscalationDecisionRunes)
 	}
-	decision = strings.TrimSpace(decision)
+	decision = trimEscalationSpace(decision)
 	if decision == "" {
 		return nil, errors.New("escalation.decisionNeeded must be a non-empty string")
 	}
@@ -82,7 +85,7 @@ func parseInboundEscalationBrief(raw json.RawMessage) (*source.InboundEscalation
 			if utf8.RuneCountInString(alternative) > courierv1alpha1.MaxInboundEscalationAlternativeRunes {
 				return nil, fmt.Errorf("escalation.alternativesConsidered[%d] exceeds the maximum length (%d characters)", index, courierv1alpha1.MaxInboundEscalationAlternativeRunes)
 			}
-			alternative = strings.TrimSpace(alternative)
+			alternative = trimEscalationSpace(alternative)
 			if alternative == "" {
 				return nil, fmt.Errorf("escalation.alternativesConsidered[%d] must be a non-empty string", index)
 			}
@@ -104,6 +107,28 @@ func parseInboundEscalationBrief(raw json.RawMessage) (*source.InboundEscalation
 		Evidence:               evidence,
 		WorkCompleted:          workCompleted,
 	}, nil
+}
+
+// trimEscalationSpace trims the leading and trailing whitespace the delivering
+// peer's JavaScript parser removes — ECMAScript String.prototype.trim, i.e.
+// WhiteSpace and LineTerminator — so a Courier-trimmed brief matches the value
+// the peer stored byte for byte. It is deliberately not strings.TrimSpace: Go
+// also removes U+0085 (NEL), which the peer's trim leaves in place, so a brief
+// validly stored and delivered with an edge NEL would be altered by Go and the
+// claim echo would then mismatch the stored brief and be refused (#1169). The
+// explicit runes are the Cc/LineTerminator/ZWNBSP members JS trims that are not
+// in the Zs category; the Zs check covers NBSP, the Ogham mark, the Unicode
+// space separators, and the ideographic space.
+func trimEscalationSpace(s string) string {
+	return strings.TrimFunc(s, isEscalationTrimSpace)
+}
+
+func isEscalationTrimSpace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', ' ', 0x2028, 0x2029, 0xFEFF:
+		return true
+	}
+	return unicode.Is(unicode.Zs, r)
 }
 
 // inboundRequiredString reads a string field the brief always carries.
@@ -143,18 +168,18 @@ func inboundOptionalText(entry map[string]json.RawMessage, name string, maxRunes
 
 // validateInboundEscalationBrief re-checks a brief decoded from a persisted
 // work descriptor against the same bounds and trimmed form the parser
-// enforces, so a corrupted or foreign work ID fails closed instead of
-// reaching a claim.
+// enforces (trimmed with the peer's JavaScript trim semantics), so a corrupted
+// or foreign work ID fails closed instead of reaching a claim.
 func validateInboundEscalationBrief(brief *source.InboundEscalationBrief) error {
 	if brief == nil {
 		return nil
 	}
-	if strings.TrimSpace(brief.Target) == "" || brief.Target != strings.TrimSpace(brief.Target) ||
+	if trimEscalationSpace(brief.Target) == "" || brief.Target != trimEscalationSpace(brief.Target) ||
 		utf8.RuneCountInString(brief.Target) > courierv1alpha1.MaxInboundEscalationTargetRunes {
 		return errors.New("escalation.target is outside the delivered contract")
 	}
-	if strings.TrimSpace(brief.DecisionNeeded) == "" ||
-		brief.DecisionNeeded != strings.TrimSpace(brief.DecisionNeeded) ||
+	if trimEscalationSpace(brief.DecisionNeeded) == "" ||
+		brief.DecisionNeeded != trimEscalationSpace(brief.DecisionNeeded) ||
 		utf8.RuneCountInString(brief.DecisionNeeded) > courierv1alpha1.MaxInboundEscalationDecisionRunes {
 		return errors.New("escalation.decisionNeeded is outside the delivered contract")
 	}
@@ -162,8 +187,8 @@ func validateInboundEscalationBrief(brief *source.InboundEscalationBrief) error 
 		return errors.New("escalation.alternativesConsidered is outside the delivered contract")
 	}
 	for _, alternative := range brief.AlternativesConsidered {
-		if strings.TrimSpace(alternative) == "" ||
-			alternative != strings.TrimSpace(alternative) ||
+		if trimEscalationSpace(alternative) == "" ||
+			alternative != trimEscalationSpace(alternative) ||
 			utf8.RuneCountInString(alternative) > courierv1alpha1.MaxInboundEscalationAlternativeRunes {
 			return errors.New("escalation.alternativesConsidered is outside the delivered contract")
 		}

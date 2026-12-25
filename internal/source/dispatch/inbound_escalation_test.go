@@ -78,6 +78,45 @@ func TestParseInboundEscalationBriefValidNormalizesLikeThePeer(t *testing.T) {
 	}
 }
 
+func TestParseInboundEscalationBriefPreservesThePeerTrimBoundaryNEL(t *testing.T) {
+	// The delivering peer trims with JavaScript semantics, which leave U+0085
+	// (NEL) in place, so a brief it stored and delivered with an edge NEL keeps
+	// that NEL. The claim echo must match the stored brief byte for byte, so
+	// the parser trims with the peer's semantics (trimEscalationSpace) rather
+	// than Go's strings.TrimSpace — Go would strip the NEL, the echo would then
+	// mismatch the stored brief, and Dispatch would refuse the claim (#1169).
+	const nel = "\u0085"
+	brief, err := parseInboundEscalationBrief(json.RawMessage(`{
+		"target": "design-review-lane",
+		"decisionNeeded": "\u0085Which backend?\u0085",
+		"alternativesConsidered": ["\u0085Postgres\u0085"]
+	}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if brief.DecisionNeeded != nel+"Which backend?"+nel {
+		t.Fatalf("decisionNeeded = %q, want the edge NEL preserved verbatim", brief.DecisionNeeded)
+	}
+	if len(brief.AlternativesConsidered) != 1 || brief.AlternativesConsidered[0] != nel+"Postgres"+nel {
+		t.Fatalf("alternatives = %#v, want the edge NEL preserved verbatim", brief.AlternativesConsidered)
+	}
+}
+
+func TestParseInboundEscalationBriefAcceptsANelEdgeTargetLikeThePeer(t *testing.T) {
+	// The peer rejects a target only for JavaScript-trimmable surrounding
+	// whitespace; NEL is not in that set, so it stores and delivers a target
+	// with an edge NEL. Courier must accept the same target rather than refuse
+	// it as padded with Go's broader whitespace notion.
+	const nel = "\u0085"
+	brief, err := parseInboundEscalationBrief(json.RawMessage(`{"target":"\u0085design-review-lane\u0085","decisionNeeded":"d"}`))
+	if err != nil {
+		t.Fatalf("parse: %v, want the NEL-edge target accepted like the peer", err)
+	}
+	if brief.Target != nel+"design-review-lane"+nel {
+		t.Fatalf("target = %q, want the edge NEL preserved", brief.Target)
+	}
+}
+
 func TestParseInboundEscalationBriefMalformedIsDistinguishable(t *testing.T) {
 	cases := []struct {
 		name string
@@ -353,6 +392,57 @@ func TestClaimEchoesTheExactDeliveredBrief(t *testing.T) {
 	}
 	if echo["evidence"] != want.Evidence || echo["workCompleted"] != want.WorkCompleted {
 		t.Fatalf("echo = %#v, want the exact delivered optional text", echo)
+	}
+}
+
+func TestClaimEchoPreservesTheDeliveredNELByteForByte(t *testing.T) {
+	// A brief delivered with an edge NEL — which the peer's JavaScript trim
+	// leaves in place — must be echoed back with that NEL intact: the peer
+	// compares the echo against the stored brief byte for byte, and stripping
+	// the NEL with Go's broader whitespace notion would mismatch it and refuse
+	// the claim (#1169).
+	briefJSON := `{"target":"design-review-lane","decisionNeeded":"\u0085Which backend?\u0085","alternativesConsidered":["\u0085Postgres\u0085"]}`
+	var claimBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agents/worker/next-task":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(implementOfferBody(briefJSON))
+		case "/api/issues/state":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"issueId": "issue-1"})
+		case "/api/issues/claim":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &claimBody)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"claimToken": "claim-receipt"})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if _, err := client.ClaimWithReceipt(context.Background(), items[0].ID, ""); err != nil {
+		t.Fatalf("ClaimWithReceipt: %v", err)
+	}
+	echo, ok := claimBody["escalationBrief"].(map[string]any)
+	if !ok {
+		t.Fatalf("claim body = %#v, want the escalationBrief acknowledgment", claimBody)
+	}
+	const nel = "\u0085"
+	if echo["decisionNeeded"] != nel+"Which backend?"+nel {
+		t.Fatalf("echo decisionNeeded = %q, want the delivered edge NEL preserved", echo["decisionNeeded"])
+	}
+	alternatives, ok := echo["alternativesConsidered"].([]any)
+	if !ok || len(alternatives) != 1 || alternatives[0] != nel+"Postgres"+nel {
+		t.Fatalf("echo alternatives = %#v, want the delivered edge NEL preserved", echo["alternativesConsidered"])
 	}
 }
 
