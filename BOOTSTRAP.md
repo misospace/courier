@@ -713,7 +713,7 @@ The cluster canary proves the kubelet's projection and the worker pod's read
 of an asset. The checkout canary proves the chain and the model's use of the
 instruction. Neither one replaces the other.
 
-## External capacity admission (#981, #982, #983, #985)
+## External capacity admission (#981, #982, #983, #984, #985)
 
 External capacity admission gates new work on a provider's reported
 remaining quota instead of cluster resources. When enabled, the manager
@@ -974,6 +974,102 @@ Z.ai resets the 5-hour credits 5 hours after consumption, and it resets the
 weekly credits every 7 days from the order. The default origin is
 `https://api.z.ai`. A China-region account needs its own host, so set `baseURL`
 to `https://bigmodel.cn` for it.
+
+A fifth provider, `neuralwatt`, gates a capacity identity on the remaining
+included energy of a Neuralwatt Cloud subscription. The Secret entry must hold
+the account's API key, which Courier sends as `Authorization: Bearer`. The
+adapter reads the documented quota endpoint at `/v1/quota` and gates on the
+remaining percent of the subscription's included energy, lowered by the
+per-key spending allowance when the document states one: the lower of the two
+wins, so a nearly exhausted key allowance blocks even while the subscription
+still has energy. `in_overage`, or a blocked key, means no remaining
+allowance. A subscription that states no `in_overage`, a document that omits
+the key section or its allowance, or an allowance that states no `blocked`,
+fails closed as an invalid observation. Only an explicit null key section or
+allowance states that no spending limit is configured. The credit
+balance is paid overage and never gates, so an account with no subscription
+fails closed instead of gating on credits. The check takes no model name, no
+`query`, and no `maxSampleAgeSeconds`, and the document names no account, so
+it takes no `accountId`.
+
+```sh
+kubectl -n <operator-namespace> create secret generic courier-neuralwatt \
+  --from-literal=token=<api key>
+```
+
+```yaml
+# charts/courier values — a neuralwatt subscription check
+externalCapacity:
+  enabled: true
+  checks:
+    - capacityID: pool-neuralwatt
+      provider: neuralwatt
+      credentialSecretName: courier-neuralwatt
+      credentialSecretKey: token
+      blockAtPercent: 20
+      resumeAtPercent: 40
+```
+
+The quota document contract comes from the Neuralwatt quota endpoint page
+(`https://docs.neuralwatt.com/api/quota.md`), the allowance refresh rules
+from the billing FAQ (`https://docs.neuralwatt.com/billing/faq.md`), and the
+per-key allowance rules from the allowances guide
+(`https://docs.neuralwatt.com/guides/allowances.md`).
+
+The quota document carries a top-level `snapshot_at`, the ISO 8601 UTC
+instant at which Neuralwatt generated the snapshot. Courier decodes that
+field and validates it against Courier's clock before it returns any
+capacity.
+
+A snapshot older than one minute fails the reading closed as a stale
+observation. That one-minute bound is Courier's own policy, not a vendor
+guarantee. It covers the lag the docs describe, where the response can be up
+to 30 seconds old, plus transport and clock slack. A reading can trail live
+consumption by that much.
+
+A document that states no snapshot time, or a snapshot time that is not an
+RFC 3339 timestamp, is an invalid observation and fails closed. A snapshot
+stamped more than one minute ahead of Courier's clock is an invalid
+observation and fails closed. A snapshot up to one minute ahead is tolerated
+as clock skew.
+
+When a check sets `maxAgeSeconds` to a value stricter than one minute, that
+stricter bound applies to the document's age. The snapshot-age check is
+independent of the billing-period check and of `maxAgeSeconds`, which bounds
+Courier's own time since the last successful fetch. Each of them can fail
+the reading on its own.
+
+A quota document whose billing period already closed more than a minute ago
+fails closed as a stale observation, because it carries no current allowance.
+The one-minute tolerance on that check is unchanged, so a document whose
+billing period closed less than a minute before the fetch is still a current
+reading. The tolerance forgives a period that closed just before the document
+was fetched, because the upstream lag is measured directly by `snapshot_at`.
+
+Because the document is at most one minute old and a closed period is
+tolerated for at most one minute, the two tolerances compose into a bounded
+exposure of about one minute. The document never carries an allowance of
+unbounded age.
+
+Neuralwatt sells four plans, Basic, Standard, Pro, and Max, each monthly or
+annually. Every plan carries the same allowance shape, so Courier reads the
+same fields on all of them, and neither the plan name nor the subscription
+status changes what the reading means. The subscription's included energy is
+measured in kWh (kilowatt-hours), and the per-key spending allowance is
+measured in USD. The credit balance is paid overage and never gates, and the
+daily free energy is a model-specific bonus that never gates either.
+
+The included energy is a monthly allowance on every plan. On a monthly plan it
+refreshes at the renewal, and the quota document reports that renewal as the
+billing period end, so Courier reports the monthly cycle together with the
+reset instant. On an annual plan the allowance still refreshes monthly, every
+30 days from the billing start date, and the document reports only the annual
+period end, so Courier reports the monthly cycle and no reset instant. The
+per-key spending allowance states the period it refreshes on, `daily`,
+`weekly`, or `monthly`. Courier reports that cycle and reads no reset instant
+for it. Courier never derives a reset boundary of its own, and unused energy
+does not roll over into the next cycle. The reset semantics Courier reports
+belong to whichever limit bound the reading.
 
 This admission is best-effort, not an atomic reservation shared with other
 clients: it does not coordinate with other agents, Dispatch, the router, or the

@@ -39,6 +39,9 @@ type runtimeCheck struct {
 	blockedSince time.Time
 	remaining    float64
 	observedAt   time.Time
+	freshUntil   time.Time
+	resetAt      time.Time
+	resetCycle   string
 	// lastFailure is the closed-vocabulary reason of the latest fetch
 	// failure; "" means the latest fetch succeeded.
 	lastFailure string
@@ -155,7 +158,7 @@ func (r *Registry) NeedLeaderElection() bool { return false }
 func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(*rc.cfg.TimeoutSeconds)*time.Second)
 	defer cancel()
-	remaining, err := rc.provider.Remaining(callCtx)
+	observation, err := rc.provider.Observe(callCtx)
 
 	logger := log.FromContext(ctx)
 	r.mu.Lock()
@@ -175,20 +178,25 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 		// provider error strings can quote URLs that carry credentials.
 		logger.V(1).Info("external capacity fetch failed", "capacityID", rc.cfg.CapacityID, "provider", rc.cfg.ProviderName, "reason", rc.lastFailure)
 	} else {
-		// The fold forgets available across a fetch failure or a stale
-		// gap: releasing a fail-closed identity requires a reading at or
-		// above resumeAtPercent, never a retained bit plus an in-band one.
-		continuous := rc.lastFailure == "" && now.Sub(rc.observedAt) <= stalenessTTL(rc.cfg)
+		// The fold forgets available across a fetch failure, a TTL gap, or a
+		// provider-stated expiry: release from fail-closed requires a reading
+		// at or above resumeAtPercent, never a retained bit plus an in-band one.
+		continuous := rc.lastFailure == "" &&
+			now.Sub(rc.observedAt) <= stalenessTTL(rc.cfg) &&
+			(rc.freshUntil.IsZero() || !now.After(rc.freshUntil))
 		decision := rc.available && continuous
 		switch {
-		case remaining <= *rc.cfg.BlockAtPercent:
+		case observation.RemainingPercent <= *rc.cfg.BlockAtPercent:
 			decision = false
-		case remaining >= *rc.cfg.ResumeAtPercent:
+		case observation.RemainingPercent >= *rc.cfg.ResumeAtPercent:
 			decision = true
 		}
 		rc.available = decision
-		rc.remaining = remaining
+		rc.remaining = observation.RemainingPercent
 		rc.observedAt = now
+		rc.freshUntil = observation.FreshUntil
+		rc.resetAt = observation.ResetAt
+		rc.resetCycle = observation.ResetCycle
 		rc.lastFailure = ""
 	}
 	after := r.postureLocked(rc, now)
@@ -206,13 +214,15 @@ func (r *Registry) postureLocked(rc *runtimeCheck, now time.Time) Posture {
 		RemainingPercent: rc.remaining,
 		ObservedAt:       rc.observedAt,
 		BlockedSince:     rc.blockedSince,
+		ResetAt:          rc.resetAt,
+		ResetCycle:       rc.resetCycle,
 	}
 	switch {
 	case rc.lastFailure != "":
 		p.Reason = rc.lastFailure
 	case rc.observedAt.IsZero():
 		p.Reason = ReasonNeverObserved
-	case now.Sub(rc.observedAt) > stalenessTTL(rc.cfg):
+	case now.Sub(rc.observedAt) > stalenessTTL(rc.cfg) || (!rc.freshUntil.IsZero() && now.After(rc.freshUntil)):
 		p.Reason = ReasonStale
 	case rc.available:
 		p.State = StateAvailable

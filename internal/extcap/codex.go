@@ -173,12 +173,12 @@ func codexChatGPTPlan(planType string) bool {
 	return ok
 }
 
-// Remaining reads the account's rate limits and returns the remaining
+// Observe reads the account's rate limits and returns the remaining
 // allowance percentage.
-func (p *codexProvider) Remaining(ctx context.Context) (float64, error) {
+func (p *codexProvider) Observe(ctx context.Context) (Observation, error) {
 	conn, err := p.dial(ctx)
 	if err != nil {
-		return 0, err
+		return Observation{}, err
 	}
 	// CloseNow: the close handshake can wait seconds, and the observation is
 	// already complete.
@@ -187,15 +187,19 @@ func (p *codexProvider) Remaining(ctx context.Context) (float64, error) {
 
 	_, limits, err := codexExchange(ctx, conn)
 	if err != nil {
-		return 0, err
+		return Observation{}, err
 	}
 	if limits.Error != nil {
-		return 0, fmt.Errorf("codex: app-server refused the rate-limits read (jsonrpc error code %d)", limits.Error.Code)
+		return Observation{}, fmt.Errorf("codex: app-server refused the rate-limits read (jsonrpc error code %d)", limits.Error.Code)
 	}
 	if len(limits.Result) == 0 {
-		return 0, fmt.Errorf("%w: the rate-limits response carries no result", ErrInvalid)
+		return Observation{}, fmt.Errorf("%w: the rate-limits response carries no result", ErrInvalid)
 	}
-	return codexRemaining(limits.Result, p.cfg.AccountID, p.now())
+	remaining, err := codexRemaining(limits.Result, p.cfg.AccountID, p.now())
+	if err != nil {
+		return Observation{}, err
+	}
+	return Observation{RemainingPercent: remaining}, nil
 }
 
 // codexExchange runs the handshake and the rate-limits read over one open
