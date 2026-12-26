@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.1.32](https://github.com/misospace/courier/compare/v0.1.31...v0.1.32) (2026-12-26)
+
+
+### Features
+
+* **console:** match Dispatch's navigation and use the full window for operational views ([#1188](https://github.com/misospace/courier/issues/1188)) ([1ff6bf8](https://github.com/misospace/courier/commit/1ff6bf8c9c0805ed454b2113c11f3b6813ebc52a))
+* **controller:** opt in to approval trust for the configured PR reviewer across repositories ([#1180](https://github.com/misospace/courier/issues/1180)) ([#1194](https://github.com/misospace/courier/issues/1194)) ([7ef03fe](https://github.com/misospace/courier/commit/7ef03fea5b6bca08eb7244dddbd424419ea2e8f6))
+* **controller:** record lost workspaces after capacity exhaustion ([#1177](https://github.com/misospace/courier/issues/1177)) ([364f2ed](https://github.com/misospace/courier/commit/364f2edcd8c0b4de5535e3d001715f70cd3493b1))
+* **observability:** expose binding availability transitions and retirement ([#1179](https://github.com/misospace/courier/issues/1179)) ([#1199](https://github.com/misospace/courier/issues/1199)) ([6b8c876](https://github.com/misospace/courier/commit/6b8c8763b1bb0407a34c93ea70dba575752681ed))
+
+
+### Bug Fixes
+
+* **console:** require an http(s) scheme on discovered OIDC endpoints ([#1202](https://github.com/misospace/courier/issues/1202)) ([898aaea](https://github.com/misospace/courier/commit/898aaea52ea851724d00770b896974b5a238906b))
+* **devenv:** keep mise shim writes in the per-run toolchain cache ([#1190](https://github.com/misospace/courier/issues/1190)) ([3ee2795](https://github.com/misospace/courier/commit/3ee279595975fa01ba64ee0b50d6367b3d0ad4d3))
+* **github:** bound aggregate bytes of operator check reads ([#1050](https://github.com/misospace/courier/issues/1050)) ([#1187](https://github.com/misospace/courier/issues/1187)) ([df99016](https://github.com/misospace/courier/commit/df990168753301884af7354788f4bb60e08b7969))
+* **images:** check that both baked controller-gen versions match ([#1192](https://github.com/misospace/courier/issues/1192)) ([04ec401](https://github.com/misospace/courier/commit/04ec40107bcdd7701d28c1fd29393e540038c741))
+
+
+### Documentation
+
+* **native:** clarify what the manual canary proves ([#1183](https://github.com/misospace/courier/issues/1183)) ([#1195](https://github.com/misospace/courier/issues/1195)) ([3c5be6e](https://github.com/misospace/courier/commit/3c5be6e0bd285621f8463cbae468a20bfa65357e))
+* qualify gateway-owned ChatGPT subscription capacity observation ([#1101](https://github.com/misospace/courier/issues/1101)) ([#1205](https://github.com/misospace/courier/issues/1205)) ([c600b12](https://github.com/misospace/courier/commit/c600b12b5e730ef01c2ec9c28c4f726ffe0f73a4))
+
+
+### Refactors
+
+* **msuivendor:** share one safe-relative-path predicate, drop redundant re-parse ([#1197](https://github.com/misospace/courier/issues/1197)) ([22b2413](https://github.com/misospace/courier/commit/22b241307508cc7d3596099769f5e0fcc5da58ac))
+
 ## [0.1.31](https://github.com/misospace/courier/compare/v0.1.30...v0.1.31) (2026-12-24)
 
 
