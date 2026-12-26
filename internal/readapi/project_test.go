@@ -55,11 +55,12 @@ func TestProjectRunDetailCoordinatorIncarnation(t *testing.T) {
 		beat  *courierv1alpha1.Heartbeat
 		want  CoordinatorIncarnationHealth
 	}{
-		{"running heartbeat", courierv1alpha1.PhaseRunning, beat, CoordinatorIncarnationHealth{State: IncarnationCurrent}},
+		{"running heartbeat", courierv1alpha1.PhaseRunning, beat, CoordinatorIncarnationHealth{State: IncarnationHistorical, Note: IncarnationNoteHeartbeatHistorical}},
+		{"claimed retained heartbeat", courierv1alpha1.PhaseClaimed, beat, CoordinatorIncarnationHealth{State: IncarnationHistorical, Note: IncarnationNoteHeartbeatHistorical}},
 		{"running without heartbeat", courierv1alpha1.PhaseRunning, nil, CoordinatorIncarnationHealth{State: IncarnationUnknown, Note: IncarnationNoteNoHeartbeat}},
 		{"pending without heartbeat", courierv1alpha1.PhasePending, nil, CoordinatorIncarnationHealth{State: IncarnationUnknown, Note: IncarnationNoteNoHeartbeat}},
-		{"done with retained heartbeat", courierv1alpha1.PhaseDone, beat, CoordinatorIncarnationHealth{State: IncarnationUnknown, Note: IncarnationNoteExecutionEnded}},
-		{"verifying with heartbeat", courierv1alpha1.PhaseVerifying, beat, CoordinatorIncarnationHealth{State: IncarnationUnknown, Note: IncarnationNoteExecutionEnded}},
+		{"done with retained heartbeat", courierv1alpha1.PhaseDone, beat, CoordinatorIncarnationHealth{State: IncarnationHistorical, Note: IncarnationNoteExecutionEnded}},
+		{"verifying with heartbeat", courierv1alpha1.PhaseVerifying, beat, CoordinatorIncarnationHealth{State: IncarnationHistorical, Note: IncarnationNoteExecutionEnded}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -339,8 +339,8 @@ type TerminalDiagnosticSummary struct {
 type RunDetail struct {
 	RunSummary  `json:",inline"`
 	Coordinator *CoordinatorDiagnostic `json:"coordinator,omitempty"`
-	// Incarnation states the durable evidence for the current coordinator
-	// incarnation; unknown is explicit when the object cannot name one.
+	// Incarnation states the durable evidence for the run's coordinator
+	// incarnations; neither state attests a current coordinator pod.
 	Incarnation CoordinatorIncarnationHealth `json:"incarnation"`
 
 	Checkpoint        CheckpointHealth      `json:"checkpoint"`
@@ -405,8 +405,9 @@ type TokenUsageView struct {
 
 // CoordinatorIncarnationHealth is the bounded, object-only view of the run's
 // coordinator pod incarnations. The read model reads no pods, so every field
-// derives from durable run status: the block names what the object proves and
-// says "unknown" where it cannot answer. Pod UIDs never cross this surface.
+// derives from durable run status: the state is historical when a retained
+// heartbeat is all the object holds and unknown when it names no incarnation;
+// neither attests a current pod. Pod UIDs never cross this surface.
 type CoordinatorIncarnationHealth struct {
 	State           string `json:"state"`
 	Started         bool   `json:"started"`

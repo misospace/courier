@@ -936,12 +936,15 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	// the two surfaces state one fact.
 	detail.Incarnation.Started = run.Status.StartedAt != nil && !run.Status.StartedAt.Time.IsZero()
 	detail.Incarnation.Restarts = run.Status.Restarts
+	// A recorded heartbeat is retained across pod loss, so it is history of the
+	// last-heartbeat incarnation, never a current-pod attestation.
 	if run.Status.Heartbeat == nil {
 		detail.Incarnation.Note = IncarnationNoteNoHeartbeat
 	} else if phaseConsumesCapacity(run.Status.Phase) {
-		detail.Incarnation.State = IncarnationCurrent
-		detail.Incarnation.Note = ""
+		detail.Incarnation.State = IncarnationHistorical
+		detail.Incarnation.Note = IncarnationNoteHeartbeatHistorical
 	} else {
+		detail.Incarnation.State = IncarnationHistorical
 		detail.Incarnation.Note = IncarnationNoteExecutionEnded
 	}
 

@@ -332,7 +332,7 @@ type RunDetailResult struct {
 		LastHeartbeatAt string `json:"lastHeartbeatAt"`
 		Freshness       string `json:"freshness"`
 	}
-	// Incarnation is the bounded, object-only coordinator view: current or
+	// Incarnation is the bounded, object-only coordinator view: historical or
 	// unknown, with no live pod lookup or per-incarnation restart history.
 	Incarnation struct {
 		State           string `json:"state"`

@@ -74,19 +74,24 @@ const (
 	FreshnessUnknown Freshness = "Unknown"
 )
 
+// Incarnation states never attest a current coordinator pod: the durable run
+// object retains its last heartbeat across pod loss, so a heartbeat names only
+// the last-heartbeat incarnation. Historical means a heartbeat is recorded and
+// is history; unknown means the object cannot name any incarnation.
+const (
+	IncarnationHistorical = "historical"
+	IncarnationUnknown    = "unknown"
+
+	IncarnationNoteNoHeartbeat         = "no heartbeat recorded: the run object cannot name the coordinator incarnation"
+	IncarnationNoteHeartbeatHistorical = "heartbeat recorded: it names the last-heartbeat incarnation; the run object cannot attest a current coordinator pod"
+	IncarnationNoteExecutionEnded      = "execution ended: a retained heartbeat is history, not the live incarnation"
+)
+
 // Attempt classes answer the list-level question "is this the live attempt at
 // the work, or a record of one that ended?". Every class derives from durable
 // controller state — the phase's terminality, whether the reaper manages that
 // phase, and the retention holds the controller itself gates on — never from
 // the object's age, and never from an inferred TTL.
-const (
-	IncarnationCurrent = "current"
-	IncarnationUnknown = "unknown"
-
-	IncarnationNoteNoHeartbeat    = "no heartbeat recorded: the run object cannot name the coordinator incarnation"
-	IncarnationNoteExecutionEnded = "execution ended: a retained heartbeat is history, not the live incarnation"
-)
-
 const (
 	// AttemptCurrent: the phase is not terminal, so this attempt can still act.
 	AttemptCurrent = "current"

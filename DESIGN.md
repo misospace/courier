@@ -4560,8 +4560,10 @@ what this object proves, and a non-terminal run with no heartbeat is `Unknown`
 rather than absent. Row and detail cannot state two values for shared state: the
 detail embeds the row, and both read one heartbeat, publication, and
 retention-expiry computation. Detail also carries an object-only coordinator-
-incarnation block (current or unknown, started, restart count, no restart
-history, and no pod UIDs).
+incarnation block: `historical` when a heartbeat is recorded and `unknown` when
+the object names no incarnation — a retained heartbeat proves the last-heartbeat
+incarnation only, never a current pod — plus started, restart count, no restart
+history, and no pod UIDs.
 
 ### Semantic operator actions API
 
