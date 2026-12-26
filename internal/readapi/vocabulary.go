@@ -85,6 +85,7 @@ const (
 	IncarnationNoteNoHeartbeat         = "no heartbeat recorded: the run object cannot name the coordinator incarnation"
 	IncarnationNoteHeartbeatHistorical = "heartbeat recorded: it names the last-heartbeat incarnation; the run object cannot attest a current coordinator pod"
 	IncarnationNoteExecutionEnded      = "execution ended: a retained heartbeat is history, not the live incarnation"
+	IncarnationNoteAwaitingReadmission = "awaiting re-admission: a retained heartbeat is history, not a live incarnation"
 )
 
 // Attempt classes answer the list-level question "is this the live attempt at

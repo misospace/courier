@@ -943,9 +943,14 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	} else if phaseConsumesCapacity(run.Status.Phase) {
 		detail.Incarnation.State = IncarnationHistorical
 		detail.Incarnation.Note = IncarnationNoteHeartbeatHistorical
-	} else {
+	} else if phaseIsTerminal(run.Status.Phase) || run.Status.Phase == courierv1alpha1.PhaseVerifying {
 		detail.Incarnation.State = IncarnationHistorical
 		detail.Incarnation.Note = IncarnationNoteExecutionEnded
+	} else {
+		// A launch-failure rollback keeps the heartbeat in Pending: the attempt
+		// is deferred, not ended.
+		detail.Incarnation.State = IncarnationHistorical
+		detail.Incarnation.Note = IncarnationNoteAwaitingReadmission
 	}
 
 	if diag := run.Status.TerminalDiagnostic; diag != nil {

@@ -59,6 +59,7 @@ func TestProjectRunDetailCoordinatorIncarnation(t *testing.T) {
 		{"claimed retained heartbeat", courierv1alpha1.PhaseClaimed, beat, CoordinatorIncarnationHealth{State: IncarnationHistorical, Note: IncarnationNoteHeartbeatHistorical}},
 		{"running without heartbeat", courierv1alpha1.PhaseRunning, nil, CoordinatorIncarnationHealth{State: IncarnationUnknown, Note: IncarnationNoteNoHeartbeat}},
 		{"pending without heartbeat", courierv1alpha1.PhasePending, nil, CoordinatorIncarnationHealth{State: IncarnationUnknown, Note: IncarnationNoteNoHeartbeat}},
+		{"pending retained heartbeat", courierv1alpha1.PhasePending, beat, CoordinatorIncarnationHealth{State: IncarnationHistorical, Note: IncarnationNoteAwaitingReadmission}},
 		{"done with retained heartbeat", courierv1alpha1.PhaseDone, beat, CoordinatorIncarnationHealth{State: IncarnationHistorical, Note: IncarnationNoteExecutionEnded}},
 		{"verifying with heartbeat", courierv1alpha1.PhaseVerifying, beat, CoordinatorIncarnationHealth{State: IncarnationHistorical, Note: IncarnationNoteExecutionEnded}},
 	}
