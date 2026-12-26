@@ -605,6 +605,24 @@ func TestReapFailedPermanentRefusalReportReaps(t *testing.T) {
 	}
 }
 
+func TestReapFailedNotRequiredReportReaps(t *testing.T) {
+	src := &admissionSource{}
+	run := admissionRun("not-required", "local", courierv1alpha1.PhaseFailed)
+	run.CreationTimestamp = metav1.NewTime(reapClock.Add(-72 * time.Hour))
+	run.Status.FinishedAt = &metav1.Time{Time: reapClock.Add(-11 * time.Minute)}
+	withLifecycleReported(run, metav1.ConditionTrue, lifecycleReportNotRequiredReason)
+	withReapMarker(run, failedAtAnnotation, reapClock.Add(-11*time.Minute))
+	c := phaseClient(t, run)
+	reconciler := terminalReapReconciler(c, src, reapClock, -1)
+
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("not-required")); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if err := c.Get(context.Background(), admissionKey("not-required"), &courierv1alpha1.CoderRun{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("get run = %v, want NotFound; an unacquired run owes no report and satisfies the settled gate", err)
+	}
+}
+
 func TestReapFailedUnknownReportParks(t *testing.T) {
 	src := &admissionSource{}
 	run := admissionRun("unknown", "local", courierv1alpha1.PhaseFailed)
