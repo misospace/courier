@@ -567,6 +567,45 @@ func TestClaimWithoutBriefSendsNoAcknowledgment(t *testing.T) {
 	}
 }
 
+func TestFollowupPrClaimPostsNoIssueClaimForABriefBearingHandout(t *testing.T) {
+	// Dispatch ships the inbound brief on a matching followup-pr hand-out, but
+	// the hand-off is consumed only by the destination's issue claim — the one
+	// endpoint Dispatch fences on the brief echo — and the PR-fix hand-out
+	// acknowledgement carries no brief. The linked issue is a separate work
+	// item, so a brief-bearing followup-pr claim posts no issue claim and no
+	// echo; the strict server fails this test if this path ever posts one
+	// (#1169).
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected request %s %s: the followup-pr claim path posts no issue claim", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.WithOwnershipBindings(map[string]string{"local": "normal"})
+	id := EncodeWorkID(Task{
+		Type:              "followup-pr",
+		PullRequest:       &PullRequest{Repo: "acme/widgets", Number: 42},
+		PRFixItem:         &PRFixItem{ID: "fix-9", Generation: 4, HandoutToken: "hand-4", OriginalClaimant: "local"},
+		inboundEscalation: inboundTestBrief(),
+	})
+	receipt, err := client.ClaimWithReceipt(context.Background(), id, "", inboundTestBrief())
+	if err != nil {
+		t.Fatalf("ClaimWithReceipt: %v", err)
+	}
+	var value dispatchContext
+	if err := json.Unmarshal([]byte(receipt), &value); err != nil {
+		t.Fatalf("decode receipt %q: %v", receipt, err)
+	}
+	if value.PRFixID != "fix-9" || value.Generation != 4 {
+		t.Fatalf("receipt = %#v, want the PR-fix attempt receipt", value)
+	}
+	if value.ClaimToken != "" {
+		t.Fatalf("receipt = %#v, want no issue claim token for a followup-pr handout", value)
+	}
+}
+
 func TestClaimAcknowledgmentRefusalIsClassifiedTerminal(t *testing.T) {
 	// The mismatched-echo refusal: the peer refuses the claim with HTTP 409
 	// before any lease or label write because the acknowledgment does not

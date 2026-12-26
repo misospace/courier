@@ -1136,6 +1136,10 @@ func (c *HTTPClient) ClaimWithReceipt(ctx context.Context, id, existingContext s
 		if err := c.refuseOwnership(ctx, d); err != nil {
 			return "", err
 		}
+		// The escalation hand-off is consumed only by the destination's issue
+		// claim — the one endpoint Dispatch fences on the brief echo — and the
+		// linked issue is a separate work item, so this path posts no issue
+		// claim and no echo even when the hand-out carried a brief (#1169).
 		return encodeDispatchContext(existingContext, "", d.PRFixID, d.Generation), nil
 	}
 	if d.IssueID == "" {
