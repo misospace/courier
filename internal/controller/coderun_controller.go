@@ -780,9 +780,13 @@ func (r *CoderRunReconciler) reconcileTerminal(ctx context.Context, run *courier
 		return retryResult, nil
 	}
 	// Capacity availability is independent of source reporting. Persist it
-	// before a pending or unsupported lifecycle report can return early.
+	// before a pending or unsupported lifecycle report can return early, and
+	// observe workspace accessibility while the run is retained.
 	if isCapacityExhaustionRun(run) {
 		if err := r.recordCapacityCooldown(ctx, run); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.observeCapacityWorkspaceLoss(ctx, run); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -3356,6 +3360,11 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	}
 	if !reflect.DeepEqual(before.Status.WorkspaceSafety, after.Status.WorkspaceSafety) {
 		fields.WorkspaceSafety = after.Status.WorkspaceSafety
+	}
+	// WorkspaceLoss is set-once: the first loss observation is final, so it is
+	// emitted only on the nil-to-set transition (#1175).
+	if before.Status.WorkspaceLoss == nil && after.Status.WorkspaceLoss != nil {
+		fields.WorkspaceLoss = after.Status.WorkspaceLoss
 	}
 	// SourceReceipt is replaceable, not set-once: a re-claim around admission
 	// rotates the source fencing token, and settlement must fence against the

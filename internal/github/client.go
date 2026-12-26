@@ -28,6 +28,11 @@ const (
 	// maxCheckPages bounds the check-runs and commit-status walks so a
 	// misreporting forge cannot make the operator accumulate pages forever.
 	maxCheckPages = 1000
+	// maxCheckReadBytes bounds the aggregate response bytes GetCheckRuns and
+	// GetCommitStatuses materialize across pages: four 1 MiB response pages.
+	// Even one result from each walk stays a small fraction of the manager's
+	// 128Mi memory limit, while ordinary check listings fit easily.
+	maxCheckReadBytes = 4 << 20
 )
 
 // defaultRequestTimeout bounds one GitHub request end to end: the connection
@@ -711,12 +716,16 @@ func headFilterPageQuery(headOwner, branch string, page int) string {
 
 // GetCheckRuns reads all CI checks for a commit, branch, or tag ref.
 func (c *Client) GetCheckRuns(ctx context.Context, owner, repo, ref string) (CheckRuns, error) {
+	ctx = forge.WithDefaultReadByteBudget(ctx, maxCheckReadBytes)
 	endpoint := repoEndpoint(owner, repo, "commits", ref, "check-runs")
 	var out CheckRuns
 	for page := 1; ; page++ {
 		var current CheckRuns
 		err := c.doJSONQuery(ctx, http.MethodGet, endpoint, pageQuery(page), nil, &current)
 		if err != nil {
+			if errors.Is(err, forge.ErrReadTooLarge) {
+				return CheckRuns{}, fmt.Errorf("GitHub check-runs response exceeded the aggregate read byte bound: %w", err)
+			}
 			return CheckRuns{}, err
 		}
 		if page == 1 {
@@ -742,12 +751,16 @@ func (c *Client) GetCheckRuns(ctx context.Context, owner, repo, ref string) (Che
 
 // GetCommitStatuses reads all legacy statuses for a commit, branch, or tag ref.
 func (c *Client) GetCommitStatuses(ctx context.Context, owner, repo, ref string) (CommitStatuses, error) {
+	ctx = forge.WithDefaultReadByteBudget(ctx, maxCheckReadBytes)
 	endpoint := repoEndpoint(owner, repo, "commits", ref, "status")
 	var out CommitStatuses
 	for page := 1; ; page++ {
 		var current CommitStatuses
 		err := c.doJSONQuery(ctx, http.MethodGet, endpoint, pageQuery(page), nil, &current)
 		if err != nil {
+			if errors.Is(err, forge.ErrReadTooLarge) {
+				return CommitStatuses{}, fmt.Errorf("GitHub commit-status response exceeded the aggregate read byte bound: %w", err)
+			}
 			return CommitStatuses{}, err
 		}
 		if page == 1 {

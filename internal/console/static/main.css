@@ -2,6 +2,17 @@
    every color here is a --ms-* token or a color-mix of one. Dark comes from
    the .ms-dark class the shared theme controller manages — no local palette. */
 * { box-sizing: border-box; }
+:root {
+  /* One gutter steps 16 → 24 → 32px with the viewport and pads nav, main,
+     and footer alike, so the shell edges stay aligned at every width. */
+  --ms-console-gutter: var(--ms-space-4);
+}
+@media (min-width: 40rem) {
+  :root { --ms-console-gutter: var(--ms-space-6); }
+}
+@media (min-width: 64rem) {
+  :root { --ms-console-gutter: var(--ms-space-8); }
+}
 body {
   margin: 0;
   font-family: var(--ms-font-sans);
@@ -15,82 +26,150 @@ nav {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--ms-space-4);
-  padding: var(--ms-space-2_5) var(--ms-space-6);
+  column-gap: var(--ms-space-6);
+  row-gap: var(--ms-space-3);
+  padding: var(--ms-space-4) var(--ms-console-gutter);
   background: var(--ms-card);
   border-bottom: 1px solid var(--ms-border);
 }
-nav .brand {
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ms-space-3);
   color: var(--ms-foreground);
-  font-weight: var(--ms-font-semibold);
-  margin-right: var(--ms-space-3);
+  text-decoration: none;
+  flex-shrink: 0;
 }
-nav a {
-  color: var(--ms-primary);
+.brand-icon { flex-shrink: 0; }
+.brand-name {
+  font-size: var(--ms-text-lg);
+  font-weight: var(--ms-font-bold);
+  line-height: 1;
+}
+.nav-links {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ms-space-1);
+  margin: 0;
+  padding: 0;
+}
+.nav-links a {
+  color: var(--ms-muted-foreground);
+  font-size: var(--ms-text-sm);
   text-decoration: none;
   padding: var(--ms-space-1) var(--ms-space-2);
   border-radius: var(--ms-radius-sm);
 }
-nav a:hover {
+.nav-links a:hover {
+  color: var(--ms-foreground);
+  background: var(--ms-accent);
+}
+.nav-links a[aria-current="page"] {
   background: var(--ms-accent);
   color: var(--ms-accent-foreground);
-  text-decoration: underline;
+  font-weight: var(--ms-font-medium);
 }
-nav a.active {
-  background: var(--ms-accent);
-  color: var(--ms-accent-foreground);
-}
-.theme-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--ms-space-1);
-}
-.theme-switch-label {
+/* Below 640px the inline list yields to a disclosure menu, so nav items
+   collapse before they can crowd the right-hand controls. */
+.nav-links-inline { display: none; }
+.nav-menu summary {
+  cursor: pointer;
   color: var(--ms-muted-foreground);
   font-size: var(--ms-text-sm);
-  margin-right: var(--ms-space-1);
-}
-.theme-switch button {
-  padding: var(--ms-space-1) var(--ms-space-2_5);
-  border: 1px solid var(--ms-input);
+  padding: var(--ms-space-1) var(--ms-space-2);
   border-radius: var(--ms-radius-sm);
-  background: var(--ms-background);
+  list-style: none;
+}
+.nav-menu summary::-webkit-details-marker { display: none; }
+.nav-menu summary:hover {
   color: var(--ms-foreground);
-  font-family: inherit;
-  font-size: var(--ms-text-sm);
-  line-height: var(--ms-leading-sm);
+  background: var(--ms-accent);
+}
+.nav-menu[open] .nav-links {
+  flex-direction: column;
+  align-items: flex-start;
+  padding-top: var(--ms-space-2);
+}
+@media (min-width: 40rem) {
+  .nav-links-inline { display: flex; }
+  .nav-menu { display: none; }
+}
+.app-version {
+  color: var(--ms-muted-foreground);
+  font-size: var(--ms-text-xs);
+  flex-shrink: 0;
+}
+.nav-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--ms-space-2);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.nav-controls .signout { margin: 0; }
+.nav-icon-link,
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ms-control-height-sm);
+  height: var(--ms-control-height-sm);
+  border: none;
+  border-radius: var(--ms-radius-md);
+  background: transparent;
+  color: var(--ms-muted-foreground);
   cursor: pointer;
 }
-.theme-switch button:hover {
+.nav-icon-link:hover,
+.theme-toggle:hover {
+  color: var(--ms-foreground);
   background: var(--ms-accent);
-  color: var(--ms-accent-foreground);
 }
-.theme-switch button[aria-pressed="true"] {
-  background: var(--ms-accent);
-  color: var(--ms-accent-foreground);
-  border-color: var(--ms-muted-foreground);
-  font-weight: var(--ms-font-semibold);
-}
-.theme-switch button:focus-visible {
+.nav-icon-link:focus-visible,
+.theme-toggle:focus-visible {
   outline: 2px solid var(--ms-ring);
   outline-offset: 2px;
 }
-nav .signout { margin-left: auto; }
-nav .signout button { cursor: pointer; }
-nav .signout button:hover {
-  background: var(--ms-accent);
-  color: var(--ms-accent-foreground);
-}
+.nav-icon { width: 1.25rem; height: 1.25rem; }
+/* The icon follows the stored preference via data-ms-icon; the server renders
+   the default (system) so the control is truthful before or without JS. */
+.theme-icon { width: 1.25rem; height: 1.25rem; display: none; }
+.theme-toggle[data-ms-icon="light"] .theme-icon-light,
+.theme-toggle[data-ms-icon="dark"] .theme-icon-dark,
+.theme-toggle[data-ms-icon="system"] .theme-icon-system { display: block; }
 a:focus-visible {
   outline: 2px solid var(--ms-ring);
   outline-offset: 2px;
 }
 main {
   flex: 1;
-  max-width: 60rem;
   width: 100%;
-  margin: 0 auto;
-  padding: var(--ms-space-6);
+  padding: var(--ms-space-6) var(--ms-console-gutter);
+}
+main h1 {
+  margin: 0 0 var(--ms-space-4);
+  font-size: var(--ms-text-2xl);
+  line-height: var(--ms-leading-2xl);
+  font-weight: var(--ms-font-semibold);
+}
+main h2 {
+  margin: 0 0 var(--ms-space-2);
+  font-size: var(--ms-text-lg);
+  font-weight: var(--ms-font-semibold);
+}
+main h3 {
+  margin: var(--ms-space-4) 0 var(--ms-space-2);
+  font-size: var(--ms-text-base);
+  font-weight: var(--ms-font-semibold);
+}
+/* Prose keeps a readable measure; tables, cards, and forms own the full
+   width instead. */
+main p { max-width: 75ch; }
+.ms-table-scroll:focus-visible {
+  outline: 2px solid var(--ms-ring);
+  outline-offset: 2px;
 }
 .state {
   padding: var(--ms-space-3) var(--ms-space-4);
@@ -154,7 +233,7 @@ a.button {
   cursor: pointer;
 }
 footer {
-  padding: var(--ms-space-3) var(--ms-space-6);
+  padding: var(--ms-space-3) var(--ms-console-gutter);
   color: var(--ms-muted-foreground);
   font-size: var(--ms-text-sm);
   border-top: 1px solid var(--ms-border);
@@ -275,6 +354,39 @@ table.runs td a { color: var(--ms-primary); text-decoration: underline; }
    unavailable, or unknown reading never looks like a healthy one. */
 section { margin-bottom: var(--ms-space-8); }
 section h2 { margin-bottom: var(--ms-space-2); }
+/* Overview summary cards and panel sections: at-a-glance counts on top,
+   each detail section a card that contains its table. */
+.summary-cards {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: var(--ms-space-4);
+  margin: 0 0 var(--ms-space-6);
+  padding: 0;
+}
+.summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ms-space-1);
+  padding: var(--ms-space-4);
+}
+.summary-label {
+  color: var(--ms-muted-foreground);
+  font-size: var(--ms-text-sm);
+}
+.summary-value {
+  font-size: var(--ms-text-2xl);
+  font-weight: var(--ms-font-semibold);
+  line-height: var(--ms-leading-2xl);
+}
+.summary-note {
+  color: var(--ms-muted-foreground);
+  font-size: var(--ms-text-xs);
+}
+.panel {
+  padding: var(--ms-space-4);
+  margin-bottom: var(--ms-space-6);
+}
 .badge {
   display: inline-block;
   padding: var(--ms-space-0_5) var(--ms-space-2);
