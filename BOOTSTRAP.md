@@ -343,6 +343,26 @@ LaneProfile; bindings sharing a profile share its concurrency and suspend gate.
 Dispatch uses the agent token for `next-task`, claim/status, unclaim, and
 task-report requests.
 
+A binding can also poll fallback queue lanes in order. Set
+`fallbackQueueLanes` on a `dispatch.lanes` entry, or set
+`dispatch.fallbackQueueLanes` with the shorthand `queueLane` and
+`laneProfile`. The primary queue is always polled first. The binding polls a
+fallback lane only when the previous queue returns an explicit idle answer. It
+stops at the first assignment, and it stops on an error, refusal, or ambiguous
+answer. All queues for the binding share its LaneProfile capacity, cooldown,
+and suspend gate. A fallback list cannot name a blank queue lane, repeat a
+queue lane, or repeat the primary queue lane. A dedicated rebase executor
+(`rebaseExecutor: true`) cannot declare fallback lanes. For example:
+
+```yaml
+dispatch:
+  lanes:
+    - agentName: courier-cloud
+      laneProfile: minimax
+      queueLane: frontier
+      fallbackQueueLanes: [local]
+```
+
 ## Manual first run
 
 Install the chart, then apply a lane and a manual run:

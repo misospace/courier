@@ -64,6 +64,12 @@ const (
 	reasonMalformedResponse   = "malformed-response"
 	reasonUnsupportedTaskType = "unsupported-task-type"
 	reasonInvalidDescriptor   = "invalid-descriptor"
+	// reasonAmbiguousTaskResponse names a queue answer that neither offers
+	// work nor says the queue is idle: an idle answer marked runnable, or a
+	// work type without a runnable offer. It is its own class because such
+	// an answer may never be read as the idle answer that permits the next
+	// queue lane.
+	reasonAmbiguousTaskResponse = "ambiguous-task-response"
 
 	// Rebase-only intake contract reasons (#715, dispatch#1533). They name
 	// the exact failed negotiation shape so a version-skewed deployment is
@@ -120,7 +126,7 @@ func reasonVocabulary() map[string][]string {
 	return map[string][]string{
 		connector.SignalExclusion:     {connector.ReasonOverflow},
 		connector.SignalAck:           {reasonAckOK, reasonAckMissing, reasonAckInvalid, reasonAckVersionUnsupported},
-		connector.SignalProtocolError: {reasonTransportError, reasonAuthError, reasonHTTP4xx, reasonHTTP5xx, reasonMalformedResponse, reasonUnsupportedTaskType, reasonInvalidDescriptor, reasonRebaseCapabilityMissing, reasonRebaseCapabilityInvalid, reasonRebaseCapabilityVersion, reasonRebaseScopeWrong, reasonRebaseScopeUnenforced, reasonRebaseCapabilityDenied, reasonRebaseFilterIgnored, reasonRebaseTaskInvalid, reasonRebaseDeclined, reasonOwnershipEvidenceMissing, reasonOwnershipClaimantUnknown, reasonOwnershipLaneMismatch},
+		connector.SignalProtocolError: {reasonTransportError, reasonAuthError, reasonHTTP4xx, reasonHTTP5xx, reasonMalformedResponse, reasonUnsupportedTaskType, reasonInvalidDescriptor, reasonAmbiguousTaskResponse, reasonRebaseCapabilityMissing, reasonRebaseCapabilityInvalid, reasonRebaseCapabilityVersion, reasonRebaseScopeWrong, reasonRebaseScopeUnenforced, reasonRebaseCapabilityDenied, reasonRebaseFilterIgnored, reasonRebaseTaskInvalid, reasonRebaseDeclined, reasonOwnershipEvidenceMissing, reasonOwnershipClaimantUnknown, reasonOwnershipLaneMismatch},
 		connector.SignalReport:        {reasonReportPublished, reasonReportUnsupported, reasonReportRetryable, reasonReportPermanentRefusal},
 		connector.SignalRevalidation:  {reasonRevalidationCurrent, reasonRevalidationStaleHead, reasonRevalidationClosedUnmerged, reasonRevalidationMerged},
 		connector.SignalIdentity:      {reasonIdentityGenerationAdvanced, reasonIdentitySuperseded, reasonIdentityClaimReleased, reasonIdentityFenceHeld, reasonIdentityFenceGone, reasonIdentityOpportunityMissing, reasonIdentityHeadSuperseded, reasonIdentityFenceSettled, reasonIdentityRequeueStaleGeneration, reasonIdentityRequeueSuperseded, reasonIdentityRequeueItemClosed, reasonIdentityRequeueHumanHold},

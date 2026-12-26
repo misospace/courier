@@ -24,7 +24,7 @@
   registrations plus the five zap.Options.BindFlags flags and the kubeconfig
   flag controller-runtime's client/config init registers.
   TestGoFlagRegistriesMatchBinaries pins this list to that source. */}}
-{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "trust-pr-reviewer-approvals" "trust-pr-reviewer-owner" "trust-pr-reviewer-registration" "trusted-reviewer" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
+{{- $managerKnownFlags := (list "bootstrap-lane-profiles-file" "broker-tokenreview-cluster-role" "completion-advisory-mode" "completion-advisory-model" "context7-mcp-url" "contribute-admission-bind" "contribute-admission-key" "contribute-admission-key-secret" "contribute-read-key" "contribute-read-key-secret" "cron-poll-interval" "cron-schedules-file" "dependency-cache-port" "dependency-cache-service" "dispatch-agent-name" "dispatch-base-url" "dispatch-enabled" "dispatch-fallback-queue-lanes" "dispatch-http-timeout" "dispatch-lane" "dispatch-lane-binding" "dispatch-poll-interval" "dispatch-pr-fix-exclusions" "dispatch-queue-lane" "dispatch-rebase-capable" "dispatch-rebase-executor" "dispatch-rebase-lane" "done-retention" "evidence-intake-bind" "evidence-intake-key-secret" "evidence-intake-service" "executor-environment-secret" "executor-image" "external-capacity-checks-file" "failed-retention" "forge-providers-file" "git-author-email" "git-author-name" "git-committer-email" "git-committer-name" "git-credential-secret" "git-guard-forge-cidrs" "git-remote-template" "git-token-key" "github-app-endpoint" "github-app-id" "github-app-installation-id" "github-app-owner" "github-app-private-key-name" "github-app-private-key-secret" "github-credential-secret" "github-mcp-url" "github-token-key" "harness-image" "health-probe-bind-address" "kubeconfig" "label-source-enabled" "label-source-fix-label" "label-source-lane" "label-source-poll-interval" "label-source-repos" "label-source-trigger-label" "lane-runtime-image" "leader-elect" "leader-election-id" "legacy-git-guard-egress-cidrs" "metrics-bind-address" "metrics-mcp-url" "model-gateway-cidr" "model-gateway-key-name" "model-gateway-key-secret" "model-gateway-port" "model-gateway-url" "needs-human-retention" "observer-credential-key" "observer-credential-secret" "opencode-agent" "operator-api-bind" "operator-api-token-key" "operator-api-token-secret" "owned-namespace" "pr-reviewer-identity" "probe-image" "provisioning-collision-grace" "readapi-bind" "readapi-token-key" "readapi-token-secret" "rebase-model-assist" "rebase-model-gateway-key-name" "rebase-model-gateway-key-secret" "rebase-model-gateway-url" "run-namespace" "secure-mode" "skill-bundles-file" "terminal-audit-keep" "trust-pr-reviewer-approvals" "trust-pr-reviewer-owner" "trust-pr-reviewer-registration" "trusted-reviewer" "work-item-comment-credential-key" "work-item-comment-credential-secret" "zap-devel" "zap-encoder" "zap-log-level" "zap-stacktrace-level" "zap-time-encoding") }}
 {{- /* Explicit args win under Go flag-package semantics, so a two-token
   value counts like the inline form and the chart never appends its own
   value behind it (#1006). The booleans dispatch-enabled and
@@ -32,7 +32,7 @@
   behind Go's first-non-flag boundary is never parsed, so the chart injects
   it like any other values-derived flag. */}}
 {{- $laneScan := dict }}
-{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "executor-image" "opencode-agent" "github-mcp-url" "context7-mcp-url" "metrics-mcp-url" "dispatch-enabled" "dispatch-base-url" "dispatch-agent-name" "dispatch-queue-lane" "dispatch-lane" "dispatch-lane-binding" "dispatch-rebase-executor" "dispatch-rebase-capable" "dispatch-rebase-lane" "dispatch-poll-interval" "dispatch-http-timeout" "label-source-enabled" "label-source-repos" "label-source-trigger-label" "label-source-fix-label" "label-source-lane" "label-source-poll-interval") "out" $laneScan) }}
+{{- $_ := include "courier.scanGoFlags" (dict "args" $args "boolFlags" $managerBoolFlags "knownFlags" $managerKnownFlags "watch" (list "executor-image" "opencode-agent" "github-mcp-url" "context7-mcp-url" "metrics-mcp-url" "dispatch-enabled" "dispatch-base-url" "dispatch-agent-name" "dispatch-queue-lane" "dispatch-lane" "dispatch-lane-binding" "dispatch-fallback-queue-lanes" "dispatch-rebase-executor" "dispatch-rebase-capable" "dispatch-rebase-lane" "dispatch-poll-interval" "dispatch-http-timeout" "label-source-enabled" "label-source-repos" "label-source-trigger-label" "label-source-fix-label" "label-source-lane" "label-source-poll-interval") "out" $laneScan) }}
 {{- $hasExecutorImage := hasKey $laneScan "executor-image.seen" }}
 {{- $hasOpenCodeAgent := hasKey $laneScan "opencode-agent.seen" }}
 {{- $hasGithubMCPURL := hasKey $laneScan "github-mcp-url.seen" }}
@@ -44,6 +44,7 @@
 {{- $hasDispatchQueueLane := hasKey $laneScan "dispatch-queue-lane.seen" }}
 {{- $hasDispatchLane := hasKey $laneScan "dispatch-lane.seen" }}
 {{- $hasDispatchLaneBinding := hasKey $laneScan "dispatch-lane-binding.seen" }}
+{{- $hasDispatchFallbackQueueLanes := hasKey $laneScan "dispatch-fallback-queue-lanes.seen" }}
 {{- $hasDispatchRebaseExecutor := hasKey $laneScan "dispatch-rebase-executor.seen" }}
 {{- $hasDispatchRebaseCapable := hasKey $laneScan "dispatch-rebase-capable.seen" }}
 {{- $hasDispatchRebaseLane := hasKey $laneScan "dispatch-rebase-lane.seen" }}
@@ -74,6 +75,11 @@
 {{- end }}
 {{- $dispatch := .Values.dispatch }}
 {{- $lanes := $dispatch.lanes | default (list) }}
+{{- $fallbackLanesRaw := $dispatch.fallbackQueueLanes | default (list) }}
+{{- $fallbackLanes := list }}
+{{- range $fallback := $fallbackLanesRaw }}
+{{- $fallbackLanes = append $fallbackLanes (trim (printf "%v" $fallback)) }}
+{{- end }}
 {{- $rebaseExecutorLanes := 0 }}
 {{- $rebaseCapableLanes := 0 }}
 {{- range $binding := $lanes }}
@@ -93,6 +99,9 @@
 {{- if $lanes }}
 {{- if or $dispatch.queueLane $dispatch.laneProfile }}
 {{- fail "dispatch.lanes cannot be combined with dispatch.queueLane or dispatch.laneProfile" }}
+{{- end }}
+{{- if $fallbackLanes }}
+{{- fail "dispatch.fallbackQueueLanes cannot be combined with dispatch.lanes" }}
 {{- end }}
 {{- $seenAgents := dict }}
 {{- $multiple := gt (len $lanes) 1 }}
@@ -128,6 +137,27 @@
 {{- if and $binding.rebaseCapable (not $binding.agentName) }}
 {{- fail (printf "dispatch.lanes entry with rebaseCapable true requires an explicit agentName (queueLane %q)" $binding.queueLane) }}
 {{- end }}
+{{- $fallbacks := $binding.fallbackQueueLanes | default (list) }}
+{{- if and $binding.rebaseExecutor $fallbacks }}
+{{- fail (printf "dispatch.lanes entry with rebaseExecutor true cannot declare fallbackQueueLanes (queueLane %q)" $binding.queueLane) }}
+{{- end }}
+{{- $seenFallbacks := dict }}
+{{- range $fallback := $fallbacks }}
+{{- $f := trim (printf "%v" $fallback) }}
+{{- if not $f }}
+{{- fail (printf "dispatch.lanes entry fallbackQueueLanes must not name a blank queue lane (queueLane %q)" $binding.queueLane) }}
+{{- end }}
+{{- if or (contains ":" $f) (contains "," $f) }}
+{{- fail (printf "fallback queue lane %q must not contain a colon or comma" $f) }}
+{{- end }}
+{{- if eq $f $binding.queueLane }}
+{{- fail (printf "fallback queue lane %q repeats the queueLane of its dispatch.lanes entry" $f) }}
+{{- end }}
+{{- if hasKey $seenFallbacks $f }}
+{{- fail (printf "duplicate fallback queue lane %q in dispatch.lanes" $f) }}
+{{- end }}
+{{- $_ := set $seenFallbacks $f true }}
+{{- end }}
 {{- end }}
 {{- if and $hasDispatchLaneBinding (gt $rebaseExecutorLanes 0) }}
 {{- fail "dispatch.lanes[].rebaseExecutor cannot be combined with operator-supplied --dispatch-lane-binding args; declare the rebase executor with an operator-supplied --dispatch-rebase-executor arg" }}
@@ -138,15 +168,48 @@
 {{- else if or (not $dispatch.queueLane) (not $dispatch.laneProfile) }}
 {{- fail "dispatch.enabled requires dispatch.lanes or both dispatch.queueLane and dispatch.laneProfile" }}
 {{- end }}
+{{- if $fallbackLanes }}
+{{- $seenFallbacks := dict }}
+{{- range $fallback := $fallbackLanes }}
+{{- if not $fallback }}
+{{- fail "dispatch.fallbackQueueLanes must not name a blank queue lane" }}
+{{- end }}
+{{- if or (contains ":" $fallback) (contains "," $fallback) }}
+{{- fail (printf "fallback queue lane %q must not contain a colon or comma" $fallback) }}
+{{- end }}
+{{- if eq $fallback $dispatch.queueLane }}
+{{- fail (printf "fallback queue lane %q repeats dispatch.queueLane" $fallback) }}
+{{- end }}
+{{- if hasKey $seenFallbacks $fallback }}
+{{- fail (printf "duplicate fallback queue lane %q in dispatch.fallbackQueueLanes" $fallback) }}
+{{- end }}
+{{- $_ := set $seenFallbacks $fallback true }}
+{{- end }}
+{{- if $hasDispatchLaneBinding }}
+{{- fail "dispatch.fallbackQueueLanes cannot be combined with operator-supplied --dispatch-lane-binding args" }}
+{{- end }}
+{{- end }}
 {{- if not $hasDispatchEnabled }}{{- $args = append $args "--dispatch-enabled=true" }}{{- end }}
 {{- if $dispatch.prFixExclusions }}{{- $args = append $args "--dispatch-pr-fix-exclusions=true" }}{{- end }}
 {{- if not $hasDispatchBaseURL }}{{- $args = append $args (printf "--dispatch-base-url=%s" $dispatch.baseURL) }}{{- end }}
 {{- if not $hasDispatchAgentName }}{{- $args = append $args (printf "--dispatch-agent-name=%s" $dispatch.agentName) }}{{- end }}
 {{- if $lanes }}
 {{- if not $hasDispatchLaneBinding }}
+{{- $multiple := gt (len $lanes) 1 }}
 {{- range $binding := $lanes }}
 {{- $bindingArg := printf "%s:%s" $binding.queueLane $binding.laneProfile }}
-{{- if $binding.agentName }}{{- $bindingArg = printf "%s:%s" $bindingArg $binding.agentName }}{{- end }}
+{{- $fallbacks := $binding.fallbackQueueLanes | default (list) }}
+{{- if $fallbacks }}
+{{- $agent := $binding.agentName | default (ternary (printf "%s-%s" $dispatch.agentName $binding.queueLane) $dispatch.agentName $multiple) }}
+{{- $fallbackNames := list }}
+{{- range $fallback := $fallbacks }}
+{{- $fallbackNames = append $fallbackNames (trim (printf "%v" $fallback)) }}
+{{- end }}
+{{- $bindingArg = printf "%s:%s:%s" $binding.queueLane $binding.laneProfile $agent }}
+{{- $bindingArg = printf "%s:%s" $bindingArg (join "," $fallbackNames) }}
+{{- else if $binding.agentName }}
+{{- $bindingArg = printf "%s:%s" $bindingArg $binding.agentName }}
+{{- end }}
 {{- $args = append $args (printf "--dispatch-lane-binding=%s" $bindingArg) }}
 {{- if and $binding.rebaseExecutor (not $hasDispatchRebaseExecutor) (not $hasDispatchRebaseLane) }}
 {{- $args = append $args (printf "--dispatch-rebase-executor=%s" $binding.agentName) }}
@@ -159,6 +222,9 @@
 {{- else }}
 {{- if not $hasDispatchQueueLane }}{{- $args = append $args (printf "--dispatch-queue-lane=%s" $dispatch.queueLane) }}{{- end }}
 {{- if not $hasDispatchLane }}{{- $args = append $args (printf "--dispatch-lane=%s" $dispatch.laneProfile) }}{{- end }}
+{{- if and $fallbackLanes (not $hasDispatchFallbackQueueLanes) }}
+{{- $args = append $args (printf "--dispatch-fallback-queue-lanes=%s" (join "," $fallbackLanes)) }}
+{{- end }}
 {{- end }}
 {{- if not $hasDispatchPollInterval }}{{- $args = append $args (printf "--dispatch-poll-interval=%s" $dispatch.pollInterval) }}{{- end }}
 {{- if not $hasDispatchHTTPTimeout }}{{- $args = append $args (printf "--dispatch-http-timeout=%s" $dispatch.httpTimeout) }}{{- end }}
