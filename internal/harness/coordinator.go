@@ -1254,10 +1254,18 @@ func declaredRoundText(declared string) string {
 }
 
 // preparedWorkHead reports the head of the work this incarnation prepared:
-// the last integration commit the round's briefs produced. It identifies the
-// round's work for the summary's marker, so a round that prepared different
-// work posts its own summary instead of inheriting a lost attempt's.
-func (c *Coordinator) preparedWorkHead() string {
+// the integration tree's current head, which is the commit the round's
+// publication would push. It identifies the round's work for the summary's
+// marker, so a round that prepared different work posts its own summary
+// instead of inheriting a lost attempt's. A publisher without the
+// IntegrationHeadProvider seam falls back to the brief registry's recorded
+// commits, which are in registration order rather than integration order.
+func (c *Coordinator) preparedWorkHead(ctx context.Context) string {
+	if provider, ok := c.publisher.(IntegrationHeadProvider); ok {
+		if head, err := provider.IntegrationHead(ctx); err == nil && head != "" {
+			return head
+		}
+	}
 	briefs := c.briefs.CompletedBriefs()
 	for i := len(briefs) - 1; i >= 0; i-- {
 		if commit := strings.TrimSpace(briefs[i].Commit); commit != "" {
@@ -1350,7 +1358,7 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 				postSummary = hasWork
 			}
 			if postSummary {
-				body := fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead())
+				body := fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead(ctx))
 				if body == "" {
 					// parseOutcome requires a usable summary here, so one
 					// that reaches publication is a wiring bug: the round
@@ -1609,7 +1617,7 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 		// stop that ended the round before a valid declaration existed
 		// publishes nothing — the work is not published, and a summary the
 		// round never declared is never fabricated in its place.
-		body := fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead())
+		body := fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead(ctx))
 		if body == "" {
 			return executor.HarnessResult{
 				Kind:   courierv1alpha1.NativeResultNeedsHuman,

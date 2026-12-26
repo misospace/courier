@@ -1582,6 +1582,93 @@ func TestHasPublishableWorkTrueAfterIntegrate(t *testing.T) {
 	}
 }
 
+// TestIntegrationHeadEmptyBeforePrepare pins that an engine that was never
+// prepared reports no integration head: the round has not prepared any work,
+// so the fix-pr summary marker has nothing to bind to.
+func TestIntegrationHeadEmptyBeforePrepare(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	head, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head: %v", err)
+	}
+	if head != "" {
+		t.Fatalf("an unprepared engine must report an empty integration head, got %q", head)
+	}
+}
+
+// TestIntegrationHeadEmptyAtSeedTip pins that a prepared engine whose
+// integration tree is still at the seed tip reports no head: no new work was
+// prepared this incarnation.
+func TestIntegrationHeadEmptyAtSeedTip(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	f.prepare(t, engine)
+	head, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head: %v", err)
+	}
+	if head != "" {
+		t.Fatalf("an engine at its seed tip must report an empty integration head, got %q", head)
+	}
+}
+
+// TestIntegrationHeadReturnsIntegratedCommit pins that after a brief integrates,
+// the engine reports the integration commit — the actual tree head, not a
+// registration-ordered brief commit.
+func TestIntegrationHeadReturnsIntegratedCommit(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	tip := f.prepare(t, engine)
+	bundle := f.workerBundle(tip, "b1", "c.txt", "work\n", engine)
+	integration, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle))
+	if err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	if !integration.Changed {
+		t.Fatal("expected the integration to change the tree")
+	}
+	head, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head: %v", err)
+	}
+	if head != integration.Commit {
+		t.Fatalf("integration head %q does not match the integrated commit %q", head, integration.Commit)
+	}
+}
+
+// TestIntegrationHeadTracksLatestIntegration pins that when two briefs
+// integrate in sequence, the head tracks the most recent integration commit,
+// regardless of registration order.
+func TestIntegrationHeadTracksLatestIntegration(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	tip := f.prepare(t, engine)
+	bundle1 := f.workerBundle(tip, "b1", "c.txt", "first\n", engine)
+	integration1, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle1))
+	if err != nil {
+		t.Fatalf("integrate b1: %v", err)
+	}
+	if !integration1.Changed {
+		t.Fatal("expected the first integration to change the tree")
+	}
+	bundle2 := f.workerBundle(integration1.Commit, "b2", "d.txt", "second\n", engine)
+	integration2, err := engine.Integrate(context.Background(), f.request("b2", integration1.Commit, bundle2))
+	if err != nil {
+		t.Fatalf("integrate b2: %v", err)
+	}
+	if !integration2.Changed {
+		t.Fatal("expected the second integration to change the tree")
+	}
+	head, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head: %v", err)
+	}
+	if head != integration2.Commit {
+		t.Fatalf("integration head %q does not match the latest integrated commit %q", head, integration2.Commit)
+	}
+}
+
 // summaryGatePublisher is a coordinator finish-flow double that implements
 // the optional PublishableWorkChecker and PullRequestCommenter seams with
 // call counters, so a test can prove the fix-pr summary is suppressed (or

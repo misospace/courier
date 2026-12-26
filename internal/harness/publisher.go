@@ -82,6 +82,16 @@ type PublishableWorkChecker interface {
 	HasPublishableWork(ctx context.Context) (bool, error)
 }
 
+// IntegrationHeadProvider is the publication engine's optional seam that
+// reports the current integration tree head — the commit that Publish
+// would push. The fix-pr summary marker binds to this head so a retried
+// round that prepared different work posts its own summary instead of
+// inheriting a lost attempt's marker. A publisher without the seam falls
+// back to the brief registry's recorded commits.
+type IntegrationHeadProvider interface {
+	IntegrationHead(ctx context.Context) (string, error)
+}
+
 // PublicationEngine is the trusted control-side implementation of the
 // snapshot and publication seams: it seeds and renders snapshots from its
 // private integration tree, validates and integrates returned artifacts,
@@ -302,6 +312,24 @@ func (e *PublicationEngine) HasPublishableWork(ctx context.Context) (bool, error
 		return false, err
 	}
 	return head != e.seedTip, nil
+}
+
+// IntegrationHead implements the IntegrationHeadProvider seam: it returns
+// the current integration tree head, which is the commit Publish would
+// push. When the tree holds no new work beyond the seed, it returns an
+// empty head so the caller treats the round as having prepared nothing.
+func (e *PublicationEngine) IntegrationHead(ctx context.Context) (string, error) {
+	if !e.seeded {
+		return "", nil
+	}
+	head, err := e.tree.Head(ctx)
+	if err != nil {
+		return "", err
+	}
+	if head == e.seedTip {
+		return "", nil
+	}
+	return head, nil
 }
 
 // OpenPullRequest opens the run's pull request through the broker's pull-

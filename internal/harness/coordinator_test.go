@@ -601,3 +601,98 @@ func TestFinishOpensNoPullRequestWithoutAStatusPath(t *testing.T) {
 		t.Fatalf("pull-request opens = %d, want none without a status path", publisher.opens())
 	}
 }
+
+// headProviderPublisher is a mockPublisher that also implements the
+// IntegrationHeadProvider seam, returning a fixed head.
+type headProviderPublisher struct {
+	mockPublisher
+	head string
+}
+
+func (p *headProviderPublisher) IntegrationHead(context.Context) (string, error) {
+	return p.head, nil
+}
+
+// TestPreparedWorkHeadUsesIntegrationHeadProvider pins that when the
+// publisher implements the IntegrationHeadProvider seam, preparedWorkHead
+// returns the integration tree head rather than a registration-ordered
+// brief commit. This is the fix for the ordering bug: briefs registered as
+// [A, B, C] may integrate as [C, A, B], and the actual head is B's commit,
+// not C's (the last in registration order).
+func TestPreparedWorkHeadUsesIntegrationHeadProvider(t *testing.T) {
+	publisher := &headProviderPublisher{head: "actual-integration-head"}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: &Gateway{BaseURL: "http://gateway.invalid"},
+		Bindings:  testBindings(),
+		Publisher: publisher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Record a brief result with a different commit to prove the seam wins.
+	if _, err := coordinator.briefs.Register(Brief{ID: "brief-1", Role: "worker", Objective: "test", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.briefs.RecordResult("brief-1", BriefResult{
+		BriefID: "brief-1",
+		Summary: "done",
+		Commit:  "registration-order-commit",
+	})
+	head := coordinator.preparedWorkHead(context.Background())
+	if head != "actual-integration-head" {
+		t.Fatalf("preparedWorkHead = %q, want the integration head %q", head, "actual-integration-head")
+	}
+}
+
+// TestPreparedWorkHeadFallsBackToBriefRegistry pins that when the publisher
+// does not implement the IntegrationHeadProvider seam, preparedWorkHead
+// falls back to the brief registry's recorded commits.
+func TestPreparedWorkHeadFallsBackToBriefRegistry(t *testing.T) {
+	publisher := &mockPublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: &Gateway{BaseURL: "http://gateway.invalid"},
+		Bindings:  testBindings(),
+		Publisher: publisher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.briefs.Register(Brief{ID: "brief-1", Role: "worker", Objective: "test", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.briefs.Register(Brief{ID: "brief-2", Role: "worker", Objective: "test", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.briefs.RecordResult("brief-1", BriefResult{
+		BriefID: "brief-1",
+		Summary: "done",
+		Commit:  "commit-from-brief-1",
+	})
+	coordinator.briefs.RecordResult("brief-2", BriefResult{
+		BriefID: "brief-2",
+		Summary: "done",
+		Commit:  "commit-from-brief-2",
+	})
+	head := coordinator.preparedWorkHead(context.Background())
+	if head != "commit-from-brief-2" {
+		t.Fatalf("preparedWorkHead = %q, want the last registered brief's commit %q", head, "commit-from-brief-2")
+	}
+}
+
+// TestPreparedWorkHeadEmptyWhenNoCommits pins that preparedWorkHead returns
+// an empty string when no brief has a recorded commit.
+func TestPreparedWorkHeadEmptyWhenNoCommits(t *testing.T) {
+	publisher := &mockPublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: &Gateway{BaseURL: "http://gateway.invalid"},
+		Bindings:  testBindings(),
+		Publisher: publisher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := coordinator.preparedWorkHead(context.Background())
+	if head != "" {
+		t.Fatalf("preparedWorkHead = %q, want empty when no commits are recorded", head)
+	}
+}
