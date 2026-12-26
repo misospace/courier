@@ -863,7 +863,8 @@ change nothing.
 
 The console adopts the shared Misospace design system. It loads the vendored
 tokens, primitives, and theme controller as same-origin files, and the nav
-offers Light, Dark, and System choices. The shared controller is the only
+carries one compact theme control that cycles light → dark → system, so every
+preference stays reachable. The shared controller is the only
 theme preference writer; the preference persists in the browser and survives
 sign-out, because it is not auth state. See
 [Misospace design system](./misospace-ui.md) for the pin, the update and

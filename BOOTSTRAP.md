@@ -1101,3 +1101,9 @@ pausing. Courier never claims to hold headroom for other clients; it only
 stops taking new work once the provider reports the pool low, and it fails
 closed whenever the reading is missing, stale, or invalid.
 
+Gateway-owned ChatGPT subscription headroom through a LiteLLM gateway was
+qualified and found not observable through any supported, zero-inference
+endpoint or metric; see
+[docs/gateway-subscription-capacity-qualification.md](./docs/gateway-subscription-capacity-qualification.md).
+The `codex` provider above is the supported path for ChatGPT-plan allowance.
+

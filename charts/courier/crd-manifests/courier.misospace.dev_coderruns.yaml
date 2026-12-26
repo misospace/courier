@@ -466,6 +466,7 @@ spec:
                       format: date-time
                       type: string
                     message:
+                      default: ""
                       description: |-
                         message is a human readable message indicating details about the transition.
                         This may be an empty string.
@@ -504,7 +505,6 @@ spec:
                       type: string
                   required:
                   - lastTransitionTime
-                  - message
                   - reason
                   - status
                   - type
@@ -1487,6 +1487,32 @@ spec:
                   in Go duration format (e.g. "3m5s"). Written once when StartedAt is
                   recorded.
                 type: string
+              workspaceLoss:
+                description: |-
+                  WorkspaceLoss is the durable receipt that the run's workspace is no
+                  longer accessible (#1175): every pod the run owns — the only handle to
+                  its pod-scoped workspace — is gone, while the workspace-safety evidence
+                  does not prove partial work is safely held remotely. It distinguishes a
+                  retained dirty workspace from one that can no longer be reached. Its
+                  presence never changes settlement, and it never carries workspace
+                  content or secrets.
+                properties:
+                  lastVerifiedRemoteHead:
+                    description: |-
+                      LastVerifiedRemoteHead is the last remote head the run verified: the
+                      workspace evidence's freshly fetched remote tip when it carried one,
+                      otherwise the run's resolved PR head. Empty when the run verified no
+                      remote head at all.
+                    type: string
+                  observedAt:
+                    description: |-
+                      ObservedAt is when the controller observed the loss. The first
+                      observation is final: later reconciles never re-stamp or replace it.
+                    format: date-time
+                    type: string
+                required:
+                - observedAt
+                type: object
               workspaceSafety:
                 description: |-
                   WorkspaceSafety is the bounded trusted snapshot reported by the executor

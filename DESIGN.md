@@ -523,7 +523,13 @@ on the run branch; the declaration never substitutes for that check (#169):
      reading — a review approval the forge attributes to a repository relationship (a non-bot
      account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER
      association), or an approval from a reviewer the deployment's opt-in trusted reviewer policy
-     (`--trusted-reviewer`, repeatable `owner/repo=login`) lists for exactly that repository (#1117) —
+     (`--trusted-reviewer`, repeatable `owner/repo=login`) lists for exactly that repository (#1117), or
+     the deployment's configured `--pr-reviewer-identity` trusted across every repository the
+     `--trust-pr-reviewer-owner` exact owner scope names under `--trust-pr-reviewer-approvals=true`,
+     reached only through the `--trust-pr-reviewer-registration` forge registration the posture is
+     bound to (#1180; a deployment that loaded no provider registry binds to the `legacy`
+     registration naming its own single forge endpoint, so the opt-in reaches the legacy topology
+     too) —
      submitted against the observed head, no reviewer
      holding a changes-requested decision, and no review or comment more recent than that
      approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
@@ -2675,13 +2681,16 @@ and the legacy executor's classification through `internal/devenv`:
   `/usr/local/share/courier/tools` so `hack/tools.sh` copies them instead of
   running a network-bound `go install` — and a pre-materialized envtest
   asset store), the wiring pins mise to a per-run
-  writable overlay that symlinks the baked data dir — on the per-run
+  writable overlay that symlinks the baked data dir's read-only entries;
+  the entries mise writes at runtime (the shims farm included) stay
+  absent, so mise recreates them writable instead of writing the
+  root-owned image layer. The overlay sits on the per-run
   `toolchain-cache` volume when one is writable, so the environment
-  capture's `MISE_DATA_DIR` survives into every later task — and sets
-  `MISE_OFFLINE=true`: mise never issues an HTTP request, a pin the bake
-  cannot satisfy fails fast and locally with an actionable error instead of
-  stalling into the worker's network-policy black hole and dying as an
-  opaque exit 1, and the image layer is never written. When the image
+  capture's `MISE_DATA_DIR` survives into every later task, and the
+  wiring sets `MISE_OFFLINE=true`: mise never issues an HTTP request, a
+  pin the bake cannot satisfy fails fast and locally with an actionable
+  error instead of stalling into the worker's network-policy black hole
+  and dying as an opaque exit 1, and the image layer is never written. When the image
   carries no bake the wiring exports nothing and mise behaves networked,
   as before #797. The worker environment carries
   `COURIER_ENVTEST_STORE` naming the baked envtest store so a contract's
@@ -4008,7 +4017,11 @@ and the callback URL must use https — the one exception is loopback, whose
 traffic never traverses a network — because the client secret travels to
 the token endpoint, the signing keys come from the key endpoint, and the
 authorization code rides the callback; the chart refuses a plaintext issuer
-or callback at render time. A discovered endpoint that carries a URL fragment
+or callback at render time. A discovered endpoint must carry an explicit http
+or https scheme: a schemeless value like `//127.0.0.1:8443/token` parses with
+a loopback host, so the loopback transport exception would accept it, yet every
+fetch of it fails and sign-in would break only at the first attempt. A
+discovered endpoint that carries a URL fragment
 is refused at construction: oauth2 appends the authorization parameters to the
 raw endpoint string, so the fragment would swallow them and no sign-in could
 complete. Provider HTTP traffic runs under one
@@ -4305,7 +4318,13 @@ legitimate cluster-wide Node List per launch pass.
     repository relationship (a non-bot account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR,
     FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER association), or an approval from a reviewer the
     deployment's opt-in trusted reviewer policy (`--trusted-reviewer`, repository-scoped
-    `owner/repo=login` identities) lists for exactly that repository (#1117) —
+    `owner/repo=login` identities) lists for exactly that repository (#1117), or the deployment's
+    configured `--pr-reviewer-identity` trusted across every repository the `--trust-pr-reviewer-owner`
+    exact owner scope names under `--trust-pr-reviewer-approvals=true`, reached only through the
+    `--trust-pr-reviewer-registration` forge registration the posture is bound to — a forge login
+    names one account per endpoint, so a same-login account on another endpoint never settles
+    (#1180; a deployment that loaded no provider registry binds to the `legacy` registration
+    naming its own single forge endpoint, so the opt-in reaches the legacy topology too) —
     submitted against the observed head, no reviewer holding a changes-requested decision,
     no review or comment newer than that approval, and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
@@ -4913,6 +4932,15 @@ exhaustion history permits rediscovery with a fresh opaque source attempt ID;
 the successor name incorporates the settled predecessor UID, and the old run
 is retained for diagnostics. Source-issued ownership is reacquired before launch.
 
+A capacity-exhaustion run whose every pod — the only handle to its pod-scoped
+workspace — is gone, while the workspace-safety evidence does not prove partial
+work is safely held remotely, carries a durable, bounded workspace-loss record
+at `status.workspaceLoss` (#1175). It distinguishes a workspace that can no
+longer be reached from one merely retained dirty. The record claims only
+inaccessibility: never a clean tree, never a dead writer, never a settlement
+change, and no workspace content or secrets. The operator read model projects
+it with the last remote head the run verified.
+
 The legacy OpenCode runtime is pinned in the image by `Dockerfile`'s
 `OPENCODE_VERSION` (currently 1.18.31). Its `run --format json` event stream
 is the only accepted exhaustion seam: `error.name=APIError` carries provider
@@ -5027,6 +5055,21 @@ Manual recovery for ambiguous or unsupported handoffs is item-specific:
   rediscovery. Capable connectors can use the implemented core settlement and
   fresh-attempt discovery path; unsupported connectors still require manual
   recovery and must not emulate atomic fencing with ordinary release calls.
+- When the workspace-loss record proves the workspace unreachable, restart only
+  from a revalidated remote head, only with explicit operator acceptance of the
+  lost unpushed edits recorded in the recovery note, and only through the
+  source's fenced item recovery (docs/capacity-exhaustion-recovery.md).
+  Settlement does not fence this manual restart: unsafe evidence stops
+  settlement before any source call, and explicit retry refuses
+  BlockedExternal, so the settlement idempotency key and the settlement
+  generation fences never run on this path. The operator first verifies the
+  source item's current attempt is the recorded one — a missing pod object
+  never proves a dead writer — and the restart confirmation must bind to that
+  attempt through the source's operator recovery: writer-liveness refusal, a
+  confirmation token pinned to the records the operator read, and a fresh
+  generation that leaves the old one fenced. When the source cannot fence the
+  release to the recorded attempt, the operator escalates instead of
+  restarting.
 
 ## Sources
 

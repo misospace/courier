@@ -938,6 +938,46 @@ func TestResolveWorkItemCommentCredential(t *testing.T) {
 	}
 }
 
+// TestResolveGlobalTrustBinding pins the #1180 global trust posture startup
+// binding validation: a deployment that loaded a registry binds only to one
+// of its loaded registrations whose serves patterns can reach the owner
+// scope, and a registry-less (legacy) deployment binds only to the legacy
+// registration its own single endpoint is served under. Every other binding
+// is a startup error, so the posture never runs as one whose intended
+// approvals cannot settle.
+func TestResolveGlobalTrustBinding(t *testing.T) {
+	registry, err := forge.Load([]byte(`{"providers":[`+
+		`{"name":"primary","type":"github","endpoint":"https://primary.test/api/v3","credentials":{"forge-api":{"secretName":"forge-creds","key":"token"}},"serves":["acme/*"]},`+
+		`{"name":"mirror","type":"github","endpoint":"https://mirror.test/api/v3","credentials":{"forge-api":{"secretName":"forge-creds","key":"token"}},"serves":["zeke/*"]}`+
+		`]}`), "github")
+	if err != nil {
+		t.Fatalf("forge.Load: %v", err)
+	}
+	tests := []struct {
+		name         string
+		registry     *forge.Registry
+		owner        string
+		registration string
+		wantErr      bool
+	}{
+		{name: "a registry-less deployment binds to the legacy registration", registry: nil, owner: "acme", registration: forge.LegacyRegistration},
+		{name: "a registry-less deployment rejects any other registration", registry: nil, owner: "acme", registration: "github", wantErr: true},
+		{name: "a registry-less deployment rejects the empty registration", registry: nil, owner: "acme", registration: "", wantErr: true},
+		{name: "a loaded registration that can reach the owner scope binds", registry: registry, owner: "acme", registration: "primary"},
+		{name: "a loaded registration that cannot reach the owner scope is rejected", registry: registry, owner: "acme", registration: "mirror", wantErr: true},
+		{name: "a registration that is not in the registry is rejected", registry: registry, owner: "acme", registration: "missing", wantErr: true},
+		{name: "the legacy registration is not a registry registration", registry: registry, owner: "acme", registration: forge.LegacyRegistration, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := resolveGlobalTrustBinding(test.registry, test.owner, test.registration)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("resolveGlobalTrustBinding(%v, %q, %q) error = %v, wantErr %v", test.registry != nil, test.owner, test.registration, err, test.wantErr)
+			}
+		})
+	}
+}
+
 // TestWorkItemCommenterAndLinkerWiring pins the #727 wiring seam: both
 // capabilities are built from the explicitly configured comment identity and
 // are nil when that identity is absent — never a fallback to the read

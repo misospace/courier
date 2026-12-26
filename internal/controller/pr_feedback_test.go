@@ -601,6 +601,140 @@ func TestClassifyPRFeedbackTrustedReviewers(t *testing.T) {
 	}
 }
 
+// The #1180 owner-scoped global posture: a reviewer the deployment trusts for
+// every repository under one exact owner settles a no-change reading for a
+// repository the policy never names under that owner, under the same
+// head-correlation and newer-feedback fences and the same independence guard
+// the repository-scoped policy carries — an approval by the author itself is
+// self-approval, and an unreported author cannot be ruled out, so both still
+// fail closed. A repository outside the owner scope, and a read through a
+// registration the posture is not bound to — where the same login names a
+// different account — keep the default.
+func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
+	const (
+		bot       = "review-bot[bot]"
+		runAuthor = "courier-worker[bot]"
+		approveAt = "2026-02-03T04:05:06Z"
+	)
+	var nilPolicy *TrustedReviewerPolicy
+	policy, err := nilPolicy.WithGlobalTrust("zeke", bot, "ghe")
+	if err != nil {
+		t.Fatalf("WithGlobalTrust: %v", err)
+	}
+	approval := forge.Review{Author: bot, State: "APPROVED", SubmittedAt: approveAt, Commit: testHead, AuthorAssociation: "NONE"}
+	tests := []struct {
+		name           string
+		repo           string
+		trustAuthor    string
+		registration   string
+		reviews        []forge.Review
+		issueComments  []forge.Comment
+		want           PRFeedbackVerdict
+		wantEvidenceIn string
+	}{
+		{
+			name:           "a globally trusted bot settles for a repository under the scoped owner the policy never names",
+			trustAuthor:    runAuthor,
+			registration:   "ghe",
+			reviews:        []forge.Review{approval},
+			want:           PRFeedbackResolved,
+			wantEvidenceIn: "1 approval(s)",
+		},
+		{
+			name:           "self-approval by a globally trusted reviewer still fails closed",
+			trustAuthor:    bot,
+			registration:   "ghe",
+			reviews:        []forge.Review{approval},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval from the pull request's own author",
+		},
+		{
+			name:           "an unreported author still fails closed under global trust",
+			trustAuthor:    "",
+			registration:   "ghe",
+			reviews:        []forge.Review{approval},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "pull request author unreported",
+		},
+		{
+			name:           "feedback newer than a global approval still fails closed",
+			trustAuthor:    runAuthor,
+			registration:   "ghe",
+			reviews:        []forge.Review{approval},
+			issueComments:  []forge.Comment{{Author: "someone", CreatedAt: "2026-02-03T05:00:00Z"}},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "feedback after the last head approval",
+		},
+		{
+			name:           "a global approval on another commit still fails closed",
+			trustAuthor:    runAuthor,
+			registration:   "ghe",
+			reviews:        []forge.Review{{Author: bot, State: "APPROVED", SubmittedAt: approveAt, Commit: "older-head", AuthorAssociation: "NONE"}},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval not on the observed head",
+		},
+		{
+			name:         "a standing changes-requested still blocks under global trust",
+			trustAuthor:  runAuthor,
+			registration: "ghe",
+			reviews: []forge.Review{
+				approval,
+				{Author: "human-reviewer", State: "CHANGES_REQUESTED", SubmittedAt: "2026-02-03T04:06:07Z", Commit: testHead, AuthorAssociation: "MEMBER"},
+			},
+			want:           PRFeedbackUnresolved,
+			wantEvidenceIn: "changes-requested decision on head",
+		},
+		{
+			name:           "an untrusted approval in a globally configured repository names the trust posture",
+			trustAuthor:    runAuthor,
+			registration:   "ghe",
+			reviews:        []forge.Review{{Author: "other-bot[bot]", State: "APPROVED", SubmittedAt: approveAt, Commit: testHead, AuthorAssociation: "NONE"}},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval from a reviewer not trusted for this repository",
+		},
+		{
+			name:           "an approval in a repository outside the owner scope still fails closed",
+			repo:           "acme/tools",
+			trustAuthor:    runAuthor,
+			registration:   "ghe",
+			reviews:        []forge.Review{approval},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval not attributable to a human reviewer",
+		},
+		{
+			name:           "an approval read through another registration fails closed even under the owner scope",
+			trustAuthor:    runAuthor,
+			registration:   "github",
+			reviews:        []forge.Review{approval},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval not attributable to a human reviewer",
+		},
+		{
+			name:           "an approval read with no registration fails closed under global trust",
+			trustAuthor:    runAuthor,
+			reviews:        []forge.Review{approval},
+			want:           PRFeedbackUnknown,
+			wantEvidenceIn: "approval not attributable to a human reviewer",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := tc.repo
+			if repo == "" {
+				repo = "zeke/tools"
+			}
+			trust := PRFeedbackTrust{Policy: policy, Author: tc.trustAuthor, Registration: tc.registration}
+			verdict, evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, nil, testHead, trust)
+			if verdict != tc.want {
+				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", verdict, tc.want, evidence)
+			}
+			if tc.wantEvidenceIn != "" && !strings.Contains(evidence, tc.wantEvidenceIn) {
+				t.Fatalf("ClassifyPRFeedback() evidence = %q, want it to carry %q", evidence, tc.wantEvidenceIn)
+			}
+		})
+	}
+}
+
 // The #1118 shape: comment-only reviewer questions that the pull request's
 // forge-reported author answered without a push classify as answered-questions
 // and route to the bounded reviewer follow-up. Every boundary fails closed to

@@ -866,7 +866,99 @@ controllers:
         #                               human-association default is unchanged
         #                               for repositories the policy does not name. Repeat the
         #                               flag once per reviewer; empty disables
-        #                               the policy.
+        #                               the policy. The owner, repository name,
+        #                               and login must each be one exact forge
+        #                               identity: ASCII letters, digits, '-',
+        #                               '_', and '.', and a login may carry the
+        #                               "[bot]" suffix of a GitHub App bot.
+        #                               Startup rejects any other value.
+        #   --trust-pr-reviewer-approvals
+        #                               When true and --pr-reviewer-identity
+        #                               is set, that reviewer identity is
+        #                               trusted for no-change review
+        #                               settlement across every repository
+        #                               owned by --trust-pr-reviewer-owner
+        #                               and served by
+        #                               --trust-pr-reviewer-registration,
+        #                               not only the repositories
+        #                               --trusted-reviewer names (#1180).
+        #                               Enabling it requires
+        #                               --pr-reviewer-identity,
+        #                               --trust-pr-reviewer-owner, and
+        #                               --trust-pr-reviewer-registration;
+        #                               startup fails closed when any is
+        #                               missing, malformed, or names no
+        #                               loaded registration serving the
+        #                               owner scope. The default false keeps
+        #                               the repository-scoped behavior
+        #                               unchanged.
+        #                               Migration: to replace existing
+        #                               --trusted-reviewer=owner/repo=login
+        #                               grants with this owner-wide posture,
+        #                               set --pr-reviewer-identity to the login
+        #                               those grants name, set
+        #                               --trust-pr-reviewer-owner to their
+        #                               exact shared owner, set
+        #                               --trust-pr-reviewer-registration to
+        #                               the forge provider registration whose
+        #                               endpoint serves those repositories — or
+        #                               legacy on a deployment that loaded no
+        #                               registry, whose single forge endpoint
+        #                               serves all of them — and enable this
+        #                               flag. Then remove the grants you
+        #                               replaced. The global posture trusts
+        #                               only the one --pr-reviewer-identity
+        #                               login on the bound registration, so
+        #                               grants for other logins or other
+        #                               endpoints stay effective until you
+        #                               remove them.
+        #                               Rollback: set this flag to false to end
+        #                               the global posture. Any
+        #                               --trusted-reviewer grants still in the
+        #                               configuration remain effective, so
+        #                               restore the previous approval authority
+        #                               by restoring the grants it had before
+        #                               the migration.
+        #   --trust-pr-reviewer-owner
+        #                               Required with
+        #                               --trust-pr-reviewer-approvals=true:
+        #                               the exact repository owner
+        #                               (organization or user) whose
+        #                               repositories the trusted reviewer
+        #                               identity may settle no-change reviews
+        #                               for (#1180). One exact identity —
+        #                               never a pattern or suffix — so
+        #                               approvals in a lookalike or unrelated
+        #                               owner never settle. The value must be
+        #                               one exact forge identity: ASCII
+        #                               letters, digits, '-', '_', and '.', with
+        #                               no pattern characters or embedded
+        #                               whitespace. Startup rejects any other
+        #                               value when the posture is enabled.
+        #   --trust-pr-reviewer-registration
+        #                               Required with
+        #                               --trust-pr-reviewer-approvals=true:
+        #                               the name of the forge provider
+        #                               registration in --forge-providers-file
+        #                               whose endpoint the configured
+        #                               --pr-reviewer-identity is authenticated
+        #                               on (#1180). A deployment that loaded no
+        #                               registry must set legacy, the
+        #                               registration its own single forge
+        #                               endpoint is served under, so the opt-in
+        #                               also works on the legacy topology
+        #                               without a registry. A forge login names
+        #                               one account per endpoint, so the
+        #                               posture settles only for repositories
+        #                               the named registration serves: a
+        #                               same-login account on another endpoint
+        #                               is a different account and never
+        #                               settles under the owner scope. Startup
+        #                               fails closed when the value is empty,
+        #                               malformed, or names no registration
+        #                               that can serve --trust-pr-reviewer-owner.
+        #                               The name is compared byte-exactly with
+        #                               the registry's own key.
         args:
           - --leader-elect
           - --git-remote-template=https://github.com/%s.git
@@ -876,7 +968,22 @@ controllers:
           # - --github-token-key=token
           # - --git-author-name=bot
           # - --git-author-email=123456+bot@users.noreply.github.com
+          # The owner-wide posture trusts the --pr-reviewer-identity login in
+          # every repository under --trust-pr-reviewer-owner that the
+          # --trust-pr-reviewer-registration endpoint serves. To replace
+          # per-repository grants with it, set --pr-reviewer-identity to the
+          # login those grants name, set the registration to the one serving
+          # their repositories, enable the three global flags, and remove the
+          # grants you replaced. On a deployment that loaded no registry, set
+          # --trust-pr-reviewer-registration=legacy instead: it names the
+          # deployment's own single forge endpoint. To roll back, set
+          # --trust-pr-reviewer-approvals=false. Retained --trusted-reviewer
+          # grants stay effective.
+          # - --pr-reviewer-identity=review-bot[bot]
           # - --trusted-reviewer=acme/widgets=review-bot[bot]
+          # - --trust-pr-reviewer-approvals
+          # - --trust-pr-reviewer-owner=acme
+          # - --trust-pr-reviewer-registration=github
         probes:
           liveness:
             enabled: true
