@@ -983,10 +983,12 @@ remaining percent of the subscription's included energy, lowered by the
 per-key spending allowance when the document carries one: the lower of the two
 wins, so a nearly exhausted key allowance blocks even while the subscription
 still has energy. `in_overage`, or a blocked key, means no remaining
-allowance. The credit balance is paid overage and never gates, so an account
-with no subscription fails closed instead of gating on credits. The check
-takes no model name, no `query`, and no `maxSampleAgeSeconds`, and the
-document names no account, so it takes no `accountId`.
+allowance. A subscription that states no `in_overage`, or an allowance that
+states no `blocked`, fails closed as an invalid observation. The credit
+balance is paid overage and never gates, so an account with no subscription
+fails closed instead of gating on credits. The check takes no model name, no
+`query`, and no `maxSampleAgeSeconds`, and the document names no account, so
+it takes no `accountId`.
 
 ```sh
 kubectl -n <operator-namespace> create secret generic courier-neuralwatt \

@@ -124,6 +124,18 @@ func TestNeuralwattRemaining(t *testing.T) {
 			wantCycle: ResetCycleMonthly,
 		},
 		{
+			name:        "a subscription that states no overage status is invalid",
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
+			name:        "a null overage status is invalid",
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":null}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
 			name:        "a subscription-less account fails closed on high credits",
 			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":null,"balance":{"credits_remaining_usd":99}}`,
 			wantErr:     true,
@@ -137,79 +149,91 @@ func TestNeuralwattRemaining(t *testing.T) {
 		},
 		{
 			name:        "null kwh_remaining",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":null}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":null,"in_overage":false}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:        "kwh_included zero",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":0,"kwh_remaining":0}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":0,"kwh_remaining":0,"in_overage":false}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:        "kwh_remaining above kwh_included",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":21}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":21,"in_overage":false}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:        "negative kwh_remaining",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":-1}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":-1,"in_overage":false}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:      "a blocked key reports no remaining allowance",
-			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"period":"daily","remaining_usd":80,"blocked":true}}}`,
+			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"daily","remaining_usd":80,"blocked":true}}}`,
 			want:      0,
 			wantCycle: ResetCycleDaily,
 		},
 		{
 			name:      "an exhausted key allowance reports no remaining allowance",
-			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"period":"weekly","remaining_usd":0,"blocked":false}}}`,
+			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"weekly","remaining_usd":0,"blocked":false}}}`,
 			want:      0,
 			wantCycle: ResetCycleWeekly,
 		},
 		{
+			name:        "a key allowance that states no blocked status is invalid",
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":80}}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
+			name:        "a null blocked status is invalid",
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":80,"blocked":null}}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
 			name:      "a key without an allowance reads the subscription percent",
-			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":null}}`,
+			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":null}}`,
 			want:      50,
 			wantCycle: ResetCycleMonthly,
 		},
 		{
 			name:      "a document without a key reads the subscription percent",
-			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"key":null}`,
+			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":null}`,
 			want:      50,
 			wantCycle: ResetCycleMonthly,
 		},
 		{
 			name:        "key allowance missing remaining_usd",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"period":"monthly"}}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"monthly","blocked":false}}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:        "key allowance missing limit_usd",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"period":"monthly","remaining_usd":80}}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"period":"monthly","remaining_usd":80,"blocked":false}}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:        "key allowance limit zero",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":0,"period":"monthly","remaining_usd":0}}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":0,"period":"monthly","remaining_usd":0,"blocked":false}}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:        "key allowance remaining above limit",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":101}}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":101,"blocked":false}}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:      "daily free energy is never read",
-			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"daily_free_energy":{"kwh_remaining":999,"kwh_included":999,"reset_at":"2026-01-16T00:00:00Z"}}`,
+			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"daily_free_energy":{"kwh_remaining":999,"kwh_included":999,"reset_at":"2026-01-16T00:00:00Z"}}`,
 			want:      50,
 			wantCycle: ResetCycleMonthly,
 		},
@@ -253,13 +277,13 @@ func TestNeuralwattRemaining(t *testing.T) {
 		},
 		{
 			name:        "a missing allowance period is an invalid observation",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"remaining_usd":80,"blocked":false}}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"remaining_usd":80,"blocked":false}}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
 		{
 			name:        "an unknown allowance period is an invalid observation",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10},"key":{"allowance":{"limit_usd":100,"period":"yearly","remaining_usd":80,"blocked":false}}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"yearly","remaining_usd":80,"blocked":false}}}`,
 			wantErr:     true,
 			wantInvalid: true,
 		},
@@ -536,7 +560,7 @@ func TestNeuralwattObservationCarriesSnapshotExpiry(t *testing.T) {
 		{
 			name:       "the binding allowance return carries the same expiry",
 			snapshotAt: neuralwattNow,
-			allowance:  `{"limit_usd":100,"remaining_usd":10,"period":"daily"}`,
+			allowance:  `{"limit_usd":100,"remaining_usd":10,"period":"daily","blocked":false}`,
 			want:       neuralwattMaxSnapshotAge,
 			wantPct:    10,
 		},
@@ -843,7 +867,7 @@ func TestNeuralwattEndpointPathAndRegistryIntegration(t *testing.T) {
 		mu.Unlock()
 		// A reading above the default resume threshold, so the posture
 		// lands available rather than in the hysteresis band.
-		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":12},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":80}}}`, neuralwattLiveSnapshot())
+		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":12,"in_overage":false},"key":{"allowance":{"limit_usd":100,"period":"monthly","remaining_usd":80,"blocked":false}}}`, neuralwattLiveSnapshot())
 	}))
 	defer srv.Close()
 

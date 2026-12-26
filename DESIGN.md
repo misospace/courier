@@ -1230,12 +1230,14 @@ The reading is the remaining percent of the subscription's included energy,
 `kwh_remaining / kwh_included * 100`, lowered by the per-key spending
 allowance when the document carries one, so the binding constraint wins as it
 does for the codex spend cap. An `in_overage` subscription or a blocked key
-reports no remaining allowance. The credit balance is paid overage and the
-daily free energy is a model-specific bonus; neither is ever read, so paid
-credits never gate as spare capacity, and an account with no subscription
-fails closed as an invalid observation. The check has no model dimension, no
-query, no backend sample bound, and no account pin: the document names no
-account.
+reports no remaining allowance. A subscription that states no `in_overage`,
+or an allowance that states no `blocked`, also fails closed as an invalid
+observation: an unstated gate never reads as open. The credit balance is paid
+overage and the daily free energy is a model-specific bonus; neither is ever
+read, so paid credits never gate as spare capacity, and an account with no
+subscription fails closed as an invalid observation. The check has no model
+dimension, no query, no backend sample bound, and no account pin: the
+document names no account.
 
 Neuralwatt documents four plans, Basic, Standard, Pro, and Max, each sold
 monthly or annually. Every plan carries the same allowance shape, so the

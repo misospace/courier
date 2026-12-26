@@ -103,9 +103,11 @@ type neuralwattAllowance struct {
 // the subscription's included energy, lowered by the per-key spending
 // allowance when the document carries one: the binding constraint wins, and
 // the reset semantics reported are the binding limit's own. A subscription in
-// overage or a blocked key reports no remaining allowance. An account with no
-// subscription has no included capacity, so its credits — paid overage that
-// never gates — cannot stand in for one.
+// overage or a blocked key reports no remaining allowance; a subscription
+// that states no overage status, or an allowance that states no blocked
+// status, is an invalid observation, because an unstated gate never reads as
+// open. An account with no subscription has no included capacity, so its
+// credits — paid overage that never gates — cannot stand in for one.
 //
 // The document's own snapshot time bounds the reading's age: a successful
 // response can carry an allowance that has since been spent, so a snapshot
@@ -148,10 +150,15 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 	}
 	subscription.ResetAt = resetAt
 	subscription.FreshUntil = freshUntil
+	// An unstated overage status does not establish that the subscription is
+	// outside paid overage, so it fails closed instead of reading as open.
+	if sub.InOverage == nil {
+		return Observation{}, fmt.Errorf("%w: the subscription states no overage status", ErrInvalid)
+	}
 	// An in-overage subscription has no remaining included allowance even
 	// when the energy fields are missing: paid overage never gates as spare
 	// capacity, so the reading is zero, symmetric with a blocked key.
-	if sub.InOverage != nil && *sub.InOverage {
+	if *sub.InOverage {
 		subscription.RemainingPercent = 0
 		return subscription, nil
 	}
@@ -182,7 +189,12 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 	if err != nil {
 		return Observation{}, err
 	}
-	if allowance.Blocked != nil && *allowance.Blocked {
+	// An unstated blocked status does not establish that the key is
+	// unblocked, so it fails closed instead of reading as open.
+	if allowance.Blocked == nil {
+		return Observation{}, fmt.Errorf("%w: the key allowance states no blocked status", ErrInvalid)
+	}
+	if *allowance.Blocked {
 		return Observation{RemainingPercent: 0, ResetCycle: allowanceCycle, FreshUntil: freshUntil}, nil
 	}
 	if allowance.LimitUSD == nil || allowance.RemainingUSD == nil {
