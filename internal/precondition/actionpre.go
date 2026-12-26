@@ -6,9 +6,23 @@
 // canonical values — phase, restart count, head, and phase-entry stamp — so a
 // token confirmed at one boundary is the token checked at the other.
 //
-// The token is a change detector, not a credential: every input is a value
-// the operator already sees on the confirmation page, and the action API's
-// own guards (phase eligibility, fencing, idempotency) still decide every
+// Two token generations exist. The legacy attempt token is the digest of those
+// four attempt values alone: it detects a run whose attempt state moved on,
+// but it cannot tell one request from another, so a delayed duplicate of a
+// superseded request still satisfies it. The versioned lineage token binds the
+// same four attempt values to the lineage of the request the confirmation was
+// prepared against, so a delayed duplicate cannot re-arm or clobber a newer
+// request for the same attempt.
+//
+// The generations are negotiated by the token's own shape, not by a flag: a
+// lineage token carries the LineageTokenPrefix, and a caller that sends no
+// versioned token is on the legacy wire, whose behavior is exactly what it
+// was before lineage binding existed. A request is therefore never refused for
+// a precondition the caller could not have known to send.
+//
+// A token is a change detector, not a credential: every input is a value the
+// operator already sees on the confirmation page, and the action API's own
+// guards (phase eligibility, fencing, idempotency) still decide every
 // request.
 package precondition
 
@@ -16,6 +30,29 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"strconv"
+	"strings"
+)
+
+// The action verbs the lineage digest is domain-separated over. They name the
+// operator action API's verbs, so the same request ID under two actions yields
+// two lineages.
+const (
+	ActionRetry    = "retry"
+	ActionSoftStop = "soft-stop"
+)
+
+// LineageTokenPrefix marks a versioned, lineage-bound precondition token. A
+// token carrying it is checked against the run's attempt state bound to the
+// action's current request lineage; a token without it is the legacy attempt
+// token and keeps the attempt-state-only check.
+const LineageTokenPrefix = "v2:"
+
+// The digest domains. Each keeps its digest bytes disjoint from the others', so
+// no lineage can be mistaken for an attempt token and no lineage token for an
+// attempt token.
+const (
+	lineageDomain      = "courier/lineage/v1"
+	lineageTokenDomain = "courier/precondition/v2"
 )
 
 // Token is the hex-encoded SHA-256 digest of the four canonical values,
@@ -23,7 +60,42 @@ import (
 // both sides: the phase and head as projected strings, the restart count as
 // recorded, and the phase-entry stamp as its JSON rendering — empty when the
 // run records none, matching the omitted wire field.
+//
+// This is the legacy attempt token. It binds an action to the attempt state
+// its caller reviewed and is what the wire carried before lineage binding
+// existed; a caller that still sends it gets the attempt-state-only check.
 func Token(phase string, restarts int, headSHA string, phaseEnteredAt string) string {
 	sum := sha256.Sum256([]byte(phase + "\x00" + strconv.Itoa(restarts) + "\x00" + headSHA + "\x00" + phaseEnteredAt))
 	return hex.EncodeToString(sum[:])
+}
+
+// Lineage is the opaque lineage identifier of one request: the hex-encoded
+// SHA-256 digest of the action and the request ID, domain-separated so the
+// same ID under two actions yields two lineages.
+//
+// It never returns the raw request ID, and it is never empty: a request that
+// does not exist yet still has the lineage of "no request", which is what a
+// confirmation prepared before any request exists binds to.
+func Lineage(action, requestID string) string {
+	sum := sha256.Sum256([]byte(lineageDomain + "\x00" + action + "\x00" + requestID))
+	return hex.EncodeToString(sum[:])
+}
+
+// LineageToken is the versioned precondition digest: the four canonical
+// attempt values plus the request's lineage, hashed under a versioned domain
+// and prefixed so the action API can tell it from a legacy attempt token.
+//
+// The lineage is what makes a delayed duplicate of a superseded request
+// fail: the same attempt state under a newer request's lineage is a different
+// token, so the older confirmation no longer satisfies the check.
+func LineageToken(phase string, restarts int, headSHA, phaseEnteredAt, lineage string) string {
+	sum := sha256.Sum256([]byte(lineageTokenDomain + "\x00" + phase + "\x00" + strconv.Itoa(restarts) + "\x00" + headSHA + "\x00" + phaseEnteredAt + "\x00" + lineage))
+	return LineageTokenPrefix + hex.EncodeToString(sum[:])
+}
+
+// IsLineageToken reports whether a token is a versioned lineage-bound token.
+// A caller that sends one is asking for the lineage-bound check; a caller that
+// sends none is on the legacy wire.
+func IsLineageToken(token string) bool {
+	return strings.HasPrefix(token, LineageTokenPrefix)
 }

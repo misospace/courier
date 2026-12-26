@@ -383,6 +383,14 @@ type RunDetailResult struct {
 		AwaitingProjection bool   `json:"awaitingProjection"`
 		Disarmed           bool   `json:"disarmed"`
 	} `json:"control,omitempty"`
+	// ActionLineage is the read model's opaque lineage digest for the request
+	// each guarded action is currently bound to. It is a pointer so an absent
+	// block marks a read model that offers no lineage at all, which is what
+	// keeps the console on the legacy attempt-state binding.
+	ActionLineage *struct {
+		Retry    string `json:"retry"`
+		SoftStop string `json:"softStop"`
+	} `json:"actionLineage,omitempty"`
 	Coordinator *struct {
 		Category   string `json:"category"`
 		ExitCode   *int32 `json:"exitCode"`

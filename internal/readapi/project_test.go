@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/precondition"
 )
 
 var testNow = time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
@@ -2278,5 +2279,78 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 	}
 	if decoded.APIVersion != APIVersion || decoded.Kind != KindOverview || decoded.Payload.Namespace != "courier" {
 		t.Errorf("decoded envelope = %+v", decoded)
+	}
+}
+
+// TestActionLineageProjectsOpaqueRequestLineage pins the lineage block: it is
+// always present, it is the digest of the request the run currently carries
+// (the annotation value when it has one, else the durable record's ID), it
+// changes when that request changes, and the raw request ID never crosses.
+func TestActionLineageProjectsOpaqueRequestLineage(t *testing.T) {
+	// A run with no request at all still carries a lineage, so a confirmation
+	// prepared before any request exists has one to bind.
+	empty := ProjectRunDetail(nil, testOptions())
+	if empty.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "") {
+		t.Errorf("retry lineage of a nil run = %q, want the empty-request lineage", empty.ActionLineage.Retry)
+	}
+	if empty.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "") {
+		t.Errorf("soft-stop lineage of a nil run = %q, want the empty-request lineage", empty.ActionLineage.SoftStop)
+	}
+
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{courierv1alpha1.RetryAnnotation: "req-annotation"}
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-record", State: courierv1alpha1.RetryRequestStateRefused}
+	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: "ctrl-record", Kind: courierv1alpha1.ControlRequestSoftStop}
+
+	detail := ProjectRunDetail(&run, testOptions())
+	// The annotation names the request the run carries, so it is the identity
+	// the lineage is computed over; the record is the fallback.
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-annotation") {
+		t.Errorf("retry lineage = %q, want the annotation request's lineage", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-record") {
+		t.Errorf("soft-stop lineage = %q, want the record request's lineage", detail.ActionLineage.SoftStop)
+	}
+
+	// Without the annotation the durable record names the request.
+	delete(run.Annotations, courierv1alpha1.RetryAnnotation)
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-record") {
+		t.Errorf("retry lineage = %q, want the record request's lineage", detail.ActionLineage.Retry)
+	}
+
+	// A new request changes the lineage, which is what a confirmation binds to.
+	run.Annotations[courierv1alpha1.RetryAnnotation] = "req-next"
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry == precondition.Lineage(precondition.ActionRetry, "req-record") {
+		t.Error("a new request must change the retry lineage")
+	}
+
+	// A new durable record changes it too.
+	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: "ctrl-next", Kind: courierv1alpha1.ControlRequestSoftStop}
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.SoftStop == precondition.Lineage(precondition.ActionSoftStop, "ctrl-record") {
+		t.Error("a new record must change the soft-stop lineage")
+	}
+
+	// The block is always on the wire: a run with no request still states the
+	// lineage of "no request yet".
+	raw, err := json.Marshal(ProjectRunDetail(nil, testOptions()))
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	if !strings.Contains(string(raw), `"actionLineage"`) {
+		t.Errorf("the lineage block must always be projected: %s", raw)
+	}
+
+	// The raw request IDs are receipts: they never cross this surface.
+	raw, err = json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	for _, secret := range []string{"req-next", "req-record", "ctrl-record", "ctrl-next"} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("request identity leak: %q appears in the projected run detail", secret)
+		}
 	}
 }

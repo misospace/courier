@@ -339,21 +339,25 @@ type TerminalDiagnosticSummary struct {
 type RunDetail struct {
 	RunSummary `json:",inline"`
 
-	Coordinator       *CoordinatorDiagnostic `json:"coordinator,omitempty"`
-	Checkpoint        CheckpointHealth       `json:"checkpoint"`
-	CIPark            *CIParkHealth          `json:"ciPark,omitempty"`
-	LifecycleReport   LifecycleReportHealth  `json:"lifecycleReport"`
-	SourceAttempt     SourceAttemptHealth    `json:"sourceAttempt"`
-	Control           *ControlView           `json:"control,omitempty"`
-	Admission         AdmissionHealth        `json:"admission"`
-	Reap              ReapHealth             `json:"reap"`
-	WorkspaceSafety   *WorkspaceSafetyView   `json:"workspaceSafety,omitempty"`
-	WorkspaceLoss     *WorkspaceLossView     `json:"workspaceLoss,omitempty"`
-	NativeResultKind  string                 `json:"nativeResultKind,omitempty"`
-	NativeResultAt    *metav1.Time           `json:"nativeResultAt,omitempty"`
-	Conditions        []ConditionView        `json:"conditions,omitempty"`
-	Timeline          []TimelineView         `json:"timeline,omitempty"`
-	TimelineTruncated bool                   `json:"timelineTruncated,omitempty"`
+	Coordinator     *CoordinatorDiagnostic `json:"coordinator,omitempty"`
+	Checkpoint      CheckpointHealth       `json:"checkpoint"`
+	CIPark          *CIParkHealth          `json:"ciPark,omitempty"`
+	LifecycleReport LifecycleReportHealth  `json:"lifecycleReport"`
+	SourceAttempt   SourceAttemptHealth    `json:"sourceAttempt"`
+	Control         *ControlView           `json:"control,omitempty"`
+	// ActionLineage binds a guarded confirmation to the request it confirmed.
+	// It is always present: a run with no request carries the lineage of "no
+	// request yet", never an absent block a caller has to interpret.
+	ActionLineage     ActionLineage        `json:"actionLineage"`
+	Admission         AdmissionHealth      `json:"admission"`
+	Reap              ReapHealth           `json:"reap"`
+	WorkspaceSafety   *WorkspaceSafetyView `json:"workspaceSafety,omitempty"`
+	WorkspaceLoss     *WorkspaceLossView   `json:"workspaceLoss,omitempty"`
+	NativeResultKind  string               `json:"nativeResultKind,omitempty"`
+	NativeResultAt    *metav1.Time         `json:"nativeResultAt,omitempty"`
+	Conditions        []ConditionView      `json:"conditions,omitempty"`
+	Timeline          []TimelineView       `json:"timeline,omitempty"`
+	TimelineTruncated bool                 `json:"timelineTruncated,omitempty"`
 	// TimelineObservedAt is when this projection read the run object. It is
 	// not an event and it does not bound the entries: each Timeline At is a
 	// stamp some authority recorded, and a coordinator-supplied or clock-skewed
@@ -496,10 +500,11 @@ type LifecycleReportHealth struct {
 // operator's durable retry record, repair park, and lifecycle report say about
 // whether a source retry is outstanding and how it settled. It is always
 // present so a page never has to infer absence from a missing block. The
-// record's request ID and source attempt identity are receipts and are never
-// projected, in any form; the reason is admitted only through the closed
-// refusal vocabulary. Nil repair fields mean no record of that kind exists —
-// never a zero budget or zero attempts.
+// record's raw request ID and source attempt identity are receipts and are
+// never projected; only the opaque lineage digest crosses, in ActionLineage.
+// The reason is admitted only through the closed refusal vocabulary. Nil repair
+// fields mean no record of that kind exists — never a zero budget or zero
+// attempts.
 type SourceAttemptHealth struct {
 	// Posture is one of the SourceAttemptPosture* values.
 	Posture         string       `json:"posture"`
@@ -527,8 +532,9 @@ type SourceAttemptHealth struct {
 // request in one of three states: the controller projected it (RequestedAt
 // carries its stamp, Acknowledged its acknowledgement), the annotation carries
 // it and the controller has not stamped it yet (AwaitingProjection), or a
-// torn-down incarnation voided it (Disarmed). The request ID is a receipt and
-// is never projected, in any form.
+// torn-down incarnation voided it (Disarmed). The request's raw ID is a
+// receipt and is never projected; the opaque lineage digest of the request
+// the run carries is projected in ActionLineage.
 type ControlView struct {
 	// Acknowledged is true when the harness acknowledged this exact request.
 	Acknowledged bool `json:"acknowledged"`
@@ -544,6 +550,18 @@ type ControlView struct {
 	// stamp it while the disarm observation stands. It is neither pending
 	// nor absent. The flag carries no request identity.
 	Disarmed bool `json:"disarmed"`
+}
+
+// ActionLineage is the opaque lineage of the request each guarded action is
+// currently bound to. Each value is a digest, never a request ID: the raw
+// request identity and its receipt are never projected, but this digest is,
+// so a confirmation can bind itself to the request it confirmed and a delayed
+// duplicate of a superseded request cannot satisfy a newer one.
+type ActionLineage struct {
+	// Retry is the lineage of the run's current retry request.
+	Retry string `json:"retry"`
+	// SoftStop is the lineage of the run's current soft-stop request.
+	SoftStop string `json:"softStop"`
 }
 
 // AdmissionHealth projects admission evidence and the phase/reservation
