@@ -65,6 +65,10 @@ const (
 	scrapeSource = "dispatch"
 	// scrapeLane is the lane the fixture's cluster state belongs to.
 	scrapeLane = "local"
+	// scrapeQueue is the queue lane identity the fixture's binding carries.
+	scrapeQueue = "test-queue"
+	// scrapeAgent is the source agent identity the fixture's binding carries.
+	scrapeAgent = "scrape-agent"
 	// scrapeNamespace is the namespace the fixture's objects live in.
 	scrapeNamespace = "courier"
 )
@@ -94,6 +98,7 @@ var scrapeExpectedFamilies = []string{
 	"courier_source_items_materialized_total",
 	"courier_source_last_attempt_timestamp_seconds",
 	"courier_source_last_success_timestamp_seconds",
+	"courier_source_last_transition_timestamp_seconds",
 	// The controller's scrape-time collectors (cmd/main.go).
 	"courier_coderuns_in_flight",
 	"courier_lane_suspended",
@@ -267,15 +272,15 @@ func buildScrapeFixture() (*scrapeFixture, error) {
 	scoped.Availability(scrapeConnector, connector.AvailabilityAvailable)
 
 	// The core discovery families.
-	discovery.IncAttempts(scrapeSource, scrapeLane)
-	discovery.IncSuccesses(scrapeSource, scrapeLane)
-	discovery.IncFailures(scrapeSource, scrapeLane)
-	discovery.AddOffered(scrapeSource, scrapeLane, 3)
-	discovery.IncSkipped(scrapeSource, scrapeLane, "missing-id")
-	discovery.IncMaterialized(scrapeSource, scrapeLane)
-	discovery.SetLastAttempt(scrapeSource, scrapeLane, time.Now().Unix())
-	discovery.SetLastSuccess(scrapeSource, scrapeLane, time.Now().Unix())
-	discovery.SetPaused(scrapeSource, scrapeLane, "lane-waiting")
+	discovery.IncAttempts(scrapeSource, scrapeLane, scrapeQueue, scrapeAgent)
+	discovery.IncSuccesses(scrapeSource, scrapeLane, scrapeQueue, scrapeAgent)
+	discovery.IncFailures(scrapeSource, scrapeLane, scrapeQueue, scrapeAgent)
+	discovery.AddOffered(scrapeSource, scrapeLane, scrapeQueue, scrapeAgent, 3)
+	discovery.IncSkipped(scrapeSource, scrapeLane, scrapeQueue, scrapeAgent, "missing-id")
+	discovery.IncMaterialized(scrapeSource, scrapeLane, scrapeQueue, scrapeAgent)
+	discovery.SetLastAttempt(scrapeSource, scrapeLane, scrapeQueue, scrapeAgent, time.Now().Unix())
+	discovery.SetLastSuccess(scrapeSource, scrapeLane, scrapeQueue, scrapeAgent, time.Now().Unix())
+	discovery.SetPaused(scrapeSource, scrapeLane, scrapeQueue, scrapeAgent, "lane-waiting")
 
 	// The controller's run recorder.
 	terminal := scrapeTerminalRun()

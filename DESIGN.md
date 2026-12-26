@@ -3925,7 +3925,11 @@ and the callback URL must use https — the one exception is loopback, whose
 traffic never traverses a network — because the client secret travels to
 the token endpoint, the signing keys come from the key endpoint, and the
 authorization code rides the callback; the chart refuses a plaintext issuer
-or callback at render time. A discovered endpoint that carries a URL fragment
+or callback at render time. A discovered endpoint must carry an explicit http
+or https scheme: a schemeless value like `//127.0.0.1:8443/token` parses with
+a loopback host, so the loopback transport exception would accept it, yet every
+fetch of it fails and sign-in would break only at the first attempt. A
+discovered endpoint that carries a URL fragment
 is refused at construction: oauth2 appends the authorization parameters to the
 raw endpoint string, so the fragment would swallow them and no sign-in could
 complete. Provider HTTP traffic runs under one
