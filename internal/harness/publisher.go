@@ -93,6 +93,20 @@ type IntegrationHeadReader interface {
 	IntegrationHead(ctx context.Context) (string, error)
 }
 
+// PublicationHeadPinner is the publication engine's optional seam for a round
+// whose final-validation gate and summary bind one integration tip: PublishPinned
+// publishes exactly that head and refuses the base re-sync plain Publish performs
+// when the base advances — a re-sync would merge the moved base into the
+// integration tree and push the resulting head, a tree the round never validated
+// or summarized. The pinned publish ends the round without pushing, so a new
+// finish attempt re-validates and re-summarizes the tree it publishes. Like the
+// other optional seams, the Publisher interface stays the two-method contract
+// every fixture implements, and the finish flow discovers this seam from the
+// engine it already holds.
+type PublicationHeadPinner interface {
+	PublishPinned(ctx context.Context, head string) (Publication, error)
+}
+
 // PublicationEngine is the trusted control-side implementation of the
 // snapshot and publication seams: it seeds and renders snapshots from its
 // private integration tree, validates and integrates returned artifacts,
@@ -235,6 +249,26 @@ func (e *PublicationEngine) Integrate(ctx context.Context, req IntegrationReques
 // incarnation's first step boundary — confirms the world's own evidence
 // idempotently instead of refusing to publish.
 func (e *PublicationEngine) Publish(ctx context.Context) (Publication, error) {
+	return e.publish(ctx, "")
+}
+
+// PublishPinned implements the PublicationHeadPinner seam: it publishes
+// exactly the pinned integration head and refuses to publish a head the pin
+// did not name — including the merged head a base re-sync would create. A
+// pin that is not a valid object ID is an internal inconsistency, refused
+// before the tree is read.
+func (e *PublicationEngine) PublishPinned(ctx context.Context, head string) (Publication, error) {
+	if !couriergit.ValidOID(head) {
+		return Publication{}, fmt.Errorf("harness: pinned publication requires a valid integration tip, got %q", head)
+	}
+	return e.publish(ctx, head)
+}
+
+// publish runs the publication loop, optionally pinned to one integration
+// head: a pinned publication refuses a tree head that moved off the pin and
+// refuses the base re-sync that would change it, so the head the round
+// validated is the only head it can publish.
+func (e *PublicationEngine) publish(ctx context.Context, pinned string) (Publication, error) {
 	if !e.seeded {
 		if _, err := e.seed(ctx); err != nil {
 			return Publication{}, err
@@ -245,6 +279,9 @@ func (e *PublicationEngine) Publish(ctx context.Context) (Publication, error) {
 		head, bundle, err := e.tree.PublishBundle(ctx)
 		if err != nil {
 			return Publication{}, err
+		}
+		if pinned != "" && head != pinned {
+			return Publication{}, fmt.Errorf("harness: the integration tree head %s is not the pinned publication tip %s", head, pinned)
 		}
 		if head == e.seedTip {
 			// Nothing was integrated beyond the seeded tip. What this head
@@ -285,7 +322,7 @@ func (e *PublicationEngine) Publish(ctx context.Context) (Publication, error) {
 		}
 		// Either the import or the publication was refused by the broker:
 		// re-observe the world once and classify before retrying.
-		reconciled, err := e.reconcile(ctx, head, expected)
+		reconciled, err := e.reconcile(ctx, head, expected, pinned)
 		if err != nil {
 			return Publication{}, err
 		}
@@ -532,7 +569,9 @@ type reconciledWorld struct {
 
 // reconcile re-observes the live world once and classifies it against this
 // run's publication evidence. It never rebases onto or adopts a foreign tip.
-func (e *PublicationEngine) reconcile(ctx context.Context, head, expected string) (*reconciledWorld, error) {
+// A pinned publication refuses the base re-sync: merging a moved base would
+// change the tree head to one the round never validated or summarized.
+func (e *PublicationEngine) reconcile(ctx context.Context, head, expected, pinned string) (*reconciledWorld, error) {
 	snap, err := retried(ctx, func(ctx context.Context) (BrokerSnapshot, error) {
 		return e.broker.Snapshot(ctx)
 	})
@@ -569,6 +608,10 @@ func (e *PublicationEngine) reconcile(ctx context.Context, head, expected string
 	if baseMoved {
 		if snap.WorkRefExists && live != expected && live != e.seedTip {
 			return nil, &PublicationBlockedError{Reason: fmt.Sprintf("the live work tip advanced beyond this run's publication evidence (live %s, expected %s); a foreign tip is never adopted", live, expected)}
+		}
+		if pinned != "" {
+			// A pinned round cannot publish the re-sync merge head: it was never validated or summarized.
+			return nil, &PublicationBlockedError{Reason: fmt.Sprintf("the base advanced during a pinned publication (pinned %s): re-syncing would merge it into the integration tree and publish a head the round never validated or summarized, so the push is refused and a new finish attempt must re-validate and re-summarize the tree it publishes", pinned)}
 		}
 		baseTip, err := e.tree.RefreshBase(ctx, snap.Data)
 		if err != nil {

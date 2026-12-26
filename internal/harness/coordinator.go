@@ -1487,6 +1487,27 @@ func (c *Coordinator) postFixPRSummaryForPublication(ctx context.Context, inv ex
 	return nil
 }
 
+// publishRound publishes the round's integrated work. A fix-pr round pins the
+// publication to the integration tip its gate validated and its summary binds:
+// the pinned seam refuses the base re-sync plain Publish performs when the base
+// advances, because that merge would push a head the round never validated or
+// summarized. Other modes, seam-less publishers, and a round with no observed
+// tip keep the plain publish.
+func (c *Coordinator) publishRound(ctx context.Context, inv executor.Invocation) (Publication, error) {
+	if inv.Mode == courierv1alpha1.ModeFixPR {
+		if pinner, ok := c.publisher.(PublicationHeadPinner); ok {
+			tip, err := c.finalIntegrationTip(ctx)
+			if err != nil {
+				return Publication{}, err
+			}
+			if tip != "" {
+				return pinner.PublishPinned(ctx, tip)
+			}
+		}
+	}
+	return c.publisher.Publish(ctx)
+}
+
 // finish applies the declared outcome. Publication is the coordinator's own
 // trusted act, never the model's: the declared "changes" outcome reaches the
 // publisher only here, and a publish failure classifies the run — a blocked
@@ -1553,7 +1574,7 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: err}
 			}
 		}
-		publication, err := c.publisher.Publish(ctx)
+		publication, err := c.publishRound(ctx, inv)
 		if err != nil {
 			if errors.Is(err, ErrNothingToPublish) {
 				return executor.HarnessResult{
@@ -1809,7 +1830,7 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 			}
 		}
 	}
-	publication, err := c.publisher.Publish(ctx)
+	publication, err := c.publishRound(ctx, inv)
 	if err != nil {
 		var blocked *PublicationBlockedError
 		if errors.As(err, &blocked) {

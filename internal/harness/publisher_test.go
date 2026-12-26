@@ -913,6 +913,146 @@ func TestPublicationBaseAdvanceResync(t *testing.T) {
 	}
 }
 
+// A base advance during a pinned publication is refused, not recovered: the
+// re-sync would merge the moved base into the integration tree and push the
+// resulting head — a tree the round never validated or summarized — so the
+// round ends without pushing and a new finish attempt re-validates and
+// re-summarizes the tree it publishes.
+func TestPublicationPinnedPublishRefusesABaseAdvance(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	tip := f.prepare(t, engine)
+	bundle := f.workerBundle(tip, "b1", "c.txt", "work\n", engine)
+	first, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Publish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The base advances on the remote.
+	seed := t.TempDir()
+	gitCmd(t, seed, "init", "--quiet", "--initial-branch=main")
+	gitCmd(t, seed, "config", "gc.auto", "0")
+	gitCmd(t, seed, "fetch", "--quiet", "--", f.basePath, "+refs/heads/main:refs/remotes/up")
+	gitCmd(t, seed, "reset", "--quiet", "--hard", "refs/remotes/up")
+	writeFile(t, filepath.Join(seed, "base-advance.txt"), "new base work\n")
+	gitCmd(t, seed, "add", "-A")
+	gitCommit(t, seed, "base advance")
+	gitCmd(t, seed, "push", "--quiet", "--", f.basePath, "refs/heads/main:refs/heads/main")
+
+	// New work integrates from the stale base; the pinned publication of it
+	// meets the advanced base.
+	snapshot, err := engine.PrepareSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle2 := briefBundleFromSnapshot(t, snapshot.Data, "b2", "d.txt", "more\n")
+	second, err := engine.Integrate(context.Background(), f.request("b2", snapshot.Tip, bundle2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinned != second.Commit {
+		t.Fatalf("pinned tip = %s, want the integration commit %s", pinned, second.Commit)
+	}
+	_, err = engine.PublishPinned(context.Background(), pinned)
+	var blocked *PublicationBlockedError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("error = %v, want a PublicationBlockedError", err)
+	}
+	// The merged head never reached the broker: the remote still holds the
+	// last confirmed publication, not a merge of the advanced base.
+	remote, _, err := f.remoteWorkTip()
+	if err != nil || remote != first.Commit {
+		t.Fatalf("remote work tip = %q (err %v), want the unchanged %s", remote, err, first.Commit)
+	}
+	// The tree head is unchanged: no re-sync merge commit was created.
+	head, err := engine.tree.Head(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head != second.Commit {
+		t.Fatalf("tree head = %s, want the unchanged integration commit %s", head, second.Commit)
+	}
+}
+
+// A pinned publication with no base advance publishes exactly the pinned
+// head: the pin is the tree's own head, so the round's validated tip is the
+// tip the broker confirms.
+func TestPublicationPinnedPublishPublishesThePinnedHead(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	tip := f.prepare(t, engine)
+	bundle := f.workerBundle(tip, "b1", "c.txt", "work\n", engine)
+	integration, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication, err := engine.PublishPinned(context.Background(), pinned)
+	if err != nil {
+		t.Fatalf("pinned publish: %v", err)
+	}
+	if publication.AlreadyPublished || publication.OID != pinned || pinned != integration.Commit {
+		t.Fatalf("publication = %+v, want the pinned head %s", publication, pinned)
+	}
+	remote, _, err := f.remoteWorkTip()
+	if err != nil || remote != pinned {
+		t.Fatalf("remote work tip = %q (err %v), want the pinned head %s", remote, err, pinned)
+	}
+}
+
+// A stale pin is an internal inconsistency, refused as a plain error before
+// anything pushes: the tree moved on since the pin was taken, so the pin
+// names a head the publication must not publish.
+func TestPublicationPinnedPublishRefusesAStalePin(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	tip := f.prepare(t, engine)
+	bundle := f.workerBundle(tip, "b1", "c.txt", "work\n", engine)
+	if _, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle)); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The tree moves on after the pin was taken.
+	snapshot, err := engine.PrepareSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle2 := briefBundleFromSnapshot(t, snapshot.Data, "b2", "d.txt", "more\n")
+	if _, err := engine.Integrate(context.Background(), f.request("b2", snapshot.Tip, bundle2)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = engine.PublishPinned(context.Background(), stale)
+	if err == nil {
+		t.Fatal("a stale pin must be refused")
+	}
+	var blocked *PublicationBlockedError
+	if errors.As(err, &blocked) {
+		t.Fatalf("error = %v, want a plain internal-inconsistency error, not a blocked world", err)
+	}
+	if _, exists, _ := f.remoteWorkTip(); exists {
+		t.Fatal("nothing may be pushed when the pin is stale")
+	}
+	// An empty or malformed pin is refused before the tree is read.
+	if _, err := engine.PublishPinned(context.Background(), ""); err == nil {
+		t.Fatal("an empty pin must be refused")
+	}
+	if _, err := engine.PublishPinned(context.Background(), "not-an-oid"); err == nil {
+		t.Fatal("a malformed pin must be refused")
+	}
+}
+
 // A broker that keeps refusing is classified: a definite denial is blocked,
 // transport failure is transient after the bounded retries, and a local
 // construction or decoding failure — one the broker never answered — is
@@ -2229,6 +2369,27 @@ func (p *headSeamPublisher) IntegrationHead(context.Context) (string, error) {
 	return p.head, nil
 }
 
+// pinnedFinishPublisher stands in for a publication engine whose pinned
+// publication meets a base advance: it records the pins it receives and
+// answers the pinned publish with the engine's blocked world, so the test can
+// prove the round ends classified without the plain publish ever running.
+type pinnedFinishPublisher struct {
+	headSeamPublisher
+	pinnedErr error
+	pinned    []string
+}
+
+func (p *pinnedFinishPublisher) PublishPinned(_ context.Context, head string) (Publication, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pinned = append(p.pinned, head)
+	p.order = append(p.order, "publish-pinned")
+	if p.pinnedErr != nil {
+		return Publication{}, p.pinnedErr
+	}
+	return Publication{OID: head}, nil
+}
+
 // registerReorderedBriefs registers b1 then b2 in the ledger but leaves the
 // tree's actual head at b1's commit — the shape the finding describes: briefs
 // registered in one order, integrated in another, so the ledger's last commit
@@ -2346,6 +2507,37 @@ func TestFixPRFinishRefusesAnUnobservedIntegrationTree(t *testing.T) {
 	}
 	if publisher.commentPosts != 0 || publisher.publishes != 0 {
 		t.Fatalf("comment posts = %d publishes = %d, want neither: an unobserved tree posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
+}
+
+// TestFixPRFinishPinsPublicationToTheValidatedTip pins the finish path's
+// pinned publication: the fix-pr round publishes through the publisher's
+// pinned seam at the exact tip its gate validated and its summary binds, and
+// a pinned publish that meets a base advance ends the round blocked-external
+// — the merged head the re-sync would have pushed is never published.
+func TestFixPRFinishPinsPublicationToTheValidatedTip(t *testing.T) {
+	headCommit := strings.Repeat("1", 40)
+	publisher := &pinnedFinishPublisher{
+		headSeamPublisher: headSeamPublisher{
+			summaryGatePublisher: summaryGatePublisher{hasWork: true},
+			head:                 headCommit,
+		},
+		pinnedErr: &PublicationBlockedError{Reason: "the base advanced during a pinned publication"},
+	}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := fixPRInvocation()
+	registerReorderedBriefs(t, coordinator, headCommit, strings.Repeat("2", 40))
+	recordCheck(coordinator, "head-check", headCommit, protocol.ResultCompleted, 0)
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultBlockedExternal || result.Outcome != executor.OutcomeBlockedExternal {
+		t.Fatalf("result = %+v, want a blocked-external ending: the merged head must never be published", result)
+	}
+	if len(publisher.pinned) != 1 || publisher.pinned[0] != headCommit {
+		t.Fatalf("pinned tips = %q, want exactly the validated tip %s", publisher.pinned, headCommit)
+	}
+	if publisher.publishes != 0 {
+		t.Fatalf("publishes = %d, want none: the pinned seam refuses, the plain publish never runs", publisher.publishes)
 	}
 }
 
