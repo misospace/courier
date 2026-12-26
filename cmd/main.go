@@ -1092,6 +1092,7 @@ func main() {
 				Source:       "dispatch",
 				SourceAgent:  binding.sourceAgent,
 				LaneProfile:  binding.laneProfile,
+				QueueLane:    binding.queueLane,
 				Namespace:    namespace,
 				PollInterval: dispatchPollInterval,
 			})
@@ -1698,6 +1699,11 @@ func dispatchBindingLane(ownershipBindings map[string]string, agentName string) 
 // an explicit third segment lets deployments choose a stable agent identity.
 // A one-binding repeated form leaves SourceAgent empty, preserving the legacy
 // bare source identity just like the shorthand.
+//
+// Two bindings may not share a (queueLane, laneProfile) pair: the discovery
+// metric families are keyed by (source, lane, queue), and the agent name is a
+// forbidden label, so such bindings would emit identical series and overwrite
+// each other's pause state.
 func resolveDispatchBindings(baseAgentName, queueLane, laneProfile string, repeated []string) ([]dispatchBinding, error) {
 	shorthandSet := queueLane != "" || laneProfile != ""
 	if len(repeated) > 0 && shorthandSet {
@@ -1712,8 +1718,10 @@ func resolveDispatchBindings(baseAgentName, queueLane, laneProfile string, repea
 		bindings = append(bindings, dispatchBinding{queueLane: strings.TrimSpace(queueLane), laneProfile: strings.TrimSpace(laneProfile), agentName: strings.TrimSpace(baseAgentName)})
 	}
 	seenAgents := make(map[string]struct{}, len(repeated)+len(bindings))
+	seenQueues := make(map[[2]string]struct{}, len(repeated)+len(bindings))
 	for _, binding := range bindings {
 		seenAgents[binding.agentName] = struct{}{}
+		seenQueues[[2]string{binding.queueLane, binding.laneProfile}] = struct{}{}
 	}
 	for _, value := range repeated {
 		parts := strings.Split(value, ":")
@@ -1742,7 +1750,11 @@ func resolveDispatchBindings(baseAgentName, queueLane, laneProfile string, repea
 		if _, ok := seenAgents[binding.agentName]; ok {
 			return nil, fmt.Errorf("dispatch: duplicate agent identity %q", binding.agentName)
 		}
+		if _, ok := seenQueues[[2]string{binding.queueLane, binding.laneProfile}]; ok {
+			return nil, fmt.Errorf("dispatch: duplicate binding %q:%q: the discovery metric families are keyed by (source, lane, queue) and cannot distinguish two bindings on the same queue lane and LaneProfile", binding.queueLane, binding.laneProfile)
+		}
 		seenAgents[binding.agentName] = struct{}{}
+		seenQueues[[2]string{binding.queueLane, binding.laneProfile}] = struct{}{}
 		bindings = append(bindings, binding)
 	}
 	return bindings, nil

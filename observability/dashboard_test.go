@@ -300,6 +300,29 @@ func TestDashboardMissingStateKeepsEveryIdentity(t *testing.T) {
 			map[string]string{"source": "dispatch", "lane": "other"})
 	})
 
+	t.Run("discovery freshness keeps every queue on one lane", func(t *testing.T) {
+		script := `load 30s
+  courier_source_last_success_timestamp_seconds{source="dispatch",lane="main",queue="fresh"} 270x20
+  courier_source_last_success_timestamp_seconds{source="dispatch",lane="main",queue="stale"} 30x20
+  courier_source_discovery_attempts_total{source="dispatch",lane="main",queue="polling"} 4x20
+`
+		st := loadStorage(t, script)
+		panel := panelByID(t, d, 3)
+		primary := evalAt(t, st, targetByRefID(t, panel, "A").Expr, 300*time.Second)
+		// Each queue reports its own age: the fresh queue (30s) must not mask
+		// the stale queue (270s) on the same lane.
+		ages := map[string]float64{}
+		for _, s := range primary {
+			ages[s.Metric.Get("queue")] = s.F
+		}
+		if len(primary) != 2 || ages["fresh"] != 30 || ages["stale"] != 270 {
+			t.Fatalf("want per-queue ages fresh=30 stale=270, got %v", ages)
+		}
+		// The polled queue that never succeeded keeps its own NaN series.
+		assertNaNIdentity(t, evalAt(t, st, targetByRefID(t, panel, "B").Expr, 300*time.Second),
+			map[string]string{"source": "dispatch", "lane": "main", "queue": "polling"})
+	})
+
 	t.Run("lifecycle keeps the lane with an unknown age and the lane with no unsettled report", func(t *testing.T) {
 		script := `load 30s
   courier_lane_concurrency{lane="main"} 2x20

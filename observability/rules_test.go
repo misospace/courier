@@ -57,7 +57,7 @@ var expectedAlerts = []struct {
 }
 
 var allowedExprLabels = map[string]struct{}{
-	"source": {}, "lane": {}, "mode": {}, "phase": {}, "from": {}, "to": {},
+	"source": {}, "lane": {}, "queue": {}, "mode": {}, "phase": {}, "from": {}, "to": {},
 	"category": {}, "result": {}, "kind": {}, "reason": {}, "job": {}, "le": {},
 }
 
@@ -227,15 +227,15 @@ func knownMetricNames(t *testing.T) map[string]struct{} {
 	rec.VerificationOutcomes.WithLabelValues("l", "m", "green").Inc()
 	rec.Tokens.WithLabelValues("l", "m", "input").Inc()
 	rec.LifecycleReportOutcomes.WithLabelValues("s", "l", "m", "published").Inc()
-	dm.IncAttempts("s", "l")
-	dm.IncSuccesses("s", "l")
-	dm.IncFailures("s", "l")
-	dm.AddOffered("s", "l", 1)
-	dm.IncSkipped("s", "l", source.DiscoverySkipReasons[0])
-	dm.IncMaterialized("s", "l")
-	dm.SetLastAttempt("s", "l", 1)
-	dm.SetLastSuccess("s", "l", 1)
-	dm.SetPaused("s", "l", source.DiscoveryPauseReasons[0])
+	dm.IncAttempts("s", "l", "")
+	dm.IncSuccesses("s", "l", "")
+	dm.IncFailures("s", "l", "")
+	dm.AddOffered("s", "l", "", 1)
+	dm.IncSkipped("s", "l", "", source.DiscoverySkipReasons[0])
+	dm.IncMaterialized("s", "l", "")
+	dm.SetLastAttempt("s", "l", "", 1)
+	dm.SetLastSuccess("s", "l", "", 1)
+	dm.SetPaused("s", "l", "", source.DiscoveryPauseReasons[0])
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatalf("gather probe registry: %v", err)
@@ -306,6 +306,26 @@ func sampleKeys(v promql.Vector) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// queueSampleKeys keys firing samples by the discovery binding identity
+// (source, lane, queue) instead of the run identity sampleKeys uses.
+func queueSampleKeys(v promql.Vector) []string {
+	keys := make([]string, 0, len(v))
+	for _, s := range v {
+		keys = append(keys, fmt.Sprintf("%s/%s/%s",
+			s.Metric.Get("source"), s.Metric.Get("lane"), s.Metric.Get("queue")))
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func assertQueueFiring(t *testing.T, v promql.Vector, want []string) {
+	t.Helper()
+	got := queueSampleKeys(v)
+	if !reflect.DeepEqual(want, got) {
+		t.Fatalf("firing set mismatch\nwant %v\ngot  %v", want, got)
+	}
 }
 
 func assertFiring(t *testing.T, v promql.Vector, want []string) {
@@ -571,6 +591,40 @@ func TestAlertScenarios(t *testing.T) {
 		for _, at := range []time.Duration{300 * time.Second, 600 * time.Second} {
 			assertSilent(t, evalAt(t, st, exprFor(t, "CourierSourceDiscoveryFailing"), at))
 		}
+	})
+
+	t.Run("A1 never-succeeded queue is not masked by a succeeded sibling queue", func(t *testing.T) {
+		// qb never succeeded and is failing; sibling qa on the same lane
+		// succeeded recently. The never-succeeded branch must exclude only
+		// qb's own success evidence, never qa's.
+		script := `load 30s
+  courier_source_discovery_failures_total{source="src",lane="main",queue="qb"} 0+1x44
+  courier_source_discovery_attempts_total{source="src",lane="main",queue="qb"} 0+1x44
+  courier_source_last_success_timestamp_seconds{source="src",lane="main",queue="qa"} 30+30x44
+  courier_source_discovery_paused{source="src",lane="main",queue="qa",reason="lane-suspended"} 0x44
+  courier_source_discovery_paused{source="src",lane="main",queue="qb",reason="lane-suspended"} 0x44
+` + baseLane
+		st := loadStorage(t, script)
+		assertQueueFiring(t, evalAt(t, st, exprFor(t, "CourierSourceDiscoveryFailing"), 360*time.Second),
+			[]string{"src/main/qb"})
+	})
+
+	t.Run("A1 paused sibling queue does not suppress a failing unpaused queue", func(t *testing.T) {
+		// qa is paused for its own capacity identity; qb on the same lane is
+		// failing and not paused. The pause gate must read each binding's own
+		// paused gauge, not a lane-wide maximum.
+		script := `load 30s
+  courier_source_discovery_failures_total{source="src",lane="main",queue="qb"} 0+1x44
+  courier_source_last_success_timestamp_seconds{source="src",lane="main",queue="qb"} 100x44
+  courier_source_discovery_paused{source="src",lane="main",queue="qa",reason="external-capacity"} 1x44
+  courier_source_discovery_paused{source="src",lane="main",queue="qb",reason="external-capacity"} 0x44
+  courier_lane_reservations{lane="main"} 0x44
+  courier_lane_concurrency{lane="main"} 2x44
+  courier_lane_suspended{lane="main"} 0x44
+`
+		st := loadStorage(t, script)
+		assertQueueFiring(t, evalAt(t, st, exprFor(t, "CourierSourceDiscoveryFailing"), 300*time.Second),
+			[]string{"src/main/qb"})
 	})
 
 	t.Run("A2 saturated lane with rising queue wait fires", func(t *testing.T) {
