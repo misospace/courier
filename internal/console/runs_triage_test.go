@@ -12,6 +12,19 @@ import (
 	"github.com/misospace/courier/internal/readapi"
 )
 
+// mainRegion returns the page body inside <main>, excluding the shell chrome,
+// so run-row assertions are not tripped by nav links the layout ships on
+// every page (the nav carries a fixed https://github.com repository anchor).
+func mainRegion(t *testing.T, page string) string {
+	t.Helper()
+	i := strings.Index(page, "<main>")
+	j := strings.Index(page, "</main>")
+	if i < 0 || j < 0 || j < i {
+		t.Fatalf("page has no <main> region:\n%s", page)
+	}
+	return page[i:j]
+}
+
 // newTestServerWithForge builds a token-mode console pointed at a stub read
 // API and a forge origin, so the explorer can compose outbound issue and
 // pull-request links. An empty forgeURL leaves links off (the default).
@@ -199,7 +212,7 @@ func TestRunExplorerTriageAbsenceIsExplicit(t *testing.T) {
 		t.Fatalf("a row without pod-start evidence must state the absence, never a start:\n%s", htmlBody)
 	}
 	// No work identity means no forge links on the row.
-	if strings.Contains(htmlBody, `href="https://github.com/`) {
+	if strings.Contains(mainRegion(t, htmlBody), `href="https://github.com/`) {
 		t.Fatalf("row composed a forge link with no safe work identity:\n%s", htmlBody)
 	}
 }
@@ -239,7 +252,7 @@ func TestRunExplorerForgeLinks(t *testing.T) {
 	}
 	// Withheld or dot-segment identities render their numbers as plain text and
 	// compose no link; only the one safe row may link.
-	if got := strings.Count(htmlBody, `href="https://github.com/`); got != 2 {
+	if got := strings.Count(mainRegion(t, htmlBody), `href="https://github.com/`); got != 2 {
 		t.Fatalf("expected exactly 2 forge links (safe row only), got %d:\n%s", got, htmlBody)
 	}
 	if !strings.Contains(htmlBody, "#7 PR") || !strings.Contains(htmlBody, "#9 PR") {
@@ -279,7 +292,7 @@ func TestRunExplorerNoForgeOriginIsPlainNumbers(t *testing.T) {
 	_, base := newTestServerWithToken(t, secrets, backend.URL, "tok")
 	client := login(t, base, secrets.token)
 	_, htmlBody := get(t, client, base+"/runs")
-	if strings.Contains(htmlBody, "https://github.com") {
+	if strings.Contains(mainRegion(t, htmlBody), "https://github.com") {
 		t.Fatalf("no forge origin configured, yet the page linked out:\n%s", htmlBody)
 	}
 	for _, want := range []string{"#815 issue", "#900 PR"} {

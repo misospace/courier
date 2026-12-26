@@ -22,6 +22,7 @@
 
   <section>
     <h2>Run identity</h2>
+    <div class="ms-table-scroll" tabindex="0" role="region" aria-label="Run identity">
     <table class="runs ms-table">
       <tbody>
         <tr><th scope="row">Run</th><td>{{.Status.Run}}</td></tr>
@@ -31,11 +32,13 @@
         <tr><th scope="row">Work repository</th><td>{{if .Status.WorkRepo}}{{.Status.WorkRepo}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
       </tbody>
     </table>
+    </div>
   </section>
 
   {{if .HasPublished}}
   <section>
     <h2>Published</h2>
+    <div class="ms-table-scroll" tabindex="0" role="region" aria-label="Published">
     <table class="runs ms-table">
       <tbody>
         <tr>
@@ -51,6 +54,7 @@
         <tr><th scope="row">Commit</th><td>{{if .CommitLink}}<a href="{{.CommitLink}}" rel="noopener noreferrer nofollow">{{.Status.Publication.HeadSHA}}</a>{{else if .Status.Publication.HeadSHA}}{{.Status.Publication.HeadSHA}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
       </tbody>
     </table>
+    </div>
     <p class="state-note">Published means a pull request was opened. Courier does not track whether it was merged, and a finished run is not proof of a merge.</p>
   </section>
   {{end}}
@@ -58,18 +62,21 @@
   {{if .Status.Cause}}
   <section>
     <h2>Recorded cause</h2>
+    <div class="ms-table-scroll" tabindex="0" role="region" aria-label="Recorded cause">
     <table class="runs ms-table">
       <tbody>
         <tr><th scope="row">Category</th><td>{{if .Status.Cause.Category}}{{.Status.Cause.Category}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
         <tr><th scope="row">Outcome</th><td>{{if .Status.Cause.Outcome}}{{.Status.Cause.Outcome}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
       </tbody>
     </table>
+    </div>
     <p class="state-note">The controller's bounded classification, not diagnostic prose.</p>
   </section>
   {{end}}
 
   <section>
     <h2>Lifecycle</h2>
+    <div class="ms-table-scroll" tabindex="0" role="region" aria-label="Lifecycle">
     <table class="runs ms-table">
       <tbody>
         <tr><th scope="row">Admitted</th><td>{{if .Status.AdmittedAt}}{{.Status.AdmittedAt}}{{else}}<span class="muted">not recorded</span>{{end}}</td></tr>
@@ -78,6 +85,7 @@
         <tr><th scope="row">Finished</th><td>{{if .Status.FinishedAt}}{{.Status.FinishedAt}}{{else}}<span class="muted">not recorded</span>{{end}}</td></tr>
       </tbody>
     </table>
+    </div>
     <p class="state-note">Every timestamp is the controller's recorded value; the page shows them verbatim.</p>
   </section>
 

@@ -65,6 +65,7 @@ func actionSuffix(action string) string {
 type runActionData struct {
 	Title          string
 	Active         string
+	Version        string
 	Authenticated  bool
 	CSRF           string
 	RefreshSeconds int
@@ -122,6 +123,7 @@ func (s *Server) newRunActionData(r *http.Request, action, name string) runActio
 	return runActionData{
 		Title:         common.Title,
 		Active:        common.Active,
+		Version:       common.Version,
 		Authenticated: common.Authenticated,
 		CSRF:          common.CSRF,
 		Action:        action,

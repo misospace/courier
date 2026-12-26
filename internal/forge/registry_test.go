@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -152,6 +153,49 @@ func TestSelectPatternMatching(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestRegistrationServesOwner pins the startup reachability check for a trust
+// scope bound to a registration (#1180): the registration can serve the owner
+// scope when a serves pattern's owner half is "*" or equals the owner
+// case-insensitively, and cannot when every pattern names another owner.
+func TestRegistrationServesOwner(t *testing.T) {
+	load := func(t *testing.T, serves []string) *Registration {
+		t.Helper()
+		patterns, err := json.Marshal(serves)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := `{"providers":[{"name":"reg","type":"github","endpoint":"https://api.github.com/","credentials":{"forge-api":{"secretName":"s","key":"k"}},"serves":` + string(patterns) + `}]}`
+		registry, err := Load([]byte(data), "github")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &registry.registrations[0]
+	}
+	owner := load(t, []string{"acme/*"})
+	if !owner.ServesOwner("acme") || !owner.ServesOwner("ACME") {
+		t.Fatal("a pattern naming the owner must reach the owner scope, case-insensitively")
+	}
+	if owner.ServesOwner("other") {
+		t.Fatal("a pattern naming acme must not reach another owner")
+	}
+	wildcardOwner := load(t, []string{"*/widgets"})
+	if !wildcardOwner.ServesOwner("acme") {
+		t.Fatal("a wildcard owner half must reach any owner scope")
+	}
+	everything := load(t, []string{"*"})
+	if !everything.ServesOwner("acme") {
+		t.Fatal("the bare wildcard pattern must reach any owner scope")
+	}
+	other := load(t, []string{"zeke/*"})
+	if other.ServesOwner("acme") {
+		t.Fatal("a registration serving only another owner must not reach the acme scope")
+	}
+	var nilRegistration *Registration
+	if nilRegistration.ServesOwner("acme") {
+		t.Fatal("a nil registration serves no owner")
+	}
 }
 
 func TestSelectContributionCoversBaseAndFork(t *testing.T) {

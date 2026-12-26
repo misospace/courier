@@ -339,6 +339,7 @@ func validContributeNamespace(namespace string) bool {
 type contributionData struct {
 	Title          string
 	Active         string
+	Version        string
 	Authenticated  bool
 	CSRF           string
 	RefreshSeconds int
@@ -801,6 +802,7 @@ func (s *Server) contributionPageData(r *http.Request, title string) contributio
 	return contributionData{
 		Title:             common.Title,
 		Active:            common.Active,
+		Version:           common.Version,
 		Authenticated:     common.Authenticated,
 		CSRF:              common.CSRF,
 		BackendConfigured: s.contributions != nil,

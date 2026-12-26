@@ -96,8 +96,8 @@ release, while the job label is not. The rendered rule matches
 
 ## Missing state is rendered per identity
 
-Three panels show a state that has no metric of its own: a source/lane
-binding that has never completed a successful discovery, a lane whose
+Three panels show a state that has no metric of its own: a configured binding
+that has never completed a successful discovery, a lane whose
 unsettled lifecycle report has no age yet or that has no unsettled report at
 all, and a phase that is retained without an age or that has no retained run.
 Each renders that state as one NaN-valued series per identity, using the
@@ -120,11 +120,13 @@ an unsettled report, or the first retained phase silently removes the
 missing-state series for every other peer.
 
 The enumeration has a coverage limit of its own: a source binding appears in
-`courier_source_discovery_attempts_total` only once it has been polled at
-least once, because a skipped poll is not an attempt. The missing state
-therefore covers bindings that have been polled but never succeeded; a
-binding that has never been polled has no series anywhere and is not
-enumerated.
+`courier_source_last_attempt_timestamp_seconds` only once it has been polled
+at least once, because a skipped poll is not an attempt, and retirement deletes
+that gauge with the binding's other current-state series. The missing state
+therefore covers bindings that have been polled, never succeeded, and are
+still live; a binding that has never been polled has no series anywhere and is
+not enumerated, and a retired binding leaves the enumeration instead of
+lingering as a stale never-succeeded.
 
 ## A2 compares queue-wait quantiles, not the mean
 
@@ -187,11 +189,13 @@ other panel: Courier health is never gated on connector telemetry.
 
 ## Cardinality and privacy constraints
 
-- Metric labels are bounded enums only: `source`, `lane`, `mode`, terminal
-  `phase`, transition `from`/`to`, diagnostic `category`, verification and
-  lifecycle `result`, token `kind`, and the closed discovery `reason`
-  vocabulary. Run IDs, repository names, issue numbers, and error strings are
-  never metric labels.
+- Metric labels are bounded: the closed enums `source`, `lane`, `mode`,
+  terminal `phase`, transition `from`/`to`, diagnostic `category`,
+  verification and lifecycle `result`, token `kind`, and the discovery
+  `reason` vocabulary, plus the configured binding identities `queue` (the
+  source's queue lane) and `agent` (the binding's source agent identity, empty
+  for a legacy bare binding). Run IDs, repository names, issue numbers, and
+  error strings are never metric labels.
 - Per-run correlation (`run_id`) lives in the structured log stream, not in
   metric dimensions; join it in logs, not in these panels.
 - Log-derived views inherit Courier's redaction-before-export; integrations
