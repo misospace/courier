@@ -80,6 +80,14 @@ const (
 // phase, and the retention holds the controller itself gates on — never from
 // the object's age, and never from an inferred TTL.
 const (
+	IncarnationCurrent = "current"
+	IncarnationUnknown = "unknown"
+
+	IncarnationNoteNoHeartbeat    = "no heartbeat recorded: the run object cannot name the coordinator incarnation"
+	IncarnationNoteExecutionEnded = "execution ended: a retained heartbeat is history, not the live incarnation"
+)
+
+const (
 	// AttemptCurrent: the phase is not terminal, so this attempt can still act.
 	AttemptCurrent = "current"
 	// AttemptParked: the attempt ended in a terminal phase the reaper never
@@ -238,6 +246,13 @@ func ValidPhase(phase courierv1alpha1.Phase) bool {
 // phaseConsumesCapacity mirrors the operator's admission gate: Claimed and
 // Running runs hold one execution-capacity slot on their lane.
 func phaseConsumesCapacity(phase courierv1alpha1.Phase) bool {
+	return IsCoordinatorPodBearingPhase(phase)
+}
+
+// IsCoordinatorPodBearingPhase mirrors the operator's admission capacity gate:
+// Claimed and Running hold a coordinator pod; exported so internal/controller
+// can pin this projection boundary against its own predicate.
+func IsCoordinatorPodBearingPhase(phase courierv1alpha1.Phase) bool {
 	return phase == courierv1alpha1.PhaseClaimed || phase == courierv1alpha1.PhaseRunning
 }
 

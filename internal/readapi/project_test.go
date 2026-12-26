@@ -46,6 +46,58 @@ func runFixture(name, source, lane string, phase courierv1alpha1.Phase, created 
 
 func ptrTime(t metav1.Time) *metav1.Time { return &t }
 
+func TestProjectRunDetailCoordinatorIncarnation(t *testing.T) {
+	beat := &courierv1alpha1.Heartbeat{At: metav1.NewTime(testNow)}
+	startedAt := ptrTime(metav1.NewTime(testNow))
+	cases := []struct {
+		name  string
+		phase courierv1alpha1.Phase
+		beat  *courierv1alpha1.Heartbeat
+		want  CoordinatorIncarnationHealth
+	}{
+		{"running heartbeat", courierv1alpha1.PhaseRunning, beat, CoordinatorIncarnationHealth{State: IncarnationCurrent}},
+		{"running without heartbeat", courierv1alpha1.PhaseRunning, nil, CoordinatorIncarnationHealth{State: IncarnationUnknown, Note: IncarnationNoteNoHeartbeat}},
+		{"pending without heartbeat", courierv1alpha1.PhasePending, nil, CoordinatorIncarnationHealth{State: IncarnationUnknown, Note: IncarnationNoteNoHeartbeat}},
+		{"done with retained heartbeat", courierv1alpha1.PhaseDone, beat, CoordinatorIncarnationHealth{State: IncarnationUnknown, Note: IncarnationNoteExecutionEnded}},
+		{"verifying with heartbeat", courierv1alpha1.PhaseVerifying, beat, CoordinatorIncarnationHealth{State: IncarnationUnknown, Note: IncarnationNoteExecutionEnded}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			run := runFixture("incarnation", "source", "lane", tc.phase, testNow)
+			run.Status.Heartbeat = tc.beat
+			run.Status.StartedAt = startedAt
+			run.Status.Restarts = 3
+			got := ProjectRunDetail(&run, testOptions())
+			tc.want.HistoryRecorded = false
+			tc.want.Started = true
+			tc.want.Restarts = 3
+			if got.Incarnation != tc.want {
+				t.Fatalf("incarnation = %+v, want %+v", got.Incarnation, tc.want)
+			}
+			if got.Incarnation.Started != got.CoordinatorState.Started || got.Incarnation.Restarts != got.Restarts {
+				t.Fatalf("incarnation disagrees with row: %+v, coordinator=%+v restarts=%d", got.Incarnation, got.CoordinatorState, got.Restarts)
+			}
+		})
+	}
+	encoded, err := json.Marshal(ProjectRunDetail(nil, testOptions()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &wire); err != nil {
+		t.Fatal(err)
+	}
+	var incarnation map[string]json.RawMessage
+	if err := json.Unmarshal(wire["incarnation"], &incarnation); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"state", "started", "restarts", "historyRecorded"} {
+		if _, ok := incarnation[field]; !ok {
+			t.Errorf("incarnation wire shape missing %q", field)
+		}
+	}
+}
+
 func TestProjectRunTimelineBoundAndOrdering(t *testing.T) {
 	run := runFixture("timeline", "source", "lane", courierv1alpha1.PhaseRunning, testNow.Add(-time.Hour))
 	run.Status.PhaseEnteredAt = ptrTime(metav1.NewTime(testNow))

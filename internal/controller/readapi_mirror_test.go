@@ -11,6 +11,23 @@ import (
 	"github.com/misospace/courier/internal/readapi"
 )
 
+// TestReadAPIIncarnationPhaseMirror pins the coordinator pod-bearing phases to
+// the controller's admission capacity predicate, which holds the pod in Claimed
+// and Running and releases it before Verifying.
+func TestReadAPIIncarnationPhaseMirror(t *testing.T) {
+	for _, phase := range []courierv1alpha1.Phase{
+		"", courierv1alpha1.PhasePending, courierv1alpha1.PhaseClaimed, courierv1alpha1.PhaseRunning,
+		courierv1alpha1.PhaseVerifying, courierv1alpha1.PhaseAwaitingReview,
+		courierv1alpha1.PhaseHandedOff, courierv1alpha1.PhaseNeedsHuman,
+		courierv1alpha1.PhaseDone, courierv1alpha1.PhaseAlreadyDone,
+		courierv1alpha1.PhaseFailed, courierv1alpha1.PhaseBlockedExternal,
+	} {
+		if got, want := readapi.IsCoordinatorPodBearingPhase(phase), PhaseConsumesCapacity(phase); got != want {
+			t.Errorf("phase %q: read API pod-bearing=%v, controller=%v", phase, got, want)
+		}
+	}
+}
+
 // TestReadAPIReapMirrorPinsControllerValues pins the reap facts the operator
 // read model mirrors from this package. The read model states a retained run's
 // phase TTL, its expiry off the durable marker, and which marker is present, so

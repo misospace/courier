@@ -913,6 +913,11 @@ func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	detail := RunDetail{
 		RunSummary: ProjectRunSummary(run, opts),
+		Incarnation: CoordinatorIncarnationHealth{
+			State:           IncarnationUnknown,
+			HistoryRecorded: false,
+			Note:            IncarnationNoteNoHeartbeat,
+		},
 	}
 	detail.Timeline, detail.TimelineTruncated = ProjectRunTimeline(run)
 	// The projection's own observation instant, kept apart from every entry's
@@ -925,6 +930,19 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	detail.SourceAttempt = projectSourceAttempt(run)
 	if run == nil {
 		return detail
+	}
+
+	// Started reads the row's own started evidence with the row's own guard, so
+	// the two surfaces state one fact.
+	detail.Incarnation.Started = run.Status.StartedAt != nil && !run.Status.StartedAt.Time.IsZero()
+	detail.Incarnation.Restarts = run.Status.Restarts
+	if run.Status.Heartbeat == nil {
+		detail.Incarnation.Note = IncarnationNoteNoHeartbeat
+	} else if phaseConsumesCapacity(run.Status.Phase) {
+		detail.Incarnation.State = IncarnationCurrent
+		detail.Incarnation.Note = ""
+	} else {
+		detail.Incarnation.Note = IncarnationNoteExecutionEnded
 	}
 
 	if diag := run.Status.TerminalDiagnostic; diag != nil {
