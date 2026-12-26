@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
@@ -16,10 +18,12 @@ import (
 // run's claim can be refused because the escalation brief the source delivered
 // with the work could not be acknowledged. That refusal can never clear by
 // retrying the same claim, so the run fails terminally with an
-// infrastructure-failure diagnostic — and because the claim was refused,
-// nothing is held, so no release is attempted. These tests pin that ending,
-// and that the new branch leaves the ordinary claim failure (retryable at
-// Pending) and the stale-work refusal (the run is dropped) unchanged.
+// infrastructure-failure diagnostic — and because the claim was refused before
+// any lease was acquired, nothing is held (no release is attempted) and no
+// lifecycle report is published: an unacquired task reports no execution
+// failure. These tests pin that ending, and that the new branch leaves the
+// ordinary claim failure (retryable at Pending) and the stale-work refusal
+// (the run is dropped) unchanged.
 
 // refusedBriefAdmissionSource refuses the claim the way a delivering peer does
 // when the escalation brief acknowledgment does not match (#1169): the peer
@@ -73,9 +77,17 @@ func TestInboundEscalationBriefRefusedSettlesRunFailed(t *testing.T) {
 	if len(src.released) != 0 {
 		t.Fatalf("source releases = %#v, want none: the claim was refused, so nothing is held", src.released)
 	}
-	// transitionTerminal publishes the terminal lifecycle report itself.
-	if len(src.reports) != 1 {
-		t.Fatalf("reports = %#v, want exactly one lifecycle report", src.reports)
+	// The run never acquired the work: the terminalization publishes no
+	// lifecycle report, because a failed report would fire the source's
+	// failed-attempt accounting for an execution that never ran (#1169 review).
+	if len(src.reports) != 0 {
+		t.Fatalf("reports = %#v, want none: an unacquired task reports no execution failure", src.reports)
+	}
+	// The report condition settles as NotRequired in the terminalization patch:
+	// the run stays reclaimable and the report-retry path never re-arms.
+	cond := apimeta.FindStatusCondition(run.Status.Conditions, courierv1alpha1.ConditionLifecycleReported)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != lifecycleReportNotRequiredReason {
+		t.Fatalf("LifecycleReported = %+v, want True/%s", cond, lifecycleReportNotRequiredReason)
 	}
 }
 

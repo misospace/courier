@@ -77,10 +77,14 @@ const (
 	lifecycleReportPublishedReason                          = "Published"
 	lifecycleReportSupersededReason                         = "Superseded"
 	lifecycleReportPermanentRefusalReason                   = "PermanentRefusal"
+	lifecycleReportNotRequiredReason                        = "NotRequired"
 	lifecycleReportRetryableReason                          = "Retryable"
 	lifecycleReportAcceptedSupportReason                    = "Accepted"
-	retryLifecycleReportAnnotation                          = "courier.misospace.dev/retry-lifecycle-report"
-	externalVerificationFailureReason                       = "external verification failed"
+	// lifecycleReportNotRequiredMessage is the settled message of a NotRequired
+	// report condition: work the run never acquired owes no report (#1169 review).
+	lifecycleReportNotRequiredMessage = "the source refused the claim before the run acquired the work; no lifecycle report is owed for an unacquired task"
+	retryLifecycleReportAnnotation    = "courier.misospace.dev/retry-lifecycle-report"
+	externalVerificationFailureReason = "external verification failed"
 	// rebaseAttemptFailedReason is the bounded report reason for a Failed
 	// rebase ending (#715): writer contention or a mechanical verdict the
 	// source's attempt cap governs. It never names a human decision — a
@@ -117,6 +121,12 @@ type terminalLifecycleIntent struct {
 	// escalated ending; the transition writes it once, beside the terminal
 	// phase.
 	escalation *courierv1alpha1.Escalation
+	// unacquired marks a terminalization of work the source refused before the
+	// claim acquired a lease (#1169 review): no execution outcome is reported
+	// for the unacquired task, and the lifecycle-report condition settles as
+	// NotRequired in the same status patch as the phase change, so the settled
+	// state is durable and the report path never re-arms.
+	unacquired bool
 }
 
 // CoderRunReconciler reconciles a CoderRun object.
@@ -1485,10 +1495,11 @@ func (r *CoderRunReconciler) terminateNeedsHuman(ctx context.Context, run *couri
 // and refuses any claim that does not echo the exact stored brief, so retrying
 // the same claim can never succeed and the run fails terminally with an
 // infrastructure-failure diagnostic while the work stays available. The claim
-// was refused, so nothing is held: unlike terminateNeedsHuman there is no
-// release to attempt, and transitionTerminal publishes the terminal lifecycle
-// report itself. The cause is handled here, so it is logged and not returned
-// as a reconcile error.
+// was refused before any lease or label write, so nothing is held: unlike
+// terminateNeedsHuman there is no release to attempt, and the unacquired
+// terminalization publishes no lifecycle report — a failed report would fire
+// the source's failed-attempt accounting for work that never executed. The
+// cause is handled here, so it is logged and not returned as a reconcile error.
 func (r *CoderRunReconciler) terminateEscalationBriefRefused(ctx context.Context, run *courierv1alpha1.CoderRun, cause error) (ctrl.Result, error) {
 	log.FromContext(ctx).Info("terminating run: source refused the escalation brief acknowledgment",
 		"run", run.Name, "cause", cause.Error())
@@ -1497,7 +1508,7 @@ func (r *CoderRunReconciler) terminateEscalationBriefRefused(ctx context.Context
 		Reason:     boundedDiagnosticReason(cause.Error()),
 		ObservedAt: &metav1.Time{Time: r.clock().UTC()},
 	}
-	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseFailed, "", terminalLifecycleIntent{error: cause.Error(), diagnostic: diagnostic}, nil)
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseFailed, "", terminalLifecycleIntent{error: cause.Error(), diagnostic: diagnostic, unacquired: true}, nil)
 }
 
 // terminateStuckTerminatingCollision bounds the stuck-terminating provisioning
@@ -2598,8 +2609,14 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 			apimeta.SetStatusCondition(&run.Status.Conditions, cond)
 		}
 		// Persist report intent with the phase so retries can reproduce the same
-		// lifecycle without extending the CRD status schema.
-		r.setLifecycleReport(run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent))
+		// lifecycle without extending the CRD status schema. An unacquired
+		// terminalization settles NotRequired in the same patch instead: no
+		// report is owed, and a crash can never re-arm the report path.
+		if intent.unacquired {
+			r.setLifecycleReport(run, true, lifecycleReportNotRequiredReason, lifecycleReportNotRequiredMessage)
+		} else {
+			r.setLifecycleReport(run, false, pendingLifecycleReason(intent), pendingLifecycleMessage(intent))
+		}
 	}
 	// Write the terminal phase first so the run stops holding lane capacity
 	// regardless of whether the source lifecycle report below succeeds. The
@@ -2626,6 +2643,12 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	if firstTerminal {
 		r.metrics().ObserveTerminal(run)
 		r.metrics().ObserveTerminalDiagnostic(run)
+	}
+	if intent.unacquired {
+		// The source refused the claim before it acquired any lease: there is
+		// no execution to report, and a failed report would fire the source's
+		// failed-attempt accounting for work that never ran (#1169 review).
+		return ctrl.Result{}, nil
 	}
 	return r.publishTerminalLifecycle(ctx, run, adapter, item, phase, intent)
 }
@@ -2990,19 +3013,21 @@ func lifecycleReportPending(run *courierv1alpha1.CoderRun) bool {
 // lifecycleReportSettled reports whether the run's source lifecycle report has
 // reached the positive, settled state DESIGN.md §1291 demands before world
 // observation can close the loop: the LifecycleReported condition carries
-// Status=True with reason Published, Superseded, or PermanentRefusal. A
-// missing, Unknown, or False condition does not satisfy the gate, and
-// Status=True with any other reason is treated as not yet settled too — only
-// these are the reasons the condition's Status=True carries in practice, but
-// the helper defends the invariant by name. The gate keeps a legacy,
-// partially upgraded, or corrupted terminal CoderRun from being finished by
-// world observation before the source has proof of the in-review lifecycle.
+// Status=True with reason Published, Superseded, PermanentRefusal, or
+// NotRequired. A missing, Unknown, or False condition does not satisfy the
+// gate, and Status=True with any other reason is treated as not yet settled
+// too — only these are the reasons the condition's Status=True carries in
+// practice, but the helper defends the invariant by name. The gate keeps a
+// legacy, partially upgraded, or corrupted terminal CoderRun from being
+// finished by world observation before the source has proof of the in-review
+// lifecycle.
 func lifecycleReportSettled(run *courierv1alpha1.CoderRun) bool {
 	cond := apimeta.FindStatusCondition(run.Status.Conditions, lifecycleReportedCondition)
 	if cond == nil || cond.Status != metav1.ConditionTrue {
 		return false
 	}
-	return cond.Reason == lifecycleReportPublishedReason || cond.Reason == lifecycleReportSupersededReason || cond.Reason == lifecycleReportPermanentRefusalReason
+	return cond.Reason == lifecycleReportPublishedReason || cond.Reason == lifecycleReportSupersededReason ||
+		cond.Reason == lifecycleReportPermanentRefusalReason || cond.Reason == lifecycleReportNotRequiredReason
 }
 
 // lifecycleReportConditionState renders the LifecycleReported condition as a

@@ -451,15 +451,16 @@ const (
 	lifecycleReportPublishedReason        = "Published"
 	lifecycleReportSupersededReason       = "Superseded"
 	lifecycleReportPermanentRefusalReason = "PermanentRefusal"
+	lifecycleReportNotRequiredReason      = "NotRequired"
 )
 
 // LifecycleReportSettled mirrors lifecycleReportSettled in
 // internal/controller/coderun_controller.go: the source lifecycle report is
 // settled only when the LifecycleReported condition carries Status=True with
-// reason Published, Superseded, or PermanentRefusal. A missing, Unknown, or
-// False condition settles nothing, and Status=True with any other reason is
-// defended against by name. The first condition of the type wins, as the
-// controller's apimeta.FindStatusCondition lookup does. Exported so the
+// reason Published, Superseded, PermanentRefusal, or NotRequired. A missing,
+// Unknown, or False condition settles nothing, and Status=True with any other
+// reason is defended against by name. The first condition of the type wins, as
+// the controller's apimeta.FindStatusCondition lookup does. Exported so the
 // controller can pin the mirror and the reap and source-attempt views share one
 // settlement rule.
 func LifecycleReportSettled(run *courierv1alpha1.CoderRun) bool {
@@ -475,7 +476,7 @@ func LifecycleReportSettled(run *courierv1alpha1.CoderRun) bool {
 			return false
 		}
 		switch cond.Reason {
-		case lifecycleReportPublishedReason, lifecycleReportSupersededReason, lifecycleReportPermanentRefusalReason:
+		case lifecycleReportPublishedReason, lifecycleReportSupersededReason, lifecycleReportPermanentRefusalReason, lifecycleReportNotRequiredReason:
 			return true
 		}
 		return false

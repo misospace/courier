@@ -297,6 +297,7 @@ func TestReadAPILifecycleReportMirrorPinsControllerGate(t *testing.T) {
 		{Type: lifecycleReportedCondition, Status: metav1.ConditionTrue, Reason: lifecycleReportPublishedReason},
 		{Type: lifecycleReportedCondition, Status: metav1.ConditionTrue, Reason: lifecycleReportSupersededReason},
 		{Type: lifecycleReportedCondition, Status: metav1.ConditionTrue, Reason: lifecycleReportPermanentRefusalReason},
+		{Type: lifecycleReportedCondition, Status: metav1.ConditionTrue, Reason: lifecycleReportNotRequiredReason},
 		{Type: lifecycleReportedCondition, Status: metav1.ConditionTrue, Reason: "Retrying"},
 		{Type: lifecycleReportedCondition, Status: metav1.ConditionFalse, Reason: lifecycleReportPublishedReason},
 		{Type: lifecycleReportedCondition, Status: metav1.ConditionUnknown, Reason: lifecycleReportPublishedReason},
