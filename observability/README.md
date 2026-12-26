@@ -120,11 +120,13 @@ an unsettled report, or the first retained phase silently removes the
 missing-state series for every other peer.
 
 The enumeration has a coverage limit of its own: a source binding appears in
-`courier_source_discovery_attempts_total` only once it has been polled at
-least once, because a skipped poll is not an attempt. The missing state
-therefore covers bindings that have been polled but never succeeded; a
-binding that has never been polled has no series anywhere and is not
-enumerated.
+`courier_source_last_attempt_timestamp_seconds` only once it has been polled
+at least once, because a skipped poll is not an attempt, and retirement deletes
+that gauge with the binding's other current-state series. The missing state
+therefore covers bindings that have been polled, never succeeded, and are
+still live; a binding that has never been polled has no series anywhere and is
+not enumerated, and a retired binding leaves the enumeration instead of
+lingering as a stale never-succeeded.
 
 ## A2 compares queue-wait quantiles, not the mean
 

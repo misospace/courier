@@ -121,7 +121,7 @@
       "id": 3,
       "type": "stat",
       "title": "Source health: discovery freshness (unknown until first success)",
-      "description": "Seconds since the last successful discovery of a configured binding (source, lane, queue, agent), compared against the 30s poll interval. The last-success timestamp is absent until that binding's first success, so absence is unknown (starting), never idle and never healthy; the second target emits one NaN-valued series per polled binding that has never succeeded, so the missing state is never a measured zero and never a number that could read as healthy. How a dashboard renders a NaN is renderer-dependent. The enumeration covers bindings that have been polled at least once; a binding that has never been polled has no series anywhere.",
+      "description": "Seconds since the last successful discovery of a configured binding (source, lane, queue, agent), compared against the 30s poll interval. The last-success timestamp is absent until that binding's first success, so absence is unknown (starting), never idle and never healthy; the second target emits one NaN-valued series per live binding that has been polled but has never succeeded, so the missing state is never a measured zero and never a number that could read as healthy. The enumeration reads the last-attempt gauge, which retirement deletes with the binding's other current-state series: a retired binding leaves the enumeration instead of lingering as a stale never-succeeded, and a binding that has never been polled has no series anywhere. How a dashboard renders a NaN is renderer-dependent.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -185,7 +185,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "((max by (source, lane, queue, agent) (courier_source_discovery_attempts_total) unless on(source, lane, queue, agent) courier_source_last_success_timestamp_seconds) * 0) / 0",
+          "expr": "((max by (source, lane, queue, agent) (courier_source_last_attempt_timestamp_seconds) unless on(source, lane, queue, agent) courier_source_last_success_timestamp_seconds) * 0) / 0",
           "legendFormat": "{{source}}/{{lane}}/{{queue}}/{{agent}}: no successful discovery yet (unknown)",
           "refId": "B"
         }

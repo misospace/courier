@@ -320,9 +320,13 @@ func TestDashboardMissingStateKeepsEveryIdentity(t *testing.T) {
 	t.Run("discovery freshness keeps the never-succeeded binding", func(t *testing.T) {
 		script := `load 30s
   courier_source_discovery_attempts_total{source="dispatch",lane="main",queue="qa"} 4x20
-  courier_source_discovery_attempts_total{source="dispatch",lane="main",queue="qb"} 7x20
-  courier_source_discovery_attempts_total{source="dispatch",lane="other",queue="q"} 7x20
+  courier_source_last_attempt_timestamp_seconds{source="dispatch",lane="main",queue="qa"} 1700000000x20
   courier_source_last_success_timestamp_seconds{source="dispatch",lane="main",queue="qa"} 1700000000x20
+  courier_source_discovery_attempts_total{source="dispatch",lane="main",queue="qb"} 7x20
+  courier_source_last_attempt_timestamp_seconds{source="dispatch",lane="main",queue="qb"} 1700000000x20
+  courier_source_discovery_attempts_total{source="dispatch",lane="other",queue="q"} 7x20
+  courier_source_last_attempt_timestamp_seconds{source="dispatch",lane="other",queue="q"} 1700000000x20
+  courier_source_discovery_attempts_total{source="dispatch",lane="main",queue="retired"} 3x20
 `
 		st := loadStorage(t, script)
 		panel := panelByID(t, d, 3)
@@ -332,7 +336,10 @@ func TestDashboardMissingStateKeepsEveryIdentity(t *testing.T) {
 		assertNoIdentity(t, primary, "lane", "other")
 		// Both never-succeeded bindings keep their own NaN marker: a
 		// (source, lane)-only join would let qa's success suppress the
-		// sibling queue qb's missing state on the same lane.
+		// sibling queue qb's missing state on the same lane. The retired
+		// binding retains only its attempts counter — retirement deleted
+		// its last-attempt and last-success gauges — so it leaves the
+		// enumeration instead of lingering as a stale never-succeeded.
 		assertNaNIdentities(t, evalAt(t, st, targetByRefID(t, panel, "B").Expr, 300*time.Second), []map[string]string{
 			{"source": "dispatch", "lane": "main", "queue": "qb"},
 			{"source": "dispatch", "lane": "other", "queue": "q"},
