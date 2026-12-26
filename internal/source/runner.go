@@ -507,17 +507,18 @@ func (r *Runner) Poll(ctx context.Context) error {
 		run := &courierv1alpha1.CoderRun{
 			ObjectMeta: metav1.ObjectMeta{Namespace: r.Config.Namespace},
 			Spec: courierv1alpha1.CoderRunSpec{
-				Mode:              courierv1alpha1.Mode(spec.Mode),
-				Source:            spec.Source,
-				SourceAgent:       r.Config.SourceAgent,
-				WorkItemID:        spec.WorkItemID,
-				SourceContext:     spec.Context,
-				AssignmentKind:    spec.Assignment.Kind,
-				AssignmentReasons: spec.Assignment.Reasons,
-				Repo:              spec.Repo,
-				Ref:               spec.Ref,
-				Lane:              spec.Lane,
-				Debug:             spec.Debug,
+				Mode:                   courierv1alpha1.Mode(spec.Mode),
+				Source:                 spec.Source,
+				SourceAgent:            r.Config.SourceAgent,
+				WorkItemID:             spec.WorkItemID,
+				SourceContext:          spec.Context,
+				AssignmentKind:         spec.Assignment.Kind,
+				AssignmentReasons:      spec.Assignment.Reasons,
+				InboundEscalationBrief: inboundBriefToAPI(spec.InboundEscalationBrief),
+				Repo:                   spec.Repo,
+				Ref:                    spec.Ref,
+				Lane:                   spec.Lane,
+				Debug:                  spec.Debug,
 			},
 		}
 		name := RunName(r.Config.Source, itemIdentity)
@@ -787,6 +788,22 @@ func laneCapacityReservations(runs []courierv1alpha1.CoderRun, lane string) int 
 
 func workKey(sourceName, workItemID string) string {
 	return sourceName + "\x00" + workItemID
+}
+
+// inboundBriefToAPI converts the source-neutral delivered brief into the
+// CoderRun spec field (#1169). The adapter has already bounded every field to
+// the delivering peer's contract, so the conversion copies values whole.
+func inboundBriefToAPI(brief *InboundEscalationBrief) *courierv1alpha1.InboundEscalationBrief {
+	if brief == nil {
+		return nil
+	}
+	return &courierv1alpha1.InboundEscalationBrief{
+		Target:                 brief.Target,
+		DecisionNeeded:         brief.DecisionNeeded,
+		AlternativesConsidered: append([]string(nil), brief.AlternativesConsidered...),
+		Evidence:               brief.Evidence,
+		WorkCompleted:          brief.WorkCompleted,
+	}
 }
 
 // RunName derives the CoderRun object name for a source work item:

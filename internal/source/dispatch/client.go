@@ -27,11 +27,6 @@ import (
 const (
 	defaultTimeout = 30 * time.Second
 
-	// maxPRFixExclusions is the Dispatch server contract ceiling on
-	// exclude_pr_fix entries per request; requests beyond it are rejected
-	// server-side, so the client truncates instead.
-	maxPRFixExclusions = 32
-
 	// outcomeWaitingExternal is the Dispatch task-report outcome Courier
 	// sends for a recoverable dependency block (source.ResultBlockedExternal).
 	// Dispatch is expected to treat it as a no-op for fix-attempt accounting:
@@ -137,12 +132,28 @@ type Task struct {
 	// RebaseModel is Dispatch's #1674 model-assist transport block, kept raw
 	// so absent and malformed stay distinguishable and both read as denial.
 	RebaseModel json.RawMessage `json:"rebaseModel,omitempty"`
+	// Escalation is the bounded brief Dispatch delivers with a transferred
+	// work item (#1169), kept raw so an absent block and a malformed one stay
+	// distinguishable: absent means an ordinary offer, malformed fails the
+	// offer closed instead of running it without its brief.
+	Escalation json.RawMessage `json:"escalation,omitempty"`
+	// PendingEscalations is the idle response's list of every deliverable
+	// brief addressed to this identity (#1169), kept raw for the same
+	// absent-versus-malformed distinction. It is delivery metadata only: an
+	// idle poll produces no work item from it.
+	PendingEscalations json.RawMessage `json:"pendingEscalations,omitempty"`
 	// escalationOutcomeGranted records that the poll's intake acknowledgment
 	// granted the escalated outcome capability (#930); it is never on the
 	// wire and rides the encoded work descriptor to the report boundary.
 	escalationOutcomeGranted bool
-	publicationGranted       bool
-	Reasons                  []string `json:"reasons,omitempty"`
+	// inboundEscalation is the parsed brief of Escalation, validated against
+	// the delivering peer's contract. It rides the work item into the run's
+	// durable spec, and the claim boundary threads it back as the
+	// acknowledgment; the encoded work descriptor carries only its digest,
+	// never the text (#1169 review).
+	inboundEscalation  *source.InboundEscalationBrief
+	publicationGranted bool
+	Reasons            []string `json:"reasons,omitempty"`
 }
 
 // PRFixItem identifies one generation of a queued PR followup. FixType is
@@ -227,7 +238,14 @@ type workDescriptor struct {
 	// the escalated outcome capability (#930), so the report sends the
 	// lane-transfer outcome only to a peer that declared it.
 	EscalationOutcome bool `json:"escalationOutcome,omitempty"`
-	Publication       bool `json:"publication,omitempty"`
+	// InboundEscalationDigest is the non-reversible digest of the bounded brief
+	// the peer delivered with this work item (#1169). It distinguishes transfer
+	// epochs in the dedupe identity without carrying the model-authored brief
+	// text — and any credential it holds — in the encoded work ID that
+	// diagnostic consumers log. The claim acknowledgment threads the delivered
+	// brief from the run's durable spec, not from this descriptor.
+	InboundEscalationDigest string `json:"inboundEscalationDigest,omitempty"`
+	Publication             bool   `json:"publication,omitempty"`
 }
 
 // APIError reports a non-2xx Dispatch response.
@@ -321,8 +339,6 @@ type HTTPClient struct {
 	queueLane                string
 	httpClient               HTTPDoer
 	prStateChecker           PullRequestStateChecker
-	prFixExclusionsEnabled   bool
-	prFixExclusionLimit      int
 	reportIdempotencyEnabled bool
 	diagnostics              *connector.Emitter
 	connectorName            string
@@ -413,24 +429,6 @@ func (c *HTTPClient) WithPullRequestStateChecker(checker PullRequestStateChecker
 // WithReportIdempotency configures whether the Dispatch report handler accepts idempotencyKey.
 func (c *HTTPClient) WithReportIdempotency(enabled bool) *HTTPClient {
 	c.reportIdempotencyEnabled = enabled
-	return c
-}
-
-// WithPRFixExclusions opts into Dispatch's acknowledged PR-fix exclusion contract.
-// Enable only after deployment has confirmed support for that contract.
-func (c *HTTPClient) WithPRFixExclusions(enabled bool) *HTTPClient {
-	c.prFixExclusionsEnabled = enabled
-	return c
-}
-
-// WithPRFixExclusionLimit overrides the exclusion contract maximum for this
-// client. The limit is connector-declared data exported through
-// ExclusionLimit; the truncation behavior itself is unchanged. A limit below
-// one is ignored and keeps the existing default of maxPRFixExclusions.
-func (c *HTTPClient) WithPRFixExclusionLimit(limit int) *HTTPClient {
-	if limit >= 1 {
-		c.prFixExclusionLimit = limit
-	}
 	return c
 }
 
@@ -546,7 +544,6 @@ func newClient(baseURL, agentName, queueLane, token string, timeout time.Duratio
 		agentName:                strings.TrimSpace(agentName),
 		queueLane:                strings.TrimSpace(queueLane),
 		httpClient:               httpClient,
-		prFixExclusionLimit:      maxPRFixExclusions,
 		connectorName:            defaultConnectorName,
 	}, nil
 }
@@ -555,70 +552,27 @@ func (c *HTTPClient) Discover(ctx context.Context) ([]source.WorkItem, error) {
 	return c.discover(ctx, nil)
 }
 
+// DiscoverForCapacity discovers work for a capacity identity. The exclusions
+// argument is accepted for interface compatibility but is not wire-encoded:
+// the generation-granular exclude_pr_fix fence cannot express the inbound
+// brief's transfer epoch, and any retained queue-backed followup-pr generation
+// can receive a brief later, so a generation exclusion could suppress a
+// newly briefed delivery that the epoch-exact local dedupe must materialize
+// (#1169 review). Re-offered retained work is absorbed by the runner's
+// same-identity dedupe; Dispatch's per-agent handout ledger scans past
+// candidates the agent was already handed.
 func (c *HTTPClient) DiscoverForCapacity(ctx context.Context, capacityID string, exclusions []source.WorkItem) ([]source.WorkItem, error) {
 	query := url.Values{"capacity": {capacityID}}
-	if len(exclusions) > 0 && c.prFixExclusionsEnabled {
-		return c.discoverWithExclusions(ctx, query, exclusions)
-	}
 	return c.discover(ctx, query)
 }
 
-// DiscoverExcluding discovers work while asking Dispatch to skip the excluded
-// PR-fix attempts. Exclusions arrive most-relevant-first from the runner; when
-// more unique valid entries qualify than the server contract allows, the most
-// relevant head is kept and the tail is dropped with a warning — an overflow
-// must degrade discovery, not starve it (#286). Dropped entries may be
-// re-offered; the runner's same-identity dedupe absorbs the repeat without a
-// duplicate run.
+// DiscoverExcluding discovers work; the exclusions argument is accepted for
+// interface compatibility but is not wire-encoded, for the same reason
+// DiscoverForCapacity ignores it (#1169 review): the generation-granular wire
+// fence cannot express the brief epoch, so the epoch-exact local dedupe is
+// the only safe fence.
 func (c *HTTPClient) DiscoverExcluding(ctx context.Context, exclusions []source.WorkItem) ([]source.WorkItem, error) {
-	if !c.prFixExclusionsEnabled || len(exclusions) == 0 {
-		return c.Discover(ctx)
-	}
-	return c.discoverWithExclusions(ctx, nil, exclusions)
-}
-
-func (c *HTTPClient) discoverWithExclusions(ctx context.Context, query url.Values, exclusions []source.WorkItem) ([]source.WorkItem, error) {
-	if query == nil {
-		query = url.Values{}
-	}
-	query.Set("exclude_pr_fix_version", "1")
-	seen := make(map[string]struct{})
-	values := make([]string, 0, min(len(exclusions), c.prFixExclusionLimit))
-	for _, item := range exclusions {
-		d, err := decodeWorkID(item.ID)
-		if err != nil || d.Type != "followup-pr" || d.PRFixID == "" || d.Generation < 1 || d.Repo == "" {
-			continue
-		}
-		repo := strings.ToLower(d.Repo)
-		if !dispatchRepoPattern.MatchString(repo) || d.Number > maxSafeInteger || d.Generation > maxSafeInteger {
-			c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonInvalidDescriptor)
-			return nil, fmt.Errorf("dispatch client: invalid PR-fix exclusion descriptor")
-		}
-		value := fmt.Sprintf("%s#%d@%d", repo, d.Number, d.Generation)
-		if len(value) > 300 {
-			c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonInvalidDescriptor)
-			return nil, fmt.Errorf("dispatch client: PR-fix exclusion exceeds maximum 300 characters")
-		}
-		if _, exists := seen[value]; exists {
-			continue
-		}
-		seen[value] = struct{}{}
-		if len(seen) <= c.prFixExclusionLimit {
-			values = append(values, value)
-		}
-	}
-	if dropped := len(seen) - c.prFixExclusionLimit; dropped > 0 {
-		log.FromContext(ctx).Info("dispatch client: PR-fix exclusions exceed contract maximum, keeping the most relevant", "agent", c.agentName, "kept", c.prFixExclusionLimit, "dropped", dropped)
-	}
-	c.diagnostics.ExclusionCycle(c.connectorName, len(seen), len(values))
-	for _, value := range values {
-		query.Add("exclude_pr_fix", value)
-	}
-	if len(values) == 0 {
-		query.Del("exclude_pr_fix_version")
-		return c.discover(ctx, query)
-	}
-	return c.discover(ctx, query)
+	return c.Discover(ctx)
 }
 
 const maxSafeInteger = 9007199254740991
@@ -627,7 +581,6 @@ var dispatchRepoPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[
 
 type nextTaskResponse struct {
 	Task
-	PRFixExclusions json.RawMessage `json:"prFixExclusions"`
 	// Intake is Dispatch's versioned intake acknowledgment (rebase.go),
 	// returned only to a poll that declared an intake contract. Absent
 	// otherwise — which is exactly how an older Dispatch (no intake field)
@@ -696,26 +649,15 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 	if err := c.do(ctx, http.MethodGet, endpoint, nil, &response); err != nil {
 		return nil, err
 	}
-	if query != nil && query.Has("exclude_pr_fix_version") {
-		var ack map[string]json.RawMessage
-		if len(response.PRFixExclusions) == 0 {
-			c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckMissing)
-			return nil, fmt.Errorf("dispatch client: missing or invalid PR-fix exclusions acknowledgment")
-		}
-		if json.Unmarshal(response.PRFixExclusions, &ack) != nil || ack == nil {
-			c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckInvalid)
-			return nil, fmt.Errorf("dispatch client: missing or invalid PR-fix exclusions acknowledgment")
-		}
-		version, ok := ack["version"]
-		var versionValue int
-		if !ok || json.Unmarshal(version, &versionValue) != nil || versionValue != 1 {
-			c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckVersionUnsupported)
-			return nil, fmt.Errorf("dispatch client: unsupported PR-fix exclusions acknowledgment")
-		}
-		c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckOK)
-	}
 	task := response.Task
 	if !task.ShouldRun || task.Type == "idle" {
+		// An idle response can still carry the briefs addressed to this
+		// identity (#1169): the oldest in escalation and every deliverable
+		// one in pendingEscalations. They produce no work item, but they are
+		// parsed so an absent block and a malformed one stay distinguishable
+		// and a malformed block surfaces as a protocol error instead of
+		// passing silently.
+		c.observeIdleEscalations(ctx, &response)
 		if c.rebaseCapabilityEnabled {
 			// Idle answers nothing about the intake contract, so idleness is
 			// never read as negotiation success. When the server did not
@@ -760,6 +702,20 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 	}
 	task.escalationOutcomeGranted = escalationOutcomeIntakeGranted(response.Intake)
 	task.publicationGranted = reportCapabilityGranted(response.Intake, "pr-fix-publication", 1)
+	if len(task.Escalation) > 0 {
+		// A transferred work item arrives with its brief (#1169). A malformed
+		// block is a contract violation: the offer is skipped and the poll
+		// keeps going rather than running the work without the brief its
+		// claim acknowledgment would require — the item stays available at
+		// the source and is offered again once the block is well-formed.
+		brief, err := parseInboundEscalationBrief(task.Escalation)
+		if err != nil {
+			c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonMalformedResponse)
+			log.FromContext(ctx).Info("dispatch client: task carries a malformed escalation brief; offer skipped", "error", err.Error())
+			return nil, nil
+		}
+		task.inboundEscalation = brief
+	}
 	itemID, err := taskWorkItem(task)
 	if err != nil {
 		return nil, err
@@ -865,7 +821,15 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 		encoded, _ := json.Marshal(receipt)
 		context = string(encoded)
 	}
-	return []source.WorkItem{{ID: itemID, Context: context, Mode: mode, Repo: repo, Ref: ref, Assignment: newAssignment(task.Reasons)}}, nil
+	return []source.WorkItem{{
+		ID:                     itemID,
+		Context:                context,
+		Mode:                   mode,
+		Repo:                   repo,
+		Ref:                    ref,
+		Assignment:             newAssignment(task.Reasons),
+		InboundEscalationBrief: task.inboundEscalation,
+	}}, nil
 }
 
 type dispatchContext struct {
@@ -1060,11 +1024,15 @@ func (c *HTTPClient) issueCapacityHandoffAudited(ctx context.Context, d workDesc
 }
 
 func (c *HTTPClient) Claim(ctx context.Context, id string) error {
-	_, err := c.ClaimWithReceipt(ctx, id, "")
+	// The receipt-less fallback carries no brief, so it cannot acknowledge an
+	// escalation hand-off. Escalated work never reaches it: the dispatch
+	// adapter implements ClaimWithReceipt, which the controller prefers and
+	// which threads the run's durable brief for the acknowledgment.
+	_, err := c.ClaimWithReceipt(ctx, id, "", nil)
 	return err
 }
 
-func (c *HTTPClient) ClaimWithReceipt(ctx context.Context, id, existingContext string) (string, error) {
+func (c *HTTPClient) ClaimWithReceipt(ctx context.Context, id, existingContext string, brief *source.InboundEscalationBrief) (string, error) {
 	d, err := c.resolveIssue(ctx, id)
 	if err != nil {
 		return "", err
@@ -1080,17 +1048,29 @@ func (c *HTTPClient) ClaimWithReceipt(ctx context.Context, id, existingContext s
 		if err := c.refuseOwnership(ctx, d); err != nil {
 			return "", err
 		}
+		// The escalation hand-off is consumed only by the destination's issue
+		// claim — the one endpoint Dispatch fences on the brief echo — and the
+		// linked issue is a separate work item, so this path posts no issue
+		// claim and no echo even when the hand-out carried a brief (#1169).
 		return encodeDispatchContext(existingContext, "", d.PRFixID, d.Generation), nil
 	}
 	if d.IssueID == "" {
 		return existingContext, nil
 	}
 	body := map[string]any{"issueId": d.IssueID, "repoFullName": d.IssueRepo, "issueNumber": d.IssueNumber, "agentName": c.agentName}
+	if brief != nil {
+		// A transferred work item's claim must echo the exact brief the peer
+		// delivered (#1169): the hand-off stays available and the claim is
+		// refused with HTTP 409 until the acknowledgment matches. The brief is
+		// threaded in from the run's durable spec rather than read from the work
+		// ID, so the ID never carries the model-authored text (#1169 review).
+		body["escalationBrief"] = escalationBriefBody(brief)
+	}
 	var response struct {
 		ClaimToken string `json:"claimToken"`
 	}
 	if err := c.do(ctx, http.MethodPost, "/api/issues/claim", body, &response); err != nil {
-		return "", err
+		return "", escalationClaimRefusal(err)
 	}
 	if strings.TrimSpace(response.ClaimToken) == "" {
 		// Older servers can execute ordinary work but cannot fence recovery.
@@ -1208,12 +1188,17 @@ func claimLeaseRotated(err error) bool {
 // token, so this adopts the winning fence rather than stealing a newer claim's.
 // Any refusal fails here and settlement stays on its original error.
 func (c *HTTPClient) reacquireClaimToken(ctx context.Context, d workDescriptor) (string, error) {
+	// No escalation echo: a capacity settlement only re-presents a claim the
+	// run already holds, and the admission claim that issued it acknowledged
+	// and consumed the hand-off. Dispatch no longer requires the acknowledgment
+	// on a consumed hand-off (#1169), and the work ID carries only the brief's
+	// digest, never the text to echo (#1169 review).
 	body := map[string]any{"issueId": d.IssueID, "repoFullName": d.IssueRepo, "issueNumber": d.IssueNumber, "agentName": c.agentName}
 	var response struct {
 		ClaimToken string `json:"claimToken"`
 	}
 	if err := c.do(ctx, http.MethodPost, "/api/issues/claim", body, &response); err != nil {
-		return "", err
+		return "", escalationClaimRefusal(err)
 	}
 	return strings.TrimSpace(response.ClaimToken), nil
 }
@@ -1941,7 +1926,7 @@ func (c *HTTPClient) Resolve(ctx context.Context, id string) error {
 
 // EncodeWorkID creates the opaque source ID carried by a CoderRun.
 func EncodeWorkID(task Task) string {
-	d := workDescriptor{Type: task.Type, EscalationOutcome: task.escalationOutcomeGranted}
+	d := workDescriptor{Type: task.Type, EscalationOutcome: task.escalationOutcomeGranted, InboundEscalationDigest: inboundBriefDigest(task.inboundEscalation)}
 	if task.Type == "followup-pr" && task.PRFixItem != nil {
 		d.Publication = task.publicationGranted
 		d.PRFixID = strings.TrimSpace(task.PRFixItem.ID)
@@ -1997,21 +1982,25 @@ func (c *HTTPClient) resolveIssue(ctx context.Context, id string) (workDescripto
 }
 
 // WorkIdentity is the dedupe identity of a Dispatch work ID. A queue-backed
-// follow-up is one attempt per PR-fix item generation, whatever URL Dispatch
-// attached to the offer; everything else keeps its opaque ID.
+// follow-up is one attempt per PR-fix item generation and delivered-brief
+// epoch, whatever URL Dispatch attached to the offer; everything else keeps
+// its opaque ID.
 func WorkIdentity(id string) string {
 	d, err := decodeWorkID(id)
 	if err != nil {
 		return id
 	}
 	if d.Type == "followup-pr" && d.PRFixID != "" {
-		return prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation)
+		return prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation, d.InboundEscalationDigest)
 	}
-	if d.EscalationOutcome {
-		// The intake grant is per-poll and can change on a Dispatch rollout
-		// or rollback; it is not part of what the work item is. Normalize it
-		// out so a reoffer of the same task keeps the same dedupe identity
-		// and run name (#930 review).
+	if d.EscalationOutcome || d.InboundEscalationDigest != "" {
+		// The intake grant is per-poll delivery metadata (#930 review): it can
+		// change on a Dispatch rollout or rollback while the work item is the
+		// same task, so it is normalized out and a reoffer keeps the same dedupe
+		// identity and run name. The brief's digest is kept: it distinguishes
+		// transfer epochs, so a re-transfer carrying a changed brief is a
+		// different delivery that materializes a fresh run instead of being
+		// absorbed by a run retained for the earlier brief (#1169 review).
 		d.EscalationOutcome = false
 		payload, _ := json.Marshal(d)
 		return base64.RawURLEncoding.EncodeToString(payload)
@@ -2022,9 +2011,17 @@ func WorkIdentity(id string) string {
 // prFixWorkIdentity spells the dedupe identity of one queue-backed attempt
 // generation. The retry requeue returns the reissued generation through the
 // exact same spelling, so the identity a predecessor records correlates with
-// what the runner's dedupe normalizes a fresh offer to.
-func prFixWorkIdentity(repo string, number int, prFixID string, generation int) string {
-	return fmt.Sprintf("followup-pr/%s#%d/%s@%d", repo, number, prFixID, generation)
+// what the runner's dedupe normalizes a fresh offer to. The epoch is the
+// delivered brief's digest (#1169 review): the generation fence absorbs a
+// reoffer of the same delivery, but a reoffer carrying a changed brief is a
+// different delivery that must materialize instead of being absorbed by the
+// run retained for the earlier one.
+func prFixWorkIdentity(repo string, number int, prFixID string, generation int, epoch string) string {
+	identity := fmt.Sprintf("followup-pr/%s#%d/%s@%d", repo, number, prFixID, generation)
+	if epoch != "" {
+		identity += "#" + epoch
+	}
+	return identity
 }
 
 func decodeWorkID(id string) (workDescriptor, error) {
@@ -2040,6 +2037,9 @@ func decodeWorkID(id string) (workDescriptor, error) {
 		return workDescriptor{}, ErrUnknownWorkID
 	}
 	if (d.PRFixID == "") != (d.Generation == 0) {
+		return workDescriptor{}, ErrUnknownWorkID
+	}
+	if d.InboundEscalationDigest != "" && !validInboundBriefDigest(d.InboundEscalationDigest) {
 		return workDescriptor{}, ErrUnknownWorkID
 	}
 	return d, nil

@@ -165,7 +165,8 @@ func observationWorkItemID(id string) string {
 	}
 	ref := fmt.Sprintf("%s/%s#%d", d.Type, d.Repo, d.Number)
 	if d.Type == "followup-pr" && d.PRFixID != "" {
-		ref = prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation)
+		// Display-only and distinct across generations by contract; no brief epoch.
+		ref = prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation, "")
 	}
 	if len(ref) > maxObservationWorkItemID {
 		return observationWorkItemDigest(id)

@@ -1627,8 +1627,8 @@ admission is never missed) settle `Refused` immediately. A retryable phase also
 waits behind the run's own unsettled lifecycle report — requeueing the source's
 work before the run has reported its ending would move source state out from under
 an in-flight report — so the request defers, not refuses, until the report lands.
-This is the same settled-report duty (`Published`, `Superseded`, or
-`PermanentRefusal`) that gates reap, so a run parked behind a pending or
+This is the same settled-report duty (`Published`, `Superseded`,
+`PermanentRefusal`, or `NotRequired`) that gates reap, so a run parked behind a pending or
 source-unsupported report defers retry exactly as it defers reap, staying parked
 without a timer until the operator's existing lifecycle-report retry resolves it;
 retry never advances past a report the run itself is not yet allowed to be reaped
@@ -3107,6 +3107,12 @@ spec:                       # set once by the source adapter, then immutable
   workItemID: <opaque ID understood by the source adapter>
   assignmentKind: merge-conflict | ci-failure | review-feedback | other # optional; the adapter's normalized why-the-source-issued-this classification
   assignmentReasons: [<bounded untrusted source free text>] # optional; why the source issued the run, never dedupe identity
+  inboundEscalationBrief:         # optional; the brief a transferred work item arrived with (#1169)
+    target: <escalation target>   # the lane the previous run handed this work to
+    decisionNeeded: <...>
+    alternativesConsidered: [<...>, ...]
+    evidence: <...>               # optional
+    workCompleted: <...>          # optional
   repo: owner/name
   ref: <issue# or pr#>           # required for resolve-issue/fix-pr; empty for contribute
   workRepo: owner/name           # approved fork; required for contribute, empty otherwise
@@ -4740,7 +4746,7 @@ never renders the enablement environment or builds the resolver.
 
 **Closed-unmerged PRs:** A run terminalizes as `NeedsHuman` with a precise reason; no new CRD phase. Today a `Verifying` run whose PR is closed without merge observes an empty `PRObservation` and transitions to `NeedsHuman` (#146); the gap is a PR closed after the run already settled `AwaitingReview`, which is never observed. The slow, bounded world observation added for #250 (merged -> `Done`) classifies the run's exact recorded PR identity as: merged -> `Done` (existing resolve + reap); open -> stay `AwaitingReview`; closed without merge -> `NeedsHuman` with a new `PullRequestClosedUnmerged` condition (`Status=True`, reason `ClosedUnmerged`) whose message carries the recorded PR identity, under the existing needs-human source policy (a `blocked` lifecycle report; the source parks the item and owns retry/escalation); absent, ambiguous, or a transient forge error -> no transition, stay `AwaitingReview`, and retry the observation later. A missing or unreadable PR is never treated as closed. The observation's slow cadence is durable: the `courier.misospace.dev/merge-observed-at` annotation on the run records when the recorded pull request was last read, and every wake before that cadence has passed skips the forge read entirely — whatever caused the wake, including a wake the run's own duties produce. The marker is stamped only on the paths that leave the run in `AwaitingReview`; a run that transitions to `Done` or `NeedsHuman` leaves the observation behind. The `NeedsHuman` transition publishes a `blocked` source lifecycle, and the per-phase `courier.misospace.dev/needs-human-at` annotation is stamped by the reaper on the first reap-eligible reconcile after that report settles (not derived from the original `FinishedAt`), so the seven-day inspection window starts at the operator-visible close event. No new CRD phase: `Done` would falsely attest shipped work, and a bespoke `Closed` phase is unnecessary because an existing non-successful phase already covers it. Implementation hook (#277): the `AwaitingReview` observation branch reads the run's exact recorded pull request through the configured forge `read-pull-request` capability (`PullRequestReader` / `forge.PullRequest`, the same #250 seam), where `State` distinguishes a closed pull request from an open or absent one; no `PRObservation` signal is needed, because the `Verifying` path already maps a missing pull request to `NeedsHuman`.
 
-**Deletion gates:** A terminal run is deleted only when all hold: (a) phase is `Done` (existing path) or `Failed`/`NeedsHuman` past its per-phase annotation window; (b) the lifecycle report has reached a **positive, settled state** — the run carries a `LifecycleReported` condition with `Status=True` and a permitted reason (`Published`, `Superseded`, or `PermanentRefusal` — the only reasons the condition's `Status=True` carries; `Accepted` belongs to the separate `LifecycleReportSupported` capability condition); a missing, `Unknown`, or `False` condition does **not** satisfy this gate, because a legacy, partially-upgraded, or corrupted terminal CoderRun with no published/superseded/permanently-refused report proof must not be deleted (it is the only durable retry intent and a transient `Unknown` does not prove success); a superseded report means a newer generation owns the item and the older run is reclaimable; a permanently-refused report means the source proved it will never accept this report (closed target, moved ownership, or a refused worker identity), so holding the run retries nothing and it too is reclaimable; for that settlement it is the source's own durable state, not a landed park transition, that keeps the identity from being re-offered; (c) the source report reached settlement: for `NeedsHuman` that is a `blocked` transition, which parks the source item so `source.Runner.Poll` will not re-offer it; a non-CI `Failed` settles as the operational failure outcome instead, and the item is not parked for a human; for `Done`, `Resolve` (source `done`) precedes the clock — except that a `Resolve` refused permanently (the same closed-target or moved-ownership class gate (b) settles reports on) starts the clock too: an identical retry can never succeed, and the run's evidence stays intact through the retention window (#664); (d) owned resources: evidence Secrets and coordinator pods are owner-referenced to the run and are garbage-collected with it, so the retention window is also the evidence inspection window; (e) no park close is outstanding: a run that still owes the source its close is not deleted, because deletion would drop the owed close with the object, so its retention window starts only once the close has landed; (f) no explicit retry is outstanding: a run carrying a `Requested` retry record is not deleted, because deletion would drop the durable requeue intent with the object, and once the record settles the ordinary window applies unchanged — the window is never restarted or extended (see "Operator-initiated explicit retry"). Operators who need longer raise the TTL before it expires or retrieve evidence out-of-band (label `courier.misospace.dev/evidence=<run>`). No separate evidence clock or sweeper is added; this aligns #198/#200/#202 without duplicating them. The implementation must include regression tests for the legacy missing-condition case, the `Unknown` capability case, the still-`False` (pending) case, the `True-Published` case, the `True-Superseded` case, and the controller-restart case (gate evaluation is derived from the condition and the per-phase annotation on the object, not process memory).
+**Deletion gates:** A terminal run is deleted only when all hold: (a) phase is `Done` (existing path) or `Failed`/`NeedsHuman` past its per-phase annotation window; (b) the lifecycle report has reached a **positive, settled state** — the run carries a `LifecycleReported` condition with `Status=True` and a permitted reason (`Published`, `Superseded`, `PermanentRefusal`, or `NotRequired` — the only reasons the condition's `Status=True` carries; `Accepted` belongs to the separate `LifecycleReportSupported` capability condition); a missing, `Unknown`, or `False` condition does **not** satisfy this gate, because a legacy, partially-upgraded, or corrupted terminal CoderRun with no published/superseded/permanently-refused report proof must not be deleted (it is the only durable retry intent and a transient `Unknown` does not prove success); a superseded report means a newer generation owns the item and the older run is reclaimable; a permanently-refused report means the source proved it will never accept this report (closed target, moved ownership, or a refused worker identity), so holding the run retries nothing and it too is reclaimable; `NotRequired` means the run terminalized before the source's claim acquired any work (an escalation-brief acknowledgment refusal, #1169), so no report exists to retry and the run is reclaimable like the others; for that settlement it is the source's own durable state, not a landed park transition, that keeps the identity from being re-offered; (c) the source report reached settlement: for `NeedsHuman` that is a `blocked` transition, which parks the source item so `source.Runner.Poll` will not re-offer it; a non-CI `Failed` settles as the operational failure outcome instead, and the item is not parked for a human; for `Done`, `Resolve` (source `done`) precedes the clock — except that a `Resolve` refused permanently (the same closed-target or moved-ownership class gate (b) settles reports on) starts the clock too: an identical retry can never succeed, and the run's evidence stays intact through the retention window (#664); (d) owned resources: evidence Secrets and coordinator pods are owner-referenced to the run and are garbage-collected with it, so the retention window is also the evidence inspection window; (e) no park close is outstanding: a run that still owes the source its close is not deleted, because deletion would drop the owed close with the object, so its retention window starts only once the close has landed; (f) no explicit retry is outstanding: a run carrying a `Requested` retry record is not deleted, because deletion would drop the durable requeue intent with the object, and once the record settles the ordinary window applies unchanged — the window is never restarted or extended (see "Operator-initiated explicit retry"). Operators who need longer raise the TTL before it expires or retrieve evidence out-of-band (label `courier.misospace.dev/evidence=<run>`). No separate evidence clock or sweeper is added; this aligns #198/#200/#202 without duplicating them. The implementation must include regression tests for the legacy missing-condition case, the `Unknown` capability case, the still-`False` (pending) case, the `True-Published` case, the `True-Superseded` case, the `True-NotRequired` case, and the controller-restart case (gate evaluation is derived from the condition and the per-phase annotation on the object, not process memory).
 
 **No accidental resubmission:** The runner dedupes only against currently-existing CoderRuns. Reaping a `Failed`/`NeedsHuman` run whose source report is positively settled is safe because the source, not the CoderRun, is the dedupe authority: a `NeedsHuman` report parks the item, and a `Failed` report leaves it under the source's own attempt policy. If a source later re-offers the same identity (for example a human unblocks it), that is a new, intended dispatch that materializes a fresh CoderRun, not a duplicate of the reaped attempt. Deleting before the report reaches a positive, settled state is forbidden by gate (b). No automatic retry loop is added to fix retention; retry and escalation stay source-owned.
 
@@ -4992,6 +4998,29 @@ Pluggable adapters over a generic interface. An adapter both *creates* runs and
   misospace/dispatch#1226; its task report does not settle the PR-fix queue.
   Courier still recognizes unsupported-outcome HTTP 400 responses from older
   or incompatible Dispatch servers and waits for explicit operator retry.
+  A transferred work item may also arrive carrying the inbound half of an
+  escalation lane transfer: a bounded brief (`target`, `decisionNeeded`,
+  `alternativesConsidered`, optional `evidence` and `workCompleted`) that the
+  previous run's lane handed to this one. The adapter parses it under the same
+  contract the delivering peer enforces — absent and malformed stay
+  distinguishable, and a malformed brief skips the offer without failing the
+  poll. The brief persists on the immutable `spec.inboundEscalationBrief`,
+  bounded in runes, and passes through the run's trusted redactor before it
+  reaches the coordinator prompt. The claim echoes the delivered brief back
+  exactly as `escalationBrief`, threaded from the run's durable spec; the
+  encoded work ID and its dedupe identity carry only a non-reversible digest
+  of the brief — the transfer-epoch marker that keeps a re-transfer carrying a
+  changed brief from being absorbed by a run retained for the earlier one, and
+  the queue-backed follow-up identity spells the epoch beside its generation
+  fence — never the model-authored text, so the identifier stays safe for the
+  diagnostic consumers that log it. A claim the peer refuses with its
+  acknowledgment error is terminal for the run: the refusal happens before any
+  lease or label write, so there is nothing to release, and the terminalization
+  publishes no lifecycle report — the run's `LifecycleReported` condition
+  settles as `NotRequired` in the same status patch as the terminal phase, so
+  the source's failed-attempt accounting never fires for work that never
+  executed. A peer that sends no brief keeps byte-identical behavior in both
+  directions.
 - **github-label (implemented; gitlab / forgejo / tangled planned)** — a
   labeled issue becomes a resolve-issue run and a labeled pull request becomes
   a fix-pr run. Both labels are configurable (defaults `courier` and
@@ -5046,31 +5075,30 @@ itself and block its own admission. Verifying and later phases do not reserve
 execution capacity. The gate uses one pre-discovery list snapshot, not an atomic
 capacity lease, and checks only once per poll; stale reads or a source returning a
 batch may still materialize work beyond available slots. It also cannot make
-Dispatch hide an already-discovered Pending head from a free sibling profile;
-that needs Dispatch-side queue exclusion. Where supported, discovery passes
-retained same-source work IDs as opaque exclusions when the Dispatch client is
-explicitly opted in; exclusion support defaults off and must be enabled only
-after deployment has confirmed the Dispatch contract. Enabled requests are
-bounded to a maximum of 32 unique valid entries of 300 characters each — the
-historical contract ceiling, kept as the default and overridable per client
-(`WithPRFixExclusionLimit`) with the configured maximum exported as
-`courier_connector_exclusion_limit` data. The runner orders
-exclusions most-relevant-first — pre-terminal runs before terminal retained
-runs (whose attempts are usually settled; ranking is a truncation heuristic,
-not settlement authority, and a terminal run with a still-pending report ranks
-with the retained group), newest first within each group — so when more entries
-qualify than the cap allows, the client keeps the most relevant head and drops
-the tail with a warning instead of failing closed (#286); an exclusion overflow
-must degrade discovery, not starve it. Progress after truncation is a
-two-sided contract: Dispatch's per-agent, per-generation handout ledger scans
-past candidates the agent was already handed, and Courier's same-identity
-dedupe absorbs any re-offered truncated-out generation without materializing a
-duplicate run. Every response must acknowledge `prFixExclusions.version: 1`
-before either a task or idle result is processed. Missing or malformed
-acknowledgements fail
-closed without retry or side effects. Exclusions are dedupe hints, not claims
-or ownership. The hand-out itself is acknowledged, not excluded: the moment a
-runner materializes the CoderRun that owns a queue-backed attempt, the adapter
+Dispatch hide an already-discovered Pending head from a free sibling profile.
+Courier previously offered Dispatch-side queue exclusion for retained work —
+discovery passed retained same-source work IDs as opaque `exclude_pr_fix`
+exclusions — but that wire mechanism is retired (#1169 review): the Dispatch
+connector reports the `discovery-exclusions` capability unsupported and
+degrades `DiscoverExcluding`/`DiscoverForCapacity` to plain discovery. The
+retired `--dispatch-pr-fix-exclusions` opt-in flag remains registered as a
+deprecated, ignored option — the manager logs a startup deprecation warning —
+so an existing deployment still passing it through manager arguments keeps
+parsing. The runner still ranks retained runs and passes them through the
+source-neutral exclusion contract, but Dispatch no longer encodes them. The
+wire fence is generation-granular and agent-agnostic, so it could not express an inbound
+brief's transfer epoch: any retained queue-backed followup-pr generation can
+receive a brief later, and a re-transfer under a changed brief is a distinct
+delivery the epoch-bearing local dedupe identity must materialize — a
+generation fence would suppress it Dispatch-side, before the identity ever
+applies. And because the runner fences every retained run in the namespace,
+one agent's retained run suppressed that generation for every other eligible
+agent, including one that could actually run it. No wire exclusion was safe
+to send, so the exact fence is local: the runner's epoch-exact `WorkIdentity`
+dedupe absorbs a re-offer of the same delivery, and Dispatch's per-agent,
+per-generation hand-out ledger scans past candidates the agent was already
+handed. The hand-out itself is acknowledged, not excluded:
+the moment a runner materializes the CoderRun that owns a queue-backed attempt, the adapter
 acks the stamped hand-out through Dispatch's generation-pinned, idempotent
 `pr-fix-queue/ack` endpoint (#456) — the #1211 worker contract that keeps a
 settled park's hand-out fully accounted and keeps the stale-handout reclaimer

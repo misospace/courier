@@ -205,7 +205,28 @@ func sourceWorkItem(run *courierv1alpha1.CoderRun) (source.WorkItem, error) {
 		Ref:     run.Spec.Ref,
 		Lane:    run.Spec.Lane,
 		Debug:   run.Spec.Debug,
+		// The durable brief rides the work item so the admission claim can echo
+		// it back as the escalation-hand-off acknowledgment (#1169). The work ID
+		// carries only the brief's digest, never its text (#1169 review).
+		InboundEscalationBrief: inboundBriefFromAPI(run.Spec.InboundEscalationBrief),
 	}, nil
+}
+
+// inboundBriefFromAPI converts the run spec's persisted brief back to the
+// source-neutral form (#1169). The spec copy was already bounded to the
+// delivering peer's contract, so the conversion copies values whole and is the
+// inverse of the runner's spec conversion.
+func inboundBriefFromAPI(brief *courierv1alpha1.InboundEscalationBrief) *source.InboundEscalationBrief {
+	if brief == nil {
+		return nil
+	}
+	return &source.InboundEscalationBrief{
+		Target:                 brief.Target,
+		DecisionNeeded:         brief.DecisionNeeded,
+		AlternativesConsidered: append([]string(nil), brief.AlternativesConsidered...),
+		Evidence:               brief.Evidence,
+		WorkCompleted:          brief.WorkCompleted,
+	}
 }
 
 func resolveRunBranch(ctx context.Context, run *courierv1alpha1.CoderRun, resolver ExistingPRHeadResolver) (HeadRef, error) {

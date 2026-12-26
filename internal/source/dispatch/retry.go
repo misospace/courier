@@ -241,7 +241,10 @@ func (c *HTTPClient) requeuePRFixAttempt(ctx context.Context, d workDescriptor, 
 		return source.AttemptRequeueResult{}, fmt.Errorf("dispatch client: attempt requeue reissued %s@%d for %s@%d",
 			response.PRFixItem.ID, response.PRFixItem.Generation, d.PRFixID, d.Generation)
 	}
-	return source.AttemptRequeueResult{AttemptID: prFixWorkIdentity(d.Repo, d.Number, response.PRFixItem.ID, response.PRFixItem.Generation)}, nil
+	// The AttemptID carries the predecessor descriptor's brief epoch: the
+	// requeue's only transfer-epoch signal, and the exact spelling a reissued
+	// offer bearing the same brief normalizes to.
+	return source.AttemptRequeueResult{AttemptID: prFixWorkIdentity(d.Repo, d.Number, response.PRFixItem.ID, response.PRFixItem.Generation, d.InboundEscalationDigest)}, nil
 }
 
 // requeueIssueAttempt requeues implement work on POST /api/issues/requeue,
