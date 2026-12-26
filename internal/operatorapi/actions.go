@@ -184,12 +184,13 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 
 	// A confirmation binds the target its operator reviewed. When the caller
 	// carries the precondition it confirmed against, the run's attempt state
-	// must still match it at this authoritative read: a target that moved on
-	// in the interim — a relaunch that keeps or restores the phase included —
-	// is refused before any write, not recorded against a replacement the
+	// and — for a versioned lineage token — the request it confirmed must
+	// still match at this authoritative read: a target that moved on in the
+	// interim — a relaunch that keeps or restores the phase included — is
+	// refused before any write, not recorded against a replacement the
 	// operator never confirmed. An absent precondition is the legacy wire and
 	// is not gated.
-	if req.Precondition != "" && req.Precondition != attemptPrecondition(run) {
+	if !preconditionMatches(run, actionRetry, req.Precondition) {
 		s.respond(w, r, actionRetry, namespace, name, req, run, resultRefused, reasonStaleTarget)
 		return
 	}
@@ -262,8 +263,11 @@ func (s *Server) handleSoftStop(w http.ResponseWriter, r *http.Request) {
 	// the write would otherwise stamp the replacement's stop. The precondition
 	// the caller confirmed against binds the attempt state it reviewed; a run
 	// whose attempt state moved on in the interim is refused before any write.
-	// An absent precondition is the legacy wire and is not gated.
-	if req.Precondition != "" && req.Precondition != attemptPrecondition(run) {
+	// A versioned lineage token also binds the request it confirmed, so a
+	// delayed duplicate of a superseded request cannot re-arm the annotation
+	// with the older id. An absent precondition is the legacy wire and is not
+	// gated.
+	if !preconditionMatches(run, actionSoftStop, req.Precondition) {
 		s.respond(w, r, actionSoftStop, namespace, name, req, run, resultRefused, reasonStaleTarget)
 		return
 	}
@@ -556,13 +560,87 @@ func projectRetry(rec *courierv1alpha1.RetryRequest) *RetryState {
 // — empty when the run records none or the stamp is zero, matching the
 // omitted or null wire field the console digests.
 func attemptPrecondition(run *courierv1alpha1.CoderRun) string {
+	return precondition.Token(string(run.Status.Phase), run.Status.Restarts, run.Status.HeadSHA, phaseEntryStamp(run))
+}
+
+// phaseEntryStamp renders the run's phase-entry stamp in the canonical JSON
+// form both digests are computed over — empty when the run records none or
+// the stamp is zero, matching the omitted or null wire field the console
+// digests.
+func phaseEntryStamp(run *courierv1alpha1.CoderRun) string {
 	entered := ""
 	if t := run.Status.PhaseEnteredAt; t != nil && !t.IsZero() {
 		if b, err := t.MarshalJSON(); err == nil {
 			entered = strings.Trim(string(b), `"`)
 		}
 	}
-	return precondition.Token(string(run.Status.Phase), run.Status.Restarts, run.Status.HeadSHA, entered)
+	return entered
+}
+
+// actionRequestIdentity names the request the run's action is currently bound
+// to: the annotation value when it carries one, else the durable record's ID.
+// It is the identity the read model's lineage digest is computed over, so both
+// surfaces name "the current request" the same way.
+func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string {
+	if run == nil {
+		return ""
+	}
+	switch action {
+	case actionRetry:
+		if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
+			return id
+		}
+		if rec := run.Status.RetryRequest; rec != nil {
+			return rec.ID
+		}
+	case actionSoftStop:
+		if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
+			return id
+		}
+		if rec := run.Status.ControlRequest; rec != nil {
+			return rec.ID
+		}
+	}
+	return ""
+}
+
+// actionLineage is the opaque lineage digest of the action's current request.
+// Only the digest leaves this function: the raw request ID never does.
+func actionLineage(run *courierv1alpha1.CoderRun, action string) string {
+	return precondition.Lineage(action, actionRequestIdentity(run, action))
+}
+
+// lineagePrecondition is the versioned precondition digest of the run's
+// attempt state bound to the action's current request lineage.
+func lineagePrecondition(run *courierv1alpha1.CoderRun, action string) string {
+	return precondition.LineageToken(
+		string(run.Status.Phase),
+		run.Status.Restarts,
+		run.Status.HeadSHA,
+		phaseEntryStamp(run),
+		actionLineage(run, action),
+	)
+}
+
+// preconditionMatches reports whether the caller's precondition still names
+// the target it confirmed.
+//
+// An absent precondition is the legacy wire and is not gated. A versioned
+// lineage token must equal the digest of this authoritative read's attempt
+// state bound to the action's current request lineage, so a delayed duplicate
+// of a superseded request — which the attempt state alone cannot distinguish —
+// is refused before it re-arms or clobbers the newer request. A legacy attempt
+// token keeps the previous behavior: it must equal the attempt-state digest
+// alone.
+func preconditionMatches(run *courierv1alpha1.CoderRun, action, token string) bool {
+	switch {
+	case token == "":
+		return true
+	case precondition.IsLineageToken(token):
+		return token == lineagePrecondition(run, action)
+	default:
+		return token == attemptPrecondition(run)
+	}
 }
 
 // projectControl projects the control request and whether it has been

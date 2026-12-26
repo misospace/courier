@@ -37,14 +37,16 @@ served namespace. `reason` and `actor` are optional. The server records them
 in its audit log as untrusted text. It never writes them onto the run and
 never echoes them back.
 
-`precondition` is optional. It carries the digest of the attempt state — the
-run's phase, restart count, head, and phase-entry stamp — that the caller
-confirmed against. When present, the server recomputes the same digest from its
-own authoritative read before writing and refuses a run that moved on in the
-interim, so a confirmation binds the target the operator reviewed even across
-the gap between the caller's read and this one. The digest is a change detector,
-not a credential: it is derived from state the operator can see, and the
-server's own guards still decide every request.
+`precondition` is optional. A versioned token starts with `v2:` and binds the
+attempt state — phase, restart count, head, and phase-entry stamp — to the
+request lineage the caller saw. The lineage is an opaque digest from the read
+model's `actionLineage` field; the raw request ID is never projected. When the
+token is present, the server recomputes it from its own authoritative read and
+refuses a run whose attempt state or request lineage moved on (`409`,
+`stale-target`). A token without the `v2:` prefix keeps the previous behavior:
+it digests only the attempt state. A caller that does not send the versioned
+token therefore sees the old behavior. The digest is a change detector, not a
+credential, and the server's own guards still decide every request.
 
 The response reports the action and the controller-owned state as it stands. It
 never claims the retry requeued or the stop happened, because that is the
@@ -73,16 +75,13 @@ projection of its own record; the response then carries no record rather than
 the predecessor's, and the caller reports the new request's state as not yet
 reported.
 
-Replay detection keys on the current annotation value: a duplicate of the
-recorded request id answers idempotently. A delayed duplicate of an older
-request whose annotation has since been superseded is not a replay — its
-precondition still matches while the attempt state is unchanged, so it can
-re-arm the annotation with the older id. The outcome stays bounded: a request
-that passes the attempt precondition carries the same action intent toward the
-same attempt, so the run still receives one request toward that attempt's
-coordinator, the controller's per-incarnation fencing and consumed-id memory
-govern execution, and the run detail is the authority on what stands. The
-durable request id may attribute to the re-armed value.
+Replay detection answers the current request first: a duplicate of the current
+annotation id, or a retry record carrying that id, answers idempotently before
+the precondition runs. A delayed duplicate of a superseded request is not a
+replay. With a `v2:` lineage token, its old lineage no longer matches the newer
+request, so the server refuses it as `stale-target` and leaves the newer
+request untouched. Without a lineage token, the legacy attempt-only check
+applies unchanged.
 
 ## What the server checks first
 
@@ -112,11 +111,11 @@ the cluster is changed:
    replacement. A pending or settled `Refused`/`Moot` record accepts a new value
    as a fresh or superseding request.
 8. **Bind the confirmed target.** When the request carries a `precondition`, the
-   server recomputes the digest from this authoritative read and refuses with a
-   `409` and reason `stale-target` if the run's phase, restart count, head, or
-   phase-entry stamp differs from the state the caller confirmed. Idempotent
-   replays answer before this step, so a double submit still learns its request
-   was recorded even after the run moves on.
+   server recomputes the digest from this authoritative read. A `v2:` token
+   binds the attempt state to the current request lineage; a legacy token binds
+   the attempt state alone. A mismatch is a `409` with reason `stale-target`.
+   Idempotent replays answer before this step, so a double submit still learns
+   its request was recorded even after the run moves on.
 
 Only then does the server write the annotation, and it does so under optimistic
 concurrency: the write touches only that annotation and asserts the run's

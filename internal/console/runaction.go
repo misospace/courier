@@ -186,7 +186,7 @@ func (s *Server) renderActionConfirm(w http.ResponseWriter, r *http.Request, act
 		return
 	}
 	data.RequestID = requestID
-	data.Precondition = actionPreconditionToken(detail)
+	data.Precondition = actionPreconditionToken(action, detail)
 	data.State = "confirm"
 	s.render(w, http.StatusOK, "run-action", data)
 }
@@ -232,7 +232,7 @@ func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action st
 	// run moved on in the interim — a relaunch can keep or restore the phase,
 	// which the action API's phase gate alone cannot see — is refused before
 	// any call, and a form this console did not render never matches.
-	if !actionPreconditionMatches(r.PostFormValue("precondition"), detail) {
+	if !actionPreconditionMatches(action, r.PostFormValue("precondition"), r.PostFormValue("requestId"), detail) {
 		data.State, data.StateClass, data.Message = "stale", "state-warn", staleConfirmationMessage()
 		s.render(w, http.StatusOK, "run-action", data)
 		return
@@ -248,7 +248,7 @@ func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action st
 			return
 		}
 		data.RequestID = requestID
-		data.Precondition = actionPreconditionToken(detail)
+		data.Precondition = actionPreconditionToken(action, detail)
 		data.Eligible = actionEligible(action, detail.Phase)
 		data.State, data.StateClass, data.Message = "confirm", "state-warn", "The note is invalid or too long; keep it within 280 characters."
 		data.Note = note
@@ -265,9 +265,11 @@ func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action st
 		RequestID: requestID,
 		Reason:    note,
 		Actor:     "courier-console",
-		// Carry the attempt state the console just verified so the action API
-		// can refuse a target that moved on between this read and its own.
-		Precondition: actionPreconditionToken(detail),
+		// Carry the precondition the console just verified — the attempt
+		// state, bound to the request lineage when the read model offers one
+		// — so the action API can refuse a target that moved on between this
+		// read and its own.
+		Precondition: actionPreconditionToken(action, detail),
 	}
 	outcome := s.actions.post(r.Context(), actionSuffix(action), name, body)
 	data.State = "result"
@@ -292,25 +294,82 @@ func actionRequestIDOrMint(r *http.Request) string {
 // actionPreconditionToken binds one confirmation to the target state the
 // operator reviewed: a digest of the run's stable identity — phase, restart
 // count, head, and phase-entry stamp — as the confirmation's read reported
-// them. The submit recomputes it from its own fresh read, so a target that
-// moved in the interim — including a relaunch that keeps or restores the
-// phase, which the action API's phase gate alone cannot see — is refused
-// before any call, and the token rides to the action API, which recomputes the
-// same digest over the shared precondition package and refuses a target that
-// moved on between this read and its own. The digest is a change detector, not
-// a credential: those fields are visible to the operator anyway, and the
-// action API's own guards (phase, fencing, idempotency) still apply to every
-// submit.
-func actionPreconditionToken(detail *RunDetailResult) string {
+// them.
+//
+// The read model's lineage block is the capability answer: with it the token
+// is the versioned lineage token, which also names the request the
+// confirmation was prepared against, so a delayed duplicate of a superseded
+// request cannot satisfy a newer one; without it — an older read model that
+// sends no lineage — the token is the legacy attempt-state digest and the
+// behavior is exactly what it was.
+//
+// The submit recomputes it from its own fresh read, so a target that moved in
+// the interim — including a relaunch that keeps or restores the phase, which
+// the action API's phase gate alone cannot see — is refused before any call,
+// and the token rides to the action API, which recomputes the same digest over
+// the shared precondition package and refuses a target that moved on between
+// this read and its own. An action API that predates the versioned token
+// refuses it loudly as a precondition mismatch; it never reads it as the
+// legacy token.
+//
+// The digest is a change detector, not a credential: those fields are visible
+// to the operator anyway, and the action API's own guards (phase, fencing,
+// idempotency) still apply to every submit.
+func actionPreconditionToken(action string, detail *RunDetailResult) string {
+	if lineage, ok := actionLineageFor(action, detail); ok {
+		return precondition.LineageToken(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt, lineage)
+	}
 	return precondition.Token(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt)
+}
+
+// actionLineageFor returns the read model's lineage digest for one action and
+// whether the read model offered one at all. An absent block, or an empty
+// digest for the action, means the read model offers no lineage and the
+// legacy attempt-state binding applies.
+func actionLineageFor(action string, detail *RunDetailResult) (string, bool) {
+	if detail == nil || detail.ActionLineage == nil {
+		return "", false
+	}
+	var lineage string
+	switch action {
+	case actionRetry:
+		lineage = detail.ActionLineage.Retry
+	case actionSoftStop:
+		lineage = detail.ActionLineage.SoftStop
+	default:
+		return "", false
+	}
+	if lineage == "" {
+		return "", false
+	}
+	return lineage, true
 }
 
 // actionPreconditionMatches reports whether a submitted confirmation still
 // names the target it was prepared against. A missing or malformed value never
 // matches: re-minting here would defeat the binding, so the submit refuses and
 // the operator reloads.
-func actionPreconditionMatches(submitted string, detail *RunDetailResult) bool {
-	return submitted != "" && submitted == actionPreconditionToken(detail)
+//
+// The check mirrors the action API's own: a versioned token is checked against
+// the attempt state bound to the action's current lineage, and a legacy token
+// against the attempt state alone. One exception keeps a double-submit of the
+// current request working: when the submitted form's console-minted request id
+// is the request the run currently carries, the confirmation is still the one
+// that request was prepared for, so it reaches the action API and is answered
+// idempotently instead of being refused locally as stale. A tampered request
+// id never earns that exception.
+func actionPreconditionMatches(action, submitted, requestID string, detail *RunDetailResult) bool {
+	if submitted == "" {
+		return false
+	}
+	lineage, hasLineage := actionLineageFor(action, detail)
+	if hasLineage && precondition.IsLineageToken(submitted) {
+		if submitted == precondition.LineageToken(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt, lineage) {
+			return true
+		}
+		return validActionRequestID(requestID) && lineage == precondition.Lineage(action, requestID)
+	}
+	return submitted == precondition.Token(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt)
 }
 
 func fillRunIdentity(data *runActionData, detail *RunDetailResult) {

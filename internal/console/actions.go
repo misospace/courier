@@ -98,10 +98,13 @@ type actionRequestBody struct {
 	RequestID string `json:"requestId"`
 	Reason    string `json:"reason,omitempty"`
 	Actor     string `json:"actor,omitempty"`
-	// Precondition is the attempt-state digest the confirmation bound. The
-	// action API recomputes it from its own authoritative read and refuses a
-	// target that moved on in the interim, closing the race between the
-	// console's read and the API's read.
+	// Precondition is the digest the confirmation bound: the attempt state
+	// the console verified, and — when the read model offers a request
+	// lineage — that lineage too, under the versioned token shape. The action
+	// API recomputes it from its own authoritative read and refuses a target
+	// that moved on in the interim, closing the race between the console's
+	// read and the API's read. The token's own shape names its version, so no
+	// separate field carries it.
 	Precondition string `json:"precondition,omitempty"`
 }
 
