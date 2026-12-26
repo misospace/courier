@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -25,6 +26,8 @@ const (
 	PathSnapshot       = "/v1/git/snapshot"
 	PathCreatePR       = "/v1/pull-requests"
 	PathUpdatePR       = "/v1/pull-requests/update"
+	PathCommentPR      = "/v1/pull-requests/comment"
+	PathListComments   = "/v1/pull-requests/comments"
 	PathTrustedStatus  = "/trusted/v1/status"
 	PathForgeCall      = "/v1/forge/call"
 	PathControlRequest = "/trusted/v1/control-request"
@@ -122,6 +125,10 @@ func NewServer(config ServerConfig) (*Server, error) {
 	}
 	mux.HandleFunc("POST "+PathCreatePR, s.createPR)
 	mux.HandleFunc("PATCH "+PathUpdatePR, s.updatePR)
+	mux.HandleFunc("POST "+PathCommentPR, s.commentPR)
+	if s.policy.policy.Mode == ModeFixPR {
+		mux.HandleFunc("GET "+PathListComments, s.listComments)
+	}
 	if s.forgeReader != nil {
 		mux.HandleFunc("POST "+PathForgeCall, s.forgeCall)
 	}
@@ -473,6 +480,64 @@ func (s *Server) updatePR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, map[string]bool{"updated": true}, s.policy.UpdateFixPR(r.Context(), UpdatePullRequest{Title: req.Title, Body: req.Body}))
+}
+
+// commentPR posts one comment on the pinned fix-pr pull request. This is the
+// trusted control path's forge write for the follow-up summary: the route is
+// authenticated against the run's control identity and the policy engine
+// enforces the fix-pr gate, the pinned PR identity, and the exact live head
+// before the forge write. The model-facing forge surface stays read-only.
+func (s *Server) commentPR(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	var req struct {
+		Body string `json:"body"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	respond(w, map[string]bool{"commented": true}, s.policy.CommentPullRequest(r.Context(), req.Body))
+}
+
+// maxCommentsListResponseBytes bounds the comment-listing answer: the listing
+// carries every comment body on the pinned pull request, and the bound keeps a
+// runaway listing from consuming the response budget. A listing beyond it is a
+// definite refusal, not an availability failure.
+const maxCommentsListResponseBytes = 4 << 20
+
+// listComments answers the complete comment listing on the pinned fix-pr
+// pull request: the trusted control path's marker-dedup read, so a follow-up
+// summary can reconcile against existing comments before posting and after an
+// ambiguous failure. The route carries no body and no query; the policy engine
+// confirms the pinned PR identity and exact live head under a fresh
+// observation before the forge read.
+func (s *Server) listComments(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	if r.URL.RawQuery != "" || r.Body != nil && r.ContentLength != 0 {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	comments, err := s.policy.ListPullRequestComments(r.Context())
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(comments); err != nil {
+		respond(w, nil, err)
+		return
+	}
+	if buf.Len() > maxCommentsListResponseBytes {
+		http.Error(w, "comment listing exceeds the response bound", http.StatusUnprocessableEntity)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		return
+	}
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {

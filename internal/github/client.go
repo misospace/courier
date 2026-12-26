@@ -60,6 +60,10 @@ type Client struct {
 	readOnly        bool
 	endpointBound   bool
 	appInstallation bool
+	// publisher resolves the login this client's credential publishes as, for
+	// credentials that can name their own identity without an account
+	// lookup. Nil on a static-credential client.
+	publisher func(context.Context) (string, error)
 }
 
 // NewClient creates a GitHub client. baseURL is normally left as
@@ -521,6 +525,23 @@ func (c *Client) CreateComment(ctx context.Context, owner, repo string, number i
 // Viewer is the GitHub account the client's credential authenticates as.
 type Viewer struct {
 	Login string `json:"login"`
+}
+
+// PublisherLogin reports the login this client's credential publishes as, when
+// the credential can name its own identity. ok is false when the client
+// carries no publisher resolver — a static credential, whose identity only the
+// account endpoint can name. An empty login with ok set means the resolver
+// answered with no identity, and an error means the resolver failed; neither
+// is a usable publisher.
+func (c *Client) PublisherLogin(ctx context.Context) (login string, ok bool, err error) {
+	if c == nil || c.publisher == nil {
+		return "", false, nil
+	}
+	login, err = c.publisher(ctx)
+	if err != nil {
+		return "", true, err
+	}
+	return strings.TrimSpace(login), true, nil
 }
 
 // GetViewer resolves the account this client's credential authenticates as,

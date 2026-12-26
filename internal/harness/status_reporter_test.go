@@ -884,7 +884,7 @@ func TestFinishClassifiesTrustedTerminalResults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result := coordinator.finish(context.Background(), invocation, tt.outcome, tt.summary, nil, tt.pr, nil)
+			result := coordinator.finish(context.Background(), invocation, tt.outcome, "", tt.summary, nil, tt.pr, nil)
 			if result.Kind != tt.wantKind {
 				t.Fatalf("kind = %q, want %q (result %+v)", result.Kind, tt.wantKind, result)
 			}

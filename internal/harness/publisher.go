@@ -10,6 +10,7 @@ import (
 
 	"github.com/misospace/courier/internal/devenv"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/forge"
 	couriergit "github.com/misospace/courier/internal/git"
 )
 
@@ -59,6 +60,36 @@ type Publisher interface {
 // never a silent skip.
 type PullRequestOpener interface {
 	OpenPullRequest(ctx context.Context, title, body string, draft bool) (PullRequest, error)
+}
+
+// PullRequestCommenter is the publication engine's optional pull-request
+// comment seam: it posts one trusted-control comment on the run's pinned
+// fix-pr pull request through the broker. Like PullRequestOpener, the
+// Publisher interface stays the two-method snapshot/publication contract
+// every fixture implements; the finish flow discovers this seam from the
+// engine it already holds, so a publisher without it simply posts no comment
+// — the seam is additive, and the model-facing forge surface stays read-only.
+type PullRequestCommenter interface {
+	CommentPullRequest(ctx context.Context, body string) error
+}
+
+// PublishableWorkChecker is the publication engine's optional seam that
+// reports whether the integration tree holds work beyond the seeded tip
+// that Publish would publish. The finish flow uses it to suppress the
+// fix-pr follow-up summary when a declared changes outcome has no work
+// behind it — a no-change attempt posts no summary.
+type PublishableWorkChecker interface {
+	HasPublishableWork(ctx context.Context) (bool, error)
+}
+
+// IntegrationHeadProvider is the publication engine's optional seam that
+// reports the current integration tree head — the commit that Publish
+// would push. The fix-pr summary marker binds to this head so a retried
+// round that prepared different work posts its own summary instead of
+// inheriting a lost attempt's marker. A publisher without the seam falls
+// back to the brief registry's recorded commits.
+type IntegrationHeadProvider interface {
+	IntegrationHead(ctx context.Context) (string, error)
 }
 
 // PublicationEngine is the trusted control-side implementation of the
@@ -262,6 +293,45 @@ func (e *PublicationEngine) Publish(ctx context.Context) (Publication, error) {
 	return Publication{}, &PublicationBlockedError{Reason: "the live work ref did not settle across reconciliation rounds; refusing to race it"}
 }
 
+// HasPublishableWork implements the PublishableWorkChecker seam: it reports
+// whether the integration tree holds NEW integrated work beyond the seeded
+// tip. A head still at the seed means no new work was prepared this
+// incarnation, whether Publish would answer ErrNothingToPublish or confirm an
+// already-published tip idempotently — either way there is no new work for
+// the fix-pr follow-up summary to describe. An engine that was never prepared
+// seeds from the live world first, exactly as Publish does, so the verdict
+// never depends on whether a snapshot had been rendered yet.
+func (e *PublicationEngine) HasPublishableWork(ctx context.Context) (bool, error) {
+	if !e.seeded {
+		if _, err := e.seed(ctx); err != nil {
+			return false, err
+		}
+	}
+	head, _, err := e.tree.PublishBundle(ctx)
+	if err != nil {
+		return false, err
+	}
+	return head != e.seedTip, nil
+}
+
+// IntegrationHead implements the IntegrationHeadProvider seam: it returns
+// the current integration tree head, which is the commit Publish would
+// push. When the tree holds no new work beyond the seed, it returns an
+// empty head so the caller treats the round as having prepared nothing.
+func (e *PublicationEngine) IntegrationHead(ctx context.Context) (string, error) {
+	if !e.seeded {
+		return "", nil
+	}
+	head, err := e.tree.Head(ctx)
+	if err != nil {
+		return "", err
+	}
+	if head == e.seedTip {
+		return "", nil
+	}
+	return head, nil
+}
+
 // OpenPullRequest opens the run's pull request through the broker's pull-
 // request creation route (#842). It publishes first: the route pins the pull
 // request head to the exact live work tip, so the head it cites must be a
@@ -284,6 +354,73 @@ func (e *PublicationEngine) OpenPullRequest(ctx context.Context, title, body str
 		return PullRequest{}, e.classify(err, "the pull request creation")
 	}
 	return pr, nil
+}
+
+// CommentPullRequest posts one comment on the run's pinned fix-pr pull
+// request through the broker's comment route, reconciled by the body's
+// first-line round marker so a lost response never duplicates the summary.
+// It is the trusted control path's forge write for the follow-up summary:
+// the broker confirms the pinned PR identity and exact live head before the
+// write and re-verifies after it, and the model-facing forge surface stays
+// read-only.
+//
+// The marker dedup is what lets a lost response stop being a duplicate:
+// before posting, the comment listing is read and an existing marker
+// comment suppresses the post; a listing that could not be read completely
+// is never proof the summary is missing, so a failed listing refuses the
+// post; and a transport-class post failure — the comment may have landed —
+// is reconciled against a fresh listing before the original error is
+// returned. A body with no first line carries no marker and posts directly.
+// The post itself stays a single attempt, deliberately not wrapped in the
+// transport retry loop: a comment is not idempotent at the forge. A
+// transient failure is classified as a transient publication error and a
+// definite broker refusal as a blocked world, exactly like the rest of the
+// publication taxonomy; the caller decides the ending.
+func (e *PublicationEngine) CommentPullRequest(ctx context.Context, body string) error {
+	marker := commentMarker(body)
+	if marker != "" {
+		existing, err := e.broker.ListPullRequestComments(ctx)
+		if err != nil {
+			return e.classify(err, "the pull request comment listing")
+		}
+		if commentHasMarker(existing, marker) {
+			return nil
+		}
+	}
+	if err := e.broker.CommentPullRequest(ctx, body); err != nil {
+		if marker != "" && isBrokerRetryable(err) {
+			// The comment may have landed before the response was
+			// lost: reconcile against the listing instead of guessing.
+			if landed, err := e.broker.ListPullRequestComments(ctx); err == nil && commentHasMarker(landed, marker) {
+				return nil
+			}
+		}
+		return e.classify(err, "the pull request comment")
+	}
+	return nil
+}
+
+// commentMarker returns the body's exact first line — the round marker a
+// follow-up summary carries — and empty when the body has no first line.
+func commentMarker(body string) string {
+	if idx := strings.IndexByte(body, '\n'); idx >= 0 {
+		body = body[:idx]
+	}
+	if strings.TrimSpace(body) == "" {
+		return ""
+	}
+	return body
+}
+
+// commentHasMarker reports whether any listed comment carries the marker as
+// its first line.
+func commentHasMarker(comments []forge.Comment, marker string) bool {
+	for _, comment := range comments {
+		if commentMarker(comment.Body) == marker {
+			return true
+		}
+	}
+	return false
 }
 
 // expectedTip derives the expected work tip for this incarnation's first

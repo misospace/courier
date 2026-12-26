@@ -248,6 +248,144 @@ The coordinator writes its declaration there; it is control metadata, not a
 repository file. This avoids stale declarations without wiping `.courier` or
 manipulating the git index. Scratch is disposable, not a checkpoint.
 
+### The fix-pr follow-up summary
+
+A fix-pr round on an existing pull request posts one follow-up summary
+comment on that pull request. It posts the summary before it creates the fix
+commit and pushes. The summary names the head the round started from and the
+review findings it addresses, describes the changes it prepared, and reports
+the local validation it completed. It claims nothing about a commit that does
+not exist yet, about the publication, about CI, or about a review result.
+
+The order is the contract: local validation, then the summary, then the
+commit, then the push. A summary that arrives after the push describes the
+preceding round, so a reader can mistake it for an answer to the findings
+that the new head raised. A round whose commits already exist posts the
+summary before the push and never rewrites history to reorder them.
+
+One summary describes the whole round. A publication that carries several
+commits therefore carries one summary. A round that prepares no change posts
+none. A run that opens a pull request of its own (resolve-issue, contribute)
+gets no such instruction, because it has no prior head and no prior finding
+to name.
+
+The summary carries the round's marker as its exact first line: Courier's own
+notice marker. The native marker's identity is the run that owns the round and
+the head the round prepared; the legacy marker's identity is the run beside the
+executor attempt that composed the goal, documented below. The marker is what
+makes the summary this round's own, and it answers one question: has this work
+already been summarised? A round that prepared the same work keeps the marker
+and therefore recognizes the summary it already published, while a round that
+prepared different work — a retry after the control pod lost the previous
+attempt's local tree — carries a different marker and posts its own summary
+instead of inheriting the lost attempt's description of the round. The next
+round on the same pull request runs under a new run and a new marker.
+Because it rides Courier's notice marker, a consumer that must not read
+Courier's own writes as participant feedback never reads the summary as a
+reviewer's comment.
+
+The marker also settles the ambiguous post. Before it posts, the coordinator
+reads the pull request's comments and looks for a comment whose first line is
+the marker; such a comment means the summary already landed, so the round
+posts nothing and continues with the commit and the push. A post whose
+response is lost is the same case: the coordinator reads the comments again
+before it retries, and posts again only when no comment carries the marker. A
+listing it could not read completely is not proof that the summary is missing,
+so a round never posts on that reading alone. A marker match counts only when
+the comment's author is the run's own publishing identity; a match with
+unverified provenance is inconclusive and withholds rather than claiming a
+receipt.
+
+The summary is a coordinator instruction, not an executor notice. The
+executor's own outcome notices (coverage, escalation) are published by the
+executor after the run ends, and they never carry this summary. A summary
+comment is never proof that the work was published. The run's evidence still
+requires the pushed head that the forge observes.
+
+The legacy executor composes the instruction, because only that path's
+coordinator can act on it. Its model holds the run's configured forge
+capability, and only that capability writes the comment. The legacy marker
+carries the run beside the identity of the executor process that composed the
+goal: the legacy summary posts before the fix commit exists, so no prepared
+head can ride it, and the attempt identity is what distinguishes regenerated
+attempts. A retry that resumes the same session keeps the marker and still
+recognizes the summary it posted, while a relaunch under the same run — one
+whose re-adopted workspace lost the previous attempt's local work — carries a
+fresh marker and posts its own summary instead of inheriting the lost
+attempt's description of the round.
+
+The native control pod's model-facing forge surface is read-only, so the
+native path does not ask the model to post. Instead, trusted control posts
+the summary itself through the publisher's comment seam before the
+publication: the broker's policy engine confirms the pinned pull request
+identity and exact live head before the forge write and re-verifies after
+it. The model-facing forge surface stays read-only; the summary travels the
+trusted control route, never a model-callable write. A publisher without
+the comment seam posts no summary — the seam is additive.
+
+The native round's summary carries the content the model declares in its
+changes declaration: the review findings the round addressed, the changes it
+prepared, and the local validation it completed, in the model's own bounded
+words. The summary is required on a fix-pr changes declaration — the posted
+summary must name the findings, the changes, and the validation, so a
+declaration without a usable summary is refused and the run gets its
+clarification turn rather than a generic fallback — and it is refused outside
+a fix-pr run and on any outcome but `changes`. A declared text that carries
+Courier's own notice marker is refused with the declaration, and the renderer
+never uses one either, so a model-authored marker never sits inside Courier's
+notice.
+
+The round posts one summary, and the declared summary wins: nothing posts a
+generic summary ahead of it, so no earlier comment occupies the round's
+marker and suppresses the declared one under the marker reconciliation.
+
+The native fix-pr round publishes once, after its summary: a fix-pr round
+publishes only behind its declared round summary, and its delegated briefs
+integrate into the local integration tree and stay there until that
+publication. A declared ending other than changes never publishes the
+round's work — the run loop refuses such a declaration over a round that
+holds locally integrated work, when the publisher's work-checker seam can
+report it, and injects its clarification turn, teaching the changes shape
+that publishes behind the round's summary — and if the declaration stands
+after the clarification bound, the declared outcome is never overridden and,
+when the seam can report the work, the reason records that it was not
+published and remains only in the pod's local integration tree. A control pod that dies
+before any publication still loses the round's integrated work — the price
+of a summary that is the round's own and that lands before the round's
+first push. Every other mode keeps its per-brief publish cadence.
+
+Because a fix-pr round's work is local until it publishes, the round's briefs
+are not durably complete until then. The durable checkpoint records a brief
+only once its work is published, so a checkpoint never presents a commit that
+exists only in a lost local tree as completed work for a recovery coordinator
+to skip; the round records its briefs, with the confirmed published head, at
+every fix-pr publication — the declared changes publication and the
+soft-stop publication alike.
+
+The operator soft-stop ending derives its outcome from the world the pod can
+see, not from the remote work ref alone. A live work ref holding a tip beyond
+the admission anchor is one ground for a derived changes outcome, and so is
+the control pod's own integration tree holding work the remote never
+received. A soft stop publishes such locally integrated work only when the
+round's final turn declared a summary: the publication is the round's first
+push, and a fix-pr round publishes only behind its declared round summary,
+which posts before the push carrying the round summary the model declared on
+its final turn. A stop that ended the round before a valid declaration
+existed publishes nothing — a summary the round never declared is never
+fabricated in its place — so the ending parks NeedsHuman and records that
+the work remains only in the pod's local integration tree; the latch owns
+the ending, not the summary's content — the outcome stays world-derived and
+a declared outcome never overrides it. A soft stop that only re-confirms an
+already-published tip posts nothing, because that round already posted its
+summary. A resumed incarnation re-confirms an already-published tip
+idempotently.
+The native path also suppresses the summary when a declared changes
+outcome has no integrated work behind it, so a no-change attempt posts
+none; and its marker reconciliation reads the comment listing through a
+trusted route that only ever carries the authenticated publisher's own
+comments, so a marker match with unverified provenance never suppresses the
+post.
+
 ### Terminal states
 
 A coordinator run ends after one of:
@@ -1552,13 +1690,20 @@ non-goal.
 deletes the pod. On acceptance, the latch blocks new brief dispatches only;
 shell, brief cancellation, and forge tools stay available so the model can run
 final local validation, commit, and declare `changes`. Every in-flight brief
-reaches terminal, integrates, and publishes, preserving live partial work in
-each per-brief commit. After the last in-flight brief integrates, the model turn
-loop ends, then a dedicated soft-stop finish path reconciles status debt, flushes
+reaches terminal and integrates, preserving live partial work in each per-brief
+commit; every mode but fix-pr publishes each integrated brief as it completes,
+and a fix-pr round publishes once when it ends — only behind its declared
+round summary. After the last in-flight brief
+integrates, the model turn loop ends, then a dedicated soft-stop finish path
+reconciles status debt, flushes
 active operations, and derives the outcome from the world rather than trusting a
 model declaration: `changes` iff the run's work ref holds a tip beyond the
-admission anchor, then republish through the broker (whose re-confirm is
-idempotent); otherwise `no_change_needed`. A broker publication block promotes
+admission anchor or the control pod's own integration tree holds work the
+remote never received, then republish through the broker (whose re-confirm is
+idempotent); a fix-pr round publishes such local work only behind its
+declared round summary, and a stop over integrated work with no declared
+summary parks NeedsHuman and records the unpublished work; otherwise
+`no_change_needed`. A broker publication block promotes
 the outcome to `blocked_external`. The latch, not the model, owns this decision
 and enforces exit.
 
@@ -1729,9 +1874,12 @@ world wins on conflict.
   briefs with their compact handoffs (`id`, summary, commit). PR/phase state,
   branch, and last-pushed commit belong to ordinary run status and are recovered
   or verified from the external world where applicable; they are not checkpoint
-  fields. Compact handoffs keep this well under etcd's ~1.5 MB object limit.
-  The current `Checkpoint` type and trusted status contract are detailed in
-  [HARNESS.md](./HARNESS.md).
+  fields. A brief is recorded as completed only once its work is published: a
+  commit that exists only in a control pod's local tree is not world state, and
+  a checkpoint that presented it as completed would tell a resumed coordinator
+  to skip work the world never received. Compact handoffs keep this well under
+  etcd's ~1.5 MB object limit. The current `Checkpoint` type and trusted status
+  contract are detailed in [HARNESS.md](./HARNESS.md).
 - **Re-read on resume (the world):** git branch and commits, PR state, CI status,
   source/dispatch state. Never checkpointed; always looked up.
 - **Workspace: ephemeral `emptyDir`,** rebuilt from git on every start. Nothing
@@ -5448,7 +5596,7 @@ control code — registration grants no shell, forge, or Kubernetes authority.
   registration and to the operator's own identity — instead of duplicating it
   into two, and the chart's label-source guard accepts the seam as a
   credential argument, mirroring the Go rule.
-   GitHub App authentication can replace the static identity for operator observation and admission reads, and can supply secure brokers' forge and git credentials. The operator retains the private key, refreshes its own read-only tokens, and mints and rotates short-lived tokens into that run's credentials Secret — one token per pinned repository, each carrying only the permissions the run needs against that repository, because GitHub applies an installation token's permissions to every repository the token names: the base repository's token carries the publication writes (issues, pull requests) and the reads that gate them but no contents write, and the work repository's token carries contents write for fetch and push plus administration read so the broker can establish the pinned work ref's effective protection before serving, but no publication write; a same-repository run is the one case whose single token legitimately carries both profiles. Every secure App-mode run also mints a second, read-scoped token per pinned repository: it carries only the read permissions the model-facing `/v1/forge/call` vocabulary needs and never a write scope, and the broker serves that route through a client bound to this profile whose transport refuses a write method before any token is spent, so a regression in the route vocabulary cannot reach a write-capable credential. The read profile is a credential of its own, never a copy of the write token: an entry whose read token aliases its write token is malformed — the operator refuses it when rendering the document, and the broker's per-read validation and the launcher's freshness and create-race checks re-establish the same distinctness, so a drifted Secret can never hand the write credential to the model-facing reader. The document shape carries both profiles per entry; legacy git-transport documents omit the read profile. A document-shape version bump refuses across image generations in both directions, so an operator upgrade that moves the version breaks in-flight App-mode runs' credentials until their topology relaunches — drained like a static↔App switch, never served half-recognized. An existing credentials Secret is only trusted or updated once it is proven controlled by this exact run UID, its document owner and endpoint match the run's pinned identity, and a create that loses a race re-reads and re-validates the winner; a foreign or stale-owner object fails closed rather than being read or overwritten. The broker reads the Secret through the API server and never sees the private key or a pod-environment credential, and it asks for a token by full owner/name identity, so a fetch, push, or API request against one repository is never accompanied by a token minted for another. App mode never falls back to a static token, and a run whose pinned repositories have different owners cannot launch. The broker's git credential provider serves the token only for the run's pinned base and work repositories, and the broker refuses a token document whose shape it does not fully recognize. Rotation runs at launch and from the running-phase observer: a run that no observer supervises simply lets its tokens expire, and its broker then refuses every App-mode operation — fail-closed, never a silent fallback — until relaunch or the next supervised pass re-mints. See [HARNESS.md](./HARNESS.md) for setup and limits. Label discovery and settlement still use the static credential chain.
+   GitHub App authentication can replace the static identity for operator observation and admission reads, and can supply secure brokers' forge and git credentials. The operator retains the private key, refreshes its own read-only tokens, and mints and rotates short-lived tokens into that run's credentials Secret — one token per pinned repository, each carrying only the permissions the run needs against that repository, because GitHub applies an installation token's permissions to every repository the token names: the base repository's token carries the publication writes (issues, pull requests) and the reads that gate them but no contents write, and the work repository's token carries contents write for fetch and push plus administration read so the broker can establish the pinned work ref's effective protection before serving, but no publication write; a same-repository run is the one case whose single token legitimately carries both profiles. Every secure App-mode run also mints a second, read-scoped token per pinned repository: it carries only the read permissions the model-facing `/v1/forge/call` vocabulary needs and never a write scope, and the broker serves that route through a client bound to this profile whose transport refuses a write method before any token is spent, so a regression in the route vocabulary cannot reach a write-capable credential. The read profile is a credential of its own, never a copy of the write token: an entry whose read token aliases its write token is malformed — the operator refuses it when rendering the document, and the broker's per-read validation and the launcher's freshness and create-race checks re-establish the same distinctness, so a drifted Secret can never hand the write credential to the model-facing reader. The document shape carries both profiles per entry; legacy git-transport documents omit the read profile. The document also names the publisher the credential publishes as — the App's bot account — because an installation token cannot authenticate the account endpoint and so cannot name its own identity: the operator resolves the App slug from the installation record it already reads with the App assertion and hands the bot login to the broker, and a broker that cannot name its publisher refuses to start rather than publishing under an unverifiable identity. A document-shape version bump refuses across image generations in both directions, so an operator upgrade that moves the version breaks in-flight App-mode runs' credentials until their topology relaunches — drained like a static↔App switch, never served half-recognized. An existing credentials Secret is only trusted or updated once it is proven controlled by this exact run UID, its document owner and endpoint match the run's pinned identity, and a create that loses a race re-reads and re-validates the winner; a foreign or stale-owner object fails closed rather than being read or overwritten. The broker reads the Secret through the API server and never sees the private key or a pod-environment credential, and it asks for a token by full owner/name identity, so a fetch, push, or API request against one repository is never accompanied by a token minted for another. App mode never falls back to a static token, and a run whose pinned repositories have different owners cannot launch. The broker's git credential provider serves the token only for the run's pinned base and work repositories, and the broker refuses a token document whose shape it does not fully recognize. Rotation runs at launch and from the running-phase observer: a run that no observer supervises simply lets its tokens expire, and its broker then refuses every App-mode operation — fail-closed, never a silent fallback — until relaunch or the next supervised pass re-mints. See [HARNESS.md](./HARNESS.md) for setup and limits. Label discovery and settlement still use the static credential chain.
 - With the App configured, the legacy coordinator path (#871) gets the same
   refreshable credential shape for its git checkout, fetch, push, and rebase:
   the launcher mints the run's installation-token document with the

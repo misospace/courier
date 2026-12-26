@@ -16,13 +16,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/broker"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/forge"
 	couriergit "github.com/misospace/courier/internal/git"
 )
 
@@ -44,6 +47,25 @@ type remoteObserver struct {
 	// from the duplicate guard's adoption of a discovered pull request.
 	createdPR   *broker.PullRequestState
 	pullCreates int
+
+	// commentErr injects a forge-write failure into CommentPullRequest;
+	// comments, commentedNumber, and commentedBody record the pinned
+	// comment write so a test can tell a posted summary from a refused one.
+	commentErr      error
+	comments        int
+	commentedNumber int
+	commentedBody   string
+
+	// listComments is the forge's current comment listing: every post is
+	// appended to it, so a subsequent ListComments sees the summary the
+	// double holds and the control path's marker reconciliation reads it.
+	listComments []forge.Comment
+
+	// authenticatedPublisher is the login the double's credential publishes
+	// as: ListComments answers only that author's comments, mirroring the
+	// broker adapter's provenance filter. Empty leaves provenance
+	// unverifiable, and the listing fails.
+	authenticatedPublisher string
 }
 
 func (o *remoteObserver) tip(path, ref string) (string, bool, error) {
@@ -142,6 +164,46 @@ func (o *remoteObserver) CreatePullRequest(_ context.Context, req broker.CreateP
 func (o *remoteObserver) UpdatePullRequest(context.Context, int, broker.UpdatePullRequest) error {
 	return errors.New("not used in this fixture")
 }
+
+// CommentPullRequest records the pinned comment write so a fix-pr fixture
+// test can assert the summary reached the forge exactly once, and injects a
+// failure when commentErr is set. The write lands in listComments under the
+// double's publisher login whether or not the post fails, so a lost-response
+// test can reconcile the marker against the listing.
+func (o *remoteObserver) CommentPullRequest(_ context.Context, number int, body string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.comments++
+	o.commentedNumber, o.commentedBody = number, body
+	o.listComments = append(o.listComments, forge.Comment{Author: o.authenticatedPublisher, Body: body})
+	return o.commentErr
+}
+
+// ListComments answers the publisher's own comments only, mirroring the
+// broker adapter's provenance filter: a listing whose authorship cannot be
+// tied to the authenticated publisher fails closed rather than answer.
+func (o *remoteObserver) ListComments(_ context.Context, _ int) ([]forge.Comment, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.authenticatedPublisher == "" {
+		return nil, unverifiablePublisherError{}
+	}
+	comments := make([]forge.Comment, 0, len(o.listComments))
+	for _, comment := range o.listComments {
+		if strings.EqualFold(comment.Author, o.authenticatedPublisher) {
+			comments = append(comments, comment)
+		}
+	}
+	return comments, nil
+}
+
+// unverifiablePublisherError mirrors the broker adapter's fail-closed listing
+// error: the double cannot vouch for comment provenance, so the listing fails
+// as transient rather than answer with unattributed comments.
+type unverifiablePublisherError struct{}
+
+func (unverifiablePublisherError) Error() string               { return "publisher identity is unverifiable" }
+func (unverifiablePublisherError) TransientAvailability() bool { return true }
 
 // --- broker fixture ----------------------------------------------------------
 
@@ -354,6 +416,111 @@ func newBrokerFixtureWithWorkRef(t *testing.T, existingWorkRef bool) *brokerFixt
 
 func (f *brokerFixture) client() *BrokerClient {
 	return &BrokerClient{BaseURL: f.server.URL, TokenSource: NewStaticBrokerTokenSource([]byte("valid-token")), HTTP: f.server.Client()}
+}
+
+// newFixPRBrokerFixture stands up the real broker over a fix-pr policy: the
+// work branch already carries the run's pinned head, the forge double holds
+// the open pull request at that exact head, and the observer records comment
+// writes. It is the world the native fix-pr follow-up summary posts into.
+func newFixPRBrokerFixture(t *testing.T) *brokerFixture {
+	t.Helper()
+	ctx := context.Background()
+	remotes := t.TempDir()
+	basePath := filepath.Join(remotes, "repo.git")
+	workPath := basePath
+	if _, err := couriergit.Hardened(ctx, "", "init", "--bare", "--quiet", "--initial-branch", "main", basePath); err != nil {
+		t.Fatalf("init bare remote: %v", err)
+	}
+	// Seed the base ref with one commit.
+	seed := t.TempDir()
+	gitCmd(t, seed, "init", "--quiet", "--initial-branch", "main")
+	gitCmd(t, seed, "config", "gc.auto", "0")
+	writeFile(t, filepath.Join(seed, "a.txt"), "a\n")
+	gitCmd(t, seed, "add", "a.txt")
+	gitCommit(t, seed, "base")
+	baseOID := gitRev(t, seed, "rev-parse", "HEAD")
+	gitCmd(t, seed, "push", "--quiet", "--", basePath, "refs/heads/main:refs/heads/main")
+
+	// The work branch carries the run's pinned head: the prior round's
+	// publication, which is the head the fix-pr round started from.
+	writeFile(t, filepath.Join(seed, "prior.txt"), "prior work\n")
+	gitCmd(t, seed, "add", "prior.txt")
+	gitCommit(t, seed, "prior run publication")
+	workAnchor := gitRev(t, seed, "rev-parse", "HEAD")
+	gitCmd(t, seed, "push", "--quiet", "--", basePath, "refs/heads/main:refs/heads/"+observerWorkRef)
+
+	observer := &remoteObserver{
+		basePath: basePath, workPath: workPath,
+		baseRef: "main", workRef: observerWorkRef,
+		// The double's credential vouches for this login, so the comment
+		// listing answers the publisher's own comments only — the world the
+		// provenance-checked marker reconciliation reads.
+		authenticatedPublisher: "courier-bot",
+		// The forge double holds the open pull request at the exact pinned
+		// head, so the comment route's pinned-identity check reads it back.
+		createdPR: &broker.PullRequestState{
+			Number: 7, State: "open",
+			BaseRepo: "org/repo", BaseRef: "main", BaseOID: baseOID,
+			HeadRepo: "org/repo", HeadRef: observerWorkRef, HeadOID: workAnchor,
+		},
+	}
+	policy := broker.Policy{
+		RunUID: "run-uid", Mode: broker.ModeFixPR, Provider: "test",
+		BaseRepo: "org/repo", BaseRef: "main", BaseOID: baseOID,
+		WorkRepo: "org/repo", WorkRef: observerWorkRef,
+		WorkInitiallyAbsent: false,
+		WorkAnchorOID:       workAnchor,
+		PRNumber:            7,
+		HeadAnchorOID:       workAnchor,
+	}
+	gitStore, err := couriergit.NewBroker(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, err := broker.NewGitPusher(ctx, broker.GitTransportConfig{
+		Policy:   policy,
+		Git:      gitStore,
+		Resolver: fileEndpointResolver{endpoints: map[string]string{"org/repo": basePath}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := broker.NewPolicyEngineWithSnapshotter(policy, observer, transport, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile, keyFile := testCertFiles(t)
+	server, err := broker.NewServer(broker.ServerConfig{
+		Policy:        engine,
+		Authenticator: acceptAuthenticator{},
+		Importer:      gitStore,
+		Snapshot:      engine,
+		ScratchDir:    t.TempDir(),
+		TLSCertFile:   certFile,
+		TLSKeyFile:    keyFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(server.Handler())
+	t.Cleanup(httpServer.Close)
+	return &brokerFixture{
+		t: t, server: httpServer, observer: observer, policy: policy,
+		basePath: basePath, workPath: workPath,
+		baseRef: observer.baseRef, workRef: observer.workRef, baseOID: baseOID,
+	}
+}
+
+// commentEngine builds a publication engine over an arbitrary broker server
+// for the comment route's classification tests; the comment seam needs no
+// seeded tree, only the broker client and a tree path.
+func commentEngine(t *testing.T, server *httptest.Server) *PublicationEngine {
+	t.Helper()
+	engine, err := NewPublicationEngine(&BrokerClient{BaseURL: server.URL, TokenSource: NewStaticBrokerTokenSource([]byte("x")), HTTP: server.Client()}, NewIntegrator(filepath.Join(t.TempDir(), "integration"), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return engine
 }
 
 // remoteWorkTip reads the live work ref tip from the bare remote.
@@ -1196,5 +1363,493 @@ func TestCreatePullRequestClientRejectsInconsistentResponse(t *testing.T) {
 				t.Fatalf("create with inconsistent answer = %v, want failure (retryable = %v)", err, tc.retryable)
 			}
 		})
+	}
+}
+
+// TestFixPRCommentRoutesThroughBroker drives the full control->broker->forge
+// chain for the follow-up summary's comment route: the engine posts the
+// summary, the broker confirms the pinned PR identity and exact live head
+// before the forge write, and the comment lands on the pinned pull request
+// exactly once. This is the native path's publication seam — the model-facing
+// forge surface stays read-only.
+func TestFixPRCommentRoutesThroughBroker(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	engine := f.engineFor()
+	body := "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
+	if err := engine.CommentPullRequest(context.Background(), body); err != nil {
+		t.Fatalf("comment: %v", err)
+	}
+	if f.observer.comments != 1 || f.observer.commentedNumber != 7 || f.observer.commentedBody != body {
+		t.Fatalf("forge comment = number %d body %q (comments=%d), want the pinned summary", f.observer.commentedNumber, f.observer.commentedBody, f.observer.comments)
+	}
+}
+
+// TestFixPRCommentRefusesAMovedHead pins the broker's authority boundary at
+// the comment route: a pull request whose live head moved off the pinned head
+// is a definite denial, classified as a blocked world, and nothing posts.
+func TestFixPRCommentRefusesAMovedHead(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	engine := f.engineFor()
+	// A foreign actor advances the work ref off the pinned head.
+	foreign := t.TempDir()
+	gitCmd(t, foreign, "init", "--quiet", "--initial-branch=main")
+	gitCmd(t, foreign, "config", "gc.auto", "0")
+	gitCmd(t, foreign, "fetch", "--quiet", "--", f.workPath, "+refs/heads/"+f.workRef+":refs/remotes/up")
+	gitCmd(t, foreign, "reset", "--quiet", "--hard", "refs/remotes/up")
+	writeFile(t, filepath.Join(foreign, "foreign.txt"), "someone else\n")
+	gitCmd(t, foreign, "add", "-A")
+	gitCommit(t, foreign, "foreign advance")
+	gitCmd(t, foreign, "push", "--quiet", "--", f.workPath, "refs/heads/main:refs/heads/"+f.workRef)
+
+	err := engine.CommentPullRequest(context.Background(), "\nbody")
+	var blocked *PublicationBlockedError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("comment over a moved head = %v, want a blocked world", err)
+	}
+	if f.observer.comments != 0 {
+		t.Fatalf("forge comments = %d, want none for a refused head", f.observer.comments)
+	}
+}
+
+// TestFixPRCommentClassifiesBrokerRefusals pins the engine's classification of
+// the comment route's answers: a definite broker denial is a blocked world,
+// and a transport-class failure that persists is a transient publication
+// failure — never a denial the broker never stated.
+func TestFixPRCommentClassifiesBrokerRefusals(t *testing.T) {
+	t.Run("definite denial is blocked", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "operation denied", http.StatusUnprocessableEntity)
+		}))
+		defer server.Close()
+		err := commentEngine(t, server).CommentPullRequest(context.Background(), "\nbody")
+		var blocked *PublicationBlockedError
+		if !errors.As(err, &blocked) {
+			t.Fatalf("error = %v, want PublicationBlockedError", err)
+		}
+	})
+	t.Run("transport failure is transient", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+		err := commentEngine(t, server).CommentPullRequest(context.Background(), "\nbody")
+		var transient *TransientPublicationError
+		if !errors.As(err, &transient) {
+			t.Fatalf("error = %v, want TransientPublicationError", err)
+		}
+	})
+}
+
+// TestFixPRCommentSuppressesDuplicateSummary pins the marker dedup through
+// the real control->broker->forge chain: a summary whose round marker is
+// already on the pinned pull request posts nothing a second time, so a
+// re-entered control path never duplicates the notice.
+func TestFixPRCommentSuppressesDuplicateSummary(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	engine := f.engineFor()
+	body := "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
+	if err := engine.CommentPullRequest(context.Background(), body); err != nil {
+		t.Fatalf("first comment: %v", err)
+	}
+	if err := engine.CommentPullRequest(context.Background(), body); err != nil {
+		t.Fatalf("second comment: %v", err)
+	}
+	if f.observer.comments != 1 || f.observer.commentedBody != body {
+		t.Fatalf("forge comments = %d body %q, want the summary posted exactly once", f.observer.comments, f.observer.commentedBody)
+	}
+}
+
+// TestFixPRCommentMarkerRequiresPublisherProvenance pins the provenance check
+// over marker dedup: a marker comment suppresses this round's summary only
+// when the forge attributes it to the authenticated publisher. A marker line
+// posted by anyone else never reaches reconciliation, so the post goes through
+// instead of being silenced by a stranger's comment.
+func TestFixPRCommentMarkerRequiresPublisherProvenance(t *testing.T) {
+	body := "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
+
+	t.Run("a marker from another author does not suppress the post", func(t *testing.T) {
+		f := newFixPRBrokerFixture(t)
+		engine := f.engineFor()
+		f.observer.listComments = append(f.observer.listComments, forge.Comment{Author: "someone-else", Body: body})
+		if err := engine.CommentPullRequest(context.Background(), body); err != nil {
+			t.Fatalf("comment: %v", err)
+		}
+		if f.observer.comments != 1 || f.observer.commentedBody != body {
+			t.Fatalf("forge comments = %d body %q, want the post to go through: a foreign marker must not suppress it", f.observer.comments, f.observer.commentedBody)
+		}
+	})
+
+	t.Run("a marker from the publisher suppresses the post", func(t *testing.T) {
+		f := newFixPRBrokerFixture(t)
+		engine := f.engineFor()
+		f.observer.listComments = append(f.observer.listComments, forge.Comment{Author: f.observer.authenticatedPublisher, Body: body})
+		if err := engine.CommentPullRequest(context.Background(), body); err != nil {
+			t.Fatalf("comment: %v", err)
+		}
+		if f.observer.comments != 0 {
+			t.Fatalf("forge comments = %d, want the publisher's own marker to suppress the post", f.observer.comments)
+		}
+	})
+}
+
+// lostResponseCommentError is a transient forge write failure: the write's
+// outcome is unconfirmed, which is the ambiguity the marker reconciliation
+// resolves against a fresh listing instead of a blind repost.
+type lostResponseCommentError struct{}
+
+func (lostResponseCommentError) Error() string               { return "forge unavailable" }
+func (lostResponseCommentError) TransientAvailability() bool { return true }
+
+// TestFixPRCommentRecoversALostResponse pins the ambiguous-failure
+// reconciliation: the post fails at the transport with the comment landed,
+// and the re-list reads the marker back, so the summary is reported posted
+// exactly once instead of a duplicate post or a phantom failure.
+func TestFixPRCommentRecoversALostResponse(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	f.observer.commentErr = lostResponseCommentError{}
+	engine := f.engineFor()
+	body := "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"
+	if err := engine.CommentPullRequest(context.Background(), body); err != nil {
+		t.Fatalf("comment over a lost response: %v", err)
+	}
+	if f.observer.comments != 1 || f.observer.commentedBody != body {
+		t.Fatalf("forge comments = %d body %q, want the landed summary", f.observer.comments, f.observer.commentedBody)
+	}
+}
+
+// TestFixPRCommentRefusesToPostOnAnUnreadListing pins the fail-closed
+// boundary of the dedup read: a listing that could not be read completely is
+// not proof the summary is missing, so the post is refused rather than made
+// blind against an incomplete listing.
+func TestFixPRCommentRefusesToPostOnAnUnreadListing(t *testing.T) {
+	var posts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case brokerPathPullRequestComments:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		case brokerPathPullRequestCmt:
+			posts++
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	err := commentEngine(t, server).CommentPullRequest(context.Background(), "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary")
+	var transient *TransientPublicationError
+	if !errors.As(err, &transient) {
+		t.Fatalf("error = %v, want TransientPublicationError", err)
+	}
+	if posts != 0 {
+		t.Fatalf("forge posts = %d, want none: an unreadable listing refuses the post", posts)
+	}
+}
+
+// TestHasPublishableWorkFalseWithoutIntegratedWork pins the finish flow's
+// suppression gate: a seeded engine whose integration head is still the seed
+// tip reports no publishable work — the same world state that makes Publish
+// return ErrNothingToPublish — so a declared changes outcome has nothing
+// behind it to summarize.
+func TestHasPublishableWorkFalseWithoutIntegratedWork(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	f.prepare(t, engine)
+	has, err := engine.HasPublishableWork(context.Background())
+	if err != nil {
+		t.Fatalf("has publishable work: %v", err)
+	}
+	if has {
+		t.Fatal("a seeded engine with no integrated work must report no publishable work")
+	}
+}
+
+// TestHasPublishableWorkTrueAfterIntegrate pins the other side of the gate:
+// once a brief's work is integrated beyond the seed tip, the engine reports
+// publishable work, so the finish flow posts the follow-up summary.
+func TestHasPublishableWorkTrueAfterIntegrate(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	tip := f.prepare(t, engine)
+	bundle := f.workerBundle(tip, "b1", "c.txt", "work\n", engine)
+	if _, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle)); err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	has, err := engine.HasPublishableWork(context.Background())
+	if err != nil {
+		t.Fatalf("has publishable work: %v", err)
+	}
+	if !has {
+		t.Fatal("an engine with integrated work beyond the seed tip must report publishable work")
+	}
+}
+
+// TestIntegrationHeadEmptyBeforePrepare pins that an engine that was never
+// prepared reports no integration head: the round has not prepared any work,
+// so the fix-pr summary marker has nothing to bind to.
+func TestIntegrationHeadEmptyBeforePrepare(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	head, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head: %v", err)
+	}
+	if head != "" {
+		t.Fatalf("an unprepared engine must report an empty integration head, got %q", head)
+	}
+}
+
+// TestIntegrationHeadEmptyAtSeedTip pins that a prepared engine whose
+// integration tree is still at the seed tip reports no head: no new work was
+// prepared this incarnation.
+func TestIntegrationHeadEmptyAtSeedTip(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	f.prepare(t, engine)
+	head, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head: %v", err)
+	}
+	if head != "" {
+		t.Fatalf("an engine at its seed tip must report an empty integration head, got %q", head)
+	}
+}
+
+// TestIntegrationHeadReturnsIntegratedCommit pins that after a brief integrates,
+// the engine reports the integration commit — the actual tree head, not a
+// registration-ordered brief commit.
+func TestIntegrationHeadReturnsIntegratedCommit(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	tip := f.prepare(t, engine)
+	bundle := f.workerBundle(tip, "b1", "c.txt", "work\n", engine)
+	integration, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle))
+	if err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	if !integration.Changed {
+		t.Fatal("expected the integration to change the tree")
+	}
+	head, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head: %v", err)
+	}
+	if head != integration.Commit {
+		t.Fatalf("integration head %q does not match the integrated commit %q", head, integration.Commit)
+	}
+}
+
+// TestIntegrationHeadTracksLatestIntegration pins that when two briefs
+// integrate in sequence, the head tracks the most recent integration commit,
+// regardless of registration order.
+func TestIntegrationHeadTracksLatestIntegration(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine := f.engineFor()
+	tip := f.prepare(t, engine)
+	bundle1 := f.workerBundle(tip, "b1", "c.txt", "first\n", engine)
+	integration1, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle1))
+	if err != nil {
+		t.Fatalf("integrate b1: %v", err)
+	}
+	if !integration1.Changed {
+		t.Fatal("expected the first integration to change the tree")
+	}
+	bundle2 := f.workerBundle(integration1.Commit, "b2", "d.txt", "second\n", engine)
+	integration2, err := engine.Integrate(context.Background(), f.request("b2", integration1.Commit, bundle2))
+	if err != nil {
+		t.Fatalf("integrate b2: %v", err)
+	}
+	if !integration2.Changed {
+		t.Fatal("expected the second integration to change the tree")
+	}
+	head, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head: %v", err)
+	}
+	if head != integration2.Commit {
+		t.Fatalf("integration head %q does not match the latest integrated commit %q", head, integration2.Commit)
+	}
+}
+
+// summaryGatePublisher is a coordinator finish-flow double that implements
+// the optional PublishableWorkChecker and PullRequestCommenter seams with
+// call counters, so a test can prove the fix-pr summary is suppressed (or
+// posted) exactly according to the publishable-work verdict. order records
+// the seam calls in the order they arrived.
+type summaryGatePublisher struct {
+	mu               sync.Mutex
+	hasWork          bool
+	alreadyPublished bool
+	comments         int
+	commentedBody    string
+	commentErr       error
+	publishes        int
+	publishErr       error
+	order            []string
+}
+
+func (p *summaryGatePublisher) Integrate(context.Context, IntegrationRequest) (Integration, error) {
+	return Integration{}, errors.New("not used in the summary-gate test")
+}
+
+func (p *summaryGatePublisher) Publish(context.Context) (Publication, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.publishes++
+	p.order = append(p.order, "publish")
+	if p.publishErr != nil {
+		return Publication{}, p.publishErr
+	}
+	return Publication{OID: "remote-1", AlreadyPublished: p.alreadyPublished}, nil
+}
+
+func (p *summaryGatePublisher) HasPublishableWork(context.Context) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hasWork, nil
+}
+
+func (p *summaryGatePublisher) CommentPullRequest(_ context.Context, body string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.comments++
+	p.commentedBody = body
+	p.order = append(p.order, "comment")
+	return p.commentErr
+}
+
+// TestFinishSuppressesFixPRSummaryWithoutPublishableWork pins the review
+// finding's fix: a fix-pr run that declares changes with no publishable work
+// behind it posts no summary, and the run still reaches Publish (which
+// refuses with ErrNothingToPublish). The comment seam is never called.
+func TestFinishSuppressesFixPRSummaryWithoutPublishableWork(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: false, publishErr: ErrNothingToPublish}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "", "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultWorkloadFailed {
+		t.Fatalf("result = %+v, want a workload failure for a declared changes outcome with no work", result)
+	}
+	if publisher.comments != 0 {
+		t.Fatalf("comment posts = %d, want none: a no-change attempt posts no summary", publisher.comments)
+	}
+	if publisher.publishes != 1 {
+		t.Fatalf("publishes = %d, want the publish path still reached", publisher.publishes)
+	}
+}
+
+// TestFinishPostsFixPRSummaryWithPublishableWork pins the complement: a fix-pr
+// run whose declared changes outcome has publishable work behind it posts the
+// follow-up summary through the comment seam before the publication, and the
+// summary carries the content the model declared.
+func TestFinishPostsFixPRSummaryWithPublishableWork(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "addressed the stale import", "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultPublished {
+		t.Fatalf("result = %+v, want a published changes ending", result)
+	}
+	if publisher.comments != 1 {
+		t.Fatalf("comment posts = %d, want exactly one follow-up summary", publisher.comments)
+	}
+	if !strings.Contains(publisher.commentedBody, "fix-pr-summary") {
+		t.Fatalf("commented body = %q, want the round's follow-up summary marker", publisher.commentedBody)
+	}
+	if !strings.Contains(publisher.commentedBody, "addressed the stale import") {
+		t.Fatalf("commented body = %q, want the round's declared summary", publisher.commentedBody)
+	}
+	if !reflect.DeepEqual(publisher.order, []string{"comment", "publish"}) {
+		t.Fatalf("seam order = %q, want the summary before the publish", publisher.order)
+	}
+}
+
+// TestFinishWithholdsThePublicationWhenTheSummaryCannotPost pins the failure
+// side: a summary that cannot post ends the run classified and withholds the
+// publication, rather than pushing a head whose round summary is missing.
+func TestFinishWithholdsThePublicationWhenTheSummaryCannotPost(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true, commentErr: errors.New("forge unavailable")}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "addressed the stale import", "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+		t.Fatalf("result = %+v, want an infrastructure failure for a summary that could not post", result)
+	}
+	if publisher.publishes != 0 {
+		t.Fatalf("publishes = %d, want none: the publish is withheld when the summary cannot post", publisher.publishes)
+	}
+}
+
+// TestFinishRefusesAChangesDeclarationWithoutAUsableSummary pins the
+// defense-in-depth half of the summary contract: parseOutcome requires a
+// usable round summary on a fix-pr changes declaration, so one that reaches
+// publication without it is a wiring bug — the run ends classified and the
+// publish is withheld, never a first push without the round's summary.
+func TestFinishRefusesAChangesDeclarationWithoutAUsableSummary(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "", "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+		t.Fatalf("result = %+v, want an infrastructure failure for an unusable round summary", result)
+	}
+	if publisher.publishes != 0 {
+		t.Fatalf("publishes = %d, want none: the publish is withheld without the summary", publisher.publishes)
+	}
+	if publisher.comments != 0 {
+		t.Fatalf("comments = %d, want none: no summary is fabricated", publisher.comments)
+	}
+}
+
+// TestFixPRPreservationWithoutTheWorkCheckerSeam pins the optional seam's
+// absence: a publisher that cannot report its local work keeps the world-only
+// ending — the declared outcome and its reason stand untouched, the note
+// helper returns empty, and nothing publishes.
+func TestFixPRPreservationWithoutTheWorkCheckerSeam(t *testing.T) {
+	publisher := &mockPublisher{}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which base?", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
+		t.Fatalf("result = %+v, want the declared needs-human ending", result)
+	}
+	if publisher.count() != 0 {
+		t.Fatalf("publishes = %d, want none: a publisher without the seam cannot report local work", publisher.count())
+	}
+	if result.Reason != "which base?" {
+		t.Fatalf("reason = %q, want the declared message untouched: without the seam the note is empty", result.Reason)
+	}
+}
+
+// TestSetRunModeRecordsTheRunMode pins the Run-start wiring: the run's mode
+// is recorded on the coordinator, so the delegation path shapes the round's
+// publication cadence by it and a coordinator reused across runs never
+// carries an earlier run's mode.
+func TestSetRunModeRecordsTheRunMode(t *testing.T) {
+	coordinator := coordinatorWithFinishSeams(t, &summaryGatePublisher{}, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+
+	coordinator.setRunMode(inv)
+	if coordinator.mode != courierv1alpha1.ModeFixPR {
+		t.Fatalf("mode = %q, want the run's fix-pr mode", coordinator.mode)
+	}
+
+	inv.Mode = courierv1alpha1.ModeResolveIssue
+	coordinator.setRunMode(inv)
+	if coordinator.mode != courierv1alpha1.ModeResolveIssue {
+		t.Fatalf("mode = %q, want the mode of the current run", coordinator.mode)
 	}
 }

@@ -313,3 +313,298 @@ func TestForgeAdapterIdentityResolutionFailureNamesTheRead(t *testing.T) {
 		}
 	}
 }
+
+// commentForge is a provider double that supports pull-request comments and
+// records the pinned write, so a test can drive ForgeAdapter.CommentPullRequest
+// through its capability gate and delegation without touching a real forge.
+type commentForge struct {
+	adapterForge
+	commentErr    error
+	commentedBody string
+	commentedRef  forge.PullRequestRef
+	comments      int
+}
+
+func (f *commentForge) Capabilities() forge.Capabilities {
+	caps := f.adapterForge.Capabilities()
+	caps.Register(forge.CapabilityComment, forge.Availability{Available: true})
+	return caps
+}
+
+func (f *commentForge) CommentPullRequest(_ context.Context, ref forge.PullRequestRef, body string) (forge.Comment, error) {
+	f.comments++
+	f.commentedRef, f.commentedBody = ref, body
+	if f.commentErr != nil {
+		return forge.Comment{}, f.commentErr
+	}
+	return forge.Comment{ID: "1", Body: body}, nil
+}
+
+// TestForgeAdapterCommentPullRequest pins the adapter facet of the trusted
+// control path's forge write: it posts on the pinned fix-pr pull request,
+// refuses a number outside the pinned policy and a non-fix-pr mode before any
+// provider call, answers a provider without the comment capability as
+// unsupported, and preserves a transient provider failure's classification.
+func TestForgeAdapterCommentPullRequest(t *testing.T) {
+	ctx := context.Background()
+	base := forge.Repository{ID: "1", Canonical: "org/repo", DefaultRef: "main"}
+	work := forge.Repository{ID: "1", Canonical: "org/repo", DefaultRef: "main"}
+	fixPRPolicy := Policy{RunUID: "uid", Mode: ModeFixPR, Provider: "test", BaseRepo: base.Canonical, BaseRef: "main", BaseOID: "base-oid", WorkRepo: work.Canonical, WorkRef: "courier/work", WorkInitiallyAbsent: false, WorkAnchorOID: "work-oid", PRNumber: 7, HeadAnchorOID: "work-oid"}
+	repos := adapterRepos{repos: map[string]forge.Repository{base.Canonical: base}}
+
+	t.Run("posts on the pinned pull request", func(t *testing.T) {
+		provider := &commentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CommentPullRequest(ctx, 7, "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"); err != nil {
+			t.Fatalf("CommentPullRequest: %v", err)
+		}
+		if provider.comments != 1 || provider.commentedRef.Repo != base.Canonical || provider.commentedRef.Number != 7 || !strings.Contains(provider.commentedBody, "fix-pr-summary:run-1") {
+			t.Fatalf("provider comment = ref %#v comments=%d body=%q", provider.commentedRef, provider.comments, provider.commentedBody)
+		}
+	})
+
+	t.Run("refuses a number outside the pinned policy", func(t *testing.T) {
+		provider := &commentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CommentPullRequest(ctx, 8, "summary"); err == nil {
+			t.Fatal("accepted a pull request number outside the pinned policy")
+		}
+		if provider.comments != 0 {
+			t.Fatal("refused write still reached the provider")
+		}
+	})
+
+	t.Run("refuses a non-fix-pr policy", func(t *testing.T) {
+		resolvePolicy := Policy{RunUID: "uid", Mode: ModeResolveIssue, Provider: "test", BaseRepo: base.Canonical, BaseRef: "main", BaseOID: "base-oid", WorkRepo: work.Canonical, WorkRef: "courier/work", SourceIssue: SourceIssue{Owner: "org", Name: "repo", Number: 1}}
+		provider := &commentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}}
+		adapter, err := NewForgeAdapter(resolvePolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CommentPullRequest(ctx, 7, "summary"); err == nil {
+			t.Fatal("resolve-issue commented a pull request")
+		}
+		if provider.comments != 0 {
+			t.Fatal("refused write still reached the provider")
+		}
+	})
+
+	t.Run("refuses a provider without the comment capability", func(t *testing.T) {
+		provider := &adapterForge{cfg: forge.ProviderConfig{Name: "test"}}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CommentPullRequest(ctx, 7, "summary"); !errors.Is(err, forge.ErrUnsupported) {
+			t.Fatalf("error = %v, want forge.ErrUnsupported", err)
+		}
+	})
+
+	t.Run("preserves transient classification", func(t *testing.T) {
+		provider := &commentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, commentErr: transientForgeError{}}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CommentPullRequest(ctx, 7, "summary"); !forge.IsTransientAvailability(err) {
+			t.Fatalf("error = %v, want transient classification", err)
+		}
+	})
+}
+
+// commentListingForge is a provider double that supports the comment-listing
+// facet, with an optional completeness report and an optional capability
+// removal, so a test can drive ForgeAdapter.ListComments through the capability
+// gate, the completeness path, and the bounded fallback without touching a real
+// forge.
+type commentListingForge struct {
+	adapterForge
+	comments      []forge.Comment
+	complete      bool
+	listErr       error
+	completeErr   error
+	listCalls     int
+	completeCalls int
+	lastRef       forge.PullRequestRef
+	noCapability  bool
+}
+
+func (f *commentListingForge) Capabilities() forge.Capabilities {
+	caps := f.adapterForge.Capabilities()
+	if f.noCapability {
+		caps.Register(forge.CapabilityListComments, forge.Availability{Available: false})
+	}
+	return caps
+}
+
+func (f *commentListingForge) ListComments(_ context.Context, ref forge.PullRequestRef) ([]forge.Comment, error) {
+	f.listCalls++
+	f.lastRef = ref
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return append([]forge.Comment(nil), f.comments...), nil
+}
+
+func (f *commentListingForge) AuthenticatedPublisher(context.Context) (string, error) {
+	return "courier-bot", nil
+}
+
+func (f *commentListingForge) ListCommentsComplete(_ context.Context, ref forge.PullRequestRef) ([]forge.Comment, bool, error) {
+	f.completeCalls++
+	f.lastRef = ref
+	if f.completeErr != nil {
+		return nil, false, f.completeErr
+	}
+	return append([]forge.Comment(nil), f.comments...), f.complete, nil
+}
+
+// TestForgeAdapterListComments pins the adapter facet of the pinned comment
+// listing: it reads the complete listing on the pinned fix-pr pull request
+// through the completeness facet, refuses a number outside the pinned policy
+// and a non-fix-pr mode before any provider call, answers a provider without
+// the listing capability as unsupported, fails closed as transient when the
+// listing is incomplete, and falls back to the bounded listing for a provider
+// without the completeness facet.
+func TestForgeAdapterListComments(t *testing.T) {
+	ctx := context.Background()
+	base := forge.Repository{ID: "1", Canonical: "org/repo", DefaultRef: "main"}
+	work := forge.Repository{ID: "1", Canonical: "org/repo", DefaultRef: "main"}
+	fixPRPolicy := Policy{RunUID: "uid", Mode: ModeFixPR, Provider: "test", BaseRepo: base.Canonical, BaseRef: "main", BaseOID: "base-oid", WorkRepo: work.Canonical, WorkRef: "courier/work", WorkInitiallyAbsent: false, WorkAnchorOID: "work-oid", PRNumber: 7, HeadAnchorOID: "work-oid"}
+	repos := adapterRepos{repos: map[string]forge.Repository{base.Canonical: base}}
+
+	t.Run("reads the complete listing on the pinned pull request", func(t *testing.T) {
+		provider := &commentListingForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, comments: []forge.Comment{{ID: "1", Body: "marker", Author: "courier-bot"}}, complete: true}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments, err := adapter.ListComments(ctx, 7)
+		if err != nil {
+			t.Fatalf("ListComments: %v", err)
+		}
+		if len(comments) != 1 || comments[0].ID != "1" {
+			t.Fatalf("comments = %#v, want the pinned listing", comments)
+		}
+		if provider.completeCalls != 1 || provider.listCalls != 0 {
+			t.Fatalf("completeness path = complete %d / bounded %d, want only the completeness read", provider.completeCalls, provider.listCalls)
+		}
+		if provider.lastRef.Repo != base.Canonical || provider.lastRef.Number != 7 {
+			t.Fatalf("provider read ref = %#v, want the pinned base repository and number", provider.lastRef)
+		}
+	})
+
+	t.Run("refuses a number outside the pinned policy", func(t *testing.T) {
+		provider := &commentListingForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, complete: true}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adapter.ListComments(ctx, 8); err == nil {
+			t.Fatal("accepted a pull request number outside the pinned policy")
+		}
+		if provider.completeCalls != 0 || provider.listCalls != 0 {
+			t.Fatal("refused read still reached the provider")
+		}
+	})
+
+	t.Run("refuses a non-fix-pr policy", func(t *testing.T) {
+		resolvePolicy := Policy{RunUID: "uid", Mode: ModeResolveIssue, Provider: "test", BaseRepo: base.Canonical, BaseRef: "main", BaseOID: "base-oid", WorkRepo: work.Canonical, WorkRef: "courier/work", SourceIssue: SourceIssue{Owner: "org", Name: "repo", Number: 1}}
+		provider := &commentListingForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, complete: true}
+		adapter, err := NewForgeAdapter(resolvePolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adapter.ListComments(ctx, 7); err == nil {
+			t.Fatal("resolve-issue read a pull request comment listing")
+		}
+		if provider.completeCalls != 0 || provider.listCalls != 0 {
+			t.Fatal("refused read still reached the provider")
+		}
+	})
+
+	t.Run("refuses a provider without the listing capability", func(t *testing.T) {
+		provider := &commentListingForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, noCapability: true, complete: true}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adapter.ListComments(ctx, 7); !errors.Is(err, forge.ErrUnsupported) {
+			t.Fatalf("error = %v, want forge.ErrUnsupported", err)
+		}
+		if provider.completeCalls != 0 || provider.listCalls != 0 {
+			t.Fatal("capability-refused read still reached the provider")
+		}
+	})
+
+	t.Run("fails closed as transient when the listing is incomplete", func(t *testing.T) {
+		provider := &commentListingForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, comments: []forge.Comment{{ID: "1", Body: "old"}}, complete: false}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments, err := adapter.ListComments(ctx, 7)
+		if err == nil {
+			t.Fatal("accepted an incomplete listing as complete")
+		}
+		if comments != nil {
+			t.Fatalf("incomplete listing returned comments: %#v", comments)
+		}
+		if !forge.IsTransientAvailability(err) {
+			t.Fatalf("error = %v, want transient classification so the post is refused, never read as absence", err)
+		}
+	})
+
+	t.Run("preserves a transient provider failure's classification", func(t *testing.T) {
+		provider := &commentListingForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, completeErr: transientForgeError{}}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adapter.ListComments(ctx, 7); !forge.IsTransientAvailability(err) {
+			t.Fatalf("error = %v, want transient classification", err)
+		}
+	})
+
+	t.Run("falls back to the bounded listing without the completeness facet", func(t *testing.T) {
+		provider := &boundedCommentForge{adapterForge: adapterForge{cfg: forge.ProviderConfig{Name: "test"}}, comments: []forge.Comment{{ID: "1", Body: "marker", Author: "courier-bot"}}}
+		adapter, err := NewForgeAdapter(fixPRPolicy, provider, repos, base, work)
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments, err := adapter.ListComments(ctx, 7)
+		if err != nil {
+			t.Fatalf("ListComments: %v", err)
+		}
+		if len(comments) != 1 || comments[0].ID != "1" {
+			t.Fatalf("comments = %#v, want the bounded listing", comments)
+		}
+		if provider.listCalls != 1 {
+			t.Fatalf("bounded listing calls = %d, want one", provider.listCalls)
+		}
+	})
+}
+
+// boundedCommentForge is a provider double that offers only the bounded comment
+// listing, without the completeness facet, so a test pins the adapter's fallback
+// to ListComments for providers that never truncate.
+type boundedCommentForge struct {
+	adapterForge
+	comments  []forge.Comment
+	listCalls int
+}
+
+func (f *boundedCommentForge) AuthenticatedPublisher(context.Context) (string, error) {
+	return "courier-bot", nil
+}
+
+func (f *boundedCommentForge) ListComments(_ context.Context, _ forge.PullRequestRef) ([]forge.Comment, error) {
+	f.listCalls++
+	return append([]forge.Comment(nil), f.comments...), nil
+}

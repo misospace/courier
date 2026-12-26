@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -231,6 +232,21 @@ func (p *stubPublisher) count() int {
 	return p.publishes
 }
 
+// checkpointRefusingTransport fails only durable checkpoint writes, so a
+// test can pin the classification of a publication whose checkpoint never
+// became durable while every other status write succeeds.
+type checkpointRefusingTransport struct {
+	patches []StatusPatch
+}
+
+func (t *checkpointRefusingTransport) PostStatus(_ context.Context, patch StatusPatch) error {
+	t.patches = append(t.patches, patch)
+	if patch.Checkpoint != nil {
+		return brokerDenied()
+	}
+	return nil
+}
+
 func TestSoftStopLatchBlocksNewBriefsOnly(t *testing.T) {
 	gateway, mocker, cleanup := gatewayFor(
 		gatewayResponse{body: sse(toolCallChunk(0, "c1", toolDelegate, `{"id":"b1","role":"coder","objective":"o","successCheck":"s"}`), finishChunk("tool_calls"))},
@@ -327,7 +343,7 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := coordinator.finishSoftStop(context.Background(), testInvocation())
+		result := coordinator.finishSoftStop(context.Background(), testInvocation(), "")
 		if result.Err != nil || result.Kind != courierv1alpha1.NativeResultNeedsHuman || result.Outcome != "" {
 			t.Fatalf("result = %+v, want a NeedsHuman park: a resolve-issue soft stop never claims published without its pull request (#844)", result)
 		}
@@ -347,7 +363,7 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		}
 		inv := testInvocation()
 		inv.Mode = courierv1alpha1.ModeFixPR
-		result := coordinator.finishSoftStop(context.Background(), inv)
+		result := coordinator.finishSoftStop(context.Background(), inv, "")
 		if result.Err != nil || result.Outcome != "changes" {
 			t.Fatalf("result = %+v, want changes", result)
 		}
@@ -365,12 +381,137 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := coordinator.finishSoftStop(context.Background(), testInvocation())
+		result := coordinator.finishSoftStop(context.Background(), testInvocation(), "")
 		if result.Err != nil || result.Outcome != "no_change_needed" {
 			t.Fatalf("result = %+v, want no_change_needed", result)
 		}
 		if publisher.count() != 0 {
 			t.Fatal("a tip at the anchor is ordinary pre-existing state, never published")
+		}
+	})
+	t.Run("local-integration-is-not-published-without-a-summary", func(t *testing.T) {
+		// A brief that integrated into the control pod's local tree is work
+		// the remote work ref never received, but a fix-pr round publishes
+		// only behind its declared round summary: this stop ended the round
+		// before any valid declaration existed, so the work is not published
+		// — the ending parks NeedsHuman and records that the work remains
+		// only in this pod's local integration tree.
+		publisher := &roundPublisher{}
+		coordinator, err := NewCoordinator(CoordinatorConfig{
+			Transport: &Gateway{BaseURL: "http://unused.invalid"}, Bindings: testBindings(),
+			Publisher:           publisher,
+			WorkRefBeyondAnchor: func(context.Context) (bool, error) { return false, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv := testInvocation()
+		inv.Mode = courierv1alpha1.ModeFixPR
+		result := coordinator.finishSoftStop(context.Background(), inv, "")
+		if result.Err != nil || result.Kind != courierv1alpha1.NativeResultNeedsHuman {
+			t.Fatalf("result = %+v, want the needs-human park for the unpublished local work", result)
+		}
+		if publisher.count() != 0 {
+			t.Fatalf("publishes = %d, want none: a fix-pr round publishes only behind its declared summary", publisher.count())
+		}
+		if bodies := publisher.bodies(); len(bodies) != 0 {
+			t.Fatalf("comments = %d, want none: no summary is fabricated", len(bodies))
+		}
+		if !strings.Contains(result.Reason, "declared no round summary") || !strings.Contains(result.Reason, "local integration tree") {
+			t.Fatalf("reason = %q, want the unpublished work recorded", result.Reason)
+		}
+	})
+	t.Run("local-fix-pr-summary-carries-the-declared-summary", func(t *testing.T) {
+		// A soft stop can arrive on the round's final turn, after the model
+		// declared its changes and summary. The latch owns the ending, but
+		// the summary the round posts before its first push carries the
+		// declared findings, changes, and validation — not the fallback —
+		// and the durable checkpoint records the round's briefs at this
+		// publication, exactly as the declared changes path does.
+		publisher := &roundPublisher{}
+		transport := &recordingStatusTransport{}
+		coordinator, err := NewCoordinator(CoordinatorConfig{
+			Transport: &Gateway{BaseURL: "http://unused.invalid"}, Bindings: testBindings(),
+			Publisher:           publisher,
+			Status:              NewStatusReporter(transport, testControlUID, testWorkerUID, 0),
+			WorkRefBeyondAnchor: func(context.Context) (bool, error) { return false, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The round's brief integrated into the local tree: its durable
+		// record lands with the soft-stop publication below.
+		if _, err := coordinator.briefs.Register(Brief{ID: "b1", Role: "coder", Objective: "Do the work", SuccessCheck: "tests pass"}); err != nil {
+			t.Fatal(err)
+		}
+		coordinator.briefs.RecordResult("b1", BriefResult{Summary: "work done", Commit: preparedHeadOne})
+		inv := testInvocation()
+		inv.Mode = courierv1alpha1.ModeFixPR
+		result := coordinator.finishSoftStop(context.Background(), inv, "addressed the stale import; ran the unit tests")
+		if result.Err != nil || result.Outcome != "changes" {
+			t.Fatalf("result = %+v, want the local work published as a changes ending", result)
+		}
+		bodies := publisher.bodies()
+		if len(bodies) != 1 {
+			t.Fatalf("comments = %d, want the round's one summary", len(bodies))
+		}
+		if !strings.Contains(bodies[0], "addressed the stale import; ran the unit tests") {
+			t.Fatalf("summary = %q, want the declared summary", bodies[0])
+		}
+		if strings.Contains(bodies[0], "The round prepared changes.") {
+			t.Fatalf("summary = %q, want no fallback once the round declared", bodies[0])
+		}
+		if !reflect.DeepEqual(publisher.calls(), []string{"comment", "publish"}) {
+			t.Fatalf("seam order = %q, want the summary before the round's first push", publisher.calls())
+		}
+		var checkpoints []StatusPatch
+		for _, patch := range transport.sent() {
+			if patch.Checkpoint != nil {
+				checkpoints = append(checkpoints, patch)
+			}
+		}
+		if len(checkpoints) != 1 {
+			t.Fatalf("checkpoint writes = %d, want the soft-stop publication's one", len(checkpoints))
+		}
+		if checkpoints[0].LastCommit != "remote-1" {
+			t.Fatalf("checkpoint lastCommit = %q, want the confirmed published head", checkpoints[0].LastCommit)
+		}
+		if len(checkpoints[0].Checkpoint.CompletedBriefs) != 1 || checkpoints[0].Checkpoint.CompletedBriefs[0].ID != "b1" {
+			t.Fatalf("checkpoint = %#v, want the round's completed brief", checkpoints[0].Checkpoint)
+		}
+	})
+	t.Run("checkpoint-failure-is-infrastructure-after-publication", func(t *testing.T) {
+		// The soft-stop publication already pushed the round's work behind
+		// its declared summary, but the durable checkpoint write fails: the
+		// ending is an infrastructure failure for the operator to relaunch —
+		// exactly the declared changes path's classification — and the
+		// failed write is retained as status debt, never silently dropped.
+		publisher := &roundPublisher{}
+		transport := &checkpointRefusingTransport{}
+		coordinator, err := NewCoordinator(CoordinatorConfig{
+			Transport: &Gateway{BaseURL: "http://unused.invalid"}, Bindings: testBindings(),
+			Publisher:           publisher,
+			Status:              NewStatusReporter(transport, testControlUID, testWorkerUID, 0),
+			WorkRefBeyondAnchor: func(context.Context) (bool, error) { return false, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := coordinator.briefs.Register(Brief{ID: "b1", Role: "coder", Objective: "Do the work", SuccessCheck: "tests pass"}); err != nil {
+			t.Fatal(err)
+		}
+		coordinator.briefs.RecordResult("b1", BriefResult{Summary: "work done", Commit: preparedHeadOne})
+		inv := testInvocation()
+		inv.Mode = courierv1alpha1.ModeFixPR
+		result := coordinator.finishSoftStop(context.Background(), inv, "addressed the stale import; ran the unit tests")
+		if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed || result.Err == nil {
+			t.Fatalf("result = %+v, want an infrastructure failure for the failed checkpoint", result)
+		}
+		if !strings.Contains(result.Err.Error(), "checkpoint") {
+			t.Fatalf("err = %q, want the checkpoint failure named", result.Err)
+		}
+		if publisher.count() != 1 {
+			t.Fatalf("publishes = %d, want the publication already happened before the checkpoint write", publisher.count())
 		}
 	})
 	t.Run("blocked-promotes-to-blocked-external", func(t *testing.T) {
@@ -383,7 +524,7 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := coordinator.finishSoftStop(context.Background(), testInvocation())
+		result := coordinator.finishSoftStop(context.Background(), testInvocation(), "")
 		if result.Err != nil || result.Outcome != "blocked_external" {
 			t.Fatalf("result = %+v, want blocked_external", result)
 		}
@@ -397,7 +538,7 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result := coordinator.finishSoftStop(context.Background(), testInvocation())
+		result := coordinator.finishSoftStop(context.Background(), testInvocation(), "")
 		if result.Err == nil {
 			t.Fatalf("result = %+v, want an infrastructure error", result)
 		}
@@ -413,11 +554,92 @@ func TestSoftStopFinishDerivesOutcomeFromWorld(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		result := coordinator.finishSoftStop(ctx, testInvocation())
+		result := coordinator.finishSoftStop(ctx, testInvocation(), "")
 		if result.Err == nil || result.Outcome != "" {
 			t.Fatalf("result = %+v, want the SIGTERM path to end as an error, never a soft-stop outcome", result)
 		}
 	})
+}
+
+// A soft stop ends the run through the world-derived finish, but the model's
+// final turn can still carry the round's declared summary. The run loop must
+// hand that summary to the soft-stop finish, so the publication posts the
+// round's findings, changes, and validation — not the generic fallback —
+// before the round's first push.
+func TestSoftStopRunLoopCarriesTheDeclaredSummary(t *testing.T) {
+	gateway, _, cleanup := gatewayFor(
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes","summary":"addressed the stale import; ran the unit tests"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+	watcher := NewControlWatcher(&stubControlSource{requests: []*courierv1alpha1.ControlRequest{controlRequest("req-1")}}, &stubAckWriter{})
+	watcher.Poll(context.Background()) // the request landed before the first turn
+	publisher := &roundPublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway, Bindings: testBindings(),
+		Control: watcher, Publisher: publisher,
+		WorkRefBeyondAnchor: func(context.Context) (bool, error) { return false, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	result := coordinator.Run(context.Background(), inv)
+	if result.Err != nil || result.Outcome != "changes" {
+		t.Fatalf("result = %+v, want the local work published as a changes ending", result)
+	}
+	bodies := publisher.bodies()
+	if len(bodies) != 1 {
+		t.Fatalf("comments = %d, want the round's one summary", len(bodies))
+	}
+	if !strings.Contains(bodies[0], "addressed the stale import; ran the unit tests") {
+		t.Fatalf("summary = %q, want the declared summary, not the generic fallback", bodies[0])
+	}
+	if strings.Contains(bodies[0], "The round prepared changes.") {
+		t.Fatalf("summary = %q, want no fallback once the round declared", bodies[0])
+	}
+	if !reflect.DeepEqual(publisher.calls(), []string{"comment", "publish"}) {
+		t.Fatalf("seam order = %q, want the summary before the round's first push", publisher.calls())
+	}
+}
+
+// A stopped run whose final turn declares an outcome that carries no summary
+// publishes nothing: a fix-pr round publishes only behind its declared round
+// summary, and a summary the round never declared is never fabricated in its
+// place — the ending parks NeedsHuman and records that the round's locally
+// integrated work remains unpublished in this pod's local tree.
+func TestSoftStopRunLoopWithholdsTheWorkWhenTheRoundDeclaredNoSummary(t *testing.T) {
+	gateway, _, cleanup := gatewayFor(
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"no_change_needed","evidence":"the work ref looks unchanged"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+	watcher := NewControlWatcher(&stubControlSource{requests: []*courierv1alpha1.ControlRequest{controlRequest("req-1")}}, &stubAckWriter{})
+	watcher.Poll(context.Background()) // the request landed before the first turn
+	publisher := &roundPublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway, Bindings: testBindings(),
+		Control: watcher, Publisher: publisher,
+		WorkRefBeyondAnchor: func(context.Context) (bool, error) { return false, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	result := coordinator.Run(context.Background(), inv)
+	if result.Err != nil || result.Kind != courierv1alpha1.NativeResultNeedsHuman {
+		t.Fatalf("result = %+v, want the needs-human park for the unpublished local work", result)
+	}
+	if publisher.count() != 0 {
+		t.Fatalf("publishes = %d, want none: a fix-pr round publishes only behind its declared summary", publisher.count())
+	}
+	bodies := publisher.bodies()
+	if len(bodies) != 0 {
+		t.Fatalf("comments = %d, want none: no summary is fabricated", len(bodies))
+	}
+	if !strings.Contains(result.Reason, "declared no round summary") || !strings.Contains(result.Reason, "local integration tree") {
+		t.Fatalf("reason = %q, want the unpublished work recorded", result.Reason)
+	}
 }
 
 // A soft stop acknowledged at a recovered incarnation's first step boundary
