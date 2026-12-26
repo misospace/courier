@@ -112,14 +112,19 @@ func (a *Adapter) ReportCIRepair(ctx context.Context, item source.WorkItem, outc
 // queue-less follow-ups are not parkable at all, so they report
 // source.ErrUnsupportedCIPark, while a corrupt or out-of-range ID stays a
 // plain invalid-descriptor error matching AckHandout: an unreadable or
-// oversized ID is not evidence about what Dispatch can defer.
-func parkQueueDescriptor(id string) (workDescriptor, error) {
+// oversized ID is not evidence about what Dispatch can defer. A descriptor
+// that names a queue lane this connector does not poll, or an agent that is
+// not its own, is refused: the deferral would act on another lane's work.
+func (c *HTTPClient) parkQueueDescriptor(id string) (workDescriptor, error) {
 	d, err := decodeWorkID(id)
 	if err != nil {
 		return workDescriptor{}, fmt.Errorf("dispatch client: decode work item for CI park lifecycle: %w", err)
 	}
 	if d.Type != "followup-pr" || d.PRFixID == "" || d.Generation < 1 {
 		return workDescriptor{}, source.ErrUnsupportedCIPark
+	}
+	if _, err := c.resolveWorkSource(d); err != nil {
+		return workDescriptor{}, err
 	}
 	repo := strings.ToLower(d.Repo)
 	if d.Repo == "" || !dispatchRepoPattern.MatchString(repo) || d.Number <= 0 || d.Number > maxSafeInteger || d.Generation > maxSafeInteger {
@@ -213,7 +218,7 @@ func (c *HTTPClient) ParkCI(ctx context.Context, id string, notice source.CIPark
 	if c.ciParkUnsupported.Load() {
 		return source.ErrUnsupportedCIPark
 	}
-	d, err := parkQueueDescriptor(id)
+	d, err := c.parkQueueDescriptor(id)
 	if err != nil {
 		return err
 	}
@@ -246,7 +251,7 @@ func (c *HTTPClient) ReserveCIRepair(ctx context.Context, id string, reservation
 	if c.ciParkUnsupported.Load() {
 		return source.CIRepairGrant{}, source.ErrUnsupportedCIPark
 	}
-	d, err := parkQueueDescriptor(id)
+	d, err := c.parkQueueDescriptor(id)
 	if err != nil {
 		return source.CIRepairGrant{}, err
 	}
@@ -311,7 +316,7 @@ func (c *HTTPClient) SettleCIRepair(ctx context.Context, id string, outcome sour
 	if c.ciParkUnsupported.Load() {
 		return source.ErrUnsupportedCIPark
 	}
-	d, err := parkQueueDescriptor(id)
+	d, err := c.parkQueueDescriptor(id)
 	if err != nil {
 		return err
 	}
@@ -383,7 +388,7 @@ func (c *HTTPClient) ReleaseCIPark(ctx context.Context, id string, release sourc
 	if c.ciParkUnsupported.Load() {
 		return source.ErrUnsupportedCIPark
 	}
-	d, err := parkQueueDescriptor(id)
+	d, err := c.parkQueueDescriptor(id)
 	if err != nil {
 		return err
 	}

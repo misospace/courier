@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -131,6 +132,7 @@ func main() {
 	var dispatchAgentName string
 	var dispatchQueueLane string
 	var dispatchLane string
+	var dispatchFallbackQueueLanes string
 	var dispatchLaneBindings stringSliceValue
 	var dispatchRebaseLanes stringSliceValue
 	var dispatchRebaseExecutors stringSliceValue
@@ -255,7 +257,8 @@ func main() {
 	flag.StringVar(&dispatchAgentName, "dispatch-agent-name", "", "Dispatch agent name.")
 	flag.StringVar(&dispatchQueueLane, "dispatch-queue-lane", "", "Dispatch queue lane sent to next-task.")
 	flag.StringVar(&dispatchLane, "dispatch-lane", "", "LaneProfile assigned to discovered Dispatch work.")
-	flag.Var(&dispatchLaneBindings, "dispatch-lane-binding", "Repeatable Dispatch binding <queueLane>:<laneProfile>[:<agentName>]; one discovery runner per binding.")
+	flag.StringVar(&dispatchFallbackQueueLanes, "dispatch-fallback-queue-lanes", "", "Comma-separated Dispatch queue lanes polled after --dispatch-queue-lane; empty means none. Cannot be combined with --dispatch-lane-binding.")
+	flag.Var(&dispatchLaneBindings, "dispatch-lane-binding", "Repeatable Dispatch binding <queueLane>:<laneProfile>[:<agentName>[:<fallbackQueueLane>[,<fallbackQueueLane>...]]]; one discovery runner per binding.")
 	flag.Var(&dispatchRebaseLanes, "dispatch-rebase-lane", "Deprecated alias for --dispatch-rebase-executor: repeatable queue-lane name whose Dispatch binding requests the versioned rebase capability contract (#715). The lane must resolve to exactly one configured binding; prefer naming the rebase executor agent identity directly.")
 	flag.Var(&dispatchRebaseExecutors, "dispatch-rebase-executor", "Repeatable Dispatch agent identity of the binding that is the rebase executor; the named binding declares the versioned rebase-only intake contract (#796). A rebase executor accepts REBASE work only on an affirmative, version-matched capability response and declines everything else.")
 	flag.Var(&dispatchRebaseCapables, "dispatch-rebase-capable", "Repeatable Dispatch agent identity of a binding that may execute mechanical rebase work on its own queue lane (#886); the named binding declares the rebase-executor capability without the rebase-only work scope, so it is offered REBASE handouts claimed by agents on its own queue lane and keeps its ordinary work.")
@@ -954,7 +957,7 @@ func main() {
 			setupLog.Error(fmt.Errorf("dispatch requires base URL and agent name"), "unable to configure Dispatch source")
 			os.Exit(1)
 		}
-		bindings, err := resolveDispatchBindings(dispatchAgentName, dispatchQueueLane, dispatchLane, dispatchLaneBindings)
+		bindings, err := resolveDispatchBindingsWithFallbacks(dispatchAgentName, dispatchQueueLane, dispatchLane, dispatchFallbackQueueLanes, dispatchLaneBindings)
 		if err != nil {
 			setupLog.Error(err, "unable to configure Dispatch source")
 			os.Exit(1)
@@ -974,6 +977,13 @@ func main() {
 		}
 		rebaseCapables, err := resolveRebaseCapables(bindings, dispatchRebaseCapables)
 		if err != nil {
+			setupLog.Error(err, "unable to configure Dispatch source")
+			os.Exit(1)
+		}
+		// A dedicated rebase executor polls its own queue lane and nothing
+		// else: a fallback queue lane would hand it ordinary work from
+		// another lane, so the isolation is settled before any client polls.
+		if err := validateRebaseFallbackIsolation(bindings, rebaseExecutors); err != nil {
 			setupLog.Error(err, "unable to configure Dispatch source")
 			os.Exit(1)
 		}
@@ -1014,24 +1024,31 @@ func main() {
 		}
 		// The resolved binding map is the only ownership authority for PR
 		// repair (#761): a followup-pr handout is accepted only when its
-		// original claimant is bound here to the receiving binding's queue
-		// lane. Claimant identities outside it are not Courier-owned work,
-		// even when their Dispatch lane matches.
-		ownershipBindings := dispatchOwnershipBindings(bindings)
+		// original claimant is bound here to the queue lanes the receiving
+		// binding polls. Claimant identities outside it are not Courier-owned
+		// work, even when their Dispatch lane matches.
+		ownershipQueues := dispatchOwnershipQueues(bindings)
 		// The bare adapter remains registered for lifecycle compatibility with
 		// retained runs created before source-agent routing was introduced,
 		// and it serves every run in a single-binding deployment. It is the
 		// same Dispatch agent as the binding that owns that identity, so it
-		// carries that binding's queue lane and the same ownership authority:
+		// carries that binding's queue lanes and the same ownership authority:
 		// a bare agent that is not itself a configured binding has no lane and
 		// authorizes no PR repair at all.
-		legacyClient, err := dispatch.NewClientWithLane(dispatchBaseURL, strings.TrimSpace(dispatchAgentName), dispatchBindingLane(ownershipBindings, strings.TrimSpace(dispatchAgentName)), token, dispatchHTTPTimeout)
+		legacyQueues := dispatchBindingQueues(ownershipQueues, strings.TrimSpace(dispatchAgentName))
+		legacyLane := ""
+		var legacyFallbacks []string
+		if len(legacyQueues) > 0 {
+			legacyLane = legacyQueues[0]
+			legacyFallbacks = legacyQueues[1:]
+		}
+		legacyClient, err := dispatch.NewClientWithLanes(dispatchBaseURL, strings.TrimSpace(dispatchAgentName), legacyLane, legacyFallbacks, token, dispatchHTTPTimeout)
 		if err != nil {
 			setupLog.Error(err, "unable to configure legacy Dispatch client")
 			os.Exit(1)
 		}
 		legacyClient.WithPullRequestStateChecker(checker)
-		legacyClient.WithOwnershipBindings(ownershipBindings)
+		legacyClient.WithOwnershipQueues(ownershipQueues)
 		// The bare connector polls the same Dispatch agent as the binding
 		// that owns that identity, so a rebase executor must carry the
 		// rebase-only scope on both clients: an agent that polls once with
@@ -1051,13 +1068,13 @@ func main() {
 		}
 		sources.Register("dispatch", dispatch.New(legacyClient, dispatch.WithConnectorDiagnostics(diagnostics)))
 		for _, binding := range bindings {
-			bindingClient, err := dispatch.NewClientWithLane(dispatchBaseURL, binding.agentName, binding.queueLane, token, dispatchHTTPTimeout)
+			bindingClient, err := dispatch.NewClientWithLanes(dispatchBaseURL, binding.agentName, binding.queueLane, binding.fallbackQueueLanes, token, dispatchHTTPTimeout)
 			if err != nil {
 				setupLog.Error(err, "unable to configure Dispatch client", "queueLane", binding.queueLane, "laneProfile", binding.laneProfile, "agentName", binding.agentName)
 				os.Exit(1)
 			}
 			bindingClient.WithPullRequestStateChecker(checker)
-			bindingClient.WithOwnershipBindings(ownershipBindings)
+			bindingClient.WithOwnershipQueues(ownershipQueues)
 			if dispatchPRFixExclusions {
 				bindingClient.WithPRFixExclusions(true)
 			}
@@ -1101,7 +1118,7 @@ func main() {
 				setupLog.Error(err, "unable to add Dispatch discovery runner", "queueLane", binding.queueLane)
 				os.Exit(1)
 			}
-			setupLog.Info("registered Dispatch binding", "queueLane", binding.queueLane, "laneProfile", binding.laneProfile, "agentName", binding.agentName)
+			setupLog.Info("registered Dispatch binding", "queueLane", binding.queueLane, "laneProfile", binding.laneProfile, "agentName", binding.agentName, "fallbackQueueLanes", strings.Join(binding.fallbackQueueLanes, ","))
 		}
 	}
 
@@ -1666,11 +1683,14 @@ func contributeServerConfig(adapter adhoc.Adapter, token, bind, defaultNamespace
 // not share an agent identity in Dispatch and the lease-exclusion check
 // (`findLeasedIssueIds(agentName).where.agentName != agentName`) actually
 // excludes a worker's own in-flight work from its sibling pollers.
+// fallbackQueueLanes are the queue lanes the binding polls after its own
+// queue lane, in the configured order, under the same LaneProfile.
 type dispatchBinding struct {
-	queueLane   string
-	laneProfile string
-	agentName   string
-	sourceAgent string
+	queueLane          string
+	laneProfile        string
+	agentName          string
+	sourceAgent        string
+	fallbackQueueLanes []string
 }
 
 // dispatchOwnershipBindings maps each configured binding's Dispatch agent
@@ -1684,6 +1704,22 @@ func dispatchOwnershipBindings(bindings []dispatchBinding) map[string]string {
 	return ownershipBindings
 }
 
+// dispatchOwnershipQueues maps each configured binding's Dispatch agent name
+// to the queue lanes that agent owns: its own queue lane first, then its
+// fallback queue lanes in the configured order. Ownership authorizes a
+// handout only from one of those lanes, so a claimant that polls several
+// lanes owns every one of them (#761).
+func dispatchOwnershipQueues(bindings []dispatchBinding) map[string][]string {
+	ownershipQueues := make(map[string][]string, len(bindings))
+	for _, binding := range bindings {
+		queues := make([]string, 0, 1+len(binding.fallbackQueueLanes))
+		queues = append(queues, binding.queueLane)
+		queues = append(queues, binding.fallbackQueueLanes...)
+		ownershipQueues[binding.agentName] = queues
+	}
+	return ownershipQueues
+}
+
 // dispatchBindingLane resolves the configured Dispatch queue lane bound to one
 // Dispatch agent name, or the empty string when that agent is not itself a
 // configured binding (#761). The bare adapter uses it to carry the lane of the
@@ -1693,15 +1729,44 @@ func dispatchBindingLane(ownershipBindings map[string]string, agentName string) 
 	return ownershipBindings[strings.TrimSpace(agentName)]
 }
 
+// dispatchBindingQueues resolves the configured Dispatch queue lanes bound to
+// one Dispatch agent name: its own queue lane first, then its fallback queue
+// lanes. The bare adapter carries the same lanes as the binding that owns its
+// identity, so work a fallback queue handed out stays this connector's work;
+// an agent that owns no binding has no queue lane at all.
+func dispatchBindingQueues(ownershipQueues map[string][]string, agentName string) []string {
+	return ownershipQueues[strings.TrimSpace(agentName)]
+}
+
 // resolveDispatchBindings normalizes the single-binding shorthand and repeated
 // bindings. Multiple bindings retain the historical <base>-<queue> default;
 // an explicit third segment lets deployments choose a stable agent identity.
 // A one-binding repeated form leaves SourceAgent empty, preserving the legacy
 // bare source identity just like the shorthand.
 func resolveDispatchBindings(baseAgentName, queueLane, laneProfile string, repeated []string) ([]dispatchBinding, error) {
+	return resolveDispatchBindingsWithFallbacks(baseAgentName, queueLane, laneProfile, "", repeated)
+}
+
+// resolveDispatchBindingsWithFallbacks normalizes the single-binding shorthand
+// and repeated bindings together with the fallback queue lanes a binding polls
+// after its own queue lane. The shorthand fallback list is the comma-separated
+// value of --dispatch-fallback-queue-lanes; a repeated binding carries its
+// fallbacks in a fourth colon-separated segment. The two forms are mutually
+// exclusive: one binding configuration has one reading.
+func resolveDispatchBindingsWithFallbacks(baseAgentName, queueLane, laneProfile, fallbackQueueLanes string, repeated []string) ([]dispatchBinding, error) {
 	shorthandSet := queueLane != "" || laneProfile != ""
 	if len(repeated) > 0 && shorthandSet {
 		return nil, fmt.Errorf("dispatch: --dispatch-queue-lane/--dispatch-lane cannot be combined with --dispatch-lane-binding")
+	}
+	fallbacks, err := parseDispatchFallbackQueueLanes(fallbackQueueLanes)
+	if err != nil {
+		return nil, fmt.Errorf("dispatch: invalid --dispatch-fallback-queue-lanes %q: %w", fallbackQueueLanes, err)
+	}
+	if len(fallbacks) > 0 && len(repeated) > 0 {
+		return nil, fmt.Errorf("dispatch: --dispatch-fallback-queue-lanes cannot be combined with --dispatch-lane-binding")
+	}
+	if len(fallbacks) > 0 && !shorthandSet {
+		return nil, fmt.Errorf("dispatch: --dispatch-fallback-queue-lanes requires both --dispatch-queue-lane and --dispatch-lane")
 	}
 	bindings := make([]dispatchBinding, 0, 1+len(repeated))
 	derive := len(repeated) > 1
@@ -1709,7 +1774,13 @@ func resolveDispatchBindings(baseAgentName, queueLane, laneProfile string, repea
 		if strings.TrimSpace(queueLane) == "" || strings.TrimSpace(laneProfile) == "" {
 			return nil, fmt.Errorf("dispatch: both --dispatch-queue-lane and --dispatch-lane are required for a single binding")
 		}
-		bindings = append(bindings, dispatchBinding{queueLane: strings.TrimSpace(queueLane), laneProfile: strings.TrimSpace(laneProfile), agentName: strings.TrimSpace(baseAgentName)})
+		binding := dispatchBinding{queueLane: strings.TrimSpace(queueLane), laneProfile: strings.TrimSpace(laneProfile), agentName: strings.TrimSpace(baseAgentName)}
+		normalized, err := dispatch.ValidateFallbackQueueLanes(binding.queueLane, fallbacks)
+		if err != nil {
+			return nil, fmt.Errorf("dispatch: invalid fallback queue lanes for queue lane %q: %w", binding.queueLane, err)
+		}
+		binding.fallbackQueueLanes = normalized
+		bindings = append(bindings, binding)
 	}
 	seenAgents := make(map[string]struct{}, len(repeated)+len(bindings))
 	for _, binding := range bindings {
@@ -1717,11 +1788,18 @@ func resolveDispatchBindings(baseAgentName, queueLane, laneProfile string, repea
 	}
 	for _, value := range repeated {
 		parts := strings.Split(value, ":")
-		if (len(parts) != 2 && len(parts) != 3) || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" || (len(parts) == 3 && strings.TrimSpace(parts[2]) == "") {
-			return nil, fmt.Errorf("dispatch: invalid lane binding %q: want <queueLane>:<laneProfile>[:<agentName>]", value)
+		if len(parts) > 4 {
+			return nil, fmt.Errorf("dispatch: invalid lane binding %q: want %s", value, dispatchLaneBindingFallbackSyntax)
+		}
+		if len(parts) < 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" || (len(parts) >= 3 && strings.TrimSpace(parts[2]) == "") {
+			syntax := dispatchLaneBindingSyntax
+			if len(parts) == 4 {
+				syntax = dispatchLaneBindingFallbackSyntax
+			}
+			return nil, fmt.Errorf("dispatch: invalid lane binding %q: want %s", value, syntax)
 		}
 		binding := dispatchBinding{queueLane: strings.TrimSpace(parts[0]), laneProfile: strings.TrimSpace(parts[1])}
-		if len(parts) == 3 {
+		if len(parts) >= 3 {
 			binding.agentName = strings.TrimSpace(parts[2])
 			binding.sourceAgent = binding.agentName
 		} else if derive {
@@ -1729,6 +1807,20 @@ func resolveDispatchBindings(baseAgentName, queueLane, laneProfile string, repea
 			binding.sourceAgent = binding.agentName
 		} else {
 			binding.agentName = strings.TrimSpace(baseAgentName)
+		}
+		if len(parts) == 4 {
+			if strings.TrimSpace(parts[3]) == "" {
+				return nil, fmt.Errorf("dispatch: invalid lane binding %q: the fallback queue lane list must name at least one queue lane", value)
+			}
+			parsed, err := parseDispatchFallbackQueueLanes(parts[3])
+			if err != nil {
+				return nil, fmt.Errorf("dispatch: invalid lane binding %q: %w", value, err)
+			}
+			normalized, err := dispatch.ValidateFallbackQueueLanes(binding.queueLane, parsed)
+			if err != nil {
+				return nil, fmt.Errorf("dispatch: invalid fallback queue lanes for lane binding %q: %w", value, err)
+			}
+			binding.fallbackQueueLanes = normalized
 		}
 		if !validDispatchAgentName(binding.agentName) {
 			return nil, fmt.Errorf("dispatch: invalid agent name %q: use letters, digits, dot, underscore, or hyphen", binding.agentName)
@@ -1746,6 +1838,53 @@ func resolveDispatchBindings(baseAgentName, queueLane, laneProfile string, repea
 		bindings = append(bindings, binding)
 	}
 	return bindings, nil
+}
+
+// The two lane-binding syntaxes: the historical one, and the extended one
+// whose fourth segment names the fallback queue lanes the binding polls after
+// its own queue lane.
+const (
+	dispatchLaneBindingSyntax         = "<queueLane>:<laneProfile>[:<agentName>]"
+	dispatchLaneBindingFallbackSyntax = "<queueLane>:<laneProfile>[:<agentName>[:<fallbackQueueLane>[,<fallbackQueueLane>...]]]"
+)
+
+// parseDispatchFallbackQueueLanes parses a comma-separated list of fallback
+// queue lanes. Every entry is trimmed, and a blank entry is rejected: it
+// would name a queue lane that does not exist.
+func parseDispatchFallbackQueueLanes(value string) ([]string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	parts := strings.Split(value, ",")
+	lanes := make([]string, 0, len(parts))
+	for _, part := range parts {
+		lane := strings.TrimSpace(part)
+		if lane == "" {
+			return nil, errors.New("a fallback queue lane must not be blank")
+		}
+		lanes = append(lanes, lane)
+	}
+	return lanes, nil
+}
+
+// validateRebaseFallbackIsolation rejects a fallback queue lane on a binding
+// that is a dedicated rebase executor. That executor polls its own queue lane
+// and nothing else: the rebase-only intake contract is declared for the lane
+// it polls, so a fallback lane would hand it ordinary work from another lane
+// and break the isolation the rebase lane exists for. A rebase-capable
+// binding keeps its fallbacks: it declares the capability without the
+// rebase-only work scope, so it still serves ordinary work.
+func validateRebaseFallbackIsolation(bindings []dispatchBinding, rebaseExecutors map[string]bool) error {
+	for _, binding := range bindings {
+		if len(binding.fallbackQueueLanes) == 0 {
+			continue
+		}
+		if rebaseExecutors[binding.agentName] {
+			return fmt.Errorf("dispatch: binding %q is a dedicated rebase executor and cannot poll fallback queue lanes (%s); rebase polling stays on its own queue lane", binding.agentName, strings.Join(binding.fallbackQueueLanes, ", "))
+		}
+	}
+	return nil
 }
 
 func validDispatchAgentName(name string) bool {

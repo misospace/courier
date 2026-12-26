@@ -228,6 +228,48 @@ type workDescriptor struct {
 	// lane-transfer outcome only to a peer that declared it.
 	EscalationOutcome bool `json:"escalationOutcome,omitempty"`
 	Publication       bool `json:"publication,omitempty"`
+	// QueueLane and AgentName record where the offer came from: the queue
+	// lane that served it and the connector that owns it. They are carried
+	// only by a connector that polls fallback queue lanes, so a
+	// single-queue connector's work IDs stay byte-identical. A legacy ID
+	// carries neither and belongs to the primary queue lane and the
+	// connector's own agent.
+	QueueLane string `json:"queueLane,omitempty"`
+	AgentName string `json:"agentName,omitempty"`
+}
+
+// workSource identifies where one offered work item came from: the queue lane
+// that served the offer and the Dispatch agent that owns it.
+type workSource struct {
+	queueLane string
+	agentName string
+}
+
+// resolveWorkSource resolves the source queue lane and agent a work
+// descriptor names. A descriptor that carries neither is a legacy ID: it
+// belongs to this connector's primary queue lane and to this connector's own
+// agent. A descriptor that names a queue lane this connector does not poll, or
+// an agent that is not this connector's own, is refused: the work was offered
+// elsewhere, and this connector must never claim, acknowledge, report, or
+// settle it.
+func (c *HTTPClient) resolveWorkSource(d workDescriptor) (workSource, error) {
+	source := workSource{
+		queueLane: strings.TrimSpace(d.QueueLane),
+		agentName: strings.TrimSpace(d.AgentName),
+	}
+	if source.queueLane == "" {
+		source.queueLane = c.queueLane
+	}
+	if source.agentName == "" {
+		source.agentName = c.agentName
+	}
+	if !c.pollsQueue(source.queueLane) {
+		return workSource{}, fmt.Errorf("dispatch client: work item names queue lane %q, which this connector does not poll", source.queueLane)
+	}
+	if source.agentName != c.agentName {
+		return workSource{}, fmt.Errorf("dispatch client: work item names agent %q, which is not this connector's agent", source.agentName)
+	}
+	return source, nil
 }
 
 // APIError reports a non-2xx Dispatch response.
@@ -373,14 +415,19 @@ type HTTPClient struct {
 	// dedicated rebase-only executor; the manager rejects a binding that
 	// carries both designations.
 	rebaseCapableEnabled bool
-	// ownershipBindings is the configured-ownership authority for PR repair:
-	// claimant Dispatch agent name → configured Dispatch queue lane. A
-	// followup-pr handout is accepted only when its original claimant is
-	// bound here to the receiving connector's own queue lane. A nil map
-	// keeps the gate active — every claimant is then unknown — so the gate
-	// is unconditional and an older Dispatch peer that supplies no evidence
-	// has every fix-pr handout declined gracefully.
-	ownershipBindings map[string]string
+	// fallbackQueueLanes are the additional queue lanes this connector polls
+	// after its primary lane, in configured order. The list is empty for a
+	// single-queue connector, which keeps its discovery bytes, work IDs, and
+	// receipts unchanged.
+	fallbackQueueLanes []string
+	// ownershipQueues is the configured-ownership authority for PR repair:
+	// claimant Dispatch agent name → the configured Dispatch queue lanes that
+	// agent owns. A followup-pr handout is accepted only when its original
+	// claimant is bound here to the queue lane the offer actually came from.
+	// A nil map keeps the gate active — every claimant is then unknown — so
+	// the gate is unconditional and an older Dispatch peer that supplies no
+	// evidence has every fix-pr handout declined gracefully.
+	ownershipQueues map[string][]string
 	// handoutDeclines records, per declined generation, that the decline was
 	// already settled with the deployment: the recoverable release landed, or
 	// the deployment refused it and the refusal stands as the evidence. The
@@ -402,6 +449,94 @@ func NewClient(baseURL, agentName, token string, timeout time.Duration, clients 
 // NewClientWithLane creates a Dispatch HTTP client with a queue lane override.
 func NewClientWithLane(baseURL, agentName, queueLane, token string, timeout time.Duration, clients ...HTTPDoer) (*HTTPClient, error) {
 	return newClient(baseURL, agentName, queueLane, token, timeout, clients...)
+}
+
+// NewClientWithLanes creates a Dispatch HTTP client that polls its primary
+// queue lane first and then the configured fallback lanes, in the configured
+// order. An invalid fallback configuration is rejected here rather than at
+// the first poll, so a misconfigured connector never starts.
+func NewClientWithLanes(baseURL, agentName, queueLane string, fallbackQueueLanes []string, token string, timeout time.Duration, clients ...HTTPDoer) (*HTTPClient, error) {
+	client, err := newClient(baseURL, agentName, queueLane, token, timeout, clients...)
+	if err != nil {
+		return nil, err
+	}
+	lanes, err := ValidateFallbackQueueLanes(queueLane, fallbackQueueLanes)
+	if err != nil {
+		return nil, err
+	}
+	client.fallbackQueueLanes = lanes
+	return client, nil
+}
+
+// ValidateFallbackQueueLanes normalizes the fallback queue lanes one connector
+// polls: every entry is trimmed, and a blank entry, a repeated entry, or an
+// entry that repeats the primary queue lane is rejected. An empty fallback
+// list is valid and yields no fallback lanes at all, which is what keeps a
+// single-queue connector's discovery, work IDs, and receipts unchanged.
+func ValidateFallbackQueueLanes(primary string, fallbacks []string) ([]string, error) {
+	if len(fallbacks) == 0 {
+		return nil, nil
+	}
+	primary = strings.TrimSpace(primary)
+	lanes := make([]string, 0, len(fallbacks))
+	seen := make(map[string]struct{}, len(fallbacks))
+	for _, lane := range fallbacks {
+		lane = strings.TrimSpace(lane)
+		if lane == "" {
+			return nil, errors.New("dispatch client: fallback queue lane must not be blank")
+		}
+		if lane == primary {
+			return nil, fmt.Errorf("dispatch client: fallback queue lane %q repeats the primary queue lane", lane)
+		}
+		if _, exists := seen[lane]; exists {
+			return nil, fmt.Errorf("dispatch client: fallback queue lane %q is configured more than once", lane)
+		}
+		seen[lane] = struct{}{}
+		lanes = append(lanes, lane)
+	}
+	return lanes, nil
+}
+
+// WithFallbackQueueLanes configures the fallback queue lanes this connector
+// polls after its primary lane. An invalid configuration is a startup fault
+// the operator must fix, so it panics like the other configuration setters
+// rather than failing a poll later.
+func (c *HTTPClient) WithFallbackQueueLanes(lanes ...string) *HTTPClient {
+	normalized, err := ValidateFallbackQueueLanes(c.queueLane, lanes)
+	if err != nil {
+		panic(err)
+	}
+	c.fallbackQueueLanes = normalized
+	return c
+}
+
+// configuredQueueLanes is the ordered list of queue lanes this connector
+// polls: the primary lane first, then the configured fallback lanes.
+func (c *HTTPClient) configuredQueueLanes() []string {
+	lanes := make([]string, 0, 1+len(c.fallbackQueueLanes))
+	lanes = append(lanes, c.queueLane)
+	lanes = append(lanes, c.fallbackQueueLanes...)
+	return lanes
+}
+
+// pollsQueue reports whether this connector polls the given queue lane. The
+// comparison is exact string equality: no alias normalization, prefix match,
+// or case folding applies, and LaneProfile names are never Dispatch queue-lane
+// identities.
+func (c *HTTPClient) pollsQueue(queue string) bool {
+	for _, lane := range c.configuredQueueLanes() {
+		if lane == queue {
+			return true
+		}
+	}
+	return false
+}
+
+// hasFallbackQueues reports whether this connector polls more than one queue
+// lane. A single-queue connector keeps its discovery bytes, work IDs, and
+// receipts byte-identical to the pre-fallback behavior.
+func (c *HTTPClient) hasFallbackQueues() bool {
+	return len(c.fallbackQueueLanes) > 0
 }
 
 // WithPullRequestStateChecker configures stale follow-up detection.
@@ -494,11 +629,27 @@ func (c *HTTPClient) WithRebaseCapable(enabled bool) *HTTPClient {
 // with no bindings configured, every claimant is unknown and every fix-pr
 // handout is declined through the receipt-fenced ownership path.
 func (c *HTTPClient) WithOwnershipBindings(bindings map[string]string) *HTTPClient {
-	installed := make(map[string]string, len(bindings))
+	installed := make(map[string][]string, len(bindings))
 	for claimant, lane := range bindings {
-		installed[claimant] = lane
+		installed[claimant] = []string{lane}
 	}
-	c.ownershipBindings = installed
+	c.ownershipQueues = installed
+	return c
+}
+
+// WithOwnershipQueues installs the configured-ownership authority for PR
+// repair with the queue lanes each claimant owns: a map of claimant Dispatch
+// agent name → configured Dispatch queue lanes. A claimant that owns more than
+// one lane authorizes a handout from any of them, which is what lets a
+// connector that polls fallback queues accept work the claimant's own lane
+// served. The map and every slice are copied on set, so later mutation of the
+// caller's data cannot change a live client's verdicts.
+func (c *HTTPClient) WithOwnershipQueues(bindings map[string][]string) *HTTPClient {
+	installed := make(map[string][]string, len(bindings))
+	for claimant, lanes := range bindings {
+		installed[claimant] = append([]string(nil), lanes...)
+	}
+	c.ownershipQueues = installed
 	return c
 }
 
@@ -635,6 +786,33 @@ type nextTaskResponse struct {
 	Intake json.RawMessage `json:"intake"`
 }
 
+// discoveryOutcome classifies what one queue lane's poll produced.
+type discoveryOutcome string
+
+const (
+	// discoveryAssigned means the queue lane offered work and the offer was
+	// accepted: the discovery cycle stops here.
+	discoveryAssigned discoveryOutcome = "assigned"
+	// discoveryIdle means the queue lane answered with an explicit successful
+	// idle response. It is the only answer that permits the next queue lane.
+	discoveryIdle discoveryOutcome = "idle"
+	// discoveryDeclined means the queue lane offered work this connector
+	// refuses. The cycle stops without an error: the item stays discoverable
+	// for the lane that owns it.
+	discoveryDeclined discoveryOutcome = "declined"
+)
+
+// discoveryResult is one queue lane's poll outcome.
+type discoveryResult struct {
+	items   []source.WorkItem
+	outcome discoveryOutcome
+}
+
+// discover polls the connector's queue lanes in order: the primary lane
+// first, then the configured fallback lanes. Only an explicit successful idle
+// response advances to the next lane; the first assignment stops the cycle,
+// and a failure or a refusal stops it as well, so a fallback lane is never
+// used to work around an admission or ownership refusal.
 func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []source.WorkItem, err error) {
 	// Availability is connector-declared (§3.5), observed per discovery
 	// attempt: a successful read of any shape is available, a transport
@@ -650,6 +828,33 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 		}
 		c.diagnostics.Availability(c.connectorName, connector.AvailabilityAvailable)
 	}()
+	for _, queue := range c.configuredQueueLanes() {
+		result, pollErr := c.discoverQueue(ctx, query, queue)
+		if pollErr != nil {
+			log.FromContext(ctx).V(1).Info("dispatch client: queue lane poll failed", "agent", c.agentName, "queueLane", queue, "outcome", "error")
+			return nil, pollErr
+		}
+		log.FromContext(ctx).V(1).Info("dispatch client: polled queue lane", "agent", c.agentName, "queueLane", queue, "outcome", string(result.outcome))
+		switch result.outcome {
+		case discoveryAssigned:
+			log.FromContext(ctx).Info("dispatch client: work selected from queue lane", "agent", c.agentName, "queueLane", queue)
+			return result.items, nil
+		case discoveryIdle:
+			continue
+		case discoveryDeclined:
+			return nil, nil
+		}
+	}
+	return nil, nil
+}
+
+// discoverQueue polls one queue lane exactly once and classifies the answer.
+// Every check the poll has always made — the capability declarations, the
+// capacity query, the exclusions acknowledgment, the rebase intake, the
+// pull-request state, and the configured-ownership gate — runs per queue lane,
+// and the lane that served the offer is the lane the ownership gate judges
+// against.
+func (c *HTTPClient) discoverQueue(ctx context.Context, query url.Values, queue string) (discoveryResult, error) {
 	var response nextTaskResponse
 	endpoint := "/api/agents/" + url.PathEscape(c.agentName) + "/next-task"
 	queryParts := make([]string, 0, 3)
@@ -693,29 +898,36 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 	if len(queryParts) > 0 {
 		endpoint += "?" + strings.Join(queryParts, "&")
 	}
-	if err := c.do(ctx, http.MethodGet, endpoint, nil, &response); err != nil {
-		return nil, err
+	if err := c.doWithLane(ctx, http.MethodGet, endpoint, nil, &response, queue); err != nil {
+		return discoveryResult{}, err
 	}
 	if query != nil && query.Has("exclude_pr_fix_version") {
 		var ack map[string]json.RawMessage
 		if len(response.PRFixExclusions) == 0 {
 			c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckMissing)
-			return nil, fmt.Errorf("dispatch client: missing or invalid PR-fix exclusions acknowledgment")
+			return discoveryResult{}, fmt.Errorf("dispatch client: missing or invalid PR-fix exclusions acknowledgment")
 		}
 		if json.Unmarshal(response.PRFixExclusions, &ack) != nil || ack == nil {
 			c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckInvalid)
-			return nil, fmt.Errorf("dispatch client: missing or invalid PR-fix exclusions acknowledgment")
+			return discoveryResult{}, fmt.Errorf("dispatch client: missing or invalid PR-fix exclusions acknowledgment")
 		}
 		version, ok := ack["version"]
 		var versionValue int
 		if !ok || json.Unmarshal(version, &versionValue) != nil || versionValue != 1 {
 			c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckVersionUnsupported)
-			return nil, fmt.Errorf("dispatch client: unsupported PR-fix exclusions acknowledgment")
+			return discoveryResult{}, fmt.Errorf("dispatch client: unsupported PR-fix exclusions acknowledgment")
 		}
 		c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckOK)
 	}
 	task := response.Task
-	if !task.ShouldRun || task.Type == "idle" {
+	if task.Type == "idle" {
+		if task.ShouldRun {
+			// An idle answer that claims work is ambiguous: the queue did not
+			// say whether it has work, so it may not be read as an idle
+			// answer that permits the next queue lane.
+			c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonAmbiguousTaskResponse)
+			return discoveryResult{}, fmt.Errorf("dispatch client: ambiguous task response: idle task marked runnable")
+		}
 		if c.rebaseCapabilityEnabled {
 			// Idle answers nothing about the intake contract, so idleness is
 			// never read as negotiation success. When the server did not
@@ -731,11 +943,18 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 				c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonRebaseCapabilityMissing)
 			}
 		}
-		return nil, nil
+		return discoveryResult{outcome: discoveryIdle}, nil
+	}
+	if !task.ShouldRun {
+		// A non-idle answer that claims no work is ambiguous too: the queue
+		// named a work type and withheld the offer, so it may not be read as
+		// an idle answer that permits the next queue lane.
+		c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonAmbiguousTaskResponse)
+		return discoveryResult{}, fmt.Errorf("dispatch client: ambiguous task response: task type %q is not runnable", task.Type)
 	}
 	if task.Type != "implement" && task.Type != "followup-pr" {
 		c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonUnsupportedTaskType)
-		return nil, fmt.Errorf("dispatch client: unsupported task type %q", task.Type)
+		return discoveryResult{}, fmt.Errorf("dispatch client: unsupported task type %q", task.Type)
 	}
 	if c.rebaseCapabilityEnabled {
 		negotiated, reason := validateRebaseIntake(response.Intake)
@@ -753,35 +972,36 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 			// without a valid receipt (issue implementation work carries no
 			// prFixItem) has nothing to release.
 			if task.PRFixItem != nil && strings.TrimSpace(task.PRFixItem.ID) != "" && task.PRFixItem.Generation >= 1 {
-				return nil, c.declineRebase(ctx, task, fmt.Sprintf("intake negotiation failed (%s)", reason))
+				return discoveryResult{}, c.declineRebase(ctx, task, fmt.Sprintf("intake negotiation failed (%s)", reason))
 			}
-			return nil, fmt.Errorf("dispatch client: rebase intake negotiation failed (%s); offered %s work is declined, never accepted", reason, task.Type)
+			return discoveryResult{}, fmt.Errorf("dispatch client: rebase intake negotiation failed (%s); offered %s work is declined, never accepted", reason, task.Type)
 		}
 	}
 	task.escalationOutcomeGranted = escalationOutcomeIntakeGranted(response.Intake)
 	task.publicationGranted = reportCapabilityGranted(response.Intake, "pr-fix-publication", 1)
-	itemID, err := taskWorkItem(task)
+	origin := c.offerSource(queue)
+	itemID, err := taskWorkItemFrom(task, origin)
 	if err != nil {
-		return nil, err
+		return discoveryResult{}, err
 	}
 	repo, ref, err := taskRef(task)
 	if err != nil {
-		return nil, err
+		return discoveryResult{}, err
 	}
 	mode := "resolve-issue"
 	if task.Type == "followup-pr" {
 		// Configured-ownership gate (#761): a followup-pr handout is accepted
 		// only when the Dispatch evidence on the item names an original
 		// claimant that Courier's configured dispatch bindings know, and — for
-		// fix-pr work — bind to this connector's own queue lane. The gate runs
-		// before the merged/closed stale check so foreign work is never marked
-		// stale, and before the rebase classification so a foreign or
-		// evidence-less rebase offer is declined by ownership even when the
-		// capability is negotiated. A REBASE-marked offer on a connector that
-		// negotiated the rebase-executor contract is the one exception
-		// (#787): REBASE exclusivity is the DISPATCH_REBASE_AGENTS pool, not
-		// the lane column (misospace/dispatch#1327), so the verdict there is
-		// known-claimant membership without the lane comparison. The
+		// fix-pr work — bind to the queue lane the offer actually came from.
+		// The gate runs before the merged/closed stale check so foreign work
+		// is never marked stale, and before the rebase classification so a
+		// foreign or evidence-less rebase offer is declined by ownership even
+		// when the capability is negotiated. A REBASE-marked offer on a
+		// connector that negotiated the rebase-executor contract is the one
+		// exception (#787): REBASE exclusivity is the DISPATCH_REBASE_AGENTS
+		// pool, not the lane column (misospace/dispatch#1327), so the verdict
+		// there is known-claimant membership without the lane comparison. The
 		// configured queue-lane values are compared with exact string
 		// equality; no alias normalization, prefix match, or case folding is
 		// applied, and LaneProfile names are never Dispatch lane identities.
@@ -790,7 +1010,7 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 		if task.PRFixItem != nil {
 			fixType = task.PRFixItem.FixType
 		}
-		if reason, why := c.ownershipVerdict(claimant, fixType); reason != "" {
+		if reason, why := c.ownershipVerdict(claimant, fixType, queue); reason != "" {
 			// The decline path releases the reservation (or latches for this
 			// generation when the release is refused) and emits the
 			// ownership diagnostic; the refusal itself is settled either
@@ -799,23 +1019,24 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 			// and the item stays discoverable for its owning lane (#761).
 			// The decline outcome is logged, not returned, so a refused
 			// release stays visible without turning the refusal into a
-			// failed poll.
+			// failed poll. The log names only bounded metadata, never the
+			// receipt or hand-out token.
 			if decline := c.declineOwnership(ctx, task, reason, why); decline != nil {
-				log.FromContext(ctx).Info("dispatch client: followup-pr handout declined by configured ownership", "reason", reason, "decline", decline.Error())
+				log.FromContext(ctx).Info("dispatch client: followup-pr handout declined by configured ownership", "reason", reason, "why", why, "queueLane", queue, "agent", c.agentName)
 			}
-			return nil, nil
+			return discoveryResult{outcome: discoveryDeclined}, nil
 		}
 		state, err := c.checkPullRequestState(ctx, task.PullRequest)
 		if err != nil {
-			return nil, err
+			return discoveryResult{}, err
 		}
 		if state.Merged || strings.EqualFold(state.State, "closed") {
 			if task.PRFixItem != nil {
 				if err := c.markPRFixStale(ctx, task.PullRequest, state, task.PRFixItem.Generation); err != nil {
-					return nil, err
+					return discoveryResult{}, err
 				}
 			}
-			return nil, nil
+			return discoveryResult{outcome: discoveryDeclined}, nil
 		}
 		mode = "fix-pr"
 		if task.PRFixItem != nil && isRebaseFixType(task.PRFixItem.FixType) {
@@ -826,7 +1047,7 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 			// defined release path and surface why — a silent fallback to
 			// fix-pr is the exact failure this contract exists to prevent.
 			if !c.rebaseCapabilityEnabled && !c.rebaseCapableEnabled {
-				return nil, c.declineRebase(ctx, task, "rebase capability is not negotiated for this connector")
+				return discoveryResult{}, c.declineRebase(ctx, task, "rebase capability is not negotiated for this connector")
 			}
 			if c.rebaseCapableEnabled && !c.rebaseCapabilityEnabled {
 				// An unscoped rebase-capable poll validates the intake
@@ -838,12 +1059,12 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 				// this connector is untouched by it.
 				if negotiated, reason := validateRebaseCapableIntake(response.Intake); !negotiated {
 					c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reason)
-					return nil, c.declineRebase(ctx, task, fmt.Sprintf("intake negotiation failed (%s)", reason))
+					return discoveryResult{}, c.declineRebase(ctx, task, fmt.Sprintf("intake negotiation failed (%s)", reason))
 				}
 			}
 			if strings.TrimSpace(task.PRFixItem.ID) == "" || task.PRFixItem.Generation < 1 {
 				c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonRebaseTaskInvalid)
-				return nil, fmt.Errorf("dispatch client: rebase task carries no valid PR-fix receipt")
+				return discoveryResult{}, fmt.Errorf("dispatch client: rebase task carries no valid PR-fix receipt")
 			}
 			mode = "rebase"
 		} else if c.rebaseCapabilityEnabled {
@@ -852,7 +1073,7 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 			// not ordinary work, and it is never accepted — accepting it
 			// would silently broaden the rebase lane back into the fix loop.
 			c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonRebaseFilterIgnored)
-			return nil, fmt.Errorf("dispatch client: rebase-only connector was offered non-rebase work; the rebase-only scope was ignored and the work is declined unclaimed")
+			return discoveryResult{}, fmt.Errorf("dispatch client: rebase-only connector was offered non-rebase work; the rebase-only scope was ignored and the work is declined unclaimed")
 		}
 	}
 	context := ""
@@ -862,10 +1083,26 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 		receipt.HandoutToken = task.PRFixItem.HandoutToken
 		receipt.FixType = task.PRFixItem.FixType
 		receipt.RebaseModel = mode == "rebase" && rebaseModelAuthorized(response.Intake, task.RebaseModel)
+		receipt.QueueLane = origin.queueLane
+		receipt.AgentName = origin.agentName
 		encoded, _ := json.Marshal(receipt)
 		context = string(encoded)
 	}
-	return []source.WorkItem{{ID: itemID, Context: context, Mode: mode, Repo: repo, Ref: ref, Assignment: newAssignment(task.Reasons)}}, nil
+	return discoveryResult{
+		items:   []source.WorkItem{{ID: itemID, Context: context, Mode: mode, Repo: repo, Ref: ref, Assignment: newAssignment(task.Reasons)}},
+		outcome: discoveryAssigned,
+	}, nil
+}
+
+// offerSource is the source a discovery offer carries in its work ID and its
+// claim receipt. A connector that polls fallback queue lanes records the lane
+// that served the offer and its own agent; a single-queue connector records
+// neither, which keeps its work IDs and receipts byte-identical.
+func (c *HTTPClient) offerSource(queue string) workSource {
+	if !c.hasFallbackQueues() {
+		return workSource{}
+	}
+	return workSource{queueLane: queue, agentName: c.agentName}
 }
 
 type dispatchContext struct {
@@ -880,9 +1117,23 @@ type dispatchContext struct {
 	// this exact hand-out (#924); the launch path combines it with local
 	// config, and local config alone never arms the resolver.
 	RebaseModel bool `json:"rebaseModel,omitempty"`
+	// QueueLane and AgentName carry the source of the offer through the
+	// claim receipt, so a later boundary recognizes work that a fallback
+	// queue served. They are carried only by a connector that polls fallback
+	// queue lanes; a receipt without them belongs to the primary queue lane.
+	QueueLane string `json:"queueLane,omitempty"`
+	AgentName string `json:"agentName,omitempty"`
 }
 
 func encodeDispatchContext(existing, token, fixID string, generation int) string {
+	return encodeDispatchContextWithSource(existing, token, fixID, generation, "", "")
+}
+
+// encodeDispatchContextWithSource re-encodes a claim receipt and records the
+// queue lane and agent the offer came from. An empty source leaves the
+// receipt's own annotations untouched, which is what keeps a single-queue
+// connector's receipts byte-identical.
+func encodeDispatchContextWithSource(existing, token, fixID string, generation int, queueLane, agentName string) string {
 	var value dispatchContext
 	_ = json.Unmarshal([]byte(existing), &value)
 	if token != "" {
@@ -894,8 +1145,24 @@ func encodeDispatchContext(existing, token, fixID string, generation int) string
 		value.RebaseModel = value.RebaseModel && value.PRFixID == fixID && value.Generation == generation
 		value.PRFixID, value.Generation = fixID, generation
 	}
+	if queueLane != "" {
+		value.QueueLane = queueLane
+	}
+	if agentName != "" {
+		value.AgentName = agentName
+	}
 	encoded, _ := json.Marshal(value)
 	return string(encoded)
+}
+
+// encodeReceipt re-encodes a claim receipt for this connector. The source
+// annotations ride the receipt only when the connector polls fallback queue
+// lanes; a single-queue connector's receipts stay byte-identical.
+func (c *HTTPClient) encodeReceipt(existing, token, fixID string, generation int, origin workSource) string {
+	if !c.hasFallbackQueues() {
+		return encodeDispatchContext(existing, token, fixID, generation)
+	}
+	return encodeDispatchContextWithSource(existing, token, fixID, generation, origin.queueLane, origin.agentName)
 }
 
 func (c *HTTPClient) PrepareCapacityRecovery(ctx context.Context, id, opaqueContext string) (source.CapacityRecoveryProof, error) {
@@ -904,6 +1171,9 @@ func (c *HTTPClient) PrepareCapacityRecovery(ctx context.Context, id, opaqueCont
 	// the state lookup adds no trust the claim did not already establish.
 	d, err := c.resolveIssue(ctx, id)
 	if err != nil {
+		return source.CapacityRecoveryProof{}, err
+	}
+	if _, err := c.resolveWorkSource(d); err != nil {
 		return source.CapacityRecoveryProof{}, err
 	}
 	var receipt dispatchContext
@@ -926,6 +1196,10 @@ func (c *HTTPClient) SettleCapacityExhaustion(ctx context.Context, id, opaqueCon
 	if err != nil {
 		return err
 	}
+	origin, err := c.resolveWorkSource(d)
+	if err != nil {
+		return err
+	}
 	var receipt dispatchContext
 	if json.Unmarshal([]byte(opaqueContext), &receipt) != nil || handoff.FenceToken == "" || handoff.WorkIdentity != WorkIdentity(id) {
 		return source.ErrUnsupportedCapacityRecovery
@@ -944,7 +1218,7 @@ func (c *HTTPClient) SettleCapacityExhaustion(ctx context.Context, id, opaqueCon
 			if settlement != "" {
 				note += "; settlement:" + settlement
 			}
-			body := map[string]any{"issueId": d.IssueID, "repoFullName": d.IssueRepo, "issueNumber": d.IssueNumber, "agentName": c.agentName, "claimToken": claimToken, "capacity": handoff.CapacityIdentity, "note": note}
+			body := map[string]any{"issueId": d.IssueID, "repoFullName": d.IssueRepo, "issueNumber": d.IssueNumber, "agentName": origin.agentName, "claimToken": claimToken, "capacity": handoff.CapacityIdentity, "note": note}
 			var response struct {
 				Success bool `json:"success"`
 			}
@@ -997,7 +1271,7 @@ func (c *HTTPClient) SettleCapacityExhaustion(ctx context.Context, id, opaqueCon
 				ItemID  string `json:"itemId"`
 			} `json:"prFixResolution"`
 		}
-		if err := c.do(ctx, http.MethodPost, "/api/agents/"+url.PathEscape(c.agentName)+"/tasks/report", body, &response); err != nil {
+		if err := c.do(ctx, http.MethodPost, "/api/agents/"+url.PathEscape(origin.agentName)+"/tasks/report", body, &response); err != nil {
 			return classifyCapacityHandoff(err)
 		}
 		if !response.Resolution.Matched || response.Resolution.ItemID != d.PRFixID || response.Resolution.Action != "deferred" {
@@ -1076,16 +1350,25 @@ func (c *HTTPClient) ClaimWithReceipt(ctx context.Context, id, existingContext s
 		// whose evidence does not name an authorized claimant must not be
 		// admitted for execution. The refusal releases the reservation with
 		// the exact receipt and keeps the item discoverable for the lane that
-		// owns it.
+		// owns it. A handout offered by a queue lane this connector does not
+		// poll, or by another agent, is refused the same way.
 		if err := c.refuseOwnership(ctx, d); err != nil {
 			return "", err
 		}
-		return encodeDispatchContext(existingContext, "", d.PRFixID, d.Generation), nil
+		origin, err := c.resolveWorkSource(d)
+		if err != nil {
+			return "", err
+		}
+		return c.encodeReceipt(existingContext, "", d.PRFixID, d.Generation, origin), nil
+	}
+	origin, err := c.resolveWorkSource(d)
+	if err != nil {
+		return "", err
 	}
 	if d.IssueID == "" {
 		return existingContext, nil
 	}
-	body := map[string]any{"issueId": d.IssueID, "repoFullName": d.IssueRepo, "issueNumber": d.IssueNumber, "agentName": c.agentName}
+	body := map[string]any{"issueId": d.IssueID, "repoFullName": d.IssueRepo, "issueNumber": d.IssueNumber, "agentName": origin.agentName}
 	var response struct {
 		ClaimToken string `json:"claimToken"`
 	}
@@ -1096,7 +1379,7 @@ func (c *HTTPClient) ClaimWithReceipt(ctx context.Context, id, existingContext s
 		// Older servers can execute ordinary work but cannot fence recovery.
 		return existingContext, nil
 	}
-	return encodeDispatchContext(existingContext, response.ClaimToken, "", 0), nil
+	return c.encodeReceipt(existingContext, response.ClaimToken, "", 0, origin), nil
 }
 
 func (c *HTTPClient) Release(ctx context.Context, id string) error {
@@ -1104,20 +1387,31 @@ func (c *HTTPClient) Release(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if d.Type == "followup-pr" || d.IssueID == "" {
+	origin, err := c.resolveWorkSource(d)
+	if err != nil {
+		return err
+	}
+	if d.Type == "followup-pr" {
+		return nil
+	}
+	if d.IssueID == "" {
 		return nil
 	}
 	body := map[string]any{
 		"issueId":      d.IssueID,
 		"repoFullName": d.IssueRepo,
 		"issueNumber":  d.IssueNumber,
-		"agentName":    c.agentName,
+		"agentName":    origin.agentName,
 	}
 	return c.do(ctx, http.MethodPost, "/api/issues/unclaim", body, nil)
 }
 
 func (c *HTTPClient) SetStatus(ctx context.Context, id, status string) error {
 	d, err := c.resolveIssue(ctx, id)
+	if err != nil {
+		return err
+	}
+	origin, err := c.resolveWorkSource(d)
 	if err != nil {
 		return err
 	}
@@ -1135,7 +1429,7 @@ func (c *HTTPClient) SetStatus(ctx context.Context, id, status string) error {
 		"repoFullName": d.IssueRepo,
 		"issueNumber":  d.IssueNumber,
 		"status":       strings.TrimPrefix(status, "status/"),
-		"agentName":    c.agentName,
+		"agentName":    origin.agentName,
 	}
 	if strings.TrimPrefix(status, "status/") == "blocked" {
 		body["blockedReason"] = "Courier run requires human intervention"
@@ -1264,7 +1558,11 @@ func (c *HTTPClient) AckHandout(ctx context.Context, item source.WorkItem) error
 		return fmt.Errorf("dispatch client: decode work item for hand-out ack: %w", err)
 	}
 	if d.Type != "followup-pr" || d.PRFixID == "" || d.Generation < 1 {
-		// Not a queue-backed PR-fix attempt: nothing to acknowledge.
+		// Not a queue-backed PR-fix attempt: nothing to acknowledge, and
+		// nothing this connector may act on from another lane.
+		if _, err := c.resolveWorkSource(d); err != nil {
+			return err
+		}
 		return nil
 	}
 	// The configured-ownership gate is rechecked before the hand-out is
@@ -1277,12 +1575,16 @@ func (c *HTTPClient) AckHandout(ctx context.Context, item source.WorkItem) error
 	if err := c.refuseOwnershipAck(d); err != nil {
 		return err
 	}
+	origin, err := c.resolveWorkSource(d)
+	if err != nil {
+		return err
+	}
 	repo := strings.ToLower(d.Repo)
 	if d.Repo == "" || !dispatchRepoPattern.MatchString(repo) || d.Number <= 0 || d.Number > maxSafeInteger || d.Generation > maxSafeInteger {
 		return fmt.Errorf("dispatch client: invalid PR-fix hand-out descriptor")
 	}
 	err = c.do(ctx, http.MethodPost, "/api/pr-fix-queue/ack", map[string]any{
-		"repo": repo, "pr": d.Number, "generation": d.Generation, "agentName": c.agentName,
+		"repo": repo, "pr": d.Number, "generation": d.Generation, "agentName": origin.agentName,
 	}, nil)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
@@ -1759,6 +2061,9 @@ func (c *HTTPClient) PreLaunch(ctx context.Context, id string) error {
 		return err
 	}
 	if d.Type != "followup-pr" {
+		if _, err := c.resolveWorkSource(d); err != nil {
+			return err
+		}
 		c.diagnostics.Diagnostic(c.connectorName, connector.SignalRevalidation, reasonRevalidationCurrent)
 		return nil
 	}
@@ -1801,6 +2106,9 @@ func (c *HTTPClient) PreLaunch(ctx context.Context, id string) error {
 func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lifecycle) error {
 	d, err := decodeWorkID(id)
 	if err != nil {
+		return err
+	}
+	if _, err := c.resolveWorkSource(d); err != nil {
 		return err
 	}
 	var final error
@@ -1923,6 +2231,9 @@ func (c *HTTPClient) ReportClose(ctx context.Context, id string, lifecycle sourc
 	if err != nil {
 		return source.CloseResolution{}, err
 	}
+	if _, err := c.resolveWorkSource(d); err != nil {
+		return source.CloseResolution{}, err
+	}
 	resolution, final := c.reportClose(ctx, d, lifecycle)
 	c.emitReportOutcome(final)
 	return resolution, final
@@ -1933,6 +2244,9 @@ func (c *HTTPClient) Resolve(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	if _, err := c.resolveWorkSource(d); err != nil {
+		return err
+	}
 	if d.Type == "followup-pr" {
 		return nil
 	}
@@ -1941,7 +2255,16 @@ func (c *HTTPClient) Resolve(ctx context.Context, id string) error {
 
 // EncodeWorkID creates the opaque source ID carried by a CoderRun.
 func EncodeWorkID(task Task) string {
+	return encodeWorkID(task, workSource{})
+}
+
+// encodeWorkID encodes the opaque source ID of one offered task. The source
+// queue lane and agent ride the ID only when the offering connector polls
+// fallback queue lanes, so a single-queue connector's IDs stay byte-identical.
+func encodeWorkID(task Task, origin workSource) string {
 	d := workDescriptor{Type: task.Type, EscalationOutcome: task.escalationOutcomeGranted}
+	d.QueueLane = origin.queueLane
+	d.AgentName = origin.agentName
 	if task.Type == "followup-pr" && task.PRFixItem != nil {
 		d.Publication = task.publicationGranted
 		d.PRFixID = strings.TrimSpace(task.PRFixItem.ID)
@@ -1976,6 +2299,9 @@ type issueState struct {
 	IssueID string `json:"issueId"`
 }
 
+// resolveIssue resolves the issue identity of one implement work item. The
+// descriptor's source queue lane and agent are validated first, so a work item
+// another lane or another agent offered is never looked up here.
 func (c *HTTPClient) resolveIssue(ctx context.Context, id string) (workDescriptor, error) {
 	d, err := decodeWorkID(id)
 	if err != nil {
@@ -1983,6 +2309,9 @@ func (c *HTTPClient) resolveIssue(ctx context.Context, id string) (workDescripto
 	}
 	if d.Type == "followup-pr" || d.IssueRepo == "" || d.IssueNumber <= 0 {
 		return d, nil
+	}
+	if _, err := c.resolveWorkSource(d); err != nil {
+		return workDescriptor{}, err
 	}
 	path := "/api/issues/state?repo=" + url.QueryEscape(d.IssueRepo) + "&number=" + strconv.Itoa(d.IssueNumber)
 	var state issueState
@@ -1998,7 +2327,9 @@ func (c *HTTPClient) resolveIssue(ctx context.Context, id string) (workDescripto
 
 // WorkIdentity is the dedupe identity of a Dispatch work ID. A queue-backed
 // follow-up is one attempt per PR-fix item generation, whatever URL Dispatch
-// attached to the offer; everything else keeps its opaque ID.
+// attached to the offer; everything else keeps its opaque ID. The queue lane
+// and agent annotations never change the identity: the same work offered from
+// a different queue lane is the same work.
 func WorkIdentity(id string) string {
 	d, err := decodeWorkID(id)
 	if err != nil {
@@ -2007,12 +2338,15 @@ func WorkIdentity(id string) string {
 	if d.Type == "followup-pr" && d.PRFixID != "" {
 		return prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation)
 	}
-	if d.EscalationOutcome {
+	if d.EscalationOutcome || d.QueueLane != "" || d.AgentName != "" {
 		// The intake grant is per-poll and can change on a Dispatch rollout
-		// or rollback; it is not part of what the work item is. Normalize it
-		// out so a reoffer of the same task keeps the same dedupe identity
-		// and run name (#930 review).
+		// or rollback; it is not part of what the work item is. The source
+		// queue lane and agent are not part of it either. Normalize both out
+		// so a reoffer of the same task keeps the same dedupe identity and
+		// run name (#930 review).
 		d.EscalationOutcome = false
+		d.QueueLane = ""
+		d.AgentName = ""
 		payload, _ := json.Marshal(d)
 		return base64.RawURLEncoding.EncodeToString(payload)
 	}
@@ -2046,6 +2380,13 @@ func decodeWorkID(id string) (workDescriptor, error) {
 }
 
 func (c *HTTPClient) do(ctx context.Context, method, requestPath string, body any, response any) error {
+	return c.doWithLane(ctx, method, requestPath, body, response, "")
+}
+
+// doWithLane performs one exchange, addressing a next-task poll to the given
+// queue lane. An empty lane addresses the connector's primary lane, which is
+// what every exchange other than discovery uses.
+func (c *HTTPClient) doWithLane(ctx context.Context, method, requestPath string, body any, response any, lane string) error {
 	relative, err := url.Parse(requestPath)
 	if err != nil || relative.IsAbs() {
 		return fmt.Errorf("dispatch client: invalid request path")
@@ -2068,7 +2409,10 @@ func (c *HTTPClient) do(ctx context.Context, method, requestPath string, body an
 	requestURL.RawQuery = relative.RawQuery
 	if relative.Path == "/api/agents/"+url.PathEscape(c.agentName)+"/next-task" {
 		query := requestURL.Query()
-		query.Set("lane", c.queueLane)
+		if lane == "" {
+			lane = c.queueLane
+		}
+		query.Set("lane", lane)
 		requestURL.RawQuery = query.Encode()
 	}
 	var reader io.Reader
@@ -2166,6 +2510,12 @@ func exchangeReclassified(method, requestPath string, apiErr *APIError) bool {
 }
 
 func taskWorkItem(task Task) (string, error) {
+	return taskWorkItemFrom(task, workSource{})
+}
+
+// taskWorkItemFrom encodes the work ID of one offered task together with the
+// queue lane and agent the offer came from.
+func taskWorkItemFrom(task Task, source workSource) (string, error) {
 	if task.Type == "implement" && (task.Issue == nil || task.Issue.Repo == "" || task.Issue.Number <= 0) {
 		return "", errors.New("dispatch client: implement task has no valid issue")
 	}
@@ -2178,7 +2528,7 @@ func taskWorkItem(task Task) (string, error) {
 	if task.Type == "followup-pr" && task.PRFixItem != nil && (strings.TrimSpace(task.PRFixItem.ID) == "" || task.PRFixItem.Generation < 1) {
 		return "", errors.New("dispatch client: followup task has invalid PR-fix item")
 	}
-	return EncodeWorkID(task), nil
+	return encodeWorkID(task, source), nil
 }
 
 func taskRef(task Task) (string, int, error) {

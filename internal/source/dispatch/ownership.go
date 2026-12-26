@@ -51,14 +51,21 @@ func originalClaimantEvidence(task Task) string {
 // followup-pr attempt (#761). The verdict is Courier's own and never the
 // peer's: the original claimant Dispatch names on the PR-fix item must be
 // present in the configured binding map. For fix-pr work that claimant's
-// configured queue lane must also equal the receiving connector's own queue
-// lane by exact string equality. No alias normalization, prefix match, or
-// case folding applies, LaneProfile names are never Dispatch queue-lane
+// configured queue lanes must also contain the queue lane the offer actually
+// came from, by exact string equality. No alias normalization, prefix match,
+// or case folding applies, LaneProfile names are never Dispatch queue-lane
 // identities, and ownership is never inferred from the handout recipient, the
 // pull-request author, or a branch prefix. The item's fix type is the source's
 // own classification — the same trusted carrier #715 already rides through the
 // durable attempt identity — and it selects only the shape of the lane arm,
 // never the claimant.
+//
+// The source queue lane is the lane that served the offer: the lane polled
+// during discovery, the lane the work descriptor names at every later
+// boundary, and the connector's primary lane for a legacy descriptor that
+// names none. A source lane this connector does not poll is refused before
+// the evidence is read, because work from another lane is never this
+// connector's to execute.
 //
 // The lane-equality arm is the one exception for rebase work (#787): when
 // this connector negotiated the rebase-executor intake contract as a
@@ -80,22 +87,40 @@ func originalClaimantEvidence(task Task) string {
 // equality too.
 //
 // An empty reason means the attempt is authorized for this connector.
-func (c *HTTPClient) ownershipVerdict(claimant, fixType string) (reason, why string) {
+func (c *HTTPClient) ownershipVerdict(claimant, fixType, sourceQueue string) (reason, why string) {
+	sourceQueue = strings.TrimSpace(sourceQueue)
+	if sourceQueue == "" {
+		sourceQueue = c.queueLane
+	}
+	if !c.pollsQueue(sourceQueue) {
+		return reasonOwnershipLaneMismatch, fmt.Sprintf("the work was offered from queue lane %q, which this connector does not poll", sourceQueue)
+	}
 	claimant = strings.TrimSpace(claimant)
 	if claimant == "" {
 		return reasonOwnershipEvidenceMissing, "the followup-pr attempt carries no original-claimant evidence"
 	}
-	boundLane, known := c.ownershipBindings[claimant]
+	boundLanes, known := c.ownershipQueues[claimant]
 	if !known {
 		return reasonOwnershipClaimantUnknown, fmt.Sprintf("original claimant %q is not in Courier's configured dispatch bindings", claimant)
 	}
 	if c.rebaseCapabilityEnabled && isRebaseFixType(fixType) {
 		return "", ""
 	}
-	if boundLane != c.queueLane {
-		return reasonOwnershipLaneMismatch, fmt.Sprintf("original claimant %q is bound to queue lane %q, not this connector's queue lane %q", claimant, boundLane, c.queueLane)
+	if !containsQueueLane(boundLanes, sourceQueue) {
+		return reasonOwnershipLaneMismatch, fmt.Sprintf("original claimant %q is bound to queue lane(s) %q, not the source queue lane %q", claimant, strings.Join(boundLanes, ", "), sourceQueue)
 	}
 	return "", ""
+}
+
+// containsQueueLane reports whether the configured queue lanes of one claimant
+// contain the given lane. The comparison is exact string equality.
+func containsQueueLane(lanes []string, queue string) bool {
+	for _, lane := range lanes {
+		if lane == queue {
+			return true
+		}
+	}
+	return false
 }
 
 // refuseOwnership revalidates one followup-pr attempt's ownership evidence at
@@ -116,11 +141,26 @@ func (c *HTTPClient) ownershipVerdict(claimant, fixType string) (reason, why str
 // (ErrOwnershipDeclined) keeps the reason visible to a caller that reads the
 // error directly.
 func (c *HTTPClient) refuseOwnership(ctx context.Context, d workDescriptor) error {
-	reason, why := c.ownershipVerdict(d.OriginalClaimant, d.FixType)
+	origin, err := c.resolveWorkSource(d)
+	if err != nil {
+		return c.declineOwnershipDescriptor(ctx, d, reasonOwnershipLaneMismatch, err.Error())
+	}
+	reason, why := c.ownershipVerdict(d.OriginalClaimant, d.FixType, origin.queueLane)
 	if reason == "" {
 		return nil
 	}
-	task := Task{
+	decline := c.declineOwnership(ctx, taskFromDescriptor(d), reason, why)
+	if decline == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", source.ErrStaleWork, decline)
+}
+
+// taskFromDescriptor rebuilds the queue receipt of one attempt descriptor, so
+// a refusal at a later boundary releases the exact receipt the attempt was
+// handed out with.
+func taskFromDescriptor(d workDescriptor) Task {
+	return Task{
 		Type:        "followup-pr",
 		PullRequest: &PullRequest{Repo: d.Repo, Number: d.Number},
 		PRFixItem: &PRFixItem{
@@ -131,7 +171,15 @@ func (c *HTTPClient) refuseOwnership(ctx context.Context, d workDescriptor) erro
 			OriginalClaimant: strings.TrimSpace(d.OriginalClaimant),
 		},
 	}
-	decline := c.declineOwnership(ctx, task, reason, why)
+}
+
+// declineOwnershipDescriptor releases a handout this connector refuses because
+// the descriptor names a queue lane the connector does not poll, or an agent
+// that is not its own. The refusal is the same receipt-fenced ownership
+// decline every other unauthorized handout gets, so the item stays
+// discoverable for the lane that owns it.
+func (c *HTTPClient) declineOwnershipDescriptor(ctx context.Context, d workDescriptor, reason, why string) error {
+	decline := c.declineOwnership(ctx, taskFromDescriptor(d), reason, why)
 	if decline == nil {
 		return nil
 	}
@@ -151,7 +199,12 @@ func (c *HTTPClient) refuseOwnership(ctx context.Context, d workDescriptor) erro
 // for every attempt this connector refuses to execute, so no reservation is
 // left held once such an attempt is dropped.
 func (c *HTTPClient) refuseOwnershipAck(d workDescriptor) error {
-	reason, why := c.ownershipVerdict(d.OriginalClaimant, d.FixType)
+	origin, err := c.resolveWorkSource(d)
+	if err != nil {
+		c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonOwnershipLaneMismatch)
+		return fmt.Errorf("%w: %s; receipt %s@%d (handout %q) is not acknowledged", ErrOwnershipDeclined, err.Error(), d.PRFixID, d.Generation, d.HandoutToken)
+	}
+	reason, why := c.ownershipVerdict(d.OriginalClaimant, d.FixType, origin.queueLane)
 	if reason == "" {
 		return nil
 	}

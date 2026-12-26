@@ -192,7 +192,7 @@ func TestGoFlagRegistriesMatchBinaries(t *testing.T) {
 	managerWatch := []string{
 		"contribute-read-key-secret", "contribute-admission-bind", "contribute-admission-key-secret", "contribute-read-key", "contribute-admission-key",
 		"executor-image", "opencode-agent", "github-mcp-url", "context7-mcp-url", "metrics-mcp-url",
-		"dispatch-base-url", "dispatch-agent-name", "dispatch-queue-lane", "dispatch-lane", "dispatch-lane-binding",
+		"dispatch-base-url", "dispatch-agent-name", "dispatch-queue-lane", "dispatch-lane", "dispatch-lane-binding", "dispatch-fallback-queue-lanes",
 		"dispatch-rebase-executor", "dispatch-rebase-capable", "dispatch-rebase-lane", "dispatch-poll-interval", "dispatch-http-timeout",
 		"label-source-repos", "label-source-trigger-label", "label-source-fix-label", "label-source-lane", "label-source-poll-interval",
 		"git-credential-secret", "github-credential-secret", "observer-credential-secret",
