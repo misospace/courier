@@ -37,6 +37,68 @@ and metric names qualified here are the stable-release surface an operator
 deploys. **Re-qualify before implementing** if a future stable release adds a
 subscription-headroom endpoint or metric.
 
+## Qualification fixture (sanitized local evidence)
+
+The qualification is **source-backed at the pinned tag `v1.115.1`**. The
+sanitized local fixture for this note is the set of excerpts below, re-read
+from `BerriAI/litellm` at tag `v1.115.1`; they contain no credentials and no
+live account data.
+
+A **live end-to-end fixture is explicitly unavailable**: no stock gateway
+deployment bound to a real ChatGPT subscription account was available in the
+qualification environment, and the issue forbids live subscriptions in CI. No
+live capture of `/subscription_accounts/usage`, `/user/daily/activity`, or
+response headers exists for this note. The negative verdict therefore rests on
+the pinned source and documentation only; re-qualify against a live deployment
+before implementing any adapter.
+
+Sanitized excerpts (all at tag `v1.115.1`):
+
+1. The native Codex passthrough route is closed to `models` and `responses`
+   (`litellm/proxy/pass_through_endpoints/codex_passthrough_endpoints.py`):
+
+   ```python
+   @router.get("/backend-api/codex/{endpoint}", ...)
+   @router.post("/backend-api/codex/{endpoint}", ...)
+   async def codex_passthrough_route(
+       endpoint: Literal["models", "responses"],
+       ...
+   ```
+
+2. The subscription usage response models have no remaining, allowance,
+   quota-window, or reset field
+   (`litellm/types/proxy/management_endpoints/subscription_accounts.py`):
+
+   ```python
+   class SubscriptionAccountUsage(BaseModel):
+       custom_llm_provider: str
+       account_id: str | None
+       deployments: tuple[str, ...]
+       fee: LiteLLM_SubscriptionAccountTable | None
+       billing_periods: tuple[BillingPeriod, ...]
+       fixed_cost: float | None
+
+   class SubscriptionUsageResponse(BaseModel):
+       start_date: date
+       end_date: date
+       subscription_providers: tuple[str, ...]
+       accounts: tuple[SubscriptionAccountUsage, ...]
+   ```
+
+3. The upstream integration test
+   (`tests/integration/spend/test_chatgpt_subscription_usage.py`) asserts, after
+   two `/v1/responses` calls on a deployment login, that the usage report shows
+   two requests at zero spend and subscription-covered:
+
+   ```python
+   assert (totals.api_requests, totals.successful_requests, totals.failed_requests, totals.spend) == (2, 2, 0, 0)
+   assert all(bucket.metadata.get("subscription_covered") is True for bucket in buckets)
+   ```
+
+   The same test refuses an `internal_user` key with `401` on both
+   `POST /subscription_accounts/new` and `GET /subscription_accounts/usage`,
+   confirming the surface is admin-only.
+
 ## Credential model and identity attribution
 
 The gateway-owned subscription is a single, process-wide login, which is why no
@@ -95,21 +157,9 @@ policy usage reports.
 
 The closest-looking candidate is `GET /subscription_accounts/usage`. Its response
 schema (`litellm/types/proxy/management_endpoints/subscription_accounts.py` at
-`v1.115.1`) is:
-
-```python
-class SubscriptionUsageResponse(BaseModel):
-    start_date: date
-    end_date: date
-    subscription_providers: tuple[str, ...]
-    accounts: tuple[SubscriptionAccountUsage, ...]
-
-class SubscriptionAccountUsage(BaseModel):
-    # custom_llm_provider, account_id, deployments
-    fee: LiteLLM_SubscriptionAccountTable | None   # operator-configured monthly fee
-    billing_periods: tuple[BillingPeriod, ...]
-    fixed_cost: float | None
-```
+`v1.115.1`) is reproduced in the
+[qualification fixture](#qualification-fixture-sanitized-local-evidence); it has
+no remaining, allowance, quota-window, or reset field.
 
 The `fee`/`monthly_fee`/`fixed_cost` values are **operator-entered billing
 costs** set through `POST /subscription_accounts/new` — not anything the gateway
