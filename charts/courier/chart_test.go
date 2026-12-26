@@ -73,6 +73,44 @@ func TestChartRendersDispatchConfiguration(t *testing.T) {
 	}
 }
 
+// TestChartRendersDeprecatedPRFixExclusionsArg pins the compatibility
+// surface of the retired PR-fix wire exclusions (#1169 review): a deployment
+// that still passes --dispatch-pr-fix-exclusions through manager args must
+// keep rendering, because cmd/main.go registers the flag as a deprecated
+// no-op and the chart's flag registries pin it like every other registered
+// flag. The chart never appends the flag itself.
+func TestChartRendersDeprecatedPRFixExclusionsArg(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	rendered := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.queueLane=queue-x",
+		"--set", "dispatch.laneProfile=lane-y",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.tokenSecret.key=agent-token",
+		"--set-string", "controllers.main.containers.main.args={--dispatch-pr-fix-exclusions=true}",
+	)
+	args := managerContainerArgs(t, rendered)
+	found := false
+	for _, arg := range args {
+		if arg == "--dispatch-pr-fix-exclusions=true" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("rendered manager args dropped the operator-supplied deprecated PR-fix exclusion flag:\n%v", args)
+	}
+}
+
 func TestChartRendersLabelSourceConfiguration(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")

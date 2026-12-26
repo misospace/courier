@@ -126,6 +126,7 @@ func main() {
 	var context7MCPURL string
 	var metricsMCPURL string
 	var dispatchEnabled bool
+	var dispatchPRFixExclusions bool
 	var dispatchBaseURL string
 	var dispatchAgentName string
 	var dispatchQueueLane string
@@ -249,6 +250,8 @@ func main() {
 	flag.StringVar(&rebaseModelGatewayKeySecret, "rebase-model-gateway-key-secret", "", "Bare name of a Secret in each run namespace holding the model-gateway API key, injected into rebase pods only when --rebase-model-assist is enabled; empty means an unauthenticated gateway.")
 	flag.StringVar(&rebaseModelGatewayKeyName, "rebase-model-gateway-key-name", "key", "Key within the model-gateway API key Secret.")
 	flag.BoolVar(&dispatchEnabled, "dispatch-enabled", false, "Enable Dispatch source discovery.")
+	// Deprecated no-op kept registered so an existing deployment still passing the flag parses instead of exiting at startup.
+	flag.BoolVar(&dispatchPRFixExclusions, "dispatch-pr-fix-exclusions", false, "Deprecated and ignored: Dispatch PR-fix wire exclusions are retired (#1169); discovery encodes no exclusions, so the option has no effect.")
 	flag.StringVar(&dispatchBaseURL, "dispatch-base-url", "", "Dispatch base URL.")
 	flag.StringVar(&dispatchAgentName, "dispatch-agent-name", "", "Dispatch agent name.")
 	flag.StringVar(&dispatchQueueLane, "dispatch-queue-lane", "", "Dispatch queue lane sent to next-task.")
@@ -297,6 +300,10 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if dispatchPRFixExclusions {
+		setupLog.Warn("--dispatch-pr-fix-exclusions is deprecated and ignored: Dispatch PR-fix wire exclusions are retired (#1169); the connector reports the discovery-exclusions capability unsupported and discovery encodes no exclusions, so the option has no effect")
+	}
 
 	// The pre-start credential Secret reads below use the manager's API
 	// reader. An API server that accepts the connection but never answers

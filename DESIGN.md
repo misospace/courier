@@ -5081,9 +5081,12 @@ discovery passed retained same-source work IDs as opaque `exclude_pr_fix`
 exclusions — but that wire mechanism is retired (#1169 review): the Dispatch
 connector reports the `discovery-exclusions` capability unsupported and
 degrades `DiscoverExcluding`/`DiscoverForCapacity` to plain discovery. The
-runner still ranks retained runs and passes them through the source-neutral
-exclusion contract, but Dispatch no longer encodes them. The wire fence is
-generation-granular and agent-agnostic, so it could not express an inbound
+retired `--dispatch-pr-fix-exclusions` opt-in flag remains registered as a
+deprecated, ignored option — the manager logs a startup deprecation warning —
+so an existing deployment still passing it through manager arguments keeps
+parsing. The runner still ranks retained runs and passes them through the
+source-neutral exclusion contract, but Dispatch no longer encodes them. The
+wire fence is generation-granular and agent-agnostic, so it could not express an inbound
 brief's transfer epoch: any retained queue-backed followup-pr generation can
 receive a brief later, and a re-transfer under a changed brief is a distinct
 delivery the epoch-bearing local dedupe identity must materialize — a
