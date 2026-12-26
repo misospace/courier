@@ -96,8 +96,12 @@ run_tools_steps() {
 	log "installing pinned tools from .mise/config.toml + .mise/mise.lock"
 	# The task process may lack the launcher's mise on PATH (e.g. a
 	# user-local install outside PATH), so the launcher passes it through.
+	# mise's own error goes to stderr first and is the record of the
+	# failure: this line only adds the recovery hint for the one cause it
+	# cannot know, so a permission or environment error is never labeled
+	# as a stale lockfile (#1185).
 	"${BOOTSTRAP_MISE:-mise}" install --locked ||
-		fail "mise install --locked failed; after changing tool versions run 'mise lock' and commit .mise/mise.lock"
+		fail "mise install --locked failed; see the mise error above — only if you changed tool versions, run 'mise lock' and commit .mise/mise.lock"
 
 	# Repo-local build dependencies are installed from the Makefile pins.
 	sh "$REPO_ROOT/hack/tools.sh" install
