@@ -784,6 +784,28 @@ type nextTaskResponse struct {
 	// otherwise — which is exactly how an older Dispatch (no intake field)
 	// fails closed.
 	Intake json.RawMessage `json:"intake"`
+	// shouldRunSet records that the answer stated shouldRun explicitly: a
+	// missing or null value decodes to the same false as an explicit no.
+	shouldRunSet bool
+}
+
+// UnmarshalJSON decodes the answer and records whether shouldRun was stated
+// explicitly, so a missing or null value is never read as an explicit false.
+func (r *nextTaskResponse) UnmarshalJSON(data []byte) error {
+	type alias nextTaskResponse
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var stated struct {
+		ShouldRun *bool `json:"shouldRun"`
+	}
+	if err := json.Unmarshal(data, &stated); err != nil {
+		return err
+	}
+	*r = nextTaskResponse(decoded)
+	r.shouldRunSet = stated.ShouldRun != nil
+	return nil
 }
 
 // discoveryOutcome classifies what one queue lane's poll produced.
@@ -920,6 +942,14 @@ func (c *HTTPClient) discoverQueue(ctx context.Context, query url.Values, queue 
 		c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckOK)
 	}
 	task := response.Task
+	if !response.shouldRunSet {
+		// A queue answer that does not state shouldRun explicitly is
+		// ambiguous: the task contract requires the field, so neither an
+		// idle answer that permits the next queue lane nor a work offer may
+		// be read from it, and the cycle stops here.
+		c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonAmbiguousTaskResponse)
+		return discoveryResult{}, fmt.Errorf("dispatch client: ambiguous task response: shouldRun is missing or null")
+	}
 	if task.Type == "idle" {
 		if task.ShouldRun {
 			// An idle answer that claims work is ambiguous: the queue did not
@@ -2507,10 +2537,6 @@ func exchangeReclassified(method, requestPath string, apiErr *APIError) bool {
 	return strings.HasSuffix(requestPath, "/tasks/report") &&
 		apiErr.StatusCode == http.StatusBadRequest &&
 		isInvalidOutcomeResponse(apiErr.Message)
-}
-
-func taskWorkItem(task Task) (string, error) {
-	return taskWorkItemFrom(task, workSource{})
 }
 
 // taskWorkItemFrom encodes the work ID of one offered task together with the

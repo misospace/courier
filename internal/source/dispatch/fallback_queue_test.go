@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/misospace/courier/internal/connector"
 	"github.com/misospace/courier/internal/source"
 )
 
@@ -255,6 +256,24 @@ func TestFallbackQueuePrimaryFailuresStopTheCycle(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"type": "implement", "shouldRun": false})
 			},
 		},
+		{
+			name: "idle missing shouldRun",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, `{"type":"idle"}`)
+			},
+		},
+		{
+			name: "idle shouldRun null",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, `{"type":"idle","shouldRun":null}`)
+			},
+		},
+		{
+			name: "work offer missing shouldRun",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, `{"type":"implement"}`)
+			},
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -280,6 +299,18 @@ func TestFallbackQueuePrimaryFailuresStopTheCycle(t *testing.T) {
 				t.Fatalf("polled queues = %#v", got)
 			}
 		})
+	}
+}
+
+func TestMissingShouldRunCountsAmbiguousProtocolError(t *testing.T) {
+	f := newDiagnosticsFixture(t, nil, func(_ *diagnosticsFixture, w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"type":"idle"}`)
+	})
+	if _, err := f.client.Discover(context.Background()); err == nil {
+		t.Fatal("Discover succeeded for an idle answer without shouldRun")
+	}
+	if got := diagnosticsCounter(t, f, connector.SignalProtocolError, reasonAmbiguousTaskResponse); got != 1 {
+		t.Fatalf("ambiguous-task-response diagnostics = %v, want 1", got)
 	}
 }
 
