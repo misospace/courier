@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/precondition"
 )
 
 // softStopDisarmedObservation reports whether the SoftStopObserved condition
@@ -872,7 +873,8 @@ func ProjectRunSummary(run *courierv1alpha1.CoderRun, opts Options) RunSummary {
 // durable retry record, the repair park and budget, and the lifecycle report
 // gate. The record's identity fields are source receipts: presence, state,
 // timestamps, and the closed refusal reason are everything a reader needs, and
-// no identity crosses this surface in any form.
+// no raw identity crosses this surface; only the opaque lineage digest does,
+// in ActionLineage.
 func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 	health := SourceAttemptHealth{
 		Posture:          SourceAttemptPostureNone,
@@ -907,6 +909,49 @@ func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 	return health
 }
 
+// projectActionLineage projects the opaque lineage of the request each guarded
+// action is currently bound to. The identity is the request the run records
+// now — the annotation value when it carries one, else the durable record's
+// ID — and only its digest crosses this surface: the raw request ID and its
+// receipt never do.
+func projectActionLineage(run *courierv1alpha1.CoderRun) ActionLineage {
+	return ActionLineage{
+		Retry:    precondition.Lineage(precondition.ActionRetry, retryRequestIdentity(run)),
+		SoftStop: precondition.Lineage(precondition.ActionSoftStop, softStopRequestIdentity(run)),
+	}
+}
+
+// retryRequestIdentity names the request the run's retry is currently bound
+// to: the annotation value when it carries one, else the durable record's ID.
+// An empty result means no retry has ever been requested for this run.
+func retryRequestIdentity(run *courierv1alpha1.CoderRun) string {
+	if run == nil {
+		return ""
+	}
+	if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
+		return id
+	}
+	if rec := run.Status.RetryRequest; rec != nil {
+		return rec.ID
+	}
+	return ""
+}
+
+// softStopRequestIdentity names the request the run's soft-stop is currently
+// bound to, by the same rule the retry identity follows.
+func softStopRequestIdentity(run *courierv1alpha1.CoderRun) string {
+	if run == nil {
+		return ""
+	}
+	if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
+		return id
+	}
+	if rec := run.Status.ControlRequest; rec != nil {
+		return rec.ID
+	}
+	return ""
+}
+
 // ProjectRunDetail projects the single-run view. It is an allowlist: only the
 // fields copied below are ever served, and every free-form string passes
 // through boundTruncate.
@@ -923,6 +968,9 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	}
 	// Assigned before the nil guard so even a nil run carries the vocabulary's defaults.
 	detail.SourceAttempt = projectSourceAttempt(run)
+	// The lineage is always projected: a run with no request carries the
+	// lineage of "no request yet", so a confirmation always has one to bind.
+	detail.ActionLineage = projectActionLineage(run)
 	if run == nil {
 		return detail
 	}

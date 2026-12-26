@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/misospace/courier/internal/precondition"
 )
 
 // capturedAction records the last request the fake operator actions API saw.
@@ -891,5 +893,182 @@ func TestRunDetailShowsDisarmedControl(t *testing.T) {
 	}
 	if strings.Contains(body, "awaiting projection") {
 		t.Fatalf("disarmed control rendered as pending:\n%s", body)
+	}
+}
+
+// lineageActionCase names one guarded action with the phase it addresses and
+// the route it is served on.
+type lineageActionCase struct {
+	action string
+	phase  string
+	path   string
+}
+
+// lineageActionCases are the two guarded actions, each with the phase it
+// addresses.
+var lineageActionCases = []lineageActionCase{
+	{actionRetry, "Failed", "/runs/r1/retry"},
+	{actionSoftStop, "Running", "/runs/r1/soft-stop"},
+}
+
+// extra returns the run-detail fields the fake read API serves when this
+// action's current request carries the given lineage. The other action carries
+// an unrelated lineage, so a test cannot pass by reading the wrong one.
+func (tc lineageActionCase) extra(lineage string) map[string]any {
+	retry, softStop := lineage, lineage
+	if tc.action == actionRetry {
+		softStop = precondition.Lineage(actionSoftStop, "other-request")
+	} else {
+		retry = precondition.Lineage(actionRetry, "other-request")
+	}
+	return map[string]any{"actionLineage": map[string]any{"retry": retry, "softStop": softStop}}
+}
+
+// payload returns the whole run-detail payload the fake read API serves when
+// this action's current request carries the given lineage.
+func (tc lineageActionCase) payload(lineage string) map[string]any {
+	return readAPIDetailPayload("r1", tc.phase, "team-a", tc.extra(lineage))
+}
+
+// TestActionConfirmMintsLineageToken pins the capability negotiation: a read
+// model that sends the lineage block yields the versioned lineage token, so
+// the confirmation binds the request it confirmed and not only the attempt
+// state.
+func TestActionConfirmMintsLineageToken(t *testing.T) {
+	for _, tc := range lineageActionCases {
+		t.Run(tc.action, func(t *testing.T) {
+			lineage := precondition.Lineage(tc.action, "prior-request")
+			f, _ := newActionFixtureWithPayload(t, tc.phase, "team-a", tc.extra(lineage))
+			_, body := f.get(t, tc.path)
+			pre := hiddenValue(t, body, "precondition", preconditionRe)
+			if !precondition.IsLineageToken(pre) {
+				t.Fatalf("confirm precondition = %q, want a versioned lineage token", pre)
+			}
+			if want := precondition.LineageToken(tc.phase, 2, "", "", lineage); pre != want {
+				t.Fatalf("confirm precondition = %q, want %q", pre, want)
+			}
+		})
+	}
+}
+
+// TestActionConfirmKeepsLegacyTokenWithoutLineage pins the fallback: a read
+// model that sends no lineage block yields the legacy attempt-state token, so
+// the console behaves against an older read model exactly as it did.
+func TestActionConfirmKeepsLegacyTokenWithoutLineage(t *testing.T) {
+	f := newActionFixture(t, "Failed", "team-a")
+	_, body := f.get(t, "/runs/r1/retry")
+	pre := hiddenValue(t, body, "precondition", preconditionRe)
+	if precondition.IsLineageToken(pre) {
+		t.Fatalf("legacy read model produced a versioned token %q", pre)
+	}
+	if want := precondition.Token("Failed", 2, "", ""); pre != want {
+		t.Fatalf("legacy precondition = %q, want %q", pre, want)
+	}
+}
+
+// TestActionSubmitCarriesLineageToken pins that the versioned token rides to
+// the action API, so the API checks the same binding the console verified.
+func TestActionSubmitCarriesLineageToken(t *testing.T) {
+	for _, tc := range lineageActionCases {
+		t.Run(tc.action, func(t *testing.T) {
+			lineage := precondition.Lineage(tc.action, "prior-request")
+			f, _ := newActionFixtureWithPayload(t, tc.phase, "team-a", tc.extra(lineage))
+			_, confirm := f.get(t, tc.path)
+			csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+			reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+			pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+			code, _ := f.postForm(t, tc.path, url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
+			if code != http.StatusOK {
+				t.Fatalf("status = %d", code)
+			}
+			c := f.stub.last()
+			if c == nil {
+				t.Fatal("actions API never called")
+			}
+			if !precondition.IsLineageToken(c.body.Precondition) {
+				t.Fatalf("actions body precondition = %q, want a versioned lineage token", c.body.Precondition)
+			}
+			if c.body.Precondition != pre {
+				t.Fatalf("actions body precondition = %q, want the confirmed token %q", c.body.Precondition, pre)
+			}
+		})
+	}
+}
+
+// TestActionSubmitRefusesChangedLineage pins the binding the attempt state
+// alone cannot express: the request the confirmation was prepared against is
+// superseded while the attempt state stays the same, so the old confirmation
+// is refused before any call reaches the actions API.
+func TestActionSubmitRefusesChangedLineage(t *testing.T) {
+	for _, tc := range lineageActionCases {
+		t.Run(tc.action, func(t *testing.T) {
+			f, mutate := newActionFixtureWithPayload(t, tc.phase, "team-a", tc.extra(precondition.Lineage(tc.action, "prior-request")))
+			_, confirm := f.get(t, tc.path)
+			csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+			reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+			pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+			mutate(tc.payload(precondition.Lineage(tc.action, "next-request")))
+			code, body := f.postForm(t, tc.path, url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
+			if code != http.StatusOK || !strings.Contains(body, "changed since this confirmation") {
+				t.Fatalf("changed-lineage submit not refused (status %d):\n%s", code, body)
+			}
+			if f.stub.last() != nil {
+				t.Fatal("actions API was contacted for a confirmation whose lineage moved on")
+			}
+		})
+	}
+}
+
+// TestActionSubmitReplaysCurrentRequest pins that a double-submit of the
+// current request still reaches the action API: the run now carries the
+// submitted request itself, so the confirmation is the one that request was
+// prepared for, and the API answers idempotently instead of the console
+// refusing locally as stale.
+func TestActionSubmitReplaysCurrentRequest(t *testing.T) {
+	for _, tc := range lineageActionCases {
+		t.Run(tc.action, func(t *testing.T) {
+			f, mutate := newActionFixtureWithPayload(t, tc.phase, "team-a", tc.extra(precondition.Lineage(tc.action, "prior-request")))
+			_, confirm := f.get(t, tc.path)
+			csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+			reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+			pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+			mutate(tc.payload(precondition.Lineage(tc.action, reqID)))
+			f.stub.set(http.StatusOK, `{"result":"already-requested","phase":"`+tc.phase+`"}`)
+			code, body := f.postForm(t, tc.path, url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
+			if code != http.StatusOK || !strings.Contains(body, "already recorded") {
+				t.Fatalf("replayed current request not answered (status %d):\n%s", code, body)
+			}
+			c := f.stub.last()
+			if c == nil {
+				t.Fatal("actions API never called for the replayed current request")
+			}
+			if c.body.RequestID != reqID {
+				t.Fatalf("replayed request id = %q, want %q", c.body.RequestID, reqID)
+			}
+		})
+	}
+}
+
+// TestActionSubmitRefusesForgedReplayRequestID pins that the replay exception
+// is earned only by a request id of the shape this console mints: a forged
+// value the run's lineage happens to name is still refused before any call
+// reaches the actions API.
+func TestActionSubmitRefusesForgedReplayRequestID(t *testing.T) {
+	for _, tc := range lineageActionCases {
+		t.Run(tc.action, func(t *testing.T) {
+			f, mutate := newActionFixtureWithPayload(t, tc.phase, "team-a", tc.extra(precondition.Lineage(tc.action, "prior-request")))
+			_, confirm := f.get(t, tc.path)
+			csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+			pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+			forged := "console-zzzzzzzzzzzzzzzz"
+			mutate(tc.payload(precondition.Lineage(tc.action, forged)))
+			code, body := f.postForm(t, tc.path, url.Values{"csrf": {csrf}, "requestId": {forged}, "precondition": {pre}})
+			if code != http.StatusOK || !strings.Contains(body, "changed since this confirmation") {
+				t.Fatalf("forged request id not refused (status %d):\n%s", code, body)
+			}
+			if f.stub.last() != nil {
+				t.Fatal("actions API was contacted for a forged request id")
+			}
+		})
 	}
 }

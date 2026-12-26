@@ -531,7 +531,10 @@ owes that report; a Done run is reaped through its source resolve instead and so
 never reads as owing one. An unknown retry state means the record holds a state
 the projection does not know, and the console shows that word instead of
 guessing a friendlier one. The block never shows the source attempt identity or
-any other source receipt. That redaction invariant holds for the whole console.
+any other source receipt. The detail projection also carries opaque
+action-lineage digests under `actionLineage` for retry and soft-stop
+confirmation binding, never the raw request ID. The rest of the console applies
+the same redaction invariant.
 
 The console reads a fixed set of GET paths on the configured backend:
 `GET /healthz`, `GET /v1/overview`, `GET /v1/lanes`, `GET /v1/sources`,
@@ -634,14 +637,17 @@ Each control is guarded:
 - The target comes from the server. The console reads the run detail again and
   takes the namespace from that read. It never takes a namespace from the form,
   so a crafted request cannot aim at another namespace.
-- The confirmation binds the target it reviewed. The form carries an opaque
-  token over the run's phase, restart count, head, and phase-entry stamp; the
-  submit recomputes it from a fresh read and refuses the request before any
-  call when the run moved on in the interim — including a relaunch that keeps
-  the phase. The token also rides to the action API, which recomputes the same
-  digest from its own authoritative read and refuses with `stale-target` when
-  the run moved on in the gap between the two reads. Reload the run and confirm
-  again to act on the new state.
+- The confirmation binds the target and request lineage it reviewed. The read
+  model sends an opaque `actionLineage` digest for each action. When it is
+  present, the form carries a versioned `v2:` token over the run's phase,
+  restart count, head, phase-entry stamp, and that lineage. Without it, the
+  form keeps the legacy attempt-only token. The submit recomputes the token
+  from a fresh read and refuses the request before any call when the run or its
+  request lineage moved on, including a relaunch that keeps the phase. The
+  token also rides to the action API, which refuses with `stale-target` when
+  the run moved on in the gap. A delayed duplicate of a superseded request
+  therefore cannot re-arm or replace the newer request. Reload the run and
+  confirm again to act on the new state.
 - One request is one request. Each confirmation carries one request id. A double
   submit sends the same id, and the operator records the request once. A new
   confirmation makes a new request.

@@ -1687,7 +1687,9 @@ the predecessor's retry surface for good; a new annotation value over it is refu
 `already-requeued` **in events only** — announced at most once per distinct value
 via a metadata marker, never by rewriting the settled status record. A fresh value
 over a settled `Refused`/`Moot` record replaces it, so an operator who fixed the
-blocker can ask again.
+blocker can ask again. A delayed duplicate of a superseded request is not a fresh
+confirmation: the action API's versioned lineage-bound precondition refuses it as
+`stale-target` before any annotation write.
 
 **Retry holds the reap gate.** A run carrying an outstanding `Requested` record is
 not reap-eligible and deletion is held while it stands, because deletion would
@@ -3727,9 +3729,11 @@ and the bounded refusal reason are all the projection serves: an operator
 reads which settlement a record is in and never gets a receipt handle. A
 state or reason this vocabulary does not know reads as unknown, and a repair
 count the run never recorded stays absent rather than zero. The detail also
-projects the live soft-stop control record — requested, acknowledged, or none —
-so the guarded control's state is readable without a mutation, and the request
-ID stays a receipt there too. The console still
+projects an opaque lineage digest per guarded action (`actionLineage`) so a
+confirmation can bind to the request lineage it saw without exposing the raw
+request ID. The detail projects the live soft-stop control record — requested,
+acknowledged, or none — so the guarded control's state is readable without a
+mutation, and the raw request ID stays a receipt there too. The console still
 probes the read API's `/healthz` path for the page backend note when
 `--backend-url` is configured.
 The console additionally carries a bounded
@@ -3789,15 +3793,19 @@ never from the browser, so a crafted form cannot aim at another namespace. Each
 confirmation mints one opaque request id and embeds it in the form; a double
 submit replays it (an idempotent `already-requested`) and a fresh confirmation
 mints a new one, while the action API's own request-id keying is what keeps the
-durable intent. The form also carries an opaque precondition over the run's
-phase, restart count, head, and phase-entry stamp; the submit recomputes it from
-its own fresh read and refuses a target that moved on in the interim —
+durable intent. The form also carries an opaque precondition: when the read
+model sends `actionLineage`, the token is versioned (`v2:`) over the run's
+phase, restart count, head, phase-entry stamp, and the action's request lineage;
+when it does not, the legacy attempt-only token applies. The submit recomputes
+it from its own fresh read and refuses a target that moved on in the interim —
 including a relaunch that keeps the phase — before any call reaches the action
-API. The checked token also rides on the action request, and the API recomputes
-the same digest from its own authoritative read before writing — over a shared
-dependency-free package, so the two sides never drift — and refuses a target
-that moved on in the gap between the two reads (`409`, `stale-target`);
-idempotent replays answer before that check. The binding is a change detector,
+API, while a double submit of the current request still reaches the action API
+and replays idempotently. The checked token also rides on the action request,
+and the API recomputes the same digest from its own authoritative read before
+writing — over a shared dependency-free package, so the two sides never drift —
+and refuses a target that moved on in the gap between the two reads or a
+delayed duplicate of a superseded request (`409`, `stale-target`); idempotent
+replays answer before that check. The binding is a change detector,
 not an eligibility judgment: the console still never pre-rejects on its local
 phase view, and the API's own guards remain the sole authority. The retry offer
 additionally follows the durable retry record — a run whose posture says it
@@ -4592,12 +4600,16 @@ authorizes the target namespace against the ownership boundary and refuses a
 namespace outside it; it reads the run through the direct (uncached) API reader
 and refuses an out-of-scope phase authoritatively (retry only for `Failed` or
 `NeedsHuman`, with `BlockedExternal` refused as `automatic-recovery-channel`;
-soft-stop only for `Running`). It also binds the confirmed target: when a
-request carries a `precondition` — the digest of the run's phase, restart
-count, head, and phase-entry stamp the caller confirmed against — the server
-recomputes it from this authoritative read and refuses a target that moved on
-in the interim (`409`, `stale-target`), after idempotent replays answer first;
-an absent precondition is the legacy wire. It reports the controller-owned record as observed,
+soft-stop only for `Running`). It also binds the confirmed target: the read model projects an opaque
+`actionLineage` digest for retry and soft-stop, and a caller that sends the
+versioned `v2:` precondition token binds the run's phase, restart count, head,
+and phase-entry stamp to that lineage. The server recomputes the token from its
+authoritative read and refuses a target that moved on in the interim or a
+delayed duplicate of a superseded request (`409`, `stale-target`), after
+idempotent replays of the current request answer first. A caller that sends the
+legacy attempt-only token, or no precondition, keeps the previous behavior, so
+the wire change is versioned and capability-negotiated rather than a silent
+semantic change. It reports the controller-owned record as observed,
 projected on an allowlist that omits the source attempt identity — the same
 redaction as the read model — and never claims the retry requeued or the stop
 completed. Bearer-header-only authentication means no ambient cookie credential,
