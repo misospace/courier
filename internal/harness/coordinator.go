@@ -15,6 +15,7 @@ import (
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/devenv"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/forge"
 	courierlog "github.com/misospace/courier/internal/log"
 	"github.com/misospace/courier/internal/protocol"
 )
@@ -70,6 +71,19 @@ type Coordinator struct {
 	snapshotGen uint64
 
 	publisher Publisher
+	// summaryRound is the round a fix-pr run's follow-up summary carries:
+	// the marker line, the round's identity, and the head the round started
+	// from. It is empty for every other mode and for a round with no
+	// marker: an empty round posts no summary rather than one it cannot
+	// identify.
+	summaryRound fixPRRound
+	// fixPRMode reports whether this incarnation runs in fix-pr mode. It
+	// gates the round's single publication: a fix-pr round integrates its
+	// briefs into the local tree and publishes once, after the round's
+	// summary, so the summary describes the whole round and reaches the
+	// pull request before the round's first push. Every other mode keeps
+	// the per-brief publish cadence.
+	fixPRMode bool
 	activity  ActivitySink
 	briefs    *BriefRegistry
 	checks    *checkRegistry
@@ -144,6 +158,15 @@ type Coordinator struct {
 	// (#935): nil is the disabled baseline — the check never runs and the
 	// run's behavior is exactly the pre-#935 behavior.
 	completionAdvisory *completionAdvisory
+}
+
+// setFixPRRound stores the round identity for a fix-pr run, and clears it for
+// every other mode, so a coordinator reused across runs never carries a stale
+// round into a later summary. The mode is stored beside it: it decides
+// whether the round publishes once or per brief.
+func (c *Coordinator) setFixPRRound(inv executor.Invocation) {
+	c.summaryRound = fixPRRoundOf(inv)
+	c.fixPRMode = inv.Mode == courierv1alpha1.ModeFixPR
 }
 
 // recordDeferredAvailability keeps the first deferred provider-availability
@@ -528,6 +551,7 @@ func criteriaEnvelopeSection(criteriaJSON string) string {
 // as undeclared, or hits an infrastructure error. It implements the trusted
 // side of HARNESS.md §5: planning, delegation, and the terminal declaration.
 func (c *Coordinator) Run(ctx context.Context, inv executor.Invocation) executor.HarnessResult {
+	c.setFixPRRound(inv)
 	session, err := c.newSession(RoleCoordinator)
 	if err != nil {
 		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: err}
@@ -1042,12 +1066,446 @@ func (c *Coordinator) BudgetConsumption() (BudgetConsumption, bool) {
 	return c.runBudget.consumption(), true
 }
 
+// fixPRSummaryScope names the producer of the follow-up summary's marker
+// line. It mirrors the legacy executor's scope (cmd/courier-executor/
+// followup_goal.go) so both paths mint the same round identity.
+const fixPRSummaryScope = "fix-pr-summary"
+
+// fixPRSummaryMarker returns the marker line that identifies one fix-pr
+// round's follow-up summary, in the exact format the legacy executor path
+// composes. It rides Courier's own notice marker prefix, so a consumer that
+// must not read Courier's writes as participant feedback never reads the
+// summary as a reviewer's comment, and a resumed or retried round recognizes
+// the summary it already published. The identity is the run that owns the
+// round; a run without an identity falls back to the head the round started
+// from. An empty result means the round has no marker to carry, and the path
+// posts no summary rather than one it cannot identify.
+func fixPRSummaryMarker(runID, startHead string) string {
+	identity := markerIdentity(runID)
+	if identity == "" {
+		identity = shortCommitHead(strings.TrimSpace(startHead))
+	}
+	if identity == "" {
+		return ""
+	}
+	return forge.CourierNoticeMarkerPrefix + fixPRSummaryScope + ":" + identity + " -->"
+}
+
+// markerIdentity reduces a run identity to the characters a marker line may
+// carry, mirroring the legacy executor's reduction so both paths mint the
+// same marker: a newline or a comment terminator inside the identity would
+// break the marker as a first line.
+func markerIdentity(runID string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(runID) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	return b.String()
+}
+
+// shortCommitHead abbreviates a head to git's conventional seven hex
+// characters for the marker's fallback identity, mirroring the legacy
+// executor. A head shorter than that is passed through unchanged rather than
+// truncated mid-token.
+func shortCommitHead(head string) string {
+	if len(head) <= 7 {
+		return head
+	}
+	return head[:7]
+}
+
+// fixPRRound is the round identity a fix-pr follow-up summary carries: the
+// marker line as its exact first line, the round's identity, and the head the
+// round started from. The summary body itself is rendered on demand, because
+// the round's evidence — its briefs and its checks — is only complete once
+// the round has done its work.
+type fixPRRound struct {
+	marker   string
+	identity string
+	head     string
+}
+
+// fixPRRoundOf derives the round identity from an invocation. Every mode but
+// fix-pr has no round, and a round whose identity is empty has no marker to
+// carry: the path posts no summary rather than one it cannot identify.
+func fixPRRoundOf(inv executor.Invocation) fixPRRound {
+	if inv.Mode != courierv1alpha1.ModeFixPR {
+		return fixPRRound{}
+	}
+	marker := fixPRSummaryMarker(inv.RunName, inv.HeadSHA)
+	if marker == "" {
+		return fixPRRound{}
+	}
+	identity := markerIdentity(inv.RunName)
+	if identity == "" {
+		identity = shortCommitHead(strings.TrimSpace(inv.HeadSHA))
+	}
+	return fixPRRound{marker: marker, identity: identity, head: strings.TrimSpace(inv.HeadSHA)}
+}
+
+// summaryRoundFor returns the round identity the summary carries: the round
+// stored at Run start, or one derived from this invocation when the
+// coordinator has not entered its run loop yet.
+func (c *Coordinator) summaryRoundFor(inv executor.Invocation) fixPRRound {
+	if c.summaryRound.marker != "" {
+		return c.summaryRound
+	}
+	return fixPRRoundOf(inv)
+}
+
+// maxSummaryEntryBytes bounds one summary line, its brief ID included, in a
+// round small enough for the full bound.
+const maxSummaryEntryBytes = 800
+
+// maxSummaryListBytes bounds one of the summary's two brief lists. The
+// per-line text budget shrinks as the round grows, so every dispatched brief
+// keeps an entry and the summary names the whole round even past any fixed
+// count — inside the body's bound, well under the forge's own comment limit.
+const maxSummaryListBytes = 24 * 1024
+
+// summaryEntryBudget is the per-line bound for a round of n briefs: the full
+// entry bound while the round is small, shrinking with the round so no
+// dispatched brief is left out. A line never drops below its fixed shape —
+// the brief ID — so even a pathological round names every brief, and the
+// forge's own comment bound refuses an oversized summary loudly instead of
+// the summary silently dropping briefs.
+func summaryEntryBudget(n int) int {
+	if n <= 0 {
+		return maxSummaryEntryBytes
+	}
+	budget := maxSummaryListBytes / n
+	if budget > maxSummaryEntryBytes {
+		budget = maxSummaryEntryBytes
+	}
+	return budget
+}
+
+// fixPRSummaryBody renders the round's follow-up summary from the round's
+// evidence: the marker line as its exact first line, the head the round
+// started from, the binding line naming the integration tree's final tip,
+// the findings the round's briefs address, the changes they prepared, and the
+// local validation the round completed. The body is
+// rendered once the round's work is done, so it describes the whole round:
+// every brief it dispatched, in registration order, with its objective and
+// its result. The delegate summaries are untrusted text, so every entry is
+// bounded and stripped of control characters, and the model never reaches
+// the marker line. The body claims nothing about the publication, about CI,
+// or about a review result. An empty result means the round has no marker to
+// carry and posts no summary.
+func (c *Coordinator) fixPRSummaryBody(ctx context.Context, round fixPRRound) (string, error) {
+	if round.marker == "" {
+		return "", nil
+	}
+	entries := c.briefs.HandoffEntries()
+	tip, err := c.finalIntegrationTip(ctx)
+	if err != nil {
+		return "", fmt.Errorf("harness: the final integration tip could not be observed: %w", err)
+	}
+	var b strings.Builder
+	b.WriteString(round.marker)
+	b.WriteString("\n\n")
+	fmt.Fprintf(&b, "Courier fix-pr follow-up summary for round %s.\n\n", round.identity)
+	if round.head != "" {
+		fmt.Fprintf(&b, "Round start head: %s — the head this round's review findings were raised against.\n\n", round.head)
+	}
+	if tip != "" {
+		fmt.Fprintf(&b, "%s%s\n\n", summaryTipBindingPrefix, tip)
+	}
+	if findings := summaryFindings(entries); len(findings) > 0 {
+		b.WriteString("Findings addressed:\n")
+		for _, line := range findings {
+			b.WriteString(line + "\n")
+		}
+		b.WriteString("\n")
+	}
+	if changes := summaryChanges(entries); len(changes) > 0 {
+		b.WriteString("Changes prepared:\n")
+		for _, line := range changes {
+			b.WriteString(line + "\n")
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b, "Local validation completed: the prepared artifact passed Courier's artifact validation (bundle integrity, object budget, ref set, ancestry to the dispatched tip, and the operator's path scope); %s.\n\n", summaryCheckCounts(c.checks.outcomes(tip), tip))
+	b.WriteString("This notice carries the round's marker; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result.")
+	return b.String(), nil
+}
+
+// summaryFindings renders the findings the round's briefs address: one line
+// per brief with an objective, in registration order, naming the brief's
+// objective and its brief ID. Every brief with an objective keeps an entry —
+// the per-line budget shrinks with the round — so the summary names the
+// whole round instead of stopping at a fixed count.
+func summaryFindings(entries []BriefHandoffEntry) []string {
+	renderable := 0
+	for _, entry := range entries {
+		if summaryLine(entry.Objective) != "" {
+			renderable++
+		}
+	}
+	budget := summaryEntryBudget(renderable)
+	lines := make([]string, 0, renderable)
+	for _, entry := range entries {
+		objective := summaryLine(entry.Objective)
+		if objective == "" {
+			continue
+		}
+		lines = append(lines, summaryEntry(objective, entry.ID, budget))
+	}
+	return lines
+}
+
+// summaryChanges renders the changes the round prepared: one line per brief
+// that has a result, naming the brief's result summary and its brief ID.
+// Every brief with a result keeps an entry, inside the same shrinking
+// per-line budget as the findings list.
+func summaryChanges(entries []BriefHandoffEntry) []string {
+	renderable := 0
+	for _, entry := range entries {
+		if entry.Result != nil && summaryLine(entry.Result.Summary) != "" {
+			renderable++
+		}
+	}
+	budget := summaryEntryBudget(renderable)
+	lines := make([]string, 0, renderable)
+	for _, entry := range entries {
+		text := ""
+		if entry.Result != nil {
+			text = entry.Result.Summary
+		}
+		text = summaryLine(text)
+		if text == "" {
+			continue
+		}
+		lines = append(lines, summaryEntry(text, entry.ID, budget))
+	}
+	return lines
+}
+
+// summaryFinalTip returns the last recorded integration commit in the
+// ledger's registration order. It is the compatibility fallback for a
+// publisher without the integration-head seam: briefs that integrate out of
+// registration order leave the ledger's last commit behind the tree's actual
+// head, so a publisher that can observe its tree is read instead.
+func summaryFinalTip(entries []BriefHandoffEntry) string {
+	tip := ""
+	for _, entry := range entries {
+		if entry.Result != nil && entry.Result.Commit != "" {
+			tip = entry.Result.Commit
+		}
+	}
+	return tip
+}
+
+// errFinalTreeUnobservable reports a fix-pr round whose final integration
+// tree could not be observed: the gate and the summary refuse to bind or
+// validate another tip in place of a tree they cannot read.
+var errFinalTreeUnobservable = errors.New("harness: the round's final integration tree could not be observed")
+
+// finalIntegrationTip resolves the tip the round's summary binds to and the
+// final-validation gate checks: the integration tree's own head when the
+// publisher's head seam is present — the tree's integration order, which is
+// not the ledger's when briefs integrate out of registration order — and the
+// ledger's last recorded integration commit when the publisher has no such
+// seam. An observation failure propagates rather than falling back to the
+// ledger, because validating another tip would vouch for a tree the round is
+// not publishing.
+func (c *Coordinator) finalIntegrationTip(ctx context.Context) (string, error) {
+	if reader, ok := c.publisher.(IntegrationHeadReader); ok {
+		return reader.IntegrationHead(ctx)
+	}
+	return summaryFinalTip(c.briefs.HandoffEntries()), nil
+}
+
+// summaryTipBindingPrefix names the machine-readable body line that binds a
+// follow-up summary to the integration tree it describes: the exact commit
+// the round's validation ran against and the round's publication pushes. The
+// line carries the OID alone, so a parser reads it without prose ambiguity.
+const summaryTipBindingPrefix = "Round final integration tip: "
+
+// summaryTipBinding returns the integration tip a summary body binds to, and
+// empty when the body carries no usable binding line. The binding is what
+// lets marker reconciliation tell the round's own summary for the tree it is
+// about to publish from the publisher's earlier summary for a tree it no
+// longer holds: a match that binds another tip is not a receipt for this
+// publication.
+func summaryTipBinding(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		rest, ok := strings.CutPrefix(line, summaryTipBindingPrefix)
+		if !ok {
+			continue
+		}
+		tip := strings.TrimSpace(rest)
+		if tip == "" || strings.ContainsAny(tip, " \t") {
+			return ""
+		}
+		return tip
+	}
+	return ""
+}
+
+// errFinalTreeUnvalidated reports a fix-pr round whose final integration tree
+// carries no passing local check. The round's validate → summarize → publish
+// order requires validation evidence for the exact tree the summary describes
+// and the round publishes, so an unvalidated tree posts no summary and
+// publishes nothing.
+var errFinalTreeUnvalidated = errors.New("harness: the round's final integration tree has no passing local check")
+
+// gateFixPRFinalTreeValidation enforces the validation evidence at the
+// publication boundary both the finish and the soft-stop path share: the tree
+// the round would publish must carry at least one passing local check — a
+// completed check that exited 0. A check that ran against another tip
+// validated another state, a dispatch that never produced an exit status is no
+// run at all, and a check that ran and failed (a nonzero exit) is fresh failing
+// evidence, not validation of this tree: the gate refuses to publish a tree
+// whose only check rejected it. A round with no integration tree has nothing to
+// validate — publication decides that ending — so the gate reads the
+// integration tree's own head, and a tree it cannot observe is refused rather
+// than checked in another tip's place.
+func (c *Coordinator) gateFixPRFinalTreeValidation(ctx context.Context) error {
+	tip, err := c.finalIntegrationTip(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errFinalTreeUnobservable, err)
+	}
+	if tip == "" || c.finalTreeValidated(tip) {
+		return nil
+	}
+	return fmt.Errorf("%w at %s", errFinalTreeUnvalidated, shortCommitHead(tip))
+}
+
+// finalTreeValidated reports whether at least one passing local check ran
+// against the integration tip: a completed run whose exit status is 0. A
+// completed-but-failing check (a nonzero exit) is evidence the tree failed
+// validation, not that it was validated, so it does not satisfy the gate; a
+// dispatch that never produced an exit status is no run at all.
+func (c *Coordinator) finalTreeValidated(tip string) bool {
+	for _, outcome := range c.checks.outcomes(tip) {
+		if completedRun(outcome.status, outcome.exitCode) && outcome.exitCode == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// summaryCheckCounts renders the round's recorded check outcomes for one
+// integration tip as the sentence tail: how many completed checks ran
+// against that tip and how many of them passed. A check that ran against
+// another tip validated another state, so it is not counted here. A
+// completed run with a nonzero exit is counted as run and not as passed, and
+// a dispatch that never produced a result is no outcome at all.
+func summaryCheckCounts(outcomes []checkOutcome, tip string) string {
+	completed, passed := 0, 0
+	for _, outcome := range outcomes {
+		if !completedRun(outcome.status, outcome.exitCode) {
+			continue
+		}
+		completed++
+		if outcome.exitCode == 0 {
+			passed++
+		}
+	}
+	noun := "checks"
+	if completed == 1 {
+		noun = "check"
+	}
+	where := "the round's final integration snapshot"
+	if tip != "" {
+		where = "the integration snapshot at " + shortCommitHead(tip)
+	}
+	return fmt.Sprintf("%d recorded %s ran against %s, %d passed", completed, noun, where, passed)
+}
+
+// summaryLine bounds one untrusted text to a single line: control characters
+// are stripped, line breaks collapse to spaces, and the result is trimmed.
+func summaryLine(value string) string {
+	var b strings.Builder
+	for _, r := range value {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteRune(' ')
+		case r < 0x20 || r == 0x7f:
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// summaryEntry renders one bounded summary line: the text, then the brief
+// ID it belongs to. The whole line stays within the round's per-line budget,
+// so no untrusted text can grow the summary without limit.
+func summaryEntry(text, briefID string, budget int) string {
+	prefix := "- "
+	suffix := " (brief " + briefID + ")"
+	limit := budget - len(prefix) - len(suffix) - len(truncatedMark)
+	if limit < 0 {
+		limit = 0
+	}
+	return prefix + truncateBounded(text, limit) + suffix
+}
+
+// postFixPRSummary posts one follow-up summary body on the run's pinned
+// pull request through the publisher's comment seam, in trusted control
+// before the round's publication. The model-facing forge surface stays
+// read-only, so the summary travels the publisher's broker route instead —
+// never a model-callable write. An empty body, or a publisher without the
+// seam, posts no summary: the seam is additive, and its absence is not a
+// failure.
+func (c *Coordinator) postFixPRSummary(ctx context.Context, body string) error {
+	commenter, ok := c.publisher.(PullRequestCommenter)
+	if !ok || body == "" {
+		return nil
+	}
+	return commenter.CommentPullRequest(ctx, body)
+}
+
+func (c *Coordinator) postFixPRSummaryForPublication(ctx context.Context, inv executor.Invocation) error {
+	if inv.Mode != courierv1alpha1.ModeFixPR {
+		return nil
+	}
+	if checker, ok := c.publisher.(PublishableWorkChecker); ok {
+		hasWork, err := checker.HasPublishableWork(ctx)
+		if err != nil {
+			return fmt.Errorf("harness: fix-pr publishable work check failed: %w", err)
+		}
+		if !hasWork {
+			return nil
+		}
+	}
+	body, err := c.fixPRSummaryBody(ctx, c.summaryRoundFor(inv))
+	if err != nil {
+		return err
+	}
+	if err := c.postFixPRSummary(ctx, body); err != nil {
+		return fmt.Errorf("harness: fix-pr summary comment failed: %w", err)
+	}
+	return nil
+}
+
 // finish applies the declared outcome. Publication is the coordinator's own
 // trusted act, never the model's: the declared "changes" outcome reaches the
 // publisher only here, and a publish failure classifies the run — a blocked
 // world is NeedsHuman, transport failure is an infrastructure failure for
 // the operator to relaunch, and a declared-changes-with-no-work ending is a
-// workload failure. For a run whose goal opens its pull request (#844), the
+// workload failure. On a fix-pr run the round's final integration tree must
+// carry a passing local check before its summary posts and it publishes:
+// the validation gate precedes the summary, so an unvalidated tree posts no
+// summary and publishes nothing — a workload failure. The round's follow-up
+// summary posts through the publisher's comment seam before the publication —
+// trusted control, never the model-facing read-only forge surface — and a summary
+// that cannot post ends the run classified rather than pushing a head whose
+// round summary is missing. The summary is rendered once the round's work is
+// done, so it describes the whole round, and it reaches the pull request
+// before the round's single push. A publisher that can report publishable
+// work suppresses the summary when a declared changes outcome has no work
+// behind it, so a no-change attempt posts no summary claiming it prepared
+// changes.
+// For a run whose goal opens its pull request (#844), the
 // published head then reaches the broker's pull-request creation route
 // through the engine's OpenPullRequest seam, with the model-declared title
 // and body: the broker enforces the linkage and criterion-evidence body
@@ -1068,6 +1526,31 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 				Kind:   courierv1alpha1.NativeResultInfrastructureFailed,
 				Reason: "the coordinator declared changes but this build has no publication path",
 				Err:    errors.New("harness: publication is not configured"),
+			}
+		}
+		if inv.Mode == courierv1alpha1.ModeFixPR {
+			// The round's validate → summarize → publish order is enforced
+			// at its boundary: an unvalidated final tree posts no summary
+			// and publishes nothing.
+			if err := c.gateFixPRFinalTreeValidation(ctx); err != nil {
+				if errors.Is(err, errFinalTreeUnobservable) {
+					return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: err}
+				}
+				return executor.HarnessResult{
+					Kind:   courierv1alpha1.NativeResultWorkloadFailed,
+					Reason: err.Error(),
+				}
+			}
+			if err := c.postFixPRSummaryForPublication(ctx, inv); err != nil {
+				var blocked *PublicationBlockedError
+				if errors.As(err, &blocked) {
+					return executor.HarnessResult{
+						Kind:    courierv1alpha1.NativeResultBlockedExternal,
+						Outcome: executor.OutcomeBlockedExternal,
+						Reason:  blocked.Error(),
+					}
+				}
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: err}
 			}
 		}
 		publication, err := c.publisher.Publish(ctx)
@@ -1091,6 +1574,25 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 		reason := "published through the broker"
 		if publication.AlreadyPublished {
 			reason = "publication already confirmed at " + publication.OID
+		}
+		if inv.Mode == courierv1alpha1.ModeFixPR && c.status != nil {
+			// A fix-pr round published nothing while its briefs completed, so
+			// the confirmed publication is the run's first evidence of a
+			// pushed commit — and the first durable record of the round's
+			// completed briefs. It is recorded here, through the trusted
+			// status seam, so the run's last commit names the head the round
+			// pushed and the completed briefs name integration commits the
+			// world now holds beneath it. An incarnation that completed no
+			// briefs records nothing: the broker replaces the checkpoint
+			// wholesale, and an empty record must never erase the durable
+			// record an earlier incarnation left.
+			completed := c.briefs.CompletedBriefs()
+			if len(completed) > 0 {
+				checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: completed}
+				if err := c.status.CheckpointPublished(ctx, checkpoint, publication.OID); err != nil {
+					return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: the published head was not recorded: %w", err)}
+				}
+			}
 		}
 		if opensPullRequest(inv.Mode) {
 			// The identity write is load-bearing for the published claim,
@@ -1220,7 +1722,11 @@ var escalationReasonRedactor = func() *courierlog.Redactor {
 // like finish, then derives the outcome from the world — changes iff the
 // broker's live observation shows the work ref holding a tip beyond the
 // admission anchor, confirmed through the publisher (whose re-confirm is
-// idempotent); otherwise no_change_needed. A broker publication block
+// idempotent); otherwise no_change_needed. A fix-pr round carries the same
+// validation gate as the declared finish: its tree publishes only after a
+// passing local check has validated it, under the round's summary, and an
+// unvalidated tree publishes nothing — a workload failure. A broker
+// publication block
 // promotes the outcome to blocked_external. For a run whose goal opens its
 // pull request, the derived changes ending never claims published: the
 // pull-request body is the model's declaration and the latch never has one,
@@ -1242,11 +1748,31 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 	if err != nil {
 		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: soft stop could not observe the work ref: %w", err)}
 	}
-	if !beyond {
+	// A fix-pr round integrates its briefs into the pod-local tree and
+	// publishes once, after its summary, so the work ref can still sit at
+	// the admission anchor while the tree holds the round's unpublished
+	// work. That work is not ordinary pre-existing state: a soft stop must
+	// publish it under the round's summary, never silently drop it.
+	localWork, localWorkChecked := false, false
+	if !beyond && inv.Mode == courierv1alpha1.ModeFixPR && c.publisher != nil {
+		if checker, ok := c.publisher.(PublishableWorkChecker); ok {
+			localWorkChecked = true
+			hasWork, err := checker.HasPublishableWork(ctx)
+			if err != nil {
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: fix-pr publishable work check failed: %w", err)}
+			}
+			localWork = hasWork
+		}
+	}
+	if !beyond && !localWork {
+		reason := "soft stop: the work ref holds no tip beyond the admission anchor"
+		if localWorkChecked {
+			reason = "soft stop: the work ref holds no tip beyond the admission anchor and the integration tree holds no new work"
+		}
 		return executor.HarnessResult{
 			Kind:    courierv1alpha1.NativeResultNoChange,
 			Outcome: executor.OutcomeNoChangeNeeded,
-			Reason:  "soft stop: the work ref holds no tip beyond the admission anchor",
+			Reason:  reason,
 		}
 	}
 	if c.publisher == nil {
@@ -1254,6 +1780,33 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 			Kind:   courierv1alpha1.NativeResultInfrastructureFailed,
 			Reason: "soft stop found work beyond the admission anchor but this build has no publication path",
 			Err:    errors.New("harness: publication is not configured"),
+		}
+	}
+	if inv.Mode == courierv1alpha1.ModeFixPR {
+		// The soft-stop publication path carries the same guarantee as the
+		// declared finish: the round's tree publishes only after a passing
+		// local check has validated it, under the round's summary.
+		if err := c.gateFixPRFinalTreeValidation(ctx); err != nil {
+			if errors.Is(err, errFinalTreeUnobservable) {
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: err}
+			}
+			return executor.HarnessResult{
+				Kind:   courierv1alpha1.NativeResultWorkloadFailed,
+				Reason: err.Error(),
+			}
+		}
+		if _, ok := c.publisher.(PublishableWorkChecker); ok {
+			if err := c.postFixPRSummaryForPublication(ctx, inv); err != nil {
+				var blocked *PublicationBlockedError
+				if errors.As(err, &blocked) {
+					return executor.HarnessResult{
+						Kind:    courierv1alpha1.NativeResultBlockedExternal,
+						Outcome: executor.OutcomeBlockedExternal,
+						Reason:  blocked.Error(),
+					}
+				}
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: err}
+			}
 		}
 	}
 	publication, err := c.publisher.Publish(ctx)
@@ -1267,6 +1820,22 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 			}
 		}
 		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: soft stop publication failed: %w", err)}
+	}
+	if inv.Mode == courierv1alpha1.ModeFixPR && c.status != nil {
+		// The round's completed briefs are recorded when the round
+		// publishes: before this point their commits exist only in the
+		// pod-local tree, and a checkpoint must never present work the
+		// world does not hold. An incarnation that completed no briefs
+		// records nothing: the broker replaces the checkpoint wholesale,
+		// and an empty record must never erase the durable record an
+		// earlier incarnation left.
+		completed := c.briefs.CompletedBriefs()
+		if len(completed) > 0 {
+			checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: completed}
+			if err := c.status.CheckpointPublished(ctx, checkpoint, publication.OID); err != nil {
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: the published head was not recorded: %w", err)}
+			}
+		}
 	}
 	reason := "soft stop: published through the broker"
 	if publication.AlreadyPublished {
@@ -1815,28 +2384,41 @@ func (c *Coordinator) runDelegate(ctx context.Context, call ToolCall, result Too
 	}
 	integration, err := c.packAndIntegrate(ctx, registered, dispatchedTip, summary)
 	if err != nil {
-		// A rejected artifact is untrusted data and the brief fails; the
-		// fixed rejection category is the tool-visible result. The registry
-		// keeps the ID spent, so corrected work re-delegates under a new ID.
+		// A rejected artifact is untrusted data, and the brief fails with the
+		// fixed tool-visible result either way. The registry keeps the ID
+		// spent, so corrected work re-delegates under a new ID.
 		result.IsError = true
 		result.Content = safeToolError(err)
 		return result
 	}
 	outcome := summary + "\n[no committed changes; nothing integrated]"
 	if integration.Changed {
-		outcome = fmt.Sprintf("%s\n[integrated as %s and published]", summary, integration.Commit)
+		// The publication is named only where it happened: every other mode
+		// published this brief's head before this record, while a fix-pr
+		// round publishes once, after the round's summary.
+		if c.fixPRMode {
+			outcome = fmt.Sprintf("%s\n[integrated as %s]", summary, integration.Commit)
+		} else {
+			outcome = fmt.Sprintf("%s\n[integrated as %s and published]", summary, integration.Commit)
+		}
 	}
 	// The delegate's actual outcome is retained under the stable brief ID;
-	// the recorded commit is the local integration commit, and publication
-	// of it has already been confirmed by the broker.
+	// the recorded commit is the local integration commit the brief
+	// produced.
 	c.briefs.RecordResult(registered.ID, BriefResult{BriefID: registered.ID, Summary: outcome, Commit: integration.Commit})
 	// §7: the completed brief — and, when the broker confirmed the remote
 	// publication, that confirmed OID as lastCommit — is recorded through the
 	// trusted status path. The unit is not acknowledged complete until the
 	// write is durable; a persistent write failure fails the brief even
 	// though its work is on the branch, because an unacknowledged unit is
-	// re-read from the world first on resume.
-	if c.status != nil {
+	// re-read from the world first on resume. A fix-pr round is the
+	// exception: its briefs commit into the pod-local tree and the round
+	// publishes once, after its summary, so the completed-brief record is
+	// written when the round publishes. A checkpoint must never present a
+	// commit the world does not hold as completed work — the prepared tree
+	// is staging, not a durable record — and a round whose tree is lost is
+	// reopened from the world, not claimed complete from the record.
+	if c.status != nil && !c.fixPRMode {
 		lastCommit := ""
 		if integration.Changed {
 			lastCommit = integration.Commit
@@ -1854,8 +2436,12 @@ func (c *Coordinator) runDelegate(ctx context.Context, call ToolCall, result Too
 
 // packAndIntegrate closes one brief: dispatch the fixed pack task that
 // renders the workspace's committed state as the brief's result bundle, then
-// validate and integrate it, then publish the integration head through the
-// broker (§7's commit-per-brief cadence). An artifact with no committed
+// validate and integrate it, and — outside fix-pr — publish the integration
+// head through the broker (§7's commit-per-brief cadence). A fix-pr round
+// integrates its briefs into the local integration tree and publishes once,
+// at the end: the round's one summary must describe the whole round and must
+// reach the pull request before the round's first push. Every other mode
+// publishes per brief, as the cadence requires. An artifact with no committed
 // changes integrates nothing and is not an error.
 func (c *Coordinator) packAndIntegrate(ctx context.Context, brief Brief, dispatchedTip, summary string) (Integration, error) {
 	if c.publisher == nil {
@@ -1888,10 +2474,25 @@ func (c *Coordinator) packAndIntegrate(ctx context.Context, brief Brief, dispatc
 	if !integration.Changed {
 		return integration, nil
 	}
-	if _, err := c.publisher.Publish(ctx); err != nil {
+	if c.fixPRMode {
+		// The round publishes once, after its summary: this brief's
+		// integration commit stays in the local integration tree until the
+		// round's work is done and its summary has reached the pull request.
+		return integration, nil
+	}
+	if err := c.publishIntegratedBrief(ctx); err != nil {
 		return Integration{}, err
 	}
 	return integration, nil
+}
+
+// publishIntegratedBrief publishes one integrated brief's head through the
+// publisher. Every mode but fix-pr publishes directly, as the per-brief
+// cadence (§7) requires, because the integration tree is local to this pod
+// and an unpublished brief is lost when the pod dies.
+func (c *Coordinator) publishIntegratedBrief(ctx context.Context) error {
+	_, err := c.publisher.Publish(ctx)
+	return err
 }
 
 // runBrief drives one sub-agent session. It reports whether the brief

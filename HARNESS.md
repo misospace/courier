@@ -1202,17 +1202,23 @@ recorded terminal result, including one still integrating — gates exit. The
 latch stops new `runDelegate` calls only; the request is polled at step
 boundaries and inside the existing per-operation brief-wait poll, with no new
 timer, busy loop, or wall-clock bound. Stop ordering is serve, durable ack,
-stop new briefs, let in-flight briefs reach terminal and integrate and publish,
-end the model loop, reconcile status debt, flush active operations, derive the
+stop new briefs, let in-flight briefs reach terminal and integrate, publish
+each integrated brief where the mode publishes per brief, end the model loop,
+reconcile status debt, flush active operations, derive the
 outcome, and exit. The soft-stop finish derives `changes`, `no_change_needed`,
 or `blocked_external` from the work-ref snapshot beyond the admission anchor
-via the existing broker snapshot, not from a model declaration. For a run
+via the existing broker snapshot, not from a model declaration. A fix-pr round
+integrates locally and publishes once, so the soft-stop finish also treats
+work integrated into the round's private tree as work to publish while the
+work ref still sits at the anchor — under the round's summary and its
+validation gate — and never silently drops it. For a run
 whose goal opens its pull request, a derived changes ending never claims
 published: the pull-request body is the model's declaration and the latch has
 none to substitute, so the run parks `NeedsHuman` with the branch published
 and a relaunch or human opens the pull request (#844). `ctx`
 cancellation (SIGTERM) remains a separate path and is never conflated with
-soft-stop; the boundary preserves per-brief publication and never deletes the
+soft-stop; the boundary preserves the per-brief publication of every mode but
+fix-pr, whose round publishes once with its summary, and never deletes the
 pod (#238).
 
 ## 5. Native harness and worker protocol
@@ -1323,7 +1329,11 @@ verification of the pull request and CI. The coordinator publishes
 through the broker, never through a worker. Completed briefs may publish before
 control returns; local validation therefore runs on a freshly materialized
 snapshot of the published integration head before declaring completion, not as
-a claim that every publication was preceded by coordinator validation.
+a claim that every publication was preceded by coordinator validation. A
+fix-pr round is the exception: it integrates its briefs into the local tree,
+posts the round's one summary, and publishes once with the round — and only
+after a completed local check has validated the round's final integration
+tree, on both the declared finish and the soft-stop path.
 
 **Repair resumes.** A run the operator resumes for a mechanical-CI repair is a
 new model session, not a continued one. The earlier session's transcript does
@@ -2095,7 +2105,14 @@ tree; the broker confirms a non-force fast-forward publication; then trusted
 control records the completed brief and the confirmed remote OID through the
 trusted status path. The local commit is a work product; only a
 broker-confirmed remote OID is recorded as `lastCommit`. A local commit is not
-a published commit, and a failed push advances no checkpoint. If the status
+a published commit, and a failed push advances no checkpoint. A fix-pr round
+is the exception: its briefs commit into the private tree — staging, not a
+durable record — and the completed-brief record is written when the round
+publishes once with its summary, naming the confirmed remote OID and the
+integration commits the published head now holds; a checkpoint never presents
+a commit the world does not hold as completed work, so a round whose tree is
+lost is reopened from the world on relaunch rather than claimed complete. If
+the status
 write fails, retry idempotently and do not acknowledge the unit complete
 until it is durable. The durability gate is mechanical, not
 model-respected: a status write that failed through its retry budget is

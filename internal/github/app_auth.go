@@ -72,6 +72,30 @@ func (m *InstallationTokenMinter) Identity() (owner, endpoint string) {
 	return m.credential.owner, m.credential.endpoint.String()
 }
 
+// BotLogin resolves the GitHub App bot login (app-slug[bot]) this minter's
+// installation publishes as, so the trusted operator can project it into a
+// run's credentials document for the broker to attribute comment provenance.
+// The login is the app slug returned by the installation lookup the minter
+// already performs before minting; an installation token cannot discover it
+// from the API, because that lookup requires an app JWT or a federated
+// credential. It verifies the installation (cached) first, so the slug is
+// settled, and refuses an empty slug rather than projecting an unusable
+// identity.
+func (m *InstallationTokenMinter) BotLogin(ctx context.Context) (string, error) {
+	c := m.credential
+	if err := c.verifyInstallation(ctx, c.now()); err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	slug := c.appSlug
+	c.mu.Unlock()
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		return "", errors.New("GitHub App installation lookup returned no app slug")
+	}
+	return slug + "[bot]", nil
+}
+
 // Mint exchanges an app assertion for a token restricted to the requested repositories and permissions.
 func (m *InstallationTokenMinter) Mint(ctx context.Context, repositories []string, permissions map[string]string) (string, time.Time, error) {
 	c := m.credential
@@ -158,6 +182,7 @@ type installationCredential struct {
 	appID          int64
 	installationID int64
 	owner          string
+	appSlug        string
 	privateKey     *rsa.PrivateKey
 	endpoint       *url.URL
 	client         *http.Client
@@ -432,11 +457,17 @@ func (c *installationCredential) lookupInstallation(ctx context.Context, now tim
 		Account struct {
 			Login string `json:"login"`
 		} `json:"account"`
+		AppSlug string `json:"app_slug"`
 	}
 	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result)
 	_ = resp.Body.Close()
 	if decodeErr != nil || strings.TrimSpace(result.Account.Login) == "" || !strings.EqualFold(result.Account.Login, c.owner) {
 		err = errors.New("GitHub App installation account does not match the configured repository owner")
+	}
+	if err == nil {
+		c.mu.Lock()
+		c.appSlug = strings.TrimSpace(result.AppSlug)
+		c.mu.Unlock()
 	}
 	return err
 }

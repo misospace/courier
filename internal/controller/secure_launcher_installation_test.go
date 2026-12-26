@@ -29,13 +29,15 @@ type installationMintCall struct {
 }
 
 type fixedInstallationTokenMinter struct {
-	calls     int
-	mints     []installationMintCall
-	token     string
-	expiresAt time.Time
-	err       error
-	owner     string
-	endpoint  string
+	calls       int
+	mints       []installationMintCall
+	token       string
+	expiresAt   time.Time
+	err         error
+	owner       string
+	endpoint    string
+	botLogin    string
+	botLoginErr error
 }
 
 func (m *fixedInstallationTokenMinter) Identity() (string, string) {
@@ -55,6 +57,41 @@ func (m *fixedInstallationTokenMinter) Mint(_ context.Context, repositories []st
 		return "", time.Time{}, m.err
 	}
 	return fmt.Sprintf("%s-%d", m.token, m.calls), m.expiresAt, nil
+}
+
+func (m *fixedInstallationTokenMinter) BotLogin(_ context.Context) (string, error) {
+	if m.botLoginErr != nil {
+		return "", m.botLoginErr
+	}
+	return m.botLogin, nil
+}
+
+// TestEnsureInstallationTokenCredentialRefusesUnresolvedBotLogin pins that a
+// pass whose bot-login resolution fails writes no credentials Secret: the
+// document carries the projected login or the run has none, never a document
+// whose provenance the broker cannot attribute.
+func TestEnsureInstallationTokenCredentialRefusesUnresolvedBotLogin(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	run := secureRun("bot-login-refusal")
+	registration, err := secureRegistry().Select(run.Spec.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := installationPolicy(run, registration, "Acme/Widgets", "Acme/Widgets")
+	run.Status.PublicationPolicy = policy
+	minter := &fixedInstallationTokenMinter{token: "initial-token", expiresAt: now.Add(2 * time.Hour), botLoginErr: errors.New("installation lookup refused")}
+	control, c := secureControl(t, run)
+	control.Config.InstallationTokenMinter = minter
+	control.Config.Now = func() time.Time { return now }
+
+	if err := control.ensureCredentialsCopy(context.Background(), run); err == nil {
+		t.Fatal("ensureCredentialsCopy with an unresolved bot login error = nil, want error")
+	}
+	secret := &corev1.Secret{}
+	key := types.NamespacedName{Namespace: run.Namespace, Name: topology.CredentialsSecretName(run.Name)}
+	if err := c.Get(context.Background(), key, secret); err == nil {
+		t.Fatal("a credentials Secret exists despite the unresolved bot login")
+	}
 }
 
 func installationPolicy(run *courier.CoderRun, registration *forge.Registration, baseRepo, workRepo string) *courier.PublicationPolicy {
@@ -112,7 +149,7 @@ func TestEnsureInstallationTokenCredential(t *testing.T) {
 	}
 	policy := installationPolicy(run, registration, "Acme/Widgets", "Acme/Widgets")
 	run.Status.PublicationPolicy = policy
-	minter := &fixedInstallationTokenMinter{token: "initial-token", expiresAt: now.Add(2 * time.Hour)}
+	minter := &fixedInstallationTokenMinter{token: "initial-token", expiresAt: now.Add(2 * time.Hour), botLogin: "courier[bot]"}
 	control, c := secureControl(t, run)
 	control.Config.InstallationTokenMinter = minter
 	control.Config.Now = func() time.Time { return now }
@@ -128,6 +165,9 @@ func TestEnsureInstallationTokenCredential(t *testing.T) {
 	if document.Version != topology.InstallationTokenDocumentVersion ||
 		document.Owner != "Acme" || document.Endpoint != "https://api.github.com/" || len(document.Entries) != 1 {
 		t.Fatalf("installation token document = %+v", document)
+	}
+	if document.BotLogin != "courier[bot]" {
+		t.Fatalf("installation token document bot login = %q, want the projected app bot login", document.BotLogin)
 	}
 	entry, ok := document.Entry(policy.BaseRepo)
 	if !ok || entry.Token != "initial-token-1" || entry.ExpiresAt != minter.expiresAt || entry.ReadToken != "initial-token-2" || entry.ReadExpiresAt != minter.expiresAt {

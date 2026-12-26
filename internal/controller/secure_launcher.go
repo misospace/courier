@@ -1254,10 +1254,15 @@ func (s *SecureControl) ensureInstallationTokenCredential(ctx context.Context, r
 		}
 		entries = append(entries, topology.InstallationTokenEntry{Repository: capability.repository, Token: token, ExpiresAt: expiresAt, ReadToken: readToken, ReadExpiresAt: readExpiresAt})
 	}
+	botLogin, err := s.Config.InstallationTokenMinter.BotLogin(ctx)
+	if err != nil {
+		return fmt.Errorf("secure topology: resolve installation bot login: %w", err)
+	}
 	document := topology.InstallationTokenDocument{
 		Version:  topology.InstallationTokenDocumentVersion,
 		Owner:    baseOwner,
 		Endpoint: registration.Endpoint,
+		BotLogin: botLogin,
 		Entries:  entries,
 	}
 	secret, err := topology.InstallationTokenCredentials(run, document)

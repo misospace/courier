@@ -414,9 +414,12 @@ type WorkItemLabelMutator interface {
 // an attributed marker it cannot tie to its own publisher.
 type PublisherResolver interface {
 	// AuthenticatedPublisher reports the login the provider's credential
-	// authenticates as. An empty login means the credential cannot provide a
-	// trustworthy publisher identity, which a caller must read as unknown.
-	AuthenticatedPublisher(ctx context.Context) (string, error)
+	// authenticates as for the owner/name repository the identity is resolved
+	// for: a publishing identity is a property of a credential and a
+	// repository, not of the credential alone. An empty login means the
+	// credential cannot provide a trustworthy publisher identity, which a
+	// caller must read as unknown.
+	AuthenticatedPublisher(ctx context.Context, repo string) (string, error)
 }
 
 // Provider interface remains the model-influenced forge surface.

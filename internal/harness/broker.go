@@ -14,6 +14,7 @@ import (
 	"time"
 
 	courier "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/forge"
 	couriergit "github.com/misospace/courier/internal/git"
 )
 
@@ -22,12 +23,14 @@ import (
 // the persisted policy, and control supplies OIDs it derived itself. The
 // status path is served by the broker's separate trusted listener.
 const (
-	brokerPathSnapshot       = "/v1/git/snapshot"
-	brokerPathImport         = "/v1/bundles/import"
-	brokerPathPublish        = "/v1/publication"
-	brokerPathPullRequest    = "/v1/pull-requests"
-	brokerPathStatus         = "/trusted/v1/status"
-	brokerPathControlRequest = "/trusted/v1/control-request"
+	brokerPathSnapshot            = "/v1/git/snapshot"
+	brokerPathImport              = "/v1/bundles/import"
+	brokerPathPublish             = "/v1/publication"
+	brokerPathPullRequest         = "/v1/pull-requests"
+	brokerPathPullRequestCmt      = "/v1/pull-requests/comment"
+	brokerPathPullRequestComments = "/v1/pull-requests/comments"
+	brokerPathStatus              = "/trusted/v1/status"
+	brokerPathControlRequest      = "/trusted/v1/control-request"
 )
 
 // Broker API header names.
@@ -398,6 +401,51 @@ func (b *BrokerClient) CreatePullRequest(ctx context.Context, oid, title, body s
 	}
 	result.Coverage = resp.Header.Get(headerCriteriaCoverage)
 	return result, nil
+}
+
+// CommentPullRequest asks the broker to post one comment on the run's pinned
+// fix-pr pull request. This is the trusted control path's forge write for the
+// follow-up summary: the route authenticates the run's control identity, and
+// the broker's policy engine confirms the pinned PR identity and exact live
+// head before the forge write and re-verifies after it. The model-facing forge
+// surface stays read-only, so the summary travels this route instead. The
+// broker's response, never the transport outcome, decides whether the comment
+// landed.
+func (b *BrokerClient) CommentPullRequest(ctx context.Context, body string) error {
+	payload, err := json.Marshal(struct {
+		Body string `json:"body"`
+	}{Body: body})
+	if err != nil {
+		return &BrokerCallError{Category: "request is malformed"}
+	}
+	resp, err := b.do(ctx, http.MethodPost, brokerPathPullRequestCmt, map[string]string{"Content-Type": "application/json"}, payload)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// ListPullRequestComments reads the broker's complete comment listing on the
+// run's pinned fix-pr pull request. This is the trusted control path's
+// marker-dedup read for the follow-up summary: the broker's policy engine
+// confirms the pinned PR identity and exact live head under a fresh
+// observation before the forge read, so the listing describes the pull request
+// the run owns. Control reconciles this round's notice markers against it
+// before posting and again after an ambiguous post, never by guessing from the
+// transport outcome. The decode bound is the server's response bound.
+func (b *BrokerClient) ListPullRequestComments(ctx context.Context) ([]forge.Comment, error) {
+	resp, err := b.do(ctx, http.MethodGet, brokerPathPullRequestComments, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var comments []forge.Comment
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&comments); err != nil {
+		// A malformed answer is deterministic: retrying cannot repair it.
+		return nil, &BrokerCallError{Category: "comment listing response is malformed"}
+	}
+	return comments, nil
 }
 
 // PublicationBlockedError reports a publication the world will not allow: a

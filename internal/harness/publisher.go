@@ -10,6 +10,7 @@ import (
 
 	"github.com/misospace/courier/internal/devenv"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/forge"
 	couriergit "github.com/misospace/courier/internal/git"
 )
 
@@ -43,7 +44,9 @@ type SnapshotProvider func(context.Context) (Snapshot, error)
 // artifacts and cannot publish (HARNESS.md §5).
 type Publisher interface {
 	// Integrate validates one completed brief's untrusted bundle against the
-	// dispatched snapshot tip and commits one local integration commit.
+	// dispatched snapshot tip and commits one local integration commit. It
+	// publishes nothing: publication is the round's own act, reached
+	// through Publish.
 	Integrate(ctx context.Context, req IntegrationRequest) (Integration, error)
 	// Publish fast-forwards the pinned work ref to the integration head
 	// through the broker and returns the broker-confirmed publication.
@@ -59,6 +62,35 @@ type Publisher interface {
 // never a silent skip.
 type PullRequestOpener interface {
 	OpenPullRequest(ctx context.Context, title, body string, draft bool) (PullRequest, error)
+}
+
+// PullRequestCommenter is the publication engine's optional pull-request
+// comment seam: it posts one trusted-control comment on the run's pinned
+// fix-pr pull request through the broker. Like PullRequestOpener, the
+// Publisher interface stays the two-method snapshot/publication contract
+// every fixture implements; the finish flow discovers this seam from the
+// engine it already holds, so a publisher without it simply posts no comment
+// — the seam is additive, and the model-facing forge surface stays read-only.
+type PullRequestCommenter interface {
+	CommentPullRequest(ctx context.Context, body string) error
+}
+
+// PublishableWorkChecker is the publication engine's optional seam that
+// reports whether the integration tree holds work beyond the seeded tip
+// that Publish would publish. The finish flow uses it to suppress the
+// fix-pr follow-up summary when a declared changes outcome has no work
+// behind it — a no-change attempt posts no summary.
+type PublishableWorkChecker interface {
+	HasPublishableWork(ctx context.Context) (bool, error)
+}
+
+// IntegrationHeadReader is the publication engine's optional seam for the head
+// of new integrated work: the commit the round's summary binds to and the tree
+// the final-validation gate checks. The Publisher interface stays the two-method
+// contract every fixture implements; a publisher without this seam falls back to
+// the ledger's last recorded integration commit.
+type IntegrationHeadReader interface {
+	IntegrationHead(ctx context.Context) (string, error)
 }
 
 // PublicationEngine is the trusted control-side implementation of the
@@ -262,6 +294,38 @@ func (e *PublicationEngine) Publish(ctx context.Context) (Publication, error) {
 	return Publication{}, &PublicationBlockedError{Reason: "the live work ref did not settle across reconciliation rounds; refusing to race it"}
 }
 
+// HasPublishableWork implements the PublishableWorkChecker seam: it reports
+// whether the integration tree holds NEW integrated work beyond the seeded
+// tip. A head still at the seed means no new work was prepared this
+// incarnation, whether Publish would answer ErrNothingToPublish or confirm an
+// already-published tip idempotently — either way there is no new work for
+// the fix-pr follow-up summary to describe. An engine that was never prepared
+// seeds from the live world first, exactly as Publish does, so the verdict
+// never depends on whether a snapshot had been rendered yet.
+func (e *PublicationEngine) HasPublishableWork(ctx context.Context) (bool, error) {
+	if !e.seeded {
+		if _, err := e.seed(ctx); err != nil {
+			return false, err
+		}
+	}
+	head, _, err := e.tree.PublishBundle(ctx)
+	if err != nil {
+		return false, err
+	}
+	return head != e.seedTip, nil
+}
+
+// IntegrationHead implements the IntegrationHeadReader seam for new integrated
+// work. It returns empty at the seeded tip or before preparation, when there is
+// nothing new to validate or summarize; it never seeds from the broker.
+func (e *PublicationEngine) IntegrationHead(ctx context.Context) (string, error) {
+	head, err := e.publicationHead(ctx)
+	if err != nil || head == "" || head == e.seedTip {
+		return "", err
+	}
+	return head, nil
+}
+
 // OpenPullRequest opens the run's pull request through the broker's pull-
 // request creation route (#842). It publishes first: the route pins the pull
 // request head to the exact live work tip, so the head it cites must be a
@@ -284,6 +348,165 @@ func (e *PublicationEngine) OpenPullRequest(ctx context.Context, title, body str
 		return PullRequest{}, e.classify(err, "the pull request creation")
 	}
 	return pr, nil
+}
+
+// CommentPullRequest posts one comment on the run's pinned fix-pr pull
+// request through the broker's comment route, reconciled by the body's
+// first-line round marker so a lost response never duplicates the summary.
+// It is the trusted control path's forge write for the follow-up summary:
+// the broker confirms the pinned PR identity and exact live head before the
+// write and re-verifies after it, and the model-facing forge surface stays
+// read-only.
+//
+// A summary body that binds an integration tip (the native path's
+// "Round final integration tip" line) is checked against the tree this round
+// would publish before anything posts: a body describing another tree is an
+// internal inconsistency, refused rather than posted, because the pull
+// request would carry a receipt for a tree it never receives.
+//
+// The marker dedup is what lets a lost response stop being a duplicate:
+// before posting, the comment listing is read and a marker match is settled
+// as a receipt (the summary already landed for this tree, post nothing), an
+// unverifiable match (delivery uncertain — withhold the post rather than risk
+// a duplicate), or no match (post). A receipt binds to a tree: the
+// publisher's own summary for a different integration tip — an earlier round
+// whose tree was lost and redone — is not a receipt for this publication, so
+// the round posts the summary describing the tree it is about to publish. A
+// listing that could not be read completely is never
+// proof the summary is missing, so a failed listing refuses the post; and a
+// transport-class post failure — the comment may have landed — is reconciled
+// against a fresh listing under the same verdicts before the original
+// error is returned. A body with no first line carries no marker and posts
+// directly. The post itself stays a single attempt, deliberately not wrapped
+// in the transport retry loop: a comment is not idempotent at the forge. A
+// transient failure is classified as a transient publication error and a
+// definite broker refusal as a blocked world, exactly like the rest of the
+// publication taxonomy; the caller decides the ending.
+func (e *PublicationEngine) CommentPullRequest(ctx context.Context, body string) error {
+	marker := commentMarker(body)
+	head, err := e.publicationHead(ctx)
+	if err != nil {
+		return e.classify(err, "the integration head observation")
+	}
+	if binding := summaryTipBinding(body); binding != "" && binding != head {
+		return fmt.Errorf("harness: the summary binds integration tip %s but the publication target is %s", binding, head)
+	}
+	if marker != "" {
+		existing, err := e.broker.ListPullRequestComments(ctx)
+		if err != nil {
+			return e.classify(err, "the pull request comment listing")
+		}
+		verdict := reconcileMarker(existing, marker, head)
+		if verdict == markerReceipt {
+			// This round's summary for this tree already landed: post nothing.
+			return nil
+		}
+		if verdict == markerUnverified {
+			return unverifiedMarkerBlocked()
+		}
+	}
+	if err := e.broker.CommentPullRequest(ctx, body); err != nil {
+		if marker != "" && isBrokerRetryable(err) {
+			// The comment may have landed before the response was
+			// lost: reconcile against the listing instead of guessing.
+			if landed, err := e.broker.ListPullRequestComments(ctx); err == nil {
+				verdict := reconcileMarker(landed, marker, head)
+				if verdict == markerReceipt {
+					return nil
+				}
+				if verdict == markerUnverified {
+					return unverifiedMarkerBlocked()
+				}
+			}
+		}
+		return e.classify(err, "the pull request comment")
+	}
+	return nil
+}
+
+// publicationHead resolves the integration head this engine would publish
+// now: the tree's HEAD when the engine is prepared, and empty when it was
+// never prepared. An unprepared engine has no publication target, so a
+// binding-bearing summary refuses against it while a body without a binding
+// posts as before.
+func (e *PublicationEngine) publicationHead(ctx context.Context) (string, error) {
+	if !e.seeded {
+		return "", nil
+	}
+	return e.tree.Head(ctx)
+}
+
+// commentMarker returns the body's exact first line — the round marker a
+// follow-up summary carries — and empty when the body has no first line.
+func commentMarker(body string) string {
+	if idx := strings.IndexByte(body, '\n'); idx >= 0 {
+		body = body[:idx]
+	}
+	if strings.TrimSpace(body) == "" {
+		return ""
+	}
+	return body
+}
+
+// markerVerdict is what a comment listing says about a round marker.
+type markerVerdict int
+
+const (
+	// markerAbsent says no comment the listing carries matches the marker.
+	markerAbsent markerVerdict = iota
+	// markerReceipt says the publisher's own marker comment for this
+	// publication target is on the pull request: the summary describing the
+	// tree about to publish already landed. A match binding another tree is
+	// not a receipt.
+	markerReceipt
+	// markerUnverified says a marker comment is on the pull request but its
+	// author is unverifiable: the comment may be this run's own earlier post
+	// or a stranger's quotation of the marker, and the listing cannot tell
+	// the two apart, so it settles nothing either way.
+	markerUnverified
+)
+
+// reconcileMarker reports what the listing says about the marker for the
+// publication target `head`. The trusted
+// listing carries the authenticated publisher's own comments beside any
+// comment whose author it cannot verify, so a match with a non-empty author is
+// a receipt and a match with an empty author is unverifiable. A receipt binds
+// to a tree: a publisher-authored match whose body binds a different
+// integration tip than `head` describes another tree — the publisher's own
+// earlier summary for a round whose tree was lost and redone — and settles
+// nothing for this publication. A receipt wins
+// over an unverifiable match: the summary is confirmed landed whatever else
+// the listing carries.
+func reconcileMarker(comments []forge.Comment, marker string, head string) markerVerdict {
+	unverified := false
+	for _, comment := range comments {
+		if commentMarker(comment.Body) != marker {
+			continue
+		}
+		if strings.TrimSpace(comment.Author) == "" {
+			unverified = true
+			continue
+		}
+		if binding := summaryTipBinding(comment.Body); binding != "" && binding != head {
+			continue
+		}
+		return markerReceipt
+	}
+	if unverified {
+		return markerUnverified
+	}
+	return markerAbsent
+}
+
+// unverifiedMarkerBlocked reports the withheld post of an unverifiable marker
+// match as a blocked world: this round's summary may already be on the pull
+// request, or the marker may be a stranger's quotation of it, and the listing
+// cannot tell the two apart. Delivery is uncertain, a duplicate post is not
+// recoverable, and the condition needs a resolution the run cannot take, so
+// the run ends classified rather than posting blindly or pushing a head whose
+// round summary cannot be confirmed.
+func unverifiedMarkerBlocked() error {
+	return &PublicationBlockedError{Reason: "the round marker is on a comment whose author the listing cannot verify; the summary post is withheld and delivery is uncertain"}
 }
 
 // expectedTip derives the expected work tip for this incarnation's first

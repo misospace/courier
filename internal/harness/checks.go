@@ -77,6 +77,34 @@ type checkEntry struct {
 	done    chan struct{}
 }
 
+// checkOutcome is one recorded check's terminal status, its exit code, and
+// the integration tip the check ran against.
+type checkOutcome struct {
+	status   string
+	exitCode int
+	tip      string
+}
+
+// outcomes returns the registry's recorded check outcomes for one integration
+// tip, in dispatch order: the status and exit code every check that ran
+// against that tip recorded. A check that ran against another tip validated
+// another state, so it is not an outcome for this one. A dispatch that never
+// produced a result contributes no outcome — it never ran to an exit status,
+// so it is neither a completed run nor a pass.
+func (r *checkRegistry) outcomes(tip string) []checkOutcome {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]checkOutcome, 0, len(r.order))
+	for _, key := range r.order {
+		entry, ok := r.entries[key]
+		if !ok || entry.receipt == nil || entry.receipt.tip != tip {
+			continue
+		}
+		out = append(out, checkOutcome{status: entry.receipt.status, exitCode: entry.receipt.exitCode, tip: entry.receipt.tip})
+	}
+	return out
+}
+
 // checkRegistry tracks check receipts by state key. The registry is what
 // makes concurrent runCheck calls safe: the first caller at a key installs
 // the active entry before dispatching, so every other caller with the same

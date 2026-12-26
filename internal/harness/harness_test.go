@@ -716,6 +716,8 @@ type pullRequestCall struct {
 	draft bool
 }
 
+// Integrate records the request and reports one integration commit. It
+// publishes nothing: publication is the round's own act.
 func (p *mockPublisher) Integrate(_ context.Context, req IntegrationRequest) (Integration, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

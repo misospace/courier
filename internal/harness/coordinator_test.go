@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/protocol"
 )
 
 // pullRequestDeclaration is the declared changes title/body a resolve-issue
@@ -18,6 +20,337 @@ import (
 var pullRequestDeclaration = &declaredPullRequest{
 	title: "Resolve issue #7",
 	body:  "Closes #7. Ships the fix.",
+}
+
+// fixPRRoundGateway scripts a fix-pr round with two briefs: each brief is
+// delegated, works on the worker, and returns its own result text, so the
+// round's summary can be checked against both briefs.
+func fixPRRoundGateway(t *testing.T) *Gateway {
+	t.Helper()
+	delegate := func(id, objective string) gatewayResponse {
+		return gatewayResponse{body: sse(
+			contentChunk("delegating"),
+			toolCallChunk(0, "call-"+id, toolDelegate, fmt.Sprintf(`{"id":%q,"role":"coder","objective":%q,"successCheck":"tests pass"}`, id, objective)),
+			finishChunk("tool_calls"),
+		)}
+	}
+	work := gatewayResponse{body: sse(
+		contentChunk("working"),
+		toolCallChunk(0, "call-shell", toolShell, `{"command":"echo work"}`),
+		finishChunk("tool_calls"),
+	)}
+	done := func(text string) gatewayResponse {
+		return gatewayResponse{body: sse(contentChunk(text), finishChunk("stop"))}
+	}
+	gateway, _, cleanup := gatewayFor(
+		delegate("b1", "Repair the parser"),
+		work,
+		done("repaired the parser"),
+		delegate("b2", "Harden the parser"),
+		work,
+		done("hardened the parser"),
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes"}`), finishChunk("stop"))},
+	)
+	t.Cleanup(cleanup)
+	return gateway
+}
+
+// TestFixPRRoundPostsOneSummaryAndPublishesOnce drives a fix-pr round with
+// two briefs through the real delegation path: the briefs integrate into the
+// local tree without publishing, the round posts one summary that names both
+// of them, and the round publishes once, after that summary.
+func TestFixPRRoundPostsOneSummaryAndPublishesOnce(t *testing.T) {
+	gateway := fixPRRoundGateway(t)
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	worker.packArtifact = []byte("bundle-bytes")
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Publisher: publisher,
+		Snapshot:  snapshotProvider("snap-tip"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	// The round's final integration tree carries its completed local check:
+	// the publication boundary refuses an unvalidated tree.
+	recordCheck(coordinator, "round-check", "commit-2", protocol.ResultCompleted, 0)
+
+	result := coordinator.Run(context.Background(), inv)
+	if result.Outcome != executor.OutcomeChanges || result.Err != nil {
+		t.Fatalf("result = %+v, want a declared changes ending", result)
+	}
+	if publisher.integrations != 2 {
+		t.Fatalf("integrations = %d, want one per brief", publisher.integrations)
+	}
+	if publisher.publishes != 1 {
+		t.Fatalf("publishes = %d, want the round published once", publisher.publishes)
+	}
+	if publisher.commentPosts != 1 || publisher.comments != 1 {
+		t.Fatalf("comment posts = %d landed comments = %d, want exactly one summary for the round", publisher.commentPosts, publisher.comments)
+	}
+	if !reflect.DeepEqual(publisher.order, []string{"integrate", "integrate", "comment", "publish"}) {
+		t.Fatalf("seam order = %q, want the summary before the round's single publish", publisher.order)
+	}
+	marker := fixPRSummaryMarker(inv.RunName, inv.HeadSHA)
+	if !strings.HasPrefix(publisher.commentedBody, marker) {
+		t.Fatalf("commented body = %q, want the round's marker as its first line", publisher.commentedBody)
+	}
+	// The summary describes the whole round: both briefs' objectives and
+	// both briefs' results.
+	for _, want := range []string{"Repair the parser", "Harden the parser", "repaired the parser", "hardened the parser", "abc123def456"} {
+		if !strings.Contains(publisher.commentedBody, want) {
+			t.Fatalf("commented body = %q, want it to name %q", publisher.commentedBody, want)
+		}
+	}
+}
+
+// TestFixPRRoundRecordsThePublishedHeadOnlyAfterTheRoundPublishes pins the
+// durable record of a fix-pr round: while the round's briefs complete nothing
+// is pushed and their commits exist only in the pod-local tree, so the
+// checkpoint records them only when the round publishes — a checkpoint must
+// never present a commit the world does not hold as completed work — and the
+// confirmed publication is recorded once, naming the head the round pushed.
+func TestFixPRRoundRecordsThePublishedHeadOnlyAfterTheRoundPublishes(t *testing.T) {
+	gateway := fixPRRoundGateway(t)
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	worker.packArtifact = []byte("bundle-bytes")
+	publisher := &summaryGatePublisher{hasWork: true}
+	transport := &recordingStatusTransport{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Publisher: publisher,
+		Snapshot:  snapshotProvider("snap-tip"),
+		Status:    NewStatusReporter(transport, testControlUID, testWorkerUID, 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	// The round's final integration tree carries its completed local check:
+	// the publication boundary refuses an unvalidated tree.
+	recordCheck(coordinator, "round-check", "commit-2", protocol.ResultCompleted, 0)
+
+	if result := coordinator.Run(context.Background(), inv); result.Err != nil {
+		t.Fatalf("result = %+v, want a declared changes ending", result)
+	}
+	var checkpoints []StatusPatch
+	for _, patch := range transport.sent() {
+		if patch.Checkpoint != nil {
+			checkpoints = append(checkpoints, patch)
+		}
+	}
+	if len(checkpoints) != 1 {
+		t.Fatalf("checkpoint patches = %d, want exactly one: the round's completed briefs are recorded when the round publishes, never while their commits are pod-local", len(checkpoints))
+	}
+	final := checkpoints[0]
+	if final.LastCommit != "remote-1" {
+		t.Fatalf("last commit = %q, want the confirmed publication OID", final.LastCommit)
+	}
+	if len(final.Checkpoint.CompletedBriefs) != 2 {
+		t.Fatalf("completed briefs = %d, want the round's two briefs", len(final.Checkpoint.CompletedBriefs))
+	}
+	for _, brief := range final.Checkpoint.CompletedBriefs {
+		if brief.Commit == "" {
+			t.Fatalf("brief %s commit = %q, want the integration commit the published head now holds", brief.ID, brief.Commit)
+		}
+	}
+}
+
+// TestFixPRSummaryFailureLeavesTheRoundUnrecorded pins the recovery contract
+// of the failed summary post: the round's prepared work stays in the pod-local
+// tree, nothing publishes, and the durable record claims no completed brief —
+// the prepared tree is staging, not a completed-work record. A restart then
+// reopens the work from the world instead of trusting a claim the world cannot
+// confirm, and the run's ending surfaces the delivery failure.
+func TestFixPRSummaryFailureLeavesTheRoundUnrecorded(t *testing.T) {
+	t.Run("a transient comment failure ends the run without a record", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: true, commentErr: brokerUnavailable()}
+		transport := &recordingStatusTransport{}
+		coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+		inv := testInvocation()
+		inv.Mode = courierv1alpha1.ModeFixPR
+		inv.HeadSHA = "abc123def456"
+
+		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+		if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+			t.Fatalf("result = %+v, want an infrastructure failure", result)
+		}
+		if publisher.publishes != 0 {
+			t.Fatalf("publishes = %d, want none: a round whose summary cannot post does not push", publisher.publishes)
+		}
+		for _, patch := range transport.sent() {
+			if patch.Checkpoint != nil {
+				t.Fatal("no completed-brief record may name an unpublished round: the durable record must not present pod-local work as completed")
+			}
+		}
+	})
+
+	t.Run("a withheld summary ends the run blocked-external without a record", func(t *testing.T) {
+		publisher := &summaryGatePublisher{hasWork: true, commentErr: &PublicationBlockedError{Reason: "summary withheld"}}
+		transport := &recordingStatusTransport{}
+		coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+		inv := testInvocation()
+		inv.Mode = courierv1alpha1.ModeFixPR
+		inv.HeadSHA = "abc123def456"
+
+		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+		if result.Kind != courierv1alpha1.NativeResultBlockedExternal || result.Outcome != executor.OutcomeBlockedExternal {
+			t.Fatalf("result = %+v, want a blocked-external ending", result)
+		}
+		if publisher.publishes != 0 {
+			t.Fatalf("publishes = %d, want none: a withheld summary does not push", publisher.publishes)
+		}
+		for _, patch := range transport.sent() {
+			if patch.Checkpoint != nil {
+				t.Fatal("no completed-brief record may name an unpublished round")
+			}
+		}
+	})
+}
+
+// TestFixPRFinishRefusesAnUnvalidatedFinalTree pins the round's validate →
+// summarize → publish order at the finish boundary: a declared changes
+// outcome whose final integration tree carries no completed local check —
+// not even one that ran against another tip — posts no summary and publishes
+// nothing. The run ends classified, never with an unvalidated tree pushed.
+func TestFixPRFinishRefusesAnUnvalidatedFinalTree(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+	// A check that ran against another tip validated that other state, and
+	// a dispatch that never produced an exit status is no run at all.
+	recordCheck(coordinator, "stale-check", "commit-0", protocol.ResultCompleted, 0)
+	recordCheck(coordinator, "never-ran", "commit-1", protocol.ResultFailed, -1)
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultWorkloadFailed {
+		t.Fatalf("result = %+v, want a workload failure for an unvalidated final tree", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither: an unvalidated tree posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
+}
+
+// TestFixPRFinishRefusesAFailedFinalCheck pins the gate's validation semantics
+// at the finish boundary: a check that ran against the final integration tree
+// and failed — a nonzero exit — is fresh failing evidence, not validation. A
+// round whose final tree carries only failed checks posts no summary and
+// publishes nothing, even though a check did run against that exact tree.
+func TestFixPRFinishRefusesAFailedFinalCheck(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+	// The only check against the final tree ran and failed: a nonzero exit is
+	// evidence the tree failed validation, not that it was validated.
+	recordCheck(coordinator, "failed-check", "commit-1", protocol.ResultFailed, 1)
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultWorkloadFailed {
+		t.Fatalf("result = %+v, want a workload failure for a final tree whose only check failed", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither: a tree whose only check failed posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
+}
+
+// TestFinishRecordsNoCheckpointWithoutCompletedBriefs pins the guard on the
+// publication record: an incarnation that completed no briefs writes no
+// checkpoint, even when its publication confirms the world's evidence. The
+// broker replaces the checkpoint wholesale, and an empty record from a
+// recovery incarnation must never erase the durable record an earlier
+// incarnation left.
+func TestFinishRecordsNoCheckpointWithoutCompletedBriefs(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: false}
+	transport := &recordingStatusTransport{}
+	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultPublished {
+		t.Fatalf("result = %+v, want the recovered publication confirmed", result)
+	}
+	if publisher.publishes != 1 {
+		t.Fatalf("publishes = %d, want the world's evidence confirmed once", publisher.publishes)
+	}
+	for _, patch := range transport.sent() {
+		if patch.Checkpoint != nil {
+			t.Fatal("an incarnation that completed no brief must not write an empty checkpoint over the record an earlier incarnation left")
+		}
+	}
+}
+
+// TestFixPRRoundWithoutWorkPostsNoSummary pins the other side: a brief whose
+// artifact carries no committed changes integrates nothing, so the round
+// posts no summary claiming it prepared changes.
+func TestFixPRRoundWithoutWorkPostsNoSummary(t *testing.T) {
+	gateway, _, cleanup := gatewayFor(
+		gatewayResponse{body: sse(
+			contentChunk("delegating"),
+			toolCallChunk(0, "call-b1", toolDelegate, `{"id":"b1","role":"coder","objective":"Repair the parser","successCheck":"tests pass"}`),
+			finishChunk("tool_calls"),
+		)},
+		gatewayResponse{body: sse(contentChunk("work done"), finishChunk("stop"))},
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	// No pack artifact: the brief produced no committed work, so nothing is
+	// integrated and no summary describes prepared changes.
+	publisher := &summaryGatePublisher{hasWork: false}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Publisher: publisher,
+		Snapshot:  snapshotProvider("snap-tip"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	coordinator.Run(context.Background(), inv)
+	if publisher.commentPosts != 0 {
+		t.Fatalf("comment posts = %d, want none: a brief that changed nothing prepares no summary", publisher.commentPosts)
+	}
+	if publisher.integrations != 0 {
+		t.Fatalf("integrations = %d, want none: an empty artifact integrates nothing", publisher.integrations)
+	}
 }
 
 // relaunchPublisher stands in for the broker's idempotent create route: the

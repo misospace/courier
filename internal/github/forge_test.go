@@ -174,7 +174,9 @@ func TestProviderCommentWorkItem(t *testing.T) {
 func TestProviderAuthenticatedPublisher(t *testing.T) {
 	var refuse bool
 	var seenAuth string
+	var paths []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
 		if r.Method != http.MethodGet || r.URL.Path != "/user" {
 			http.NotFound(w, r)
 			return
@@ -196,17 +198,143 @@ func TestProviderAuthenticatedPublisher(t *testing.T) {
 	}
 	p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL, CredentialRef: "secret/gh"}, client)
 
-	login, err := p.AuthenticatedPublisher(context.Background())
+	login, err := p.AuthenticatedPublisher(context.Background(), "acme/demo")
 	if err != nil || login != "courier-bot" {
 		t.Fatalf("AuthenticatedPublisher() = %q, %v", login, err)
 	}
 	if seenAuth != "Bearer token" {
 		t.Fatalf("authorization = %q, want the posting credential", seenAuth)
 	}
+	if len(paths) != 1 || paths[0] != "/user" {
+		t.Fatalf("request paths = %v, want the account read", paths)
+	}
 
 	refuse = true
-	if _, err := p.AuthenticatedPublisher(context.Background()); err == nil {
+	if _, err := p.AuthenticatedPublisher(context.Background(), "acme/demo"); err == nil {
 		t.Fatal("AuthenticatedPublisher() on a refused lookup error = nil, want error")
+	}
+}
+
+// TestProviderAuthenticatedPublisherInstallation pins that an installation
+// credential resolves its publisher through the repository's installation —
+// the app's bot login — because an installation token cannot read the account
+// endpoint, and that the resolution never falls back to that endpoint.
+func TestProviderAuthenticatedPublisherInstallation(t *testing.T) {
+	var paths []string
+	var seenAuth string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/acme/demo/installation" {
+			http.NotFound(w, r)
+			return
+		}
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"app_slug":"courier"}`)
+	}))
+	defer server.Close()
+
+	source := &testInstallationSource{token: "installation-token"}
+	client, err := NewBrokerInstallationClient(BrokerInstallationAuth{Owner: "acme", Endpoint: server.URL, HTTPClient: server.Client()}, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL}, client)
+
+	login, err := p.AuthenticatedPublisher(context.Background(), "acme/demo")
+	if err != nil || login != "courier[bot]" {
+		t.Fatalf("AuthenticatedPublisher() = %q, %v, want the app's bot login", login, err)
+	}
+	if len(paths) != 1 || paths[0] != "/repos/acme/demo/installation" {
+		t.Fatalf("request paths = %v, want only the installation read", paths)
+	}
+	if seenAuth != "Bearer installation-token" {
+		t.Fatalf("authorization = %q, want the installation token", seenAuth)
+	}
+	if len(source.repositories) != 1 || source.repositories[0] != "acme/demo" {
+		t.Fatalf("token repositories = %v, want the resolved repository", source.repositories)
+	}
+}
+
+// TestProviderAuthenticatedPublisherInstallationFails pins that a refused
+// installation read leaves the publisher unverifiable: an error, never an
+// empty login, and never a fallback to the account endpoint an installation
+// token cannot read.
+func TestProviderAuthenticatedPublisherInstallationFails(t *testing.T) {
+	var paths []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"message":"Forbidden"}`)
+	}))
+	defer server.Close()
+
+	source := &testInstallationSource{token: "installation-token"}
+	client, err := NewBrokerInstallationClient(BrokerInstallationAuth{Owner: "acme", Endpoint: server.URL, HTTPClient: server.Client()}, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL}, client)
+
+	login, err := p.AuthenticatedPublisher(context.Background(), "acme/demo")
+	if err == nil {
+		t.Fatal("AuthenticatedPublisher() on a refused installation read error = nil, want error")
+	}
+	if login != "" {
+		t.Fatalf("AuthenticatedPublisher() = %q, want an empty login alongside the error", login)
+	}
+	if len(paths) != 1 || paths[0] != "/repos/acme/demo/installation" {
+		t.Fatalf("request paths = %v, want only the installation read", paths)
+	}
+}
+
+// TestProviderAuthenticatedPublisherInstallationWithoutAppSlug pins that an
+// installation response naming no app slug is an error: a publisher login
+// must never be an empty string a caller could read as a verified absence.
+func TestProviderAuthenticatedPublisherInstallationWithoutAppSlug(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"app_slug":""}`)
+	}))
+	defer server.Close()
+
+	source := &testInstallationSource{token: "installation-token"}
+	client, err := NewBrokerInstallationClient(BrokerInstallationAuth{Owner: "acme", Endpoint: server.URL, HTTPClient: server.Client()}, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL}, client)
+
+	login, err := p.AuthenticatedPublisher(context.Background(), "acme/demo")
+	if err == nil {
+		t.Fatal("AuthenticatedPublisher() on an installation response without an app slug error = nil, want error")
+	}
+	if login != "" {
+		t.Fatalf("AuthenticatedPublisher() = %q, want an empty login alongside the error", login)
+	}
+}
+
+// TestProviderAuthenticatedPublisherUsesProjectedBotLogin pins the primary
+// identity path: a broker client carrying the operator-projected App bot login
+// answers the publisher from it without an API call, because GitHub gates the
+// installation read that names the login on a JWT or federated credential.
+func TestProviderAuthenticatedPublisherUsesProjectedBotLogin(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s: the projected login must not trigger an installation read", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+
+	source := &testInstallationSource{token: "installation-token"}
+	client, err := NewBrokerInstallationClient(BrokerInstallationAuth{Owner: "acme", Endpoint: server.URL, BotLogin: "courier[bot]", HTTPClient: server.Client()}, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL}, client)
+
+	login, err := p.AuthenticatedPublisher(context.Background(), "acme/demo")
+	if err != nil || login != "courier[bot]" {
+		t.Fatalf("AuthenticatedPublisher() = %q, %v, want the projected bot login", login, err)
 	}
 }
 

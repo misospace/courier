@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/misospace/courier/internal/forge"
@@ -355,6 +356,149 @@ func (a *ForgeAdapter) UpdatePullRequest(ctx context.Context, number int, in Upd
 		return errors.New("forge adapter: pull request identity changed during metadata update")
 	}
 	return nil
+}
+
+// CommentPullRequest posts one comment on the pinned fix-pr pull request. It
+// is the ForgeAdapter facet of the trusted control path's forge write: the
+// PolicyEngine has already confirmed the pinned PR identity and exact live
+// head, so this gates on the pinned policy (fix-pr mode and the pinned PR
+// number), requires the provider's comment capability, and delegates the
+// write to the provider on the pinned base repository. A provider without the
+// comment capability answers forge.ErrUnsupported rather than faking a post.
+func (a *ForgeAdapter) CommentPullRequest(ctx context.Context, number int, body string) error {
+	if number != a.p.PRNumber || a.p.Mode != ModeFixPR {
+		return errors.New("forge adapter: pull request comment is outside pinned policy")
+	}
+	if !a.provider.Capabilities().Available(forge.CapabilityComment).Available {
+		return forge.ErrUnsupported
+	}
+	if _, err := a.provider.CommentPullRequest(ctx, forge.PullRequestRef{Repo: a.base.Canonical, Number: number}, body); err != nil {
+		return &providerFailure{message: "forge adapter: comment pull request failed", cause: err}
+	}
+	return nil
+}
+
+// completeCommentLister is the optional completeness facet of a provider's
+// comment listing: the forge-neutral Provider interface keeps ListComments
+// bounded, so a provider that bounds its conversation read reports whether
+// the listing was complete through this facet instead of truncating silently.
+type completeCommentLister interface {
+	ListCommentsComplete(context.Context, forge.PullRequestRef) ([]forge.Comment, bool, error)
+}
+
+// incompleteCommentListingError marks a comment listing that stopped at the
+// provider's page bound: comments beyond it were never seen, so the listing
+// can never rule out a marker hidden past the bound. The read left the world
+// unobserved, so it classifies as transient availability — the listing fails
+// closed — and never as a verified absence.
+type incompleteCommentListingError struct{}
+
+func (incompleteCommentListingError) Error() string {
+	return "comment listing stopped at the provider's page bound"
+}
+func (incompleteCommentListingError) TransientAvailability() bool { return true }
+
+// unverifiablePublisherError marks a comment listing whose publisher identity
+// could not be verified: the provider offers no identity resolution, the
+// credential cannot answer, or it answers with an empty login. The provenance
+// of every listed comment is then unknown, so the listing fails closed — the
+// world was never observed, hence transient availability — rather than answer
+// with comments whose authorship cannot be tied to this run's publisher.
+type unverifiablePublisherError struct{}
+
+func (unverifiablePublisherError) Error() string {
+	return "publisher identity is unverifiable"
+}
+func (unverifiablePublisherError) TransientAvailability() bool { return true }
+
+// authenticatedPublisher resolves the forge login this adapter's provider
+// credential publishes as for the canonical repository, so a listing's
+// provenance can be tied to the identity that writes the summary. No identity
+// resolution, a failed resolution, and an empty login all leave the publisher
+// unverifiable, which the comment listing fails closed on: a marker match with
+// unverified provenance must never suppress a post.
+func (a *ForgeAdapter) authenticatedPublisher(ctx context.Context, repo string) (string, error) {
+	resolver, ok := a.provider.(forge.PublisherResolver)
+	if !ok {
+		return "", unverifiablePublisherError{}
+	}
+	login, err := resolver.AuthenticatedPublisher(ctx, repo)
+	if err != nil {
+		return "", unverifiablePublisherError{}
+	}
+	login = strings.TrimSpace(login)
+	if login == "" {
+		return "", unverifiablePublisherError{}
+	}
+	return login, nil
+}
+
+// reconcilableComments keeps the comments a marker reconciliation can act on,
+// comparing logins case-insensitively as GitHub treats account names: the
+// authenticated publisher's own writes, and any comment whose author the
+// listing cannot verify. A comment with a verified foreign author is dropped —
+// anyone can quote the marker, so a stranger's marker never reaches
+// reconciliation and never suppresses a post. An unverifiable author is kept
+// rather than dropped: the provider may be describing this run's own earlier
+// post, and a reconciliation that never saw it would read the filtered listing
+// as proof the summary is missing and post a duplicate. The reconciliation
+// tells the two apart by the author field: a marker match with a non-empty
+// author is a receipt, and a match with an empty author withholds.
+func reconcilableComments(comments []forge.Comment, publisher string) []forge.Comment {
+	kept := make([]forge.Comment, 0, len(comments))
+	for _, comment := range comments {
+		if strings.TrimSpace(comment.Author) == "" || strings.EqualFold(comment.Author, publisher) {
+			kept = append(kept, comment)
+		}
+	}
+	return kept
+}
+
+// ListComments is the Observer facet of the pinned comment listing: the
+// PolicyEngine has already confirmed the pinned PR identity and exact live
+// head, so this gates on the pinned policy (fix-pr mode and the pinned PR
+// number), requires the provider's comment-listing capability, resolves the
+// authenticated publisher, and reads the complete listing on the pinned base
+// repository. A provider without the capability answers forge.ErrUnsupported
+// rather than an empty listing. The listing carries the authenticated
+// publisher's own comments beside any comment whose author it cannot verify,
+// so marker reconciliation can tell a receipt from an uncertain match; a
+// verified foreign author never reaches it, because anyone can quote the
+// marker. A provider that cannot vouch for its publisher identity fails the
+// listing closed as transient. The read prefers the provider's completeness
+// facet when it exposes one, and an incomplete listing fails closed as
+// transient: a capped listing drops the newest comments, so marker dedup may
+// never read a truncated listing as proof of absence. A provider without the
+// facet is read through ListComments, whose Provider contract implies
+// completeness.
+func (a *ForgeAdapter) ListComments(ctx context.Context, number int) ([]forge.Comment, error) {
+	if number != a.p.PRNumber || a.p.Mode != ModeFixPR {
+		return nil, errors.New("forge adapter: comment listing is outside pinned policy")
+	}
+	canonical, err := a.readRepository(ctx, a.p.BaseRepo, forge.CapabilityListComments)
+	if err != nil {
+		return nil, err
+	}
+	publisher, err := a.authenticatedPublisher(ctx, canonical.Canonical)
+	if err != nil {
+		return nil, &providerFailure{message: "forge adapter: comments read failed", cause: err}
+	}
+	ref := forge.PullRequestRef{Repo: canonical.Canonical, Number: number}
+	if lister, ok := a.provider.(completeCommentLister); ok {
+		comments, complete, err := lister.ListCommentsComplete(ctx, ref)
+		if err != nil {
+			return nil, &providerFailure{message: "forge adapter: comments read failed", cause: err}
+		}
+		if !complete {
+			return nil, &providerFailure{message: "forge adapter: comments read failed", cause: incompleteCommentListingError{}}
+		}
+		return reconcilableComments(comments, publisher), nil
+	}
+	comments, err := a.provider.ListComments(ctx, ref)
+	if err != nil {
+		return nil, &providerFailure{message: "forge adapter: comments read failed", cause: err}
+	}
+	return reconcilableComments(comments, publisher), nil
 }
 
 func (a *ForgeAdapter) repository(name string) (forge.Repository, bool) {

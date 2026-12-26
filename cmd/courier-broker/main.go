@@ -441,7 +441,7 @@ type forgeWiring struct {
 // write-capable token. Static mode has a single deployment credential for
 // everything, so the reader is the publication adapter.
 func assembleForge(ctx context.Context, env *brokerEnv, document *topology.BrokerPolicyDocument, appMode bool, tokenSource, readSource couriergithub.InstallationTokenSource, pinnedRepositories []string, policy broker.Policy) (forgeWiring, error) {
-	provider, err := newProvider(env, document, appMode, tokenSource, pinnedRepositories, false)
+	provider, err := newProvider(ctx, env, document, appMode, tokenSource, pinnedRepositories, false)
 	if err != nil {
 		return forgeWiring{}, err
 	}
@@ -459,7 +459,7 @@ func assembleForge(ctx context.Context, env *brokerEnv, document *topology.Broke
 	}
 	reader := broker.ForgeReader(publication)
 	if appMode {
-		readProvider, err := newProvider(env, document, appMode, readSource, pinnedRepositories, true)
+		readProvider, err := newProvider(ctx, env, document, appMode, readSource, pinnedRepositories, true)
 		if err != nil {
 			return forgeWiring{}, err
 		}
@@ -474,14 +474,26 @@ func assembleForge(ctx context.Context, env *brokerEnv, document *topology.Broke
 
 // newProvider binds an App-mode client to the selected token profile; readOnly
 // also blocks write methods at the client and transport boundaries.
-func newProvider(env *brokerEnv, document *topology.BrokerPolicyDocument, appMode bool, source couriergithub.InstallationTokenSource, pinnedRepositories []string, readOnly bool) (forgeProvider, error) {
+func newProvider(ctx context.Context, env *brokerEnv, document *topology.BrokerPolicyDocument, appMode bool, source couriergithub.InstallationTokenSource, pinnedRepositories []string, readOnly bool) (forgeProvider, error) {
 	cfg := forge.ProviderConfig{Name: document.Provider.Name, Endpoint: env.providerEndpt}
 	switch env.providerType {
 	case "github":
 		if appMode {
 			owner := repositoryOwner(document.PublicationPolicy.BaseRepo)
+			// GitHub gates the installation read that names the app's bot login
+			// on a JWT or a federated credential, so provenance rides on the
+			// login the source projects from the operator-minted document.
+			botLogin := ""
+			if facet, ok := source.(couriergithub.BotLoginSource); ok {
+				login, err := facet.BotLogin(ctx)
+				if err != nil {
+					return nil, fmt.Errorf("courier-broker: resolve installation bot login: %w", err)
+				}
+				botLogin = login
+			}
 			client, err := couriergithub.NewBrokerInstallationClient(couriergithub.BrokerInstallationAuth{
 				Owner: owner, Repositories: pinnedRepositories, Endpoint: env.providerEndpt, ReadOnly: readOnly,
+				BotLogin:   botLogin,
 				HTTPClient: env.providerHTTPClient,
 			}, source)
 			if err != nil {

@@ -138,10 +138,14 @@ func contributionContextRejection(err error) *SecureNeedsHumanError {
 // the App private key; runs receive tokens, never key material. Identity
 // reports the installation owner and endpoint the minter signs for, so the
 // launcher can prove a run's pinned owner and registration endpoint before
-// any token exists.
+// any token exists. BotLogin resolves the GitHub App bot login (app-slug[bot])
+// the installation publishes as, which the launcher projects into the run's
+// credentials document so the broker can attribute comment provenance; an
+// installation token cannot discover that login from the API.
 type InstallationTokenMinter interface {
 	Mint(ctx context.Context, repositories []string, permissions map[string]string) (token string, expiresAt time.Time, err error)
 	Identity() (owner, endpoint string)
+	BotLogin(ctx context.Context) (string, error)
 }
 
 // ProviderFactory constructs the forge provider facets for one selected

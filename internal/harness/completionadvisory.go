@@ -554,6 +554,10 @@ func parseAdvisoryVerdict(text string) (verdict, reason string, err error) {
 	return shape.Verdict, truncateBounded(reason, advisoryReasonLimitBytes), nil
 }
 
+// truncatedMark is the marker truncateBounded appends to the text it cuts,
+// so a reader knows the text was bounded.
+const truncatedMark = "…[truncated]"
+
 // truncateBounded bounds a string to limit bytes on a rune boundary, marking
 // the truncation so the reader knows the text was cut.
 func truncateBounded(s string, limit int) string {
@@ -564,5 +568,5 @@ func truncateBounded(s string, limit int) string {
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + "…[truncated]"
+	return s[:cut] + truncatedMark
 }

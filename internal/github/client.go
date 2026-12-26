@@ -60,6 +60,14 @@ type Client struct {
 	readOnly        bool
 	endpointBound   bool
 	appInstallation bool
+	// botLogin is the GitHub App bot login (app-slug[bot]) this client's
+	// installation credential publishes as, supplied by the trusted operator
+	// that minted the credential. It is non-empty only when the operator
+	// resolved and projected it; an installation credential cannot discover it
+	// from the API itself, because the repository-installation lookup that
+	// carries the app slug requires an app JWT or a federated credential, which
+	// a minted installation token is not.
+	botLogin string
 }
 
 // NewClient creates a GitHub client. baseURL is normally left as
@@ -528,6 +536,26 @@ type Viewer struct {
 func (c *Client) GetViewer(ctx context.Context) (Viewer, error) {
 	var out Viewer
 	err := c.doJSON(ctx, http.MethodGet, "user", nil, &out)
+	return out, err
+}
+
+// RepositoryInstallation is the app installation serving one repository. The
+// app slug names the GitHub App whose bot publishes as the installation's
+// identity.
+type RepositoryInstallation struct {
+	AppSlug string `json:"app_slug"`
+}
+
+// GetRepositoryInstallation reads the app installation serving one repository.
+// GitHub gates this endpoint on an app JWT or a federated credential, not on a
+// minted installation token: a Courier installation credential cannot serve it,
+// so the broker resolves the publishing bot login from the operator-projected
+// document instead (see BrokerInstallationAuth.BotLogin). This read remains for
+// a credential that can authenticate with a JWT and for fixtures; it is not the
+// production App-mode path.
+func (c *Client) GetRepositoryInstallation(ctx context.Context, owner, repo string) (RepositoryInstallation, error) {
+	var out RepositoryInstallation
+	err := c.doJSON(ctx, http.MethodGet, repoEndpoint(owner, repo, "installation"), nil, &out)
 	return out, err
 }
 

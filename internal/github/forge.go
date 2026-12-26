@@ -503,10 +503,36 @@ func (p *Provider) CommentWorkItem(ctx context.Context, ref forge.WorkItemRef, b
 }
 
 // AuthenticatedPublisher reports the login this provider's credential
-// authenticates as, resolved through the same client that posts the comment.
-// An empty login leaves publisher provenance unverifiable, which a caller
-// reconciling one managed body must read as unknown rather than as a match.
-func (p *Provider) AuthenticatedPublisher(ctx context.Context) (string, error) {
+// authenticates as for the given owner/name repository, resolved through the
+// same client that posts the comment. An installation credential publishes as
+// the GitHub App's bot login, which the trusted operator resolves and projects
+// into the credentials document: an installation token cannot discover it from
+// the API, because the repository-installation lookup that carries the app slug
+// requires an app JWT or a federated credential. The projected login is used
+// directly when present; only a credential that can vouch for itself through an
+// authenticated read falls back to resolving one (a static credential reads the
+// account it authenticates as). An empty login leaves publisher provenance
+// unverifiable, which a caller reconciling one managed body must read as
+// unknown rather than as a match.
+func (p *Provider) AuthenticatedPublisher(ctx context.Context, repo string) (string, error) {
+	if p.client.appInstallation {
+		if login := strings.TrimSpace(p.client.botLogin); login != "" {
+			return login, nil
+		}
+		owner, name, err := splitRepository(repo)
+		if err != nil {
+			return "", err
+		}
+		installation, err := p.client.GetRepositoryInstallation(ctx, owner, name)
+		if err != nil {
+			return "", boundaryError(err)
+		}
+		slug := strings.TrimSpace(installation.AppSlug)
+		if slug == "" {
+			return "", fmt.Errorf("GitHub installation response is missing the app slug")
+		}
+		return slug + "[bot]", nil
+	}
 	viewer, err := p.client.GetViewer(ctx)
 	if err != nil {
 		return "", boundaryError(err)

@@ -118,6 +118,35 @@ func TestSecretInstallationTokenSourceProfiles(t *testing.T) {
 	}
 }
 
+// TestSecretInstallationTokenSourceBotLogin pins the projection the broker
+// reads for comment provenance: the login the operator minted into the
+// document, shared by the read profile, empty rather than wrong on a document
+// that carries none, and refused on a document bound to another identity.
+func TestSecretInstallationTokenSourceBotLogin(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	document := installationDocument(now)
+	document.BotLogin = "courier[bot]"
+	source := newSourceForTest(t, installationSecretReader(t, document).Build(), "ExampleOrg", func() time.Time { return now })
+	if login, err := source.BotLogin(context.Background()); err != nil || login != "courier[bot]" {
+		t.Fatalf("BotLogin() = %q, %v, want the projected login", login, err)
+	}
+	if login, err := source.ReadProfile().BotLogin(context.Background()); err != nil || login != "courier[bot]" {
+		t.Fatalf("read-profile BotLogin() = %q, %v, want the projected login", login, err)
+	}
+	legacy := installationDocument(now)
+	legacySource := newSourceForTest(t, installationSecretReader(t, legacy).Build(), "ExampleOrg", func() time.Time { return now })
+	if login, err := legacySource.BotLogin(context.Background()); err != nil || login != "" {
+		t.Fatalf("BotLogin() on a document without a login = %q, %v, want empty and no error", login, err)
+	}
+	foreign := installationDocument(now)
+	foreign.Owner = "OtherOrg"
+	foreign.BotLogin = "courier[bot]"
+	foreignSource := newSourceForTest(t, installationSecretReader(t, foreign).Build(), "ExampleOrg", func() time.Time { return now })
+	if login, err := foreignSource.BotLogin(context.Background()); err == nil || login != "" {
+		t.Fatalf("BotLogin() on a foreign-bound document = %q, %v, want a refusal", login, err)
+	}
+}
+
 func TestSecretInstallationTokenSourceValidation(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	valid := installationDocument(now)
