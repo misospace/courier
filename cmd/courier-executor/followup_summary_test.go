@@ -374,7 +374,7 @@ func summaryComments(comments []string, marker string) []string {
 // one follow-up summary and no notice of the executor's own.
 func assertOnlyTheRoundSummary(t *testing.T, comments []string) {
 	t.Helper()
-	marker := fixPRSummaryMarker(fixPRSummaryRunID, "")
+	marker := fixPRSummaryMarker(fixPRSummaryRunID, "", fixPRAttemptIdentity())
 	if len(comments) != 1 || !strings.HasPrefix(comments[0], marker) {
 		t.Fatalf("comments = %q, want exactly the round's one follow-up summary and no notice of the executor's own", comments)
 	}
@@ -395,7 +395,7 @@ func TestFixPRFollowUpSummaryReachesTheForgeBeforeTheCommitAndPush(t *testing.T)
 		t.Fatalf("verifying phase missing: %q", run.output)
 	}
 
-	marker := fixPRSummaryMarker(fixPRSummaryRunID, "")
+	marker := fixPRSummaryMarker(fixPRSummaryRunID, "", fixPRAttemptIdentity())
 	summaries := summaryComments(run.comments, marker)
 	if len(summaries) != 1 {
 		t.Fatalf("summaries = %d, want exactly 1; comments = %q", len(summaries), run.comments)
@@ -428,7 +428,7 @@ func TestFixPRFollowUpSummaryIsNotDuplicatedWhenTheResponseIsLost(t *testing.T) 
 	if run.code != exitSuccess {
 		t.Fatalf("run exit code = %d, want %d; output=%q", run.code, exitSuccess, run.output)
 	}
-	marker := fixPRSummaryMarker(fixPRSummaryRunID, "")
+	marker := fixPRSummaryMarker(fixPRSummaryRunID, "", fixPRAttemptIdentity())
 	summaries := summaryComments(run.comments, marker)
 	if len(summaries) != 1 {
 		t.Fatalf("summaries = %d, want exactly 1: a lost response must not publish a second summary; comments = %q", len(summaries), run.comments)
@@ -444,7 +444,7 @@ func TestFixPRFollowUpSummaryIsNotDuplicatedWhenTheResponseIsLost(t *testing.T) 
 // authenticated to another author when the round starts; the coordinator
 // must still post its own summary, and the run must still commit and push.
 func TestFixPRFollowUpSummaryIgnoresAForeignMarker(t *testing.T) {
-	marker := fixPRSummaryMarker(fixPRSummaryRunID, "")
+	marker := fixPRSummaryMarker(fixPRSummaryRunID, "", fixPRAttemptIdentity())
 	run := runFixPRSummaryWorkflow(t, false, []summaryComment{{
 		author: "reviewer",
 		body:   marker + "\n\nA participant quoting the round's marker line.",
@@ -463,6 +463,32 @@ func TestFixPRFollowUpSummaryIgnoresAForeignMarker(t *testing.T) {
 		if !strings.HasPrefix(run.comments[i], wantPrefix) {
 			t.Fatalf("comment %d = %q, want it to start with %q", i, run.comments[i], wantPrefix)
 		}
+	}
+}
+
+// TestFixPRFollowUpSummaryIgnoresALostAttemptSummary pins the regenerated
+// attempt: a previous attempt of the same run posted its summary and died
+// before its push, so the pull request holds a marker-first comment authored
+// by the publishing identity that describes work the remote never received.
+// The relaunched attempt carries a fresh attempt identity in its marker,
+// finds no match for it, and posts its own summary instead of pushing
+// regenerated work under the lost attempt's description.
+func TestFixPRFollowUpSummaryIgnoresALostAttemptSummary(t *testing.T) {
+	stale := fixPRSummaryMarker(fixPRSummaryRunID, "", "ffffffffffffffff")
+	run := runFixPRSummaryWorkflow(t, false, []summaryComment{{
+		author: fixPRSummaryPublisher,
+		body:   stale + "\n\nThe lost attempt's summary of work the remote never received.",
+	}})
+	if run.code != exitSuccess {
+		t.Fatalf("run exit code = %d, want %d; output=%q", run.code, exitSuccess, run.output)
+	}
+	marker := fixPRSummaryMarker(fixPRSummaryRunID, "", fixPRAttemptIdentity())
+	if summaries := summaryComments(run.comments, marker); len(summaries) != 1 {
+		t.Fatalf("summaries = %d, want the regenerated attempt's own summary; comments = %q", len(summaries), run.comments)
+	}
+	want := []string{"summary", "validation", "summary", "commit", "push-landed", "review"}
+	if !reflect.DeepEqual(run.events, want) {
+		t.Fatalf("workflow events = %q, want %q: a lost attempt's summary must not suppress the regenerated attempt's own", run.events, want)
 	}
 }
 

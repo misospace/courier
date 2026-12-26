@@ -270,15 +270,16 @@ gets no such instruction, because it has no prior head and no prior finding
 to name.
 
 The summary carries the round's marker as its exact first line: Courier's own
-notice marker, with the run that owns the round and the head the round
-prepared as its identity. The marker is what makes the summary this round's
-own, and it answers one question: has this work already been summarised? A
-round that prepared the same work keeps the marker and therefore recognizes
-the summary it already published, while a round that prepared different work
-— a retry after the control pod lost the previous attempt's local tree —
-carries a different marker and posts its own summary instead of inheriting
-the lost attempt's description of the round. The next round on the same pull
-request runs under a new run and a new marker.
+notice marker. The native marker's identity is the run that owns the round and
+the head the round prepared; the legacy marker's identity is the run beside the
+executor attempt that composed the goal, documented below. The marker is what
+makes the summary this round's own, and it answers one question: has this work
+already been summarised? A round that prepared the same work keeps the marker
+and therefore recognizes the summary it already published, while a round that
+prepared different work — a retry after the control pod lost the previous
+attempt's local tree — carries a different marker and posts its own summary
+instead of inheriting the lost attempt's description of the round. The next
+round on the same pull request runs under a new run and a new marker.
 Because it rides Courier's notice marker, a consumer that must not read
 Courier's own writes as participant feedback never reads the summary as a
 reviewer's comment.
@@ -303,7 +304,15 @@ requires the pushed head that the forge observes.
 
 The legacy executor composes the instruction, because only that path's
 coordinator can act on it. Its model holds the run's configured forge
-capability, and only that capability writes the comment.
+capability, and only that capability writes the comment. The legacy marker
+carries the run beside the identity of the executor process that composed the
+goal: the legacy summary posts before the fix commit exists, so no prepared
+head can ride it, and the attempt identity is what distinguishes regenerated
+attempts. A retry that resumes the same session keeps the marker and still
+recognizes the summary it posted, while a relaunch under the same run — one
+whose re-adopted workspace lost the previous attempt's local work — carries a
+fresh marker and posts its own summary instead of inheriting the lost
+attempt's description of the round.
 
 The native control pod's model-facing forge surface is read-only, so the
 native path does not ask the model to post. Instead, trusted control posts

@@ -82,7 +82,7 @@ func run(ctx context.Context, stdout, stderr io.Writer) int {
 		return code
 	}
 
-	cfg.Goal = applyFixPRFollowUpGoal(cfg.Goal, cfg.Mode, fixPRSummaryMarker(cfg.RunID, startCommit))
+	cfg.Goal = applyFixPRFollowUpGoal(cfg.Goal, cfg.Mode, fixPRSummaryMarker(cfg.RunID, startCommit, fixPRAttemptIdentity()))
 	cfg.Goal = applyOutcomeGateGoal(cfg.Goal, workspace.Conflict, outcomePath)
 	ready := map[string]any{
 		"adopted": workspace.Adopted,

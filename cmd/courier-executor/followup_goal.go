@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"strings"
+	"sync"
 
 	"github.com/misospace/courier/internal/forge"
 )
@@ -25,24 +28,45 @@ import (
 // fixPRSummaryScope names the producer of the follow-up summary's marker line.
 const fixPRSummaryScope = "fix-pr-summary"
 
+// fixPRAttemptIdentity is this executor process's identity among its run's
+// attempts: one token per process, stable for every retry that resumes the
+// same session, and fresh for every pod relaunch that regenerates the round's
+// work. It rides the summary marker so a lost attempt's summary is never a
+// receipt for a regenerated attempt's different work.
+var fixPRAttemptIdentity = sync.OnceValue(func() string {
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		panic("courier-executor: entropy unavailable")
+	}
+	return hex.EncodeToString(nonce)
+})
+
 // fixPRSummaryMarker returns the marker line that identifies one fix-pr
 // round's follow-up summary. It rides Courier's own notice marker prefix, so
 // a consumer that must not read Courier's writes as participant feedback never
 // reads the summary as a reviewer's comment, and the coordinator recognizes
 // its own summary when it reconciles an ambiguous post.
 //
-// The identity is the run that owns the round: a resumed or retried round
-// keeps it and therefore recognizes the summary it already published, while
-// the next round on the same pull request runs under a new run and a new
-// marker. A run without an identity falls back to the head the round started
-// from, which is the only stable identity such a round has.
-func fixPRSummaryMarker(runID, startHead string) string {
+// The identity is the run that owns the round beside the attempt of this
+// executor process that composed the goal, because the reconciliation answers
+// one question: has the work this attempt prepares already been summarised? A
+// retry that resumes the same session keeps both and therefore recognizes the
+// summary it already published, while a regenerated attempt — a pod relaunch
+// under the same run, whose re-adopted workspace lost the previous attempt's
+// local work — carries a different marker and posts its own summary instead
+// of inheriting the lost attempt's description of the round. A run without an
+// identity falls back to the head the round started from, which is the only
+// stable identity such a round has.
+func fixPRSummaryMarker(runID, startHead, attempt string) string {
 	identity := markerIdentity(runID)
 	if identity == "" {
 		identity = shortCommitHead(strings.TrimSpace(startHead))
 	}
 	if identity == "" {
 		return ""
+	}
+	if attempt = markerIdentity(attempt); attempt != "" {
+		identity += ":" + attempt
 	}
 	return forge.CourierNoticeMarkerPrefix + fixPRSummaryScope + ":" + identity + " -->"
 }
