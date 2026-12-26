@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/misospace/courier/internal/controller"
+	"github.com/misospace/courier/internal/forge"
 )
 
 // The observer's PR feedback read (#1025): the review state of one pull
@@ -611,4 +613,278 @@ func TestObserverPRFeedbackAnsweredQuestions(t *testing.T) {
 			t.Fatalf("Verdict = %q, want %q", evidence.Verdict, controller.PRFeedbackUnknown)
 		}
 	})
+}
+
+// bindingFeedbackTransport answers the PR-feedback reads of two repositories
+// under one owner that the registry routes to different endpoints: every
+// endpoint reports the same approval by the same login on the observed head,
+// and the transport records the host each read went to.
+type bindingFeedbackTransport struct {
+	hosts []string
+}
+
+func (t *bindingFeedbackTransport) Do(req *http.Request) (*http.Response, error) {
+	t.hosts = append(t.hosts, req.URL.Host)
+	body := `{}`
+	path := req.URL.Path
+	for _, repo := range []string{"acme/primary-widgets", "acme/mirror-widgets"} {
+		switch {
+		case strings.HasSuffix(path, "/repos/"+repo+"/pulls/7/reviews"):
+			body = bindingFeedbackReviews()
+		case strings.HasSuffix(path, "/repos/"+repo+"/pulls/7"):
+			body = bindingFeedbackPull(repo)
+		case strings.HasSuffix(path, "/repos/"+repo+"/issues/7/comments"),
+			strings.HasSuffix(path, "/repos/"+repo+"/pulls/7/comments"):
+			body = `[]`
+		}
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}, nil
+}
+
+// bindingFeedbackReviews is one approval by the global-trust login on the
+// observed head, attributed to no repository relationship: only the trust
+// policy can carry it.
+func bindingFeedbackReviews() string {
+	reviews, err := json.Marshal([]map[string]any{
+		{"id": 1, "state": "APPROVED", "body": "feedback body", "submitted_at": "2026-02-03T04:05:06Z", "commit_id": feedbackHead, "author_association": "NONE", "user": map[string]string{"login": "review-bot[bot]"}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(reviews)
+}
+
+// bindingFeedbackPull is the head read: the observed head, still current,
+// authored by an account independent of the trusted login.
+func bindingFeedbackPull(repo string) string {
+	return `{"number":7,"state":"open","head":{"sha":"` + feedbackHead + `","ref":"agent/run","repo":{"full_name":"` + repo + `"}},"base":{"repo":{"full_name":"` + repo + `"},"ref":"main"},"user":{"login":"courier-worker[bot]"}}`
+}
+
+// bindingFeedbackRegistry routes the two repositories under the same owner to
+// two endpoints: "primary" serves acme/primary-widgets and "mirror" serves
+// acme/mirror-widgets, each on its own host.
+func bindingFeedbackRegistry(t *testing.T) *forge.Registry {
+	t.Helper()
+	providers := `{"providers":[` +
+		`{"name":"primary","type":"github","endpoint":"https://primary.test/api/v3","credentials":{"forge-api":{"secretName":"forge-creds","key":"token"}},"serves":["acme/primary-widgets"]},` +
+		`{"name":"mirror","type":"github","endpoint":"https://mirror.test/api/v3","credentials":{"forge-api":{"secretName":"forge-creds","key":"token"}},"serves":["acme/mirror-widgets"]}` +
+		`]}`
+	registry, err := forge.Load([]byte(providers), "github")
+	if err != nil {
+		t.Fatalf("load registry: %v", err)
+	}
+	return registry
+}
+
+// TestObserverPRFeedbackGlobalTrustRegistrationBinding is the #1180 forge-
+// binding regression: the deployment routes two repositories under the same
+// owner name to different forge endpoints, and the global trust posture is
+// bound to one registration. The posture settles the approval read through
+// the bound registration — including for a repository the policy never names
+// — and never settles the approval read through the other registration, where
+// the same login names a different account that the operator never configured
+// as the reviewer.
+func TestObserverPRFeedbackGlobalTrustRegistrationBinding(t *testing.T) {
+	const bot = "review-bot[bot]"
+	var nilPolicy *controller.TrustedReviewerPolicy
+	primary, err := nilPolicy.WithGlobalTrust("acme", bot, "primary")
+	if err != nil {
+		t.Fatalf("WithGlobalTrust: %v", err)
+	}
+	mirror, err := nilPolicy.WithGlobalTrust("acme", bot, "mirror")
+	if err != nil {
+		t.Fatalf("WithGlobalTrust: %v", err)
+	}
+	tests := []struct {
+		name     string
+		repo     string
+		policy   *controller.TrustedReviewerPolicy
+		wantHost string
+		want     controller.PRFeedbackVerdict
+		wantIn   string
+	}{
+		{
+			name:     "the bound registration settles the approval read through it",
+			repo:     "acme/primary-widgets",
+			policy:   primary,
+			wantHost: "primary.test",
+			want:     controller.PRFeedbackResolved,
+			wantIn:   "1 approval(s)",
+		},
+		{
+			name:     "the same login on another endpoint does not settle",
+			repo:     "acme/mirror-widgets",
+			policy:   primary,
+			wantHost: "mirror.test",
+			want:     controller.PRFeedbackUnknown,
+			wantIn:   "approval not attributable to a human reviewer",
+		},
+		{
+			name:     "the binding follows the declared registration",
+			repo:     "acme/mirror-widgets",
+			policy:   mirror,
+			wantHost: "mirror.test",
+			want:     controller.PRFeedbackResolved,
+			wantIn:   "1 approval(s)",
+		},
+		{
+			name:     "the bound registration does not settle through the other endpoint",
+			repo:     "acme/primary-widgets",
+			policy:   mirror,
+			wantHost: "primary.test",
+			want:     controller.PRFeedbackUnknown,
+			wantIn:   "approval not attributable to a human reviewer",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			transport := &bindingFeedbackTransport{}
+			client, err := New("token", transport)
+			if err != nil {
+				t.Fatalf("build client: %v", err)
+			}
+			observer := Observer{Client: client, Registrations: bindingFeedbackRegistry(t), TrustedReviewers: tt.policy}
+			evidence, err := observer.PRFeedback(context.Background(), tt.repo, 7, feedbackHead)
+			if err != nil {
+				t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+			}
+			if evidence.Verdict != tt.want {
+				t.Fatalf("Verdict = %q, want %q (evidence: %s)", evidence.Verdict, tt.want, evidence.Evidence)
+			}
+			if tt.wantIn != "" && !strings.Contains(evidence.Evidence, tt.wantIn) {
+				t.Fatalf("Evidence = %q, want it to carry %q", evidence.Evidence, tt.wantIn)
+			}
+			if len(transport.hosts) == 0 {
+				t.Fatal("no reads recorded")
+			}
+			for _, host := range transport.hosts {
+				if host != tt.wantHost {
+					t.Fatalf("read went to %q, want the registration serving %s (%q)", host, tt.repo, tt.wantHost)
+				}
+			}
+		})
+	}
+}
+
+// TestObserverPRFeedbackLegacyTrustSettlement pins the #1180 legacy path: a
+// deployment that loaded no forge provider registry has exactly one forge
+// endpoint — the observer client's own destination — and its reads are served
+// under the legacy registration. The global trust posture settles a
+// registry-less read only when bound to that registration; a posture bound to
+// any other registration — a registry key this deployment never loaded —
+// never settles through it.
+func TestObserverPRFeedbackLegacyTrustSettlement(t *testing.T) {
+	const bot = "review-bot[bot]"
+	var nilPolicy *controller.TrustedReviewerPolicy
+	legacy, err := nilPolicy.WithGlobalTrust("acme", bot, forge.LegacyRegistration)
+	if err != nil {
+		t.Fatalf("WithGlobalTrust: %v", err)
+	}
+	other, err := nilPolicy.WithGlobalTrust("acme", bot, "ghe")
+	if err != nil {
+		t.Fatalf("WithGlobalTrust: %v", err)
+	}
+	tests := []struct {
+		name   string
+		policy *controller.TrustedReviewerPolicy
+		want   controller.PRFeedbackVerdict
+		wantIn string
+	}{
+		{
+			name:   "a posture bound to the legacy registration settles the registry-less read",
+			policy: legacy,
+			want:   controller.PRFeedbackResolved,
+			wantIn: "1 approval(s)",
+		},
+		{
+			name:   "a posture bound to another registration never settles the registry-less read",
+			policy: other,
+			want:   controller.PRFeedbackUnknown,
+			wantIn: "approval not attributable to a human reviewer",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
+					fmt.Fprint(w, bindingFeedbackReviews())
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/issues/7/comments",
+					r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/comments":
+					fmt.Fprint(w, `[]`)
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7":
+					fmt.Fprint(w, bindingFeedbackPull("acme/widgets"))
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, "token")
+			if err != nil {
+				t.Fatalf("build client: %v", err)
+			}
+			observer := Observer{Client: client, TrustedReviewers: tt.policy}
+			evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
+			if err != nil {
+				t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+			}
+			if evidence.Verdict != tt.want {
+				t.Fatalf("Verdict = %q, want %q (evidence: %s)", evidence.Verdict, tt.want, evidence.Evidence)
+			}
+			if tt.wantIn != "" && !strings.Contains(evidence.Evidence, tt.wantIn) {
+				t.Fatalf("Evidence = %q, want it to carry %q", evidence.Evidence, tt.wantIn)
+			}
+		})
+	}
+}
+
+// TestObserverPRFeedbackLegacyNamedRegistrationSettles pins that the legacy
+// sentinel is not a reserved name: when a registry IS loaded, a real
+// registration legitimately named "legacy" is an ordinary registry key, and a
+// posture bound to it settles through that registration's endpoint. The
+// sentinel and the real key share a byte string, but they cannot cross-talk —
+// the sentinel is only ever produced when no registry is loaded, and a
+// registry-loaded read always carries the serving registration's own name.
+func TestObserverPRFeedbackLegacyNamedRegistrationSettles(t *testing.T) {
+	const bot = "review-bot[bot]"
+	providers := `{"providers":[` +
+		`{"name":"legacy","type":"github","endpoint":"https://legacy.test/api/v3","credentials":{"forge-api":{"secretName":"forge-creds","key":"token"}},"serves":["acme/*"]}` +
+		`]}`
+	registry, err := forge.Load([]byte(providers), "github")
+	if err != nil {
+		t.Fatalf("load registry: %v", err)
+	}
+	var nilPolicy *controller.TrustedReviewerPolicy
+	policy, err := nilPolicy.WithGlobalTrust("acme", bot, "legacy")
+	if err != nil {
+		t.Fatalf("WithGlobalTrust: %v", err)
+	}
+	transport := &bindingFeedbackTransport{}
+	client, err := New("token", transport)
+	if err != nil {
+		t.Fatalf("build client: %v", err)
+	}
+	observer := Observer{Client: client, Registrations: registry, TrustedReviewers: policy}
+	evidence, err := observer.PRFeedback(context.Background(), "acme/primary-widgets", 7, feedbackHead)
+	if err != nil {
+		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
+	}
+	if evidence.Verdict != controller.PRFeedbackResolved {
+		t.Fatalf("Verdict = %q, want %q (evidence: %s)", evidence.Verdict, controller.PRFeedbackResolved, evidence.Evidence)
+	}
+	if !strings.Contains(evidence.Evidence, "1 approval(s)") {
+		t.Fatalf("Evidence = %q, want it to carry %q", evidence.Evidence, "1 approval(s)")
+	}
+	if len(transport.hosts) == 0 || transport.hosts[0] != "legacy.test" {
+		t.Fatalf("read went to %v, want the registration named legacy serving the repository", transport.hosts)
+	}
 }
