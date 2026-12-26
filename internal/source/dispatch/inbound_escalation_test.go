@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -794,6 +795,85 @@ func TestWorkIdentityCarriesBriefEpochForQueueBackedFollowups(t *testing.T) {
 	if strings.Contains(WorkIdentity(briefID), inboundTestBrief().DecisionNeeded) {
 		t.Fatal("the dedupe identity must not carry the delivered brief text")
 	}
+}
+
+func TestDiscoverExcludingLeavesBriefBearingGenerationsUnfenced(t *testing.T) {
+	// The wire exclusion fence is generation-granular (#1169 review): fencing a
+	// generation whose retained run carries a brief epoch would also fence a
+	// later re-transfer of that generation under a changed brief — the delivery
+	// the digest-bearing dedupe identity exists to materialize — Dispatch-side,
+	// before the identity ever applies. Brief-bearing exclusions therefore do
+	// not ride the wire; the local identity dedupe is the exact fence. Unbriefed
+	// exclusions keep the generation fence unchanged.
+	followupItem := func(id string, number, generation int, brief *source.InboundEscalationBrief) source.WorkItem {
+		task := Task{
+			Type:        "followup-pr",
+			PullRequest: &PullRequest{Repo: "acme/widgets", Number: number},
+			PRFixItem:   &PRFixItem{ID: id, Generation: generation},
+		}
+		task.inboundEscalation = brief
+		return source.WorkItem{ID: EncodeWorkID(task)}
+	}
+	briefed := followupItem("item-77", 77, 3, inboundTestBrief())
+	plain := followupItem("item-55", 55, 1, nil)
+
+	t.Run("mixed exclusions fence only the unbriefed generation", func(t *testing.T) {
+		var mu sync.Mutex
+		var fenced []string
+		var declaredVersion bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			fenced = r.URL.Query()["exclude_pr_fix"]
+			declaredVersion = r.URL.Query().Has("exclude_pr_fix_version")
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "idle", "shouldRun": false, "prFixExclusions": map[string]any{"version": 1, "skipped": []any{}}})
+		}))
+		defer server.Close()
+		client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.WithPRFixExclusions(true)
+		if _, err := client.DiscoverExcluding(context.Background(), []source.WorkItem{briefed, plain}); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		gotFenced, gotVersion := fenced, declaredVersion
+		mu.Unlock()
+		if !gotVersion {
+			t.Fatal("request declared no exclusion version while carrying an exclusion")
+		}
+		if len(gotFenced) != 1 || gotFenced[0] != "acme/widgets#55@1" {
+			t.Fatalf("exclude_pr_fix = %v, want only the unbriefed generation fenced", gotFenced)
+		}
+	})
+
+	t.Run("all brief bearing degrades to ordinary discovery", func(t *testing.T) {
+		var mu sync.Mutex
+		var hadFence, hadVersion bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hadFence = r.URL.Query().Has("exclude_pr_fix")
+			hadVersion = r.URL.Query().Has("exclude_pr_fix_version")
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "idle", "shouldRun": false})
+		}))
+		defer server.Close()
+		client, err := newTestDispatchClient(server.URL, "worker", "normal", "secret-token", time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.WithPRFixExclusions(true)
+		if _, err := client.DiscoverExcluding(context.Background(), []source.WorkItem{briefed}); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		fence, version := hadFence, hadVersion
+		mu.Unlock()
+		if fence || version {
+			t.Fatal("brief-bearing exclusions rode the wire; want ordinary discovery")
+		}
+	})
 }
 
 func TestDecodeWorkIDRejectsAMalformedBriefDigest(t *testing.T) {

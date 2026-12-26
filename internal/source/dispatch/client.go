@@ -612,6 +612,13 @@ func (c *HTTPClient) discoverWithExclusions(ctx context.Context, query url.Value
 		if err != nil || d.Type != "followup-pr" || d.PRFixID == "" || d.Generation < 1 || d.Repo == "" {
 			continue
 		}
+		if d.InboundEscalationDigest != "" {
+			// The wire fence is generation-granular: fencing a brief-bearing
+			// generation would also fence a later changed-brief re-transfer the
+			// digest-bearing WorkIdentity exists to materialize, so withhold it
+			// and let local dedupe be the exact fence (#1169 review).
+			continue
+		}
 		repo := strings.ToLower(d.Repo)
 		if !dispatchRepoPattern.MatchString(repo) || d.Number > maxSafeInteger || d.Generation > maxSafeInteger {
 			c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonInvalidDescriptor)

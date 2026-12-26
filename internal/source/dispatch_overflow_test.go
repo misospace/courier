@@ -640,6 +640,154 @@ func TestRunnerVerifyingFenceSurvivesRestartAndStaleAck(t *testing.T) {
 	}
 }
 
+// TestRunnerBriefBearingGenerationIsNotWireFenced pins the #1169 review
+// exclusion finding end to end. The wire exclusion fence is generation-granular,
+// but a retained run that carries a brief has the dedupe identity
+// (generation, brief epoch). Fencing that generation on the wire would also
+// fence a later re-transfer of the same generation under a changed brief — a
+// distinct delivery the digest-bearing identity exists to materialize — on the
+// Dispatch side, before the identity is ever applied. So the brief-bearing
+// retained run does not ride the wire exclusion, the changed-brief re-transfer
+// materializes a successor with a distinct epoch, and an unbriefed retained
+// run's generation stays fenced, proving the fence mechanism is still active.
+func TestRunnerBriefBearingGenerationIsNotWireFenced(t *testing.T) {
+	const pr = 77
+	// Two deliveries of the same generation that differ only in their brief: the
+	// changed decision makes brief B a distinct transfer epoch.
+	briefA := `{"target":"design-review-lane","decisionNeeded":"Which persistence backend?","alternativesConsidered":["Postgres","DynamoDB"]}`
+	briefB := `{"target":"design-review-lane","decisionNeeded":"Which persistence backend at scale?","alternativesConsidered":["Postgres","DynamoDB"]}`
+
+	lane := &courierv1alpha1.LaneProfile{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "courier", Name: "local"},
+		Spec:       courierv1alpha1.LaneProfileSpec{Concurrency: 8},
+	}
+	// A retained unbriefed run for a different PR: its generation must stay fenced
+	// on the wire even while the brief-bearing generation is skipped.
+	unbriefed := &courierv1alpha1.CoderRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "retained-unbriefed", Namespace: "courier"},
+		Spec: courierv1alpha1.CoderRunSpec{
+			Source: "dispatch",
+			WorkItemID: dispatch.EncodeWorkID(dispatch.Task{
+				Type:        "followup-pr",
+				PullRequest: &dispatch.PullRequest{Repo: "acme/widgets", Number: 55},
+				PRFixItem:   &dispatch.PRFixItem{ID: "item-55", Generation: 1, OriginalClaimant: "worker"},
+			}),
+			Mode: courierv1alpha1.ModeFixPR,
+			Repo: "acme/widgets",
+			Ref:  55,
+			Lane: "local",
+		},
+		Status: courierv1alpha1.CoderRunStatus{Phase: courierv1alpha1.PhaseAwaitingReview},
+	}
+
+	followupTask := func(briefJSON string) map[string]any {
+		return map[string]any{
+			"type":        "followup-pr",
+			"shouldRun":   true,
+			"pullRequest": map[string]any{"repoFullName": "acme/widgets", "number": pr},
+			"prFixItem": map[string]any{
+				"id": "item-77", "generation": 3, "handoutToken": "handout-token-3", "originalClaimant": "worker",
+			},
+			"escalation":      json.RawMessage(briefJSON),
+			"prFixExclusions": map[string]any{"version": 1, "skipped": []any{}},
+		}
+	}
+
+	var mu sync.Mutex
+	var exclusions [][]string
+	step := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodPost && r.URL.Path == "/api/pr-fix-queue/ack" {
+			// Hand-out acks accompany discovery but never consume a step.
+			_ = json.NewEncoder(w).Encode(map[string]any{"acknowledged": true})
+			return
+		}
+		exclusions = append(exclusions, r.URL.Query()["exclude_pr_fix"])
+		brief := briefA
+		if step == 1 {
+			brief = briefB
+		}
+		step++
+		_ = json.NewEncoder(w).Encode(followupTask(brief))
+	}))
+	defer server.Close()
+
+	httpClient, err := dispatch.NewClient(server.URL, "worker", "token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpClient.WithOwnershipBindings(map[string]string{"worker": ""})
+	httpClient.WithPRFixExclusions(true).WithPullRequestStateChecker(dispatch.PullRequestStateCheckerFunc(
+		func(context.Context, string, int) (dispatch.PullRequestState, error) {
+			return dispatch.PullRequestState{State: "open"}, nil
+		}))
+	scheme := runtime.NewScheme()
+	if err := courierv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lane, unbriefed).Build()
+	runner := source.NewRunner(kubeClient, dispatch.New(httpClient), source.RunnerConfig{Source: "dispatch", LaneProfile: "local", Namespace: "courier"})
+
+	listGen3 := func() []courierv1alpha1.CoderRun {
+		t.Helper()
+		var runs courierv1alpha1.CoderRunList
+		if err := kubeClient.List(context.Background(), &runs, client.InNamespace("courier")); err != nil {
+			t.Fatal(err)
+		}
+		var gen3 []courierv1alpha1.CoderRun
+		for _, run := range runs.Items {
+			if run.Spec.Repo == "acme/widgets" && run.Spec.Ref == pr {
+				gen3 = append(gen3, run)
+			}
+		}
+		return gen3
+	}
+	wireExclusions := func(i int) []string {
+		mu.Lock()
+		defer mu.Unlock()
+		if i >= len(exclusions) {
+			return nil
+		}
+		return append([]string(nil), exclusions[i]...)
+	}
+
+	// Poll 1: the first delivery of generation 3 materializes. The unbriefed
+	// retained run's generation is fenced; generation 3 has no retained run yet.
+	if err := runner.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if first := wireExclusions(0); !containsString(first, "acme/widgets#55@1") {
+		t.Fatalf("poll 1 exclusions = %v, want the unbriefed retained generation fenced", first)
+	}
+	if got := len(listGen3()); got != 1 {
+		t.Fatalf("gen-3 runs after the first delivery = %d, want 1", got)
+	}
+
+	// Poll 2: the same generation is re-transferred under a changed brief. The
+	// retained brief-bearing run does not fence generation 3 on the wire, so the
+	// re-transfer survives Dispatch-side filtering and materializes a successor
+	// with a distinct epoch, while the unbriefed generation stays fenced.
+	if err := runner.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	second := wireExclusions(1)
+	if containsString(second, "acme/widgets#77@3") {
+		t.Fatalf("poll 2 exclusions = %v, want the brief-bearing generation NOT fenced so the changed-brief re-transfer can materialize", second)
+	}
+	if !containsString(second, "acme/widgets#55@1") {
+		t.Fatalf("poll 2 exclusions = %v, want the unbriefed retained generation still fenced", second)
+	}
+	gen3 := listGen3()
+	if len(gen3) != 2 {
+		t.Fatalf("gen-3 runs after the changed-brief re-transfer = %d, want 2: the successor must materialize", len(gen3))
+	}
+	if gen3[0].Spec.WorkItemID == gen3[1].Spec.WorkItemID {
+		t.Fatal("the two gen-3 runs share a work identity: the changed brief did not distinguish the epoch")
+	}
+}
+
 func containsString(values []string, want string) bool {
 	for _, value := range values {
 		if value == want {

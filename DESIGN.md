@@ -5098,8 +5098,15 @@ duplicate run. Every response must acknowledge `prFixExclusions.version: 1`
 before either a task or idle result is processed. Missing or malformed
 acknowledgements fail
 closed without retry or side effects. Exclusions are dedupe hints, not claims
-or ownership. The hand-out itself is acknowledged, not excluded: the moment a
-runner materializes the CoderRun that owns a queue-backed attempt, the adapter
+or ownership. The wire fence is generation-granular, so a retained run whose
+work ID carries an inbound brief's epoch digest is withheld from the wire
+exclusions: fencing that generation would also fence a later re-transfer of the
+same generation under a changed brief, and that re-transfer is a distinct
+delivery the digest-bearing dedupe identity must materialize. Withholding it
+leaves the digest-bearing identity as the exact fence, and a reoffer of the same
+delivery is still absorbed by local dedupe. An unbriefed exclusion keeps the
+generation fence unchanged. The hand-out itself is acknowledged, not excluded:
+the moment a runner materializes the CoderRun that owns a queue-backed attempt, the adapter
 acks the stamped hand-out through Dispatch's generation-pinned, idempotent
 `pr-fix-queue/ack` endpoint (#456) — the #1211 worker contract that keeps a
 settled park's hand-out fully accounted and keeps the stale-handout reclaimer
