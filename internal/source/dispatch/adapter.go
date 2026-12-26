@@ -141,10 +141,9 @@ func NewAdapter(client Client, opts ...Option) *Adapter {
 }
 
 // declareCapabilities publishes the capability catalogue (§5) and the
-// connector's identity: the closed reason vocabulary is registered, the
-// exclusion contract maximum is exported as data, and availability starts
-// unknown until the first discovery attempt observes a state. Without an
-// emitter this is a no-op.
+// connector's identity: the closed reason vocabulary is registered, and
+// availability starts unknown until the first discovery attempt observes a
+// state. Without an emitter this is a no-op.
 func (a *Adapter) declareCapabilities() {
 	em := a.diagnostics
 	if em == nil {
@@ -153,15 +152,11 @@ func (a *Adapter) declareCapabilities() {
 	em.RegisterConnector(a.connectorName, reasonVocabulary())
 	if hc, ok := a.client.(*HTTPClient); ok {
 		hc.WithConnectorDiagnostics(em, a.connectorName)
-		em.ExclusionLimit(a.connectorName, hc.prFixExclusionLimit)
-		if hc.prFixExclusionsEnabled {
-			em.Capability(a.connectorName, connector.CapabilityDiscoveryExclusions, connector.CapabilitySupported)
-		} else {
-			em.Capability(a.connectorName, connector.CapabilityDiscoveryExclusions, connector.CapabilityUnsupported)
-		}
-	} else {
-		em.Capability(a.connectorName, connector.CapabilityDiscoveryExclusions, connector.CapabilityUnsupported)
 	}
+	// The generation-granular wire exclusion fence cannot express the inbound
+	// brief's transfer epoch, so the dispatch client no longer sends exclusions
+	// (#1169 review); the capability is reported unsupported.
+	em.Capability(a.connectorName, connector.CapabilityDiscoveryExclusions, connector.CapabilityUnsupported)
 	em.Capability(a.connectorName, connector.CapabilityDiscovery, connector.CapabilitySupported)
 	if _, ok := a.client.(ReporterClient); ok {
 		em.Capability(a.connectorName, connector.CapabilityLifecycleReport, connector.CapabilitySupported)

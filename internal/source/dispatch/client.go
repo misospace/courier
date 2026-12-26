@@ -27,11 +27,6 @@ import (
 const (
 	defaultTimeout = 30 * time.Second
 
-	// maxPRFixExclusions is the Dispatch server contract ceiling on
-	// exclude_pr_fix entries per request; requests beyond it are rejected
-	// server-side, so the client truncates instead.
-	maxPRFixExclusions = 32
-
 	// outcomeWaitingExternal is the Dispatch task-report outcome Courier
 	// sends for a recoverable dependency block (source.ResultBlockedExternal).
 	// Dispatch is expected to treat it as a no-op for fix-attempt accounting:
@@ -344,8 +339,6 @@ type HTTPClient struct {
 	queueLane                string
 	httpClient               HTTPDoer
 	prStateChecker           PullRequestStateChecker
-	prFixExclusionsEnabled   bool
-	prFixExclusionLimit      int
 	reportIdempotencyEnabled bool
 	diagnostics              *connector.Emitter
 	connectorName            string
@@ -436,24 +429,6 @@ func (c *HTTPClient) WithPullRequestStateChecker(checker PullRequestStateChecker
 // WithReportIdempotency configures whether the Dispatch report handler accepts idempotencyKey.
 func (c *HTTPClient) WithReportIdempotency(enabled bool) *HTTPClient {
 	c.reportIdempotencyEnabled = enabled
-	return c
-}
-
-// WithPRFixExclusions opts into Dispatch's acknowledged PR-fix exclusion contract.
-// Enable only after deployment has confirmed support for that contract.
-func (c *HTTPClient) WithPRFixExclusions(enabled bool) *HTTPClient {
-	c.prFixExclusionsEnabled = enabled
-	return c
-}
-
-// WithPRFixExclusionLimit overrides the exclusion contract maximum for this
-// client. The limit is connector-declared data exported through
-// ExclusionLimit; the truncation behavior itself is unchanged. A limit below
-// one is ignored and keeps the existing default of maxPRFixExclusions.
-func (c *HTTPClient) WithPRFixExclusionLimit(limit int) *HTTPClient {
-	if limit >= 1 {
-		c.prFixExclusionLimit = limit
-	}
 	return c
 }
 
@@ -569,7 +544,6 @@ func newClient(baseURL, agentName, queueLane, token string, timeout time.Duratio
 		agentName:                strings.TrimSpace(agentName),
 		queueLane:                strings.TrimSpace(queueLane),
 		httpClient:               httpClient,
-		prFixExclusionLimit:      maxPRFixExclusions,
 		connectorName:            defaultConnectorName,
 	}, nil
 }
@@ -578,77 +552,27 @@ func (c *HTTPClient) Discover(ctx context.Context) ([]source.WorkItem, error) {
 	return c.discover(ctx, nil)
 }
 
+// DiscoverForCapacity discovers work for a capacity identity. The exclusions
+// argument is accepted for interface compatibility but is not wire-encoded:
+// the generation-granular exclude_pr_fix fence cannot express the inbound
+// brief's transfer epoch, and any retained queue-backed followup-pr generation
+// can receive a brief later, so a generation exclusion could suppress a
+// newly briefed delivery that the epoch-exact local dedupe must materialize
+// (#1169 review). Re-offered retained work is absorbed by the runner's
+// same-identity dedupe; Dispatch's per-agent handout ledger scans past
+// candidates the agent was already handed.
 func (c *HTTPClient) DiscoverForCapacity(ctx context.Context, capacityID string, exclusions []source.WorkItem) ([]source.WorkItem, error) {
 	query := url.Values{"capacity": {capacityID}}
-	if len(exclusions) > 0 && c.prFixExclusionsEnabled {
-		return c.discoverWithExclusions(ctx, query, exclusions)
-	}
 	return c.discover(ctx, query)
 }
 
-// DiscoverExcluding discovers work while asking Dispatch to skip the excluded
-// PR-fix attempts. Exclusions arrive most-relevant-first from the runner; when
-// more unique valid entries qualify than the server contract allows, the most
-// relevant head is kept and the tail is dropped with a warning — an overflow
-// must degrade discovery, not starve it (#286). Dropped entries may be
-// re-offered; the runner's same-identity dedupe absorbs the repeat without a
-// duplicate run.
+// DiscoverExcluding discovers work; the exclusions argument is accepted for
+// interface compatibility but is not wire-encoded, for the same reason
+// DiscoverForCapacity ignores it (#1169 review): the generation-granular wire
+// fence cannot express the brief epoch, so the epoch-exact local dedupe is
+// the only safe fence.
 func (c *HTTPClient) DiscoverExcluding(ctx context.Context, exclusions []source.WorkItem) ([]source.WorkItem, error) {
-	if !c.prFixExclusionsEnabled || len(exclusions) == 0 {
-		return c.Discover(ctx)
-	}
-	return c.discoverWithExclusions(ctx, nil, exclusions)
-}
-
-func (c *HTTPClient) discoverWithExclusions(ctx context.Context, query url.Values, exclusions []source.WorkItem) ([]source.WorkItem, error) {
-	if query == nil {
-		query = url.Values{}
-	}
-	query.Set("exclude_pr_fix_version", "1")
-	seen := make(map[string]struct{})
-	values := make([]string, 0, min(len(exclusions), c.prFixExclusionLimit))
-	for _, item := range exclusions {
-		d, err := decodeWorkID(item.ID)
-		if err != nil || d.Type != "followup-pr" || d.PRFixID == "" || d.Generation < 1 || d.Repo == "" {
-			continue
-		}
-		if d.InboundEscalationDigest != "" {
-			// The wire fence is generation-granular: fencing a brief-bearing
-			// generation would also fence a later changed-brief re-transfer the
-			// digest-bearing WorkIdentity exists to materialize, so withhold it
-			// and let local dedupe be the exact fence (#1169 review).
-			continue
-		}
-		repo := strings.ToLower(d.Repo)
-		if !dispatchRepoPattern.MatchString(repo) || d.Number > maxSafeInteger || d.Generation > maxSafeInteger {
-			c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonInvalidDescriptor)
-			return nil, fmt.Errorf("dispatch client: invalid PR-fix exclusion descriptor")
-		}
-		value := fmt.Sprintf("%s#%d@%d", repo, d.Number, d.Generation)
-		if len(value) > 300 {
-			c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonInvalidDescriptor)
-			return nil, fmt.Errorf("dispatch client: PR-fix exclusion exceeds maximum 300 characters")
-		}
-		if _, exists := seen[value]; exists {
-			continue
-		}
-		seen[value] = struct{}{}
-		if len(seen) <= c.prFixExclusionLimit {
-			values = append(values, value)
-		}
-	}
-	if dropped := len(seen) - c.prFixExclusionLimit; dropped > 0 {
-		log.FromContext(ctx).Info("dispatch client: PR-fix exclusions exceed contract maximum, keeping the most relevant", "agent", c.agentName, "kept", c.prFixExclusionLimit, "dropped", dropped)
-	}
-	c.diagnostics.ExclusionCycle(c.connectorName, len(seen), len(values))
-	for _, value := range values {
-		query.Add("exclude_pr_fix", value)
-	}
-	if len(values) == 0 {
-		query.Del("exclude_pr_fix_version")
-		return c.discover(ctx, query)
-	}
-	return c.discover(ctx, query)
+	return c.Discover(ctx)
 }
 
 const maxSafeInteger = 9007199254740991
@@ -657,7 +581,6 @@ var dispatchRepoPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[
 
 type nextTaskResponse struct {
 	Task
-	PRFixExclusions json.RawMessage `json:"prFixExclusions"`
 	// Intake is Dispatch's versioned intake acknowledgment (rebase.go),
 	// returned only to a poll that declared an intake contract. Absent
 	// otherwise — which is exactly how an older Dispatch (no intake field)
@@ -725,24 +648,6 @@ func (c *HTTPClient) discover(ctx context.Context, query url.Values) (items []so
 	}
 	if err := c.do(ctx, http.MethodGet, endpoint, nil, &response); err != nil {
 		return nil, err
-	}
-	if query != nil && query.Has("exclude_pr_fix_version") {
-		var ack map[string]json.RawMessage
-		if len(response.PRFixExclusions) == 0 {
-			c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckMissing)
-			return nil, fmt.Errorf("dispatch client: missing or invalid PR-fix exclusions acknowledgment")
-		}
-		if json.Unmarshal(response.PRFixExclusions, &ack) != nil || ack == nil {
-			c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckInvalid)
-			return nil, fmt.Errorf("dispatch client: missing or invalid PR-fix exclusions acknowledgment")
-		}
-		version, ok := ack["version"]
-		var versionValue int
-		if !ok || json.Unmarshal(version, &versionValue) != nil || versionValue != 1 {
-			c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckVersionUnsupported)
-			return nil, fmt.Errorf("dispatch client: unsupported PR-fix exclusions acknowledgment")
-		}
-		c.diagnostics.Diagnostic(c.connectorName, connector.SignalAck, reasonAckOK)
 	}
 	task := response.Task
 	if !task.ShouldRun || task.Type == "idle" {

@@ -126,7 +126,6 @@ func main() {
 	var context7MCPURL string
 	var metricsMCPURL string
 	var dispatchEnabled bool
-	var dispatchPRFixExclusions bool
 	var dispatchBaseURL string
 	var dispatchAgentName string
 	var dispatchQueueLane string
@@ -250,7 +249,6 @@ func main() {
 	flag.StringVar(&rebaseModelGatewayKeySecret, "rebase-model-gateway-key-secret", "", "Bare name of a Secret in each run namespace holding the model-gateway API key, injected into rebase pods only when --rebase-model-assist is enabled; empty means an unauthenticated gateway.")
 	flag.StringVar(&rebaseModelGatewayKeyName, "rebase-model-gateway-key-name", "key", "Key within the model-gateway API key Secret.")
 	flag.BoolVar(&dispatchEnabled, "dispatch-enabled", false, "Enable Dispatch source discovery.")
-	flag.BoolVar(&dispatchPRFixExclusions, "dispatch-pr-fix-exclusions", false, "Enable Dispatch PR-fix exclusion acknowledgements.")
 	flag.StringVar(&dispatchBaseURL, "dispatch-base-url", "", "Dispatch base URL.")
 	flag.StringVar(&dispatchAgentName, "dispatch-agent-name", "", "Dispatch agent name.")
 	flag.StringVar(&dispatchQueueLane, "dispatch-queue-lane", "", "Dispatch queue lane sent to next-task.")
@@ -1046,9 +1044,6 @@ func main() {
 			legacyClient.WithRebaseCapable(true)
 			setupLog.Info("Dispatch bare connector declares the rebase-executor capability without the rebase-only work scope", "agentName", strings.TrimSpace(dispatchAgentName))
 		}
-		if dispatchPRFixExclusions {
-			legacyClient.WithPRFixExclusions(true)
-		}
 		sources.Register("dispatch", dispatch.New(legacyClient, dispatch.WithConnectorDiagnostics(diagnostics)))
 		for _, binding := range bindings {
 			bindingClient, err := dispatch.NewClientWithLane(dispatchBaseURL, binding.agentName, binding.queueLane, token, dispatchHTTPTimeout)
@@ -1058,9 +1053,6 @@ func main() {
 			}
 			bindingClient.WithPullRequestStateChecker(checker)
 			bindingClient.WithOwnershipBindings(ownershipBindings)
-			if dispatchPRFixExclusions {
-				bindingClient.WithPRFixExclusions(true)
-			}
 			// A rebase executor is an explicit per-binding operator choice
 			// (#715): the binding sends the versioned rebase capability
 			// request and fail-closes on every negotiation refusal. Every

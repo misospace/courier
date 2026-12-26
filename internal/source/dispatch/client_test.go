@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,216 +65,89 @@ func TestHTTPClientDiscoverMapsTasksAndQueueLane(t *testing.T) {
 	}
 }
 
-func TestHTTPClientDiscoverExcludingEncodesCanonicalUniqueQueueKeys(t *testing.T) {
-	var gets int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gets++
-		if r.URL.Path != "/prefix/api/agents/worker/next-task" || r.URL.Query().Get("lane") != "cloud" || !reflect.DeepEqual(r.URL.Query()["exclude_pr_fix_version"], []string{"1"}) {
-			t.Fatalf("request = %s?%s", r.URL.Path, r.URL.RawQuery)
+// TestHTTPClientDiscoverExcludingNeverWireEncodes pins the #1169 review
+// posture: the exclude_pr_fix wire fence is generation-granular and cannot
+// express the inbound brief's transfer epoch, and any retained queue-backed
+// followup-pr generation can receive a brief later — a re-transfer under a
+// changed brief is the distinct delivery the epoch-exact local dedupe exists
+// to materialize. A generation exclusion could suppress that delivery
+// Dispatch-side, before the identity ever applies, so DiscoverExcluding never
+// puts exclusions on the wire, whether the descriptor carries a brief digest
+// or not. Re-offered retained work is absorbed by the runner's same-identity
+// dedupe, and Dispatch's per-agent handout ledger scans past candidates the
+// agent was already handed.
+func TestHTTPClientDiscoverExcludingNeverWireEncodes(t *testing.T) {
+	followupItem := func(id string, number, generation int, brief *source.InboundEscalationBrief) source.WorkItem {
+		task := Task{
+			Type:        "followup-pr",
+			PullRequest: &PullRequest{Repo: "acme/widgets", Number: number},
+			PRFixItem:   &PRFixItem{ID: id, Generation: generation},
 		}
-		if r.Header.Get("Authorization") != "Bearer token" {
-			t.Fatalf("Authorization = %q", r.Header.Get("Authorization"))
-		}
-		values := r.URL.Query()["exclude_pr_fix"]
-		if !reflect.DeepEqual(values, []string{"acme/widgets#42@3"}) {
-			t.Fatalf("exclude_pr_fix = %#v", values)
-		}
-		if r.URL.Query().Has("exclude_pr_fix_ack") {
-			t.Fatal("unexpected query key")
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"type": "idle", "shouldRun": false, "prFixExclusions": map[string]any{"version": 1, "skipped": []any{}}})
-	}))
-	defer server.Close()
-	client, err := newTestDispatchClient(server.URL+"/prefix/", "worker", "cloud", "token", time.Second)
-	if err != nil {
-		t.Fatal(err)
+		task.inboundEscalation = brief
+		return source.WorkItem{ID: EncodeWorkID(task)}
 	}
-	client.WithPRFixExclusions(true)
-	id := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "Acme/Widgets", Number: 42}, PRFixItem: &PRFixItem{ID: "item", Generation: 3}})
-	if _, err := client.DiscoverExcluding(context.Background(), []source.WorkItem{{ID: id}, {ID: id}}); err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name  string
+		items []source.WorkItem
+	}{
+		{name: "unbriefed", items: []source.WorkItem{followupItem("item-55", 55, 1, nil)}},
+		{name: "brief-bearing", items: []source.WorkItem{followupItem("item-77", 77, 3, inboundTestBrief())}},
+		{name: "mixed", items: []source.WorkItem{followupItem("item-77", 77, 3, inboundTestBrief()), followupItem("item-55", 55, 1, nil)}},
 	}
-	if gets != 1 {
-		t.Fatalf("GET count = %d, want 1", gets)
-	}
-}
-
-func TestHTTPClientDiscoverExcludingBoundsFilteredUniqueKeys(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("lane") != "cloud" || r.URL.Query().Has("exclude_pr_fix_version") {
-			t.Fatalf("unexpected query %s", r.URL.RawQuery)
-		}
-		_ = json.NewEncoder(w).Encode(Task{Type: "idle"})
-	}))
-	defer server.Close()
-	client, err := newTestDispatchClient(server.URL, "worker", "cloud", "token", time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client.WithPRFixExclusions(true)
-	legacy := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 7}})
-	if _, err := client.DiscoverExcluding(context.Background(), []source.WorkItem{{ID: legacy}}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestHTTPClientDiscoverExcludingTruncatesToContractMaximum(t *testing.T) {
-	const total = 40
-	want := make([]string, 0, maxPRFixExclusions)
-	items := make([]source.WorkItem, 0, total)
-	for i := 1; i <= total; i++ {
-		value := fmt.Sprintf("acme/widgets#%d@1", i)
-		if len(want) < maxPRFixExclusions {
-			want = append(want, value)
-		}
-		items = append(items, source.WorkItem{ID: EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: i}, PRFixItem: &PRFixItem{ID: "q", Generation: 1}})})
-	}
-	var gets int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gets++
-		if !reflect.DeepEqual(r.URL.Query()["exclude_pr_fix"], want) {
-			t.Fatalf("exclude_pr_fix = %#v, want the first %d entries in order", r.URL.Query()["exclude_pr_fix"], maxPRFixExclusions)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"type": "idle", "shouldRun": false, "prFixExclusions": map[string]any{"version": 1, "skipped": []any{}}})
-	}))
-	defer server.Close()
-	client, err := newTestDispatchClient(server.URL, "worker", "cloud", "token", time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client.WithPRFixExclusions(true)
-	if _, err := client.DiscoverExcluding(context.Background(), items); err != nil {
-		t.Fatal(err)
-	}
-	if gets != 1 {
-		t.Fatalf("GET count = %d, want 1", gets)
-	}
-}
-
-func TestHTTPClientDiscoverExcludingKeepsExactContractMaximum(t *testing.T) {
-	items := make([]source.WorkItem, 0, maxPRFixExclusions)
-	for i := 1; i <= maxPRFixExclusions; i++ {
-		items = append(items, source.WorkItem{ID: EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: i}, PRFixItem: &PRFixItem{ID: "q", Generation: 1}})})
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := len(r.URL.Query()["exclude_pr_fix"]); got != maxPRFixExclusions {
-			t.Fatalf("exclude_pr_fix count = %d, want %d", got, maxPRFixExclusions)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"type": "idle", "shouldRun": false, "prFixExclusions": map[string]any{"version": 1, "skipped": []any{}}})
-	}))
-	defer server.Close()
-	client, err := newTestDispatchClient(server.URL, "worker", "cloud", "token", time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client.WithPRFixExclusions(true)
-	if _, err := client.DiscoverExcluding(context.Background(), items); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestHTTPClientDiscoverExcludingDefaultsToOrdinaryDiscover(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Has("exclude_pr_fix") || r.URL.Query().Has("exclude_pr_fix_version") {
-			t.Fatalf("default client sent exclusions: %s", r.URL.RawQuery)
-		}
-		_ = json.NewEncoder(w).Encode(Task{Type: "idle"})
-	}))
-	defer server.Close()
-	client, err := newTestDispatchClient(server.URL, "worker", "cloud", "token", time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42}, PRFixItem: &PRFixItem{ID: "q", Generation: 1}})
-	if _, err := client.DiscoverExcluding(context.Background(), []source.WorkItem{{ID: id}}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestHTTPClientDiscoverExcludingOlderServerIgnoresParams(t *testing.T) {
-	for _, task := range []Task{
-		{Type: "implement", ShouldRun: true, Issue: &Issue{Repo: "acme/widgets", Number: 5}},
-		{Type: "idle"},
-	} {
-		t.Run(task.Type, func(t *testing.T) {
-			gets := 0
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gets int
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				gets++
-				if !r.URL.Query().Has("exclude_pr_fix") {
-					t.Errorf("missing exclusion query")
+				if r.URL.Query().Has("exclude_pr_fix") || r.URL.Query().Has("exclude_pr_fix_version") {
+					t.Errorf("DiscoverExcluding wire-encoded exclusions: %s", r.URL.RawQuery)
 				}
-				_ = json.NewEncoder(w).Encode(task)
+				if r.URL.Query().Get("lane") != "cloud" {
+					t.Errorf("lane = %q, want cloud", r.URL.Query().Get("lane"))
+				}
+				_ = json.NewEncoder(w).Encode(Task{Type: "idle"})
 			}))
 			defer server.Close()
 			client, err := newTestDispatchClient(server.URL, "worker", "cloud", "token", time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
-			client.WithPRFixExclusions(true)
-			id := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42}, PRFixItem: &PRFixItem{ID: "q", Generation: 1}})
-			items, err := client.DiscoverExcluding(context.Background(), []source.WorkItem{{ID: id}})
-			if err == nil || items != nil || gets != 1 {
-				t.Fatalf("items=%#v err=%v GETs=%d", items, err, gets)
-			}
-		})
-	}
-}
-
-func TestHTTPClientDiscoverExcludingRejectsInvalidAcknowledgments(t *testing.T) {
-	for _, ack := range []string{`<missing>`, `null`, `{}`, `{"version":null}`, `{"version":"1"}`, `{"version":2}`} {
-		t.Run(ack, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				payload := `{"type":"idle","shouldRun":false}`
-				if ack != `<missing>` {
-					payload = `{"type":"idle","shouldRun":false,"prFixExclusions":` + ack + `}`
-				}
-				_, _ = io.WriteString(w, payload)
-			}))
-			defer server.Close()
-			client, err := NewClient(server.URL, "worker", "token", time.Second)
-			if err != nil {
+			if _, err := client.DiscoverExcluding(context.Background(), tc.items); err != nil {
 				t.Fatal(err)
 			}
-			client.WithPRFixExclusions(true)
-			id := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42}, PRFixItem: &PRFixItem{ID: "q", Generation: 1}})
-			items, err := client.DiscoverExcluding(context.Background(), []source.WorkItem{{ID: id}})
-			if err == nil || items != nil {
-				t.Fatalf("items=%#v err=%v", items, err)
+			if gets != 1 {
+				t.Fatalf("GET count = %d, want 1", gets)
 			}
 		})
 	}
 }
 
-func TestHTTPClientDiscoverExcludingAllowsNewerGeneration(t *testing.T) {
+// TestHTTPClientDiscoverForCapacityKeepsCapacityWithoutExclusions pins that
+// the capacity path keeps the capacity parameter Dispatch's cooldown fence
+// keys on, while the wire-exclusion retirement keeps exclusions off the poll.
+func TestHTTPClientDiscoverForCapacityKeepsCapacityWithoutExclusions(t *testing.T) {
+	var gets int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !reflect.DeepEqual(r.URL.Query()["exclude_pr_fix"], []string{"acme/widgets#42@3"}) {
-			t.Errorf("unexpected exclusions: %s", r.URL.RawQuery)
+		gets++
+		if r.URL.Query().Get("capacity") != "pool-a" {
+			t.Errorf("capacity = %q, want pool-a", r.URL.Query().Get("capacity"))
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"type": "followup-pr", "shouldRun": true,
-			"pullRequest":     PullRequest{Repo: "acme/widgets", Number: 42},
-			"prFixItem":       PRFixItem{ID: "item", Generation: 4, OriginalClaimant: "worker"},
-			"prFixExclusions": map[string]any{"version": 1},
-		})
+		if r.URL.Query().Has("exclude_pr_fix") || r.URL.Query().Has("exclude_pr_fix_version") {
+			t.Errorf("DiscoverForCapacity wire-encoded exclusions: %s", r.URL.RawQuery)
+		}
+		_ = json.NewEncoder(w).Encode(Task{Type: "idle"})
 	}))
 	defer server.Close()
-	client, err := NewClient(server.URL, "worker", "token", time.Second)
+	client, err := newTestDispatchClient(server.URL, "worker", "cloud", "token", time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.WithPRFixExclusions(true)
-	client.WithOwnershipBindings(map[string]string{"worker": ""})
-	client.WithPullRequestStateChecker(PullRequestStateCheckerFunc(func(context.Context, string, int) (PullRequestState, error) {
-		return PullRequestState{State: "open"}, nil
-	}))
-	oldID := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42}, PRFixItem: &PRFixItem{ID: "item", Generation: 3}})
-	items, err := client.DiscoverExcluding(context.Background(), []source.WorkItem{{ID: oldID}})
-	if err != nil || len(items) != 1 {
-		t.Fatalf("items=%#v err=%v", items, err)
+	id := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42}, PRFixItem: &PRFixItem{ID: "item", Generation: 3}})
+	if _, err := client.DiscoverForCapacity(context.Background(), "pool-a", []source.WorkItem{{ID: id}}); err != nil {
+		t.Fatal(err)
 	}
-	descriptor, err := decodeWorkID(items[0].ID)
-	if err != nil || descriptor.Generation != 4 || WorkIdentity(items[0].ID) == WorkIdentity(oldID) {
-		t.Fatalf("new generation lost: descriptor=%#v err=%v", descriptor, err)
+	if gets != 1 {
+		t.Fatalf("GET count = %d, want 1", gets)
 	}
 }
 

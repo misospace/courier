@@ -533,16 +533,13 @@ func TestOwnershipGateRunsBeforeRebaseClassification(t *testing.T) {
 	}
 }
 
-// The gate applies on the capacity/exclusion discovery path too: a cross-lane
-// claimant riding a capacity poll is declined through the same fenced path.
+// The gate applies on the capacity discovery path too: a cross-lane claimant
+// riding a capacity poll is declined through the same fenced path.
 func TestOwnershipGateAppliesThroughDiscoverForCapacity(t *testing.T) {
 	server, marks := ownershipServer(t, func() map[string]any {
-		body := ownershipTaskBody("frontier")
-		body["prFixExclusions"] = map[string]any{"version": 1}
-		return body
+		return ownershipTaskBody("frontier")
 	})
 	client := newOwnershipClient(t, server.URL, "normal", map[string]string{"local": "normal", "frontier": "frontier"})
-	client.WithPRFixExclusions(true)
 	oldID := EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "acme/widgets", Number: 42}, PRFixItem: &PRFixItem{ID: "fix-9", Generation: 4}})
 	items, err := client.DiscoverForCapacity(context.Background(), "pool-a", []source.WorkItem{{ID: oldID}})
 	if items != nil || err != nil {

@@ -5075,37 +5075,26 @@ itself and block its own admission. Verifying and later phases do not reserve
 execution capacity. The gate uses one pre-discovery list snapshot, not an atomic
 capacity lease, and checks only once per poll; stale reads or a source returning a
 batch may still materialize work beyond available slots. It also cannot make
-Dispatch hide an already-discovered Pending head from a free sibling profile;
-that needs Dispatch-side queue exclusion. Where supported, discovery passes
-retained same-source work IDs as opaque exclusions when the Dispatch client is
-explicitly opted in; exclusion support defaults off and must be enabled only
-after deployment has confirmed the Dispatch contract. Enabled requests are
-bounded to a maximum of 32 unique valid entries of 300 characters each — the
-historical contract ceiling, kept as the default and overridable per client
-(`WithPRFixExclusionLimit`) with the configured maximum exported as
-`courier_connector_exclusion_limit` data. The runner orders
-exclusions most-relevant-first — pre-terminal runs before terminal retained
-runs (whose attempts are usually settled; ranking is a truncation heuristic,
-not settlement authority, and a terminal run with a still-pending report ranks
-with the retained group), newest first within each group — so when more entries
-qualify than the cap allows, the client keeps the most relevant head and drops
-the tail with a warning instead of failing closed (#286); an exclusion overflow
-must degrade discovery, not starve it. Progress after truncation is a
-two-sided contract: Dispatch's per-agent, per-generation handout ledger scans
-past candidates the agent was already handed, and Courier's same-identity
-dedupe absorbs any re-offered truncated-out generation without materializing a
-duplicate run. Every response must acknowledge `prFixExclusions.version: 1`
-before either a task or idle result is processed. Missing or malformed
-acknowledgements fail
-closed without retry or side effects. Exclusions are dedupe hints, not claims
-or ownership. The wire fence is generation-granular, so a retained run whose
-work ID carries an inbound brief's epoch digest is withheld from the wire
-exclusions: fencing that generation would also fence a later re-transfer of the
-same generation under a changed brief, and that re-transfer is a distinct
-delivery the digest-bearing dedupe identity must materialize. Withholding it
-leaves the digest-bearing identity as the exact fence, and a reoffer of the same
-delivery is still absorbed by local dedupe. An unbriefed exclusion keeps the
-generation fence unchanged. The hand-out itself is acknowledged, not excluded:
+Dispatch hide an already-discovered Pending head from a free sibling profile.
+Courier previously offered Dispatch-side queue exclusion for retained work —
+discovery passed retained same-source work IDs as opaque `exclude_pr_fix`
+exclusions — but that wire mechanism is retired (#1169 review): the Dispatch
+connector reports the `discovery-exclusions` capability unsupported and
+degrades `DiscoverExcluding`/`DiscoverForCapacity` to plain discovery. The
+runner still ranks retained runs and passes them through the source-neutral
+exclusion contract, but Dispatch no longer encodes them. The wire fence is
+generation-granular and agent-agnostic, so it could not express an inbound
+brief's transfer epoch: any retained queue-backed followup-pr generation can
+receive a brief later, and a re-transfer under a changed brief is a distinct
+delivery the epoch-bearing local dedupe identity must materialize — a
+generation fence would suppress it Dispatch-side, before the identity ever
+applies. And because the runner fences every retained run in the namespace,
+one agent's retained run suppressed that generation for every other eligible
+agent, including one that could actually run it. No wire exclusion was safe
+to send, so the exact fence is local: the runner's epoch-exact `WorkIdentity`
+dedupe absorbs a re-offer of the same delivery, and Dispatch's per-agent,
+per-generation hand-out ledger scans past candidates the agent was already
+handed. The hand-out itself is acknowledged, not excluded:
 the moment a runner materializes the CoderRun that owns a queue-backed attempt, the adapter
 acks the stamped hand-out through Dispatch's generation-pinned, idempotent
 `pr-fix-queue/ack` endpoint (#456) — the #1211 worker contract that keeps a
