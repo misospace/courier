@@ -17,22 +17,22 @@ groups:
             or
             (
               (increase(courier_source_discovery_failures_total[300s]) > 0)
-              and on(source, lane) (courier_source_discovery_attempts_total offset 300s)
+              and on(source, lane, queue) (courier_source_discovery_attempts_total offset 300s)
             )
-            unless on(source, lane) courier_source_last_success_timestamp_seconds
+            unless on(source, lane, queue) courier_source_last_success_timestamp_seconds
           )
-          and on(source, lane) (max by (source, lane) (courier_source_discovery_paused) == 0)
+          and on(source, lane, queue) (max by (source, lane, queue) (courier_source_discovery_paused) == 0)
           and on(lane) (courier_lane_reservations < courier_lane_concurrency)
           and on(lane) (courier_lane_suspended == 0)
         for: 90s
         labels:
           severity: warning
         annotations:
-          summary: Discovery failing for enabled source {{ $labels.source }} on lane {{ $labels.lane }} with free capacity
+          summary: Discovery failing for enabled source {{ $labels.source }} on lane {{ $labels.lane }} queue {{ $labels.queue }} with free capacity
           description: >-
-            Discovery for source {{ $labels.source }} on lane {{ $labels.lane }} is failing
-            with no success in the evidence window while the binding is enabled, not paused,
-            and the lane has free capacity. Evidence: courier_source_discovery_failures_total,
+            Discovery for source {{ $labels.source }} on lane {{ $labels.lane }} queue
+            {{ $labels.queue }} is failing with no success in the evidence window while the
+            binding is enabled, not paused, and the lane has free capacity. Evidence: courier_source_discovery_failures_total,
             courier_source_last_success_timestamp_seconds, courier_source_discovery_paused,
             courier_lane_reservations, courier_lane_concurrency, courier_lane_suspended.
             Encoding: the failure evidence window is 90s (3x the 30s poll). A binding that
@@ -45,10 +45,13 @@ groups:
             auto-detects a similar window) marks the grace as elapsed without a
             first-attempt timestamp, and keeps the alert suppressed until at least one
             attempt is recorded. The 300s failure window is that branch's evidence window
-            and keeps an all-failing source alerting instead of staying silent forever. A
-            paused binding
-            (courier_source_discovery_paused non-zero for any reason), a lane without free
-            capacity, or a suspended lane does not fire. Disabled sources emit no series and
+            and keeps an all-failing source alerting instead of staying silent forever.
+            Failure evidence, the success timestamp, the startup-grace attempts gate, and
+            the pause gauge all match on the full (source, lane, queue) binding identity,
+            so sibling queues on one lane never mask a failing binding; the capacity and
+            suspension gates stay lane-scoped because lane metrics carry no queue label. A
+            paused binding (courier_source_discovery_paused non-zero for any reason), a lane
+            without free capacity, or a suspended lane does not fire. Disabled sources emit no series and
             thus cannot fire. Recovery: any success inside the window refreshing
             courier_source_last_success_timestamp_seconds, the binding pausing, or the lane
             losing free capacity.

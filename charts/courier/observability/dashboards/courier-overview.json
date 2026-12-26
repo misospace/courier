@@ -121,7 +121,7 @@
       "id": 3,
       "type": "stat",
       "title": "Source health: discovery freshness (unknown until first success)",
-      "description": "Seconds since the last successful discovery of a source/lane binding, compared against the 30s poll interval. The last-success timestamp is absent until that binding's first success, so absence is unknown (starting), never idle and never healthy; the second target emits one NaN-valued series per polled binding that has never succeeded, so the missing state is never a measured zero and never a number that could read as healthy. How a dashboard renders a NaN is renderer-dependent. The enumeration covers bindings that have been polled at least once; a binding that has never been polled has no series anywhere.",
+      "description": "Seconds since the last successful discovery of a source/lane/queue binding, compared against the 30s poll interval. The last-success timestamp is absent until that binding's first success, so absence is unknown (starting), never idle and never healthy; the second target emits one NaN-valued series per polled binding that has never succeeded, so the missing state is never a measured zero and never a number that could read as healthy. How a dashboard renders a NaN is renderer-dependent. The enumeration covers bindings that have been polled at least once; a binding that has never been polled has no series anywhere.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -176,8 +176,8 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "min by (source, lane) (time() - courier_source_last_success_timestamp_seconds)",
-          "legendFormat": "{{source}}/{{lane}} since last success",
+          "expr": "min by (source, lane, queue) (time() - courier_source_last_success_timestamp_seconds)",
+          "legendFormat": "{{source}}/{{lane}}/{{queue}} since last success",
           "refId": "A"
         },
         {
@@ -185,8 +185,8 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "((max by (source, lane) (courier_source_discovery_attempts_total) unless on(source, lane) courier_source_last_success_timestamp_seconds) * 0) / 0",
-          "legendFormat": "{{source}}/{{lane}}: no successful discovery yet (unknown)",
+          "expr": "((max by (source, lane, queue) (courier_source_discovery_attempts_total) unless on(source, lane, queue) courier_source_last_success_timestamp_seconds) * 0) / 0",
+          "legendFormat": "{{source}}/{{lane}}/{{queue}}: no successful discovery yet (unknown)",
           "refId": "B"
         }
       ]
