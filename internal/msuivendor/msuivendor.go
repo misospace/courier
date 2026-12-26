@@ -336,11 +336,9 @@ func VerifyAgainstRelease(vendorDir string, tarball []byte) error {
 	if !bytes.Equal(checkedManifestData, tarManifestData) {
 		return fmt.Errorf("checked-in %s is not byte-identical to the release manifest", ManifestName)
 	}
-	checkedManifest, err := ParseManifest(checkedManifestData)
-	if err != nil {
-		return err
-	}
-	for name := range checkedManifest.Files {
+	// The byte-identity check above proves the checked-in manifest parses
+	// exactly like the release manifest, so its files map is the same map.
+	for name := range tarManifest.Files {
 		want, ok := files[name]
 		if !ok {
 			return fmt.Errorf("manifest file %q is missing from the release tarball", name)
@@ -505,6 +503,21 @@ func openTarball(tarball []byte) (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader(tarball)), nil
 }
 
+// unsafeRelPath reports whether a stripped, non-empty candidate name carries
+// anything a safe relative path may not: a backslash, an absolute form, a
+// drive-letter prefix, or a ".." element. Requiring the name to equal its own
+// clean form covers every ".." spelling, including a trailing "/..", because
+// cleaning always collapses such a name into something else.
+func unsafeRelPath(name string) bool {
+	if strings.Contains(name, `\`) || strings.HasPrefix(name, "/") {
+		return true
+	}
+	if len(name) >= 2 && name[1] == ':' {
+		return true
+	}
+	return name == ".." || strings.HasPrefix(name, "../") || path.Clean(name) != name
+}
+
 // tarMemberPath normalizes a tar member name and reports whether it is the
 // tar root. Names must be clean, relative, slash-separated, and free of
 // traversal, backslashes, absolute paths, and drive letters.
@@ -517,13 +530,7 @@ func tarMemberPath(raw string) (name string, isRoot bool, err error) {
 	if name == "" || name == "." {
 		return "", true, nil
 	}
-	if strings.Contains(name, `\`) || strings.HasPrefix(name, "/") {
-		return "", false, fmt.Errorf("tar member %q is not a safe relative path", raw)
-	}
-	if len(name) >= 2 && name[1] == ':' {
-		return "", false, fmt.Errorf("tar member %q is not a safe relative path", raw)
-	}
-	if name == ".." || strings.HasPrefix(name, "../") || path.Clean(name) != name {
+	if unsafeRelPath(name) {
 		return "", false, fmt.Errorf("tar member %q is not a safe relative path", raw)
 	}
 	return name, false, nil
@@ -533,16 +540,7 @@ func isSafeRelPath(name string) bool {
 	if name == "" || name == "." {
 		return false
 	}
-	if strings.Contains(name, `\`) || strings.HasPrefix(name, "/") {
-		return false
-	}
-	if len(name) >= 2 && name[1] == ':' {
-		return false
-	}
-	if name == ".." || strings.HasPrefix(name, "../") || strings.HasSuffix(name, "/..") {
-		return false
-	}
-	return path.Clean(name) == name
+	return !unsafeRelPath(name)
 }
 
 func isVersion(v string) bool {
