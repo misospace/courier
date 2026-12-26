@@ -519,6 +519,51 @@ func TestInstallationTokenMinterMint(t *testing.T) {
 	}
 }
 
+// TestInstallationTokenMinterBotLogin pins the login the operator projects into
+// a run's credentials document: the app slug from the installation lookup the
+// minter already performs, served from the cached verification, and refused
+// rather than guessed when the lookup names no slug.
+func TestInstallationTokenMinterBotLogin(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	var lookups int
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/app/installations/42" {
+			http.NotFound(w, r)
+			return
+		}
+		lookups++
+		_, _ = io.WriteString(w, `{"account":{"login":"acme"},"app_slug":"courier"}`)
+	}))
+	defer server.Close()
+	minter, err := NewInstallationTokenMinter(InstallationAuth{AppID: 7, InstallationID: 42, Owner: "acme", PrivateKey: privateKey, Endpoint: server.URL, HTTPClient: server.Client(), Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, err := minter.BotLogin(context.Background())
+	if err != nil || login != "courier[bot]" {
+		t.Fatalf("BotLogin() = %q, %v, want courier[bot]", login, err)
+	}
+	if login, err := minter.BotLogin(context.Background()); err != nil || login != "courier[bot]" || lookups != 1 {
+		t.Fatalf("BotLogin() second call = %q, %v, lookups = %d, want the cached verification to serve it", login, err, lookups)
+	}
+
+	emptySlug := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"account":{"login":"acme"}}`)
+	}))
+	defer emptySlug.Close()
+	minter, err = NewInstallationTokenMinter(InstallationAuth{AppID: 7, InstallationID: 42, Owner: "acme", PrivateKey: privateKey, Endpoint: emptySlug.URL, HTTPClient: emptySlug.Client(), Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if login, err := minter.BotLogin(context.Background()); err == nil || login != "" {
+		t.Fatalf("BotLogin() on an installation without an app slug = %q, %v, want a refusal", login, err)
+	}
+}
+
 func TestInstallationTokenMinterWarnsUnrequestedReadPermission(t *testing.T) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {

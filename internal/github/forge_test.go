@@ -315,6 +315,29 @@ func TestProviderAuthenticatedPublisherInstallationWithoutAppSlug(t *testing.T) 
 	}
 }
 
+// TestProviderAuthenticatedPublisherUsesProjectedBotLogin pins the primary
+// identity path: a broker client carrying the operator-projected App bot login
+// answers the publisher from it without an API call, because GitHub gates the
+// installation read that names the login on a JWT or federated credential.
+func TestProviderAuthenticatedPublisherUsesProjectedBotLogin(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s: the projected login must not trigger an installation read", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+
+	source := &testInstallationSource{token: "installation-token"}
+	client, err := NewBrokerInstallationClient(BrokerInstallationAuth{Owner: "acme", Endpoint: server.URL, BotLogin: "courier[bot]", HTTPClient: server.Client()}, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProvider(forge.ProviderConfig{Name: "gh", Endpoint: server.URL}, client)
+
+	login, err := p.AuthenticatedPublisher(context.Background(), "acme/demo")
+	if err != nil || login != "courier[bot]" {
+		t.Fatalf("AuthenticatedPublisher() = %q, %v, want the projected bot login", login, err)
+	}
+}
+
 // A credential in an API error must not cross the provider boundary: the
 // error string and the typed *APIError fields are sanitized, and the typed
 // error itself survives the sanitization.

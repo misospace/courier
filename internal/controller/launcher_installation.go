@@ -158,10 +158,15 @@ func (l *CoordinatorLauncher) ensureLegacyInstallationTokenCredential(ctx contex
 	if err != nil {
 		return err
 	}
+	botLogin, err := l.InstallationGit.Minter.BotLogin(ctx)
+	if err != nil {
+		return fmt.Errorf("legacy installation token: resolve bot login: %w", err)
+	}
 	document := topology.InstallationTokenDocument{
 		Version:  topology.InstallationTokenDocumentVersion,
 		Owner:    owner,
 		Endpoint: config.APIEndpoint,
+		BotLogin: botLogin,
 		Entries:  entries,
 	}
 	secret, err := topology.InstallationTokenCredentials(run, document)

@@ -203,7 +203,7 @@ func TestNewProviderUsesRegisteredEndpoint(t *testing.T) {
 			document := &topology.BrokerPolicyDocument{
 				Provider: forge.Projection{Name: "primary", Type: "github", Endpoint: test.endpoint},
 			}
-			provider, err := newProvider(env, document, false, nil, nil, false)
+			provider, err := newProvider(context.Background(), env, document, false, nil, nil, false)
 			if err != nil {
 				t.Fatalf("newProvider: %v", err)
 			}
@@ -232,8 +232,67 @@ func TestNewProviderUsesRegisteredEndpoint(t *testing.T) {
 
 	env := &brokerEnv{providerName: "primary", providerType: "github", providerEndpt: "not a url", forgeAPIToken: "tok"}
 	document := &topology.BrokerPolicyDocument{Provider: forge.Projection{Name: "primary", Endpoint: "not a url"}}
-	if _, err := newProvider(env, document, false, nil, nil, false); err == nil {
+	if _, err := newProvider(context.Background(), env, document, false, nil, nil, false); err == nil {
 		t.Fatal("a malformed registered endpoint must fail closed, not fall back to the public API")
+	}
+}
+
+// TestNewProviderProjectsDocumentBotLogin pins the broker's identity wiring:
+// the App bot login the operator projected into the credentials document rides
+// on the publication client, so publisher attribution needs no installation
+// read that an installation token cannot make.
+func TestNewProviderProjectsDocumentBotLogin(t *testing.T) {
+	var requests int
+	fixture := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		http.NotFound(w, r)
+	}))
+	defer fixture.Close()
+
+	data, err := json.Marshal(topology.InstallationTokenDocument{
+		Version: topology.InstallationTokenDocumentVersion, Owner: "acme", Endpoint: fixture.URL,
+		BotLogin: "courier[bot]",
+		Entries: []topology.InstallationTokenEntry{{
+			Repository: "acme/widgets", Token: "write-token", ExpiresAt: time.Now().Add(time.Hour),
+			ReadToken: "read-token", ReadExpiresAt: time.Now().Add(time.Hour),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "runs", Name: topology.CredentialsSecretName("run")},
+		Data:       map[string][]byte{topology.CredKeyInstallationToken: data},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	source, err := broker.NewSecretInstallationTokenSource(client, "runs", topology.CredentialsSecretName("run"),
+		topology.CredKeyInstallationToken, "acme", fixture.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &brokerEnv{providerName: "primary", providerType: "github", providerEndpt: fixture.URL, providerHTTPClient: fixture.Client()}
+	policyDocument := &topology.BrokerPolicyDocument{
+		Provider:          forge.Projection{Name: "primary", Type: "github", Endpoint: fixture.URL},
+		PublicationPolicy: &courierv1alpha1.PublicationPolicy{BaseRepo: "acme/widgets", WorkRepo: "acme/widgets"},
+	}
+	provider, err := newProvider(context.Background(), env, policyDocument, true, source, []string{"acme/widgets"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver, ok := provider.(forge.PublisherResolver)
+	if !ok {
+		t.Fatal("the App-mode provider must implement forge.PublisherResolver")
+	}
+	login, err := resolver.AuthenticatedPublisher(context.Background(), "acme/widgets")
+	if err != nil || login != "courier[bot]" {
+		t.Fatalf("AuthenticatedPublisher() = %q, %v, want the document-projected bot login", login, err)
+	}
+	if requests != 0 {
+		t.Fatalf("fixture saw %d requests, want none: the projected login must not trigger an installation read", requests)
 	}
 }
 

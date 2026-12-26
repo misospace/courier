@@ -253,6 +253,34 @@ func TestFixPRFinishRefusesAnUnvalidatedFinalTree(t *testing.T) {
 	}
 }
 
+// TestFixPRFinishRefusesAFailedFinalCheck pins the gate's validation semantics
+// at the finish boundary: a check that ran against the final integration tree
+// and failed — a nonzero exit — is fresh failing evidence, not validation. A
+// round whose final tree carries only failed checks posts no summary and
+// publishes nothing, even though a check did run against that exact tree.
+func TestFixPRFinishRefusesAFailedFinalCheck(t *testing.T) {
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+	// The only check against the final tree ran and failed: a nonzero exit is
+	// evidence the tree failed validation, not that it was validated.
+	recordCheck(coordinator, "failed-check", "commit-1", protocol.ResultFailed, 1)
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultWorkloadFailed {
+		t.Fatalf("result = %+v, want a workload failure for a final tree whose only check failed", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither: a tree whose only check failed posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
+}
+
 // TestFinishRecordsNoCheckpointWithoutCompletedBriefs pins the guard on the
 // publication record: an incarnation that completed no briefs writes no
 // checkpoint, even when its publication confirms the world's evidence. The

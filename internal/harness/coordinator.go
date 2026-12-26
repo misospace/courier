@@ -1325,19 +1325,22 @@ func summaryTipBinding(body string) string {
 }
 
 // errFinalTreeUnvalidated reports a fix-pr round whose final integration tree
-// carries no completed local check. The round's validate → summarize →
-// publish order requires validation evidence for the exact tree the summary
-// describes and the round publishes, so an unvalidated tree posts no summary
-// and publishes nothing.
-var errFinalTreeUnvalidated = errors.New("harness: the round's final integration tree has no completed local check")
+// carries no passing local check. The round's validate → summarize → publish
+// order requires validation evidence for the exact tree the summary describes
+// and the round publishes, so an unvalidated tree posts no summary and
+// publishes nothing.
+var errFinalTreeUnvalidated = errors.New("harness: the round's final integration tree has no passing local check")
 
 // gateFixPRFinalTreeValidation enforces the validation evidence at the
 // publication boundary both the finish and the soft-stop path share: the tree
-// the round would publish must carry at least one completed local check — a
-// check that ran against another tip validated another state, and a dispatch
-// that never produced an exit status is no run at all. A round with no
-// integration tree has nothing to validate — publication decides that ending
-// — so the gate reads the tree the round's own briefs integrated.
+// the round would publish must carry at least one passing local check — a
+// completed check that exited 0. A check that ran against another tip
+// validated another state, a dispatch that never produced an exit status is no
+// run at all, and a check that ran and failed (a nonzero exit) is fresh failing
+// evidence, not validation of this tree: the gate refuses to publish a tree
+// whose only check rejected it. A round with no integration tree has nothing to
+// validate — publication decides that ending — so the gate reads the tree the
+// round's own briefs integrated.
 func (c *Coordinator) gateFixPRFinalTreeValidation() error {
 	tip := summaryFinalTip(c.briefs.HandoffEntries())
 	if tip == "" || c.finalTreeValidated(tip) {
@@ -1346,11 +1349,14 @@ func (c *Coordinator) gateFixPRFinalTreeValidation() error {
 	return fmt.Errorf("%w at %s", errFinalTreeUnvalidated, shortCommitHead(tip))
 }
 
-// finalTreeValidated reports whether at least one completed local check ran
-// against the integration tip.
+// finalTreeValidated reports whether at least one passing local check ran
+// against the integration tip: a completed run whose exit status is 0. A
+// completed-but-failing check (a nonzero exit) is evidence the tree failed
+// validation, not that it was validated, so it does not satisfy the gate; a
+// dispatch that never produced an exit status is no run at all.
 func (c *Coordinator) finalTreeValidated(tip string) bool {
 	for _, outcome := range c.checks.outcomes(tip) {
-		if completedRun(outcome.status, outcome.exitCode) {
+		if completedRun(outcome.status, outcome.exitCode) && outcome.exitCode == 0 {
 			return true
 		}
 	}
@@ -1455,7 +1461,7 @@ func (c *Coordinator) postFixPRSummaryForPublication(ctx context.Context, inv ex
 // world is NeedsHuman, transport failure is an infrastructure failure for
 // the operator to relaunch, and a declared-changes-with-no-work ending is a
 // workload failure. On a fix-pr run the round's final integration tree must
-// carry a completed local check before its summary posts and it publishes:
+// carry a passing local check before its summary posts and it publishes:
 // the validation gate precedes the summary, so an unvalidated tree posts no
 // summary and publishes nothing — a workload failure. The round's follow-up
 // summary posts through the publisher's comment seam before the publication —
@@ -1683,7 +1689,7 @@ var escalationReasonRedactor = func() *courierlog.Redactor {
 // admission anchor, confirmed through the publisher (whose re-confirm is
 // idempotent); otherwise no_change_needed. A fix-pr round carries the same
 // validation gate as the declared finish: its tree publishes only after a
-// completed local check has validated it, under the round's summary, and an
+// passing local check has validated it, under the round's summary, and an
 // unvalidated tree publishes nothing — a workload failure. A broker
 // publication block
 // promotes the outcome to blocked_external. For a run whose goal opens its
@@ -1743,7 +1749,7 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 	}
 	if inv.Mode == courierv1alpha1.ModeFixPR {
 		// The soft-stop publication path carries the same guarantee as the
-		// declared finish: the round's tree publishes only after a completed
+		// declared finish: the round's tree publishes only after a passing
 		// local check has validated it, under the round's summary.
 		if err := c.gateFixPRFinalTreeValidation(); err != nil {
 			return executor.HarnessResult{

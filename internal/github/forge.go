@@ -504,13 +504,21 @@ func (p *Provider) CommentWorkItem(ctx context.Context, ref forge.WorkItemRef, b
 
 // AuthenticatedPublisher reports the login this provider's credential
 // authenticates as for the given owner/name repository, resolved through the
-// same client that posts the comment. An installation credential cannot read
-// the account endpoint and resolves through the repository's installation
-// instead: the app's bot login. An empty login leaves publisher provenance
+// same client that posts the comment. An installation credential publishes as
+// the GitHub App's bot login, which the trusted operator resolves and projects
+// into the credentials document: an installation token cannot discover it from
+// the API, because the repository-installation lookup that carries the app slug
+// requires an app JWT or a federated credential. The projected login is used
+// directly when present; only a credential that can vouch for itself through an
+// authenticated read falls back to resolving one (a static credential reads the
+// account it authenticates as). An empty login leaves publisher provenance
 // unverifiable, which a caller reconciling one managed body must read as
 // unknown rather than as a match.
 func (p *Provider) AuthenticatedPublisher(ctx context.Context, repo string) (string, error) {
 	if p.client.appInstallation {
+		if login := strings.TrimSpace(p.client.botLogin); login != "" {
+			return login, nil
+		}
 		owner, name, err := splitRepository(repo)
 		if err != nil {
 			return "", err

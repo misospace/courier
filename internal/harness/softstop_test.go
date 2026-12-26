@@ -641,6 +641,33 @@ func TestSoftStopFixPRRefusesAnUnvalidatedFinalTree(t *testing.T) {
 	}
 }
 
+// TestSoftStopFixPRRefusesAFailedFinalCheck mirrors the declared finish's
+// failed-check refusal at the soft-stop boundary: a round whose only final
+// check ran and failed posts no summary and publishes nothing.
+func TestSoftStopFixPRRefusesAFailedFinalCheck(t *testing.T) {
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+
+	publisher := &summaryGatePublisher{hasWork: true}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
+	coordinator.setFixPRRound(inv)
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+	recordCheck(coordinator, "failed-check", "commit-1", protocol.ResultFailed, 1)
+
+	result := coordinator.finishSoftStop(context.Background(), inv)
+	if result.Kind != courierv1alpha1.NativeResultWorkloadFailed {
+		t.Fatalf("result = %+v, want a workload failure for a failed final check", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither: a failed final check posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
+}
+
 // A soft stop acknowledged at a recovered incarnation's first step boundary
 // arrives before any snapshot, brief, or shell has prepared the publication
 // engine. The finish must still confirm the world's own already-published

@@ -291,8 +291,11 @@ only when the comment's author is the run's own publishing identity; a match
 with unverified provenance is inconclusive and withholds rather than claiming
 a receipt. The forge provider resolves that identity for the repository the
 summary targets: a static credential reads the account it authenticates as,
-and an installation credential reads the repository's app installation, whose
-bot login is the identity its comments carry.
+and an installation credential uses the app's bot login the operator projected
+into the credentials document when it minted the run's tokens. The projection
+exists because GitHub gates the installation read that names the bot login on
+a JWT or a federated credential, which an installation token is not; a
+document without the login leaves provenance unverifiable rather than guessed.
 
 The summary is a coordinator instruction, not an executor notice. The
 executor's own outcome notices (coverage, escalation) are published by the
@@ -316,14 +319,17 @@ integrates its briefs into the control pod's local integration tree, posts
 one summary that describes the whole round, and publishes once, after that
 summary: the round's single summary must describe the whole round, and it
 must reach the pull request before the round's first push. The round's tree
-publishes only after a completed local check has validated its final
-integration tip: the validation gate precedes the summary on both the
-declared finish and the soft-stop path, so an unvalidated tree posts no
-summary and publishes nothing — a workload failure. The same gate carries a
-reopened round's revalidation of its redone tree before it publishes. The
-price is that the round's integrated work stays in that local tree until the
-publication, because the integration tree never leaves the pod: the prepared tree is
-staging, not a durable record. The checkpoint therefore records a fix-pr
+publishes only after a passing local check — one that ran against the final
+integration tip and exited 0 — has validated it: the validation gate precedes
+the summary on both the declared finish and the soft-stop path, so an
+unvalidated tree posts no summary and publishes nothing — a workload failure.
+A check that ran and failed (a nonzero exit) is fresh failing evidence, not
+validation, so a tree whose only check rejected it also publishes nothing. The
+same gate carries a reopened round's revalidation of its redone tree before it
+publishes. The price is that the round's integrated work stays in that local
+tree until the publication, because the integration tree never leaves the pod:
+the prepared tree is staging, not a durable record. The checkpoint therefore
+records a fix-pr
 round's completed briefs only when the round publishes, naming integration
 commits the published head now holds — a durable record never presents a
 commit the world does not hold as completed work. A round whose summary

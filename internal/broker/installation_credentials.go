@@ -87,23 +87,9 @@ func (s *SecretInstallationTokenSource) InstallationToken(ctx context.Context, r
 		return "", time.Time{}, errors.New("broker installation token document is unusable")
 	}
 
-	secret := &corev1.Secret{}
-	if err := s.reader.Get(ctx, ctrlclient.ObjectKey{Namespace: s.namespace, Name: s.secretName}, secret); err != nil {
-		return "", time.Time{}, errors.New("broker installation token document is unavailable")
-	}
-	data, ok := secret.Data[s.documentKey]
-	if !ok {
-		return "", time.Time{}, errors.New("broker installation token document is unavailable")
-	}
-	var document topology.InstallationTokenDocument
-	decoder := json.NewDecoder(strings.NewReader(string(data)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&document); err != nil || !documentStreamComplete(decoder) {
-		return "", time.Time{}, errors.New("broker installation token document is unusable")
-	}
-	if document.Version != topology.InstallationTokenDocumentVersion ||
-		!strings.EqualFold(document.Owner, s.expectedOwner) || !sameInstallationEndpoint(document.Endpoint, s.expectedEndpoint) {
-		return "", time.Time{}, errors.New("broker installation token document is unusable")
+	document, err := s.readDocument(ctx)
+	if err != nil {
+		return "", time.Time{}, err
 	}
 	entry, ok := document.Entry(repository)
 	now := s.now()
@@ -124,6 +110,50 @@ func (s *SecretInstallationTokenSource) InstallationToken(ctx context.Context, r
 		return "", time.Time{}, errors.New("broker installation token document is unusable")
 	}
 	return entry.Token, entry.ExpiresAt, nil
+}
+
+// BotLogin re-reads the Secret, parses the document, and validates its identity
+// binding before returning the GitHub App bot login (app-slug[bot]) the
+// operator projected into it. The broker uses this login to attribute comment
+// provenance when it reconciles a follow-up summary's round marker; an
+// installation token cannot discover the login from the API, so the operator
+// that minted the tokens resolves it and the document carries it. A document
+// without a bot login yields an empty string and no error: publisher provenance
+// is then unverifiable, which a reconciliation reads as unknown rather than as a
+// match. The source is immutable after construction and safe for concurrent use.
+func (s *SecretInstallationTokenSource) BotLogin(ctx context.Context) (string, error) {
+	document, err := s.readDocument(ctx)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(document.BotLogin), nil
+}
+
+// readDocument re-reads the credentials Secret, parses the installation-token
+// document, and validates its identity binding — version, owner, and endpoint —
+// so no caller acts on an unreadable, malformed, stale-versioned, or mismatched
+// document. It returns the parsed document for the caller's own entry-level and
+// profile checks.
+func (s *SecretInstallationTokenSource) readDocument(ctx context.Context) (topology.InstallationTokenDocument, error) {
+	secret := &corev1.Secret{}
+	if err := s.reader.Get(ctx, ctrlclient.ObjectKey{Namespace: s.namespace, Name: s.secretName}, secret); err != nil {
+		return topology.InstallationTokenDocument{}, errors.New("broker installation token document is unavailable")
+	}
+	data, ok := secret.Data[s.documentKey]
+	if !ok {
+		return topology.InstallationTokenDocument{}, errors.New("broker installation token document is unavailable")
+	}
+	var document topology.InstallationTokenDocument
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&document); err != nil || !documentStreamComplete(decoder) {
+		return topology.InstallationTokenDocument{}, errors.New("broker installation token document is unusable")
+	}
+	if document.Version != topology.InstallationTokenDocumentVersion ||
+		!strings.EqualFold(document.Owner, s.expectedOwner) || !sameInstallationEndpoint(document.Endpoint, s.expectedEndpoint) {
+		return topology.InstallationTokenDocument{}, errors.New("broker installation token document is unusable")
+	}
+	return document, nil
 }
 
 // documentStreamComplete reports that the decoder consumed exactly one JSON

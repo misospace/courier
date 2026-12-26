@@ -20,6 +20,20 @@ type InstallationTokenSource interface {
 	InstallationToken(ctx context.Context, repository string) (token string, expiresAt time.Time, err error)
 }
 
+// BotLoginSource is the optional facet of an installation-token source that
+// can report the GitHub App bot login (app-slug[bot]) the run's credentials
+// publish as. The broker needs that login to attribute comment provenance
+// when it reconciles a follow-up summary's round marker, and an installation
+// credential cannot discover the login from the API: the repository-installation
+// lookup carrying the app slug requires an app JWT or a federated credential,
+// which a minted installation token is not. The trusted operator that mints the
+// tokens resolves the login and projects it into the credentials document; a
+// source without this facet leaves the login unknown and publisher provenance
+// unverifiable, which a reconciliation must read as unknown rather than a match.
+type BotLoginSource interface {
+	BotLogin(ctx context.Context) (string, error)
+}
+
 // BrokerInstallationAuth is the non-secret identity a broker installation
 // client is bound to. The broker never holds the App private key; the token
 // source supplies short-lived tokens minted by the trusted operator for one
@@ -32,6 +46,11 @@ type BrokerInstallationAuth struct {
 	Repositories []string
 	Endpoint     string
 	HTTPClient   *http.Client
+	// BotLogin is the GitHub App bot login (app-slug[bot]) the run's
+	// installation credential publishes as, resolved and projected by the
+	// trusted operator that minted the credential. Empty leaves the publishing
+	// identity unresolved, and a reconciliation that needs it fails closed.
+	BotLogin string
 	// ReadOnly refuses a write method before any token is spent: the transport
 	// serves only GET and HEAD and the client's API layer only GET, so a
 	// model-facing read path cannot reach a write-capable request even if its
@@ -71,6 +90,7 @@ func NewBrokerInstallationClient(auth BrokerInstallationAuth, source Installatio
 	}
 	client.endpointBound = true
 	client.appInstallation = true
+	client.botLogin = strings.TrimSpace(auth.BotLogin)
 	client.readOnly = auth.ReadOnly
 	return client, nil
 }

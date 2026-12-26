@@ -361,7 +361,7 @@ func PolicySecret(run *courier.CoderRun, document BrokerPolicyDocument) (*corev1
 // InstallationTokenDocumentVersion is the schema version of
 // InstallationTokenDocument. A broker that does not know the version refuses
 // the document rather than guessing.
-const InstallationTokenDocumentVersion = 2
+const InstallationTokenDocumentVersion = 3
 
 // InstallationTokenDocument is the on-wire content of the per-run credentials
 // Secret's installation-token entry: one short-lived GitHub App installation
@@ -374,9 +374,20 @@ const InstallationTokenDocumentVersion = 2
 // Secret, never pod environment, so no token value is exposed through
 // environment dumps.
 type InstallationTokenDocument struct {
-	Version  int                      `json:"version"`
-	Owner    string                   `json:"owner"`
-	Endpoint string                   `json:"endpoint"`
+	Version  int    `json:"version"`
+	Owner    string `json:"owner"`
+	Endpoint string `json:"endpoint"`
+	// BotLogin is the GitHub App bot login (app-slug[bot]) the run's
+	// installation credential publishes as, resolved by the operator that
+	// minted the tokens. The broker needs it to attribute comment provenance
+	// when it reconciles a follow-up summary's round marker; an installation
+	// token cannot discover the login from the API, because the
+	// repository-installation lookup carrying the app slug requires an app
+	// JWT or a federated credential. A document without the login leaves
+	// provenance unverifiable rather than wrong; the version bound still
+	// separates image generations, so a consumer that does not know this
+	// version refuses the document instead of half-reading it.
+	BotLogin string                   `json:"botLogin,omitempty"`
 	Entries  []InstallationTokenEntry `json:"entries"`
 }
 
