@@ -298,21 +298,13 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 // trusted reviewer policy (#1117) to the forge-reported review and pull
 // request identities: a listed reviewer's head-correlated approval may settle
 // where a human-association approval would, but an approval by the pull
-// request's own author never settles through the policy. The reading also
-// applies the caller's notice posture (#1149): notices carries the
-// deployment's configured publisher login and the settlement context, and the
-// reading verifies any operational notice against them — the observer never
-// resolves a publisher identity from its own credential, which may
-// authenticate as a different account than the coordinator's forge writes. A
-// publisher the deployment has not configured leaves every comment standing as
-// participant feedback, so the reading proceeds exactly as it does without
-// one. Every listing must be complete and the head current to decide: a
-// listing that hit its page cap, or a pull request head that no longer equals
-// the observed head, is an error, so the caller fails closed rather than
-// certifying stale or partial evidence. Any other error — invalid input, an
-// unsupported capability, or a failed read — likewise means the evidence is
-// incomplete.
-func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string, notices controller.PRFeedbackNotices) (controller.PRFeedbackEvidence, error) {
+// request's own author never settles through the policy. Every listing must be complete and the head
+// current to decide: a listing that hit its page cap, or a pull request head
+// that no longer equals the observed head, is an error, so the caller fails
+// closed rather than certifying stale or partial evidence. Any other error —
+// invalid input, an unsupported capability, or a failed read — likewise means
+// the evidence is incomplete.
+func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string) (controller.PRFeedbackEvidence, error) {
 	if strings.TrimSpace(repo) == "" {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty repository")
 	}
@@ -360,7 +352,7 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	verdict, evidence := controller.ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, controller.PRFeedbackTrust{
 		Policy: o.TrustedReviewers,
 		Author: pull.Author,
-	}, notices)
+	})
 	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
 }
 

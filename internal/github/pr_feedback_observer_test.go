@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/misospace/courier/internal/controller"
-	"github.com/misospace/courier/internal/forge"
 )
 
 // The observer's PR feedback read (#1025): the review state of one pull
@@ -73,7 +72,7 @@ func feedbackObserver(t *testing.T, reviews string, headSHA string) (Observer, *
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7":
 			fmt.Fprint(w, feedbackPullResponse(headSHA))
 		default:
-			t.Errorf("unexpected request %s %s: PRFeedback reads reviews, the pull request head, and both comment listings — never an identity endpoint", r.Method, r.URL.Path)
+			t.Errorf("unexpected request %s %s: PRFeedback reads reviews, the pull request head, and both comment listings", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
@@ -88,7 +87,7 @@ func feedbackObserver(t *testing.T, reviews string, headSHA string) (Observer, *
 func TestObserverPRFeedbackChangesRequestedIsUnresolved(t *testing.T) {
 	observer, server := feedbackObserver(t, feedbackReviews([2]string{"CHANGES_REQUESTED", "octocat"}), feedbackHead)
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
 		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 	}
@@ -103,7 +102,7 @@ func TestObserverPRFeedbackChangesRequestedIsUnresolved(t *testing.T) {
 func TestObserverPRFeedbackHumanApprovalIsResolved(t *testing.T) {
 	observer, server := feedbackObserver(t, feedbackReviews([2]string{"COMMENTED", "octocat"}, [2]string{"APPROVED", "maintainer"}), feedbackHead)
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
 		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 	}
@@ -119,7 +118,7 @@ func TestObserverPRFeedbackUnattributedApprovalIsUnknown(t *testing.T) {
 	reviews := `[{"id":1,"state":"APPROVED","body":"feedback body","submitted_at":"2026-02-01T04:05:06Z","commit_id":"` + feedbackHead + `","author_association":"NONE","user":{"login":"maintainer"}}]`
 	observer, server := feedbackObserver(t, reviews, feedbackHead)
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
 		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 	}
@@ -133,7 +132,7 @@ func TestObserverPRFeedbackUnattributedApprovalIsUnknown(t *testing.T) {
 func TestObserverPRFeedbackFreshCommentWithoutDecisionIsUnknown(t *testing.T) {
 	observer, server := feedbackObserver(t, feedbackReviews([2]string{"COMMENTED", "octocat"}), feedbackHead)
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
 		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 	}
@@ -142,7 +141,7 @@ func TestObserverPRFeedbackFreshCommentWithoutDecisionIsUnknown(t *testing.T) {
 	}
 }
 
-// feedbackCommentsObserver serves an approval on the observed head, the
+// feedbackCommentsObserver serves an approval on the observed head plus the
 // supplied conversation and inline-comment listings.
 func feedbackCommentsObserver(t *testing.T, issueComments, reviewComments string) (Observer, *httptest.Server) {
 	t.Helper()
@@ -179,7 +178,7 @@ func TestObserverPRFeedbackNewerConversationCommentIsUnknown(t *testing.T) {
 	}
 	observer, server := feedbackCommentsObserver(t, string(comment), `[]`)
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
 		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 	}
@@ -196,7 +195,7 @@ func TestObserverPRFeedbackNewerInlineCommentIsUnknown(t *testing.T) {
 	}
 	observer, server := feedbackCommentsObserver(t, `[]`, string(comment))
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
 		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 	}
@@ -214,7 +213,7 @@ func TestObserverPRFeedbackNewerBotCommentIsUnknown(t *testing.T) {
 	}
 	observer, server := feedbackCommentsObserver(t, string(comment), `[]`)
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err != nil {
 		t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 	}
@@ -223,115 +222,12 @@ func TestObserverPRFeedbackNewerBotCommentIsUnknown(t *testing.T) {
 	}
 }
 
-// The observer applies the caller's notice posture (#1149): it never resolves
-// a publisher identity from its own credential. A comment the forge attributes
-// to the configured publisher login, whose marker binds it to the settlement's
-// run, repository, and pull request, and that reports unedited is the
-// operator's own write, so it does not defeat the head approval. A comment
-// from another login still does, an ordinary comment from the publisher's own
-// account without the marker stays feedback, a marker not bound to this
-// settlement stays feedback, and an unset publisher leaves every comment
-// standing as feedback.
-func TestObserverPRFeedbackCourierOperationalNotice(t *testing.T) {
-	const (
-		publisher   = "courier-bot"
-		runID       = "run-1"
-		incarnation = "pod-uid-1"
-	)
-	noticeBody := forge.NoticeMarkerLine(forge.ComputeNoticeID(runID, incarnation, forge.NoticeScopeNeedsDecision, "acme/widgets", 7, feedbackHead)) + "\n\nthe run needs a decision"
-	settlement := controller.PRFeedbackNotices{Publisher: publisher, RunID: runID, Ref: 7, Incarnation: incarnation}
-	tests := []struct {
-		name        string
-		commentBy   string
-		commentBody string
-		notices     controller.PRFeedbackNotices
-		want        controller.PRFeedbackVerdict
-	}{
-		{
-			name:        "the deployment's own notice does not defeat the approval",
-			commentBy:   publisher,
-			commentBody: noticeBody,
-			notices:     settlement,
-			want:        controller.PRFeedbackResolved,
-		},
-		{
-			name:        "another account's comment still defeats the approval",
-			commentBy:   "octocat",
-			commentBody: noticeBody,
-			notices:     settlement,
-			want:        controller.PRFeedbackUnknown,
-		},
-		{
-			name:        "an ordinary comment from the publisher account stays feedback",
-			commentBy:   publisher,
-			commentBody: "a substantive reply from the publisher account",
-			notices:     settlement,
-			want:        controller.PRFeedbackUnknown,
-		},
-		{
-			name:        "a notice bound to another run stays feedback",
-			commentBy:   publisher,
-			commentBody: forge.NoticeMarkerLine(forge.ComputeNoticeID("run-2", incarnation, forge.NoticeScopeNeedsDecision, "acme/widgets", 7, feedbackHead)) + "\n\nthe run needs a decision",
-			notices:     settlement,
-			want:        controller.PRFeedbackUnknown,
-		},
-		{
-			name:        "an unset publisher leaves the comment standing",
-			commentBy:   publisher,
-			commentBody: noticeBody,
-			notices:     controller.PRFeedbackNotices{RunID: runID, Ref: 7},
-			want:        controller.PRFeedbackUnknown,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			commentMap := feedbackComment(1, tt.commentBy, "2026-02-05T04:05:06Z")
-			commentMap["body"] = tt.commentBody
-			// The forge always reports an update time; unedited means it equals
-			// the creation time.
-			commentMap["updated_at"] = "2026-02-05T04:05:06Z"
-			comment, err := json.Marshal([]map[string]any{commentMap})
-			if err != nil {
-				t.Fatal(err)
-			}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch {
-				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/reviews":
-					fmt.Fprint(w, feedbackReviews([2]string{"APPROVED", "maintainer"}))
-				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/issues/7/comments":
-					fmt.Fprint(w, string(comment))
-				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7/comments":
-					fmt.Fprint(w, `[]`)
-				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls/7":
-					fmt.Fprint(w, feedbackPullResponse(feedbackHead))
-				default:
-					t.Errorf("unexpected request %s %s: PRFeedback reads reviews, the pull request head, and both comment listings — never an identity endpoint", r.Method, r.URL.Path)
-					w.WriteHeader(http.StatusNotFound)
-				}
-			}))
-			defer server.Close()
-			client, err := NewClient(server.URL, "token")
-			if err != nil {
-				t.Fatalf("build client: %v", err)
-			}
-			evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, tt.notices)
-			if err != nil {
-				t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
-			}
-			if evidence.Verdict != tt.want {
-				t.Fatalf("Verdict = %q, want %q (evidence: %s)", evidence.Verdict, tt.want, evidence.Evidence)
-			}
-		})
-	}
-}
-
 // The head must still be current at decision time: a retry whose reviews were
 // read against a since-moved head cannot certify stale evidence.
 func TestObserverPRFeedbackHeadMovedFailsClosed(t *testing.T) {
 	observer, server := feedbackObserver(t, feedbackReviews([2]string{"APPROVED", "maintainer"}), "beef1234beef1234beef1234beef1234beef1234")
 	defer server.Close()
-	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err == nil {
 		t.Fatal("PRFeedback() error = nil, want the moved head to fail closed")
 	}
@@ -370,7 +266,7 @@ func TestObserverPRFeedbackHeadMovedDuringCommentListingsFailsClosed(t *testing.
 	if err != nil {
 		t.Fatalf("build client: %v", err)
 	}
-	evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err == nil {
 		t.Fatal("PRFeedback() error = nil, want the head that moved during the listings to fail closed")
 	}
@@ -415,7 +311,7 @@ func TestObserverPRFeedbackCappedListingFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build client: %v", err)
 	}
-	evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err == nil {
 		t.Fatal("PRFeedback() error = nil, want the capped listing to fail closed")
 	}
@@ -462,7 +358,7 @@ func TestObserverPRFeedbackCappedCommentListingFailsClosed(t *testing.T) {
 			if err != nil {
 				t.Fatalf("build client: %v", err)
 			}
-			evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+			evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 			if err == nil {
 				t.Fatal("PRFeedback() error = nil, want a capped comment listing to fail closed")
 			}
@@ -483,7 +379,7 @@ func TestObserverPRFeedbackReadErrorFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build client: %v", err)
 	}
-	evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+	evidence, err := (Observer{Client: client}).PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 	if err == nil {
 		t.Fatal("PRFeedback() error = nil, want the failed read to surface")
 	}
@@ -509,7 +405,7 @@ func TestObserverPRFeedbackInvalidInputsError(t *testing.T) {
 		{"whitespace head", "acme/widgets", 7, "   "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			evidence, err := observer.PRFeedback(context.Background(), tc.repo, tc.number, tc.headSHA, controller.PRFeedbackNotices{})
+			evidence, err := observer.PRFeedback(context.Background(), tc.repo, tc.number, tc.headSHA)
 			if err == nil {
 				t.Fatal("PRFeedback() error = nil, want an error for invalid input")
 			}
@@ -634,7 +530,7 @@ func TestObserverPRFeedbackTrustedReviewerTimeline(t *testing.T) {
 			observer, server := timelineFeedbackObserver(t, tt.author)
 			defer server.Close()
 			observer.TrustedReviewers = tt.policy
-			evidence, err := observer.PRFeedback(context.Background(), repo, 359, head, controller.PRFeedbackNotices{})
+			evidence, err := observer.PRFeedback(context.Background(), repo, 359, head)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatal("PRFeedback() error = nil, want an error")
@@ -695,7 +591,7 @@ func TestObserverPRFeedbackAnsweredQuestions(t *testing.T) {
 	t.Run("questions answered by the author are answered-questions", func(t *testing.T) {
 		observer, server := serve(string(answers))
 		defer server.Close()
-		evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+		evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 		if err != nil {
 			t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 		}
@@ -707,7 +603,7 @@ func TestObserverPRFeedbackAnsweredQuestions(t *testing.T) {
 	t.Run("unanswered questions stay unknown", func(t *testing.T) {
 		observer, server := serve(`[]`)
 		defer server.Close()
-		evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead, controller.PRFeedbackNotices{})
+		evidence, err := observer.PRFeedback(context.Background(), "acme/widgets", 7, feedbackHead)
 		if err != nil {
 			t.Fatalf("PRFeedback() error = %v, want a classified reading", err)
 		}

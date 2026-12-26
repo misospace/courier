@@ -818,20 +818,6 @@ controllers:
         #                               for repositories the policy does not name. Repeat the
         #                               flag once per reviewer; empty disables
         #                               the policy.
-        #   --notice-publisher-identity
-        #                               Forge login the deployment's coordinator
-        #                               forge credential posts its operational
-        #                               notices under (#1149). Explicit deployment
-        #                               configuration — never resolved from the
-        #                               observer's read credential, which may
-        #                               authenticate as a different account. When
-        #                               set, a comment the forge attributes to
-        #                               this login whose first-line notice marker
-        #                               binds it to the settling run, repository,
-        #                               and pull request does not fence a
-        #                               current-head approval. Empty disables
-        #                               operational-notice recognition: every
-        #                               newer comment stands as feedback.
         args:
           - --leader-elect
           - --git-remote-template=https://github.com/%s.git
@@ -842,7 +828,6 @@ controllers:
           # - --git-author-name=bot
           # - --git-author-email=123456+bot@users.noreply.github.com
           # - --trusted-reviewer=acme/widgets=review-bot[bot]
-          # - --notice-publisher-identity=courier-bot
         probes:
           liveness:
             enabled: true

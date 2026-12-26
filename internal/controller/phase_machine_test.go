@@ -2776,9 +2776,7 @@ func TestFixPRDeclaredNoChangeRecordedOnTerminatingExit(t *testing.T) {
 			item := &admissionSource{}
 			run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
 			run.Spec.Mode = courierv1alpha1.ModeFixPR
-			pod := coordinatorPod(run, tt.exit)
-			pod.UID = "pod-uid-declared"
-			client := phaseClient(t, run, pod)
+			client := phaseClient(t, run, coordinatorPod(run, tt.exit))
 			reconciler := &CoderRunReconciler{
 				Client:       client,
 				Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
@@ -2796,16 +2794,6 @@ func TestFixPRDeclaredNoChangeRecordedOnTerminatingExit(t *testing.T) {
 			}
 			if updated.Status.DeclaredNoChange != tt.want {
 				t.Fatalf("DeclaredNoChange = %t, want %t", updated.Status.DeclaredNoChange, tt.want)
-			}
-			// The declaration fences to the very coordinator pod that declared
-			// it, so the settlement can exempt only this incarnation's notices
-			// (#1149); a non-declaring exit records no incarnation.
-			wantUID := ""
-			if tt.want {
-				wantUID = "pod-uid-declared"
-			}
-			if updated.Status.DeclaredNoChangePodUID != wantUID {
-				t.Fatalf("DeclaredNoChangePodUID = %q, want %q", updated.Status.DeclaredNoChangePodUID, wantUID)
 			}
 		})
 	}
