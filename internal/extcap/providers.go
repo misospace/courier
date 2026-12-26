@@ -31,7 +31,21 @@ type providerSpec struct {
 	// no credential, so an unauthenticated in-cluster endpoint is reachable
 	// without ever sending a bearer in cleartext (#982).
 	allowInsecureBaseURL bool
-	newProvider          func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error)
+	// unixSocketEndpoint marks a provider whose baseURL is an explicit
+	// unix:// socket path rather than an HTTP origin, so it is validated
+	// with the Unix-socket rules instead of the http/https ones (#985).
+	unixSocketEndpoint bool
+	// forbidsCredential rejects a credential Secret reference: the provider
+	// presents no bearer anywhere, so configuring one is a wiring mistake
+	// that would fake an authentication the transport never enforces (#985).
+	forbidsCredential bool
+	// requiresAccountID rejects an empty account pin (#985).
+	requiresAccountID bool
+	// supportsAccountID marks a provider whose reading names the account it
+	// belongs to, so a check can pin that account and a reading for another
+	// account fails closed (#985).
+	supportsAccountID bool
+	newProvider       func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error)
 }
 
 var builtinProviders = map[string]providerSpec{
@@ -49,6 +63,15 @@ var builtinProviders = map[string]providerSpec{
 		allowInsecureBaseURL: true,
 		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
 			return newPrometheusProvider(cfg, client, lookup)
+		},
+	},
+	ProviderCodex: {
+		unixSocketEndpoint: true,
+		forbidsCredential:  true,
+		requiresAccountID:  true,
+		supportsAccountID:  true,
+		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
+			return newCodexProvider(cfg, client, lookup)
 		},
 	},
 	// The coding-plan prompt pool is shared across models, so the check

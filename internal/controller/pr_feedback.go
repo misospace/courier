@@ -34,9 +34,11 @@ const (
 	// decision is an approval attributable to a human reviewer — a non-bot
 	// account the forge attributes to a repository relationship — or listed
 	// by the deployment's opt-in trusted reviewer policy for the repository
-	// and independent of the pull request's author (#1117) — and submitted
-	// against the observed head, no reviewer's current decision requests
-	// changes, and no review or comment is more recent than that approval.
+	// or under its global posture for every repository under one exact owner
+	// scope on one exact forge registration (#1117/#1180), and
+	// independent of the pull request's author — and submitted against the
+	// observed head, no reviewer's current decision requests changes, and no
+	// review or comment is more recent than that approval.
 	// Absence of a changes-requested review proves nothing on its own; an
 	// approval against another commit does not certify this head; only an
 	// accepted, head-correlated decision with no newer feedback settles.
@@ -98,14 +100,21 @@ func (f PRFeedbackResolverFunc) PRFeedback(ctx context.Context, repo string, num
 }
 
 // PRFeedbackTrust carries the opt-in trusted reviewer posture for one
-// classification (#1117). Policy is the deployment's repository-scoped trust
-// policy; Author is the forge-reported login of the pull request's author, so
-// a trusted approval can be checked for independence. The zero value keeps the
-// human-only default: no approval settles on trust alone, and a policy never
-// widens trust beyond the repository it names.
+// classification (#1117). Policy is the deployment's trust policy —
+// repository-scoped listings, plus the global posture (#1180) that trusts a
+// login across every repository under one exact owner scope on one exact forge
+// registration; Author is the forge-reported login of the pull request's
+// author, so a trusted approval can be checked for independence; Registration
+// names the forge registration that served the read, empty when the
+// deployment loaded no registry — the global posture reaches a repository only
+// on its bound registration, so an approval read through another endpoint
+// never settles through the posture. The zero value keeps the human-only
+// default: no approval settles on trust alone, and a policy never widens trust
+// beyond what it lists.
 type PRFeedbackTrust struct {
-	Policy *TrustedReviewerPolicy
-	Author string
+	Policy       *TrustedReviewerPolicy
+	Author       string
+	Registration string
 }
 
 // prFeedbackEvidenceMax bounds one evidence string. The bound is well below
@@ -154,11 +163,14 @@ type reviewerDecision struct {
 //   - a bot can hold a changes-requested decision that blocks a settlement,
 //     but it can grant one only under the deployment's opt-in trust policy:
 //     an approval from a reviewer the policy lists for this repository
-//     (#1117) stands in for human review authority when it is submitted
-//     against the observed head by an account independent of the pull
-//     request's author — an approval by the author itself is self-approval,
-//     and an author the forge does not report cannot be ruled out, so both
-//     fail closed;
+//     (#1117), or under its global posture for every repository under one
+//     exact owner scope on the one forge registration the posture is bound
+//     to (#1180) — so a same-login account on another endpoint never grants
+//     it —
+//     stands in for human review authority when it is submitted against the
+//     observed head by an account independent of the pull request's author —
+//     an approval by the author itself is self-approval, and an author the
+//     forge does not report cannot be ruled out, so both fail closed;
 //   - anything else — no decision, an approval attributable only to a forge
 //     bot the policy does not list, an anonymous author, or an account with
 //     no attributed repository relationship, an approval pinned to another
@@ -227,7 +239,7 @@ func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, revi
 			human := author != "" &&
 				!strings.HasSuffix(strings.ToLower(author), "[bot]") &&
 				humanReviewAssociation(decision.association)
-			if !human && !trust.Policy.Trusts(repo, author) {
+			if !human && !trust.Policy.Trusts(repo, author, trust.Registration) {
 				unattributed++
 				continue
 			}
@@ -300,7 +312,7 @@ func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, revi
 			reason = "pull request author unreported; trusted approval not verifiable"
 		case unattributed > 0:
 			reason = "approval not attributable to a human reviewer"
-			if trust.Policy.Configured(repo) {
+			if trust.Policy.Configured(repo, trust.Registration) {
 				reason = "approval from a reviewer not trusted for this repository"
 			}
 		case total == 0:

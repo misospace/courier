@@ -329,7 +329,8 @@ dockerignore_drops() {
         while (1) {
           if (probe ~ ere[i]) { print "drops"; exit }
           if (probe !~ /\//) break
-          sub(/\/[^/]*$/, "", probe)
+          # Dynamic regex: macOS awk ends /.../ constants at unescaped / inside brackets.
+          sub("/[^/]*$", "", probe)
         }
       }
       print "keeps"
@@ -843,6 +844,774 @@ else
     "$bootstrap_sh" > "$work/bootstrap-stale-version.sh"
   mise_version_reject_case "pinned version changed without updating the digests ($stale_version)" \
     "$work/bootstrap-stale-version.sh"
+fi
+
+# Helm pin drift (#1140): the Helm release must be the same one across the
+# Dockerfile ARG that bakes Helm into the toolchain image, the mise tool pin
+# and its lock, and every azure/setup-helm step in the CI and release
+# workflows. An unpinned setup-helm step installs the moving latest release
+# at job runtime, so the chart a rerun publishes is not the chart the last
+# run published; a major/minor version installs the newest patch of that
+# line, so only a full release number pins. The Dockerfile module path must
+# carry the pinned major, because helm.sh/helm/v3 and helm.sh/helm/v4 are
+# different modules with different dependency graphs, and its bake_tool go
+# install version must stay ${HELM_VERSION}, not a literal, so the image
+# installs the release the ARG names. Extraction is fail-closed: a missing,
+# duplicated, or malformed pin fails, and a workflow without a setup-helm
+# step fails too, so deleting the step cannot pass vacuously.
+helm_release_number() {
+  printf '%s' "$1" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
+# Prints one line per azure/setup-helm step in the workflow file $1: the
+# step's version input, or the word unpinned when the step pins none.
+helm_setup_versions() {
+  awk '
+    function flush() {
+      if (step) { print (found ? version : "unpinned") }
+      step = 0; found = 0; version = ""; in_with = 0; with_indent = -1
+    }
+    /^[[:space:]]*-[[:space:]]/ {
+      match($0, /^[[:space:]]*/)
+      last_item_indent = RLENGTH
+    }
+    /["\047]?uses["\047]?[[:space:]]*:[[:space:]]*["\047]?azure\/setup-helm@/ {
+      # emit the prior step first, or an adjacent setup-helm step is dropped
+      flush()
+      match($0, /^[[:space:]]*/)
+      if ($0 ~ /^[[:space:]]*-[[:space:]]/) { item_indent = RLENGTH } else { item_indent = last_item_indent }
+      step = 1; found = 0; version = ""; in_with = 0; with_indent = -1
+      next
+    }
+    step {
+      if ($0 ~ /^[[:space:]]*(#|$)/) next
+      match($0, /^[[:space:]]*/)
+      cur = RLENGTH
+      if (cur <= item_indent) { flush(); next }
+      if ($0 ~ /^[[:space:]]*["\047]?with["\047]?[[:space:]]*:[[:space:]]*/) { in_with = 1; with_indent = cur; next }
+      if (in_with && cur <= with_indent) { in_with = 0 }
+      if (in_with && $0 ~ /^[[:space:]]*["\047]?version["\047]?[[:space:]]*:[[:space:]]*/) {
+        value = $0
+        sub(/^[[:space:]]*["\047]?version["\047]?[[:space:]]*:[[:space:]]*/, "", value)
+        gsub(/["\047]/, "", value)
+        gsub(/[[:space:]]/, "", value)
+        version = value
+        found = 1
+      }
+    }
+    END { flush() }
+  ' "$1" 2>/dev/null || true
+}
+
+# Prints the version the mise lock pins for helm, or nothing when the lock
+# carries no helm entry.
+helm_lock_version() {
+  awk '
+    /^\[\[tools\.helm\]\]$/ { inblock = 1; next }
+    /^\[\[/ { inblock = 0 }
+    inblock && /^version = "/ {
+      value = $0
+      sub(/^version = "/, "", value)
+      sub(/"$/, "", value)
+      print value
+      exit
+    }
+  ' "$1" 2>/dev/null || true
+}
+
+# Reports why the Helm pins diverge, or nothing when they agree.
+helm_pin_divergence() {
+  local dockerfile="$1" mise_config="$2" mise_lock="$3" ci_wf="$4" release_wf="$5"
+  local docker_pin mise_pin lock_pin reference pin workflow versions count major package module bake_ver
+  docker_pin="$(sed -n 's/^ARG HELM_VERSION=//p' "$dockerfile" 2>/dev/null)" || docker_pin=
+  mise_pin="$(sed -n 's/^helm = "\(.*\)"$/\1/p' "$mise_config" 2>/dev/null)" || mise_pin=
+  lock_pin="$(helm_lock_version "$mise_lock")"
+  reference="${mise_pin#v}"
+  if ! helm_release_number "$reference"; then
+    echo "the mise tool pin [$mise_pin] is not a Helm release number"
+    return 0
+  fi
+  if ! helm_release_number "${docker_pin#v}"; then
+    echo "the Dockerfile pin [$docker_pin] is not a Helm release number"
+    return 0
+  fi
+  if [ "${docker_pin#v}" != "$reference" ]; then
+    echo "the Dockerfile pin [$docker_pin] does not match the mise tool pin [$mise_pin]"
+    return 0
+  fi
+  if ! helm_release_number "${lock_pin#v}"; then
+    echo "the mise.lock pin [$lock_pin] is not a Helm release number"
+    return 0
+  fi
+  if [ "${lock_pin#v}" != "$reference" ]; then
+    echo "the mise.lock pin [$lock_pin] does not match the mise tool pin [$mise_pin]"
+    return 0
+  fi
+  for workflow in "$ci_wf" "$release_wf"; do
+    versions="$(helm_setup_versions "$workflow")"
+    count="$(printf '%s\n' "$versions" | grep -c . || true)"
+    if [ "$count" -eq 0 ]; then
+      echo "$(basename "$workflow") carries no azure/setup-helm step"
+      return 0
+    fi
+    while IFS= read -r pin; do
+      if [ "$pin" = "unpinned" ]; then
+        echo "$(basename "$workflow") has an azure/setup-helm step with no version input"
+        return 0
+      fi
+      if ! helm_release_number "${pin#v}"; then
+        echo "$(basename "$workflow") pins the Helm version [$pin], which is not a release number"
+        return 0
+      fi
+      if [ "${pin#v}" != "$reference" ]; then
+        echo "$(basename "$workflow") pins the Helm version [$pin], which does not match the mise tool pin [$mise_pin]"
+        return 0
+      fi
+    done <<EOF
+$versions
+EOF
+  done
+  major="${reference%%.*}"
+  package="$(sed -n 's/^[[:space:]]*bake_tool helm \([^ ]*\) \([^ ]*\) .*/\1/p' "$dockerfile" 2>/dev/null)" || package=
+  module="$(sed -n 's/^[[:space:]]*bake_tool helm \([^ ]*\) \([^ ]*\) .*/\2/p' "$dockerfile" 2>/dev/null)" || module=
+  if [ "$module" != "helm.sh/helm/v$major" ] || [ "$package" != "helm.sh/helm/v$major/cmd/helm" ]; then
+    echo "the Dockerfile bakes Helm from [$package] [$module], which does not carry the pinned major v$major"
+    return 0
+  fi
+  # The go install version is the bake_tool argument after the module path; it
+  # must stay ${HELM_VERSION} so the image bakes the ARG the gate already pins.
+  bake_ver="$(sed -n 's/^[[:space:]]*bake_tool helm [^ ]* [^ ]* \([^ ]*\).*/\1/p' "$dockerfile" 2>/dev/null)" || bake_ver=
+  bake_ver="${bake_ver%;}"
+  bake_ver="$(printf '%s' "$bake_ver" | tr -d '[:space:]')"
+  bake_ver="${bake_ver#\"}"
+  bake_ver="${bake_ver%\"}"
+  if [ "$bake_ver" != '${HELM_VERSION}' ]; then
+    echo "the Dockerfile bakes Helm with go install version [$bake_ver], which is not \${HELM_VERSION}"
+    return 0
+  fi
+}
+
+helm_config="$script_dir/../.mise/config.toml"
+helm_lock="$script_dir/../.mise/mise.lock"
+release_workflow="$script_dir/../.github/workflows/release.yaml"
+
+case_n=$((case_n + 1))
+helm_reason="$(helm_pin_divergence "$dockerfile" "$helm_config" "$helm_lock" "$workflow" "$release_workflow")" || true
+if [ -z "$helm_reason" ]; then
+  report PASS "helm pin: one release pinned across the Dockerfile, mise, and the setup-helm steps"
+else
+  report FAIL "helm pin: one release pinned across the Dockerfile, mise, and the setup-helm steps" "$helm_reason"
+fi
+
+# The mise lock carries the checksum and the download URL of the pinned
+# release's archive for every platform block, so each one is verified
+# against the published artifact: a platform left on an older release
+# fails here even when the top-level pin and the linux-x64 entry moved
+# together, instead of installing the older archive at job runtime.
+helm_lock_platform_entries() {
+  awk '
+    function emit() {
+      if (platform != "") {
+        printf "%s\t%s\t%s\n", platform, url, checksum
+      }
+      platform = ""; url = ""; checksum = ""
+    }
+    /^\[tools\.helm\."platforms\./ {
+      emit()
+      platform = $0
+      sub(/^\[tools\.helm\."platforms\./, "", platform)
+      sub(/"\]$/, "", platform)
+      next
+    }
+    platform != "" && /^\[/ { emit(); next }
+    platform != "" && /^url = "/ {
+      url = $0
+      sub(/^url = "/, "", url)
+      sub(/"$/, "", url)
+      next
+    }
+    platform != "" && /^checksum = "/ {
+      checksum = $0
+      sub(/^checksum = "/, "", checksum)
+      sub(/"$/, "", checksum)
+      next
+    }
+    END { emit() }
+  ' "$1" 2>/dev/null || true
+}
+
+# Reports why any helm platform lock entry does not name the published
+# archive of the pinned release, or nothing when they all agree.
+helm_lock_archive_divergence() {
+  local mise_config="$1" mise_lock="$2"
+  local reference entries platform url checksum archive_version published
+  reference="$(sed -n 's/^helm = "\(.*\)"$/\1/p' "$mise_config" 2>/dev/null)" || reference=
+  entries="$(helm_lock_platform_entries "$mise_lock")"
+  if [ -z "$entries" ]; then
+    echo "the mise lock carries no helm platform entries"
+    return 0
+  fi
+  while IFS=$'\t' read -r platform url checksum; do
+    [ -n "$platform" ] || continue
+    case "$url" in
+      https://get.helm.sh/helm-v*.tar.gz | https://get.helm.sh/helm-v*.zip) ;;
+      *)
+        echo "the [$platform] lock url [$url] is not a get.helm.sh helm archive"
+        return 0
+        ;;
+    esac
+    archive_version="${url#https://get.helm.sh/helm-v}"
+    archive_version="${archive_version%%-*}"
+    if ! helm_release_number "$archive_version"; then
+      echo "the [$platform] lock url [$url] names [$archive_version], which is not a release number"
+      return 0
+    fi
+    if [ "$archive_version" != "${reference#v}" ]; then
+      echo "the [$platform] lock url [$url] names helm v$archive_version, not the pinned v${reference#v}"
+      return 0
+    fi
+    published=""
+    rm -f "$work/helm-lock-archive.sha256"
+    if fetch_url "https://get.helm.sh/${url##*/}.sha256" "$work/helm-lock-archive.sha256" >/dev/null 2>&1; then
+      published="$(tr -d '[:space:]' < "$work/helm-lock-archive.sha256" 2>/dev/null || true)"
+    fi
+    if [ -z "$published" ]; then
+      echo "the published checksum for [${url##*/}] is unavailable"
+      return 0
+    fi
+    if [ "$published" != "${checksum#sha256:}" ]; then
+      echo "the [$platform] lock checksum [${checksum#sha256:}] does not match the published [${published}] for [${url##*/}]"
+      return 0
+    fi
+  done <<EOF
+$entries
+EOF
+}
+
+case_n=$((case_n + 1))
+helm_reference="$(sed -n 's/^helm = "\(.*\)"$/\1/p' "$helm_config" 2>/dev/null)" || helm_reference=
+helm_lock_reason="$(helm_lock_archive_divergence "$helm_config" "$helm_lock")" || true
+if [ -z "$helm_lock_reason" ]; then
+  report PASS "helm pin: every mise lock helm platform names the published v${helm_reference#v} release archive"
+else
+  report FAIL "helm pin: every mise lock helm platform names the published v${helm_reference#v} release archive" \
+    "$helm_lock_reason"
+fi
+
+# The mutations below move one pin at a time in a copy of the file that
+# carries it. Each mutation must change the file it claims to change, so a
+# mutation that cannot move a pin is a FAIL rather than a green regression.
+helm_reject_case() {
+  local desc="$1" dockerfile="$2" mise_config="$3" mise_lock="$4" ci_wf="$5" release_wf="$6"
+  local reason
+  case_n=$((case_n + 1))
+  reason="$(helm_pin_divergence "$dockerfile" "$mise_config" "$mise_lock" "$ci_wf" "$release_wf")" || true
+  if [ -z "$reason" ]; then
+    report FAIL "helm pin fail-closed: $desc" "the mutated pins passed the drift check"
+  else
+    report PASS "helm pin fail-closed: $desc" "$reason"
+  fi
+}
+
+case_n=$((case_n + 1))
+sed 's/^ARG HELM_VERSION=.*/ARG HELM_VERSION=v0.0.1/' "$dockerfile" > "$work/dockerfile-helm-moved"
+if cmp -s "$dockerfile" "$work/dockerfile-helm-moved"; then
+  report FAIL "helm pin fail-closed: the Dockerfile pin moved" "the mutation did not change the Dockerfile pin"
+else
+  helm_reject_case "the Dockerfile pin moved" "$work/dockerfile-helm-moved" \
+    "$helm_config" "$helm_lock" "$workflow" "$release_workflow"
+fi
+
+# The bake_tool go install version must stay ${HELM_VERSION}; a literal
+# release there would bake a different Helm than the ARG the gate pins. The
+# anchor carries no module path, so it survives a coordinated major upgrade.
+case_n=$((case_n + 1))
+sed 's/^\([[:space:]]*bake_tool helm [^ ]* [^ ]* \)"${HELM_VERSION}"/\1"v0.0.1"/' \
+  "$dockerfile" > "$work/dockerfile-helm-bakever"
+if cmp -s "$dockerfile" "$work/dockerfile-helm-bakever"; then
+  report FAIL "helm pin fail-closed: the bake_tool Helm version argument overridden" "the mutation did not change the bake_tool version argument"
+else
+  helm_reject_case "the bake_tool Helm version argument overridden" "$work/dockerfile-helm-bakever" \
+    "$helm_config" "$helm_lock" "$workflow" "$release_workflow"
+fi
+
+case_n=$((case_n + 1))
+sed 's/^helm = ".*"/helm = "0.0.1"/' "$helm_config" > "$work/mise-config-helm-moved"
+if cmp -s "$helm_config" "$work/mise-config-helm-moved"; then
+  report FAIL "helm pin fail-closed: the mise tool pin moved" "the mutation did not change the mise tool pin"
+else
+  helm_reject_case "the mise tool pin moved" "$dockerfile" "$work/mise-config-helm-moved" \
+    "$helm_lock" "$workflow" "$release_workflow"
+fi
+
+case_n=$((case_n + 1))
+awk '
+  /^\[\[tools\.helm\]\]$/ { inblock = 1; print; next }
+  /^\[\[/ { inblock = 0 }
+  inblock && /^version = "/ { print "version = \"0.0.1\""; next }
+  { print }
+' "$helm_lock" > "$work/mise-lock-helm-moved"
+if cmp -s "$helm_lock" "$work/mise-lock-helm-moved"; then
+  report FAIL "helm pin fail-closed: the mise lock pin moved" "the mutation did not change the mise lock pin"
+else
+  helm_reject_case "the mise lock pin moved" "$dockerfile" "$helm_config" \
+    "$work/mise-lock-helm-moved" "$workflow" "$release_workflow"
+fi
+
+# A coordinated bump can move the top-level pin and the linux-x64 entry
+# while leaving another platform's URL and checksum on the older release;
+# locked bootstrap on that platform then installs the older archive while
+# the gate stays green. The per-platform check must reject it.
+case_n=$((case_n + 1))
+awk '
+  /^\[tools\.helm\."platforms\.macos-arm64"\]$/ { inblock = 1; print; next }
+  /^\[/ { inblock = 0 }
+  inblock && /^url = "/ { print "url = \"https://get.helm.sh/helm-v4.2.0-darwin-arm64.tar.gz\""; next }
+  inblock && /^checksum = "/ { print "checksum = \"sha256:f13f959015447b6bc309f9fd506509926543988a39035c088b52522ec95e2acb\""; next }
+  { print }
+' "$helm_lock" > "$work/mise-lock-helm-stale-platform"
+if cmp -s "$helm_lock" "$work/mise-lock-helm-stale-platform"; then
+  report FAIL "helm pin fail-closed: a lock platform left on an older release" "the mutation did not change the platform entry"
+else
+  helm_lock_reason="$(helm_lock_archive_divergence "$helm_config" "$work/mise-lock-helm-stale-platform")" || true
+  if [ -z "$helm_lock_reason" ]; then
+    report FAIL "helm pin fail-closed: a lock platform left on an older release" "the stale platform passed the archive check"
+  else
+    report PASS "helm pin fail-closed: a lock platform left on an older release" "$helm_lock_reason"
+  fi
+fi
+
+ci_pin="$(helm_setup_versions "$workflow" | sed -n '1p')"
+ci_pin_re="$(printf '%s' "$ci_pin" | sed 's/\./\\./g')"
+case_n=$((case_n + 1))
+if [ -z "$ci_pin" ] || [ "$ci_pin" = "unpinned" ]; then
+  report FAIL "helm pin fail-closed: the CI workflow pin moved" "the CI workflow carries no setup-helm version pin to move"
+else
+  sed "s/^\([[:space:]]*\)version: ${ci_pin_re}\$/\1version: v0.0.1/" "$workflow" > "$work/ci-helm-moved.yaml"
+  if cmp -s "$workflow" "$work/ci-helm-moved.yaml"; then
+    report FAIL "helm pin fail-closed: the CI workflow pin moved" "the mutation did not change the CI workflow pin"
+  else
+    helm_reject_case "the CI workflow pin moved" "$dockerfile" "$helm_config" "$helm_lock" \
+      "$work/ci-helm-moved.yaml" "$release_workflow"
+  fi
+fi
+
+case_n=$((case_n + 1))
+sed "/^[[:space:]]*version: ${ci_pin_re}\$/d" "$workflow" > "$work/ci-helm-unpinned.yaml"
+if cmp -s "$workflow" "$work/ci-helm-unpinned.yaml"; then
+  report FAIL "helm pin fail-closed: the CI workflow pin removed" "the mutation did not remove the CI workflow pin"
+else
+  helm_reject_case "the CI workflow pin removed" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-unpinned.yaml" "$release_workflow"
+fi
+
+case_n=$((case_n + 1))
+sed '/uses:[[:space:]]*azure\/setup-helm@/d' "$workflow" > "$work/ci-helm-no-step.yaml"
+if cmp -s "$workflow" "$work/ci-helm-no-step.yaml"; then
+  report FAIL "helm pin fail-closed: the CI workflow setup-helm step removed" "the mutation did not remove the setup-helm step"
+else
+  helm_reject_case "the CI workflow setup-helm step removed" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-no-step.yaml" "$release_workflow"
+fi
+
+# An unpinned setup-helm step directly before a pinned one must still be
+# reported; the parser used to reset without emitting the previous step.
+# The insertion uses awk: GNU sed's same-line i\text is invalid on macOS BSD sed.
+case_n=$((case_n + 1))
+awk '
+  !inserted && /["\047]?uses["\047]?[[:space:]]*:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    print "      - uses: azure/setup-helm@v5.1.0"
+    inserted = 1
+  }
+  { print }
+' "$workflow" > "$work/ci-helm-adjacent.yaml"
+if cmp -s "$workflow" "$work/ci-helm-adjacent.yaml"; then
+  report FAIL "helm pin fail-closed: an adjacent unpinned setup-helm step" "the mutation did not add an adjacent setup-helm step"
+else
+  helm_reject_case "an adjacent unpinned setup-helm step" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-adjacent.yaml" "$release_workflow"
+fi
+
+# A quoted action value is a setup-helm step like any other; the parser
+# used to match unquoted values only, letting a quoted drifted or unpinned
+# step pass while the job ran it.
+case_n=$((case_n + 1))
+awk '
+  !inserted && /uses:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    print "      - uses: \"azure/setup-helm@v5.1.0\""
+    print "        with:"
+    print "          version: v4.2.0"
+    inserted = 1
+  }
+  { print }
+' "$workflow" > "$work/ci-helm-quoted-drift.yaml"
+if cmp -s "$workflow" "$work/ci-helm-quoted-drift.yaml"; then
+  report FAIL "helm pin fail-closed: a quoted setup-helm step pins a different version" "the mutation did not add the quoted step"
+else
+  helm_reject_case "a quoted setup-helm step pins a different version" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-quoted-drift.yaml" "$release_workflow"
+fi
+
+case_n=$((case_n + 1))
+awk '
+  !inserted && /uses:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    print "      - uses: \"azure/setup-helm@v5.1.0\""
+    inserted = 1
+  }
+  { print }
+' "$workflow" > "$work/ci-helm-quoted-unpinned.yaml"
+if cmp -s "$workflow" "$work/ci-helm-quoted-unpinned.yaml"; then
+  report FAIL "helm pin fail-closed: a quoted setup-helm step carries no version input" "the mutation did not add the quoted step"
+else
+  helm_reject_case "a quoted setup-helm step carries no version input" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-quoted-unpinned.yaml" "$release_workflow"
+fi
+
+# A quoted YAML key is the same step as an unquoted one: GitHub Actions
+# runs it either way, so the parser must see it too.
+case_n=$((case_n + 1))
+awk '
+  !inserted && /uses:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    print "      - \"uses\": azure/setup-helm@v5.1.0"
+    print "        \"with\":"
+    print "          \"version\": v4.2.0"
+    inserted = 1
+  }
+  { print }
+' "$workflow" > "$work/ci-helm-quoted-key-drift.yaml"
+if cmp -s "$workflow" "$work/ci-helm-quoted-key-drift.yaml"; then
+  report FAIL "helm pin fail-closed: a quoted-key setup-helm step pins a different version" "the mutation did not add the quoted-key step"
+else
+  helm_reject_case "a quoted-key setup-helm step pins a different version" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-quoted-key-drift.yaml" "$release_workflow"
+fi
+
+case_n=$((case_n + 1))
+awk '
+  !inserted && /uses:[[:space:]]*["\047]?azure\/setup-helm@/ {
+    print "      - \"uses\": azure/setup-helm@v5.1.0"
+    inserted = 1
+  }
+  { print }
+' "$workflow" > "$work/ci-helm-quoted-key-unpinned.yaml"
+if cmp -s "$workflow" "$work/ci-helm-quoted-key-unpinned.yaml"; then
+  report FAIL "helm pin fail-closed: a quoted-key setup-helm step carries no version input" "the mutation did not add the quoted-key step"
+else
+  helm_reject_case "a quoted-key setup-helm step carries no version input" "$dockerfile" "$helm_config" "$helm_lock" \
+    "$work/ci-helm-quoted-key-unpinned.yaml" "$release_workflow"
+fi
+
+release_pin="$(helm_setup_versions "$release_workflow" | sed -n '1p')"
+release_pin_re="$(printf '%s' "$release_pin" | sed 's/\./\\./g')"
+case_n=$((case_n + 1))
+if [ -z "$release_pin" ] || [ "$release_pin" = "unpinned" ]; then
+  report FAIL "helm pin fail-closed: the release workflow pin moved" "the release workflow carries no setup-helm version pin to move"
+else
+  sed "s/^\([[:space:]]*\)version: ${release_pin_re}\$/\1version: v0.0.1/" "$release_workflow" > "$work/release-helm-moved.yaml"
+  if cmp -s "$release_workflow" "$work/release-helm-moved.yaml"; then
+    report FAIL "helm pin fail-closed: the release workflow pin moved" "the mutation did not change the release workflow pin"
+  else
+    helm_reject_case "the release workflow pin moved" "$dockerfile" "$helm_config" "$helm_lock" \
+      "$workflow" "$work/release-helm-moved.yaml"
+  fi
+fi
+
+# Controller-gen pin drift (#1167): the coordinator-go image installs
+# controller-gen twice — the toolchain stage bakes it from the Dockerfile
+# CONTROLLER_TOOLS_VERSION ARG, and the coordinator-go RUN installs a second
+# copy from the Makefile pin. The pins can drift unnoticed, so the Dockerfile
+# RUN compares them before installing the second binary; hack/ is excluded
+# from the build context, so the gate lives inline in the Dockerfile. These
+# checks read the real Dockerfile and Makefile, execute the extracted gate
+# fragment as a fixture, and reject mutations that remove the gate or add a
+# second default or Makefile pin declaration.
+cg_makefile="$script_dir/../Makefile"
+
+# Prints the body of Dockerfile stage $2 (the lines after its FROM up to the
+# next FROM), or nothing when the stage is absent.
+dockerfile_stage() {
+  awk -v stage="$2" '
+    $0 ~ "^FROM .* AS " stage "$" { instage = 1; next }
+    instage && /^FROM / { exit }
+    instage { print }
+  ' "$1"
+}
+
+# Reports why the Dockerfile does not declare exactly one global
+# CONTROLLER_TOOLS_VERSION default before its first FROM, or nothing when it
+# does: a second default declaration would let the stages disagree silently.
+cg_single_default_reason() {
+  local dockerfile="$1" count default_line first_from
+  count="$(grep -cE '^ARG CONTROLLER_TOOLS_VERSION=.+$' "$dockerfile" || true)"
+  if [ "$count" -ne 1 ]; then
+    echo "the Dockerfile declares $count CONTROLLER_TOOLS_VERSION default lines, want exactly one"
+    return 0
+  fi
+  default_line="$(grep -nE '^ARG CONTROLLER_TOOLS_VERSION=.+$' "$dockerfile" | cut -d: -f1 | sed -n '1p')"
+  first_from="$(grep -n '^FROM ' "$dockerfile" | cut -d: -f1 | sed -n '1p' || true)"
+  if [ -z "$first_from" ] || [ "$default_line" -ge "$first_from" ]; then
+    echo "the CONTROLLER_TOOLS_VERSION default (line $default_line) is not before the first FROM (line ${first_from:-none})"
+    return 0
+  fi
+}
+
+# Reports why the toolchain stage does not re-declare the bare
+# CONTROLLER_TOOLS_VERSION ARG and bake controller-gen with it, or nothing
+# when it does.
+cg_toolchain_reason() {
+  local dockerfile="$1" stage bare bake
+  stage="$(dockerfile_stage "$dockerfile" toolchain)"
+  if [ -z "$stage" ]; then
+    echo "the Dockerfile carries no toolchain stage"
+    return 0
+  fi
+  bare="$(printf '%s\n' "$stage" | grep -c '^ARG CONTROLLER_TOOLS_VERSION$' || true)"
+  if [ "$bare" -ne 1 ]; then
+    echo "the toolchain stage declares $bare bare CONTROLLER_TOOLS_VERSION ARG lines, want exactly one"
+    return 0
+  fi
+  bake="$(printf '%s\n' "$stage" | grep -c 'bake_tool controller-gen' || true)"
+  if [ "$bake" -ne 1 ]; then
+    echo "the toolchain stage bakes controller-gen $bake times, want exactly one"
+    return 0
+  fi
+  if ! printf '%s\n' "$stage" | grep 'bake_tool controller-gen' | grep -qF '"${CONTROLLER_TOOLS_VERSION}"'; then
+    echo "the toolchain stage does not bake controller-gen with the CONTROLLER_TOOLS_VERSION ARG"
+    return 0
+  fi
+}
+
+# Reports why the coordinator-go stage does not re-declare the bare
+# CONTROLLER_TOOLS_VERSION ARG, or nothing when it does: without the
+# re-declaration the stage cannot see the global ARG the gate compares.
+cg_coordinator_arg_reason() {
+  local dockerfile="$1" stage bare
+  stage="$(dockerfile_stage "$dockerfile" coordinator-go)"
+  if [ -z "$stage" ]; then
+    echo "the Dockerfile carries no coordinator-go stage"
+    return 0
+  fi
+  bare="$(printf '%s\n' "$stage" | grep -c '^ARG CONTROLLER_TOOLS_VERSION$' || true)"
+  if [ "$bare" -ne 1 ]; then
+    echo "the coordinator-go stage declares $bare bare CONTROLLER_TOOLS_VERSION ARG lines, want exactly one"
+    return 0
+  fi
+}
+
+# Reports why the Makefile pin and the Dockerfile default disagree, or nothing
+# when they agree. The extraction is the same sed the coordinator-go gate uses,
+# so a duplicated pin line — which the build gate would read as one multi-line
+# value and reject — is reported here too instead of passing on the first line.
+cg_makefile_reason() {
+  local dockerfile="$1" makefile="$2" docker_default make_pins make_pin_count make_pin
+  docker_default="$(sed -n 's/^ARG CONTROLLER_TOOLS_VERSION=//p' "$dockerfile" 2>/dev/null | sed -n '1p')" || docker_default=
+  make_pins="$(sed -n 's/^CONTROLLER_TOOLS_VERSION ?= //p' "$makefile" 2>/dev/null)" || make_pins=
+  make_pin_count="$(printf '%s\n' "$make_pins" | grep -c . || true)"
+  if [ -z "$docker_default" ]; then
+    echo "the Dockerfile declares no CONTROLLER_TOOLS_VERSION default"
+    return 0
+  fi
+  if [ "$make_pin_count" -eq 0 ]; then
+    echo "the Makefile carries no CONTROLLER_TOOLS_VERSION pin"
+    return 0
+  fi
+  if [ "$make_pin_count" -ne 1 ]; then
+    echo "the Makefile declares $make_pin_count CONTROLLER_TOOLS_VERSION pin lines, want exactly one"
+    return 0
+  fi
+  make_pin="$(printf '%s\n' "$make_pins" | sed -n '1p')"
+  if [ "$make_pin" != "$docker_default" ]; then
+    echo "the Makefile pins [$make_pin] but the Dockerfile default is [$docker_default]"
+    return 0
+  fi
+}
+
+# Prints the coordinator-go gate fragment of $1: the RUN lines from the cg_pin
+# read through the line before the se_pin read.
+cg_gate_lines() {
+  awk '
+    /^[[:space:]]*cg_pin=/ { ingate = 1 }
+    ingate && /^[[:space:]]*se_pin=/ { exit }
+    ingate { print }
+  ' "$1"
+}
+
+# Rebuilds the gate fragment into one shell line: backslash continuations
+# stripped, trailing && dropped.
+cg_gate_line() {
+  cg_gate_lines "$1" | sed 's/[[:space:]]*\\$//' | paste -sd' ' - | sed 's/[[:space:]]*&&[[:space:]]*$//'
+}
+
+# Reports why the coordinator-go RUN does not gate the controller-gen pins
+# before the second go install, or nothing when the gate is present, complete,
+# and positioned before the install.
+cg_gate_reason() {
+  local dockerfile="$1" lines empty_cg empty_docker mismatch cg_start install_line
+  lines="$(cg_gate_lines "$dockerfile")"
+  if [ -z "$lines" ]; then
+    echo "the coordinator-go RUN reads no cg_pin before se_pin"
+    return 0
+  fi
+  empty_cg="$(printf '%s\n' "$lines" | grep -cF '[ -z "$cg_pin" ]' || true)"
+  if [ "$empty_cg" -ne 1 ]; then
+    echo "the gate carries $empty_cg empty-cg_pin checks, want one"
+    return 0
+  fi
+  empty_docker="$(printf '%s\n' "$lines" | grep -cF '[ -z "${CONTROLLER_TOOLS_VERSION:-}" ]' || true)"
+  if [ "$empty_docker" -ne 1 ]; then
+    echo "the gate carries $empty_docker empty-Dockerfile-pin checks, want one"
+    return 0
+  fi
+  mismatch="$(printf '%s\n' "$lines" | grep -cF '[ "$cg_pin" != "${CONTROLLER_TOOLS_VERSION}" ]' || true)"
+  if [ "$mismatch" -ne 1 ]; then
+    echo "the gate carries $mismatch pin-comparison checks, want one"
+    return 0
+  fi
+  cg_start="$(grep -n '^[[:space:]]*cg_pin=' "$dockerfile" | cut -d: -f1 | sed -n '1p' || true)"
+  install_line="$(grep -nF 'controller-gen@${cg_pin}' "$dockerfile" | cut -d: -f1 | sed -n '1p' || true)"
+  if [ -z "$install_line" ]; then
+    echo "the Dockerfile carries no second controller-gen go install to position the gate before"
+    return 0
+  fi
+  if [ -z "$cg_start" ] || [ "$cg_start" -ge "$install_line" ]; then
+    echo "the controller-gen gate is not positioned before the second controller-gen go install"
+    return 0
+  fi
+}
+
+# Runs the extracted gate fragment with sh in a fixture directory carrying the
+# given Makefile content, with CONTROLLER_TOOLS_VERSION set in the environment
+# to simulate the Docker ARG. Every remaining argument is a fixed-string
+# stderr pattern that must appear in the run's stderr.
+cg_gate_case() {
+  local desc="$1" expected_rc="$2" makefile_content="$3" docker_arg="$4"
+  shift 4
+  local stderr_patterns=("$@")
+  case_n=$((case_n + 1))
+  if [ -z "$(tr -d '[:space:]' < "$work/cg-gate-line.txt" 2>/dev/null)" ]; then
+    report FAIL "controller-gen gate: $desc" "the gate fragment could not be extracted from the Dockerfile"
+    return
+  fi
+  local fixture="$work/cg-gate-$case_n" rc pattern
+  mkdir -p "$fixture"
+  printf '%s\n' "$makefile_content" > "$fixture/Makefile"
+  rc=0
+  ( cd "$fixture" && CONTROLLER_TOOLS_VERSION="$docker_arg" sh -c "$(cat "$work/cg-gate-line.txt")" ) \
+    >"$work/cg-gate-stdout-$case_n.log" 2>"$work/cg-gate-stderr-$case_n.log" || rc=$?
+  if [ "$rc" -ne "$expected_rc" ]; then
+    report FAIL "controller-gen gate: $desc" "rc=$rc want=$expected_rc"
+    return
+  fi
+  for pattern in "${stderr_patterns[@]}"; do
+    if ! grep -qF "$pattern" "$work/cg-gate-stderr-$case_n.log"; then
+      report FAIL "controller-gen gate: $desc" "stderr does not name [$pattern]"
+      return
+    fi
+  done
+  report PASS "controller-gen gate: $desc"
+}
+
+case_n=$((case_n + 1))
+cg_single_reason="$(cg_single_default_reason "$dockerfile")" || true
+if [ -z "$cg_single_reason" ]; then
+  report PASS "controller-gen pin: the Dockerfile declares exactly one global CONTROLLER_TOOLS_VERSION default"
+else
+  report FAIL "controller-gen pin: the Dockerfile declares exactly one global CONTROLLER_TOOLS_VERSION default" "$cg_single_reason"
+fi
+
+case_n=$((case_n + 1))
+cg_toolchain_reason_out="$(cg_toolchain_reason "$dockerfile")" || true
+if [ -z "$cg_toolchain_reason_out" ]; then
+  report PASS "controller-gen pin: the toolchain stage re-declares the bare ARG and bakes controller-gen with it"
+else
+  report FAIL "controller-gen pin: the toolchain stage re-declares the bare ARG and bakes controller-gen with it" "$cg_toolchain_reason_out"
+fi
+
+case_n=$((case_n + 1))
+cg_coordinator_arg_out="$(cg_coordinator_arg_reason "$dockerfile")" || true
+if [ -z "$cg_coordinator_arg_out" ]; then
+  report PASS "controller-gen pin: the coordinator-go stage re-declares the bare ARG"
+else
+  report FAIL "controller-gen pin: the coordinator-go stage re-declares the bare ARG" "$cg_coordinator_arg_out"
+fi
+
+case_n=$((case_n + 1))
+cg_makefile_out="$(cg_makefile_reason "$dockerfile" "$cg_makefile")" || true
+if [ -z "$cg_makefile_out" ]; then
+  report PASS "controller-gen pin: the Makefile pin equals the Dockerfile default"
+else
+  report FAIL "controller-gen pin: the Makefile pin equals the Dockerfile default" "$cg_makefile_out"
+fi
+
+case_n=$((case_n + 1))
+cg_gate_out="$(cg_gate_reason "$dockerfile")" || true
+if [ -z "$cg_gate_out" ]; then
+  report PASS "controller-gen pin: the coordinator-go RUN gates both pins before the second controller-gen install"
+else
+  report FAIL "controller-gen pin: the coordinator-go RUN gates both pins before the second controller-gen install" "$cg_gate_out"
+fi
+
+cg_gate_line "$dockerfile" > "$work/cg-gate-line.txt"
+cg_gate_case "matching pins pass" 0 \
+  'CONTROLLER_TOOLS_VERSION ?= v0.16.5' 'v0.16.5'
+cg_gate_case "mismatched pins fail and name both versions" 1 \
+  'CONTROLLER_TOOLS_VERSION ?= v0.16.5' 'v0.9.9' 'v0.16.5' 'v0.9.9'
+cg_gate_case "a Makefile without the pin fails" 1 \
+  'ENVTEST_VERSION ?= release-0.25' 'v0.16.5' 'could not read CONTROLLER_TOOLS_VERSION from the Makefile'
+cg_gate_case "an empty CONTROLLER_TOOLS_VERSION fails" 1 \
+  'CONTROLLER_TOOLS_VERSION ?= v0.16.5' '' 'Dockerfile CONTROLLER_TOOLS_VERSION pin is empty'
+cg_docker_default="$(sed -n 's/^ARG CONTROLLER_TOOLS_VERSION=//p' "$dockerfile" | sed -n '1p')" || cg_docker_default=
+cg_gate_case "the real Makefile with the Dockerfile default passes" 0 \
+  "$(cat "$cg_makefile")" "$cg_docker_default"
+
+case_n=$((case_n + 1))
+awk '
+  /^[[:space:]]*cg_pin=/ { ingate = 1; print; next }
+  /^[[:space:]]*se_pin=/ { ingate = 0 }
+  ingate && /^[[:space:]]*if \[/ { next }
+  { print }
+' "$dockerfile" > "$work/dockerfile-cg-no-gate"
+if cmp -s "$dockerfile" "$work/dockerfile-cg-no-gate"; then
+  report FAIL "controller-gen pin fail-closed: the gate block removed" "the mutation did not remove the gate block"
+else
+  cg_reject_reason="$(cg_gate_reason "$work/dockerfile-cg-no-gate")" || true
+  if [ -n "$cg_reject_reason" ]; then
+    report PASS "controller-gen pin fail-closed: the gate block removed" "$cg_reject_reason"
+  else
+    report FAIL "controller-gen pin fail-closed: the gate block removed" "the mutated Dockerfile passed the gate check"
+  fi
+fi
+
+case_n=$((case_n + 1))
+awk '
+  { print }
+  /^ARG CONTROLLER_TOOLS_VERSION=.+$/ { print "ARG CONTROLLER_TOOLS_VERSION=v0.9.9" }
+' "$dockerfile" > "$work/dockerfile-cg-second-default"
+if cmp -s "$dockerfile" "$work/dockerfile-cg-second-default"; then
+  report FAIL "controller-gen pin fail-closed: a second default line" "the mutation did not add a second default line"
+else
+  cg_reject_reason="$(cg_single_default_reason "$work/dockerfile-cg-second-default")" || true
+  if [ -n "$cg_reject_reason" ]; then
+    report PASS "controller-gen pin fail-closed: a second default line" "$cg_reject_reason"
+  else
+    report FAIL "controller-gen pin fail-closed: a second default line" "the mutated Dockerfile passed the single-declaration check"
+  fi
+fi
+
+case_n=$((case_n + 1))
+awk '
+  { print }
+  index($0, "CONTROLLER_TOOLS_VERSION ?= ") == 1 { print "CONTROLLER_TOOLS_VERSION ?= v0.9.9" }
+' "$cg_makefile" > "$work/makefile-cg-second-pin"
+if cmp -s "$cg_makefile" "$work/makefile-cg-second-pin"; then
+  report FAIL "controller-gen pin fail-closed: a second Makefile pin line" "the mutation did not add a second pin line"
+else
+  cg_reject_reason="$(cg_makefile_reason "$dockerfile" "$work/makefile-cg-second-pin")" || true
+  if [ -n "$cg_reject_reason" ]; then
+    report PASS "controller-gen pin fail-closed: a second Makefile pin line" "$cg_reject_reason"
+  else
+    report FAIL "controller-gen pin fail-closed: a second Makefile pin line" "the mutated Makefile passed the pin check"
+  fi
 fi
 
 echo

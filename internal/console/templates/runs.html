@@ -3,7 +3,7 @@
 
 <form method="get" action="/runs" class="filters">
   <label>Phase
-    <select name="phase">
+    <select name="phase" class="ms-input">
       <option value="">All phases</option>
       {{$phase := .Filter.Phase}}
       {{range .PhaseOptions}}
@@ -12,7 +12,7 @@
     </select>
   </label>
   <label>Attempt
-    <select name="attempt">
+    <select name="attempt" class="ms-input">
       <option value="">Current &amp; retained</option>
       {{$attempt := .Filter.Attempt}}
       {{range .AttemptOptions}}
@@ -21,7 +21,7 @@
     </select>
   </label>
   <label>Mode
-    <select name="mode">
+    <select name="mode" class="ms-input">
       <option value="">All modes</option>
       {{$mode := .Filter.Mode}}
       {{range .ModeOptions}}
@@ -30,32 +30,32 @@
     </select>
   </label>
   <label>Repository
-    <input type="text" name="repo" value="{{.Filter.Repo}}" placeholder="owner/name" autocomplete="off" size="16">
+    <input type="text" class="ms-input" name="repo" value="{{.Filter.Repo}}" placeholder="owner/name" autocomplete="off" size="16">
   </label>
   <label>Work item #
-    <input type="text" name="ref" value="{{if .Filter.Ref}}{{.Filter.Ref}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
+    <input type="text" class="ms-input" name="ref" value="{{if .Filter.Ref}}{{.Filter.Ref}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
   </label>
   <label>Lane
-    <input type="text" name="lane" value="{{.Filter.Lane}}" autocomplete="off">
+    <input type="text" class="ms-input" name="lane" value="{{.Filter.Lane}}" autocomplete="off">
   </label>
   <label>Source
-    <input type="text" name="source" value="{{.Filter.Source}}" autocomplete="off">
+    <input type="text" class="ms-input" name="source" value="{{.Filter.Source}}" autocomplete="off">
   </label>
   <label>In phase &ge; (s)
-    <input type="text" name="phaseAgeSecondsGte" value="{{with .Filter.MinPhaseAge}}{{.}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
+    <input type="text" class="ms-input" name="phaseAgeSecondsGte" value="{{with .Filter.MinPhaseAge}}{{.}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
   </label>
   <label>In phase &le; (s)
-    <input type="text" name="phaseAgeSecondsLte" value="{{with .Filter.MaxPhaseAge}}{{.}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
+    <input type="text" class="ms-input" name="phaseAgeSecondsLte" value="{{with .Filter.MaxPhaseAge}}{{.}}{{end}}" autocomplete="off" size="6" inputmode="numeric">
   </label>
   <label>Per page
-    <select name="pageSize">
+    <select name="pageSize" class="ms-input">
       {{$size := .PageSize}}
       {{range .PageSizes}}
       <option value="{{.}}"{{if eq . $size}} selected{{end}}>{{.}}</option>
       {{end}}
     </select>
   </label>
-  <button type="submit">Apply</button>
+  <button type="submit" class="ms-btn ms-btn-sm">Apply</button>
   {{if .Filtered}}<a class="clear" href="/runs">Clear filters</a>{{end}}
 </form>
 
@@ -68,7 +68,8 @@
   {{if .More}}More runs follow.{{else}}End of results.{{end}}
 </p>
 {{if .Runs}}
-<table class="runs">
+<div class="ms-table-scroll" tabindex="0" role="region" aria-label="Runs">
+<table class="runs ms-table">
   <thead>
     <tr>
       <th scope="col">Run</th>
@@ -144,6 +145,7 @@
     {{end}}
   </tbody>
 </table>
+</div>
 {{else}}
 <p class="state">No runs matched{{if .Filtered}} these filters{{end}}.</p>
 {{end}}

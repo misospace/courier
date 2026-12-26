@@ -10,7 +10,7 @@ import (
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 )
 
-const rebaseModelPollCapabilities = "rebase-executor:1,pr-ownership-evidence:1,escalation-outcome:1,rebase-model-executor:1"
+const rebaseModelPollCapabilities = "rebase-executor:1,pr-ownership-evidence:1,escalation-outcome:1,pr-fix-publication:1,rebase-model-executor:1"
 
 const (
 	rebaseModelGrantNull   = `{"capability":"rebase-model-executor","version":1,"semanticConflict":null}`
@@ -187,7 +187,7 @@ func TestRebaseModelGrantNeverRecordsOnOrdinaryWork(t *testing.T) {
 		caps  string
 		build func(*testing.T, string) *HTTPClient
 	}{
-		{"ordinary", "pr-ownership-evidence:1,escalation-outcome:1", func(t *testing.T, url string) *HTTPClient { return newTestClient(t, url, false) }},
+		{"ordinary", "pr-ownership-evidence:1,escalation-outcome:1,pr-fix-publication:1", func(t *testing.T, url string) *HTTPClient { return newTestClient(t, url, false) }},
 		{"rebase-capable", rebaseModelPollCapabilities, func(t *testing.T, url string) *HTTPClient { return newTestCapableClient(t, url) }},
 	} {
 		t.Run(shape.name, func(t *testing.T) {

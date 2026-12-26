@@ -42,11 +42,12 @@ type fakeOIDCProvider struct {
 	// instead of issuing a token.
 	tokenStatus int
 	// jwksStall, when positive, delays the JWKS response by it, and
-	// tokenEndpointOverride / jwksURIOverride, when set, replace the
-	// advertised token and JWKS endpoints; they exist to exercise the
-	// transport guards, the endpoint-URL rule, and the bounded provider
-	// client.
+	// authEndpointOverride / tokenEndpointOverride / jwksURIOverride, when
+	// set, replace the advertised authorization, token, and JWKS endpoints;
+	// they exist to exercise the transport guards, the endpoint-URL rule, and
+	// the bounded provider client.
 	jwksStall             time.Duration
+	authEndpointOverride  string
 	tokenEndpointOverride string
 	jwksURIOverride       string
 	mu                    sync.Mutex
@@ -99,9 +100,13 @@ func newFakeOIDCProvider(t *testing.T) *fakeOIDCProvider {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		provider.mu.Lock()
+		authEndpoint := provider.authEndpointOverride
 		tokenEndpoint := provider.tokenEndpointOverride
 		jwksURI := provider.jwksURIOverride
 		provider.mu.Unlock()
+		if authEndpoint == "" {
+			authEndpoint = provider.issuerURL + "/auth"
+		}
 		if tokenEndpoint == "" {
 			tokenEndpoint = provider.issuerURL + "/token"
 		}
@@ -110,7 +115,7 @@ func newFakeOIDCProvider(t *testing.T) *fakeOIDCProvider {
 		}
 		writeJSON(w, map[string]any{
 			"issuer":                                provider.issuerURL,
-			"authorization_endpoint":                provider.issuerURL + "/auth",
+			"authorization_endpoint":                authEndpoint,
 			"token_endpoint":                        tokenEndpoint,
 			"jwks_uri":                              jwksURI,
 			"id_token_signing_alg_values_supported": []string{"RS256"},
@@ -393,7 +398,7 @@ func TestOIDCSuccess(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
 		}
-		if !strings.Contains(body, "Courier console") {
+		if !strings.Contains(body, `<span class="brand-name">Courier</span>`) {
 			t.Fatalf("GET %s body is missing the console chrome", path)
 		}
 	}
@@ -1113,6 +1118,112 @@ func TestOIDCRefusesHostlessDiscoveredEndpoint(t *testing.T) {
 			}
 			if _, err := NewServer(cfg); err == nil || !strings.Contains(err.Error(), testCase.wantErr) {
 				t.Fatalf("NewServer accepted a hostless %s: %v", testCase.name, err)
+			}
+		})
+	}
+}
+
+// TestOIDCRefusesSchemelessDiscoveredEndpoint pins the discovered endpoints'
+// scheme rule: only http and https survive construction. A schemeless loopback
+// value like "//127.0.0.1:8443/token" parses with a host, so the transport
+// guard's loopback exception would accept it, yet every fetch of it fails at
+// the first sign-in; a foreign scheme on loopback and a schemeless non-loopback
+// value are refused by the same rule.
+func TestOIDCRefusesSchemelessDiscoveredEndpoint(t *testing.T) {
+	cases := []struct {
+		name    string
+		apply   func(p *fakeOIDCProvider)
+		wantErr string
+	}{
+		{
+			name:    "authorization endpoint",
+			apply:   func(p *fakeOIDCProvider) { p.authEndpointOverride = "//127.0.0.1:8443/auth" },
+			wantErr: "authorization endpoint",
+		},
+		{
+			name:    "token endpoint",
+			apply:   func(p *fakeOIDCProvider) { p.tokenEndpointOverride = "//127.0.0.1:8443/token" },
+			wantErr: "token endpoint",
+		},
+		{
+			name:    "JWKS endpoint",
+			apply:   func(p *fakeOIDCProvider) { p.jwksURIOverride = "//127.0.0.1:8443/jwks" },
+			wantErr: "JWKS endpoint",
+		},
+		{
+			name:    "ftp scheme on loopback",
+			apply:   func(p *fakeOIDCProvider) { p.tokenEndpointOverride = "ftp://127.0.0.1:8443/token" },
+			wantErr: "token endpoint",
+		},
+		{
+			name:    "schemeless non-loopback",
+			apply:   func(p *fakeOIDCProvider) { p.tokenEndpointOverride = "//token.example.test/token" },
+			wantErr: "token endpoint",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			provider := newFakeOIDCProvider(t)
+			testCase.apply(provider)
+			cfg := Config{
+				Mode:                AuthModeOIDC,
+				SessionKey:          []byte("oidc-test-session-key-marker"),
+				OIDCIssuerURL:       provider.issuerURL,
+				OIDCClientID:        oidcTestClientID,
+				OIDCClientSecret:    []byte("oidc-test-client-secret-marker"),
+				OIDCRedirectURL:     "https://console.example.test" + oidcCallbackPath,
+				OIDCAllowedSubjects: []string{"operator-subject"},
+			}
+			_, err := NewServer(cfg)
+			if err == nil || !strings.Contains(err.Error(), "must use an http or https scheme") || !strings.Contains(err.Error(), testCase.wantErr) {
+				t.Fatalf("NewServer accepted a discovered endpoint without an http or https scheme (%s): %v", testCase.name, err)
+			}
+		})
+	}
+}
+
+// TestOIDCRefusesFragmentedDiscoveredEndpoint pins the discovered endpoints'
+// fragment rule: oauth2 appends the authorization parameters to the raw
+// endpoint string, so a fragment swallows them and the provider never sees
+// them, which would break sign-in at runtime instead of at startup.
+func TestOIDCRefusesFragmentedDiscoveredEndpoint(t *testing.T) {
+	cases := []struct {
+		name    string
+		apply   func(p *fakeOIDCProvider)
+		wantErr string
+	}{
+		{
+			name:    "authorization endpoint",
+			apply:   func(p *fakeOIDCProvider) { p.authEndpointOverride = p.issuerURL + "/auth#section" },
+			wantErr: "authorization endpoint",
+		},
+		{
+			name:    "token endpoint",
+			apply:   func(p *fakeOIDCProvider) { p.tokenEndpointOverride = p.issuerURL + "/token#section" },
+			wantErr: "token endpoint",
+		},
+		{
+			name:    "JWKS endpoint",
+			apply:   func(p *fakeOIDCProvider) { p.jwksURIOverride = p.issuerURL + "/jwks#section" },
+			wantErr: "JWKS endpoint",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			provider := newFakeOIDCProvider(t)
+			testCase.apply(provider)
+			cfg := Config{
+				Mode:                AuthModeOIDC,
+				SessionKey:          []byte("oidc-test-session-key-marker"),
+				OIDCIssuerURL:       provider.issuerURL,
+				OIDCClientID:        oidcTestClientID,
+				OIDCClientSecret:    []byte("oidc-test-client-secret-marker"),
+				OIDCRedirectURL:     "https://console.example.test" + oidcCallbackPath,
+				OIDCAllowedSubjects: []string{"operator-subject"},
+			}
+			_, err := NewServer(cfg)
+			if err == nil || !strings.Contains(err.Error(), "must not carry a URL fragment") || !strings.Contains(err.Error(), testCase.wantErr) {
+				t.Fatalf("NewServer accepted a fragmented %s: %v", testCase.name, err)
 			}
 		})
 	}

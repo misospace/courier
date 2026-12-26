@@ -466,6 +466,7 @@ spec:
                       format: date-time
                       type: string
                     message:
+                      default: ""
                       description: |-
                         message is a human readable message indicating details about the transition.
                         This may be an empty string.
@@ -504,7 +505,6 @@ spec:
                       type: string
                   required:
                   - lastTransitionTime
-                  - message
                   - reason
                   - status
                   - type
@@ -791,6 +791,11 @@ spec:
                     - workload_failed
                     - infrastructure_failed
                     type: string
+                  publishedHead:
+                    description: PublishedHead is the exact commit confirmed by the
+                      publication broker.
+                    pattern: ^[0-9a-f]{40}$
+                    type: string
                   reason:
                     description: |-
                       Reason is a fixed, code-owned operator label derived from Kind
@@ -883,6 +888,20 @@ spec:
                   recorded at settlement so a delayed report retry re-reads the forge
                   against the head the settlement certified, not the head resolved at
                   claim time.
+                type: string
+              noChangeSettleRetrySince:
+                description: |-
+                  NoChangeSettleRetrySince is when the declared no-change settlement's
+                  first forge review read never completed transiently, anchoring the
+                  bounded verification-only retry of that read: while the window holds,
+                  the run keeps its verification wait on the observation cadence and
+                  publishes nothing; once the window passes without a completed read, the
+                  run parks for an operator. Nil until the first incomplete read. Cleared
+                  when a repair replaces the head the window bounded, so a spent window
+                  never parks a run whose repaired head is still settling; otherwise a
+                  completed read ends the retry wait outright — it settles, starts the
+                  bounded follow-up, or parks.
+                format: date-time
                 type: string
               phase:
                 description: Phase is the current lifecycle phase.
@@ -1457,12 +1476,43 @@ spec:
                 required:
                 - category
                 type: object
+              verifiedPublicationHead:
+                description: VerifiedPublicationHead binds the broker publication
+                  to the incarnation that entered verification.
+                pattern: ^([0-9a-f]{40})?$
+                type: string
               waitDuration:
                 description: |-
                   WaitDuration is the human-readable time between creation and StartedAt,
                   in Go duration format (e.g. "3m5s"). Written once when StartedAt is
                   recorded.
                 type: string
+              workspaceLoss:
+                description: |-
+                  WorkspaceLoss is the durable receipt that the run's workspace is no
+                  longer accessible (#1175): every pod the run owns — the only handle to
+                  its pod-scoped workspace — is gone, while the workspace-safety evidence
+                  does not prove partial work is safely held remotely. It distinguishes a
+                  retained dirty workspace from one that can no longer be reached. Its
+                  presence never changes settlement, and it never carries workspace
+                  content or secrets.
+                properties:
+                  lastVerifiedRemoteHead:
+                    description: |-
+                      LastVerifiedRemoteHead is the last remote head the run verified: the
+                      workspace evidence's freshly fetched remote tip when it carried one,
+                      otherwise the run's resolved PR head. Empty when the run verified no
+                      remote head at all.
+                    type: string
+                  observedAt:
+                    description: |-
+                      ObservedAt is when the controller observed the loss. The first
+                      observation is final: later reconciles never re-stamp or replace it.
+                    format: date-time
+                    type: string
+                required:
+                - observedAt
+                type: object
               workspaceSafety:
                 description: |-
                   WorkspaceSafety is the bounded trusted snapshot reported by the executor

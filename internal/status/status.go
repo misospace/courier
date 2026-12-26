@@ -307,10 +307,11 @@ func statusFields(mergePatch []byte) (map[string]json.RawMessage, error) {
 // only on the transition from empty to set, so a nil or empty value is
 // omitted and a patch can never clear a recorded timestamp.
 type OperatorPatch struct {
-	Phase    courierv1alpha1.Phase `json:"phase,omitempty"`
-	Branch   *string               `json:"branch,omitempty"`
-	HeadRepo *string               `json:"headRepo,omitempty"`
-	HeadSHA  *string               `json:"headSHA,omitempty"`
+	Phase                   courierv1alpha1.Phase `json:"phase,omitempty"`
+	Branch                  *string               `json:"branch,omitempty"`
+	HeadRepo                *string               `json:"headRepo,omitempty"`
+	HeadSHA                 *string               `json:"headSHA,omitempty"`
+	VerifiedPublicationHead *string               `json:"verifiedPublicationHead,omitempty"`
 	// NoChangeSettleHeadSHA is the PR head the already-addressed no-change
 	// settlement's evidence reading observed, recorded at settlement so a
 	// delayed report retry re-reads the forge against the certified head.
@@ -321,9 +322,21 @@ type OperatorPatch struct {
 	// questions (#1118). It is set once — the follow-up posts exactly once —
 	// and never cleared, so a patch can never make the wait re-post.
 	// +optional
-	ReviewerFollowUp *courierv1alpha1.ReviewerFollowUpRecord  `json:"reviewerFollowUp,omitempty"`
-	PR               string                                   `json:"pr,omitempty"`
-	WorkspaceSafety  *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
+	ReviewerFollowUp *courierv1alpha1.ReviewerFollowUpRecord `json:"reviewerFollowUp,omitempty"`
+	// NoChangeSettleRetrySince anchors the bounded verification-only retry of
+	// a declared no-change settlement's forge read: the first read that never
+	// completed transiently (#1136). The window is anchored by the first
+	// incomplete read and cleared when a repair replaces the head it bounded,
+	// so a spent anchor never parks a run that has moved on.
+	NoChangeSettleRetrySince *metav1.Time                             `json:"noChangeSettleRetrySince,omitempty"`
+	PR                       string                                   `json:"pr,omitempty"`
+	WorkspaceSafety          *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
+	// WorkspaceLoss is the operator-owned durable receipt that a
+	// capacity-exhaustion run's workspace is no longer accessible (#1175). It
+	// is set once — the first observation is final — and never cleared, so a
+	// patch can never re-stamp or remove a recorded loss.
+	// +optional
+	WorkspaceLoss *courierv1alpha1.WorkspaceLossRecord `json:"workspaceLoss,omitempty"`
 	// SourceReceipt is replaceable: a re-claim rotates the source fencing
 	// token and the caller re-emits the changed value so settlement fences
 	// against the live claim (#388). It is emitted only when non-empty, so a
@@ -440,15 +453,17 @@ type OperatorPatch struct {
 	RetryRequest *courierv1alpha1.RetryRequest `json:"retryRequest,omitempty"`
 
 	// clearCIPark, clearCIRepair, clearCISettlement, clearCIParkDeferral,
-	// and clearEscalation distinguish a record the operator cleared from a
-	// record it never mentioned: only the former may be encoded as an explicit
-	// null, because an omitted key leaves the persisted record untouched.
-	clearCIPark         bool
-	clearCIRepair       bool
-	clearCISettlement   bool
-	clearCIParkDeferral bool
-	clearCIParkRelease  bool
-	clearEscalation     bool
+	// clearNoChangeSettleRetrySince, and clearEscalation distinguish a record
+	// the operator cleared from a record it never mentioned: only the former
+	// may be encoded as an explicit null, because an omitted key leaves the
+	// persisted record untouched.
+	clearCIPark                   bool
+	clearCIRepair                 bool
+	clearCISettlement             bool
+	clearCIParkDeferral           bool
+	clearNoChangeSettleRetrySince bool
+	clearCIParkRelease            bool
+	clearEscalation               bool
 }
 
 // MarshalJSON encodes the operator patch. The clearable records — CIPark,
@@ -462,12 +477,13 @@ func (p OperatorPatch) MarshalJSON() ([]byte, error) {
 	type alias OperatorPatch
 	document := struct {
 		alias
-		CIPark         json.RawMessage `json:"cipark,omitempty"`
-		CIRepair       json.RawMessage `json:"ciRepair,omitempty"`
-		CISettlement   json.RawMessage `json:"ciSettlement,omitempty"`
-		CIParkDeferral json.RawMessage `json:"ciparkDeferral,omitempty"`
-		CIParkRelease  json.RawMessage `json:"ciparkRelease,omitempty"`
-		Escalation     json.RawMessage `json:"escalation,omitempty"`
+		CIPark                   json.RawMessage `json:"cipark,omitempty"`
+		CIRepair                 json.RawMessage `json:"ciRepair,omitempty"`
+		CISettlement             json.RawMessage `json:"ciSettlement,omitempty"`
+		CIParkDeferral           json.RawMessage `json:"ciparkDeferral,omitempty"`
+		CIParkRelease            json.RawMessage `json:"ciparkRelease,omitempty"`
+		NoChangeSettleRetrySince json.RawMessage `json:"noChangeSettleRetrySince,omitempty"`
+		Escalation               json.RawMessage `json:"escalation,omitempty"`
 	}{alias: alias(p)}
 	// The set flag is computed from the typed pointer before it enters the
 	// any-typed record slot: an interface holding a typed nil pointer is not
@@ -485,6 +501,7 @@ func (p OperatorPatch) MarshalJSON() ([]byte, error) {
 		{&document.CISettlement, p.CISettlement != nil, p.CISettlement, p.clearCISettlement, "ciSettlement", json.Marshal},
 		{&document.CIParkDeferral, p.CIParkDeferral != nil, p.CIParkDeferral, p.clearCIParkDeferral, "ciparkDeferral", json.Marshal},
 		{&document.CIParkRelease, p.CIParkRelease != nil, p.CIParkRelease, p.clearCIParkRelease, "ciparkRelease", json.Marshal},
+		{&document.NoChangeSettleRetrySince, p.NoChangeSettleRetrySince != nil, p.NoChangeSettleRetrySince, p.clearNoChangeSettleRetrySince, "noChangeSettleRetrySince", json.Marshal},
 		{&document.Escalation, p.Escalation != nil, p.Escalation, p.clearEscalation, "escalation", marshalEscalationPatch},
 	} {
 		if !clearable.set {
@@ -581,6 +598,14 @@ func (p *OperatorPatch) ClearCIParkDeferral() {
 func (p *OperatorPatch) ClearCIParkRelease() {
 	p.CIParkRelease = nil
 	p.clearCIParkRelease = true
+}
+
+// ClearNoChangeSettleRetrySince emits an explicit JSON null for the anchored
+// retry window, clearing it: a merge patch leaves an omitted key untouched,
+// so only null removes it.
+func (p *OperatorPatch) ClearNoChangeSettleRetrySince() {
+	p.NoChangeSettleRetrySince = nil
+	p.clearNoChangeSettleRetrySince = true
 }
 
 // ClearEscalation emits an explicit JSON null for the escalation record,

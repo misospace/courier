@@ -8,8 +8,11 @@
 # them on the runner, where the Go build cache persists between runs).
 ARG BINARIES=builder
 
+# Global: the toolchain bake and the coordinator-go gate both read it, so a --build-arg override reaches both.
+ARG CONTROLLER_TOOLS_VERSION=v0.16.5
+
 # Build the manager and executor binaries.
-FROM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS source-tree
+FROM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS source-tree
 ARG TARGETOS
 ARG TARGETARCH
 
@@ -54,9 +57,9 @@ COPY dist/ /workspace/
 
 FROM binaries-${BINARIES} AS binaries
 
-FROM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS toolchain
-ARG CONTROLLER_TOOLS_VERSION=v0.16.5
-ARG HELM_VERSION=v3.18.6
+FROM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS toolchain
+ARG CONTROLLER_TOOLS_VERSION
+ARG HELM_VERSION=v4.3.3
 
 # Bake each tool binary and record its Go module dependency set (modules.txt:
 # the modules whose packages are linked into that binary) plus the license and
@@ -122,7 +125,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 			END { for (module in modules) if (!(module in carried)) { printf "no license or notice file for module %s of %s\n", module, name; bad = 1 } exit bad }' "$notice/modules.txt" "$notice/notices.txt" >&2 || exit 1; \
 	}; \
 	bake_tool controller-gen sigs.k8s.io/controller-tools/cmd/controller-gen sigs.k8s.io/controller-tools "${CONTROLLER_TOOLS_VERSION}"; \
-	bake_tool helm helm.sh/helm/v3/cmd/helm helm.sh/helm/v3 "${HELM_VERSION}"
+	bake_tool helm helm.sh/helm/v4/cmd/helm helm.sh/helm/v4 "${HELM_VERSION}"
 
 # Coordinator image: the bootstrap OpenCode runtime. The executor contract
 # (BOOTSTRAP.md) requires courier-executor, git, ssh (the remote-read
@@ -207,6 +210,7 @@ WORKDIR /workspace
 # tools. It is a separate target so the universal coordinator image remains
 # the small bootstrap contract above.
 FROM coordinator AS coordinator-go
+ARG CONTROLLER_TOOLS_VERSION
 
 USER root
 RUN apt-get update && \
@@ -247,6 +251,9 @@ RUN set -eux; \
 	cd /tmp/courier-toolchain && \
 	MISE_YES=1 MISE_DATA_DIR=/usr/local/share/courier/mise-data mise install --locked && \
 	cg_pin="$(sed -n 's/^CONTROLLER_TOOLS_VERSION ?= //p' Makefile)" && \
+	if [ -z "$cg_pin" ]; then echo "controller-gen gate: could not read CONTROLLER_TOOLS_VERSION from the Makefile" >&2; exit 1; fi && \
+	if [ -z "${CONTROLLER_TOOLS_VERSION:-}" ]; then echo "controller-gen gate: the Dockerfile CONTROLLER_TOOLS_VERSION pin is empty" >&2; exit 1; fi && \
+	if [ "$cg_pin" != "${CONTROLLER_TOOLS_VERSION}" ]; then echo "controller-gen gate: the Makefile pins $cg_pin but the Dockerfile pins ${CONTROLLER_TOOLS_VERSION}; both controller-gen installations and the baked notice tree must use one version" >&2; exit 1; fi && \
 	se_pin="$(sed -n 's/^ENVTEST_VERSION ?= //p' Makefile)" && \
 	k8s="$(sed -n 's/^ENVTEST_K8S_VERSION ?= //p' Makefile)" && \
 	mkdir -p /usr/local/share/courier/tools/bin && \

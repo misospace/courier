@@ -186,15 +186,65 @@ jobs:
       - name: Replay the native control path
         run: go test -race ./internal/e2e/... -count=1 -timeout 20m
 
+  codex-compat:
+    name: test / codex-app-server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: true
+
+      - name: Resolve the pinned app-server release
+        id: codex
+        run: |
+          v=$(sed -n 's/^CODEX_APP_SERVER_VERSION ?= //p' Makefile)
+          test -n "$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the pinned app-server asset
+        uses: actions/cache@v6.1.0
+        with:
+          path: bin/codex-app-server-x86_64-unknown-linux-musl.tar.gz
+          key: codex-app-server-asset-${{ steps.codex.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Fetch the pinned app-server binary
+        env:
+          VERSION: ${{ steps.codex.outputs.version }}
+        run: |
+          sha="$(sed -n 's/^CODEX_APP_SERVER_SHA256 ?= //p' Makefile)"
+          test -n "$sha"
+          asset=codex-app-server-x86_64-unknown-linux-musl.tar.gz
+          mkdir -p bin
+          if [ ! -f "bin/$asset" ]; then
+            curl -fsSL -o "bin/$asset" \
+              "https://github.com/openai/codex/releases/download/$VERSION/$asset"
+          fi
+          echo "$sha  bin/$asset" | sha256sum -c -
+          tar xzf "bin/$asset" -C "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/codex-app-server-x86_64-unknown-linux-musl" bin/codex-app-server
+          chmod +x bin/codex-app-server
+
+      - name: Replay the protocol against the pinned app-server
+        env:
+          COURIER_CODEX_APP_SERVER_VERSION: ${{ steps.codex.outputs.version }}
+        run: >
+          COURIER_CODEX_APP_SERVER_BIN="$GITHUB_WORKSPACE/bin/codex-app-server"
+          go test -run TestCodexAppServerCompatibility ./internal/extcap/
+          -count=1 -timeout 5m
+
   test:
     runs-on: ubuntu-latest
-    needs: [test-shard, e2e]
+    needs: [test-shard, e2e, codex-compat]
     if: ${{ !cancelled() }}
     steps:
-      - name: Require race-test shards and the native replay
+      - name: Require race-test shards, the native replay, and the app-server replay
         env:
           SHARD_RESULT: ${{ needs.test-shard.result }}
           E2E_RESULT: ${{ needs.e2e.result }}
+          CODEX_RESULT: ${{ needs.codex-compat.result }}
         run: |
           if [ "$SHARD_RESULT" != "success" ]; then
             echo "race-test shards finished with: $SHARD_RESULT"
@@ -202,6 +252,10 @@ jobs:
           fi
           if [ "$E2E_RESULT" != "success" ]; then
             echo "the native replay finished with: $E2E_RESULT"
+            exit 1
+          fi
+          if [ "$CODEX_RESULT" != "success" ]; then
+            echo "the app-server replay finished with: $CODEX_RESULT"
             exit 1
           fi
 
@@ -743,6 +797,8 @@ jobs:
           cache: true
       - name: Package and verify corresponding source
         run: bash hack/package-corresponding-source.sh "$RUNNER_TEMP/courier-source.tar.gz"
+      - name: Test corresponding-source packaging retry
+        run: bash hack/test-package-corresponding-source.sh
       - name: Test linked-license gate
         run: python3 hack/test-go-license-report.py
       - name: Test third-party source assembler
@@ -787,6 +843,8 @@ jobs:
           cache: true
 
       - uses: azure/setup-helm@v5.1.0
+        with:
+          version: v4.3.3
 
       - name: Configure chart repository
         run: helm repo add bjw-s-labs https://bjw-s-labs.github.io/helm-charts

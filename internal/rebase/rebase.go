@@ -451,7 +451,14 @@ func isLeaseRefusal(err error) bool {
 // verifyRebasedHistory enforces the invariants a mechanical rebase must hold
 // before any check or publication: the rebase fully completed, the tree is
 // clean, the branch identity is unchanged, the base tip is contained, and no
-// replayed commit was lost.
+// replayed change was lost. The replay drops commits whose change git reads as
+// previously applied, so a commit-count fall is accepted only on a content
+// verdict, never a commit one: merging the pre-rebase head back onto the
+// rebased branch must be clean and change nothing, which proves the branch
+// already carries every change the PR makes — whichever commits the replay
+// chose to keep, keep whole, or shrink. A flattened merge that lost only what
+// upstream already carries publishes; one that lost a merge-only edit does
+// not, because the merge-back brings the lost content and moves the tree.
 func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, origHead string) error {
 	inProgress, err := w.RebaseInProgress(ctx)
 	if err != nil {
@@ -489,8 +496,26 @@ func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, o
 	if err != nil {
 		return err
 	}
-	if before != after {
-		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d", before, after)
+	if before == after {
+		return nil
+	}
+	if after > before {
+		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d: the replay invented commits", before, after)
+	}
+	// A count fell means the replay dropped a change git read as previously
+	// applied — and upstream history can carry a change the tip has since
+	// reverted, so the drop is proven safe only when the pre-rebase head
+	// merges back into the rebased branch without changing it. A replay that
+	// also resolved conflicts mechanically deviates from the merge-back on
+	// purpose and refuses here: a sound drop and a resolution together are
+	// rare enough that the conservative stop beats proving them apart.
+	carried, err := w.CarriesBranchChanges(ctx, w.BaseRevisionRef(), origHead, "HEAD")
+	if err != nil {
+		return fmt.Errorf("verify the rebased branch still carries the PR's changes: %w", err)
+	}
+	if !carried {
+		return fmt.Errorf("the rebase changed the PR's commit count from %d to %d, and the rebased branch does not provably carry every change of %s: publishing would risk losing it",
+			before, after, short(origHead))
 	}
 	return nil
 }

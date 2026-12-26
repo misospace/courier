@@ -566,6 +566,26 @@ type WorkspaceSafetyEvidence struct {
 	RemoteHead string `json:"remoteHead,omitempty"`
 }
 
+// WorkspaceLossRecord is the durable, bounded receipt that one
+// capacity-exhaustion run's workspace is no longer accessible (#1175). The
+// controller writes it only when it observes that every pod the run owns —
+// the only handle to the run's pod-scoped workspace — is gone, while the
+// run's workspace-safety evidence does not prove partial work is safely held
+// remotely. It never claims the workspace tree was clean, never claims a
+// writer was dead, never changes settlement, and never carries workspace
+// content or secrets.
+type WorkspaceLossRecord struct {
+	// ObservedAt is when the controller observed the loss. The first
+	// observation is final: later reconciles never re-stamp or replace it.
+	ObservedAt metav1.Time `json:"observedAt"`
+	// LastVerifiedRemoteHead is the last remote head the run verified: the
+	// workspace evidence's freshly fetched remote tip when it carried one,
+	// otherwise the run's resolved PR head. Empty when the run verified no
+	// remote head at all.
+	// +optional
+	LastVerifiedRemoteHead string `json:"lastVerifiedRemoteHead,omitempty"`
+}
+
 // NoticeDeliveryState is the bounded delivery state of a human-attention
 // notice — a needs-decision question or an external-blocker explanation —
 // recorded apart from the run's work outcome: a notice that never arrived does
@@ -825,6 +845,10 @@ func NativeResultReason(kind NativeResultKind) string {
 // the operator's own world verification: a published result still only hands
 // the run to Verifying.
 type NativeResult struct {
+	// PublishedHead is the exact commit confirmed by the publication broker.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{40}$`
+	PublishedHead string `json:"publishedHead,omitempty"`
 	// Kind is the explicit terminal classification.
 	Kind NativeResultKind `json:"kind"`
 	// Reason is a fixed, code-owned operator label derived from Kind
@@ -1287,6 +1311,11 @@ type CoderRunStatus struct {
 	// +optional
 	HeadSHA string `json:"headSHA,omitempty"`
 
+	// VerifiedPublicationHead binds the broker publication to the incarnation that entered verification.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^([0-9a-f]{40})?$`
+	VerifiedPublicationHead string `json:"verifiedPublicationHead,omitempty"`
+
 	// NoChangeSettleHeadSHA is the PR head commit the already-addressed
 	// no-change settlement's resolved evidence reading observed. It is
 	// recorded at settlement so a delayed report retry re-reads the forge
@@ -1371,6 +1400,19 @@ type CoderRunStatus struct {
 	// +optional
 	ReviewerFollowUp *ReviewerFollowUpRecord `json:"reviewerFollowUp,omitempty"`
 
+	// NoChangeSettleRetrySince is when the declared no-change settlement's
+	// first forge review read never completed transiently, anchoring the
+	// bounded verification-only retry of that read: while the window holds,
+	// the run keeps its verification wait on the observation cadence and
+	// publishes nothing; once the window passes without a completed read, the
+	// run parks for an operator. Nil until the first incomplete read. Cleared
+	// when a repair replaces the head the window bounded, so a spent window
+	// never parks a run whose repaired head is still settling; otherwise a
+	// completed read ends the retry wait outright — it settles, starts the
+	// bounded follow-up, or parks.
+	// +optional
+	NoChangeSettleRetrySince *metav1.Time `json:"noChangeSettleRetrySince,omitempty"`
+
 	// NoChange is the durable, incarnation-fenced record of a resolve-issue
 	// run's grounded no-change conclusion (#720): the ask was declared
 	// already satisfied by existing work, with per-criterion pinned
@@ -1446,6 +1488,16 @@ type CoderRunStatus struct {
 	// at terminal handoff. It is informational unless independently verified.
 	// +optional
 	WorkspaceSafety *WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
+
+	// WorkspaceLoss is the durable receipt that the run's workspace is no
+	// longer accessible (#1175): every pod the run owns — the only handle to
+	// its pod-scoped workspace — is gone, while the workspace-safety evidence
+	// does not prove partial work is safely held remotely. It distinguishes a
+	// retained dirty workspace from one that can no longer be reached. Its
+	// presence never changes settlement, and it never carries workspace
+	// content or secrets.
+	// +optional
+	WorkspaceLoss *WorkspaceLossRecord `json:"workspaceLoss,omitempty"`
 
 	// TerminalDiagnostic is the durable, bounded, redacted record of how the
 	// run's coordinator ended, captured by the operator before pod cleanup so
