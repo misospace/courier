@@ -2070,15 +2070,16 @@ func (c *HTTPClient) resolveIssue(ctx context.Context, id string) (workDescripto
 }
 
 // WorkIdentity is the dedupe identity of a Dispatch work ID. A queue-backed
-// follow-up is one attempt per PR-fix item generation, whatever URL Dispatch
-// attached to the offer; everything else keeps its opaque ID.
+// follow-up is one attempt per PR-fix item generation and delivered-brief
+// epoch, whatever URL Dispatch attached to the offer; everything else keeps
+// its opaque ID.
 func WorkIdentity(id string) string {
 	d, err := decodeWorkID(id)
 	if err != nil {
 		return id
 	}
 	if d.Type == "followup-pr" && d.PRFixID != "" {
-		return prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation)
+		return prFixWorkIdentity(d.Repo, d.Number, d.PRFixID, d.Generation, d.InboundEscalationDigest)
 	}
 	if d.EscalationOutcome || d.InboundEscalationDigest != "" {
 		// The intake grant is per-poll delivery metadata (#930 review): it can
@@ -2098,9 +2099,17 @@ func WorkIdentity(id string) string {
 // prFixWorkIdentity spells the dedupe identity of one queue-backed attempt
 // generation. The retry requeue returns the reissued generation through the
 // exact same spelling, so the identity a predecessor records correlates with
-// what the runner's dedupe normalizes a fresh offer to.
-func prFixWorkIdentity(repo string, number int, prFixID string, generation int) string {
-	return fmt.Sprintf("followup-pr/%s#%d/%s@%d", repo, number, prFixID, generation)
+// what the runner's dedupe normalizes a fresh offer to. The epoch is the
+// delivered brief's digest (#1169 review): the generation fence absorbs a
+// reoffer of the same delivery, but a reoffer carrying a changed brief is a
+// different delivery that must materialize instead of being absorbed by the
+// run retained for the earlier one.
+func prFixWorkIdentity(repo string, number int, prFixID string, generation int, epoch string) string {
+	identity := fmt.Sprintf("followup-pr/%s#%d/%s@%d", repo, number, prFixID, generation)
+	if epoch != "" {
+		identity += "#" + epoch
+	}
+	return identity
 }
 
 func decodeWorkID(id string) (workDescriptor, error) {

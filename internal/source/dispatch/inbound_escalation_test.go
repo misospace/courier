@@ -743,6 +743,59 @@ func TestWorkIdentityDistinguishesBriefEpochs(t *testing.T) {
 	}
 }
 
+func TestWorkIdentityCarriesBriefEpochForQueueBackedFollowups(t *testing.T) {
+	// The queue-backed follow-up identity used to be spelled before the inbound
+	// brief digest was considered (#1169 review): a reoffer of the same
+	// generation with a changed brief matched the retained run, skipped
+	// materializing the new hand-off, and only re-acked it. The digest is the
+	// transfer epoch there too: the generation fence still absorbs a reoffer of
+	// the same delivery, a changed brief is a different delivery, and the
+	// unbriefed spelling is unchanged.
+	base := Task{
+		Type:        "followup-pr",
+		PullRequest: &PullRequest{Repo: "acme/widgets", Number: 77},
+		PRFixItem:   &PRFixItem{ID: "queue-item-1", Generation: 3, OriginalClaimant: "worker"},
+	}
+	if got, want := WorkIdentity(EncodeWorkID(base)), "followup-pr/acme/widgets#77/queue-item-1@3"; got != want {
+		t.Fatalf("unbriefed identity = %q, want %q", got, want)
+	}
+	withBrief := base
+	withBrief.inboundEscalation = inboundTestBrief()
+	briefID := EncodeWorkID(withBrief)
+
+	// The same brief digests to the same identity: a reoffer is absorbed.
+	sameBrief := base
+	sameBrief.inboundEscalation = inboundTestBrief()
+	if WorkIdentity(briefID) != WorkIdentity(EncodeWorkID(sameBrief)) {
+		t.Fatal("a reoffer of the same brief must keep the same dedupe identity")
+	}
+	// A changed brief is a new epoch: it must not collide with the unbriefed
+	// work or with a different brief.
+	if WorkIdentity(briefID) == WorkIdentity(EncodeWorkID(base)) {
+		t.Fatal("a delivered brief must distinguish its epoch from unbriefed work")
+	}
+	other := base
+	other.inboundEscalation = &source.InboundEscalationBrief{Target: "other-lane", DecisionNeeded: "another decision"}
+	if WorkIdentity(briefID) == WorkIdentity(EncodeWorkID(other)) {
+		t.Fatal("a reoffer carrying a changed brief must not share the retained run's identity")
+	}
+	// The generation fence still holds under a brief: a reissued generation is
+	// a new attempt identity even for the same brief.
+	nextGeneration := Task{
+		Type:              "followup-pr",
+		PullRequest:       &PullRequest{Repo: "acme/widgets", Number: 77},
+		PRFixItem:         &PRFixItem{ID: "queue-item-1", Generation: 4, OriginalClaimant: "worker"},
+		inboundEscalation: inboundTestBrief(),
+	}
+	if WorkIdentity(EncodeWorkID(nextGeneration)) == WorkIdentity(briefID) {
+		t.Fatal("the generation fence must still distinguish a reissued generation")
+	}
+	// The identity never carries the brief text: it is the digest bearing form.
+	if strings.Contains(WorkIdentity(briefID), inboundTestBrief().DecisionNeeded) {
+		t.Fatal("the dedupe identity must not carry the delivered brief text")
+	}
+}
+
 func TestDecodeWorkIDRejectsAMalformedBriefDigest(t *testing.T) {
 	// The work ID carries the brief's digest, never its text (#1169 review). A
 	// digest present but malformed — the wrong length or a non-lowercase-hex
