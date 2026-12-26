@@ -196,13 +196,37 @@ func TestNeuralwattRemaining(t *testing.T) {
 			wantInvalid: true,
 		},
 		{
-			name:      "a key without an allowance reads the subscription percent",
+			name:        "a document that omits the key section is invalid",
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
+			name:        "a key that states no allowance is invalid",
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"name":"my-production-key"}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
+			name:        "a key section that is not an object is invalid",
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":"my-production-key"}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
+			name:        "a key allowance that is not an object is invalid",
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":false}}`,
+			wantErr:     true,
+			wantInvalid: true,
+		},
+		{
+			name:      "an explicit null allowance reads the subscription percent",
 			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":null}}`,
 			want:      50,
 			wantCycle: ResetCycleMonthly,
 		},
 		{
-			name:      "a document without a key reads the subscription percent",
+			name:      "an explicit null key reads the subscription percent",
 			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":null}`,
 			want:      50,
 			wantCycle: ResetCycleMonthly,
@@ -233,26 +257,26 @@ func TestNeuralwattRemaining(t *testing.T) {
 		},
 		{
 			name:      "daily free energy is never read",
-			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"daily_free_energy":{"kwh_remaining":999,"kwh_included":999,"reset_at":"2026-01-16T00:00:00Z"}}`,
+			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"daily_free_energy":{"kwh_remaining":999,"kwh_included":999,"reset_at":"2026-01-16T00:00:00Z"},"key":{"allowance":null}}`,
 			want:      50,
 			wantCycle: ResetCycleMonthly,
 		},
 		{
 			name:        "a monthly billing interval carries the period end as the reset instant",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"billing_interval":"month","current_period_start":"2026-01-01T00:00:00Z","current_period_end":"2026-02-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"billing_interval":"month","current_period_start":"2026-01-01T00:00:00Z","current_period_end":"2026-02-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":null}}`,
 			want:        50,
 			wantResetAt: neuralwattPeriodEndAt,
 			wantCycle:   ResetCycleMonthly,
 		},
 		{
 			name:      "an annual billing interval reports the monthly cycle and no instant",
-			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"billing_interval":"year","current_period_start":"2026-01-01T00:00:00Z","current_period_end":"2027-01-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"billing_interval":"year","current_period_start":"2026-01-01T00:00:00Z","current_period_end":"2027-01-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":null}}`,
 			want:      50,
 			wantCycle: ResetCycleMonthly,
 		},
 		{
 			name:      "a missing billing interval reports the monthly cycle and no instant",
-			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"current_period_end":"2026-02-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			body:      `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"current_period_end":"2026-02-01T00:00:00Z","kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":null}}`,
 			want:      50,
 			wantCycle: ResetCycleMonthly,
 		},
@@ -264,7 +288,7 @@ func TestNeuralwattRemaining(t *testing.T) {
 		},
 		{
 			name:        "a period end inside the one-minute tolerance is still a current reading",
-			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"billing_interval":"month","current_period_end":"2026-01-15T11:59:30Z","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+			body:        `{"snapshot_at":"2026-01-15T12:00:00Z","subscription":{"billing_interval":"month","current_period_end":"2026-01-15T11:59:30Z","kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":null}}`,
 			want:        50,
 			wantResetAt: neuralwattNow.Add(-30 * time.Second),
 			wantCycle:   ResetCycleMonthly,
@@ -457,7 +481,7 @@ func TestNeuralwattSnapshotFreshness(t *testing.T) {
 				periodEndField = fmt.Sprintf(`"current_period_end":%q,`, tc.periodEnd)
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fmt.Fprintf(w, `{%s"subscription":{%s"billing_interval":"month","kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+				fmt.Fprintf(w, `{%s"subscription":{%s"billing_interval":"month","kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":null}}`,
 					neuralwattSnapshotField(tc.snapshotAt), periodEndField)
 			}))
 			defer srv.Close()
@@ -567,11 +591,11 @@ func TestNeuralwattObservationCarriesSnapshotExpiry(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			body := `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false}`
-			if tc.allowance != "" {
-				body += fmt.Sprintf(`,"key":{"allowance":%s}`, tc.allowance)
+			allowance := tc.allowance
+			if allowance == "" {
+				allowance = "null"
 			}
-			body += `}`
+			body := `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":` + allowance + `}}`
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprintf(w, body, tc.snapshotAt.Format(time.RFC3339))
 			}))
@@ -636,7 +660,7 @@ func TestNeuralwattBillingPeriodBoundsExpiry(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"billing_interval":"month","current_period_end":%q,"kwh_included":20,"kwh_remaining":10,"in_overage":false}}`,
+				fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"billing_interval":"month","current_period_end":%q,"kwh_included":20,"kwh_remaining":10,"in_overage":false},"key":{"allowance":null}}`,
 					neuralwattNow.Format(time.RFC3339), tc.periodEnd.Format(time.RFC3339))
 			}))
 			defer srv.Close()
@@ -662,7 +686,7 @@ func TestNeuralwattRegistryAgesOutAcceptedSnapshot(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":16,"in_overage":false}}`,
+		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":16,"in_overage":false},"key":{"allowance":null}}`,
 			time.Now().UTC().Add(-snapshotAge).Format(time.RFC3339))
 	}))
 	defer srv.Close()
@@ -931,7 +955,7 @@ func TestNeuralwattRegistryThresholdsStaleAndRecovery(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":%v,"in_overage":false}}`, neuralwattLiveSnapshot(), remaining)
+		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":%v,"in_overage":false},"key":{"allowance":null}}`, neuralwattLiveSnapshot(), remaining)
 	}))
 	defer srv.Close()
 	setRemaining := func(v float64) {
@@ -1010,7 +1034,7 @@ func TestNeuralwattRegistryPostureCarriesReset(t *testing.T) {
 	// The adapter reads its own clock, so the period must end after it.
 	periodEnd := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"billing_interval":"month","current_period_end":%q,"kwh_included":20,"kwh_remaining":15,"in_overage":false}}`, neuralwattLiveSnapshot(), periodEnd.Format(time.RFC3339))
+		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"billing_interval":"month","current_period_end":%q,"kwh_included":20,"kwh_remaining":15,"in_overage":false},"key":{"allowance":null}}`, neuralwattLiveSnapshot(), periodEnd.Format(time.RFC3339))
 	}))
 	defer srv.Close()
 	r, err := New([]CheckConfig{neuralwattConfig(srv.URL)}, Options{
@@ -1048,7 +1072,7 @@ func TestNeuralwattRegistryRejectsStaleSnapshots(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":%v,"in_overage":false},"balance":{"credits_remaining_usd":99},"daily_free_energy":{"kwh_remaining":999}}`,
+		fmt.Fprintf(w, `{"snapshot_at":%q,"subscription":{"kwh_included":20,"kwh_remaining":%v,"in_overage":false},"balance":{"credits_remaining_usd":99},"daily_free_energy":{"kwh_remaining":999},"key":{"allowance":null}}`,
 			time.Now().UTC().Add(-snapshotAge).Format(time.RFC3339), remaining)
 	}))
 	defer srv.Close()

@@ -1228,11 +1228,13 @@ key, sent as `Authorization: Bearer`, and the adapter reads the documented
 quota endpoint at `/v1/quota`; the default origin is `https://api.neuralwatt.com`.
 The reading is the remaining percent of the subscription's included energy,
 `kwh_remaining / kwh_included * 100`, lowered by the per-key spending
-allowance when the document carries one, so the binding constraint wins as it
+allowance when the document states one, so the binding constraint wins as it
 does for the codex spend cap. An `in_overage` subscription or a blocked key
-reports no remaining allowance. A subscription that states no `in_overage`,
-or an allowance that states no `blocked`, also fails closed as an invalid
-observation: an unstated gate never reads as open. The credit balance is paid
+reports no remaining allowance. A subscription that states no `in_overage`, a
+document that omits the key section or its allowance, or an allowance that
+states no `blocked`, also fails closed as an invalid observation: an unstated
+gate never reads as open. Only an explicit null key section or allowance
+states that no spending limit is configured. The credit balance is paid
 overage and the daily free energy is a model-specific bonus; neither is ever
 read, so paid credits never gate as spare capacity, and an account with no
 subscription fails closed as an invalid observation. The check has no model

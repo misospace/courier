@@ -2,6 +2,7 @@ package extcap
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -71,7 +72,9 @@ func newNeuralwattProvider(cfg CheckConfig, client *http.Client, lookup TokenFun
 type neuralwattQuotaResponse struct {
 	SnapshotAt   *string                 `json:"snapshot_at"`
 	Subscription *neuralwattSubscription `json:"subscription"`
-	Key          *neuralwattKey          `json:"key"`
+	// Key stays raw so an omitted section is distinguishable from an
+	// explicit null one; neuralwattKeyAllowance is its only reader.
+	Key json.RawMessage `json:"key"`
 }
 
 // neuralwattSubscription is the included-energy window of the account's
@@ -86,8 +89,10 @@ type neuralwattSubscription struct {
 }
 
 // neuralwattKey is the per-key view; only its spending allowance is read.
+// The allowance stays raw so an omitted field is distinguishable from an
+// explicit null one.
 type neuralwattKey struct {
-	Allowance *neuralwattAllowance `json:"allowance"`
+	Allowance json.RawMessage `json:"allowance"`
 }
 
 // neuralwattAllowance is the per-key spending allowance, measured in USD: the
@@ -101,13 +106,15 @@ type neuralwattAllowance struct {
 
 // Observe fetches the quota endpoint and returns the remaining percent of
 // the subscription's included energy, lowered by the per-key spending
-// allowance when the document carries one: the binding constraint wins, and
+// allowance when the document states one: the binding constraint wins, and
 // the reset semantics reported are the binding limit's own. A subscription in
 // overage or a blocked key reports no remaining allowance; a subscription
-// that states no overage status, or an allowance that states no blocked
-// status, is an invalid observation, because an unstated gate never reads as
-// open. An account with no subscription has no included capacity, so its
-// credits — paid overage that never gates — cannot stand in for one.
+// that states no overage status, a document that omits the key section or its
+// allowance, or an allowance that states no blocked status is an invalid
+// observation, because an unstated gate never reads as open. Only an explicit
+// null key section or allowance states that no spending limit is configured.
+// An account with no subscription has no included capacity, so its credits —
+// paid overage that never gates — cannot stand in for one.
 //
 // The document's own snapshot time bounds the reading's age: a successful
 // response can carry an allowance that has since been spent, so a snapshot
@@ -176,9 +183,9 @@ func (p *neuralwattProvider) Observe(ctx context.Context) (Observation, error) {
 		return Observation{}, fmt.Errorf("%w: remaining energy %v is outside [0,%v]", ErrInvalid, remaining, included)
 	}
 	percent := remaining / included * 100
-	var allowance *neuralwattAllowance
-	if document.Key != nil {
-		allowance = document.Key.Allowance
+	allowance, err := neuralwattKeyAllowance(document.Key)
+	if err != nil {
+		return Observation{}, err
 	}
 	if allowance == nil {
 		subscription.RemainingPercent = percent
@@ -280,6 +287,35 @@ func neuralwattSubscriptionReset(sub *neuralwattSubscription, now time.Time) (ti
 		return end, expiryBound, nil
 	}
 	return time.Time{}, expiryBound, nil
+}
+
+// neuralwattKeyAllowance reads the document's raw key section into its
+// spending allowance. The vendor contract states the allowance is always
+// present, and an explicit null states that no spending limit is configured;
+// an omitted key section or allowance field states nothing, so it fails
+// closed instead of reading as no limit.
+func neuralwattKeyAllowance(keyRaw json.RawMessage) (*neuralwattAllowance, error) {
+	if len(keyRaw) == 0 {
+		return nil, fmt.Errorf("%w: the document states no key section", ErrInvalid)
+	}
+	if string(keyRaw) == "null" {
+		return nil, nil
+	}
+	var key neuralwattKey
+	if err := json.Unmarshal(keyRaw, &key); err != nil {
+		return nil, fmt.Errorf("%w: the key section is not an object", ErrInvalid)
+	}
+	if len(key.Allowance) == 0 {
+		return nil, fmt.Errorf("%w: the key states no allowance", ErrInvalid)
+	}
+	if string(key.Allowance) == "null" {
+		return nil, nil
+	}
+	var allowance neuralwattAllowance
+	if err := json.Unmarshal(key.Allowance, &allowance); err != nil {
+		return nil, fmt.Errorf("%w: the key allowance is not an object", ErrInvalid)
+	}
+	return &allowance, nil
 }
 
 // neuralwattAllowanceCycle maps the allowance's stated period onto the closed

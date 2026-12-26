@@ -197,7 +197,10 @@ cron:
 #        Secret entry that holds the account's API key, sent as
 #        `Authorization: Bearer`. The adapter gates on the remaining percent of
 #        the subscription's included energy, lowered by the per-key spending
-#        allowance when the document carries one: the lower of the two wins.
+#        allowance when the document states one: the lower of the two wins. A
+#        document that omits the key section or its allowance fails closed, and
+#        only an explicit null key section or allowance states that no spending
+#        limit is configured.
 #        The credit balance is paid overage and never gates, so an account
 #        with no subscription fails closed. Neuralwatt documents four plans
 #        (Basic, Standard, Pro, Max), each monthly or annual, and every plan
