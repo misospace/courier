@@ -84,6 +84,15 @@ type PublishableWorkChecker interface {
 	HasPublishableWork(ctx context.Context) (bool, error)
 }
 
+// IntegrationHeadReader is the publication engine's optional seam for the head
+// of new integrated work: the commit the round's summary binds to and the tree
+// the final-validation gate checks. The Publisher interface stays the two-method
+// contract every fixture implements; a publisher without this seam falls back to
+// the ledger's last recorded integration commit.
+type IntegrationHeadReader interface {
+	IntegrationHead(ctx context.Context) (string, error)
+}
+
 // PublicationEngine is the trusted control-side implementation of the
 // snapshot and publication seams: it seeds and renders snapshots from its
 // private integration tree, validates and integrates returned artifacts,
@@ -304,6 +313,17 @@ func (e *PublicationEngine) HasPublishableWork(ctx context.Context) (bool, error
 		return false, err
 	}
 	return head != e.seedTip, nil
+}
+
+// IntegrationHead implements the IntegrationHeadReader seam for new integrated
+// work. It returns empty at the seeded tip or before preparation, when there is
+// nothing new to validate or summarize; it never seeds from the broker.
+func (e *PublicationEngine) IntegrationHead(ctx context.Context) (string, error) {
+	head, err := e.publicationHead(ctx)
+	if err != nil || head == "" || head == e.seedTip {
+		return "", err
+	}
+	return head, nil
 }
 
 // OpenPullRequest opens the run's pull request through the broker's pull-

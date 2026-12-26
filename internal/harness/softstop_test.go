@@ -668,6 +668,27 @@ func TestSoftStopFixPRRefusesAFailedFinalCheck(t *testing.T) {
 	}
 }
 
+func TestSoftStopFixPRRefusesAnUnobservedIntegrationTree(t *testing.T) {
+	publisher := &headSeamPublisher{
+		summaryGatePublisher: summaryGatePublisher{hasWork: true},
+		headErr:              errors.New("integration tree unavailable"),
+	}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	coordinator.setFixPRRound(inv)
+
+	result := coordinator.finishSoftStop(context.Background(), inv)
+	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+		t.Fatalf("result = %+v, want an infrastructure failure for an unobserved tree", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither", publisher.commentPosts, publisher.publishes)
+	}
+}
+
 // A soft stop acknowledged at a recovered incarnation's first step boundary
 // arrives before any snapshot, brief, or shell has prepared the publication
 // engine. The finish must still confirm the world's own already-published

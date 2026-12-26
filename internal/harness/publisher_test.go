@@ -1746,7 +1746,10 @@ func TestFixPRRestartReopensTheRedoneRoundUnderItsOwnSummary(t *testing.T) {
 	}
 	coord1.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: int1.Commit})
 	recordCheck(coord1, "check-1", int1.Commit, protocol.ResultCompleted, 0)
-	body1 := coord1.fixPRSummaryBody(fixPRRoundOf(inv))
+	body1, err := coord1.fixPRSummaryBody(context.Background(), fixPRRoundOf(inv))
+	if err != nil {
+		t.Fatalf("first incarnation's summary body: %v", err)
+	}
 	if err := engine1.CommentPullRequest(context.Background(), body1); err != nil {
 		t.Fatalf("first incarnation's summary: %v", err)
 	}
@@ -2068,7 +2071,10 @@ func TestFixPRSummaryBodyNamesTheRoundEvidence(t *testing.T) {
 	// earlier state, so it is not presented as validation of the fix.
 	recordCheck(coordinator, "check-3", "1111111111111111111111111111111111111111", protocol.ResultCompleted, 0)
 
-	body := coordinator.fixPRSummaryBody(round)
+	body, err := coordinator.fixPRSummaryBody(context.Background(), round)
+	if err != nil {
+		t.Fatalf("summary body: %v", err)
+	}
 	first, _, _ := strings.Cut(body, "\n")
 	if first != round.marker {
 		t.Fatalf("first line = %q, want the round's marker %q", first, round.marker)
@@ -2116,7 +2122,10 @@ func TestFixPRSummaryBodyIsBounded(t *testing.T) {
 		coordinator.Briefs().RecordResult(id, BriefResult{BriefID: id, Summary: long})
 	}
 
-	body := coordinator.fixPRSummaryBody(round)
+	body, err := coordinator.fixPRSummaryBody(context.Background(), round)
+	if err != nil {
+		t.Fatalf("summary body: %v", err)
+	}
 	first, _, _ := strings.Cut(body, "\n")
 	if first != round.marker {
 		t.Fatalf("first line = %q, want the round's marker %q", first, round.marker)
@@ -2168,7 +2177,10 @@ func TestFixPRSummaryNamesEveryBriefOfALargeRound(t *testing.T) {
 		coordinator.Briefs().RecordResult(id, BriefResult{BriefID: id, Summary: long})
 	}
 
-	body := coordinator.fixPRSummaryBody(round)
+	body, err := coordinator.fixPRSummaryBody(context.Background(), round)
+	if err != nil {
+		t.Fatalf("summary body: %v", err)
+	}
 	budget := summaryEntryBudget(briefs)
 	if budget >= maxSummaryEntryBytes {
 		t.Fatalf("per-line budget for %d briefs = %d, want it shrunk below the full bound", briefs, budget)
@@ -2195,5 +2207,173 @@ func TestFixPRSummaryNamesEveryBriefOfALargeRound(t *testing.T) {
 	}
 	if strings.Contains(body, "were not listed") {
 		t.Fatalf("body = %q, want no briefs left out of the summary", body)
+	}
+}
+
+// headSeamPublisher stands in for a publication engine that reports its
+// integration tree's actual head through the IntegrationHeadReader seam. The
+// head it reports is the tree's integration order, which need not match the
+// brief ledger's registration order — the case the summary binding and the
+// final-tree gate must follow. A non-nil headErr makes the observation fail,
+// the way an unreadable tree would.
+type headSeamPublisher struct {
+	summaryGatePublisher
+	head    string
+	headErr error
+}
+
+func (p *headSeamPublisher) IntegrationHead(context.Context) (string, error) {
+	if p.headErr != nil {
+		return "", p.headErr
+	}
+	return p.head, nil
+}
+
+// registerReorderedBriefs registers b1 then b2 in the ledger but leaves the
+// tree's actual head at b1's commit — the shape the finding describes: briefs
+// registered in one order, integrated in another, so the ledger's last commit
+// (b2's) is behind the tree's head (b1's).
+func registerReorderedBriefs(t *testing.T, coordinator *Coordinator, headCommit, ledgerCommit string) {
+	t.Helper()
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: headCommit})
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b2", Role: "coder", Objective: "Harden the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b2", BriefResult{BriefID: "b2", Summary: "Hardened the parser", Commit: ledgerCommit})
+}
+
+func fixPRInvocation() executor.Invocation {
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	return inv
+}
+
+// TestFixPRSummaryBodyBindsTheIntegrationTreeHeadNotTheLedgerOrder pins the
+// summary binding's source of truth: the body binds the integration tree's
+// actual head, not the brief ledger's last recorded commit. When briefs
+// register b1 then b2 but integrate b2 before b1, the tree ends at b1's
+// commit; the binding names it, never the ledger's last commit.
+func TestFixPRSummaryBodyBindsTheIntegrationTreeHeadNotTheLedgerOrder(t *testing.T) {
+	headCommit, ledgerCommit := strings.Repeat("1", 40), strings.Repeat("2", 40)
+	publisher := &headSeamPublisher{summaryGatePublisher: summaryGatePublisher{hasWork: true}, head: headCommit}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	registerReorderedBriefs(t, coordinator, headCommit, ledgerCommit)
+	recordCheck(coordinator, "head-check", headCommit, protocol.ResultCompleted, 0)
+	recordCheck(coordinator, "ledger-check", ledgerCommit, protocol.ResultFailed, 1)
+
+	body, err := coordinator.fixPRSummaryBody(context.Background(), fixPRRoundOf(fixPRInvocation()))
+	if err != nil {
+		t.Fatalf("summary body: %v", err)
+	}
+	if !strings.Contains(body, summaryTipBindingPrefix+headCommit) {
+		t.Fatalf("body = %q, want the binding to name the tree's actual head", body)
+	}
+	if strings.Contains(body, summaryTipBindingPrefix+ledgerCommit) {
+		t.Fatalf("body = %q, want no binding to the ledger's last commit", body)
+	}
+	if !strings.Contains(body, "1 recorded check ran against the integration snapshot at 1111111, 1 passed") {
+		t.Fatalf("body = %q, want the check count of the tree's actual head", body)
+	}
+}
+
+// TestFixPRFinishGatesOnTheIntegrationTreeHeadNotTheLedger pins the gate's
+// source of truth from the passing side: the final-tree gate checks the
+// integration tree's actual head. A check that validated b1's commit — the
+// tree's head, integrated last — validates the tree the round publishes, so
+// the gate passes and the round publishes even though the ledger's last
+// commit (b2's) carries no check.
+func TestFixPRFinishGatesOnTheIntegrationTreeHeadNotTheLedger(t *testing.T) {
+	headCommit := strings.Repeat("1", 40)
+	publisher := &headSeamPublisher{summaryGatePublisher: summaryGatePublisher{hasWork: true}, head: headCommit}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := fixPRInvocation()
+	registerReorderedBriefs(t, coordinator, headCommit, strings.Repeat("2", 40))
+	recordCheck(coordinator, "head-check", headCommit, protocol.ResultCompleted, 0)
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultPublished {
+		t.Fatalf("result = %+v, want the round published: the tree's actual head is validated", result)
+	}
+	if publisher.publishes != 1 {
+		t.Fatalf("publishes = %d, want the round published once", publisher.publishes)
+	}
+	if !strings.Contains(publisher.commentedBody, summaryTipBindingPrefix+headCommit) {
+		t.Fatalf("commented body = %q, want the summary to bind the tree's actual head", publisher.commentedBody)
+	}
+}
+
+// TestFixPRFinishRefusesWhenTheIntegrationTreeHeadIsUnvalidated pins the
+// gate's refusal from the failing side, the finding's core: a check that
+// validated the brief ledger's last recorded commit is not validation of the
+// tree the round publishes when the tree's head is another brief's commit.
+// The gate refuses to publish an unvalidated tree even though the ledger's
+// last commit passed a check.
+func TestFixPRFinishRefusesWhenTheIntegrationTreeHeadIsUnvalidated(t *testing.T) {
+	ledgerCommit := strings.Repeat("2", 40)
+	publisher := &headSeamPublisher{summaryGatePublisher: summaryGatePublisher{hasWork: true}, head: strings.Repeat("1", 40)}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := fixPRInvocation()
+	registerReorderedBriefs(t, coordinator, strings.Repeat("1", 40), ledgerCommit)
+	recordCheck(coordinator, "ledger-check", ledgerCommit, protocol.ResultCompleted, 0)
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultWorkloadFailed {
+		t.Fatalf("result = %+v, want a workload failure: the tree's actual head is unvalidated", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither: an unvalidated tree posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
+}
+
+// TestFixPRFinishRefusesAnUnobservedIntegrationTree pins the head seam's
+// error contract: when the integration tree's head cannot be observed, the
+// gate refuses to bind or validate another tip in its place. The run ends
+// classified for the operator to relaunch, never with a wrong-tree receipt.
+func TestFixPRFinishRefusesAnUnobservedIntegrationTree(t *testing.T) {
+	publisher := &headSeamPublisher{summaryGatePublisher: summaryGatePublisher{hasWork: true}, headErr: errors.New("integration tree unavailable")}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := fixPRInvocation()
+	registerReorderedBriefs(t, coordinator, strings.Repeat("1", 40), strings.Repeat("2", 40))
+	recordCheck(coordinator, "ledger-check", strings.Repeat("2", 40), protocol.ResultCompleted, 0)
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+		t.Fatalf("result = %+v, want an infrastructure failure for an unobserved tree", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither: an unobserved tree posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
+}
+
+// TestPublicationEngineIntegrationHeadTracksTheTree pins the seam's real
+// implementation: it reports the integration tree's actual head — empty at the
+// seeded tip, where there is no new work, and the integration commit once a
+// brief is integrated beyond it.
+func TestPublicationEngineIntegrationHeadTracksTheTree(t *testing.T) {
+	f := newFixPRBrokerFixture(t)
+	engine := f.engineFor()
+	seedTip := f.prepare(t, engine)
+	head, err := engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head at the seeded tip: %v", err)
+	}
+	if head != "" {
+		t.Fatalf("integration head at the seeded tip = %q, want empty: no new work", head)
+	}
+	bundle := f.workerBundle(seedTip, "b1", "c.txt", "work\n", engine)
+	integration, err := engine.Integrate(context.Background(), f.request("b1", seedTip, bundle))
+	if err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	head, err = engine.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head after integrate: %v", err)
+	}
+	if head != integration.Commit {
+		t.Fatalf("integration head = %q, want the integration commit %q", head, integration.Commit)
 	}
 }

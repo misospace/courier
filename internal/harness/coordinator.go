@@ -1187,7 +1187,7 @@ func summaryEntryBudget(n int) int {
 
 // fixPRSummaryBody renders the round's follow-up summary from the round's
 // evidence: the marker line as its exact first line, the head the round
-// started from, the binding line naming the round's final integration tip,
+// started from, the binding line naming the integration tree's final tip,
 // the findings the round's briefs address, the changes they prepared, and the
 // local validation the round completed. The body is
 // rendered once the round's work is done, so it describes the whole round:
@@ -1197,12 +1197,15 @@ func summaryEntryBudget(n int) int {
 // the marker line. The body claims nothing about the publication, about CI,
 // or about a review result. An empty result means the round has no marker to
 // carry and posts no summary.
-func (c *Coordinator) fixPRSummaryBody(round fixPRRound) string {
+func (c *Coordinator) fixPRSummaryBody(ctx context.Context, round fixPRRound) (string, error) {
 	if round.marker == "" {
-		return ""
+		return "", nil
 	}
 	entries := c.briefs.HandoffEntries()
-	tip := summaryFinalTip(entries)
+	tip, err := c.finalIntegrationTip(ctx)
+	if err != nil {
+		return "", fmt.Errorf("harness: the final integration tip could not be observed: %w", err)
+	}
 	var b strings.Builder
 	b.WriteString(round.marker)
 	b.WriteString("\n\n")
@@ -1229,7 +1232,7 @@ func (c *Coordinator) fixPRSummaryBody(round fixPRRound) string {
 	}
 	fmt.Fprintf(&b, "Local validation completed: the prepared artifact passed Courier's artifact validation (bundle integrity, object budget, ref set, ancestry to the dispatched tip, and the operator's path scope); %s.\n\n", summaryCheckCounts(c.checks.outcomes(tip), tip))
 	b.WriteString("This notice carries the round's marker; it claims nothing about a commit that does not exist yet, about the publication, about CI, or about a review result.")
-	return b.String()
+	return b.String(), nil
 }
 
 // summaryFindings renders the findings the round's briefs address: one line
@@ -1283,10 +1286,11 @@ func summaryChanges(entries []BriefHandoffEntry) []string {
 	return lines
 }
 
-// summaryFinalTip returns the integration commit the round ended at: the
-// commit of the last brief that integrated changes. It is the tree the
-// round's summary describes, so only the checks that ran against that tip
-// validate it.
+// summaryFinalTip returns the last recorded integration commit in the
+// ledger's registration order. It is the compatibility fallback for a
+// publisher without the integration-head seam: briefs that integrate out of
+// registration order leave the ledger's last commit behind the tree's actual
+// head, so a publisher that can observe its tree is read instead.
 func summaryFinalTip(entries []BriefHandoffEntry) string {
 	tip := ""
 	for _, entry := range entries {
@@ -1295,6 +1299,26 @@ func summaryFinalTip(entries []BriefHandoffEntry) string {
 		}
 	}
 	return tip
+}
+
+// errFinalTreeUnobservable reports a fix-pr round whose final integration
+// tree could not be observed: the gate and the summary refuse to bind or
+// validate another tip in place of a tree they cannot read.
+var errFinalTreeUnobservable = errors.New("harness: the round's final integration tree could not be observed")
+
+// finalIntegrationTip resolves the tip the round's summary binds to and the
+// final-validation gate checks: the integration tree's own head when the
+// publisher's head seam is present — the tree's integration order, which is
+// not the ledger's when briefs integrate out of registration order — and the
+// ledger's last recorded integration commit when the publisher has no such
+// seam. An observation failure propagates rather than falling back to the
+// ledger, because validating another tip would vouch for a tree the round is
+// not publishing.
+func (c *Coordinator) finalIntegrationTip(ctx context.Context) (string, error) {
+	if reader, ok := c.publisher.(IntegrationHeadReader); ok {
+		return reader.IntegrationHead(ctx)
+	}
+	return summaryFinalTip(c.briefs.HandoffEntries()), nil
 }
 
 // summaryTipBindingPrefix names the machine-readable body line that binds a
@@ -1339,10 +1363,14 @@ var errFinalTreeUnvalidated = errors.New("harness: the round's final integration
 // run at all, and a check that ran and failed (a nonzero exit) is fresh failing
 // evidence, not validation of this tree: the gate refuses to publish a tree
 // whose only check rejected it. A round with no integration tree has nothing to
-// validate — publication decides that ending — so the gate reads the tree the
-// round's own briefs integrated.
-func (c *Coordinator) gateFixPRFinalTreeValidation() error {
-	tip := summaryFinalTip(c.briefs.HandoffEntries())
+// validate — publication decides that ending — so the gate reads the
+// integration tree's own head, and a tree it cannot observe is refused rather
+// than checked in another tip's place.
+func (c *Coordinator) gateFixPRFinalTreeValidation(ctx context.Context) error {
+	tip, err := c.finalIntegrationTip(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errFinalTreeUnobservable, err)
+	}
 	if tip == "" || c.finalTreeValidated(tip) {
 		return nil
 	}
@@ -1449,7 +1477,11 @@ func (c *Coordinator) postFixPRSummaryForPublication(ctx context.Context, inv ex
 			return nil
 		}
 	}
-	if err := c.postFixPRSummary(ctx, c.fixPRSummaryBody(c.summaryRoundFor(inv))); err != nil {
+	body, err := c.fixPRSummaryBody(ctx, c.summaryRoundFor(inv))
+	if err != nil {
+		return err
+	}
+	if err := c.postFixPRSummary(ctx, body); err != nil {
 		return fmt.Errorf("harness: fix-pr summary comment failed: %w", err)
 	}
 	return nil
@@ -1500,7 +1532,10 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 			// The round's validate → summarize → publish order is enforced
 			// at its boundary: an unvalidated final tree posts no summary
 			// and publishes nothing.
-			if err := c.gateFixPRFinalTreeValidation(); err != nil {
+			if err := c.gateFixPRFinalTreeValidation(ctx); err != nil {
+				if errors.Is(err, errFinalTreeUnobservable) {
+					return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: err}
+				}
 				return executor.HarnessResult{
 					Kind:   courierv1alpha1.NativeResultWorkloadFailed,
 					Reason: err.Error(),
@@ -1751,7 +1786,10 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 		// The soft-stop publication path carries the same guarantee as the
 		// declared finish: the round's tree publishes only after a passing
 		// local check has validated it, under the round's summary.
-		if err := c.gateFixPRFinalTreeValidation(); err != nil {
+		if err := c.gateFixPRFinalTreeValidation(ctx); err != nil {
+			if errors.Is(err, errFinalTreeUnobservable) {
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: err}
+			}
 			return executor.HarnessResult{
 				Kind:   courierv1alpha1.NativeResultWorkloadFailed,
 				Reason: err.Error(),
