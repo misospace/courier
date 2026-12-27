@@ -59,6 +59,15 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 			wantState:  source.StateNeedsHuman,
 		},
 		{
+			name: "newer Courier decision notice still blocks settlement",
+			resolver: PRFeedbackResolverFunc(func(_ context.Context, repo string, _ int, headSHA string) (PRFeedbackEvidence, error) {
+				return feedbackWithDecisionNotice(repo, headSHA), nil
+			}),
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+		{
 			name: "unknown reading parks for an operator",
 			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{Verdict: PRFeedbackUnknown, Evidence: "forge list-reviews: no review decision on head abc; 1 review(s) observed; only an approved review decision settles resolution"}, nil
@@ -777,6 +786,13 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsForge(t *testing.T) {
 			wantState:  source.StateNeedsHuman,
 		},
 		{
+			name:       "newer Courier decision notice parks instead of republishing",
+			reread:     feedbackWithDecisionNotice("acme/widgets", "abc"),
+			wantPhase:  courierv1alpha1.PhaseNeedsHuman,
+			wantResult: source.ResultBlocked,
+			wantState:  source.StateNeedsHuman,
+		},
+		{
 			// A plain error is not a forge read that failed to complete
 			// (it carries no TransientAvailability), so it is a permanent
 			// inability to certify and parks; a transient read requeues.
@@ -861,6 +877,19 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsForge(t *testing.T) {
 			}
 		})
 	}
+}
+
+func feedbackWithDecisionNotice(repo, headSHA string) PRFeedbackEvidence {
+	reviews := []forge.Review{{
+		Author: "reviewer", AuthorAssociation: "MEMBER", State: "APPROVED",
+		Commit: headSHA, SubmittedAt: "2026-02-05T04:05:06Z",
+	}}
+	comments := []forge.Comment{{
+		Author: "courier[bot]", CreatedAt: "2026-02-05T04:06:00Z", UpdatedAt: "2026-02-05T04:06:00Z",
+		Body: forge.CourierNoticeMarkerPrefix + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->\n\n**Courier needs a decision** (run earlier-attempt)",
+	}}
+	verdict, evidence := ClassifyPRFeedback(repo, reviews, comments, nil, headSHA, PRFeedbackTrust{})
+	return PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}
 }
 
 // A forge read that never completed on the durable already-addressed report
