@@ -309,7 +309,11 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 // trusted reviewer policy (#1117) to the forge-reported review and pull
 // request identities: a listed reviewer's head-correlated approval may settle
 // where a human-association approval would, but an approval by the pull
-// request's own author never settles through the policy. The classification
+// request's own author never settles through the policy. notices carries the
+// caller's trusted publication context for its own status notices (#1206):
+// the reading exempts a comment from the newer-feedback fence only when the
+// comment proves every field of that context, and never resolves any of it
+// from the listing itself. The classification
 // carries the registration serving the read, so the global trust posture
 // (#1180) settles only on the forge registration the deployment bound it to:
 // an approval read through another endpoint — where the same login names a
@@ -319,7 +323,7 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 // closed rather than certifying stale or partial evidence. Any other error —
 // invalid input, an unsupported capability, or a failed read — likewise means
 // the evidence is incomplete.
-func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string) (controller.PRFeedbackEvidence, error) {
+func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string, notices controller.PRFeedbackNotices) (controller.PRFeedbackEvidence, error) {
 	if strings.TrimSpace(repo) == "" {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty repository")
 	}
@@ -381,7 +385,7 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 		Policy:       o.TrustedReviewers,
 		Author:       pull.Author,
 		Registration: servingRegistration,
-	})
+	}, notices)
 	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
 }
 

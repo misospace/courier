@@ -532,7 +532,11 @@ on the run branch; the declaration never substitutes for that check (#169):
      too) —
      submitted against the observed head, no reviewer
      holding a changes-requested decision, and no review or comment more recent than that
-     approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
+     approval — the one exception being the run's own verified reviewer follow-up notice
+     (#1206), a comment the forge attributes to the deployment's configured follow-up
+     identity and whose first-line status marker proves its type, unchanged body,
+     repository, pull request, recorded follow-up generation, and head against the
+     settlement's own trusted context — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
      result with the bounded evidence, which the source settles through its already-addressed path
       without a push claim. The trusted reviewer policy is deployment configuration: it names
       verified forge login identities per repository, never infers trust from review text, accepts
@@ -568,6 +572,13 @@ on the run branch; the declaration never substitutes for that check (#169):
       explicitly configured comment identity (#727), rendered only from trusted
       fields and worded to the shape the reading established, never claiming the
       questions were answered; it hands the round back for one re-review. The
+      notice's first line is a trusted status-notice marker (#1206) that binds its
+      type, run, repository, pull request, head, and producing generation and carries
+      the digest of its body, so the settlement reading — which verifies the binding
+      against the durable record and the posting credential's own authenticated
+      publisher — never reads the delivered notice, including one delivered after a
+      valid approval, as participant feedback; every unverified, edited, or foreign
+      comment keeps standing as feedback. The
       durable wait record is written before the post, so a failed patch or a
       controller restart never posts a second notice, and a post lost after the
       record ends in the bound's park, not a replay. The run holds its verification
@@ -4330,7 +4341,10 @@ legitimate cluster-wide Node List per launch pass.
     (#1180; a deployment that loaded no provider registry binds to the `legacy` registration
     naming its own single forge endpoint, so the opt-in reaches the legacy topology too) —
     submitted against the observed head, no reviewer holding a changes-requested decision,
-    no review or comment newer than that approval, and a head still current at
+    no review or comment newer than that approval — apart from the run's own verified
+    reviewer follow-up notice (#1206), whose first-line status marker proves its type,
+    unchanged body, repository, pull request, recorded generation, and head against the
+    settlement's trusted context — and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
     and bounded evidence. An approval on the trusted path must be independent of the change: a
     trusted reviewer that is the pull request's forge-reported author is self-approval, and an

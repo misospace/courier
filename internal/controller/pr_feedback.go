@@ -38,7 +38,8 @@ const (
 	// scope on one exact forge registration (#1117/#1180), and
 	// independent of the pull request's author — and submitted against the
 	// observed head, no reviewer's current decision requests changes, and no
-	// review or comment is more recent than that approval.
+	// review or comment is more recent than that approval apart from the run's
+	// own verified reviewer follow-up notice (#1206).
 	// Absence of a changes-requested review proves nothing on its own; an
 	// approval against another commit does not certify this head; only an
 	// accepted, head-correlated decision with no newer feedback settles.
@@ -47,7 +48,8 @@ const (
 	// review acceptance of the observed head — comment-only or decisionless,
 	// an approval not attributable to a human or not submitted against the
 	// observed head, review or comment activity newer than the last head
-	// approval, a review order the forge does not report, or review vocabulary
+	// approval that is not the run's own verified reviewer follow-up notice
+	// (#1206), a review order the forge does not report, or review vocabulary
 	// the classifier does not recognize. It fails closed to an operator park:
 	// uncertainty is never recorded as resolution.
 	PRFeedbackUnknown PRFeedbackVerdict = "unknown"
@@ -79,7 +81,9 @@ type PRFeedbackEvidence struct {
 // the queued review feedback for headSHA. The read is the registry-selected
 // provider's list-reviews capability for the repository hosting the pull
 // request, so an enterprise registration's reads never leave for another
-// destination.
+// destination. notices carries the settlement's trusted publication context
+// for its own status notices (#1206); the reading applies it to the feedback
+// fence and never resolves any of it from the forge itself.
 //
 // An error means the evidence is incomplete and the caller must fail closed
 // rather than infer a verdict: an unsupported
@@ -89,14 +93,14 @@ type PRFeedbackEvidence struct {
 // stale evidence). A verdict of Unknown is a reading, not an error: the state
 // was seen and decides nothing.
 type PRFeedbackResolver interface {
-	PRFeedback(ctx context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error)
+	PRFeedback(ctx context.Context, repo string, number int, headSHA string, notices PRFeedbackNotices) (PRFeedbackEvidence, error)
 }
 
 // PRFeedbackResolverFunc adapts a function to PRFeedbackResolver.
-type PRFeedbackResolverFunc func(context.Context, string, int, string) (PRFeedbackEvidence, error)
+type PRFeedbackResolverFunc func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error)
 
-func (f PRFeedbackResolverFunc) PRFeedback(ctx context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
-	return f(ctx, repo, number, headSHA)
+func (f PRFeedbackResolverFunc) PRFeedback(ctx context.Context, repo string, number int, headSHA string, notices PRFeedbackNotices) (PRFeedbackEvidence, error) {
+	return f(ctx, repo, number, headSHA, notices)
 }
 
 // PRFeedbackTrust carries the opt-in trusted reviewer posture for one
@@ -115,6 +119,43 @@ type PRFeedbackTrust struct {
 	Policy       *TrustedReviewerPolicy
 	Author       string
 	Registration string
+}
+
+// PRFeedbackNotices carries the settlement's trusted publication context for
+// its own status notices (#1206). Every field is evidence the settlement
+// holds about writes it or its configured identity made, and the reading
+// exempts a comment from the newer-feedback fence only when the comment's
+// marker proves every field of this context; an empty or partial context
+// exempts nothing, so every newer comment keeps standing as feedback. The
+// context is never resolved from the forge listing itself — a marker or a bot
+// login read back from the pull request proves nothing on its own.
+type PRFeedbackNotices struct {
+	// Publisher is the forge login the deployment's configured reviewer
+	// follow-up identity posts under (#727/#1118), resolved from the posting
+	// credential's own authenticated publisher — never from the read
+	// credential, which may authenticate as a different account. An empty
+	// value establishes no notice identity, and no comment qualifies.
+	Publisher string
+	// RunID is the CoderRun name whose declared no-change attempt settles. A
+	// notice marker binds its run identity here: a notice belonging to any
+	// other run — an earlier attempt at the same pull request, for instance —
+	// is never the settlement's own write.
+	RunID string
+	// Ref is the pull request number under settlement. A notice marker binds
+	// its target reference here: a notice posted for another issue or pull
+	// request is not the settlement's own write.
+	Ref int
+	// FollowUpAt is the run's recorded reviewer follow-up generation identity
+	// (ReviewerFollowUpRecord.At, rendered RFC3339 UTC), the exact attempt the
+	// settlement's one bounded follow-up notice was produced by. A notice
+	// marker binds its generation here: a notice from another generation is
+	// never this settlement's own.
+	FollowUpAt string
+	// FollowUpHead is the pull request head the recorded follow-up was posted
+	// against (ReviewerFollowUpRecord.HeadSHA). A notice marker binds its head
+	// here: a notice published against another head is never exempted on this
+	// head's settlement.
+	FollowUpHead string
 }
 
 // prFeedbackEvidenceMax bounds one evidence string. The bound is well below
@@ -181,13 +222,28 @@ type reviewerDecision struct {
 // Any review or comment newer than the last head approval — bot-authored or
 // human — is unaddressed feedback that fails closed: an actionable automated
 // review or comment may itself be the trigger for the handed-out item, so
-// authorship never certifies it as addressed. One comment-only state is
-// classified apart (#1118): reviewer questions that the pull request's
-// forge-reported author followed with comments, without a push, are
+// authorship never certifies it as addressed. The one exception is the run's
+// own verified reviewer follow-up notice (#1206), and only that notice: a
+// comment the forge attributes to the deployment's configured follow-up
+// identity, whose first-line status marker binds it to the reviewer-follow-up
+// type and to this settlement's run, repository, pull request, recorded
+// follow-up generation, and head, whose body digests to the digest the marker
+// carries, and that reports a publication time and an update time with no
+// edit after it — is Courier's own write inside the settlement lifecycle, not
+// participant feedback, so it never fences a head approval. Every fact is
+// required: the marker text is forgeable, a marker bound to another run,
+// target, generation, or head belongs to another context, a body that
+// digests differently was edited after publication, and a comment the forge
+// does not fully time has an edit history nothing can verify. A review is
+// never excepted, because a review carries decision semantics, and a
+// needs-decision or external-blocker notice, a coverage comment, or any other
+// write keeps standing as feedback however it is marked. One comment-only
+// state is classified apart (#1118): reviewer questions that the pull
+// request's forge-reported author followed with comments, without a push, are
 // answered-questions, routing the settlement to its bounded reviewer
 // follow-up instead of a direct park. The returned evidence is bounded and
 // rendered only from trusted fields.
-func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string, trust PRFeedbackTrust) (PRFeedbackVerdict, string) {
+func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, reviewComments []forge.Comment, headSHA string, trust PRFeedbackTrust, notices PRFeedbackNotices) (PRFeedbackVerdict, string) {
 	headSHA = strings.TrimSpace(headSHA)
 	total := len(reviews)
 	comments := len(issueComments) + len(reviewComments)
@@ -324,7 +380,7 @@ func ClassifyPRFeedback(repo string, reviews []forge.Review, issueComments, revi
 	// candidate. Any review or comment activity newer than the last such
 	// approval is feedback that approval did not address, so the reading
 	// establishes no accepted resolution of the current head.
-	newer, timeMissing := hasNewerFeedback(reviews, issueComments, reviewComments, latestHeadApproval)
+	newer, timeMissing := hasNewerFeedback(repo, reviews, issueComments, reviewComments, latestHeadApproval, headSHA, notices)
 	switch {
 	case timeMissing:
 		return PRFeedbackUnknown, prFeedbackEvidenceUnknownText(headSHA, total, comments, "feedback time unreported")
@@ -427,8 +483,11 @@ func humanReviewAssociation(association string) bool {
 // feedback signal carried no timestamp the forge could order. Authorship does
 // not gate this fence: a newer automated review or comment may itself be the
 // actionable trigger for the handed-out item, so any newer feedback — bot or
-// human — fails closed rather than being certified as addressed.
-func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []forge.Comment, newestApproval string) (newer, timeMissing bool) {
+// human — fails closed rather than being certified as addressed. The one
+// exception is the run's own verified reviewer follow-up notice (#1206): a
+// comment passing courierStatusNotice is the settlement's own write inside the
+// lifecycle, not participant feedback, and never fences the head approval.
+func hasNewerFeedback(repo string, reviews []forge.Review, issueComments, reviewComments []forge.Comment, newestApproval, headSHA string, notices PRFeedbackNotices) (newer, timeMissing bool) {
 	noted := func(at string) {
 		at = strings.TrimSpace(at)
 		if at == "" {
@@ -449,6 +508,9 @@ func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []fo
 	}
 	for _, set := range [][]forge.Comment{issueComments, reviewComments} {
 		for _, comment := range set {
+			if courierStatusNotice(repo, comment, headSHA, notices) {
+				continue
+			}
 			published := strings.TrimSpace(comment.CreatedAt)
 			if updated := strings.TrimSpace(comment.UpdatedAt); updated > published {
 				published = updated
@@ -457,6 +519,66 @@ func hasNewerFeedback(reviews []forge.Review, issueComments, reviewComments []fo
 		}
 	}
 	return newer, timeMissing
+}
+
+// courierStatusNotice reports whether a comment is this settlement's own
+// verified reviewer follow-up notice (#1206): the forge attributes it to the
+// deployment's configured follow-up identity, its first-line status marker
+// binds it to the reviewer-follow-up type and to every field of the
+// settlement's trusted notice context — run, repository, pull request,
+// recorded follow-up generation, and the head under settlement — its body
+// digests to the digest the marker carries, and the forge reports both a
+// publication time and an update time with no edit after publication. Every
+// fact is required: the marker text is forgeable and proves nothing alone, a
+// marker bound to another run, target, generation, or head belongs to another
+// context, a body that digests differently was edited after publication, a
+// comment the forge does not fully time has an edit history nothing can
+// verify, and a publisher or generation the settlement has not established
+// vouches for nothing. Needs-decision and external-blocker notices, coverage
+// comments, and every other write stay participant feedback; so does an
+// ordinary comment from the publisher's own account, which carries no status
+// marker.
+func courierStatusNotice(repo string, comment forge.Comment, headSHA string, notices PRFeedbackNotices) bool {
+	publisher := strings.TrimSpace(notices.Publisher)
+	if publisher == "" || strings.TrimSpace(notices.RunID) == "" || notices.Ref < 1 ||
+		strings.TrimSpace(notices.FollowUpAt) == "" || strings.TrimSpace(notices.FollowUpHead) == "" {
+		return false
+	}
+	binding, ok := forge.ParseStatusNoticeBinding(comment.Body)
+	if !ok || binding.Type != forge.StatusNoticeTypeReviewerFollowUp {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(comment.Author), publisher) {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(binding.RunID), strings.TrimSpace(notices.RunID)) {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(binding.Repo), strings.TrimSpace(repo)) {
+		return false
+	}
+	if binding.Ref != notices.Ref {
+		return false
+	}
+	head := strings.TrimSpace(headSHA)
+	if head == "" || !strings.EqualFold(strings.TrimSpace(binding.Head), head) ||
+		!strings.EqualFold(strings.TrimSpace(binding.Head), strings.TrimSpace(notices.FollowUpHead)) {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(binding.At), strings.TrimSpace(notices.FollowUpAt)) {
+		return false
+	}
+	if forge.StatusNoticeBodyDigest(comment.Body) != binding.Digest {
+		return false
+	}
+	published := strings.TrimSpace(comment.CreatedAt)
+	updated := strings.TrimSpace(comment.UpdatedAt)
+	if published == "" || updated == "" {
+		// A comment the forge does not fully time has no verifiable edit
+		// history: the unedited rule fails closed rather than proving it.
+		return false
+	}
+	return updated <= published
 }
 
 func prFeedbackEvidenceText(verdict PRFeedbackVerdict, headSHA string, total int, comments int, blocking int, approving int) string {
