@@ -166,6 +166,9 @@ func TestRebaseDiscoveryDeclinesUnnegotiatedRebaseWork(t *testing.T) {
 	if !strings.Contains(fmt.Sprintf("%v", err), "rebase work declined") {
 		t.Fatalf("err = %v, want a rebase decline", err)
 	}
+	if leaked := fmt.Sprintf("%v", err); strings.Contains(leaked, "hand-9") {
+		t.Fatalf("err = %v, want no handout token", err)
+	}
 	if len(marks) != 1 {
 		t.Fatalf("marks = %#v, want exactly one release", marks)
 	}
