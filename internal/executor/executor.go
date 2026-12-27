@@ -831,7 +831,10 @@ func assignmentContextContract(run *courierv1alpha1.CoderRun) string {
 }
 
 // inboundBriefRedactor is the package redaction policy the inbound escalation
-// brief passes before it reaches the coordinator goal (#1169).
+// brief passes before it reaches the coordinator goal (#1169). It registers no
+// literals by design: the authoring side already applied its registered-literal
+// policy before the source delivered the brief, and this layer holds none of
+// the run's credentials — see RedactInboundEscalationBrief.
 var inboundBriefRedactor = courierlog.NewRedactor()
 
 // inboundEscalationContextContract renders the bounded escalation brief a

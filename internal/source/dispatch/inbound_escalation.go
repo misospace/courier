@@ -174,8 +174,12 @@ func inboundOptionalText(entry map[string]json.RawMessage, name string, maxRunes
 // diagnostic consumers log; the digest distinguishes transfer epochs — a
 // re-transfer with a changed brief is a different delivery that must not be
 // absorbed by a run retained for the earlier one — without exposing the text.
-// It is a truncation of the SHA-256 over the brief's canonical JSON, never
-// inverted back to the brief. An absent brief digests to the empty string.
+// An identical-brief re-transfer is wire-identical to a same-delivery reoffer
+// (the transport carries no per-transfer token), so the same identity absorbs
+// it: the runner's retention barrier holds the reoffer until the retained run
+// reaps, after which a fresh offer materializes the run that consumes the
+// hand-off. It is a truncation of the SHA-256 over the brief's canonical JSON,
+// never inverted back to the brief. An absent brief digests to the empty string.
 func inboundBriefDigest(brief *source.InboundEscalationBrief) string {
 	if brief == nil {
 		return ""
