@@ -117,6 +117,7 @@ func processControlPreflight(ctx context.Context, deps controlPreflightDeps) (ex
 		ModelResolver:      deps.resolver(),
 		AssistMaxFileBytes: inv.RebaseAssistMaxFileBytes,
 		AssistMaxDiffBytes: inv.RebaseAssistMaxDiffBytes,
+		RequireCheckTool:   true,
 		Broker:             deps.Broker,
 		Forge:              deps.Forge,
 		WorkspaceDir:       deps.WorkspaceDir,

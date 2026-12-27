@@ -61,10 +61,21 @@ type fakePreflightBroker struct {
 	comments   []string
 	importErr  error
 	publishErr error
+	// lastProposedOID is the proposed OID from the last PublishLease call.
+	lastProposedOID string
+	// reobserveMatches, when true, makes Snapshot return lastProposedOID as
+	// the tip after the first call, simulating a push that landed but whose
+	// post-push observation was transiently unavailable.
+	reobserveMatches bool
 }
 
 func (b *fakePreflightBroker) Snapshot(ctx context.Context) (BrokerSnapshot, error) {
 	b.snapshots++
+	if b.reobserveMatches && b.snapshots > 1 && b.lastProposedOID != "" {
+		snap := b.snapshot
+		snap.Tip = b.lastProposedOID
+		return snap, nil
+	}
 	return b.snapshot, nil
 }
 
@@ -75,6 +86,7 @@ func (b *fakePreflightBroker) ImportLeaseBundle(ctx context.Context, bundle []by
 
 func (b *fakePreflightBroker) PublishLease(ctx context.Context, expectedWorkOID, proposedOID string) (Publication, error) {
 	b.publishes = append(b.publishes, expectedWorkOID+"|"+proposedOID)
+	b.lastProposedOID = proposedOID
 	if b.publishErr != nil {
 		return Publication{}, b.publishErr
 	}
@@ -413,6 +425,68 @@ func TestRebasePreflightLeaseMovedAtPublication(t *testing.T) {
 	}
 	if result.Outcome != PreflightRemoteHeadMoved {
 		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+}
+
+// A retryable refusal after the push may mean the post-push observation was
+// transiently unavailable while the push landed. The pre-flight re-observes
+// the durable remote tip and confirms the proposed OID before settling.
+func TestRebasePreflightRetryablePublishFailureReobservesAndConfirms(t *testing.T) {
+	world := newPreflightWorld(t, mechanicalMainEdits, mechanicalPREdits)
+	broker := &fakePreflightBroker{
+		publishErr:       &BrokerCallError{StatusCode: http.StatusServiceUnavailable, Category: "is temporarily unavailable", Retryable: true},
+		reobserveMatches: true,
+	}
+	reader := &fakeForgeReader{records: []forge.PullRequest{preflightPullRequest(world, true)}}
+	cfg := preflightConfig(t, world, broker, reader)
+	result, err := RunRebasePreflight(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != PreflightPublished {
+		t.Fatalf("outcome = %q (%s), want published", result.Outcome, result.Reason)
+	}
+	if broker.snapshots < 2 {
+		t.Fatalf("snapshots = %d, want at least 2 (initial + re-observation)", broker.snapshots)
+	}
+}
+
+// A retryable refusal whose re-observation shows the old tip means the push
+// did not land: the pre-flight reports the publication failure.
+func TestRebasePreflightRetryablePublishFailureWithoutLandingFails(t *testing.T) {
+	world := newPreflightWorld(t, mechanicalMainEdits, mechanicalPREdits)
+	broker := &fakePreflightBroker{
+		publishErr: &BrokerCallError{StatusCode: http.StatusServiceUnavailable, Category: "is temporarily unavailable", Retryable: true},
+	}
+	reader := &fakeForgeReader{records: []forge.PullRequest{preflightPullRequest(world, true)}}
+	cfg := preflightConfig(t, world, broker, reader)
+	result, err := RunRebasePreflight(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != PreflightFailed {
+		t.Fatalf("outcome = %q (%s), want failed", result.Outcome, result.Reason)
+	}
+}
+
+// A definite (non-retryable) refusal is not re-observed: the broker's denial
+// is authoritative and the run settles as a failure without another read.
+func TestRebasePreflightDefinitePublishRefusalIsNotReobserved(t *testing.T) {
+	world := newPreflightWorld(t, mechanicalMainEdits, mechanicalPREdits)
+	broker := &fakePreflightBroker{
+		publishErr: &BrokerCallError{StatusCode: http.StatusUnprocessableEntity, Category: "denied the operation"},
+	}
+	reader := &fakeForgeReader{records: []forge.PullRequest{preflightPullRequest(world, true)}}
+	cfg := preflightConfig(t, world, broker, reader)
+	result, err := RunRebasePreflight(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != PreflightFailed {
+		t.Fatalf("outcome = %q (%s), want failed", result.Outcome, result.Reason)
+	}
+	if broker.snapshots != 1 {
+		t.Fatalf("snapshots = %d, want 1 (no re-observation for a definite refusal)", broker.snapshots)
 	}
 }
 

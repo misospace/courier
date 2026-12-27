@@ -266,6 +266,15 @@ func RunRebasePreflight(ctx context.Context, cfg RebasePreflightConfig) (RebaseP
 			case errors.Is(err, ErrLeaseNotAuthorized):
 				return rebase.LocalPublishNotAuthorized, "the broker refused the leased publication because the pull request no longer authorizes it: " + err.Error(), nil
 			}
+			// A retryable refusal means the broker's post-push observation was
+			// transiently unavailable: the push may already have landed. Re-observe
+			// the durable remote tip before settling the run — an uncertain outcome
+			// is not a failure when the proposed OID is live.
+			if isBrokerRetryable(err) {
+				if snapshot, snapshotErr := cfg.Broker.Snapshot(ctx); snapshotErr == nil && snapshot.Tip == head {
+					return rebase.LocalPublishPublished, "", nil
+				}
+			}
 			return rebase.LocalPublishFailed, "the broker refused the leased publication: " + brokerReason(err), nil
 		}
 		return rebase.LocalPublishPublished, "", nil
