@@ -153,6 +153,16 @@ The steps below enable a bounded native canary next to a running v1 release.
 Pick one source or lane slice before you start. Do not widen the slice during
 the canary.
 
+A manual canary run proves native publication and operator verification. A
+directly-created run uses the same controller path as queue-backed work, so
+the canary observes admission, broker-confirmed publication, and the
+operator's verification of world state. It does not prove external queue
+claims or settlement. The manual adapter's `Claim`, `Release`, `Transition`,
+and `Resolve` are no-ops, and it issues no claim receipt. Treat
+`internal/source/manual/adapter.go` as the source of truth for the manual
+source lifecycle. Prove queue claims and settlement on a separate Dispatch
+slice.
+
 1. Record the current v1 release version and its `ownership.namespaces`.
    The v1 release must declare its owned namespaces explicitly. A v1 release
    with an empty `ownership.namespaces` claims every namespace and will fight

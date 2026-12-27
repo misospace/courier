@@ -45,13 +45,18 @@ const ToolchainDirEnv = "COURIER_MISE_TOOLCHAIN_DIR"
 // request into a fast, local refusal — a pin the bake cannot satisfy
 // fails in milliseconds with an actionable error instead of stalling
 // into the worker's network-policy black hole and dying as an opaque
-// exit 1. XDG_STATE_HOME redirects mise's state — the trusted-configs
-// registry included — into the same writable root: the image bake runs
-// mise as root with the task user's HOME, and the state tree it leaves
-// behind is root-owned, so a task user's trust write into the default
-// ~/.local/state path is refused with EACCES and the whole bootstrap
-// dies behind an opaque exit 1. The overlay lives on the per-run
-// toolchain-cache volume when one is mounted writable, so the
+// exit 1. The overlay symlinks the baked entries except the ones mise
+// must write at runtime — shims, command-wrappers, downloads: a symlink
+// onto the root-owned bake would redirect those writes into the image
+// layer, where the runtime UID's writes die EACCES (the reshim's shim
+// staging was the observed failure, #1185); left absent, mise recreates
+// them fresh inside the writable overlay. XDG_STATE_HOME redirects mise's
+// state — the trusted-configs registry included — into the same writable
+// root: the image bake runs mise as root with the task user's HOME, and
+// the state tree it leaves behind is root-owned, so a task user's trust
+// write into the default ~/.local/state path is refused with EACCES and
+// the whole bootstrap dies behind an opaque exit 1. The overlay lives on
+// the per-run toolchain-cache volume when one is mounted writable, so the
 // environment capture's MISE_DATA_DIR survives into every later task and
 // mise keeps resolving the baked tools for the model's own commands; a
 // topology without the volume falls back to a temporary dir. When the
@@ -68,7 +73,11 @@ const hermeticWiring = "toolchain=\"${" + ToolchainDirEnv + ":-" + DefaultToolch
 	"    mkdir -p \"$MISE_DATA_DIR\"\n" +
 	"    for entry in \"$toolchain\"/*; do\n" +
 	"      [ -e \"$entry\" ] || continue\n" +
-	"      ln -s \"$entry\" \"$MISE_DATA_DIR/$(basename \"$entry\")\"\n" +
+	"      entry_name=\"$(basename \"$entry\")\"\n" +
+	"      case \"$entry_name\" in\n" +
+	"      shims|command-wrappers|downloads) continue ;;\n" +
+	"      esac\n" +
+	"      ln -s \"$entry\" \"$MISE_DATA_DIR/$entry_name\"\n" +
 	"    done\n" +
 	"  fi\n" +
 	"  export MISE_DATA_DIR\n" +

@@ -17,18 +17,18 @@ groups:
             or
             (
               (increase(courier_source_discovery_failures_total[300s]) > 0)
-              and on(source, lane) (courier_source_discovery_attempts_total offset 300s)
+              and on(source, lane, queue, agent) (courier_source_discovery_attempts_total offset 300s)
             )
-            unless on(source, lane) courier_source_last_success_timestamp_seconds
+            unless on(source, lane, queue, agent) courier_source_last_success_timestamp_seconds
           )
-          and on(source, lane) (max by (source, lane) (courier_source_discovery_paused) == 0)
+          and on(source, lane, queue, agent) (max by (source, lane, queue, agent) (courier_source_discovery_paused) == 0)
           and on(lane) (courier_lane_reservations < courier_lane_concurrency)
           and on(lane) (courier_lane_suspended == 0)
         for: 90s
         labels:
           severity: warning
         annotations:
-          summary: Discovery failing for enabled source {{ $labels.source }} on lane {{ $labels.lane }} with free capacity
+          summary: Discovery failing for enabled source {{ $labels.source }} on lane {{ $labels.lane }} queue {{ $labels.queue }} agent {{ $labels.agent }} with free capacity
           description: >-
             Discovery for source {{ $labels.source }} on lane {{ $labels.lane }} is failing
             with no success in the evidence window while the binding is enabled, not paused,
@@ -48,8 +48,13 @@ groups:
             and keeps an all-failing source alerting instead of staying silent forever. A
             paused binding
             (courier_source_discovery_paused non-zero for any reason), a lane without free
-            capacity, or a suspended lane does not fire. Disabled sources emit no series and
-            thus cannot fire. Recovery: any success inside the window refreshing
+            capacity, or a suspended lane does not fire. Every binding-level join and
+            aggregation matches the full binding identity (source, lane, queue, agent), so
+            sibling bindings — including several workers sharing one queue lane and
+            LaneProfile under distinct agent identities — are evaluated on their own series:
+            one binding's success never suppresses a sibling's never-succeeded branch, and
+            one binding's pause never suppresses a sibling. Disabled sources emit no series
+            and thus cannot fire. Recovery: any success inside the window refreshing
             courier_source_last_success_timestamp_seconds, the binding pausing, or the lane
             losing free capacity.
       - alert: CourierLaneSaturatedQueueWaitRising

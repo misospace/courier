@@ -25,6 +25,11 @@ import (
 
 const defaultBind = ":8084"
 
+// version is the console's build version, shown in the nav after the links.
+// Release builds inject it with -ldflags "-X main.version=<tag>"; "dev" is
+// the local-build default.
+var version = "dev"
+
 func main() {
 	if err := runArgs(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -58,6 +63,7 @@ func runArgs(args []string) error {
 	if err != nil {
 		return err
 	}
+	cfg.Version = version
 	server, err := console.NewServer(cfg)
 	if err != nil {
 		return fmt.Errorf("courier-console: %w", err)

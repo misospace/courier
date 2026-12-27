@@ -57,6 +57,10 @@ const (
 type Config struct {
 	// Mode selects the authentication model. Required.
 	Mode AuthMode
+	// Version is the console's build version, rendered in the nav after the
+	// links. Empty renders no version label. It is a build-time value
+	// injected with -ldflags "-X main.version=...", never a runtime flag.
+	Version string
 	// SessionKey is the HMAC signing key for session cookies and CSRF
 	// tokens. Required in token mode.
 	SessionKey []byte
@@ -179,6 +183,8 @@ type Config struct {
 // Handler.
 type Server struct {
 	auth *Authenticator
+	// version mirrors cfg.Version for the nav's version label.
+	version string
 	// loginTrustedProxies mirrors cfg.TrustedProxies; see loginClientKey.
 	loginTrustedProxies []*net.IPNet
 	backend             Backend
@@ -255,6 +261,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	s := &Server{
 		auth:                auth,
+		version:             cfg.Version,
 		loginTrustedProxies: cfg.TrustedProxies,
 		backend:             NewBackend(cfg.BackendURL, cfg.BackendToken, cfg.BackendTimeout),
 		contribute:          contribute,
@@ -521,6 +528,9 @@ type pageData struct {
 	// Active names the highlighted nav entry: "overview", "runs", or
 	// "contributions".
 	Active string
+	// Version is the build version the nav renders after the links; empty
+	// renders no label.
+	Version string
 	// Authenticated reports whether the request carried a recognized
 	// operator identity; it gates the sign-out form.
 	Authenticated bool
@@ -625,7 +635,7 @@ type pageData struct {
 // pageData builds the view for a page, resolving the authenticated state for
 // the request's mode.
 func (s *Server) pageData(r *http.Request, title, active string) pageData {
-	data := pageData{Title: title, Active: active}
+	data := pageData{Title: title, Active: active, Version: s.version}
 	data.OIDCSignIn = s.auth.mode == AuthModeOIDC
 	if sessionID, ok := s.auth.sessionAndIdentity(r); ok {
 		data.Authenticated = true

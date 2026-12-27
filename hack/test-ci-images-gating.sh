@@ -1316,6 +1316,304 @@ else
   fi
 fi
 
+# Controller-gen pin drift (#1167): the coordinator-go image installs
+# controller-gen twice — the toolchain stage bakes it from the Dockerfile
+# CONTROLLER_TOOLS_VERSION ARG, and the coordinator-go RUN installs a second
+# copy from the Makefile pin. The pins can drift unnoticed, so the Dockerfile
+# RUN compares them before installing the second binary; hack/ is excluded
+# from the build context, so the gate lives inline in the Dockerfile. These
+# checks read the real Dockerfile and Makefile, execute the extracted gate
+# fragment as a fixture, and reject mutations that remove the gate or add a
+# second default or Makefile pin declaration.
+cg_makefile="$script_dir/../Makefile"
+
+# Prints the body of Dockerfile stage $2 (the lines after its FROM up to the
+# next FROM), or nothing when the stage is absent.
+dockerfile_stage() {
+  awk -v stage="$2" '
+    $0 ~ "^FROM .* AS " stage "$" { instage = 1; next }
+    instage && /^FROM / { exit }
+    instage { print }
+  ' "$1"
+}
+
+# Reports why the Dockerfile does not declare exactly one global
+# CONTROLLER_TOOLS_VERSION default before its first FROM, or nothing when it
+# does: a second default declaration would let the stages disagree silently.
+cg_single_default_reason() {
+  local dockerfile="$1" count default_line first_from
+  count="$(grep -cE '^ARG CONTROLLER_TOOLS_VERSION=.+$' "$dockerfile" || true)"
+  if [ "$count" -ne 1 ]; then
+    echo "the Dockerfile declares $count CONTROLLER_TOOLS_VERSION default lines, want exactly one"
+    return 0
+  fi
+  default_line="$(grep -nE '^ARG CONTROLLER_TOOLS_VERSION=.+$' "$dockerfile" | cut -d: -f1 | sed -n '1p')"
+  first_from="$(grep -n '^FROM ' "$dockerfile" | cut -d: -f1 | sed -n '1p' || true)"
+  if [ -z "$first_from" ] || [ "$default_line" -ge "$first_from" ]; then
+    echo "the CONTROLLER_TOOLS_VERSION default (line $default_line) is not before the first FROM (line ${first_from:-none})"
+    return 0
+  fi
+}
+
+# Reports why the toolchain stage does not re-declare the bare
+# CONTROLLER_TOOLS_VERSION ARG and bake controller-gen with it, or nothing
+# when it does.
+cg_toolchain_reason() {
+  local dockerfile="$1" stage bare bake
+  stage="$(dockerfile_stage "$dockerfile" toolchain)"
+  if [ -z "$stage" ]; then
+    echo "the Dockerfile carries no toolchain stage"
+    return 0
+  fi
+  bare="$(printf '%s\n' "$stage" | grep -c '^ARG CONTROLLER_TOOLS_VERSION$' || true)"
+  if [ "$bare" -ne 1 ]; then
+    echo "the toolchain stage declares $bare bare CONTROLLER_TOOLS_VERSION ARG lines, want exactly one"
+    return 0
+  fi
+  bake="$(printf '%s\n' "$stage" | grep -c 'bake_tool controller-gen' || true)"
+  if [ "$bake" -ne 1 ]; then
+    echo "the toolchain stage bakes controller-gen $bake times, want exactly one"
+    return 0
+  fi
+  if ! printf '%s\n' "$stage" | grep 'bake_tool controller-gen' | grep -qF '"${CONTROLLER_TOOLS_VERSION}"'; then
+    echo "the toolchain stage does not bake controller-gen with the CONTROLLER_TOOLS_VERSION ARG"
+    return 0
+  fi
+}
+
+# Reports why the coordinator-go stage does not re-declare the bare
+# CONTROLLER_TOOLS_VERSION ARG, or nothing when it does: without the
+# re-declaration the stage cannot see the global ARG the gate compares.
+cg_coordinator_arg_reason() {
+  local dockerfile="$1" stage bare
+  stage="$(dockerfile_stage "$dockerfile" coordinator-go)"
+  if [ -z "$stage" ]; then
+    echo "the Dockerfile carries no coordinator-go stage"
+    return 0
+  fi
+  bare="$(printf '%s\n' "$stage" | grep -c '^ARG CONTROLLER_TOOLS_VERSION$' || true)"
+  if [ "$bare" -ne 1 ]; then
+    echo "the coordinator-go stage declares $bare bare CONTROLLER_TOOLS_VERSION ARG lines, want exactly one"
+    return 0
+  fi
+}
+
+# Reports why the Makefile pin and the Dockerfile default disagree, or nothing
+# when they agree. The extraction is the same sed the coordinator-go gate uses,
+# so a duplicated pin line — which the build gate would read as one multi-line
+# value and reject — is reported here too instead of passing on the first line.
+cg_makefile_reason() {
+  local dockerfile="$1" makefile="$2" docker_default make_pins make_pin_count make_pin
+  docker_default="$(sed -n 's/^ARG CONTROLLER_TOOLS_VERSION=//p' "$dockerfile" 2>/dev/null | sed -n '1p')" || docker_default=
+  make_pins="$(sed -n 's/^CONTROLLER_TOOLS_VERSION ?= //p' "$makefile" 2>/dev/null)" || make_pins=
+  make_pin_count="$(printf '%s\n' "$make_pins" | grep -c . || true)"
+  if [ -z "$docker_default" ]; then
+    echo "the Dockerfile declares no CONTROLLER_TOOLS_VERSION default"
+    return 0
+  fi
+  if [ "$make_pin_count" -eq 0 ]; then
+    echo "the Makefile carries no CONTROLLER_TOOLS_VERSION pin"
+    return 0
+  fi
+  if [ "$make_pin_count" -ne 1 ]; then
+    echo "the Makefile declares $make_pin_count CONTROLLER_TOOLS_VERSION pin lines, want exactly one"
+    return 0
+  fi
+  make_pin="$(printf '%s\n' "$make_pins" | sed -n '1p')"
+  if [ "$make_pin" != "$docker_default" ]; then
+    echo "the Makefile pins [$make_pin] but the Dockerfile default is [$docker_default]"
+    return 0
+  fi
+}
+
+# Prints the coordinator-go gate fragment of $1: the RUN lines from the cg_pin
+# read through the line before the se_pin read.
+cg_gate_lines() {
+  awk '
+    /^[[:space:]]*cg_pin=/ { ingate = 1 }
+    ingate && /^[[:space:]]*se_pin=/ { exit }
+    ingate { print }
+  ' "$1"
+}
+
+# Rebuilds the gate fragment into one shell line: backslash continuations
+# stripped, trailing && dropped.
+cg_gate_line() {
+  cg_gate_lines "$1" | sed 's/[[:space:]]*\\$//' | paste -sd' ' - | sed 's/[[:space:]]*&&[[:space:]]*$//'
+}
+
+# Reports why the coordinator-go RUN does not gate the controller-gen pins
+# before the second go install, or nothing when the gate is present, complete,
+# and positioned before the install.
+cg_gate_reason() {
+  local dockerfile="$1" lines empty_cg empty_docker mismatch cg_start install_line
+  lines="$(cg_gate_lines "$dockerfile")"
+  if [ -z "$lines" ]; then
+    echo "the coordinator-go RUN reads no cg_pin before se_pin"
+    return 0
+  fi
+  empty_cg="$(printf '%s\n' "$lines" | grep -cF '[ -z "$cg_pin" ]' || true)"
+  if [ "$empty_cg" -ne 1 ]; then
+    echo "the gate carries $empty_cg empty-cg_pin checks, want one"
+    return 0
+  fi
+  empty_docker="$(printf '%s\n' "$lines" | grep -cF '[ -z "${CONTROLLER_TOOLS_VERSION:-}" ]' || true)"
+  if [ "$empty_docker" -ne 1 ]; then
+    echo "the gate carries $empty_docker empty-Dockerfile-pin checks, want one"
+    return 0
+  fi
+  mismatch="$(printf '%s\n' "$lines" | grep -cF '[ "$cg_pin" != "${CONTROLLER_TOOLS_VERSION}" ]' || true)"
+  if [ "$mismatch" -ne 1 ]; then
+    echo "the gate carries $mismatch pin-comparison checks, want one"
+    return 0
+  fi
+  cg_start="$(grep -n '^[[:space:]]*cg_pin=' "$dockerfile" | cut -d: -f1 | sed -n '1p' || true)"
+  install_line="$(grep -nF 'controller-gen@${cg_pin}' "$dockerfile" | cut -d: -f1 | sed -n '1p' || true)"
+  if [ -z "$install_line" ]; then
+    echo "the Dockerfile carries no second controller-gen go install to position the gate before"
+    return 0
+  fi
+  if [ -z "$cg_start" ] || [ "$cg_start" -ge "$install_line" ]; then
+    echo "the controller-gen gate is not positioned before the second controller-gen go install"
+    return 0
+  fi
+}
+
+# Runs the extracted gate fragment with sh in a fixture directory carrying the
+# given Makefile content, with CONTROLLER_TOOLS_VERSION set in the environment
+# to simulate the Docker ARG. Every remaining argument is a fixed-string
+# stderr pattern that must appear in the run's stderr.
+cg_gate_case() {
+  local desc="$1" expected_rc="$2" makefile_content="$3" docker_arg="$4"
+  shift 4
+  local stderr_patterns=("$@")
+  case_n=$((case_n + 1))
+  if [ -z "$(tr -d '[:space:]' < "$work/cg-gate-line.txt" 2>/dev/null)" ]; then
+    report FAIL "controller-gen gate: $desc" "the gate fragment could not be extracted from the Dockerfile"
+    return
+  fi
+  local fixture="$work/cg-gate-$case_n" rc pattern
+  mkdir -p "$fixture"
+  printf '%s\n' "$makefile_content" > "$fixture/Makefile"
+  rc=0
+  ( cd "$fixture" && CONTROLLER_TOOLS_VERSION="$docker_arg" sh -c "$(cat "$work/cg-gate-line.txt")" ) \
+    >"$work/cg-gate-stdout-$case_n.log" 2>"$work/cg-gate-stderr-$case_n.log" || rc=$?
+  if [ "$rc" -ne "$expected_rc" ]; then
+    report FAIL "controller-gen gate: $desc" "rc=$rc want=$expected_rc"
+    return
+  fi
+  for pattern in "${stderr_patterns[@]}"; do
+    if ! grep -qF "$pattern" "$work/cg-gate-stderr-$case_n.log"; then
+      report FAIL "controller-gen gate: $desc" "stderr does not name [$pattern]"
+      return
+    fi
+  done
+  report PASS "controller-gen gate: $desc"
+}
+
+case_n=$((case_n + 1))
+cg_single_reason="$(cg_single_default_reason "$dockerfile")" || true
+if [ -z "$cg_single_reason" ]; then
+  report PASS "controller-gen pin: the Dockerfile declares exactly one global CONTROLLER_TOOLS_VERSION default"
+else
+  report FAIL "controller-gen pin: the Dockerfile declares exactly one global CONTROLLER_TOOLS_VERSION default" "$cg_single_reason"
+fi
+
+case_n=$((case_n + 1))
+cg_toolchain_reason_out="$(cg_toolchain_reason "$dockerfile")" || true
+if [ -z "$cg_toolchain_reason_out" ]; then
+  report PASS "controller-gen pin: the toolchain stage re-declares the bare ARG and bakes controller-gen with it"
+else
+  report FAIL "controller-gen pin: the toolchain stage re-declares the bare ARG and bakes controller-gen with it" "$cg_toolchain_reason_out"
+fi
+
+case_n=$((case_n + 1))
+cg_coordinator_arg_out="$(cg_coordinator_arg_reason "$dockerfile")" || true
+if [ -z "$cg_coordinator_arg_out" ]; then
+  report PASS "controller-gen pin: the coordinator-go stage re-declares the bare ARG"
+else
+  report FAIL "controller-gen pin: the coordinator-go stage re-declares the bare ARG" "$cg_coordinator_arg_out"
+fi
+
+case_n=$((case_n + 1))
+cg_makefile_out="$(cg_makefile_reason "$dockerfile" "$cg_makefile")" || true
+if [ -z "$cg_makefile_out" ]; then
+  report PASS "controller-gen pin: the Makefile pin equals the Dockerfile default"
+else
+  report FAIL "controller-gen pin: the Makefile pin equals the Dockerfile default" "$cg_makefile_out"
+fi
+
+case_n=$((case_n + 1))
+cg_gate_out="$(cg_gate_reason "$dockerfile")" || true
+if [ -z "$cg_gate_out" ]; then
+  report PASS "controller-gen pin: the coordinator-go RUN gates both pins before the second controller-gen install"
+else
+  report FAIL "controller-gen pin: the coordinator-go RUN gates both pins before the second controller-gen install" "$cg_gate_out"
+fi
+
+cg_gate_line "$dockerfile" > "$work/cg-gate-line.txt"
+cg_gate_case "matching pins pass" 0 \
+  'CONTROLLER_TOOLS_VERSION ?= v0.16.5' 'v0.16.5'
+cg_gate_case "mismatched pins fail and name both versions" 1 \
+  'CONTROLLER_TOOLS_VERSION ?= v0.16.5' 'v0.9.9' 'v0.16.5' 'v0.9.9'
+cg_gate_case "a Makefile without the pin fails" 1 \
+  'ENVTEST_VERSION ?= release-0.25' 'v0.16.5' 'could not read CONTROLLER_TOOLS_VERSION from the Makefile'
+cg_gate_case "an empty CONTROLLER_TOOLS_VERSION fails" 1 \
+  'CONTROLLER_TOOLS_VERSION ?= v0.16.5' '' 'Dockerfile CONTROLLER_TOOLS_VERSION pin is empty'
+cg_docker_default="$(sed -n 's/^ARG CONTROLLER_TOOLS_VERSION=//p' "$dockerfile" | sed -n '1p')" || cg_docker_default=
+cg_gate_case "the real Makefile with the Dockerfile default passes" 0 \
+  "$(cat "$cg_makefile")" "$cg_docker_default"
+
+case_n=$((case_n + 1))
+awk '
+  /^[[:space:]]*cg_pin=/ { ingate = 1; print; next }
+  /^[[:space:]]*se_pin=/ { ingate = 0 }
+  ingate && /^[[:space:]]*if \[/ { next }
+  { print }
+' "$dockerfile" > "$work/dockerfile-cg-no-gate"
+if cmp -s "$dockerfile" "$work/dockerfile-cg-no-gate"; then
+  report FAIL "controller-gen pin fail-closed: the gate block removed" "the mutation did not remove the gate block"
+else
+  cg_reject_reason="$(cg_gate_reason "$work/dockerfile-cg-no-gate")" || true
+  if [ -n "$cg_reject_reason" ]; then
+    report PASS "controller-gen pin fail-closed: the gate block removed" "$cg_reject_reason"
+  else
+    report FAIL "controller-gen pin fail-closed: the gate block removed" "the mutated Dockerfile passed the gate check"
+  fi
+fi
+
+case_n=$((case_n + 1))
+awk '
+  { print }
+  /^ARG CONTROLLER_TOOLS_VERSION=.+$/ { print "ARG CONTROLLER_TOOLS_VERSION=v0.9.9" }
+' "$dockerfile" > "$work/dockerfile-cg-second-default"
+if cmp -s "$dockerfile" "$work/dockerfile-cg-second-default"; then
+  report FAIL "controller-gen pin fail-closed: a second default line" "the mutation did not add a second default line"
+else
+  cg_reject_reason="$(cg_single_default_reason "$work/dockerfile-cg-second-default")" || true
+  if [ -n "$cg_reject_reason" ]; then
+    report PASS "controller-gen pin fail-closed: a second default line" "$cg_reject_reason"
+  else
+    report FAIL "controller-gen pin fail-closed: a second default line" "the mutated Dockerfile passed the single-declaration check"
+  fi
+fi
+
+case_n=$((case_n + 1))
+awk '
+  { print }
+  index($0, "CONTROLLER_TOOLS_VERSION ?= ") == 1 { print "CONTROLLER_TOOLS_VERSION ?= v0.9.9" }
+' "$cg_makefile" > "$work/makefile-cg-second-pin"
+if cmp -s "$cg_makefile" "$work/makefile-cg-second-pin"; then
+  report FAIL "controller-gen pin fail-closed: a second Makefile pin line" "the mutation did not add a second pin line"
+else
+  cg_reject_reason="$(cg_makefile_reason "$dockerfile" "$work/makefile-cg-second-pin")" || true
+  if [ -n "$cg_reject_reason" ]; then
+    report PASS "controller-gen pin fail-closed: a second Makefile pin line" "$cg_reject_reason"
+  else
+    report FAIL "controller-gen pin fail-closed: a second Makefile pin line" "the mutated Makefile passed the pin check"
+  fi
+fi
+
 echo
 echo "total: $((pass + fail)) passed: $pass failed: $fail"
 if [ "$fail" -gt 0 ]; then

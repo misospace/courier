@@ -55,7 +55,7 @@ func TestContributePageAndSubmit(t *testing.T) {
 	if strings.Contains(page, "admission-secret") || strings.Contains(page, admission.URL) {
 		t.Fatal("configured contribution URL or bearer token appeared in the page")
 	}
-	if resp.StatusCode != http.StatusOK || !strings.Contains(page, `name="csrf"`) || !strings.Contains(page, `href="/contribute" class="active"`) {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(page, `name="csrf"`) || !strings.Contains(page, `href="/contribute" aria-current="page"`) {
 		t.Fatalf("configured page missing form/nav/CSRF: %s", page)
 	}
 	csrf := findCSRFToken(t, page)

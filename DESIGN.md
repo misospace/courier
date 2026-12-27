@@ -523,7 +523,13 @@ on the run branch; the declaration never substitutes for that check (#169):
      reading — a review approval the forge attributes to a repository relationship (a non-bot
      account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER
      association), or an approval from a reviewer the deployment's opt-in trusted reviewer policy
-     (`--trusted-reviewer`, repeatable `owner/repo=login`) lists for exactly that repository (#1117) —
+     (`--trusted-reviewer`, repeatable `owner/repo=login`) lists for exactly that repository (#1117), or
+     the deployment's configured `--pr-reviewer-identity` trusted across every repository the
+     `--trust-pr-reviewer-owner` exact owner scope names under `--trust-pr-reviewer-approvals=true`,
+     reached only through the `--trust-pr-reviewer-registration` forge registration the posture is
+     bound to (#1180; a deployment that loaded no provider registry binds to the `legacy`
+     registration naming its own single forge endpoint, so the opt-in reaches the legacy topology
+     too) —
      submitted against the observed head, no reviewer
      holding a changes-requested decision, and no review or comment more recent than that
      approval — settles **AwaitingReview** and publishes the source-neutral `already-addressed`
@@ -1053,6 +1059,15 @@ Secrets. Metrics (`courier_external_capacity_*`) and the read API's
 `LaneHealth.externalCapacity` carry only the closed-vocabulary state, reason,
 age, and block duration; fetch failures log only the identity and closed reason.
 
+The provider contract carries the reset semantics of the limit that bound the
+reading, not only its remaining percent. An observation states the reset
+instant (`ResetAt`) and the reset cycle (`ResetCycle`), whose vocabulary is
+closed to `daily`, `weekly`, and `monthly`. An adapter whose provider states
+no reset reports none, and the other builtin adapters report none today. The
+registry stores the reset semantics of the latest successful observation, and
+the posture carries them (`Posture.ResetAt`, `Posture.ResetCycle`). No surface
+renders them yet.
+
 A second builtin provider, `prometheus`, observes a serving pool that other
 clients also draw from (#982). It keeps the #981 identity and fold: the check
 is still pinned to a durable capacity identity — the lane's `capacityGroup`
@@ -1205,6 +1220,101 @@ and the weekly credits reset every 7 days from the order. The adapter reads
 the window that the endpoint reports and never computes a reset boundary
 itself. The global origin is `https://api.z.ai`, and a China-region account
 reaches its own host through the `baseURL` override.
+
+A fifth builtin provider, `neuralwatt`, gates a capacity identity on the
+remaining included energy of a Neuralwatt Cloud subscription (#984). The
+check names a capacity identity and a Secret key that holds the account's API
+key, sent as `Authorization: Bearer`, and the adapter reads the documented
+quota endpoint at `/v1/quota`; the default origin is `https://api.neuralwatt.com`.
+The reading is the remaining percent of the subscription's included energy,
+`kwh_remaining / kwh_included * 100`, lowered by the per-key spending
+allowance when the document states one, so the binding constraint wins as it
+does for the codex spend cap. An `in_overage` subscription or a blocked key
+reports no remaining allowance. A subscription that states no `in_overage`, a
+document that omits the key section or its allowance, or an allowance that
+states no `blocked`, also fails closed as an invalid observation: an unstated
+gate never reads as open. Only an explicit null key section or allowance
+states that no spending limit is configured. The credit balance is paid
+overage and the daily free energy is a model-specific bonus; neither is ever
+read, so paid credits never gate as spare capacity, and an account with no
+subscription fails closed as an invalid observation. The check has no model
+dimension, no query, no backend sample bound, and no account pin: the
+document names no account.
+
+Neuralwatt documents four plans, Basic, Standard, Pro, and Max, each sold
+monthly or annually. Every plan carries the same allowance shape, so the
+adapter does not gate on the plan name, and it does not read the subscription
+status either. The two limits carry different units: the subscription's
+included energy in kWh (kilowatt-hours), and the per-key spending allowance in
+USD.
+
+The included energy is a monthly allowance on every plan. On a monthly plan it
+refreshes at the renewal, and the quota document reports that renewal as the
+billing period end (`current_period_end`) with the billing interval
+(`billing_interval`) set to `month`, so the adapter reports the monthly cycle
+and that instant. On an annual plan the allowance still refreshes monthly,
+every 30 days from the billing start date, and the document states only the
+annual period end, so the adapter reports the monthly cycle and no instant. The
+adapter never derives a reset boundary itself, and unused energy does not roll
+over into the next cycle. The per-key allowance states the period it refreshes
+on (`daily`, `weekly`, or `monthly`). The adapter reports that cycle only: it
+reads no reset instant for the allowance, and Courier never derives one. A
+missing or unknown period fails the observation closed as invalid. The
+reported reset semantics belong to the binding limit itself.
+
+The quota document contract comes from the Neuralwatt quota endpoint page
+(`https://docs.neuralwatt.com/api/quota.md`), the allowance refresh rules from
+the billing FAQ (`https://docs.neuralwatt.com/billing/faq.md`), and the
+per-key allowance rules from the allowances guide
+(`https://docs.neuralwatt.com/guides/allowances.md`).
+
+The quota document carries a top-level `snapshot_at`, the ISO 8601 UTC instant
+at which Neuralwatt generated the snapshot. The adapter decodes that field and
+validates it against Courier's clock before it returns any capacity.
+
+A snapshot older than one minute fails the reading closed as a stale
+observation. That one-minute bound is Courier's own policy, not a vendor
+guarantee. It covers the lag Neuralwatt documents, where the response can be
+up to 30 seconds old, plus transport and clock slack.
+
+A document that states no snapshot time, or a snapshot time that is not an
+RFC 3339 timestamp, is an invalid observation and fails closed. A snapshot
+stamped more than one minute ahead of Courier's clock is an invalid
+observation and fails closed. A snapshot up to one minute ahead is tolerated
+as clock skew.
+
+When the check sets `maxAgeSeconds` to a value stricter than one minute, that
+stricter bound applies to the document's age. The snapshot-age check is
+independent of the billing-period check and of `maxAgeSeconds`, which bounds
+Courier's own time since the last successful fetch. Each of them can fail the
+reading on its own.
+
+The registry also carries the reading's effective expiry into the posture:
+the earlier of the snapshot instant plus the age bound and — when the
+subscription states a period end — the billing period end plus its tolerance.
+A reading fails closed as stale at the earlier of that expiry and the check's
+staleness TTL, so a document accepted near the bound never authorizes work
+after its data has aged past it, even before the next fetch. Because a poll
+can land after an accepted document's remaining freshness is spent, the
+identity can hold stale between fetches until the next one refreshes it. That
+expiry breaks the decision fold's continuity: an in-band reading after an
+expiry gap fails closed instead of retaining the stale available decision,
+and releasing the identity requires a reading at or above `resumeAtPercent`.
+The break is per-observation: the band still retains a decision while the
+previous reading is fresh, so retaining across polls requires polling faster
+than the freshness bound.
+
+A document whose billing period already closed more than a minute ago fails
+closed as a stale observation, because it carries no current allowance. The
+one-minute tolerance on that check is unchanged, so a document whose billing
+period closed less than a minute before the fetch is still a current reading.
+The tolerance forgives a period that closed just before the document was
+fetched, because the upstream lag is measured directly by `snapshot_at`.
+
+Because the document is at most one minute old and a closed period is
+tolerated for at most one minute, the two tolerances compose into a bounded
+exposure of about one minute. The document never carries an allowance of
+unbounded age.
 
 Before settlement, the controller reads run pods through the uncached API
 reader and fails closed if any topology writer is running, pending, unknown, or
@@ -2575,13 +2685,16 @@ and the legacy executor's classification through `internal/devenv`:
   `/usr/local/share/courier/tools` so `hack/tools.sh` copies them instead of
   running a network-bound `go install` — and a pre-materialized envtest
   asset store), the wiring pins mise to a per-run
-  writable overlay that symlinks the baked data dir — on the per-run
+  writable overlay that symlinks the baked data dir's read-only entries;
+  the entries mise writes at runtime (the shims farm included) stay
+  absent, so mise recreates them writable instead of writing the
+  root-owned image layer. The overlay sits on the per-run
   `toolchain-cache` volume when one is writable, so the environment
-  capture's `MISE_DATA_DIR` survives into every later task — and sets
-  `MISE_OFFLINE=true`: mise never issues an HTTP request, a pin the bake
-  cannot satisfy fails fast and locally with an actionable error instead of
-  stalling into the worker's network-policy black hole and dying as an
-  opaque exit 1, and the image layer is never written. When the image
+  capture's `MISE_DATA_DIR` survives into every later task, and the
+  wiring sets `MISE_OFFLINE=true`: mise never issues an HTTP request, a
+  pin the bake cannot satisfy fails fast and locally with an actionable
+  error instead of stalling into the worker's network-policy black hole
+  and dying as an opaque exit 1, and the image layer is never written. When the image
   carries no bake the wiring exports nothing and mise behaves networked,
   as before #797. The worker environment carries
   `COURIER_ENVTEST_STORE` naming the baked envtest store so a contract's
@@ -3908,7 +4021,11 @@ and the callback URL must use https — the one exception is loopback, whose
 traffic never traverses a network — because the client secret travels to
 the token endpoint, the signing keys come from the key endpoint, and the
 authorization code rides the callback; the chart refuses a plaintext issuer
-or callback at render time. A discovered endpoint that carries a URL fragment
+or callback at render time. A discovered endpoint must carry an explicit http
+or https scheme: a schemeless value like `//127.0.0.1:8443/token` parses with
+a loopback host, so the loopback transport exception would accept it, yet every
+fetch of it fails and sign-in would break only at the first attempt. A
+discovered endpoint that carries a URL fragment
 is refused at construction: oauth2 appends the authorization parameters to the
 raw endpoint string, so the fragment would swallow them and no sign-in could
 complete. Provider HTTP traffic runs under one
@@ -4205,7 +4322,13 @@ legitimate cluster-wide Node List per launch pass.
     repository relationship (a non-bot account with OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR,
     FIRST_TIME_CONTRIBUTOR, or FIRST_TIMER association), or an approval from a reviewer the
     deployment's opt-in trusted reviewer policy (`--trusted-reviewer`, repository-scoped
-    `owner/repo=login` identities) lists for exactly that repository (#1117) —
+    `owner/repo=login` identities) lists for exactly that repository (#1117), or the deployment's
+    configured `--pr-reviewer-identity` trusted across every repository the `--trust-pr-reviewer-owner`
+    exact owner scope names under `--trust-pr-reviewer-approvals=true`, reached only through the
+    `--trust-pr-reviewer-registration` forge registration the posture is bound to — a forge login
+    names one account per endpoint, so a same-login account on another endpoint never settles
+    (#1180; a deployment that loaded no provider registry binds to the `legacy` registration
+    naming its own single forge endpoint, so the opt-in reaches the legacy topology too) —
     submitted against the observed head, no reviewer holding a changes-requested decision,
     no review or comment newer than that approval, and a head still current at
     decision time — settles **AwaitingReview** with the source's already-addressed result
@@ -4540,7 +4663,11 @@ run's own phase and heartbeat — the run list reads no pods — so it states on
 what this object proves, and a non-terminal run with no heartbeat is `Unknown`
 rather than absent. Row and detail cannot state two values for shared state: the
 detail embeds the row, and both read one heartbeat, publication, and
-retention-expiry computation.
+retention-expiry computation. Detail also carries an object-only coordinator-
+incarnation block: `historical` when a heartbeat is recorded and `unknown` when
+the object names no incarnation — a retained heartbeat proves the last-heartbeat
+incarnation only, never a current pod — plus started, restart count, no restart
+history, and no pod UIDs.
 
 ### Semantic operator actions API
 
