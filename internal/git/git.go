@@ -63,6 +63,12 @@ type Workspace struct {
 	// never set it, and a coordinator that finds it set must not assume the
 	// branch is synchronized with Base.
 	SkipBaseSync bool
+	// BaseRevision overrides the revision the base branch is anchored to.
+	// It is empty for an ordinary workspace, where the base remote's own ref
+	// is the anchor; a rebase run sets it to the exact base revision the
+	// operator approved, so the run's base content is read from that
+	// revision rather than from wherever the base branch has moved to.
+	BaseRevision string
 }
 
 // MergeConflictError reports a base sync that stopped on conflicting paths.
@@ -106,7 +112,15 @@ func (w *Workspace) baseRemoteRef(ref string) string {
 // bootstrap contract's approval check (#414) — resolve through this ref,
 // never through the bare branch name, which on a fork workspace resolves to
 // the fork's own branch rather than the operator-approved base.
+//
+// A workspace that carries an explicit BaseRevision resolves through it
+// instead: a rebase run pins the base to one approved revision, and reading
+// the base branch's current tip would read content the operator never
+// approved.
 func (w *Workspace) BaseRevisionRef() string {
+	if w.BaseRevision != "" {
+		return w.BaseRevision
+	}
 	return w.baseRemoteRef(w.Base)
 }
 

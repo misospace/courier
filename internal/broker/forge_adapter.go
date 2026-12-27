@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/misospace/courier/internal/forge"
@@ -187,7 +188,8 @@ func (a *ForgeAdapter) PullRequest(ctx context.Context, number int) (PullRequest
 	a.mu.Lock()
 	_, createdByAdapter := a.created[number]
 	a.mu.Unlock()
-	if number <= 0 || (a.p.Mode == ModeFixPR && number != a.p.PRNumber) || (a.p.Mode != ModeFixPR && !createdByAdapter) {
+	pinned := a.p.Mode == ModeFixPR || a.p.Mode == ModeRebase
+	if number <= 0 || (pinned && number != a.p.PRNumber) || (!pinned && !createdByAdapter) {
 		return PullRequestState{}, errors.New("forge adapter: pull request is outside pinned policy")
 	}
 	return a.readPullRequest(ctx, number)
@@ -355,6 +357,32 @@ func (a *ForgeAdapter) UpdatePullRequest(ctx context.Context, number int, in Upd
 		return errors.New("forge adapter: pull request identity changed during metadata update")
 	}
 	return nil
+}
+
+// CommentPullRequest writes one comment on the pinned pull request.
+//
+// The comment capability is checked at call time, not at construction: a
+// provider that cannot comment must not change what any other mode's startup
+// requires, and the refusal still fails closed.
+func (a *ForgeAdapter) CommentPullRequest(ctx context.Context, body string) (forge.Comment, error) {
+	if a.p.Mode != ModeFixPR && a.p.Mode != ModeRebase {
+		return forge.Comment{}, errors.New("forge adapter: pull request comment is outside pinned policy")
+	}
+	if strings.TrimSpace(body) == "" {
+		return forge.Comment{}, errors.New("forge adapter: pull request comment body is required")
+	}
+	if !a.provider.Capabilities().Available(forge.CapabilityComment).Available {
+		return forge.Comment{}, &providerFailure{message: "forge adapter: pull request comment capability is unavailable", cause: forge.ErrUnsupported}
+	}
+	base, err := a.checkedRepository(ctx, a.base)
+	if err != nil {
+		return forge.Comment{}, err
+	}
+	comment, err := a.provider.CommentPullRequest(ctx, forge.PullRequestRef{Repo: base.Canonical, Number: a.p.PRNumber}, body)
+	if err != nil {
+		return forge.Comment{}, &providerFailure{message: "forge adapter: pull request comment failed", cause: err}
+	}
+	return comment, nil
 }
 
 func (a *ForgeAdapter) repository(name string) (forge.Repository, bool) {

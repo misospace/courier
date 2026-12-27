@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -24,8 +25,11 @@ import (
 const (
 	brokerPathSnapshot       = "/v1/git/snapshot"
 	brokerPathImport         = "/v1/bundles/import"
+	brokerPathImportLease    = "/v1/bundles/lease-import"
 	brokerPathPublish        = "/v1/publication"
+	brokerPathPublishLease   = "/v1/publication/lease"
 	brokerPathPullRequest    = "/v1/pull-requests"
+	brokerPathCommentPR      = "/v1/pull-requests/comment"
 	brokerPathStatus         = "/trusted/v1/status"
 	brokerPathControlRequest = "/trusted/v1/control-request"
 )
@@ -85,6 +89,17 @@ func isBrokerRetryable(err error) bool {
 	var callErr *BrokerCallError
 	return errors.As(err, &callErr) && callErr.Retryable
 }
+
+// ErrLeaseMoved reports that the broker refused a leased publication because
+// the head it was leased to no longer sits where the caller read it. It is
+// writer contention, not an infrastructure fault, and it is never retryable on
+// the same request.
+var ErrLeaseMoved = errors.New("harness: broker reports the leased head moved")
+
+// ErrLeaseNotAuthorized reports that the broker refused a leased publication
+// because the live pull request the rewrite rides no longer authorizes it. It
+// is a NeedsHuman classification, not an infrastructure fault.
+var ErrLeaseNotAuthorized = errors.New("harness: broker reports the lease is not authorized")
 
 // BrokerSnapshot is one live world observation plus the bundle that seeds a
 // fresh integration tree from it.
@@ -271,6 +286,24 @@ func (b *BrokerClient) ImportBundle(ctx context.Context, bundle []byte, proposed
 	return nil
 }
 
+// ImportLeaseBundle imports a proposed publication that rewrites history. It
+// is the leased import route: the bundle may carry no fast-forward from the
+// leased tip, because a rebase replays the branch onto its live base. The
+// expected tip is the lease the publication will be made under, and the broker
+// re-observes the world and checks it against its policy anchors before
+// importing.
+func (b *BrokerClient) ImportLeaseBundle(ctx context.Context, bundle []byte, proposedOID, expectedTip string) error {
+	resp, err := b.do(ctx, http.MethodPost, brokerPathImportLease, map[string]string{
+		headerProposedOID: proposedOID,
+		headerExpectedTip: expectedTip,
+	}, bundle)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
 // PostStatus sends one trusted status patch to the broker's separate status
 // listener. The broker validates the patch against the authenticated control
 // incarnation and applies it under resourceVersion CAS; its response, never
@@ -342,6 +375,73 @@ func (b *BrokerClient) Publish(ctx context.Context, expectedWorkOID, proposedOID
 		return Publication{}, &BrokerCallError{Category: "publication response does not match the proposal"}
 	}
 	return result, nil
+}
+
+// PublishLease asks the broker to publish one rewritten commit to the pinned
+// work ref under an explicit lease. The broker preflights, pushes with the
+// lease, and confirms by post-push observation; its response, never the
+// transport outcome, decides.
+//
+// Two refusals carry their own verdict instead of a bare denial: a lease that
+// no longer holds answers ErrLeaseMoved, and a pull request that no longer
+// authorizes the rewrite answers ErrLeaseNotAuthorized. Neither is retryable
+// on the same request, and every other refusal stays a definite denial.
+func (b *BrokerClient) PublishLease(ctx context.Context, expectedWorkOID, proposedOID string) (Publication, error) {
+	body, err := json.Marshal(struct {
+		ExpectedWorkOID string `json:"expectedWorkOID"`
+		ProposedOID     string `json:"proposedOID"`
+	}{ExpectedWorkOID: expectedWorkOID, ProposedOID: proposedOID})
+	if err != nil {
+		return Publication{}, &BrokerCallError{Category: "request is malformed"}
+	}
+	resp, err := b.do(ctx, http.MethodPost, brokerPathPublishLease, map[string]string{"Content-Type": "application/json"}, body)
+	if err != nil {
+		return Publication{}, classifyLeaseRefusal(err)
+	}
+	defer resp.Body.Close()
+	var result Publication
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
+		return Publication{}, &BrokerCallError{Category: "publication response is malformed", Retryable: true}
+	}
+	if result.OID != proposedOID {
+		return Publication{}, &BrokerCallError{Category: "publication response does not match the proposal"}
+	}
+	return result, nil
+}
+
+// classifyLeaseRefusal maps the broker's two lease-specific refusals onto the
+// harness's sentinels. Every other failure passes through unchanged, so the
+// ordinary denial and retryability classification is untouched.
+func classifyLeaseRefusal(err error) error {
+	var callErr *BrokerCallError
+	if !errors.As(err, &callErr) {
+		return err
+	}
+	switch callErr.StatusCode {
+	case http.StatusConflict:
+		return fmt.Errorf("%w: %w", ErrLeaseMoved, err)
+	case http.StatusPreconditionFailed:
+		return fmt.Errorf("%w: %w", ErrLeaseNotAuthorized, err)
+	}
+	return err
+}
+
+// CommentPullRequest asks the broker to write one comment on the pinned pull
+// request. The broker owns the comment policy and the pull request identity;
+// the caller supplies only the body.
+func (b *BrokerClient) CommentPullRequest(ctx context.Context, body string) error {
+	payload, err := json.Marshal(struct {
+		Body string `json:"body"`
+	}{Body: body})
+	if err != nil {
+		return &BrokerCallError{Category: "request is malformed"}
+	}
+	resp, err := b.do(ctx, http.MethodPost, brokerPathCommentPR, map[string]string{"Content-Type": "application/json"}, payload)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // PullRequest is the broker's confirmed pull-request record. The create

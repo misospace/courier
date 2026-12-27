@@ -3010,3 +3010,21 @@ func TestRunSmallOutputReturnedIntact(t *testing.T) {
 		t.Fatalf("run output = %q, want the small output intact", out)
 	}
 }
+
+// TestBaseRevisionRefUsesThePinnedRevision pins the base anchor: a workspace
+// without a pinned revision resolves through the base remote's ref, and one
+// with a pinned revision resolves through that revision verbatim.
+func TestBaseRevisionRefUsesThePinnedRevision(t *testing.T) {
+	workspace := &Workspace{Directory: "/workspace", RemoteURL: "https://example.invalid/repo.git", Base: "main", Branch: "work"}
+	if got := workspace.BaseRevisionRef(); got != "origin/main" {
+		t.Fatalf("BaseRevisionRef() = %q, want origin/main", got)
+	}
+	workspace.BaseRemoteURL = "https://example.invalid/upstream.git"
+	if got := workspace.BaseRevisionRef(); got != "upstream/main" {
+		t.Fatalf("BaseRevisionRef() = %q, want upstream/main", got)
+	}
+	workspace.BaseRevision = "0123456789abcdef0123456789abcdef01234567"
+	if got := workspace.BaseRevisionRef(); got != workspace.BaseRevision {
+		t.Fatalf("BaseRevisionRef() = %q, want the pinned revision", got)
+	}
+}

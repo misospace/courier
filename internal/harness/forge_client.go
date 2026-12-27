@@ -172,4 +172,44 @@ func (b *BrokerForgeClient) statusError(status int, sent []byte) error {
 	return brokerStatusError(status)
 }
 
+// ReadPullRequest reads one pull request through the broker's closed
+// read-pull-request capability. It is a read: the broker holds the forge
+// credentials and applies the pull request policy, and the caller gets the
+// broker's observed identity back.
+//
+// The answer must name the pull request it was asked for. A record that
+// names another number, or that reports no base repository at all, is
+// malformed: a caller that trusted it would act on somebody else's request.
+func (b *BrokerForgeClient) ReadPullRequest(ctx context.Context, repo string, number int) (forge.PullRequest, error) {
+	arguments, err := json.Marshal(struct {
+		Repo   string `json:"repo"`
+		Number int    `json:"number"`
+	}{Repo: repo, Number: number})
+	if err != nil {
+		return forge.PullRequest{}, &BrokerCallError{Category: "request is malformed"}
+	}
+	result, err := b.Call(ctx, "read-pull-request", string(arguments))
+	if err != nil {
+		return forge.PullRequest{}, err
+	}
+	var pullRequest forge.PullRequest
+	if err := json.Unmarshal([]byte(result), &pullRequest); err != nil {
+		return forge.PullRequest{}, &BrokerCallError{Category: "pull request response is malformed", Retryable: true}
+	}
+	if pullRequest.Number != number {
+		return forge.PullRequest{}, &BrokerCallError{Category: "pull request response does not match the request"}
+	}
+	baseRepo := pullRequest.BaseRepo
+	if baseRepo == "" {
+		baseRepo = pullRequest.Repo
+	}
+	if baseRepo == "" {
+		return forge.PullRequest{}, &BrokerCallError{Category: "pull request response carries no base repository"}
+	}
+	if pullRequest.Repo != "" && pullRequest.BaseRepo != "" && pullRequest.Repo != pullRequest.BaseRepo {
+		return forge.PullRequest{}, &BrokerCallError{Category: "pull request response carries an inconsistent repository identity"}
+	}
+	return pullRequest, nil
+}
+
 var _ ForgeOps = (*BrokerForgeClient)(nil)

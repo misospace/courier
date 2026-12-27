@@ -14,11 +14,23 @@ The engine also serves fix-pr runs (#887): a fix-pr run whose pull request the
 forge reports conflicting with its live base replays the branch before any
 workspace preparation, under the same lease and the same mechanical rules
 described below. This is why a conflicting pull request that carries review
-feedback is not handed to the rebase queue — the replay happens inside the fix
+feedback is not handed to the rebase queue. The replay happens inside the fix
 run. A conflict the replay cannot resolve because a file is over the model
 prompt bound is not a decision at all (#1095). The file is never sent
 truncated. The pre-flight falls through to the ordinary path, and the merge
 preparation leaves the conflict for the full-context coordinator to resolve.
+
+Both the legacy OpenCode executor and the native secure control path run this
+engine. In native secure control the pre-flight runs in the trusted control pod
+before any coordinator model session and before capability probes. It takes the
+work tip and base tip from a broker snapshot, uses a dedicated control
+workspace, and publishes only through the broker's leased bundle import and
+leased force-with-lease publication routes. A clean or blocked pull request
+causes no publication and no comment. A semantic conflict posts a bounded
+human-readable refusal note to the pull request in addition to the structured
+`rebaseRefusal` source evidence. OpenCode remains the supported fallback path
+until a live secure canary records both the published ending and a
+semantic-conflict ending.
 
 ## What a rebase run is
 
@@ -29,8 +41,9 @@ the `followup-pr` transport type and the exact `prFixItem` receipt), execution,
 and outcome reporting — so a rebase attempt can never silently become fix-pr
 work.
 
-Execution is trusted deterministic code, not a model session. The executor
-binary takes an explicit branch before workspace preparation:
+Execution is trusted deterministic code, not a model session. The legacy
+executor binary and the native secure control pod both take an explicit
+pre-flight branch before workspace preparation:
 
 1. **Workspace preparation adopts the PR branch verbatim** (`SkipBaseSync`):
    no base merge is ever started. Fix-pr preparation is unreachable from this
@@ -94,10 +107,14 @@ binary takes an explicit branch before workspace preparation:
     stderr) stops publication instead: the discarded tail may carry the
     PR-touched-path error, so incomplete evidence never yields an unrelated
     verdict.
-5. **Publication** is `git push --force-with-lease=refs/heads/<branch>:<head>`
-   to the existing PR branch and nothing else. The branch must still carry the
-   leased head at push time; a concurrent writer's push is refused, never
-   overwritten, and never silently recreated if the branch vanished.
+5. **Publication** is a `git push --force-with-lease=refs/heads/<branch>:<head>`
+   to the existing PR branch and nothing else. The legacy executor performs it
+   directly. Native secure control performs it through the broker's leased
+   publication route after a leased bundle import. In both paths the broker or
+   engine re-checks that the branch still carries the leased head, the pull
+   request still names this head and base, and the proposed commit includes the
+   live base tip before pushing. A concurrent writer's push is refused, never
+   overwritten. A vanished branch is never silently recreated.
 6. **Pre-publication authorization** (fix-pr pre-flight only): a non-fast-forward
    rewrite rides a live pull request, and a retarget or close leaves the leased
    head OID unchanged, so the engine's publication seam re-reads the pinned
@@ -136,7 +153,10 @@ operator durable status, source adapter) — wire bounds count UTF-16 code
 units, the receiver's JavaScript string length, and the handoff line drops
 optional refusal detail before the reason gives ground so it fits the pod
 termination-message budget — so a malformed value fails closed to the ordinary
-blocked body. Every other ending keeps its current report unchanged.
+blocked body. Both runtimes also post a human-readable note with the base,
+conflicting files, explanation, and expected head to the pull request through
+the configured forge or broker comment surface. Every other ending keeps its
+current report unchanged.
 
 ## The rebase-only intake contract
 
@@ -225,6 +245,24 @@ process, never an indefinite retry. The source's stale-handout reclaimer
 remains the documented bounded recovery path for the unacknowledged handout.
 Courier never fabricates success, resets generations, steals ownership, or
 leaves the release retrying forever.
+
+## Runtime support and advertised capabilities
+
+The legacy OpenCode executor and the native secure control path both implement
+the mechanical rebase lane and the fix-pr pre-flight. The Dispatch connector
+advertises `rebase-executor:1` and `rebase-model-executor:1` only on a binding
+that the operator configures as a rebase executor with
+`--dispatch-rebase-executor` or as a rebase-capable connector with
+`--dispatch-rebase-capable`. It does not advertise either capability for any
+other binding or mode.
+
+Native secure control uses the control pod's deployment model gateway for
+model-assisted conflict resolution. It adds no new credential mount and keeps
+the same per-hand-out grant gate: both the deployment flag and the source grant
+must be present, or the resolver stays unset and the run makes no model call.
+Worker egress and credential isolation do not change. The legacy path stays
+available as the fallback. OpenCode retirement remains a follow-up after the
+live secure canary passes.
 
 ## Supported version combinations
 
@@ -326,7 +364,8 @@ The rules that stay closed:
   concurrency one on the rebase lane with a serialized admission gate, and
   the claim stays generation-pinned, so two connectors cannot hold the same
   rebase, including after a reclaim sweep. Publication stays the
-  head-lease force-push to the observed admission head.
+  head-lease force-push to the observed admission head in the legacy executor,
+  and the broker's leased publication route in native secure control.
 - A binding cannot be both designations at once. The manager stops at
   startup when one agent names itself both `--dispatch-rebase-executor` and
   `--dispatch-rebase-capable`, and each designation must resolve to exactly
@@ -422,20 +461,20 @@ identity of the binding.
 
 ### Model-assisted conflict resolution (#732, #924)
 
-Off by default. The operator enables it on the coordinator launcher with
-`--rebase-model-assist` plus `--rebase-model-gateway-url` (the
-OpenAI-compatible gateway API root), optionally
-`--rebase-model-gateway-key-secret` (the bare name of a Secret in each run
-namespace holding the API key; empty means an unauthenticated gateway) and
-`--rebase-model-gateway-key-name`. The pod builder renders the capability
-into rebase-run coordinator pods — and only rebase-run pods, never a
-fix-pr, resolve-issue, or contribute pod — as up to three environment
-variables: `COURIER_REBASE_MODEL_ASSIST=enabled`,
+Off by default. The operator enables it with `--rebase-model-assist` plus
+`--rebase-model-gateway-url` (the OpenAI-compatible gateway API root),
+optionally `--rebase-model-gateway-key-secret` (the bare name of a Secret in
+each run namespace holding the API key; empty means an unauthenticated gateway)
+and `--rebase-model-gateway-key-name`. The legacy pod builder renders the
+capability into rebase-run coordinator pods, and only rebase-run pods, as up to
+three environment variables: `COURIER_REBASE_MODEL_ASSIST=enabled`,
 `COURIER_MODEL_GATEWAY_URL`, and, when a key Secret is configured, the
-`COURIER_MODEL_GATEWAY_API_KEY` SecretKeyRef. They are emitted only when
-the capability is enabled **and** Dispatch granted model assist for this
-run's hand-out (the grant gate below), because their absence is the
-meaningful fail-closed default.
+`COURIER_MODEL_GATEWAY_API_KEY` SecretKeyRef. Native secure control uses the
+deployment model gateway that its control pod already mounts for coordinator
+sessions, and the operator must also set `--model-gateway-url`. Both runtimes
+enable model assist only when the capability is enabled **and** Dispatch
+granted model assist for this run's hand-out (the grant gate below). A denied
+or absent grant makes no model call.
 
 **The grant gate (#924).** The deployment flag arms the capability;
 Dispatch authorizes each run. Rebase polls declare
@@ -448,12 +487,12 @@ Courier records the grant on the hand-out's durable receipt only when the
 intake acknowledgment granted `rebase-model-executor:1` at the requested
 version **and** this exact offer carried a valid block; the grant is scoped
 to its hand-out generation, and a re-claim at another receipt never
-inherits it. The launch path renders the three variables only when the
-deployment and the grant both arm them. A missing block, a malformed
-block, another capability name or version, or an ungranted or absent
-verdict leaves the run mechanical-only: the resolver is never built and the
-model is never called. An older Dispatch never sends the block, so every
-offer against it stays deterministic.
+inherits it. The launch path enables model assist only when the deployment
+and the grant both arm it. A missing block, a malformed block, another
+capability name or version, or an ungranted or absent verdict leaves the run
+mechanical-only: the resolver is never built and the model is never called. An
+older Dispatch never sends the block, so every offer against it stays
+deterministic.
 
 The engine consults the
 configured coordinator model exactly once per rebase episode for the first
@@ -487,8 +526,8 @@ The episode's model-assisted attempt is reported on the
 `rebase.model.assist` run event (model, turns, files, token usage), for
 published and unresolved endings alike.
 
-Because these variables are rendered only on rebase-mode pods, a fix-pr run's
-pre-flight replay always runs the closed mechanical rules alone.
+Because Dispatch grants `rebaseModel` only for REBASE hand-outs, a fix-pr
+run's pre-flight replay runs with the closed mechanical rules alone.
 
 ### Prompt bounds (#1095)
 
@@ -540,11 +579,12 @@ rest.
 
 ## Limitations of this release
 
-- The secure-mode broker path does not accept rebase runs; the rebase lane
-  requires the legacy executor path, which is where the deterministic engine
-  lives.
-- The bounded check set recognizes Go modules only; repositories without a
-  recognized toolchain are published after the structural checks alone.
+- The live secure canary is still outstanding. OpenCode remains the supported
+  fallback path until a live run records both the published ending and a
+  semantic-conflict ending through the native secure topology.
+- The bounded check set recognizes Go modules only and runs the Go build when
+  the toolchain is available; repositories without a recognized toolchain are
+  published after the structural checks alone.
 - Mechanical conflict resolution is deliberately narrower than #1327's full
   wish list (lockfiles and version strings need their tools and are classified
    semantic here, stopping for a human). The rules can widen only with new

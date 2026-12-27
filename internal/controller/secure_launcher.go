@@ -450,6 +450,16 @@ func (s *SecureControl) controlInvocation(ctx context.Context, run *courier.Code
 	if err != nil {
 		return executor.Invocation{}, err
 	}
+	if run.Spec.Mode == courier.ModeRebase || run.Spec.Mode == courier.ModeFixPR {
+		// The broker policy pins the provider-canonical repository identity,
+		// so the pre-flight and its forge reads use that same spelling.
+		if policy := run.Status.PublicationPolicy; policy != nil && strings.TrimSpace(policy.BaseRepo) != "" {
+			invocation.Repo = policy.BaseRepo
+		}
+		invocation.RebaseModelAssist = s.Config.RebaseModelAssist && launchRebaseModelGrant(s.Sources, run)
+		invocation.RebaseAssistMaxFileBytes = s.Config.RebaseAssistMaxFileBytes
+		invocation.RebaseAssistMaxDiffBytes = s.Config.RebaseAssistMaxDiffBytes
+	}
 	criteria, err := criteriaEnvelope(run)
 	if err != nil {
 		return executor.Invocation{}, err

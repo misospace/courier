@@ -223,6 +223,13 @@ type SecureConfig struct {
 	// the deployment registers no skill bundles, so any lane selecting
 	// skills fails closed at admission rather than resolving to nothing.
 	Skills *skills.Registry
+	// RebaseModelAssist arms model-assisted conflict resolution for the
+	// native pre-flight. It is still authorized per run only by the source's
+	// rebaseModel grant; the control pod's configured model gateway carries
+	// the request, so no new credential surface is added.
+	RebaseModelAssist        bool
+	RebaseAssistMaxFileBytes int
+	RebaseAssistMaxDiffBytes int
 	// ReviewerIdentity is the forge login the deployment's pull-request
 	// reviewer posts under (its managed comment and native review author).
 	// A fix-pr launch reads that identity's review-handoff/v1 payload as
@@ -452,7 +459,7 @@ func (s *SecureControl) ResolveAdmission(ctx context.Context, run *courier.Coder
 			})
 		}
 		policy.AcceptanceCriteriaDigest = set.Digest
-	case courier.ModeFixPR:
+	case courier.ModeFixPR, courier.ModeRebase:
 		pr, err := admission.Provider.ReadPullRequest(ctx, forge.PullRequestRef{Repo: canonical.Canonical, Number: run.Spec.Ref})
 		if err != nil {
 			return nil, nil, transientOrNeedsHuman(err, "ProviderRead", "pull request %d read failed: %v", run.Spec.Ref, err)

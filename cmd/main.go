@@ -1254,32 +1254,35 @@ func main() {
 	}
 	if secureMode {
 		secure, err := buildSecureControl(secureConfig{
-			providersFile:           forgeProvidersFile,
-			registry:                forgeRegistry,
-			runNamespace:            runNamespace,
-			harnessImage:            harnessImage,
-			laneRuntimeImage:        laneRuntimeImage,
-			probeImage:              probeImage,
-			cacheService:            dependencyCacheService,
-			cachePort:               dependencyCachePort,
-			gatewayURL:              modelGatewayURL,
-			gatewayKeySecret:        modelGatewayKeySecret,
-			gatewayKeyName:          modelGatewayKeyName,
-			gatewayCIDR:             modelGatewayCIDR,
-			gatewayPort:             modelGatewayPort,
-			completionAdvisoryMode:  completionAdvisoryMode,
-			completionAdvisoryModel: completionAdvisoryModel,
-			observer:                worldObserver,
-			installationTokenMinter: installationTokenMinter,
-			observerSecret:          observerCredentialSecret,
-			reviewerIdentity:        prReviewerIdentity,
-			legacyGitSecret:         gitCredentialSecret,
-			legacyAPISecret:         githubCredentialSecret,
-			executorEnvSecret:       executorEnvironmentSecret,
-			operatorNS:              os.Getenv("POD_NAMESPACE"),
-			restConfig:              mgr.GetConfig(),
-			tokenReviewRole:         brokerTokenReviewClusterRole,
-			skillRegistry:           skillRegistry,
+			providersFile:            forgeProvidersFile,
+			registry:                 forgeRegistry,
+			runNamespace:             runNamespace,
+			harnessImage:             harnessImage,
+			laneRuntimeImage:         laneRuntimeImage,
+			probeImage:               probeImage,
+			cacheService:             dependencyCacheService,
+			cachePort:                dependencyCachePort,
+			gatewayURL:               modelGatewayURL,
+			gatewayKeySecret:         modelGatewayKeySecret,
+			gatewayKeyName:           modelGatewayKeyName,
+			gatewayCIDR:              modelGatewayCIDR,
+			gatewayPort:              modelGatewayPort,
+			completionAdvisoryMode:   completionAdvisoryMode,
+			completionAdvisoryModel:  completionAdvisoryModel,
+			observer:                 worldObserver,
+			installationTokenMinter:  installationTokenMinter,
+			observerSecret:           observerCredentialSecret,
+			reviewerIdentity:         prReviewerIdentity,
+			rebaseModelAssist:        rebaseModelAssist,
+			rebaseAssistMaxFileBytes: rebaseModelAssistMaxFileBytes,
+			rebaseAssistMaxDiffBytes: rebaseModelAssistMaxDiffBytes,
+			legacyGitSecret:          gitCredentialSecret,
+			legacyAPISecret:          githubCredentialSecret,
+			executorEnvSecret:        executorEnvironmentSecret,
+			operatorNS:               os.Getenv("POD_NAMESPACE"),
+			restConfig:               mgr.GetConfig(),
+			tokenReviewRole:          brokerTokenReviewClusterRole,
+			skillRegistry:            skillRegistry,
 		})
 		if err != nil {
 			setupLog.Error(err, "unable to configure secure mode")
@@ -2396,13 +2399,16 @@ type secureConfig struct {
 	// reviewerIdentity is the forge login the pull-request reviewer posts
 	// under; see --pr-reviewer-identity and SecureConfig.ReviewerIdentity
 	// (#755).
-	reviewerIdentity  string
-	legacyGitSecret   string
-	legacyAPISecret   string
-	executorEnvSecret string
-	operatorNS        string
-	restConfig        *rest.Config
-	tokenReviewRole   string
+	reviewerIdentity         string
+	rebaseModelAssist        bool
+	rebaseAssistMaxFileBytes int
+	rebaseAssistMaxDiffBytes int
+	legacyGitSecret          string
+	legacyAPISecret          string
+	executorEnvSecret        string
+	operatorNS               string
+	restConfig               *rest.Config
+	tokenReviewRole          string
 	// skillRegistry is the loaded deployment skill bundle registry, nil when
 	// no bundles are registered; the secure control then fails closed on any
 	// lane selecting skills (#658).
@@ -2546,6 +2552,9 @@ func buildSecureControl(config secureConfig) (*controller.SecureControl, error) 
 	if config.restConfig == nil {
 		return nil, fmt.Errorf("secure mode requires an API server connection for access reviews")
 	}
+	if config.rebaseModelAssist && strings.TrimSpace(config.gatewayURL) == "" {
+		return nil, fmt.Errorf("--rebase-model-assist in secure mode requires --model-gateway-url: the control pod's model gateway is the assist transport")
+	}
 	clientset, err := kubernetes.NewForConfig(config.restConfig)
 	if err != nil {
 		return nil, fmt.Errorf("build access-review client: %w", err)
@@ -2564,27 +2573,30 @@ func buildSecureControl(config secureConfig) (*controller.SecureControl, error) 
 	}
 	return &controller.SecureControl{
 		Config: controller.SecureConfig{
-			RunNamespace:            strings.TrimSpace(config.runNamespace),
-			Registry:                registry,
-			HarnessImage:            harnessImage,
-			LaneRuntimeImage:        laneRuntimeImage,
-			ProbeImage:              probeImage,
-			CacheService:            strings.TrimSpace(config.cacheService),
-			CachePort:               int32(config.cachePort),
-			GatewayCIDR:             strings.TrimSpace(config.gatewayCIDR),
-			GatewayPort:             int32(config.gatewayPort),
-			GatewayURL:              strings.TrimSpace(config.gatewayURL),
-			GatewayKeySecret:        strings.TrimSpace(config.gatewayKeySecret),
-			GatewayKeyName:          strings.TrimSpace(config.gatewayKeyName),
-			CompletionAdvisoryMode:  strings.TrimSpace(config.completionAdvisoryMode),
-			CompletionAdvisoryModel: strings.TrimSpace(config.completionAdvisoryModel),
-			TokenReviewClusterRole:  strings.TrimSpace(config.tokenReviewRole),
-			Skills:                  config.skillRegistry,
-			ReviewerIdentity:        strings.TrimSpace(config.reviewerIdentity),
-			InstallationTokenMinter: config.installationTokenMinter,
-			LiveProbes:              true,
-			Kubernetes:              clientset,
-			OperatorNamespace:       strings.TrimSpace(config.operatorNS),
+			RunNamespace:             strings.TrimSpace(config.runNamespace),
+			Registry:                 registry,
+			HarnessImage:             harnessImage,
+			LaneRuntimeImage:         laneRuntimeImage,
+			ProbeImage:               probeImage,
+			CacheService:             strings.TrimSpace(config.cacheService),
+			CachePort:                int32(config.cachePort),
+			GatewayCIDR:              strings.TrimSpace(config.gatewayCIDR),
+			GatewayPort:              int32(config.gatewayPort),
+			GatewayURL:               strings.TrimSpace(config.gatewayURL),
+			GatewayKeySecret:         strings.TrimSpace(config.gatewayKeySecret),
+			GatewayKeyName:           strings.TrimSpace(config.gatewayKeyName),
+			CompletionAdvisoryMode:   strings.TrimSpace(config.completionAdvisoryMode),
+			CompletionAdvisoryModel:  strings.TrimSpace(config.completionAdvisoryModel),
+			TokenReviewClusterRole:   strings.TrimSpace(config.tokenReviewRole),
+			Skills:                   config.skillRegistry,
+			ReviewerIdentity:         strings.TrimSpace(config.reviewerIdentity),
+			RebaseModelAssist:        config.rebaseModelAssist,
+			RebaseAssistMaxFileBytes: config.rebaseAssistMaxFileBytes,
+			RebaseAssistMaxDiffBytes: config.rebaseAssistMaxDiffBytes,
+			InstallationTokenMinter:  config.installationTokenMinter,
+			LiveProbes:               true,
+			Kubernetes:               clientset,
+			OperatorNamespace:        strings.TrimSpace(config.operatorNS),
 			Providers: func(ctx context.Context, registration *forge.Registration) (controller.AdmissionProvider, error) {
 				// Admission reads use the operator's own read identity. The
 				// registration's credential reference is never resolved here.

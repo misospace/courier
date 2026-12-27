@@ -21,10 +21,13 @@ import (
 
 const (
 	PathPublish        = "/v1/publication"
+	PathPublishLease   = "/v1/publication/lease"
 	PathImportBundle   = "/v1/bundles/import"
+	PathImportLease    = "/v1/bundles/lease-import"
 	PathSnapshot       = "/v1/git/snapshot"
 	PathCreatePR       = "/v1/pull-requests"
 	PathUpdatePR       = "/v1/pull-requests/update"
+	PathCommentPR      = "/v1/pull-requests/comment"
 	PathTrustedStatus  = "/trusted/v1/status"
 	PathForgeCall      = "/v1/forge/call"
 	PathControlRequest = "/trusted/v1/control-request"
@@ -41,6 +44,13 @@ type RequestAuthenticator interface {
 // #123 must provide a separate caller boundary before status writes are enabled.
 type BundleImporter interface {
 	ImportBundle(ctx context.Context, bundlePath, proposedOID, expectedTip string) error
+}
+
+// LeaseBundleImporter imports a worker bundle for a leased publication. It is
+// optional beside BundleImporter: a rewrite rewrites history, so the bundle
+// may carry no fast-forward from the leased tip.
+type LeaseBundleImporter interface {
+	ImportBundleForLease(ctx context.Context, bundlePath, proposedOID, expectedTip string) error
 }
 
 // SnapshotHandler serves the seed-snapshot read for trusted control.
@@ -111,8 +121,11 @@ func NewServer(config ServerConfig) (*Server, error) {
 	s := &Server{policy: config.Policy, authenticator: config.Authenticator, importer: config.Importer, snapshot: config.Snapshot, scratchDir: config.ScratchDir, capabilities: config.Capabilities, forgeReader: config.ForgeReader, bodyReadBudget: apiBodyReadBudget, forgeReadBudget: ForgeReadBudget}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+PathPublish, s.publish)
+	mux.HandleFunc("POST "+PathPublishLease, s.publishLease)
+	mux.HandleFunc("POST "+PathCommentPR, s.commentPR)
 	if s.importer != nil {
 		mux.HandleFunc("POST "+PathImportBundle, s.importBundle)
+		mux.HandleFunc("POST "+PathImportLease, s.importLeaseBundle)
 	}
 	if s.snapshot != nil {
 		mux.HandleFunc("GET "+PathSnapshot, s.snapshotForControl)
@@ -250,6 +263,17 @@ func (s *Server) importBundle(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authenticate(w, r); !ok {
 		return
 	}
+	s.stageBundle(w, r, false, func(ctx context.Context, path, proposedOID, expectedTip string) error {
+		return s.importer.ImportBundle(ctx, path, proposedOID, expectedTip)
+	})
+}
+
+// stageBundle validates one bundle request, revalidates the world against
+// the request's expected tip, and hands the staged bundle to stage. Both
+// import routes share it: the only difference between them is which import
+// path stages the bundle, and the leased route always carries an expected
+// tip because that tip is the lease the publication is made under.
+func (s *Server) stageBundle(w http.ResponseWriter, r *http.Request, requireTip bool, stage func(context.Context, string, string, string) error) {
 	info, err := os.Lstat(s.scratchDir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		http.Error(w, "bundle import unavailable", http.StatusInternalServerError)
@@ -278,7 +302,7 @@ func (s *Server) importBundle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	if !validObjectID(req.ProposedOID) || req.ExpectedTip != "" && !validObjectID(req.ExpectedTip) {
+	if !validObjectID(req.ProposedOID) || requireTip && req.ExpectedTip == "" || req.ExpectedTip != "" && !validObjectID(req.ExpectedTip) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
@@ -328,7 +352,7 @@ func (s *Server) importBundle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "import denied", http.StatusUnprocessableEntity)
 		return
 	}
-	if err = s.importer.ImportBundle(r.Context(), path, req.ProposedOID, req.ExpectedTip); err != nil {
+	if err := stage(r.Context(), path, req.ProposedOID, req.ExpectedTip); err != nil {
 		http.Error(w, "bundle import failed", http.StatusUnprocessableEntity)
 		return
 	}
@@ -436,6 +460,81 @@ func (s *Server) publish(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.policy.Publish(r.Context(), PublicationRequest{RunUID: s.policy.policy.RunUID, ExpectedWorkOID: req.ExpectedWorkOID, ProposedOID: req.ProposedOID})
 	respond(w, result, err)
+}
+
+// publishLease publishes one rewritten commit under an explicit lease. A
+// stale lease and a pull request that does not authorize the publication get
+// their own answers: the caller learns which contract broke instead of a
+// bare denial, and neither is retryable on the same request.
+func (s *Server) publishLease(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	var req struct {
+		ExpectedWorkOID string `json:"expectedWorkOID"`
+		ProposedOID     string `json:"proposedOID"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := s.policy.PublishLease(r.Context(), PublicationRequest{RunUID: s.policy.policy.RunUID, ExpectedWorkOID: req.ExpectedWorkOID, ProposedOID: req.ProposedOID})
+	if err != nil {
+		if errors.Is(err, ErrLeaseMoved) {
+			http.Error(w, "lease moved", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, ErrLeaseNotAuthorized) {
+			http.Error(w, "lease not authorized", http.StatusPreconditionFailed)
+			return
+		}
+	}
+	respond(w, result, err)
+}
+
+// commentPR writes one trusted comment on the pinned pull request.
+func (s *Server) commentPR(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	var req struct {
+		Body string `json:"body"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.Body) == "" {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	if _, err := s.policy.CommentPullRequest(r.Context(), req.Body); err != nil {
+		respond(w, nil, err)
+		return
+	}
+	respond(w, map[string]bool{"commented": true}, nil)
+}
+
+// importLeaseBundle imports a worker bundle for a leased publication. It
+// shares the ordinary import's authentication, bounds, and header validation
+// and revalidates the world the same way, but it stages a bundle that may
+// rewrite history: the expected tip is the lease the publication will be
+// made under, so it is never empty here. The ordinary import path is never
+// used — a rewrite is not a fast-forward of the leased tip.
+func (s *Server) importLeaseBundle(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	if mode := s.policy.policy.Mode; mode != ModeFixPR && mode != ModeRebase {
+		http.Error(w, "import denied", http.StatusUnprocessableEntity)
+		return
+	}
+	importer, ok := s.importer.(LeaseBundleImporter)
+	if !ok {
+		http.Error(w, "bundle import failed", http.StatusUnprocessableEntity)
+		return
+	}
+	s.stageBundle(w, r, true, func(ctx context.Context, path, proposedOID, expectedTip string) error {
+		return importer.ImportBundleForLease(ctx, path, proposedOID, expectedTip)
+	})
 }
 
 func (s *Server) createPR(w http.ResponseWriter, r *http.Request) {

@@ -18,7 +18,7 @@ func bindingRun(mode v1alpha1.Mode) *v1alpha1.CoderRun {
 		WorkInitiallyAbsent: true,
 	}
 	spec := v1alpha1.CoderRunSpec{Mode: mode, Repo: "org/repo", Ref: 12}
-	if mode == v1alpha1.ModeFixPR {
+	if mode == v1alpha1.ModeFixPR || mode == v1alpha1.ModeRebase {
 		spec.Ref = 42
 		policy.WorkRepo = "fork/repo"
 		policy.WorkRef = "feature/fix"
@@ -71,6 +71,38 @@ func TestPolicyFromRunFixPRUsesPinnedForkHead(t *testing.T) {
 	}
 	if got.WorkRepo != "fork/repo" || got.WorkRef != "feature/fix" || got.WorkAnchorOID != "head-oid" || got.HeadAnchorOID != "head-oid" || got.PRNumber != 42 {
 		t.Fatalf("unexpected fork policy: %+v", got)
+	}
+}
+
+// TestPolicyFromRunRebaseUsesThePinnedPullRequestHead pins the rebase
+// binding: a rebase run binds to the requested pull request and its full
+// head anchor, and a policy that carries resolve-issue pins is corrupt.
+func TestPolicyFromRunRebaseUsesThePinnedPullRequestHead(t *testing.T) {
+	run := bindingRun(v1alpha1.ModeRebase)
+	got, err := PolicyFromRun(run, "providers/github", "org/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Mode != ModeRebase || got.WorkRepo != "fork/repo" || got.WorkRef != "feature/fix" || got.WorkAnchorOID != "head-oid" || got.HeadAnchorOID != "head-oid" || got.PRNumber != 42 {
+		t.Fatalf("unexpected rebase policy: %+v", got)
+	}
+
+	for name, edit := range map[string]func(*v1alpha1.CoderRun){
+		"wrong PR number":  func(r *v1alpha1.CoderRun) { r.Status.PublicationPolicy.PRNumber = 7 },
+		"no head anchor":   func(r *v1alpha1.CoderRun) { r.Status.PublicationPolicy.HeadAnchorOID = "" },
+		"work tip differs": func(r *v1alpha1.CoderRun) { r.Status.PublicationPolicy.WorkOID = "other" },
+		"work absent":      func(r *v1alpha1.CoderRun) { r.Status.PublicationPolicy.WorkInitiallyAbsent = true },
+		"source issue": func(r *v1alpha1.CoderRun) {
+			r.Status.PublicationPolicy.SourceIssue = &v1alpha1.SourceIssueRef{Owner: "org", Name: "repo", Number: 12}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			broken := bindingRun(v1alpha1.ModeRebase)
+			edit(broken)
+			if _, err := PolicyFromRun(broken, "providers/github", "org/repo"); err == nil {
+				t.Fatal("accepted a rebase policy the binding rejects")
+			}
+		})
 	}
 }
 

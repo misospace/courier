@@ -1012,9 +1012,9 @@ before secure publication can be enabled. No legacy fallback is authorized.
 | Immutable field | Admission source and meaning |
 |---|---|
 | `provider` | registered provider configuration, including canonical forge endpoint and credential reference (broker-only) |
-| `baseRepo`, `baseRef`, `baseOID` | provider-canonical repository resolved from `spec.repo`; `resolve-issue` uses its live default branch, `fix-pr` the existing PR's live target branch; record that ref's tip OID, and require the PR base repository/ref to match on later reads |
-| `workRepo`, `workRef` | `resolve-issue`: `baseRepo` and `courier/<owner>/<repo>/issue-<number>` derived by the operator from the canonical repository and issue number; `fix-pr`: the live PR's *actual* head repository and ref, including a fork |
-| `prNumber`, `headAnchorOID` | `fix-pr` only: `spec.ref` and the live PR head OID at admission; `resolve-issue` has no existing PR or head anchor |
+| `baseRepo`, `baseRef`, `baseOID` | provider-canonical repository resolved from `spec.repo`; `resolve-issue` uses its live default branch, `fix-pr` and `rebase` the existing PR's live target branch; record that ref's tip OID, and require the PR base repository/ref to match on later reads |
+| `workRepo`, `workRef` | `resolve-issue`: `baseRepo` and `courier/<owner>/<repo>/issue-<number>` derived by the operator from the canonical repository and issue number; `fix-pr` and `rebase`: the live PR's *actual* head repository and ref, including a fork |
+| `prNumber`, `headAnchorOID` | `fix-pr` and `rebase`: `spec.ref` and the live PR head OID at admission; `resolve-issue` has no existing PR or head anchor |
 
 The provider returns canonical stable repository identities, exact branch refs
 and opaque git OIDs (including SHA-256 repositories); broker and operator
@@ -1049,12 +1049,15 @@ OID is the live head and no existing PR has the pinned head identity. Re-read
 the *returned PR number* and verify its live base and full head repo/ref/OID
 before claiming success. A concurrent duplicate PR or divergent head requires
 `NeedsHuman`; do not claim someone else's PR as the run's own.
-For `fix-pr`, publication always goes to the pinned actual PR head repository
-and ref; a same-name base-repository branch is never a fallback (#94). PR
-updates may change only title/body/draft and comments on the pinned PR;
-creating or retargeting a `fix-pr` PR is denied. Both modes deny merge, close,
-force push, raw REST/MCP passthrough, arbitrary destinations and URL proxying.
-Any path scope, if present, must also be operator-resolved, never model-supplied.
+For `fix-pr` and `rebase`, publication always goes to the pinned actual PR
+head repository and ref; a same-name base-repository branch is never a
+fallback (#94). PR updates may change only title/body/draft and comments on
+the pinned PR; creating or retargeting a `fix-pr` or `rebase` PR is denied.
+Every mode denies merge, close, raw REST/MCP passthrough, arbitrary destinations
+and URL proxying. The ordinary publication route denies force push. A separate
+leased publication route is available only to `fix-pr` and `rebase` policies,
+and it is the only route that uses force-with-lease. Any path scope, if
+present, must also be operator-resolved, never model-supplied.
 
 A default or effectively protected ref in **either** repository is not a
 publication destination. Protection includes provider rulesets and branch
@@ -1138,6 +1141,36 @@ forge/status transaction.
 | Work ref becomes default/protected in either repository; protection or writability cannot be verified | `NeedsHuman` identifying repo/ref and missing or conflicting capability |
 | Actual fork head is unwritable by broker-configured credential | `NeedsHuman` identifying fork repo/ref and missing write grant (#94) |
 | Provider lacks required head/base/ref reads, effective protection/write checks, normal git push or post-push observations | `NeedsHuman` at admission with missing capability; no raw fallback |
+
+**Leased rewrite publication for rebase and fix-pr pre-flight:** A history
+rewrite cannot use the ordinary fast-forward publication step. For a
+`fix-pr` or `rebase` policy, trusted control first imports the rewritten bundle
+through `/v1/bundles/lease-import`. That route re-observes the live work tip,
+base tip, and pinned pull request, and it accepts a non-fast-forward bundle
+only from an authenticated control incarnation. Control then calls
+`/v1/publication/lease` with the expected work OID and the proposed OID. The
+broker re-observes the live world under its policy lock, requires the live work
+tip to equal the expected lease, requires the open pull request to name the
+pinned base and head, requires the proposed commit to include the live base
+tip, and then performs one force-with-lease push to the pinned work ref. The
+same mandatory post-push observation and policy checks as ordinary publication
+decide the result. A stale lease returns HTTP 409, and a pull request that no
+longer authorizes the rewrite returns HTTP 412. Trusted control maps those
+answers to the engine's remote-head-moved and not-authorized outcomes. The
+broker also serves `/v1/pull-requests/comment` for a bounded trusted comment on
+the pinned pull request of a `fix-pr` or `rebase` run; native control uses it
+to post the human-readable semantic-conflict refusal note.
+
+The native secure control pod runs this deterministic pre-flight before any
+coordinator model session and before capability probes. It reads the pinned
+pull request through `/v1/forge/call`, takes the work and base tips from the
+broker snapshot, replays them in a dedicated control workspace, and publishes
+only through the leased routes above. It posts no comment when the pull request
+is clean, blocked, or replayed successfully. It posts one refusal note when a
+semantic conflict ends the run NeedsHuman. The model-assisted resolution turn
+runs only when the deployment enables it and the source grants it for the
+hand-out; a denied or absent grant leaves the resolver unset and makes no model
+call. Worker egress policy and credential isolation do not change.
 
 Provider adapters translate these semantic reads and errors without exposing
 provider-specific verbs to core. The current GitHub client does **not** yet
@@ -2419,10 +2452,12 @@ and the acceptance tests below are satisfied.
   structurally invalid registries fail operator startup; an unreachable
   endpoint or missing Secret is an admission-time fail-closed `NeedsHuman`,
   never a fallback.
-- **Broker policy:** deny merge, force push, default/protected refs in **both**
-  the base and the work repository, foreign base/repository, an arbitrary
-  destination, unexpected `fix-pr` head identity, arbitrary URLs, comments that
-  trigger proxying, stale expected OIDs, and ref races. Verify an allowed
+- **Broker policy:** deny merge, ordinary force push, default/protected refs
+  in **both** the base and the work repository, foreign base/repository, an
+  arbitrary destination, unexpected `fix-pr` or `rebase` head identity,
+  arbitrary URLs, comments that trigger proxying, stale expected OIDs, and ref
+  races. A leased force-with-lease push is available only through the separate
+  `fix-pr`/`rebase` leased publication route. Verify an allowed
   writable fork head works without substituting a same-named base branch; an
   unwritable fork returns actionable `NeedsHuman` naming the missing write
   grant (#94); a same-named branch in the base repository is a different

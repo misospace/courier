@@ -652,6 +652,7 @@ func TestOutcomeNoticeNotAttemptedWhenWriteCapabilityUnavailable(t *testing.T) {
 	}{
 		{"work-item mode without comment-work-item", "", forge.NewCapabilities(forge.CapabilityListComments, forge.CapabilityComment)},
 		{"fix-pr mode without comment", "fix-pr", forge.NewCapabilities(forge.CapabilityListComments, forge.CapabilityCommentWorkItem)},
+		{"rebase mode without comment", "rebase", forge.NewCapabilities(forge.CapabilityListComments, forge.CapabilityCommentWorkItem)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := &stubNoticeForge{caps: tc.caps, complete: true}
