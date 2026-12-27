@@ -202,12 +202,12 @@ func (c *HTTPClient) refuseOwnershipAck(d workDescriptor) error {
 	origin, err := c.resolveWorkSource(d)
 	if err != nil {
 		c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reasonOwnershipLaneMismatch)
-		return fmt.Errorf("%w: %s; receipt %s@%d (handout %q) is not acknowledged", ErrOwnershipDeclined, err.Error(), d.PRFixID, d.Generation, d.HandoutToken)
+		return fmt.Errorf("%w: %s; receipt %s@%d is not acknowledged", ErrOwnershipDeclined, err.Error(), d.PRFixID, d.Generation)
 	}
 	reason, why := c.ownershipVerdict(d.OriginalClaimant, d.FixType, origin.queueLane)
 	if reason == "" {
 		return nil
 	}
 	c.diagnostics.Diagnostic(c.connectorName, connector.SignalProtocolError, reason)
-	return fmt.Errorf("%w: %s; receipt %s@%d (handout %q) is not acknowledged", ErrOwnershipDeclined, why, d.PRFixID, d.Generation, d.HandoutToken)
+	return fmt.Errorf("%w: %s; receipt %s@%d is not acknowledged", ErrOwnershipDeclined, why, d.PRFixID, d.Generation)
 }

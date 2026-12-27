@@ -762,8 +762,12 @@ func TestFallbackQueueNarrowedConnectorRefusesTheOldDescriptor(t *testing.T) {
 	if _, err := narrow.ClaimWithReceipt(context.Background(), items[0].ID, items[0].Context); err == nil {
 		t.Fatal("expected the narrowed connector to refuse the fallback descriptor")
 	}
-	if err := narrow.AckHandout(context.Background(), source.WorkItem{ID: items[0].ID}); !errors.Is(err, ErrOwnershipDeclined) {
-		t.Fatalf("ack error = %v", err)
+	ackErr := narrow.AckHandout(context.Background(), source.WorkItem{ID: items[0].ID})
+	if !errors.Is(ackErr, ErrOwnershipDeclined) {
+		t.Fatalf("ack error = %v", ackErr)
+	}
+	if strings.Contains(ackErr.Error(), "handout-1") {
+		t.Fatalf("ack error = %v, want no handout token", ackErr)
 	}
 	mu.Lock()
 	defer mu.Unlock()
