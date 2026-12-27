@@ -206,8 +206,11 @@ func TestResolveDispatchBindings(t *testing.T) {
 			wantErr:  true,
 		},
 		{
-			name:     "extra colon in lane profile rejected",
-			repeated: []string{"queue-a:lane:a:b"},
+			// A fourth segment names the binding's fallback queue lanes, so
+			// the segment count that was an error is now a valid binding; the
+			// shape this case pins is a segment count beyond that.
+			name:     "too many segments rejected",
+			repeated: []string{"queue-a:lane:a:b:c"},
 			wantErr:  true,
 		},
 		{
@@ -344,6 +347,204 @@ func TestDispatchBindingLane(t *testing.T) {
 	}
 	if got := dispatchBindingLane(bindings, "other-agent"); got != "" {
 		t.Fatalf("dispatchBindingLane(other-agent) = %q, want no lane", got)
+	}
+}
+
+// TestResolveDispatchBindingsWithFallbacks pins the fallback queue lanes a
+// binding polls after its own queue lane: the fourth binding segment and the
+// --dispatch-fallback-queue-lanes shorthand both name them, in the configured
+// order, and neither may name a blank lane, a repeated lane, or the binding's
+// own queue lane.
+func TestResolveDispatchBindingsWithFallbacks(t *testing.T) {
+	tests := []struct {
+		name      string
+		queueLane string
+		lane      string
+		fallbacks string
+		repeated  []string
+		want      []dispatchBinding
+		wantErr   string // substring required in the error; empty means no error
+	}{
+		{
+			name:     "fourth segment names one fallback lane",
+			repeated: []string{"queue-a:lane-a:courier-a:local"},
+			want:     []dispatchBinding{{queueLane: "queue-a", laneProfile: "lane-a", agentName: "courier-a", sourceAgent: "courier-a", fallbackQueueLanes: []string{"local"}}},
+		},
+		{
+			name:     "fourth segment keeps the configured order",
+			repeated: []string{"queue-a:lane-a:courier-a:local,remote"},
+			want:     []dispatchBinding{{queueLane: "queue-a", laneProfile: "lane-a", agentName: "courier-a", sourceAgent: "courier-a", fallbackQueueLanes: []string{"local", "remote"}}},
+		},
+		{
+			name:     "fourth segment entries are trimmed",
+			repeated: []string{" queue-a : lane-a : courier-a : local , remote "},
+			want:     []dispatchBinding{{queueLane: "queue-a", laneProfile: "lane-a", agentName: "courier-a", sourceAgent: "courier-a", fallbackQueueLanes: []string{"local", "remote"}}},
+		},
+		{
+			name:     "three segments declare no fallback lane",
+			repeated: []string{"queue-a:lane-a:courier-a"},
+			want:     []dispatchBinding{{queueLane: "queue-a", laneProfile: "lane-a", agentName: "courier-a", sourceAgent: "courier-a"}},
+		},
+		{
+			name:     "empty fourth segment rejected",
+			repeated: []string{"queue-a:lane-a:courier-a:"},
+			wantErr:  "invalid lane binding",
+		},
+		{
+			name:     "blank fourth segment entry rejected",
+			repeated: []string{"queue-a:lane-a:courier-a:local,,remote"},
+			wantErr:  "a fallback queue lane must not be blank",
+		},
+		{
+			name:     "fourth segment repeating the queue lane rejected",
+			repeated: []string{"queue-a:lane-a:courier-a:queue-a"},
+			wantErr:  "repeats the primary queue lane",
+		},
+		{
+			name:     "fourth segment repeating a fallback rejected",
+			repeated: []string{"queue-a:lane-a:courier-a:local,local"},
+			wantErr:  "configured more than once",
+		},
+		{
+			name:      "shorthand names one fallback lane",
+			queueLane: "frontier",
+			lane:      "frontier",
+			fallbacks: "local",
+			want:      []dispatchBinding{{queueLane: "frontier", laneProfile: "frontier", agentName: "courier", fallbackQueueLanes: []string{"local"}}},
+		},
+		{
+			name:      "shorthand fallback entries are trimmed and ordered",
+			queueLane: "frontier",
+			lane:      "frontier",
+			fallbacks: " local , remote ",
+			want:      []dispatchBinding{{queueLane: "frontier", laneProfile: "frontier", agentName: "courier", fallbackQueueLanes: []string{"local", "remote"}}},
+		},
+		{
+			name:      "shorthand without fallback declares none",
+			queueLane: "frontier",
+			lane:      "frontier",
+			want:      []dispatchBinding{{queueLane: "frontier", laneProfile: "frontier", agentName: "courier"}},
+		},
+		{
+			name:      "shorthand fallback repeating the queue lane rejected",
+			queueLane: "frontier",
+			lane:      "frontier",
+			fallbacks: "frontier",
+			wantErr:   "repeats the primary queue lane",
+		},
+		{
+			name:      "shorthand fallback repeated rejected",
+			queueLane: "frontier",
+			lane:      "frontier",
+			fallbacks: "local,local",
+			wantErr:   "configured more than once",
+		},
+		{
+			name:      "shorthand fallback blank entry rejected",
+			queueLane: "frontier",
+			lane:      "frontier",
+			fallbacks: "local, ,remote",
+			wantErr:   "a fallback queue lane must not be blank",
+		},
+		{
+			name:      "shorthand fallback without the shorthand pair rejected",
+			fallbacks: "local",
+			wantErr:   "--dispatch-fallback-queue-lanes requires both --dispatch-queue-lane and --dispatch-lane",
+		},
+		{
+			name:      "shorthand fallback with half the shorthand pair rejected",
+			queueLane: "frontier",
+			fallbacks: "local",
+			wantErr:   "both --dispatch-queue-lane and --dispatch-lane are required for a single binding",
+		},
+		{
+			name:      "shorthand fallback cannot be combined with a binding",
+			queueLane: "frontier",
+			lane:      "frontier",
+			fallbacks: "local",
+			repeated:  []string{"queue-b:lane-b"},
+			wantErr:   "--dispatch-queue-lane/--dispatch-lane cannot be combined with --dispatch-lane-binding",
+		},
+		{
+			name:      "fallback list cannot be combined with a binding",
+			fallbacks: "local",
+			repeated:  []string{"queue-b:lane-b"},
+			wantErr:   "--dispatch-fallback-queue-lanes cannot be combined with --dispatch-lane-binding",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := resolveDispatchBindingsWithFallbacks("courier", test.queueLane, test.lane, test.fallbacks, test.repeated)
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("resolveDispatchBindingsWithFallbacks() error = %v, want it to contain %q", err, test.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveDispatchBindingsWithFallbacks() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("resolveDispatchBindingsWithFallbacks() = %#v, want %#v", got, test.want)
+			}
+		})
+	}
+}
+
+// TestValidateRebaseFallbackIsolation pins the isolation of a dedicated
+// rebase executor: it polls its own queue lane and nothing else, so a
+// fallback queue lane on that binding is a startup error. A rebase-capable
+// binding keeps its fallbacks — it declares the capability without the
+// rebase-only work scope, so it still serves ordinary work.
+func TestValidateRebaseFallbackIsolation(t *testing.T) {
+	bindings := []dispatchBinding{
+		{queueLane: "queue-a", laneProfile: "lane-a", agentName: "courier-queue-a", fallbackQueueLanes: []string{"local"}},
+		{queueLane: "queue-b", laneProfile: "lane-b", agentName: "courier-queue-b"},
+	}
+	if err := validateRebaseFallbackIsolation(bindings, map[string]bool{"courier-queue-b": true}); err != nil {
+		t.Fatalf("validateRebaseFallbackIsolation() error = %v, want nil", err)
+	}
+	err := validateRebaseFallbackIsolation(bindings, map[string]bool{"courier-queue-a": true})
+	if err == nil || !strings.Contains(err.Error(), "dedicated rebase executor") {
+		t.Fatalf("validateRebaseFallbackIsolation() error = %v, want it to name the dedicated rebase executor", err)
+	}
+}
+
+// TestDispatchOwnershipQueues pins the ownership map the binding clients
+// receive: each configured binding's Dispatch agent name owns its own queue
+// lane plus the fallback queue lanes it polls, in the configured order.
+func TestDispatchOwnershipQueues(t *testing.T) {
+	bindings := []dispatchBinding{
+		{queueLane: "queue-a", laneProfile: "lane-a", agentName: "courier", fallbackQueueLanes: []string{"local", "remote"}},
+		{queueLane: "queue-b", laneProfile: "lane-b", agentName: "courier-queue-b", sourceAgent: "courier-queue-b"},
+	}
+	got := dispatchOwnershipQueues(bindings)
+	want := map[string][]string{"courier": {"queue-a", "local", "remote"}, "courier-queue-b": {"queue-b"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("dispatchOwnershipQueues() = %#v, want %#v", got, want)
+	}
+	if empty := dispatchOwnershipQueues(nil); empty == nil || len(empty) != 0 {
+		t.Fatalf("dispatchOwnershipQueues(nil) = %#v, want an empty map", empty)
+	}
+}
+
+// TestDispatchBindingQueues pins the queue lanes the bare Dispatch connector
+// carries: the lanes of the binding that owns its Dispatch agent identity,
+// primary first and fallbacks after it, and no lane at all when that agent
+// owns no binding.
+func TestDispatchBindingQueues(t *testing.T) {
+	ownershipQueues := dispatchOwnershipQueues([]dispatchBinding{
+		{queueLane: "queue-a", laneProfile: "lane-a", agentName: "courier", fallbackQueueLanes: []string{"local"}},
+		{queueLane: "queue-b", laneProfile: "lane-b", agentName: "courier-queue-b", sourceAgent: "courier-queue-b"},
+	})
+	if got := dispatchBindingQueues(ownershipQueues, "courier"); !reflect.DeepEqual(got, []string{"queue-a", "local"}) {
+		t.Fatalf("dispatchBindingQueues(courier) = %#v, want [queue-a local]", got)
+	}
+	if got := dispatchBindingQueues(ownershipQueues, " courier-queue-b"); !reflect.DeepEqual(got, []string{"queue-b"}) {
+		t.Fatalf("dispatchBindingQueues(courier-queue-b) = %#v, want [queue-b]", got)
+	}
+	if got := dispatchBindingQueues(ownershipQueues, "other-agent"); len(got) != 0 {
+		t.Fatalf("dispatchBindingQueues(other-agent) = %#v, want no lanes", got)
 	}
 }
 
