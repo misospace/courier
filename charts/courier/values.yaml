@@ -47,9 +47,17 @@ dispatch:
   agentName: ""
   queueLane: ""
   laneProfile: ""
+  # -- Optional Dispatch queue lanes polled after queueLane, in the listed
+  #    order, under the same LaneProfile. Empty means none. A lane must not
+  #    repeat queueLane, and this list cannot be combined with dispatch.lanes.
+  fallbackQueueLanes: []
   # -- Optional list of lane bindings; each entry pairs a Dispatch queueLane
   #    with a Courier laneProfile and optional stable agentName. Repeated queue
   #    lanes need distinct explicit agentName values.
+  #    An entry may list fallbackQueueLanes: the Dispatch queue lanes polled
+  #    after its own queueLane, in order, under the same LaneProfile. A
+  #    fallback lane must not repeat the entry's own queueLane, and an entry
+  #    with rebaseExecutor: true cannot list fallback lanes.
   #    An entry with rebaseExecutor: true names the rebase executor binding.
   #    That entry needs an explicit agentName, because the rebase executor is
   #    named by its agent identity and must not change when the queue lane
@@ -58,6 +66,11 @@ dispatch:
   #    execute mechanical rebase work for claimants on its own queue lane while
   #    keeping ordinary work. It needs an explicit agentName for the same
   #    reason, and cannot be combined with rebaseExecutor on one entry.
+  #    lanes:
+  #      - agentName: courier-cloud
+  #        laneProfile: minimax
+  #        queueLane: frontier
+  #        fallbackQueueLanes: [local]
   lanes: []
   pollInterval: 30s
   httpTimeout: 30s
