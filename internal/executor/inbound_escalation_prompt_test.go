@@ -202,3 +202,40 @@ func TestRedactInboundEscalationBriefLeavesCleanBriefIntact(t *testing.T) {
 		t.Fatal("nil brief must stay nil")
 	}
 }
+
+// TestGoalRedactsCredentialShapedBriefWithoutRegistration pins the production
+// wiring of the prompt-side policy: the rendered goal scrubs credential-shaped
+// content through the package pattern table exactly as production constructs
+// it — no literal registration — so a delivered brief carrying a credential in
+// a recognizable shape never reaches the goal even when the authoring side's
+// registered literals missed it.
+func TestGoalRedactsCredentialShapedBriefWithoutRegistration(t *testing.T) {
+	brief := &courierv1alpha1.InboundEscalationBrief{
+		Target:                 "design-review-lane",
+		DecisionNeeded:         "call the API with Authorization: Bearer abcdef0123456789abcdef, then check https://user:ghspass1234567890@api.example.com",
+		AlternativesConsidered: []string{"reuse ghp_AAAABBBBCCCCddddEEEE1112223334444", "rotate the ?api_key=zzzz9999qqqq8888 link"},
+		Evidence:               "the trace shows sk-ant-abcdefghijklmnopqrstuvwxyz012345",
+		WorkCompleted:          "the retry helper is implemented",
+	}
+	goal, err := Goal(inboundBriefTestRun(brief))
+	if err != nil {
+		t.Fatalf("Goal() error = %v", err)
+	}
+	for _, credential := range []string{
+		"abcdef0123456789abcdef",
+		"ghspass1234567890",
+		"ghp_AAAABBBBCCCCddddEEEE1112223334444",
+		"zzzz9999qqqq8888",
+		"sk-ant-abcdefghijklmnopqrstuvwxyz012345",
+	} {
+		if strings.Contains(goal, credential) {
+			t.Fatalf("rendered goal retains credential-shaped content %q:\n%s", credential, goal)
+		}
+	}
+	if !strings.Contains(goal, courierlog.RedactedPlaceholder) {
+		t.Fatalf("rendered goal lost the redaction placeholder:\n%s", goal)
+	}
+	if !strings.Contains(goal, "the retry helper is implemented") {
+		t.Fatalf("rendered goal dropped clean brief text:\n%s", goal)
+	}
+}
