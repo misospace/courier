@@ -110,20 +110,20 @@ type zaiQuotaLimit struct {
 	Percentage *float64 `json:"percentage"`
 }
 
-// Remaining fetches the quota endpoint and returns the remaining percent of
+// Observe fetches the quota endpoint and returns the remaining percent of
 // the coding-plan prompt pool. The 5-hour window and the weekly window both
 // gate admission, so the reading is the lower of the two and a missing window
 // fails closed.
-func (p *zaiProvider) Remaining(ctx context.Context) (float64, error) {
+func (p *zaiProvider) Observe(ctx context.Context) (Observation, error) {
 	token, err := p.lookup(ctx, p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey)
 	if err != nil {
-		return 0, fmt.Errorf("zai: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
+		return Observation{}, fmt.Errorf("zai: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
 	}
 	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + zaiQuotaPath
 	var document zaiQuotaResponse
 	// The endpoint takes the Coding Plan key verbatim; a Bearer prefix makes it refuse.
 	if err := fetchQuotaDocument(ctx, p.client, endpoint, "zai", token, maxZaiResponseBytes, &document); err != nil {
-		return 0, err
+		return Observation{}, err
 	}
 	// A business failure arrives as HTTP 200 with another code, so the code
 	// decides whether the document is a reading at all.
@@ -132,15 +132,19 @@ func (p *zaiProvider) Remaining(ctx context.Context) (float64, error) {
 		if document.Code != nil {
 			code = *document.Code
 		}
-		return 0, fmt.Errorf("zai: provider returned code %d", code)
+		return Observation{}, fmt.Errorf("zai: provider returned code %d", code)
 	}
 	if document.Success != nil && !*document.Success {
-		return 0, errors.New("zai: provider reported a failed response")
+		return Observation{}, errors.New("zai: provider reported a failed response")
 	}
 	if document.Data == nil {
-		return 0, fmt.Errorf("%w: the quota document carries no window list", ErrInvalid)
+		return Observation{}, fmt.Errorf("%w: the quota document carries no window list", ErrInvalid)
 	}
-	return zaiRemaining(document.Data.Limits)
+	remaining, err := zaiRemaining(document.Data.Limits)
+	if err != nil {
+		return Observation{}, err
+	}
+	return Observation{RemainingPercent: remaining}, nil
 }
 
 // zaiRemaining folds the limit rows into one remaining percent. Both prompt

@@ -100,46 +100,46 @@ type promVectorSample struct {
 	Value json.RawMessage `json:"value"`
 }
 
-// Remaining runs the configured instant query and returns its value as a
+// Observe runs the configured instant query and returns its value as a
 // remaining percent. Anything other than exactly one finite nonnegative value
 // with a plausible evaluation timestamp fails closed.
-func (p *prometheusProvider) Remaining(ctx context.Context) (float64, error) {
+func (p *prometheusProvider) Observe(ctx context.Context) (Observation, error) {
 	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + promQueryPath
 	endpoint += "?" + url.Values{"query": []string{p.cfg.Query}}.Encode()
 	bearer := ""
 	if p.cfg.CredentialSecretName != "" {
 		token, err := p.lookup(ctx, p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey)
 		if err != nil {
-			return 0, fmt.Errorf("prometheus: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
+			return Observation{}, fmt.Errorf("prometheus: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
 		}
 		bearer = "Bearer " + token
 	}
 	var document promResponse
 	if err := fetchQuotaDocument(ctx, p.client, endpoint, "prometheus", bearer, maxPrometheusResponseBytes, &document); err != nil {
-		return 0, err
+		return Observation{}, err
 	}
 	if document.Status != "success" {
-		return 0, fmt.Errorf("prometheus: query returned status %q", document.Status)
+		return Observation{}, fmt.Errorf("prometheus: query returned status %q", document.Status)
 	}
 	ts, value, err := parsePromResult(document.Data)
 	if err != nil {
-		return 0, err
+		return Observation{}, err
 	}
 	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 100 {
-		return 0, fmt.Errorf("%w: sample value %v is outside [0,100]; the query must return remaining percent of usable capacity", ErrInvalid, value)
+		return Observation{}, fmt.Errorf("%w: sample value %v is outside [0,100]; the query must return remaining percent of usable capacity", ErrInvalid, value)
 	}
 	evaluatedAt, ok := promSampleTime(ts)
 	if !ok {
-		return 0, fmt.Errorf("%w: result timestamp %v is not a plausible Unix time", ErrInvalid, ts)
+		return Observation{}, fmt.Errorf("%w: result timestamp %v is not a plausible Unix time", ErrInvalid, ts)
 	}
 	if ahead := time.Until(evaluatedAt); ahead > promFutureSkew {
-		return 0, fmt.Errorf("%w: result is stamped %s ahead of this clock", ErrInvalid, ahead.Round(time.Second))
+		return Observation{}, fmt.Errorf("%w: result is stamped %s ahead of this clock", ErrInvalid, ahead.Round(time.Second))
 	}
 	maxAge := time.Duration(p.cfg.MaxSampleAgeSeconds) * time.Second
 	if age := time.Since(evaluatedAt); age > maxAge {
-		return 0, fmt.Errorf("%w: result was evaluated %s ago, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
+		return Observation{}, fmt.Errorf("%w: result was evaluated %s ago, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
 	}
-	return value, nil
+	return Observation{RemainingPercent: value}, nil
 }
 
 // promSampleTime converts a Prometheus Unix-seconds timestamp, which carries
