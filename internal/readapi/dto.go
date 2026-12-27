@@ -214,9 +214,9 @@ type RunSummary struct {
 	Attempt AttemptState `json:"attempt"`
 	// Heartbeat is the coordinator's liveness evidence for this run.
 	Heartbeat HeartbeatHealth `json:"heartbeat"`
-	// CoordinatorState states whether a coordinator pod is expected and heard
-	// from, derived from durable run status. The run list reads no pods, so
-	// this is never a live pod view.
+	// CoordinatorState states heartbeat freshness and whether a coordinator pod
+	// start was recorded. The run list reads no pods, so this is never a live
+	// pod view.
 	CoordinatorState CoordinatorPresence `json:"coordinatorState"`
 	// Publication is the run's compact publication and verification state.
 	Publication PublicationHealth `json:"publication"`
@@ -290,13 +290,12 @@ type AttemptState struct {
 type CoordinatorPresence struct {
 	// Started states the coordinator container reached Running at least once.
 	Started bool `json:"started"`
-	// Availability is Healthy for a run holding a coordinator pod (Claimed or
-	// Running) whose heartbeat is inside the staleness window, and Stale for one
-	// whose heartbeat is past it. It is Empty once execution ended — a terminal
-	// run, or Verifying (including CI park), where the executor has exited and a
-	// retained heartbeat is history, not current liveness. Everything else is
-	// Unknown: a pod-bearing phase with no heartbeat, a missing or zero stamp, or
-	// a phase with no execution evidence to tie a heartbeat to a live coordinator.
+	// Availability is heartbeat freshness only. It is Stale for a pod-bearing
+	// phase (Claimed or Running) whose heartbeat is past the staleness window.
+	// A fresh heartbeat stays Unknown because a retained heartbeat does not
+	// attest a live coordinator pod, and a missing or zero stamp is Unknown. It
+	// is Empty once execution ended, for a terminal run or Verifying (including
+	// CI park), where a retained heartbeat is history. Everything else is Unknown.
 	Availability Availability `json:"availability"`
 }
 
