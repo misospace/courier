@@ -74,6 +74,20 @@ const (
 	FreshnessUnknown Freshness = "Unknown"
 )
 
+// Incarnation states never attest a current coordinator pod: the durable run
+// object retains its last heartbeat across pod loss, so a heartbeat names only
+// the last-heartbeat incarnation. Historical means a heartbeat is recorded and
+// is history; unknown means the object cannot name any incarnation.
+const (
+	IncarnationHistorical = "historical"
+	IncarnationUnknown    = "unknown"
+
+	IncarnationNoteNoHeartbeat         = "no heartbeat recorded: the run object cannot name the coordinator incarnation"
+	IncarnationNoteHeartbeatHistorical = "heartbeat recorded: it names the last-heartbeat incarnation; the run object cannot attest a current coordinator pod"
+	IncarnationNoteExecutionEnded      = "execution ended: a retained heartbeat is history, not the live incarnation"
+	IncarnationNoteAwaitingReadmission = "awaiting re-admission: a retained heartbeat is history, not a live incarnation"
+)
+
 // Attempt classes answer the list-level question "is this the live attempt at
 // the work, or a record of one that ended?". Every class derives from durable
 // controller state — the phase's terminality, whether the reaper manages that
@@ -238,6 +252,13 @@ func ValidPhase(phase courierv1alpha1.Phase) bool {
 // phaseConsumesCapacity mirrors the operator's admission gate: Claimed and
 // Running runs hold one execution-capacity slot on their lane.
 func phaseConsumesCapacity(phase courierv1alpha1.Phase) bool {
+	return IsCoordinatorPodBearingPhase(phase)
+}
+
+// IsCoordinatorPodBearingPhase mirrors the operator's admission capacity gate:
+// Claimed and Running hold a coordinator pod; exported so internal/controller
+// can pin this projection boundary against its own predicate.
+func IsCoordinatorPodBearingPhase(phase courierv1alpha1.Phase) bool {
 	return phase == courierv1alpha1.PhaseClaimed || phase == courierv1alpha1.PhaseRunning
 }
 

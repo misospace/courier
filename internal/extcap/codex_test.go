@@ -213,24 +213,24 @@ func codexHealthyFrame(t *testing.T) string {
 func TestCodexHealthyReadTakesMinimumRemaining(t *testing.T) {
 	fake := newCodexFake(t, codexHealthyFrame(t))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
-	got, err := p.Remaining(context.Background())
+	obs, err := p.Observe(context.Background())
 	if err != nil {
-		t.Fatalf("Remaining: %v", err)
+		t.Fatalf("Observe: %v", err)
 	}
-	if got != 57.5 {
-		t.Fatalf("Remaining = %v, want 57.5", got)
+	if obs.RemainingPercent != 57.5 {
+		t.Fatalf("RemainingPercent = %v, want 57.5", obs.RemainingPercent)
 	}
 }
 
 func TestCodexSingleBucketView(t *testing.T) {
 	fake := newCodexFake(t, codexFrame(`"planType":"plus","primary":{"usedPercent":25},"secondary":null`))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
-	got, err := p.Remaining(context.Background())
+	obs, err := p.Observe(context.Background())
 	if err != nil {
-		t.Fatalf("Remaining: %v", err)
+		t.Fatalf("Observe: %v", err)
 	}
-	if got != 75 {
-		t.Fatalf("Remaining = %v, want 75", got)
+	if obs.RemainingPercent != 75 {
+		t.Fatalf("RemainingPercent = %v, want 75", obs.RemainingPercent)
 	}
 }
 
@@ -290,18 +290,18 @@ func TestCodexPlanBucketBinding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newCodexFake(t, tc.frame)
 			p := newCodexTestProvider(t, fake, nil)
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			if tc.wantErr {
 				if !errors.Is(err, ErrInvalid) {
-					t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+					t.Fatalf("Observe error = %v, want ErrInvalid", err)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			}
-			if got != tc.want {
-				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			if obs.RemainingPercent != tc.want {
+				t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, tc.want)
 			}
 		})
 	}
@@ -325,12 +325,12 @@ func TestCodexExhaustedAccount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newCodexFake(t, tc.frame)
 			p := newCodexTestProvider(t, fake, staticToken("tok"))
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			if err != nil {
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			}
-			if got != 0 {
-				t.Fatalf("Remaining = %v, want 0", got)
+			if obs.RemainingPercent != 0 {
+				t.Fatalf("RemainingPercent = %v, want 0", obs.RemainingPercent)
 			}
 		})
 	}
@@ -366,18 +366,18 @@ func TestCodexOrdinaryUsagePermission(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newCodexFake(t, tc.frame)
 			p := newCodexTestProvider(t, fake, staticToken("tok"))
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			if tc.wantErr {
 				if !errors.Is(err, ErrInvalid) {
-					t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+					t.Fatalf("Observe error = %v, want ErrInvalid", err)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			}
-			if got != tc.want {
-				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			if obs.RemainingPercent != tc.want {
+				t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, tc.want)
 			}
 		})
 	}
@@ -406,12 +406,12 @@ func TestCodexSpendControlReached(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newCodexFake(t, tc.frame)
 			p := newCodexTestProvider(t, fake, staticToken("tok"))
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			if err != nil {
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			}
-			if got != tc.want {
-				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			if obs.RemainingPercent != tc.want {
+				t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, tc.want)
 			}
 		})
 	}
@@ -446,12 +446,12 @@ func TestCodexSpendCapRemainingPercent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newCodexFake(t, tc.frame)
 			p := newCodexTestProvider(t, fake, staticToken("tok"))
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			if err != nil {
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			}
-			if got != tc.want {
-				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			if obs.RemainingPercent != tc.want {
+				t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, tc.want)
 			}
 		})
 	}
@@ -464,20 +464,20 @@ func TestCodexStaleSpendCap(t *testing.T) {
 	stale := time.Now().Add(-10 * time.Minute).Unix()
 	fake := newCodexFake(t, codexFrame(fmt.Sprintf(`"planType":"plus","primary":{"usedPercent":10},"secondary":null,"individualLimit":{"limit":"1000","remainingPercent":50,"resetsAt":%d}`, stale)))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if !errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want ErrStaleObservation", err)
+		t.Fatalf("Observe error = %v, want ErrStaleObservation", err)
 	}
 
 	fresh := time.Now().Add(time.Hour).Unix()
 	fake = newCodexFake(t, codexFrame(fmt.Sprintf(`"planType":"plus","primary":{"usedPercent":10},"secondary":null,"individualLimit":{"limit":"1000","remainingPercent":50,"resetsAt":%d}`, fresh)))
 	p = newCodexTestProvider(t, fake, staticToken("tok"))
-	got, err := p.Remaining(context.Background())
+	obs, err := p.Observe(context.Background())
 	if err != nil {
-		t.Fatalf("Remaining with a fresh cap reset: %v", err)
+		t.Fatalf("Observe with a fresh cap reset: %v", err)
 	}
-	if got != 50 {
-		t.Fatalf("Remaining = %v, want 50: the fresh cap still bounds the reading", got)
+	if obs.RemainingPercent != 50 {
+		t.Fatalf("RemainingPercent = %v, want 50: the fresh cap still bounds the reading", obs.RemainingPercent)
 	}
 }
 
@@ -516,18 +516,18 @@ func TestCodexPlanType(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newCodexFake(t, tc.frame)
 			p := newCodexTestProvider(t, fake, staticToken("tok"))
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			if tc.wantErr {
 				if !errors.Is(err, ErrInvalid) {
-					t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+					t.Fatalf("Observe error = %v, want ErrInvalid", err)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			}
-			if got != tc.want {
-				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			if obs.RemainingPercent != tc.want {
+				t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, tc.want)
 			}
 		})
 	}
@@ -568,18 +568,18 @@ func TestCodexAccountBinding(t *testing.T) {
 			if err != nil {
 				t.Fatalf("newCodexProvider: %v", err)
 			}
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			if tc.wantErr {
 				if !errors.Is(err, ErrInvalid) {
-					t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+					t.Fatalf("Observe error = %v, want ErrInvalid", err)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			}
-			if got != 90 {
-				t.Fatalf("Remaining = %v, want 90", got)
+			if obs.RemainingPercent != 90 {
+				t.Fatalf("RemainingPercent = %v, want 90", obs.RemainingPercent)
 			}
 		})
 	}
@@ -615,18 +615,18 @@ func TestCodexUsedPercent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newCodexFake(t, tc.frame)
 			p := newCodexTestProvider(t, fake, staticToken("tok"))
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			if tc.wantErr {
 				if !errors.Is(err, ErrInvalid) {
-					t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+					t.Fatalf("Observe error = %v, want ErrInvalid", err)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			}
-			if got != tc.want {
-				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			if obs.RemainingPercent != tc.want {
+				t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, tc.want)
 			}
 		})
 	}
@@ -674,9 +674,9 @@ func TestCodexInvalidObservations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newCodexFake(t, tc.frame)
 			p := newCodexTestProvider(t, fake, staticToken("tok"))
-			_, err := p.Remaining(context.Background())
+			_, err := p.Observe(context.Background())
 			if !errors.Is(err, ErrInvalid) {
-				t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+				t.Fatalf("Observe error = %v, want ErrInvalid", err)
 			}
 		})
 	}
@@ -686,9 +686,9 @@ func TestCodexStaleWindow(t *testing.T) {
 	resets := time.Now().Add(-10 * time.Minute).Unix()
 	fake := newCodexFake(t, codexFrame(fmt.Sprintf(`"planType":"plus","primary":{"usedPercent":10,"resetsAt":%d},"secondary":null`, resets)))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if !errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want ErrStaleObservation", err)
+		t.Fatalf("Observe error = %v, want ErrStaleObservation", err)
 	}
 }
 
@@ -698,12 +698,12 @@ func TestCodexFreshWindowResetsInFuture(t *testing.T) {
 	resets := time.Now().Add(time.Hour).Unix()
 	fake := newCodexFake(t, codexFrame(fmt.Sprintf(`"planType":"plus","primary":{"usedPercent":10,"resetsAt":%d},"secondary":null`, resets)))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
-	got, err := p.Remaining(context.Background())
+	obs, err := p.Observe(context.Background())
 	if err != nil {
-		t.Fatalf("Remaining: %v", err)
+		t.Fatalf("Observe: %v", err)
 	}
-	if got != 90 {
-		t.Fatalf("Remaining = %v, want 90", got)
+	if obs.RemainingPercent != 90 {
+		t.Fatalf("RemainingPercent = %v, want 90", obs.RemainingPercent)
 	}
 }
 
@@ -714,12 +714,12 @@ func TestCodexWindowResetInsideTolerance(t *testing.T) {
 	resets := time.Now().Add(-30 * time.Second).Unix()
 	fake := newCodexFake(t, codexFrame(fmt.Sprintf(`"planType":"plus","primary":{"usedPercent":10,"resetsAt":%d},"secondary":null`, resets)))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
-	got, err := p.Remaining(context.Background())
+	obs, err := p.Observe(context.Background())
 	if err != nil {
-		t.Fatalf("Remaining: %v", err)
+		t.Fatalf("Observe: %v", err)
 	}
-	if got != 90 {
-		t.Fatalf("Remaining = %v, want 90", got)
+	if obs.RemainingPercent != 90 {
+		t.Fatalf("RemainingPercent = %v, want 90", obs.RemainingPercent)
 	}
 }
 
@@ -751,22 +751,22 @@ func TestCodexStaleToleranceBoundary(t *testing.T) {
 			fake := newCodexFake(t, codexFrame(fmt.Sprintf(bucket, resets)))
 			p := newCodexTestProvider(t, fake, staticToken("tok"))
 			p.now = func() time.Time { return fixed }
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			if tc.stale {
 				if !errors.Is(err, ErrStaleObservation) {
-					t.Fatalf("Remaining error = %v, want ErrStaleObservation", err)
+					t.Fatalf("Observe error = %v, want ErrStaleObservation", err)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			}
 			want := 90.0
 			if tc.capital {
 				want = 50
 			}
-			if got != want {
-				t.Fatalf("Remaining = %v, want %v", got, want)
+			if obs.RemainingPercent != want {
+				t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, want)
 			}
 		})
 	}
@@ -775,12 +775,12 @@ func TestCodexStaleToleranceBoundary(t *testing.T) {
 func TestCodexRPCErrorIsProviderError(t *testing.T) {
 	fake := newCodexFake(t, `{"id":2,"error":{"code":-32000,"message":"chatgpt authentication required"}}`)
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want provider error")
+		t.Fatal("Observe error = nil, want provider error")
 	}
 	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want plain provider error", err)
+		t.Fatalf("Observe error = %v, want plain provider error", err)
 	}
 	if strings.Contains(err.Error(), "chatgpt authentication required") {
 		t.Fatalf("error quoted the provider message body: %v", err)
@@ -791,12 +791,12 @@ func TestCodexRejectedHandshakeIsProviderError(t *testing.T) {
 	fake := newCodexFake(t, "")
 	fake.rejectWith(http.StatusUnauthorized)
 	p := newCodexTestProvider(t, fake, staticToken("sekrit-app-server-token"))
-	_, err := p.Remaining(context.Background())
+	_, err := p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want provider error")
+		t.Fatal("Observe error = nil, want provider error")
 	}
 	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want plain provider error", err)
+		t.Fatalf("Observe error = %v, want plain provider error", err)
 	}
 	if strings.Contains(err.Error(), "sekrit-app-server-token") {
 		t.Fatalf("error leaked the capability token: %v", err)
@@ -809,8 +809,8 @@ func TestCodexRejectedHandshakeIsProviderError(t *testing.T) {
 func TestCodexHandshakeOrder(t *testing.T) {
 	fake := newCodexFake(t, codexHealthyFrame(t))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
-	if _, err := p.Remaining(context.Background()); err != nil {
-		t.Fatalf("Remaining: %v", err)
+	if _, err := p.Observe(context.Background()); err != nil {
+		t.Fatalf("Observe: %v", err)
 	}
 	_, _, _, methods := fake.seen()
 	want := []string{"initialize", "initialized", "account/rateLimits/read"}
@@ -831,8 +831,8 @@ func TestCodexHandshakeOrder(t *testing.T) {
 func TestCodexInitializedNotificationCarriesNoParams(t *testing.T) {
 	fake := newCodexFake(t, codexHealthyFrame(t))
 	p := newCodexTestProvider(t, fake, staticToken("tok"))
-	if _, err := p.Remaining(context.Background()); err != nil {
-		t.Fatalf("Remaining: %v", err)
+	if _, err := p.Observe(context.Background()); err != nil {
+		t.Fatalf("Observe: %v", err)
 	}
 	frames := fake.sentFrames()
 	if len(frames) != 3 {
@@ -873,12 +873,12 @@ func TestCodexInitializeResult(t *testing.T) {
 			fake := newCodexFake(t, codexHealthyFrame(t))
 			fake.setInitializeResult(tc.frame)
 			p := newCodexTestProvider(t, fake, nil)
-			_, err := p.Remaining(context.Background())
+			_, err := p.Observe(context.Background())
 			if !errors.Is(err, ErrInvalid) {
-				t.Fatalf("Remaining error = %v, want ErrInvalid", err)
+				t.Fatalf("Observe error = %v, want ErrInvalid", err)
 			}
 			if !strings.Contains(err.Error(), tc.wantErrText) {
-				t.Fatalf("Remaining error = %v, want containing %q", err, tc.wantErrText)
+				t.Fatalf("Observe error = %v, want containing %q", err, tc.wantErrText)
 			}
 		})
 	}
@@ -892,8 +892,8 @@ func TestCodexInitializeResult(t *testing.T) {
 func TestCodexNoBearerAndNoOrigin(t *testing.T) {
 	fake := newCodexFake(t, codexHealthyFrame(t))
 	p := newCodexTestProvider(t, fake, staticToken("app-server-capability-token"))
-	if _, err := p.Remaining(context.Background()); err != nil {
-		t.Fatalf("Remaining: %v", err)
+	if _, err := p.Observe(context.Background()); err != nil {
+		t.Fatalf("Observe: %v", err)
 	}
 	_, auth, origin, _ := fake.seen()
 	if auth != "" {
@@ -976,9 +976,9 @@ func TestCodexDialErrorQuotesNoURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCodexProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want transport error")
+		t.Fatal("Observe error = nil, want transport error")
 	}
 	if strings.Contains(err.Error(), "secret-socket-path") || strings.Contains(err.Error(), "unix://") {
 		t.Fatalf("transport error quoted the socket endpoint: %v", err)
