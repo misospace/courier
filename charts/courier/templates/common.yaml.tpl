@@ -199,18 +199,27 @@
 {{- range $binding := $lanes }}
 {{- $bindingArg := printf "%s:%s" $binding.queueLane $binding.laneProfile }}
 {{- $fallbacks := $binding.fallbackQueueLanes | default (list) }}
+{{- $fallbackNames := list }}
+{{- $useShorthand := and (not $multiple) (not $binding.agentName) (gt (len $fallbacks) 0) }}
 {{- if $fallbacks }}
 {{- $agent := $binding.agentName | default (ternary (printf "%s-%s" $dispatch.agentName $binding.queueLane) $dispatch.agentName $multiple) }}
-{{- $fallbackNames := list }}
 {{- range $fallback := $fallbacks }}
 {{- $fallbackNames = append $fallbackNames (trim (printf "%v" $fallback)) }}
 {{- end }}
+{{- if not $useShorthand }}
 {{- $bindingArg = printf "%s:%s:%s" $binding.queueLane $binding.laneProfile $agent }}
 {{- $bindingArg = printf "%s:%s" $bindingArg (join "," $fallbackNames) }}
+{{- end }}
 {{- else if $binding.agentName }}
 {{- $bindingArg = printf "%s:%s" $bindingArg $binding.agentName }}
 {{- end }}
+{{- if $useShorthand }}
+{{- $args = append $args (printf "--dispatch-queue-lane=%s" $binding.queueLane) }}
+{{- $args = append $args (printf "--dispatch-lane=%s" $binding.laneProfile) }}
+{{- $args = append $args (printf "--dispatch-fallback-queue-lanes=%s" (join "," $fallbackNames)) }}
+{{- else }}
 {{- $args = append $args (printf "--dispatch-lane-binding=%s" $bindingArg) }}
+{{- end }}
 {{- if and $binding.rebaseExecutor (not $hasDispatchRebaseExecutor) (not $hasDispatchRebaseLane) }}
 {{- $args = append $args (printf "--dispatch-rebase-executor=%s" $binding.agentName) }}
 {{- end }}

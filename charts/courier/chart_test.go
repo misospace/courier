@@ -1924,8 +1924,9 @@ func TestChartRendersMultipleLaneBindings(t *testing.T) {
 }
 
 // TestChartRendersDispatchFallbackQueueLanes pins the rendering of a lane
-// binding's fallback queue lanes: the binding arg grows a fourth segment
-// naming them, and it carries the agent identity the binding resolves to.
+// binding's fallback queue lanes. A single implicit binding keeps the bare
+// shorthand so its durable source identity does not change; explicit and
+// multi-binding forms carry the resolved agent identity.
 func TestChartRendersDispatchFallbackQueueLanes(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is not installed")
@@ -1946,11 +1947,16 @@ func TestChartRendersDispatchFallbackQueueLanes(t *testing.T) {
 		"--set", "dispatch.lanes[0].fallbackQueueLanes[1]=remote",
 	)
 	for _, want := range []string{
-		"--dispatch-lane-binding=frontier:frontier:example-agent:local,remote",
+		"--dispatch-queue-lane=frontier",
+		"--dispatch-lane=frontier",
+		"--dispatch-fallback-queue-lanes=local,remote",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("chart output is missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "--dispatch-lane-binding") {
+		t.Fatalf("single implicit fallback binding unexpectedly uses lane-binding form:\n%s", out)
 	}
 
 	out = runHelm(t, chartDir, "template", "courier", ".",
@@ -1975,10 +1981,27 @@ func TestChartRendersDispatchFallbackQueueLanes(t *testing.T) {
 		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
 		"--set", "dispatch.lanes[0].queueLane=frontier",
 		"--set", "dispatch.lanes[0].laneProfile=frontier",
+		"--set", "dispatch.lanes[0].agentName=courier-frontier",
+		"--set", "dispatch.lanes[0].fallbackQueueLanes[0]=local",
+	)
+	if !strings.Contains(out, "--dispatch-lane-binding=frontier:frontier:courier-frontier:local") {
+		t.Fatalf("chart output is missing the explicit-agent fallback binding arg:\n%s", out)
+	}
+
+	out = runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.lanes[0].queueLane=frontier",
+		"--set", "dispatch.lanes[0].laneProfile=frontier",
 		"--set-string", "dispatch.lanes[0].fallbackQueueLanes[0]= local ",
 	)
-	if !strings.Contains(out, "--dispatch-lane-binding=frontier:frontier:example-agent:local") {
+	if !strings.Contains(out, "--dispatch-fallback-queue-lanes=local") {
 		t.Fatalf("chart output did not trim the fallback queue lane:\n%s", out)
+	}
+	if strings.Contains(out, "--dispatch-lane-binding") {
+		t.Fatalf("single implicit fallback binding unexpectedly uses lane-binding form:\n%s", out)
 	}
 }
 
