@@ -53,8 +53,10 @@ const (
 	// EnvRebaseAssistMaxFileBytes and EnvRebaseAssistMaxDiffBytes carry the
 	// operator's prompt bounds for the model-assisted rebase (#1095). They
 	// are emitted only on the pods that resolve conflicts — rebase and
-	// fix-pr — and only when the capability is enabled and a bound is
-	// configured; absence means the built-in default.
+	// fix-pr. A rebase pod carries them only when the capability is enabled;
+	// a fix-pr pod carries them whenever a bound is configured, because its
+	// pre-flight classifies oversized conflicts with no model resolver at
+	// all. Absence means the built-in default.
 	EnvRebaseAssistMaxFileBytes = "COURIER_REBASE_ASSIST_MAX_FILE_BYTES"
 	EnvRebaseAssistMaxDiffBytes = "COURIER_REBASE_ASSIST_MAX_DIFF_BYTES"
 )
@@ -121,9 +123,12 @@ type PodConfig struct {
 	// operator's prompt bounds for the model-assisted rebase (#1095),
 	// rendered as COURIER_REBASE_ASSIST_MAX_FILE_BYTES and
 	// COURIER_REBASE_ASSIST_MAX_DIFF_BYTES on the pods that resolve
-	// conflicts. A conflicted file over the file bound is never sent
-	// truncated: the conflict routes to a full-context worker instead.
-	// Zero means the built-in default and renders nothing.
+	// conflicts: a rebase pod only when the capability is enabled, a fix-pr
+	// pod whenever a bound is configured, because its pre-flight classifies
+	// oversized conflicts with no model resolver at all. A conflicted file
+	// over the file bound is never sent truncated: the conflict routes to a
+	// full-context worker instead. Zero means the built-in default and
+	// renders nothing.
 	RebaseAssistMaxFileBytes int
 	RebaseAssistMaxDiffBytes int
 	// ModelGatewayURL is the OpenAI-compatible model gateway API root the
@@ -523,11 +528,13 @@ func podEnvironment(invocation Invocation, executorName string, config PodConfig
 	}
 	// The prompt bounds ride the pods that resolve conflicts (#1095): a
 	// rebase pod and the fix-pr pod whose pre-flight replays the branch.
-	// The fix-pr pod carries the bounds without the assist flag, because
-	// its pre-flight still runs the closed mechanical rules — the bounds
-	// decide which conflicts a model prompt could never carry whole.
-	if config.RebaseModelAssist &&
-		(invocation.Mode == courierv1alpha1.ModeRebase || invocation.Mode == courierv1alpha1.ModeFixPR) {
+	// The fix-pr pre-flight classifies oversized conflicts with no model
+	// resolver at all, so its pod carries the bounds independently of the
+	// assist capability — the bounds decide which conflicts a model prompt
+	// could never carry whole. The rebase pod keeps the capability gate:
+	// there, absence stays the fail-closed default.
+	if invocation.Mode == courierv1alpha1.ModeFixPR ||
+		(config.RebaseModelAssist && invocation.Mode == courierv1alpha1.ModeRebase) {
 		if config.RebaseAssistMaxFileBytes > 0 {
 			values = append(values, corev1.EnvVar{Name: EnvRebaseAssistMaxFileBytes, Value: strconv.Itoa(config.RebaseAssistMaxFileBytes)})
 		}

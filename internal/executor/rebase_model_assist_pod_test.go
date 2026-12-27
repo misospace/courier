@@ -110,9 +110,11 @@ func TestBuildCoordinatorPodCarriesRebaseModelAssistEnv(t *testing.T) {
 }
 
 // The prompt bounds ride the pods that resolve conflicts: a rebase pod and
-// the fix-pr pod whose pre-flight replays the branch. They are emitted only
-// when the capability is enabled and a bound is configured — absence means
-// the built-in default — and never on a resolve-issue or contribute pod.
+// the fix-pr pod whose pre-flight replays the branch. The rebase pod carries
+// them only when the capability is enabled — absence means the built-in
+// default — and the fix-pr pod carries them whenever a bound is configured,
+// because its pre-flight classifies oversized conflicts with no model
+// resolver. Neither rides a resolve-issue or contribute pod.
 func TestBuildCoordinatorPodCarriesRebaseAssistBounds(t *testing.T) {
 	lane := &courierv1alpha1.LaneProfile{
 		ObjectMeta: metav1.ObjectMeta{Name: "local", Namespace: "runs"},
@@ -159,6 +161,29 @@ func TestBuildCoordinatorPodCarriesRebaseAssistBounds(t *testing.T) {
 		if got := values[diffEnv]; got.Value != "65536" {
 			t.Fatalf("%s pod %s = %+v, want the configured diff bound", mode, diffEnv, got)
 		}
+	}
+
+	// A fix-pr pod carries the bounds with the capability disabled: its
+	// pre-flight replays the branch with the closed mechanical rules and no
+	// model resolver, and still classifies oversized conflicts against the
+	// operator's configured bounds. It never carries the assist flag.
+	disabledFixPR, err := BuildCoordinatorPod(runFor(courierv1alpha1.ModeFixPR), lane, PodConfig{
+		Image:                    "example/test",
+		RebaseAssistMaxFileBytes: 131072,
+		RebaseAssistMaxDiffBytes: 65536,
+	})
+	if err != nil {
+		t.Fatalf("BuildCoordinatorPod(fix-pr, disabled) error = %v", err)
+	}
+	values := envByName(disabledFixPR)
+	if got := values[fileEnv]; got.Value != "131072" {
+		t.Fatalf("disabled fix-pr pod %s = %+v, want the configured file bound", fileEnv, got)
+	}
+	if got := values[diffEnv]; got.Value != "65536" {
+		t.Fatalf("disabled fix-pr pod %s = %+v, want the configured diff bound", diffEnv, got)
+	}
+	if _, ok := values["COURIER_REBASE_MODEL_ASSIST"]; ok {
+		t.Fatal("a fix-pr pod must not carry the assist flag")
 	}
 
 	// A pod of another mode never carries the bounds: they configure the
