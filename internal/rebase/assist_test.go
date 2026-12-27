@@ -336,6 +336,53 @@ func TestAssistOversizedConflictResolvesUnderRaisedBound(t *testing.T) {
 	}
 }
 
+// contentBoundConflictFile renders one conflicted file past the engine's
+// fixed 4 MiB conflict-content bound but under the raised prompt bound a
+// test configures: the largest input the assist path must refuse whole,
+// whatever prompt bound an operator configures.
+func contentBoundConflictFile(value string) string {
+	var b strings.Builder
+	b.WriteString("package main\n\nfunc main() {\n")
+	for i := 0; i < 70000; i++ {
+		fmt.Fprintf(&b, "\t// filler %d keeps the conflicted file past the content bound\n", i)
+	}
+	fmt.Fprintf(&b, "\tx := %s\n\t_ = x\n}\n", value)
+	b.WriteString("// TAIL-MARKER\n")
+	return b.String()
+}
+
+// The engine's fixed conflict-content bound governs what the assist path can
+// ever produce: a resolution over it is never written, and a conflicted file
+// over it is never mechanically classified. Raising the prompt bound past the
+// content bound therefore cannot pull such a file into a model turn: the
+// conflict is oversized input from the first round, with or without a
+// resolver, and routes to a full-context worker.
+func TestAssistOversizedPastContentBoundRoutesFullContext(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"big.go": contentBoundConflictFile("3")},
+		map[string]string{"big.go": contentBoundConflictFile("2")},
+	)
+	resolver := &fakeResolver{res: &AssistResolution{
+		Files: map[string]string{"big.go": contentBoundConflictFile("5")},
+		Model: "litellm/test-model",
+	}}
+	result := executeAssistedWith(t, f, f.head, resolver, func(opts *Options) {
+		opts.AssistMaxFileBytes = 8 << 20
+	})
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if resolver.calls != 0 {
+		t.Fatalf("resolver calls = %d, want no model turn: the file is past the content bound whatever the prompt bound", resolver.calls)
+	}
+	if result.Conflict == nil || !result.Conflict.OversizedInput {
+		t.Fatalf("conflict = %#v, want the oversized-input verdict", result.Conflict)
+	}
+	if !strings.Contains(result.Reason, "content bound") || !strings.Contains(result.Reason, "full-context") {
+		t.Fatalf("reason = %q, want the content-bound and full-context routing", result.Reason)
+	}
+}
+
 // The diff bound is operator configuration too: a smaller bound truncates
 // the prompt's diff evidence to exactly that many bytes.
 func TestAssistDiffBoundIsConfigurable(t *testing.T) {

@@ -178,6 +178,21 @@ func (o Options) AssistDiffByteLimit() int {
 	return DefaultAssistMaxDiffBytes
 }
 
+// AssistOversizedFileLimit returns the effective bound that classifies a
+// rejected conflicted file as oversized input: the stricter of the
+// operator's prompt bound and the engine's fixed conflict-content bound.
+// A resolution over maxConflictFileBytes is never written, and a conflicted
+// file over that bound is never mechanically classified, so a file past the
+// content bound cannot close on the assist path whatever the prompt bound
+// says. Such a conflict is an input-size limitation the full-context worker
+// owns.
+func (o Options) AssistOversizedFileLimit() int {
+	if limit := o.AssistFileByteLimit(); limit <= maxConflictFileBytes {
+		return limit
+	}
+	return maxConflictFileBytes
+}
+
 // ConflictReport is the human decision evidence a semantic-conflict outcome
 // carries: which files conflicted and why they are not mechanical.
 type ConflictReport struct {
@@ -189,7 +204,7 @@ type ConflictReport struct {
 	// decision.
 	Reason string `json:"reason"`
 	// OversizedInput reports that the conflict was not a decision at all:
-	// a conflicted file was over the model prompt bound, so it was never
+	// a conflicted file was over the effective assist bound, so it was never
 	// sent truncated and the conflict needs a full-context worker instead
 	// of a human ruling.
 	OversizedInput bool `json:"oversizedInput,omitempty"`

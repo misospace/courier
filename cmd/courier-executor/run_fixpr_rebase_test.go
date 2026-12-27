@@ -104,28 +104,49 @@ func oversizedConflictFile(value string) string {
 	return b.String()
 }
 
+// midBoundConflictFile renders one conflicted file between a configured
+// 32 KiB prompt bound and the 64 KiB built-in default: oversized under the
+// configured bound, whole under the default.
+func midBoundConflictFile(value string) string {
+	var b strings.Builder
+	b.WriteString("package main\n\nfunc main() {\n")
+	for i := 0; i < 700; i++ {
+		fmt.Fprintf(&b, "\t// filler %d keeps the conflicted file between the bounds\n", i)
+	}
+	fmt.Fprintf(&b, "\tx := %s\n\t_ = x\n}\n", value)
+	b.WriteString("// TAIL-MARKER\n")
+	return b.String()
+}
+
 // remoteWithOversizedConflictingBranch is a bare remote whose PR branch and
 // a later main commit edit the same line of a file that is past the model
 // prompt bound: the conflict is real, and no single model prompt can carry
 // the file whole.
 func remoteWithOversizedConflictingBranch(t *testing.T, root string) string {
+	return remoteWithConflictingBranchFile(t, root, oversizedConflictFile)
+}
+
+// remoteWithConflictingBranchFile is a bare remote whose PR branch and a
+// later main commit edit the same line of a file the renderer produces: the
+// conflict is real, and the renderer decides the file's size class.
+func remoteWithConflictingBranchFile(t *testing.T, root string, file func(string) string) string {
 	t.Helper()
 	remote := filepath.Join(root, "remote.git")
 	source := filepath.Join(root, "source")
 	runGit(t, root, "init", "--bare", remote)
 	runGit(t, root, "init", source)
 	configureGit(t, source)
-	write(t, filepath.Join(source, "big.go"), oversizedConflictFile("1"))
+	write(t, filepath.Join(source, "big.go"), file("1"))
 	commit(t, source, "base: shared big file")
 	runGit(t, source, "branch", "-M", "main")
 	runGit(t, source, "remote", "add", "origin", remote)
 	runGit(t, source, "push", "-u", "origin", "main")
 	runGit(t, source, "checkout", "-b", rebasePreflightBranch)
-	write(t, filepath.Join(source, "big.go"), oversizedConflictFile("2"))
+	write(t, filepath.Join(source, "big.go"), file("2"))
 	commit(t, source, "work: pr big file")
 	runGit(t, source, "push", "origin", rebasePreflightBranch)
 	runGit(t, source, "checkout", "main")
-	write(t, filepath.Join(source, "big.go"), oversizedConflictFile("3"))
+	write(t, filepath.Join(source, "big.go"), file("3"))
 	commit(t, source, "base: main big file")
 	runGit(t, source, "push", "origin", "main")
 	return remote
@@ -203,6 +224,49 @@ func TestRunFixPRConflictingBranchOversizedInputRoutesToFullContext(t *testing.T
 	content, code := gitResult(t, remote, "show", finalHead+":big.go")
 	if code != 0 || strings.Contains(content, "<<<<<<<") {
 		t.Fatalf("published big.go still carries conflict markers (code %d): %q", code, content)
+	}
+}
+
+// TestRunFixPRConflictingBranchConfiguredBoundRoutesOversized pins the #1095
+// configuration path end to end: a fix-pr run with the assist capability off
+// still carries the operator's configured prompt bound, and its pre-flight
+// classifies an oversized conflict against that bound rather than the built-in
+// default. The file sits between the configured 32 KiB bound and the 64 KiB
+// default: under the default it is a whole file the mechanical rules decline,
+// and the run ends for a human; under the configured bound it is oversized
+// input routed to the full-context worker.
+func TestRunFixPRConflictingBranchConfiguredBoundRoutesOversized(t *testing.T) {
+	root := t.TempDir()
+	remote := remoteWithConflictingBranchFile(t, root, midBoundConflictFile)
+	preRunHead := remoteHeadSHA(t, remote, rebasePreflightBranch)
+
+	prServer, prState := fakeForgePullRequestServer(t)
+	write(t, prState, fixPRMergeStateFixtureJSON(preRunHead, false, "dirty"))
+
+	fakeOpenCode := writeFixPRMergeResolvingCoordinator(t, root, prState)
+	setFixPREnv(t, root, remote, prServer.URL, fakeOpenCode)
+	t.Setenv("COURIER_REBASE_ASSIST_MAX_FILE_BYTES", "32768")
+
+	var output bytes.Buffer
+	var errorsOut bytes.Buffer
+	if code := run(context.Background(), &output, &errorsOut); code != exitSuccess {
+		t.Fatalf("run exit code = %d, want %d; stdout=%q stderr=%q", code, exitSuccess, output.String(), errorsOut.String())
+	}
+	stdout := output.String()
+	if !strings.Contains(stdout, `"event":"rebase.preflight"`) || !strings.Contains(stdout, `"status":"full-context"`) {
+		t.Fatalf("output missing the full-context pre-flight event: %q", stdout)
+	}
+	if !strings.Contains(stdout, "prompt bound") {
+		t.Fatalf("the full-context event must carry its reason: %q", stdout)
+	}
+	if strings.Contains(stdout, `"phase":"NeedsHuman"`) || strings.Contains(stdout, `"outcome":"needs_decision"`) {
+		t.Fatalf("a configured-bound oversized conflict must never end the run for a human: %q", stdout)
+	}
+	if !strings.Contains(stdout, `"phase":"Verifying"`) {
+		t.Fatalf("the resolved merge must hand off as Verifying: %q", stdout)
+	}
+	if _, err := os.Stat(filepath.Join(root, "scratch", "coordinator-ran")); err != nil {
+		t.Fatalf("coordinator did not run: the conflict must reach the full-context worker (stat error %v)", err)
 	}
 }
 

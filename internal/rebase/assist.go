@@ -242,13 +242,15 @@ func lockfileToolHint(paths []string) string {
 // there is no subagent fan-out on the rebase path, because every extra
 // model turn widens the surface a replay must trust before it may publish.
 func assistRound(ctx context.Context, w *git.Workspace, opts Options, origHead string, rejected []string, report *AssistReport) error {
-	// A conflicted file over the prompt bound is an input-size limitation,
-	// not a decision a model can make from truncated evidence: the model is
-	// never asked, and the conflict is routed to a full-context worker.
-	if path, size, ok := oversizedRejectedFile(w.Directory, rejected, opts.AssistFileByteLimit()); ok {
+	// A conflicted file over the effective assist bound is an input-size
+	// limitation, not a decision a model can make from truncated evidence:
+	// the model is never asked, and the conflict is routed to a full-context
+	// worker.
+	limit := opts.AssistOversizedFileLimit()
+	if path, size, ok := oversizedRejectedFile(w.Directory, rejected, limit); ok {
 		return &semanticError{
 			files:     rejected,
-			reason:    oversizedConflictReason(path, size, opts.AssistFileByteLimit()),
+			reason:    oversizedConflictReason(path, size, limit, opts.AssistFileByteLimit()),
 			oversized: true,
 		}
 	}
@@ -524,7 +526,7 @@ func boundedFileContentWithLimit(directory, path string, limit int) (string, err
 }
 
 // oversizedRejectedFile reports the first rejected conflicted regular file
-// whose size exceeds the effective prompt bound, with its true size. A path
+// whose size exceeds the effective assist bound, with its true size. A path
 // that is not a regular file, or that cannot be stated at all, is left to the
 // engine's existing refusal paths: only a regular file's size makes an input
 // oversized.
@@ -542,13 +544,19 @@ func oversizedRejectedFile(directory string, rejected []string, limit int) (path
 	return "", 0, false
 }
 
-// oversizedConflictReason names the file over the prompt bound and routes the
-// conflict to a full-context worker: an input-size limitation is not a
-// decision a human has to make, and it never reaches the model as truncated
-// evidence.
-func oversizedConflictReason(path string, size int64, limit int) string {
-	return fmt.Sprintf("conflicted file %q is %d bytes, over the %d-byte model prompt bound; the conflict needs a full-context worker",
-		boundPath(path, maxOversizedPathBytes), size, limit)
+// oversizedConflictReason names the file over the effective assist bound and
+// routes the conflict to a full-context worker: an input-size limitation is
+// not a decision a human has to make, and it never reaches the model as
+// truncated evidence. The named bound is the one the file exceeded: the
+// operator's prompt bound when it is the stricter, the engine's fixed
+// conflict-content bound when the prompt bound reached past it.
+func oversizedConflictReason(path string, size int64, limit, promptBound int) string {
+	bound := "model prompt bound"
+	if limit < promptBound {
+		bound = "conflict content bound"
+	}
+	return fmt.Sprintf("conflicted file %q is %d bytes, over the %d-byte %s; the conflict needs a full-context worker",
+		boundPath(path, maxOversizedPathBytes), size, limit, bound)
 }
 
 // boundPath truncates a conflicted path at a rune boundary, so a bounded

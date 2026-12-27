@@ -18,8 +18,8 @@ type semanticError struct {
 	files  []string
 	reason string
 	// oversized marks the conflict as an input-size limitation rather than a
-	// decision: a conflicted file was over the model prompt bound, so it was
-	// never sent truncated and the conflict needs a full-context worker
+	// decision: a conflicted file was over the effective assist bound, so it
+	// was never sent truncated and the conflict needs a full-context worker
 	// instead of a human ruling.
 	oversized bool
 }
@@ -129,15 +129,15 @@ func resolveConflicts(ctx context.Context, w *git.Workspace, opts Options, origH
 			}
 		}
 		if len(rejected) > 0 {
-			// A rejected file over the prompt bound is an input-size
+			// A rejected file over the effective assist bound is an input-size
 			// limitation, not a decision: the model is never asked with
 			// truncated evidence, and the conflict is routed to a
 			// full-context worker.
-			limit := opts.AssistFileByteLimit()
+			limit := opts.AssistOversizedFileLimit()
 			if path, size, oversized := oversizedRejectedFile(w.Directory, rejected, limit); oversized {
 				return &semanticError{
 					files:     rejected,
-					reason:    oversizedConflictReason(path, size, limit),
+					reason:    oversizedConflictReason(path, size, limit, opts.AssistFileByteLimit()),
 					oversized: true,
 				}
 			}

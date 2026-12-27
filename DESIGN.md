@@ -4825,13 +4825,20 @@ The operator configures the prompt's size bounds (#1095) with the manager flags
 The defaults are 64 KiB of one conflicted file and 32 KiB of one side's diff.
 The pods that resolve conflicts (rebase and fix-pr) receive the values as
 `COURIER_REBASE_ASSIST_MAX_FILE_BYTES` and `COURIER_REBASE_ASSIST_MAX_DIFF_BYTES`.
+A fix-pr pod carries them whenever a bound is configured, because its
+pre-flight classifies oversized conflicts with no model resolver. A rebase pod
+carries them only when the capability is enabled.
 The manager refuses a negative bound at startup, and the executor fails the run
 closed when an environment value is malformed. The diff bound truncates prompt
 evidence and names the truncation. The file bound never truncates a conflicted
-file, because a model cannot resolve a file it only saw a prefix of. A rejected
-conflicted file over the file bound stops the round as an oversized input
-instead. The model is never asked, and the conflict is routed to a full-context
-worker rather than to a human decision. The model-assist enablement variables
+file, because a model cannot resolve a file it only saw a prefix of. The
+oversized classification uses the effective file bound: the stricter of the
+configured file bound and the engine's fixed 4 MiB conflict-content bound. A
+resolution over the content bound is never written, and a conflicted file over
+it is never mechanically classified. Such a file cannot close on the assist
+path at any prompt bound. A rejected conflicted file over the effective bound
+stops the round as an oversized input instead. The model is never asked, and
+the conflict is routed to a full-context worker rather than to a human decision. The model-assist enablement variables
 are rendered into rebase-run coordinator pods only, and only for runs whose
 durable Dispatch receipt carries the validated per-hand-out
 grant; a gateway API key rides a SecretKeyRef in the shared credential

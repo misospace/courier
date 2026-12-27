@@ -501,7 +501,10 @@ operator configures both bounds with the manager flags
 `COURIER_REBASE_ASSIST_MAX_FILE_BYTES` and `COURIER_REBASE_ASSIST_MAX_DIFF_BYTES`.
 Zero is the default and keeps the built-in bound. The manager refuses a
 negative value at startup, and the executor fails the run closed when an
-environment value is malformed.
+environment value is malformed. A fix-pr pod carries the bounds whenever a
+bound is configured, because its pre-flight classifies oversized conflicts
+with no model resolver. A rebase pod carries them only when the capability
+is enabled.
 
 A bound is a prompt bound, never a resolution bound. The diff evidence is
 truncated at its bound and marked as truncated. The engine never sends a
@@ -517,6 +520,10 @@ markers, and the full-context coordinator resolves the conflict with the whole
 file in its context. The pre-flight reports the routing on the
 `rebase.preflight` run event with detail status "full-context" and the reason.
 If a deployment wants the model to carry bigger files, it raises the bound.
+Raising the bound past the engine's fixed 4 MiB conflict-content bound cannot
+widen the assist path. A resolution over that bound is never written, and a
+conflicted file over it is never mechanically classified, so a file past it is
+oversized input at any prompt bound and routes to the full-context worker.
 
 The cross-repository capability negotiation that would let Dispatch route
 model-backed rebase work is not settled yet (misospace/dispatch#1540). The
