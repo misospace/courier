@@ -860,7 +860,7 @@ func newInvocation(run *courierv1alpha1.CoderRun, lane *courierv1alpha1.LaneProf
 	if err != nil {
 		return Invocation{}, err
 	}
-	model := strings.TrimSpace(lane.Spec.Roles["coordinator"])
+	model := strings.TrimSpace(lane.Spec.Roles[coordinatorRole])
 	if model == "" {
 		return Invocation{}, ErrMissingModel
 	}

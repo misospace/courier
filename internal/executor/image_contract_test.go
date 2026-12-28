@@ -332,7 +332,7 @@ func TestCoordinatorImageScratchBoundary(t *testing.T) {
 	reasoning := &courierv1alpha1.ReasoningPolicy{Effort: courierv1alpha1.ReasoningEffortMedium}
 	surfaces := map[string][]byte{}
 	for _, transport := range []string{"", "anthropic"} {
-		data, err := marshalOpenCodeConfig(roles, reasoning, transport, "", "", "")
+		data, err := marshalOpenCodeConfig(roles, reasoning, transport, "coordinator", "", "", "")
 		if err != nil {
 			t.Fatalf("marshalOpenCodeConfig(transport=%q) error = %v", transport, err)
 		}

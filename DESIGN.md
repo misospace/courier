@@ -3357,7 +3357,10 @@ each transport renders it in its own wire format, the OpenAI-compatible
 transport as `reasoning_effort` and the Messages transport as
 `output_config.effort`. A transport that cannot express a declared level
 reports it as unsupported rather than dropping or downgrading it, and a lane
-that declares no level leaves every request exactly as it is today.
+that declares no level leaves every request exactly as it is today. On the
+legacy OpenCode path the declaration rides the config entry of the agent the
+runtime launches (`--opencode-agent`); a lane that declares an effort without
+naming that agent fails the config build rather than dropping it.
 
 `resources` is the lane's pod sizing, and the only source of the lane-sized
 pods' sizing. The lane's vocabulary is a deliberate subset of

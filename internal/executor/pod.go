@@ -282,7 +282,7 @@ func (b *PodBuilder) Build(run *courierv1alpha1.CoderRun, lane *courierv1alpha1.
 	if strings.TrimSpace(run.Name) == "" {
 		return nil, ErrMissingRunName
 	}
-	openCodeConfig, err := marshalOpenCodeConfig(invocation.Roles, invocation.Reasoning, invocation.GatewayTransport, config.GitHubMCPURL, config.Context7MCPURL, config.MetricsMCPURL)
+	openCodeConfig, err := marshalOpenCodeConfig(invocation.Roles, invocation.Reasoning, invocation.GatewayTransport, config.OpenCode.Agent, config.GitHubMCPURL, config.Context7MCPURL, config.MetricsMCPURL)
 	if err != nil {
 		return nil, fmt.Errorf("executor: marshal OpenCode config: %w", err)
 	}

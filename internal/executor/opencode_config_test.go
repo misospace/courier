@@ -52,7 +52,7 @@ func TestOpenCodeConfigCarriesPerRoleReasoningEffort(t *testing.T) {
 	}
 	for _, transport := range []string{"", "openai"} {
 		t.Run("transport="+transport, func(t *testing.T) {
-			raw, err := marshalOpenCodeConfig(roles, reasoning, transport, "", "", "")
+			raw, err := marshalOpenCodeConfig(roles, reasoning, transport, "coordinator", "", "", "")
 			if err != nil {
 				t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 			}
@@ -89,7 +89,7 @@ func TestOpenCodeConfigAnthropicWireCarriesEffortOption(t *testing.T) {
 	}
 	for _, transport := range []string{"anthropic", "ANTHROPIC"} {
 		t.Run("transport="+transport, func(t *testing.T) {
-			raw, err := marshalOpenCodeConfig(roles, reasoning, transport, "", "", "")
+			raw, err := marshalOpenCodeConfig(roles, reasoning, transport, "coordinator", "", "", "")
 			if err != nil {
 				t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 			}
@@ -123,7 +123,7 @@ func TestOpenCodeConfigOmitsUndeclaredReasoningEffort(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, transport := range []string{"", "anthropic"} {
-				raw, err := marshalOpenCodeConfig(roles, reasoning, transport, "", "", "")
+				raw, err := marshalOpenCodeConfig(roles, reasoning, transport, "", "", "", "")
 				if err != nil {
 					t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 				}
@@ -151,7 +151,7 @@ func TestOpenCodeConfigOpenAIWirePassesEveryLevel(t *testing.T) {
 		courierv1alpha1.ReasoningEffortHigh,
 	} {
 		t.Run(string(level), func(t *testing.T) {
-			raw, err := marshalOpenCodeConfig(roles, &courierv1alpha1.ReasoningPolicy{Effort: level}, "", "", "", "")
+			raw, err := marshalOpenCodeConfig(roles, &courierv1alpha1.ReasoningPolicy{Effort: level}, "", "coordinator", "", "", "")
 			if err != nil {
 				t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 			}
@@ -176,7 +176,7 @@ func TestOpenCodeConfigAnthropicWireRejectsMinimal(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := marshalOpenCodeConfig(roles, reasoning, "anthropic", "", "", "")
+			_, err := marshalOpenCodeConfig(roles, reasoning, "anthropic", "coordinator", "", "", "")
 			if err == nil {
 				t.Fatal("marshalOpenCodeConfig() error = nil, want an explicit unsupported-level error")
 			}
@@ -196,7 +196,7 @@ func TestOpenCodeConfigRejectsUndeclaredVocabulary(t *testing.T) {
 	policy := &courierv1alpha1.ReasoningPolicy{Effort: "xhigh"}
 	for _, transport := range []string{"", "anthropic"} {
 		t.Run("transport="+transport, func(t *testing.T) {
-			_, err := marshalOpenCodeConfig(roles, policy, transport, "", "", "")
+			_, err := marshalOpenCodeConfig(roles, policy, transport, "coordinator", "", "", "")
 			if err == nil {
 				t.Fatal("marshalOpenCodeConfig() error = nil, want an explicit unknown-level error")
 			}
@@ -213,11 +213,181 @@ func TestOpenCodeConfigRejectsUndeclaredVocabulary(t *testing.T) {
 // the provider SDK would drop.
 func TestOpenCodeConfigRejectsUnknownTransport(t *testing.T) {
 	roles := map[string]string{"coordinator": "litellm/shared-model"}
-	_, err := marshalOpenCodeConfig(roles, &courierv1alpha1.ReasoningPolicy{Effort: courierv1alpha1.ReasoningEffortHigh}, "gemini", "", "", "")
+	_, err := marshalOpenCodeConfig(roles, &courierv1alpha1.ReasoningPolicy{Effort: courierv1alpha1.ReasoningEffortHigh}, "gemini", "coordinator", "", "", "")
 	if err == nil {
 		t.Fatal("marshalOpenCodeConfig() error = nil, want an explicit unknown-transport error")
 	}
 	if !strings.Contains(err.Error(), "unknown model transport") {
 		t.Fatalf("marshalOpenCodeConfig() error = %v, want it to name the unknown transport", err)
+	}
+}
+
+// agentOptionKeys reports whether the emitted config carries an agent entry
+// for name at all, so a test can pin absence rather than round-tripping
+// through a matching empty struct.
+func agentOptionKeys(t *testing.T, raw []byte) map[string]map[string]any {
+	t.Helper()
+	var config struct {
+		Agents map[string]map[string]any `json:"agent"`
+	}
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatalf("opencode config = %q, not valid JSON: %v", raw, err)
+	}
+	return config.Agents
+}
+
+// TestOpenCodeConfigWiresEffortToLaunchedAgent pins the #1214 review fix: the
+// runtime launches the agent --opencode-agent names, which need not be a lane
+// role. A declared coordinator effort must therefore ride the launched agent's
+// own entry, on the option key the selected surface's SDK reads, or the
+// primary session's request would silently omit it.
+func TestOpenCodeConfigWiresEffortToLaunchedAgent(t *testing.T) {
+	roles := map[string]string{
+		"coordinator": "litellm/coordinator-model",
+		"coder":       "litellm/coder-model",
+	}
+	reasoning := &courierv1alpha1.ReasoningPolicy{Effort: courierv1alpha1.ReasoningEffortMedium}
+	for _, tc := range []struct {
+		transport string
+		key       string
+	}{
+		{"", "reasoningEffort"},
+		{"openai", "reasoningEffort"},
+		{"anthropic", "effort"},
+	} {
+		t.Run("transport="+tc.transport, func(t *testing.T) {
+			raw, err := marshalOpenCodeConfig(roles, reasoning, tc.transport, "architect", "", "", "")
+			if err != nil {
+				t.Fatalf("marshalOpenCodeConfig() error = %v", err)
+			}
+			agents := agentOptionKeys(t, raw)
+			launched, ok := agents["architect"]
+			if !ok {
+				t.Fatalf("launched agent %q missing from %q; the primary session would omit the declared effort", "architect", raw)
+			}
+			if got, _ := launched[tc.key].(string); got != "medium" {
+				t.Fatalf("launched agent %s = %q, want %q under key %q", "architect", got, "medium", tc.key)
+			}
+			if other := map[string]string{"reasoningEffort": "effort"}[tc.key]; other != "" {
+				if got, ok := launched[other].(string); ok && got != "" {
+					t.Fatalf("launched agent carries %s = %q, want only the %s key", other, got, tc.key)
+				}
+			}
+			if model, _ := launched["model"].(string); model != "litellm/coordinator-model" {
+				t.Fatalf("launched agent model = %q, want the coordinator model", model)
+			}
+			if mode, _ := launched["mode"].(string); mode != "all" {
+				t.Fatalf("launched agent mode = %q, want %q so the runtime accepts it as a primary agent", mode, "all")
+			}
+		})
+	}
+}
+
+// TestOpenCodeConfigLaunchAgentRoleEffortNotOverwritten pins the boundary of
+// the wiring: when the launched agent is itself a lane role, its own resolved
+// effort stands — the wiring fills a gap, it never overrides a declaration.
+func TestOpenCodeConfigLaunchAgentRoleEffortNotOverwritten(t *testing.T) {
+	roles := map[string]string{
+		"coordinator": "litellm/coordinator-model",
+		"coder":       "litellm/coder-model",
+	}
+	reasoning := &courierv1alpha1.ReasoningPolicy{
+		Effort: courierv1alpha1.ReasoningEffortMedium,
+		Roles: map[string]courierv1alpha1.ReasoningEffort{
+			"coder": courierv1alpha1.ReasoningEffortLow,
+		},
+	}
+	raw, err := marshalOpenCodeConfig(roles, reasoning, "", "coder", "", "", "")
+	if err != nil {
+		t.Fatalf("marshalOpenCodeConfig() error = %v", err)
+	}
+	reasoningEffort, effort := agentEffortOptions(t, raw, "coder")
+	if reasoningEffort != "low" {
+		t.Fatalf("coder reasoningEffort = %q, want its own override %q", reasoningEffort, "low")
+	}
+	if effort != "" {
+		t.Fatalf("coder effort = %q, want none on the OpenAI-compatible surface", effort)
+	}
+}
+
+// TestOpenCodeConfigLaunchAgentFillsRoleGap pins the fill case: the launched
+// agent is a lane role whose own resolution declares nothing (the coordinator
+// carries an override, the lane default is absent), so the coordinator's
+// resolved effort fills the launched agent's entry instead of being dropped.
+func TestOpenCodeConfigLaunchAgentFillsRoleGap(t *testing.T) {
+	roles := map[string]string{
+		"coordinator": "litellm/coordinator-model",
+		"coder":       "litellm/coder-model",
+	}
+	reasoning := &courierv1alpha1.ReasoningPolicy{
+		Roles: map[string]courierv1alpha1.ReasoningEffort{
+			"coordinator": courierv1alpha1.ReasoningEffortHigh,
+		},
+	}
+	for _, transport := range []string{"", "anthropic"} {
+		t.Run("transport="+transport, func(t *testing.T) {
+			raw, err := marshalOpenCodeConfig(roles, reasoning, transport, "coder", "", "", "")
+			if err != nil {
+				t.Fatalf("marshalOpenCodeConfig() error = %v", err)
+			}
+			reasoningEffort, effort := agentEffortOptions(t, raw, "coder")
+			if transport == "anthropic" {
+				if effort != "high" {
+					t.Fatalf("coder effort = %q, want the coordinator's resolved effort %q on the Anthropic wire", effort, "high")
+				}
+				if reasoningEffort != "" {
+					t.Fatalf("coder reasoningEffort = %q, want none on the Anthropic surface", reasoningEffort)
+				}
+				return
+			}
+			if reasoningEffort != "high" {
+				t.Fatalf("coder reasoningEffort = %q, want the coordinator's resolved effort %q", reasoningEffort, "high")
+			}
+			if effort != "" {
+				t.Fatalf("coder effort = %q, want none on the OpenAI-compatible surface", effort)
+			}
+		})
+	}
+}
+
+// TestOpenCodeConfigRejectsEffortWithoutLaunchAgent pins the fail-closed rule
+// for the unnamed launch agent: with no --opencode-agent the runtime launches
+// its built-in default agent, which no role entry reaches, so a declared
+// coordinator effort fails the config build instead of being silently dropped.
+func TestOpenCodeConfigRejectsEffortWithoutLaunchAgent(t *testing.T) {
+	roles := map[string]string{"coordinator": "litellm/coordinator-model"}
+	for _, transport := range []string{"", "anthropic"} {
+		t.Run("transport="+transport, func(t *testing.T) {
+			_, err := marshalOpenCodeConfig(roles, &courierv1alpha1.ReasoningPolicy{Effort: courierv1alpha1.ReasoningEffortMedium}, transport, "  ", "", "", "")
+			if err == nil {
+				t.Fatal("marshalOpenCodeConfig() error = nil, want an explicit no-launch-agent error")
+			}
+			if !strings.Contains(err.Error(), "--opencode-agent") {
+				t.Fatalf("marshalOpenCodeConfig() error = %v, want it to name --opencode-agent", err)
+			}
+		})
+	}
+}
+
+// TestOpenCodeConfigUndeclaredEffortLeavesLaunchAgentAbsent pins the unchanged
+// contract: a lane that declares no coordinator effort emits no entry for the
+// launched agent, so its requests are exactly as they are today.
+func TestOpenCodeConfigUndeclaredEffortLeavesLaunchAgentAbsent(t *testing.T) {
+	roles := map[string]string{"coordinator": "litellm/coordinator-model"}
+	for name, reasoning := range map[string]*courierv1alpha1.ReasoningPolicy{
+		"no policy": nil,
+		"other role only": {
+			Roles: map[string]courierv1alpha1.ReasoningEffort{"coder": courierv1alpha1.ReasoningEffortLow},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := marshalOpenCodeConfig(roles, reasoning, "", "architect", "", "", "")
+			if err != nil {
+				t.Fatalf("marshalOpenCodeConfig() error = %v", err)
+			}
+			if _, ok := agentOptionKeys(t, raw)["architect"]; ok {
+				t.Fatalf("launched agent entry emitted for an undeclared effort: %q", raw)
+			}
+		})
 	}
 }

@@ -25,6 +25,11 @@ const (
 	openCodeWireAnthropic = "anthropic"
 )
 
+// coordinatorRole is the lane role the primary session is bound to: its model
+// is the invocation model and its resolved effort is the declaration the
+// launched agent must carry.
+const coordinatorRole = "coordinator"
+
 type openCodeConfig struct {
 	Agents       map[string]openCodeAgent `json:"agent"`
 	Permission   map[string]any           `json:"permission,omitempty"`
@@ -64,7 +69,7 @@ type openCodeMCP struct {
 	Headers map[string]string `json:"headers,omitempty"`
 }
 
-func marshalOpenCodeConfig(roles map[string]string, reasoning *courierv1alpha1.ReasoningPolicy, transport, githubURL, context7URL, metricsURL string) ([]byte, error) {
+func marshalOpenCodeConfig(roles map[string]string, reasoning *courierv1alpha1.ReasoningPolicy, transport, agent, githubURL, context7URL, metricsURL string) ([]byte, error) {
 	wire, err := openCodeWire(transport)
 	if err != nil {
 		return nil, err
@@ -85,19 +90,48 @@ func marshalOpenCodeConfig(roles map[string]string, reasoning *courierv1alpha1.R
 	}
 	agents := make(map[string]openCodeAgent, len(roles))
 	for role, model := range roles {
-		agent := openCodeAgent{Mode: "all", Model: model}
+		entry := openCodeAgent{Mode: "all", Model: model}
 		if declared := declaredReasoningEffort(reasoning, role); declared != "" {
 			effort, err := openCodeEffortOption(wire, role, declared)
 			if err != nil {
 				return nil, err
 			}
-			if wire == openCodeWireAnthropic {
-				agent.Effort = effort
-			} else {
-				agent.ReasoningEffort = effort
-			}
+			setOpenCodeEffort(&entry, wire, effort)
 		}
-		agents[role] = agent
+		agents[role] = entry
+	}
+	// The runtime launches the agent --opencode-agent names, falling back to
+	// its built-in default when that names nothing configured, so a declared
+	// effort only reaches a request when the launched agent's own entry
+	// carries it (#1214 review).
+	coordinatorDeclared := declaredReasoningEffort(reasoning, coordinatorRole)
+	coordinatorEffort := ""
+	if coordinatorDeclared != "" {
+		coordinatorEffort, err = openCodeEffortOption(wire, coordinatorRole, coordinatorDeclared)
+		if err != nil {
+			return nil, err
+		}
+	}
+	launchAgent := strings.TrimSpace(agent)
+	switch {
+	case launchAgent == "":
+		if coordinatorEffort != "" {
+			return nil, fmt.Errorf("executor: the lane declares reasoning effort %q for role %q but no OpenCode agent is selected, so the runtime would launch its built-in default agent without the declared effort; set --opencode-agent to name the agent the run launches", coordinatorEffort, coordinatorRole)
+		}
+	case coordinatorEffort != "":
+		entry, ok := agents[launchAgent]
+		switch {
+		case !ok:
+			entry = openCodeAgent{Mode: "all", Model: roles[coordinatorRole]}
+			setOpenCodeEffort(&entry, wire, coordinatorEffort)
+			agents[launchAgent] = entry
+		case entry.ReasoningEffort == "" && entry.Effort == "":
+			// The named agent's own role declares nothing, so the
+			// coordinator's declaration fills the gap instead of being
+			// dropped from the primary session's request.
+			setOpenCodeEffort(&entry, wire, coordinatorEffort)
+			agents[launchAgent] = entry
+		}
 	}
 	config := openCodeConfig{
 		Agents:       agents,
@@ -148,6 +182,17 @@ func declaredReasoningEffort(reasoning *courierv1alpha1.ReasoningPolicy, role st
 		return string(override)
 	}
 	return string(reasoning.Effort)
+}
+
+// setOpenCodeEffort renders one resolved effort under the option key the
+// lane's wire reads: the Anthropic SDK reads `effort`, the OpenAI SDKs read
+// `reasoningEffort`.
+func setOpenCodeEffort(entry *openCodeAgent, wire, effort string) {
+	if wire == openCodeWireAnthropic {
+		entry.Effort = effort
+		return
+	}
+	entry.ReasoningEffort = effort
 }
 
 // openCodeWire resolves the lane's declared transport (#716) to the wire the
