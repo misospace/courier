@@ -701,32 +701,32 @@ func nextCIPark(current *courierv1alpha1.CIParkState, head string, attempt *cour
 
 // ciparkWait is the loop's wait: the run stays parked and re-reads the world
 // on the park cadence. The bounded reviewer follow-up decides the wait: once
-// its bound passes, the run parks for an operator instead of waiting again,
-// exactly as the ordinary path's wake does (#1158).
+// its bound passes, the run ends as an operational failure instead of waiting
+// again, exactly as the ordinary path's wake does (#1158, #1225).
 func (r *CoderRunReconciler) ciparkWait(ctx context.Context, run *courierv1alpha1.CoderRun, observation PRObservation, delay time.Duration) (ctrl.Result, error) {
 	if r.reviewerFollowUpBoundPassed(run) {
-		return r.parkCIParkFollowUpExpired(ctx, run, observation)
+		return r.failCIParkFollowUpExpired(ctx, run, observation)
 	}
 	return ctrl.Result{RequeueAfter: delay}, nil
 }
 
-// parkCIParkFollowUpExpired parks a run whose bounded reviewer follow-up
+// failCIParkFollowUpExpired ends a run whose bounded reviewer follow-up
 // passed its bound while the run waited on CI (#1158): the follow-up never
-// settled, so the open questions go to an operator.
+// settled, so the open questions remain unresolved work and the item returns
+// to the source's queue for repair under its own attempt policy — never a
+// human decision (#1225).
 //
-// The park's source-side liability is settled before the run ends, exactly as
+// The ending's source-side liability is settled before the run ends, exactly as
 // the loop's other bail-outs do: the deferral the park notice established is
 // released first, so the source is never left deferred against an opportunity
 // that is already over.
-func (r *CoderRunReconciler) parkCIParkFollowUpExpired(ctx context.Context, run *courierv1alpha1.CoderRun, observation PRObservation) (ctrl.Result, error) {
-	log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed while the CI park waited; parking for an operator decision",
+func (r *CoderRunReconciler) failCIParkFollowUpExpired(ctx context.Context, run *courierv1alpha1.CoderRun, observation PRObservation) (ctrl.Result, error) {
+	log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed while the CI park waited; ending as an operational failure",
 		"run", run.Name, "pr", observation.PR)
 	if _, err := r.abandonCIPark(ctx, run, observation); err != nil {
 		return ctrl.Result{}, err
 	}
-	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, observation.PR, terminalLifecycleIntent{
-		error: fmt.Sprintf("no changes pushed; the bounded follow-up did not settle within %s while the run waited on CI, so the questions remain open", r.reviewerFollowUpBound()),
-	}, nil)
+	return r.failNoChangeSettlement(ctx, run, observation.PR, fmt.Sprintf("no changes pushed; the bounded follow-up did not settle within %s while the run waited on CI, so the questions remain open", r.reviewerFollowUpBound()))
 }
 
 // holdCIPark keeps the run parked while its configured mechanical checks are

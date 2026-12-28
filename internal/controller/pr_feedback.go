@@ -14,20 +14,21 @@ import (
 // The verdict decides whether a declared no-change fix-pr attempt may settle
 // (#1025): only a positive "resolved" reading of authoritative forge state
 // may settle, and every other answer — unresolved feedback, an unknown
-// state, a failed read, or no resolver at all — fails closed to an operator
-// park: uncertainty is never recorded as resolution, and unchanged evidence
-// is never re-offered. The one exception is the answered-questions verdict
-// (#1118): a comment-only round the run's author answered takes the run's
-// one bounded reviewer follow-up before any park, and it still never settles
-// on its own.
+// state, a failed read, or no resolver at all — ends the run as an
+// operational failure or no progress returned for repair, never a human park
+// (#1225): uncertainty is never recorded as resolution. The one exception is
+// the answered-questions verdict (#1118): a comment-only round the run's
+// author answered takes the run's one bounded reviewer follow-up before any
+// ending, and it still never settles on its own.
 type PRFeedbackVerdict string
 
 const (
 	// PRFeedbackUnresolved means a reviewer's current decision still
 	// requests changes: the queued feedback stands, so the attempt must not
-	// settle and the run parks for an operator decision. The commit a review
-	// was submitted against never retires its request — a different commit is
-	// not proof a human request was addressed.
+	// settle and the run reports the feedback as unresolved work returned
+	// for repair (#1225). The commit a review was submitted against never
+	// retires its request — a different commit is not proof a human request
+	// was addressed.
 	PRFeedbackUnresolved PRFeedbackVerdict = "unresolved"
 	// PRFeedbackResolved means the review state positively records review
 	// acceptance of the observed head: at least one reviewer's current
@@ -48,8 +49,9 @@ const (
 	// an approval not attributable to a human or not submitted against the
 	// observed head, review or comment activity newer than the last head
 	// approval, a review order the forge does not report, or review vocabulary
-	// the classifier does not recognize. It fails closed to an operator park:
-	// uncertainty is never recorded as resolution.
+	// the classifier does not recognize. The attempt ends as no progress
+	// returned for repair (#1225): uncertainty is never recorded as
+	// resolution, and never as a human park.
 	PRFeedbackUnknown PRFeedbackVerdict = "unknown"
 	// PRFeedbackAnsweredQuestions means the comment-only shape of #1118: a
 	// reviewer left questions as comment-only feedback (a COMMENTED review),
@@ -57,7 +59,7 @@ const (
 	// review without a push, on the observed head. It is not a resolution — no
 	// review acceptance exists — and it never settles the already-addressed
 	// gate; it routes the declared no-change settlement to its one bounded
-	// reviewer follow-up instead of parking the answered round for an operator.
+	// reviewer follow-up instead of ending the answered round directly.
 	// An unanswered round, a standing changes-requested decision, and any
 	// reading the forge cannot establish stay unknown or unresolved as before.
 	PRFeedbackAnsweredQuestions PRFeedbackVerdict = "answered-questions"
