@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/devenv"
 )
 
@@ -324,34 +325,43 @@ func TestCoordinatorImageScratchBoundary(t *testing.T) {
 		t.Fatalf("scratch probe for image %s did not confirm a writable /var/tmp/courier-scratch: %s", image, snippet(stderr))
 	}
 
-	// The pinned opencode must accept the emitted config schema (the permission object).
+	// The pinned opencode must accept the emitted config schema (the permission
+	// object) for both effort surfaces (#1213): the OpenAI-compatible
+	// reasoningEffort option and the Anthropic Messages effort option.
 	roles := map[string]string{"coordinator": "litellm/qwen"}
-	configData, err := marshalOpenCodeConfig(roles, "", "", "")
-	if err != nil {
-		t.Fatalf("marshalOpenCodeConfig() error = %v", err)
+	reasoning := &courierv1alpha1.ReasoningPolicy{Effort: courierv1alpha1.ReasoningEffortMedium}
+	surfaces := map[string][]byte{}
+	for _, transport := range []string{"", "anthropic"} {
+		data, err := marshalOpenCodeConfig(roles, reasoning, transport, "coordinator", "", "", "")
+		if err != nil {
+			t.Fatalf("marshalOpenCodeConfig(transport=%q) error = %v", transport, err)
+		}
+		surfaces[transport] = data
 	}
 	configDir := t.TempDir()
 	if err := os.Chmod(configDir, 0o777); err != nil {
 		t.Fatalf("chmod config dir %s: %v", configDir, err)
 	}
-	configPath := filepath.Join(configDir, "opencode.json")
-	if err := os.WriteFile(configPath, configData, 0o644); err != nil {
-		t.Fatalf("write opencode config %s: %v", configPath, err)
-	}
 
 	const configMount = "/etc/courier/opencode"
 	configEnv := "OPENCODE_CONFIG=" + configMount + "/opencode.json"
-	mcpOut, mcpErr, _ := run(
-		"run", "--rm",
-		"--user", "65532:65532",
-		"-e", configEnv,
-		"--mount", "type=bind,src="+configDir+",dst="+configMount+",readonly",
-		"--entrypoint", "sh",
-		image,
-		"-c", "opencode mcp list",
-	)
-	if isConfigSchemaError(mcpOut + mcpErr) {
-		t.Fatalf("opencode in image %s rejected the config at %s with a permission/schema validation error; fix the permission object in marshalOpenCodeConfig", image, configPath)
+	for transport, configData := range surfaces {
+		configPath := filepath.Join(configDir, "opencode.json")
+		if err := os.WriteFile(configPath, configData, 0o644); err != nil {
+			t.Fatalf("write opencode config %s: %v", configPath, err)
+		}
+		mcpOut, mcpErr, _ := run(
+			"run", "--rm",
+			"--user", "65532:65532",
+			"-e", configEnv,
+			"--mount", "type=bind,src="+configDir+",dst="+configMount+",readonly",
+			"--entrypoint", "sh",
+			image,
+			"-c", "opencode mcp list",
+		)
+		if isConfigSchemaError(mcpOut + mcpErr) {
+			t.Fatalf("opencode in image %s rejected the transport=%q config at %s with a permission/schema validation error; fix marshalOpenCodeConfig", image, transport, configPath)
+		}
 	}
 }
 

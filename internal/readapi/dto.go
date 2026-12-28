@@ -214,9 +214,9 @@ type RunSummary struct {
 	Attempt AttemptState `json:"attempt"`
 	// Heartbeat is the coordinator's liveness evidence for this run.
 	Heartbeat HeartbeatHealth `json:"heartbeat"`
-	// CoordinatorState states whether a coordinator pod is expected and heard
-	// from, derived from durable run status. The run list reads no pods, so
-	// this is never a live pod view.
+	// CoordinatorState states heartbeat freshness and whether a coordinator pod
+	// start was recorded. The run list reads no pods, so this is never a live
+	// pod view.
 	CoordinatorState CoordinatorPresence `json:"coordinatorState"`
 	// Publication is the run's compact publication and verification state.
 	Publication PublicationHealth `json:"publication"`
@@ -290,13 +290,12 @@ type AttemptState struct {
 type CoordinatorPresence struct {
 	// Started states the coordinator container reached Running at least once.
 	Started bool `json:"started"`
-	// Availability is Healthy for a run holding a coordinator pod (Claimed or
-	// Running) whose heartbeat is inside the staleness window, and Stale for one
-	// whose heartbeat is past it. It is Empty once execution ended — a terminal
-	// run, or Verifying (including CI park), where the executor has exited and a
-	// retained heartbeat is history, not current liveness. Everything else is
-	// Unknown: a pod-bearing phase with no heartbeat, a missing or zero stamp, or
-	// a phase with no execution evidence to tie a heartbeat to a live coordinator.
+	// Availability is heartbeat freshness only. It is Stale for a pod-bearing
+	// phase (Claimed or Running) whose heartbeat is past the staleness window.
+	// A fresh heartbeat stays Unknown because a retained heartbeat does not
+	// attest a live coordinator pod, and a missing or zero stamp is Unknown. It
+	// is Empty once execution ended, for a terminal run or Verifying (including
+	// CI park), where a retained heartbeat is history. Everything else is Unknown.
 	Availability Availability `json:"availability"`
 }
 
@@ -337,23 +336,26 @@ type TerminalDiagnosticSummary struct {
 // Heartbeat and publication state are the row's own: the detail states them
 // because the row does, so the two surfaces can never disagree.
 type RunDetail struct {
-	RunSummary `json:",inline"`
+	RunSummary  `json:",inline"`
+	Coordinator *CoordinatorDiagnostic `json:"coordinator,omitempty"`
+	// Incarnation states the durable evidence for the run's coordinator
+	// incarnations; neither state attests a current coordinator pod.
+	Incarnation CoordinatorIncarnationHealth `json:"incarnation"`
 
-	Coordinator       *CoordinatorDiagnostic `json:"coordinator,omitempty"`
-	Checkpoint        CheckpointHealth       `json:"checkpoint"`
-	CIPark            *CIParkHealth          `json:"ciPark,omitempty"`
-	LifecycleReport   LifecycleReportHealth  `json:"lifecycleReport"`
-	SourceAttempt     SourceAttemptHealth    `json:"sourceAttempt"`
-	Control           *ControlView           `json:"control,omitempty"`
-	Admission         AdmissionHealth        `json:"admission"`
-	Reap              ReapHealth             `json:"reap"`
-	WorkspaceSafety   *WorkspaceSafetyView   `json:"workspaceSafety,omitempty"`
-	WorkspaceLoss     *WorkspaceLossView     `json:"workspaceLoss,omitempty"`
-	NativeResultKind  string                 `json:"nativeResultKind,omitempty"`
-	NativeResultAt    *metav1.Time           `json:"nativeResultAt,omitempty"`
-	Conditions        []ConditionView        `json:"conditions,omitempty"`
-	Timeline          []TimelineView         `json:"timeline,omitempty"`
-	TimelineTruncated bool                   `json:"timelineTruncated,omitempty"`
+	Checkpoint        CheckpointHealth      `json:"checkpoint"`
+	CIPark            *CIParkHealth         `json:"ciPark,omitempty"`
+	LifecycleReport   LifecycleReportHealth `json:"lifecycleReport"`
+	SourceAttempt     SourceAttemptHealth   `json:"sourceAttempt"`
+	Control           *ControlView          `json:"control,omitempty"`
+	Admission         AdmissionHealth       `json:"admission"`
+	Reap              ReapHealth            `json:"reap"`
+	WorkspaceSafety   *WorkspaceSafetyView  `json:"workspaceSafety,omitempty"`
+	WorkspaceLoss     *WorkspaceLossView    `json:"workspaceLoss,omitempty"`
+	NativeResultKind  string                `json:"nativeResultKind,omitempty"`
+	NativeResultAt    *metav1.Time          `json:"nativeResultAt,omitempty"`
+	Conditions        []ConditionView       `json:"conditions,omitempty"`
+	Timeline          []TimelineView        `json:"timeline,omitempty"`
+	TimelineTruncated bool                  `json:"timelineTruncated,omitempty"`
 	// TimelineObservedAt is when this projection read the run object. It is
 	// not an event and it does not bound the entries: each Timeline At is a
 	// stamp some authority recorded, and a coordinator-supplied or clock-skewed
@@ -398,6 +400,19 @@ type TokenUsageView struct {
 	CacheRead  int64 `json:"cacheRead,omitempty"`
 	CacheWrite int64 `json:"cacheWrite,omitempty"`
 	Total      int64 `json:"total,omitempty"`
+}
+
+// CoordinatorIncarnationHealth is the bounded, object-only view of the run's
+// coordinator pod incarnations. The read model reads no pods, so every field
+// derives from durable run status: the state is historical when a retained
+// heartbeat is all the object holds and unknown when it names no incarnation;
+// neither attests a current pod. Pod UIDs never cross this surface.
+type CoordinatorIncarnationHealth struct {
+	State           string `json:"state"`
+	Started         bool   `json:"started"`
+	Restarts        int    `json:"restarts"`
+	HistoryRecorded bool   `json:"historyRecorded"`
+	Note            string `json:"note,omitempty"`
 }
 
 // CoordinatorDiagnostic is the redacted projection of Status.TerminalDiagnostic.

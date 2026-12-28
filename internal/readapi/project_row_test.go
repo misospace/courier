@@ -368,28 +368,33 @@ func TestRowListDetailAgreement(t *testing.T) {
 }
 
 // TestRowCoordinatorPresence pins the durable-status coordinator view: it is
-// never a pod read, so it never claims Unavailable or Blocked, and affirmative
-// liveness is reserved for phases that carry execution evidence.
+// never a pod read, so it never claims Unavailable or Blocked and never reads
+// Healthy from a heartbeat alone.
 func TestRowCoordinatorPresence(t *testing.T) {
 	live := []struct {
 		name      string
+		phase     courierv1alpha1.Phase
 		heartbeat *metav1.Time
 		want      Availability
 	}{
-		{name: "fresh-heartbeat", heartbeat: ptrTime(metav1.NewTime(testNow.Add(-time.Minute))), want: AvailabilityHealthy},
-		{name: "stale-heartbeat", heartbeat: ptrTime(metav1.NewTime(testNow.Add(-2 * time.Hour))), want: AvailabilityStale},
-		{name: "no-heartbeat", heartbeat: nil, want: AvailabilityUnknown},
+		{name: "claimed-retained-fresh-heartbeat", phase: courierv1alpha1.PhaseClaimed, heartbeat: ptrTime(metav1.NewTime(testNow.Add(-time.Minute))), want: AvailabilityUnknown},
+		{name: "fresh-heartbeat", phase: courierv1alpha1.PhaseRunning, heartbeat: ptrTime(metav1.NewTime(testNow.Add(-time.Minute))), want: AvailabilityUnknown},
+		{name: "stale-heartbeat", phase: courierv1alpha1.PhaseRunning, heartbeat: ptrTime(metav1.NewTime(testNow.Add(-2 * time.Hour))), want: AvailabilityStale},
+		{name: "no-heartbeat", phase: courierv1alpha1.PhaseRunning, heartbeat: nil, want: AvailabilityUnknown},
 	}
 	for _, tc := range live {
 		t.Run(tc.name, func(t *testing.T) {
-			run := rowRun("presence", courierv1alpha1.PhaseRunning)
+			run := rowRun("presence", tc.phase)
 			if tc.heartbeat != nil {
 				run.Status.Heartbeat = &courierv1alpha1.Heartbeat{At: *tc.heartbeat}
 			}
 			presence := ProjectRunSummary(run, testOptions()).CoordinatorState
 			if presence.Availability != tc.want {
-				t.Errorf("Availability = %q, want %q: liveness is derived from this object's heartbeat, not a pod lookup",
+				t.Errorf("Availability = %q, want %q: the row states heartbeat freshness only and never attests a live pod",
 					presence.Availability, tc.want)
+			}
+			if presence.Availability == AvailabilityHealthy {
+				t.Errorf("Availability = %q: a fresh heartbeat can be retained while no coordinator pod exists", presence.Availability)
 			}
 			if presence.Availability == AvailabilityUnavailable || presence.Availability == AvailabilityBlocked {
 				t.Errorf("Availability = %q: the row reads no pods, so it can never hold pod-level negative evidence", presence.Availability)

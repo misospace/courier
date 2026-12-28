@@ -246,20 +246,62 @@ func TestTruncateBoundedCutsOnARuneBoundary(t *testing.T) {
 }
 
 func TestNewCompletionAdvisoryDisabledBaseline(t *testing.T) {
-	got, err := newCompletionAdvisory(nil, nil, nil, nil)
+	got, err := newCompletionAdvisory(nil, nil, nil, nil, "")
 	if got != nil || err != nil {
 		t.Fatalf("nil config = (%v, %v), want the disabled baseline", got, err)
 	}
-	got, err = newCompletionAdvisory(&CompletionAdvisoryConfig{Mode: CompletionAdvisoryOff}, nil, nil, nil)
+	got, err = newCompletionAdvisory(&CompletionAdvisoryConfig{Mode: CompletionAdvisoryOff}, nil, nil, nil, "")
 	if got != nil || err != nil {
 		t.Fatalf("off config = (%v, %v), want the disabled baseline", got, err)
 	}
-	if _, err := newCompletionAdvisory(&CompletionAdvisoryConfig{Mode: "shadow"}, nil, nil, nil); err == nil {
+	if _, err := newCompletionAdvisory(&CompletionAdvisoryConfig{Mode: "shadow"}, nil, nil, nil, ""); err == nil {
 		t.Fatal("an unknown mode must fail construction closed")
 	}
-	got2, err := newCompletionAdvisory(&CompletionAdvisoryConfig{Mode: CompletionAdvisoryAct, Model: "judge"}, nil, nil, nil)
+	got2, err := newCompletionAdvisory(&CompletionAdvisoryConfig{Mode: CompletionAdvisoryAct, Model: "judge"}, nil, nil, nil, "")
 	if err != nil || got2 == nil {
 		t.Fatalf("act config = (%v, %v), want a wired check", got2, err)
+	}
+}
+
+// TestNewCompletionAdvisoryRejectsUnknownEffort pins the construction seam:
+// a lane-wide default effort outside the vocabulary stops the check at
+// construction, never a judge request that silently omits or downgrades the
+// declaration.
+func TestNewCompletionAdvisoryRejectsUnknownEffort(t *testing.T) {
+	if _, err := newCompletionAdvisory(
+		advisoryTestConfig(CompletionAdvisoryObserve, "judge"), nil, nil, nil, "ultra"); err == nil {
+		t.Fatal("an effort outside the vocabulary must fail construction closed")
+	}
+}
+
+// TestCompletionAdvisoryJudgeRequestCarriesDeclaredEffort pins the #1213
+// propagation into the judge request: the lane-wide default effort the
+// coordinator resolved rides the request the transport receives, and an
+// undeclared default leaves the request exactly as it is today.
+func TestCompletionAdvisoryJudgeRequestCarriesDeclaredEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		effort string
+		want   string
+	}{
+		{"declared", ReasoningEffortHigh, ReasoningEffortHigh},
+		{"undeclared", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &stubTransport{responses: []stubResponse{{
+				events: finalEvents(`{"verdict":"ambiguous","reason":"unclear"}`),
+			}}}
+			advisory, err := newCompletionAdvisory(
+				advisoryTestConfig(CompletionAdvisoryObserve, "judge"), transport, nil, nil, tc.effort)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := advisoryTriggerState{TurnFinal: true, DeclarationInvalid: true, StopSignature: "sig"}
+			advisory.assess(context.Background(), state, advisoryEvidence())
+			if got := transport.requests[0].ReasoningEffort; got != tc.want {
+				t.Fatalf("judge request effort = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -353,7 +395,7 @@ func TestCompletionAdvisoryJudgeRequestMasksCredentialShapes(t *testing.T) {
 		events: finalEvents(`{"verdict":"ambiguous","reason":"unclear"}`),
 	}}}
 	advisory, err := newCompletionAdvisory(
-		advisoryTestConfig(CompletionAdvisoryObserve, "judge"), transport, nil, nil)
+		advisoryTestConfig(CompletionAdvisoryObserve, "judge"), transport, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +434,7 @@ func TestCompletionAdvisoryAssessDegradesOnProviderFailure(t *testing.T) {
 	sink := &recordingAdvisorySink{}
 	transport := &stubTransport{err: errors.New("gateway down")}
 	advisory, err := newCompletionAdvisory(
-		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink)
+		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +457,7 @@ func TestCompletionAdvisoryAssessActContinuedIsTheOnlyAutomatedCase(t *testing.T
 		events: finalEvents(`{"verdict":"continue","reason":"the goal is not done"}`),
 	}}}
 	advisory, err := newCompletionAdvisory(
-		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink)
+		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -450,7 +492,7 @@ func TestCompletionAdvisoryAssessNonContinueVerdictsAreDiagnosticOnly(t *testing
 			events: finalEvents(`{"verdict":"` + verdict + `","reason":"because"}`),
 		}}}
 		advisory, err := newCompletionAdvisory(
-			advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink)
+			advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -471,7 +513,7 @@ func TestCompletionAdvisoryObserveModeNeverAutomates(t *testing.T) {
 		events: finalEvents(`{"verdict":"continue","reason":"the goal is not done"}`),
 	}}}
 	advisory, err := newCompletionAdvisory(
-		advisoryTestConfig(CompletionAdvisoryObserve, "judge"), transport, nil, sink)
+		advisoryTestConfig(CompletionAdvisoryObserve, "judge"), transport, nil, sink, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -491,7 +533,7 @@ func TestCompletionAdvisoryAssessDegradesOnMalformedVerdict(t *testing.T) {
 		events: finalEvents(`{"verdict":"maybe","reason":"unclear"}`),
 	}}}
 	advisory, err := newCompletionAdvisory(
-		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink)
+		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -513,7 +555,7 @@ func TestCompletionAdvisoryAssessDegradesOnReasonlessContinue(t *testing.T) {
 		events: finalEvents(`{"verdict":"continue"}`),
 	}}}
 	advisory, err := newCompletionAdvisory(
-		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink)
+		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -538,7 +580,7 @@ func TestCompletionAdvisoryCapAndDuplicateBoundTheJudgeRequests(t *testing.T) {
 		{events: finalEvents(`{"verdict":"continue","reason":"r"}`)},
 	}}
 	advisory, err := newCompletionAdvisory(
-		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink)
+		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, sink, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -591,7 +633,7 @@ func TestCompletionAdvisorySinkFailureIsIsolated(t *testing.T) {
 		events: finalEvents(`{"verdict":"continue","reason":"r"}`),
 	}}}
 	advisory, err := newCompletionAdvisory(
-		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, panickingAdvisorySink{})
+		advisoryTestConfig(CompletionAdvisoryAct, "judge"), transport, nil, panickingAdvisorySink{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -614,7 +656,7 @@ func TestCompletionAdvisoryNilReceiverIsTheDisabledBaseline(t *testing.T) {
 func TestCompletionAdvisoryJudgeTimeoutDegrades(t *testing.T) {
 	sink := &recordingAdvisorySink{}
 	advisory, err := newCompletionAdvisory(
-		advisoryTestConfig(CompletionAdvisoryAct, "judge"), hangingTransport{}, nil, sink)
+		advisoryTestConfig(CompletionAdvisoryAct, "judge"), hangingTransport{}, nil, sink, "")
 	if err != nil {
 		t.Fatal(err)
 	}

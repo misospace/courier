@@ -315,6 +315,11 @@ func runArgs(args []string) error {
 		// NewCoordinator — the same declared-plus-verified values the
 		// capability table reported.
 		ContextBudgets: budgetInputs,
+		// The lane's declared reasoning-effort policy (#1213), resolved once
+		// here by NewCoordinator into the per-role levels the sessions
+		// carry. A lane that declares no policy resolves nothing, and every
+		// request is exactly as it is today.
+		Reasoning: harness.ReasoningPolicyFromLane(invocation.Reasoning),
 		// Operator soft-stop (#238): the control request arrives only
 		// through the broker's trusted listener, fenced to this exact
 		// incarnation, and is acknowledged durably through the same

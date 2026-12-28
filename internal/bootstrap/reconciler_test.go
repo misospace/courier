@@ -488,6 +488,41 @@ func TestReconcileAllCarriesContextOntoSpec(t *testing.T) {
 	}
 }
 
+// TestReconcileAllCarriesReasoningOntoSpec pins the mirror direction for the
+// declared reasoning-effort policy (#1213): what a profile configures is what
+// the managed LaneProfile carries, with nothing resolved on the way through.
+func TestReconcileAllCarriesReasoningOntoSpec(t *testing.T) {
+	kubeClient := newBootstrapClient(t)
+	provider := &staticProvider{profiles: []Profile{{
+		Name:  "local",
+		Roles: map[string]string{"coordinator": "claude-sonnet-4-5", "coder": "claude-sonnet-4-5"},
+		Reasoning: &courierv1alpha1.ReasoningPolicy{
+			Effort: courierv1alpha1.ReasoningEffortMedium,
+			Roles: map[string]courierv1alpha1.ReasoningEffort{
+				"coordinator": courierv1alpha1.ReasoningEffortHigh,
+			},
+		},
+	}}}
+	r := &Reconciler{Client: kubeClient, Namespace: "courier", Provider: provider}
+	if err := r.ReconcileAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got courierv1alpha1.LaneProfile
+	if err := kubeClient.Get(context.Background(), client.ObjectKey{Namespace: "courier", Name: "local"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	reasoning := got.Spec.Reasoning
+	if reasoning == nil {
+		t.Fatal("spec.reasoning is nil, want the declared policy")
+	}
+	if reasoning.Effort != courierv1alpha1.ReasoningEffortMedium {
+		t.Fatalf("policy effort = %q, want the declared default", reasoning.Effort)
+	}
+	if reasoning.Roles["coordinator"] != courierv1alpha1.ReasoningEffortHigh {
+		t.Fatalf("coordinator override = %q, want the declared override", reasoning.Roles["coordinator"])
+	}
+}
+
 // TestReconcileAllCarriesBudgetOntoSpec pins the mirror direction for the
 // declared coordination budget (#901): what a profile configures is what the
 // managed LaneProfile carries, with nothing enforced or resolved on the way

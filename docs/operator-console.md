@@ -491,10 +491,11 @@ Each row links to that run's detail page and shows the run's attempt class
 in-phase duration and the stamp it measures from, work identity (safe issue
 and pull-request links when a forge origin is configured, plain numbers
 otherwise, with withheld fields named), source, lane, age, last-activity and
-heartbeat freshness, coordinator presence (the availability state and whether
-the run object records a coordinator pod start), publication and CI-park
-state, any explicit-retry record, the compact terminal cause, and the restart
-count. An
+heartbeat freshness, coordinator presence (the availability state, which is
+heartbeat freshness only, and whether the run object records a coordinator pod
+start), publication and CI-park state, any explicit-retry record, the compact
+terminal cause, and the restart count. A fresh heartbeat reads Unknown because
+a retained heartbeat does not prove that a coordinator pod is alive. An
 absent value renders as a dash and an unknown state as its own word, so a row
 never reads a missing fact as a healthy zero. The detail page shows the
 allowlisted per-run status blocks, retention holds, and a bounded timeline of
@@ -555,8 +556,9 @@ Each row carries: the phase and whether it is terminal; creation and
 phase-entry times, with the name of the stamp the phase age measured from; the
 latest activity the object records, with a freshness judgment; repository and
 work-item identity; the coordinator heartbeat plus a presence read derived from
-it; publication and CI-park state; any explicit-retry record; a compact terminal
-cause; and the attempt class.
+heartbeat freshness only; publication and CI-park state; any explicit-retry
+record; a compact terminal cause; and the attempt class. The presence read
+never reports Healthy because the row cannot attest a live coordinator pod.
 
 The attempt class answers "is this the live attempt, or a record of one that
 ended": `current`, `parked`, `retained`, `reapable`, or `unknown`. Each row
@@ -578,7 +580,14 @@ text stay out of every row. Unknown stays unknown: a run with no phase-entry
 stamp is left out of an age filter rather than guessed into it, and a missing
 timestamp reads as unknown freshness, never as new. The row and the detail page
 report the same heartbeat, publication, and retention-expiry values, because one
-projection produces both.
+projection produces both. Detail also carries a coordinator-incarnation block
+from durable run status only: a heartbeat is retained across pod loss, so it
+names the last-heartbeat incarnation only — the state is `historical` when a
+heartbeat is recorded and `unknown` when none is, and the note distinguishes no
+heartbeat recorded, execution ended, and a heartbeat retained by a run awaiting
+re-admission; neither state attests a current pod. It shows whether the
+container ever started and the restart count, but the object records no
+per-incarnation restart history and no pod UID crosses the surface.
 
 The console run page offers every run-list filter as plain GET query state, so
 any view is a shareable URL: `lane`, `source`, `phase`, `repo`, `mode`, `ref`,

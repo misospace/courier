@@ -85,6 +85,10 @@ type Coordinator struct {
 	// budgets is the context policy resolved per role at startup; a role
 	// with no entry has no policy and never compacts.
 	budgets map[string]ContextBudget
+	// reasoning is the lane's declared reasoning-effort level resolved per
+	// role at startup (#1213); a role with no entry declares no effort and
+	// its sessions' requests are exactly as they are today.
+	reasoning map[string]string
 	// runBudget is the run's coordination-budget ledger (#901): the total
 	// tool-call ceiling and wall-clock bound enforced across the
 	// coordinator session and every delegate session. Nil when the lane
@@ -301,6 +305,14 @@ type CoordinatorConfig struct {
 	// capability gate verified; a lane that declares no policy populates
 	// nothing, which is the documented unbudgeted legacy behavior.
 	ContextBudgets map[string]ContextBudgetInput
+	// Reasoning is the lane's declared reasoning-effort policy (#1213): the
+	// lane-wide default effort with per-role overrides. It is resolved once
+	// here into the per-role levels the sessions carry, and a bound role
+	// whose declared effort the vocabulary does not name fails startup
+	// closed rather than opening a session that cannot honor the declaration.
+	// A lane that declares no policy resolves nothing, and every session's
+	// requests are exactly as they are today.
+	Reasoning ReasoningPolicy
 	// Budget is the lane's declared coordination budget (#901): the total
 	// tool calls the run may execute across the coordinator session and
 	// every delegate session, and the wall clock the run may take. The
@@ -373,6 +385,21 @@ func NewCoordinator(config CoordinatorConfig) (*Coordinator, error) {
 		}
 		budgets[role] = budget
 	}
+	// The reasoning effort (#1213) is resolved here too, once, at the only
+	// point that can still fail closed: a bound role whose declared effort
+	// the vocabulary does not name is a configuration failure, not a session
+	// that silently drops the declaration. A lane that declares nothing
+	// resolves nothing.
+	reasoning := make(map[string]string)
+	for _, role := range config.Bindings.Roles() {
+		effort, err := config.Reasoning.EffortForRole(role)
+		if err != nil {
+			return nil, err
+		}
+		if effort != "" {
+			reasoning[role] = effort
+		}
+	}
 	// The coordination budget (#901) builds its ledger only when the lane
 	// declares something; the wall clock starts later, at the beginning of
 	// the coordinator session loop, never here.
@@ -384,8 +411,10 @@ func NewCoordinator(config CoordinatorConfig) (*Coordinator, error) {
 	// optional decision-model binding: nil or mode off is the disabled
 	// baseline, and an unknown mode fails construction closed here — the
 	// one point that can still refuse a misconfigured deployment before a
-	// single model request.
-	adviser, err := newCompletionAdvisory(config.CompletionAdvisory, config.Transport, config.Telemetry, config.CompletionAdvisoryTelemetry)
+	// single model request. The judge request carries the lane-wide default
+	// reasoning effort (#1213): the advisory is not a lane role, so it has
+	// no role override.
+	adviser, err := newCompletionAdvisory(config.CompletionAdvisory, config.Transport, config.Telemetry, config.CompletionAdvisoryTelemetry, config.Reasoning.Effort)
 	if err != nil {
 		return nil, err
 	}
@@ -398,6 +427,7 @@ func NewCoordinator(config CoordinatorConfig) (*Coordinator, error) {
 		publisher:               config.Publisher,
 		activity:                config.Activity,
 		budgets:                 budgets,
+		reasoning:               reasoning,
 		runBudget:               runBudget,
 		compactions:             config.Compactions,
 		telemetry:               config.Telemetry,
@@ -900,12 +930,14 @@ type turnResult struct {
 }
 
 // newSession opens one role-bound session carrying that role's resolved
-// context policy, the compaction telemetry sink, and the run's model
-// telemetry (#738). A role with no resolved budget gets a session that owns
-// no policy and never compacts. When the run carries a model telemetry, the
-// session's compaction sink chains the run's primary sink beside the tally:
-// the primary keeps exactly what it received before, and the tally gains the
-// compaction account; without one the primary stands alone.
+// context policy and reasoning effort, the compaction telemetry sink, and
+// the run's model telemetry (#738). A role with no resolved budget gets a
+// session that owns no policy and never compacts; a role with no declared
+// effort gets a session whose requests are exactly as they are today. When
+// the run carries a model telemetry, the session's compaction sink chains
+// the run's primary sink beside the tally: the primary keeps exactly what it
+// received before, and the tally gains the compaction account; without one
+// the primary stands alone.
 func (c *Coordinator) newSession(role string) (*Session, error) {
 	var compactions CompactionSink
 	if c.telemetry != nil {
@@ -915,6 +947,7 @@ func (c *Coordinator) newSession(role string) (*Session, error) {
 	}
 	options := []SessionOption{
 		WithContextBudget(c.budgets[role]),
+		WithReasoningEffort(c.reasoning[role]),
 		WithCompactionSink(compactions),
 	}
 	if c.telemetry != nil {
