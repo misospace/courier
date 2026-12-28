@@ -396,8 +396,10 @@ func NewCoordinator(config CoordinatorConfig) (*Coordinator, error) {
 	// optional decision-model binding: nil or mode off is the disabled
 	// baseline, and an unknown mode fails construction closed here — the
 	// one point that can still refuse a misconfigured deployment before a
-	// single model request.
-	adviser, err := newCompletionAdvisory(config.CompletionAdvisory, config.Transport, config.Telemetry, config.CompletionAdvisoryTelemetry)
+	// single model request. The judge request carries the lane-wide default
+	// reasoning effort (#1213): the advisory is not a lane role, so it has
+	// no role override.
+	adviser, err := newCompletionAdvisory(config.CompletionAdvisory, config.Transport, config.Telemetry, config.CompletionAdvisoryTelemetry, config.Reasoning.Effort)
 	if err != nil {
 		return nil, err
 	}

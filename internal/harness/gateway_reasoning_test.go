@@ -308,6 +308,64 @@ func TestCoordinatorSessionsCarryResolvedReasoningEffort(t *testing.T) {
 	}
 }
 
+// TestCoordinatorAdvisoryRequestCarriesLaneDefaultEffort pins the wire half
+// of the advisory propagation (#1213): the judge request the coordinator's
+// advisory sends rides the lane's declared wire format carrying the
+// lane-wide default effort, so the check's spend never silently omits a
+// declaration the lane made.
+func TestCoordinatorAdvisoryRequestCarriesLaneDefaultEffort(t *testing.T) {
+	gateway, mocker, cleanup := gatewayFor(gatewayResponse{body: sse(finishChunk("stop"))})
+	defer cleanup()
+
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport:          gateway,
+		Bindings:           testBindings(),
+		Reasoning:          ReasoningPolicy{Effort: ReasoningEffortMedium},
+		CompletionAdvisory: &CompletionAdvisoryConfig{Mode: CompletionAdvisoryObserve, Model: "judge"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := advisoryTriggerState{TurnFinal: true, DeclarationInvalid: true, StopSignature: "sig"}
+	coordinator.completionAdvisory.assess(context.Background(), state, advisoryEvidence())
+	if len(mocker.calls) != 1 {
+		t.Fatalf("gateway requests = %d, want 1", len(mocker.calls))
+	}
+	if got := decodeRequest(t, mocker.calls[0].rawBody).ReasoningEffort; got != ReasoningEffortMedium {
+		t.Fatalf("judge wire effort = %q, want the lane default %q", got, ReasoningEffortMedium)
+	}
+}
+
+// TestCoordinatorAdvisoryRequestCarriesLaneDefaultEffortAnthropic pins the
+// same proof on the Messages transport: the judge request renders the lane
+// default as the API's own output_config.effort declaration.
+func TestCoordinatorAdvisoryRequestCarriesLaneDefaultEffortAnthropic(t *testing.T) {
+	transport, requests, cleanup := anthropicFor(t, anthropicSSE(
+		anthropicPayload(t, map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_1"}}),
+		anthropicPayload(t, map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"}}),
+		anthropicPayload(t, map[string]any{"type": "message_stop"}),
+	))
+	defer cleanup()
+
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport:          transport,
+		Bindings:           testBindings(),
+		Reasoning:          ReasoningPolicy{Effort: ReasoningEffortHigh},
+		CompletionAdvisory: &CompletionAdvisoryConfig{Mode: CompletionAdvisoryObserve, Model: "judge"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := advisoryTriggerState{TurnFinal: true, DeclarationInvalid: true, StopSignature: "sig"}
+	coordinator.completionAdvisory.assess(context.Background(), state, advisoryEvidence())
+	if len(*requests) != 1 {
+		t.Fatalf("gateway requests = %d, want 1", len(*requests))
+	}
+	if !strings.Contains(string((*requests)[0]), `"output_config":{"effort":"high"}`) {
+		t.Fatalf("judge wire body lacks the high effort declaration: %s", (*requests)[0])
+	}
+}
+
 // TestGatewayReasoningEffortMinimalVerbatim pins the OpenAI transport's
 // verbatim rendering for the level the Messages API cannot express: the
 // declared level rides the request as-is, so an unsupported declaration is
@@ -358,5 +416,34 @@ func TestNewCoordinatorRejectsUnknownReasoningEffort(t *testing.T) {
 		},
 	}); err != nil {
 		t.Fatalf("NewCoordinator with a declared policy: %v", err)
+	}
+}
+
+// TestNewCoordinatorRejectsUnknownAdvisoryEffort pins the same construction
+// seam on the advisory path (#1213): a lane-wide default outside the
+// vocabulary stops the coordinator before its first model request even when
+// every bound role overrides it — the advisory's judge request would carry
+// the default. With the check disabled the default is not live, and
+// construction does not refuse it.
+func TestNewCoordinatorRejectsUnknownAdvisoryEffort(t *testing.T) {
+	gateway, _, cleanup := gatewayFor(gatewayResponse{body: sse(finishChunk("stop"))})
+	defer cleanup()
+
+	overrides := map[string]string{RoleCoordinator: ReasoningEffortHigh, "coder": ReasoningEffortLow}
+	_, err := NewCoordinator(CoordinatorConfig{
+		Transport:          gateway,
+		Bindings:           testBindings(),
+		Reasoning:          ReasoningPolicy{Effort: "ultra", Roles: overrides},
+		CompletionAdvisory: &CompletionAdvisoryConfig{Mode: CompletionAdvisoryObserve, Model: "judge"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "ultra") {
+		t.Fatalf("NewCoordinator error = %v, want the unknown effort named", err)
+	}
+	if _, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Reasoning: ReasoningPolicy{Effort: "ultra", Roles: overrides},
+	}); err != nil {
+		t.Fatalf("NewCoordinator with the check disabled: %v", err)
 	}
 }
