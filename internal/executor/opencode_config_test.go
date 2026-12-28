@@ -283,27 +283,59 @@ func TestOpenCodeConfigWiresEffortToLaunchedAgent(t *testing.T) {
 	}
 }
 
-// TestOpenCodeConfigLaunchAgentRoleEffortNotOverwritten pins the boundary of
-// the wiring: when the launched agent is itself a lane role, its own resolved
-// effort stands — the wiring fills a gap, it never overrides a declaration.
-func TestOpenCodeConfigLaunchAgentRoleEffortNotOverwritten(t *testing.T) {
+// TestOpenCodeConfigLaunchAgentConflictingEffortRejects pins the fail-closed
+// boundary of the wiring: when the launched agent is a lane role whose own
+// resolution declares an effort that differs from the coordinator's, one
+// entry cannot honor both declarations, so the config build fails closed
+// instead of silently dropping or misbinding either one.
+func TestOpenCodeConfigLaunchAgentConflictingEffortRejects(t *testing.T) {
 	roles := map[string]string{
 		"coordinator": "litellm/coordinator-model",
 		"coder":       "litellm/coder-model",
 	}
-	reasoning := &courierv1alpha1.ReasoningPolicy{
-		Effort: courierv1alpha1.ReasoningEffortMedium,
-		Roles: map[string]courierv1alpha1.ReasoningEffort{
-			"coder": courierv1alpha1.ReasoningEffortLow,
+	for name, reasoning := range map[string]*courierv1alpha1.ReasoningPolicy{
+		"role override vs coordinator override": {
+			Roles: map[string]courierv1alpha1.ReasoningEffort{
+				"coordinator": courierv1alpha1.ReasoningEffortHigh,
+				"coder":       courierv1alpha1.ReasoningEffortLow,
+			},
 		},
+		"lane default vs coordinator override": {
+			Effort: courierv1alpha1.ReasoningEffortMedium,
+			Roles: map[string]courierv1alpha1.ReasoningEffort{
+				"coordinator": courierv1alpha1.ReasoningEffortHigh,
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := marshalOpenCodeConfig(roles, reasoning, "", "coder", "", "", "")
+			if err == nil {
+				t.Fatal("marshalOpenCodeConfig() error = nil, want an explicit conflicting-effort error")
+			}
+			if !strings.Contains(err.Error(), "conflicts") || !strings.Contains(err.Error(), "--opencode-agent") {
+				t.Fatalf("marshalOpenCodeConfig() error = %v, want it to name the conflict and --opencode-agent", err)
+			}
+		})
 	}
+}
+
+// TestOpenCodeConfigLaunchAgentEqualEffortNotRejected pins the other side of
+// the boundary: when the launched role's resolution equals the coordinator's
+// (the lane default reaches both), the entry already carries the right level
+// and no conflict fires.
+func TestOpenCodeConfigLaunchAgentEqualEffortNotRejected(t *testing.T) {
+	roles := map[string]string{
+		"coordinator": "litellm/coordinator-model",
+		"coder":       "litellm/coder-model",
+	}
+	reasoning := &courierv1alpha1.ReasoningPolicy{Effort: courierv1alpha1.ReasoningEffortMedium}
 	raw, err := marshalOpenCodeConfig(roles, reasoning, "", "coder", "", "", "")
 	if err != nil {
 		t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 	}
 	reasoningEffort, effort := agentEffortOptions(t, raw, "coder")
-	if reasoningEffort != "low" {
-		t.Fatalf("coder reasoningEffort = %q, want its own override %q", reasoningEffort, "low")
+	if reasoningEffort != "medium" {
+		t.Fatalf("coder reasoningEffort = %q, want the lane default %q", reasoningEffort, "medium")
 	}
 	if effort != "" {
 		t.Fatalf("coder effort = %q, want none on the OpenAI-compatible surface", effort)
