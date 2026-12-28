@@ -480,8 +480,13 @@ refusal, and the attempt stops for a human with the
 attempted-and-did-not-resolve summary. When the conflict set includes
 `go.mod`/`go.sum` and the `go` tool exists, the allowlisted `go mod tidy`
 runs once inside the workspace after the resolution is written, and its
-outputs are staged again. A tidy failure leaves the conflict unresolved. A
-resolver transport failure is a `failed` attempt, never a semantic
+outputs are staged again. A tidy failure leaves the conflict unresolved. An
+environmental failure — an expired deadline, or a module-resolution, proxy,
+or network refusal, including any failure that cannot be attributed to the
+content — ends the attempt as a `failed` outcome with no human-decision
+report. A failure that is a verdict on the resolved content — the resolved
+`go.mod` does not parse — remains a semantic conflict that stops for a
+human. A resolver transport failure is a `failed` attempt, never a semantic
 conflict, so the source's failure policy, not a human queue, governs it.
 The episode's model-assisted attempt is reported on the
 `rebase.model.assist` run event (model, turns, files, token usage), for
