@@ -91,9 +91,10 @@ binary takes an explicit branch before workspace preparation:
     A build failure in a PR-touched path is a semantic verdict; a failure only
     outside them predates the replay and does not block publication. A failed
     build whose output overflowed the capture bounds (4 MiB stdout / 1 MiB
-    stderr) stops publication instead: the discarded tail may carry the
-    PR-touched-path error, so incomplete evidence never yields an unrelated
-    verdict.
+    stderr), that did not complete within its check deadline, or that failed
+    without naming any attributable source path (an environmental refusal such
+    as a newer required toolchain) stops publication instead: incomplete
+    evidence never yields an unrelated verdict.
 5. **Publication** is `git push --force-with-lease=refs/heads/<branch>:<head>`
    to the existing PR branch and nothing else. The branch must still carry the
    leased head at push time; a concurrent writer's push is refused, never
