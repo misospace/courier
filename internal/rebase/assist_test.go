@@ -1006,11 +1006,60 @@ func TestAssistTidyContentVerdictStopsForHuman(t *testing.T) {
 	}
 }
 
+// A resolved go.mod that drops its module declaration is a verdict on the
+// resolved content even though the toolchain prints the verdict without any
+// go.mod:LINE location. This drives the production tidy seam end to end —
+// the real go command, no stub — so the diagnostic the classifier recognizes
+// is the one the toolchain actually prints: the attempt stops for a human
+// with the rejected set named, and the remote stays leased.
+func TestAssistTidyMissingModuleDeclarationStopsForHuman(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go toolchain in PATH")
+	}
+	f := newFixture(t,
+		map[string]string{
+			"go.mod": "module example.com/lock\n\ngo 1.22\n",
+			"go.sum": fakeHash(t, "example.com/base-only"),
+		},
+		map[string]string{
+			"go.mod": "module example.com/lock\n\ngo 1.21\n",
+			"go.sum": fakeHash(t, "example.com/pr-only"),
+		},
+	)
+	resolver := &fakeResolver{res: &AssistResolution{
+		Files: map[string]string{
+			"go.mod": "go 1.22\n",
+			"go.sum": fakeHash(t, "example.com/base-only") + fakeHash(t, "example.com/pr-only"),
+		},
+		Model: "litellm/test-model",
+	}}
+	result := executeAssisted(t, f, f.head, resolver)
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if result.Conflict == nil || len(result.Conflict.Files) != 2 ||
+		result.Conflict.Files[0] != "go.mod" || result.Conflict.Files[1] != "go.sum" {
+		t.Fatalf("conflict = %#v, want the rejected lockfile set", result.Conflict)
+	}
+	if !strings.Contains(result.Reason, "missing module declaration") ||
+		!strings.Contains(result.Reason, "failed after the resolution was written") {
+		t.Fatalf("reason = %q, want the content-verdict summary naming the toolchain diagnostic", result.Reason)
+	}
+	if result.Assist == nil || !result.Assist.Attempted || result.Assist.Turns != 1 {
+		t.Fatalf("assist report = %#v, want the one answered turn to ride the semantic ending", result.Assist)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched lease head", got)
+	}
+}
+
 // The classifier's whole decision surface: deadline and cancellation are
-// environmental, go.mod parse and directive diagnostics are verdicts on the
-// resolved content, and every other failure — proxy, DNS, go.sum, or
-// unattributable — defaults to environmental, because an unproven verdict
-// must never become a human-decision report.
+// environmental, go.mod parse and directive diagnostics and the location-less
+// module-file verdicts — missing module declaration, malformed module path —
+// are verdicts on the resolved content, and every other failure — proxy,
+// DNS, go.sum, an unreadable module file, or unattributable — defaults to
+// environmental, because an unproven verdict must never become a
+// human-decision report.
 func TestClassifyLockfileTidyFailure(t *testing.T) {
 	rejected := []string{"go.mod", "go.sum"}
 	for _, tt := range []struct {
@@ -1023,8 +1072,11 @@ func TestClassifyLockfileTidyFailure(t *testing.T) {
 		{name: "proxy refusal", err: errors.New("go mod tidy: exit status 1: module example.com/x@v1.0.0: reading https://proxy.golang.org/example.com/x/@v/v1.0.0.info: 404 Not Found")},
 		{name: "dns refusal", err: errors.New("go mod tidy: exit status 1: dial tcp: lookup proxy.golang.org on 10.0.0.53:53: no such host")},
 		{name: "missing go.sum entry", err: errors.New("go mod tidy: exit status 1: missing go.sum entry for module; to add it: go mod download")},
+		{name: "unreadable go.mod", err: errors.New("go mod tidy: exit status 1: go: open /ws/go.mod: permission denied")},
 		{name: "unknown directive", err: errors.New("go mod tidy: exit status 1: go.mod:3: unknown directive: bogus"), wantSemantic: true},
 		{name: "parse diagnostic", err: errors.New("go mod tidy: exit status 1: go.mod:5:1: expected module path"), wantSemantic: true},
+		{name: "missing module declaration", err: errors.New("go mod tidy: exit status 1: go: error reading go.mod: missing module declaration. To specify the module path:\n\tgo mod edit -module=example.com/mod"), wantSemantic: true},
+		{name: "malformed module path", err: errors.New(`go mod tidy: exit status 1: go: malformed module path "..": invalid path element ".."`), wantSemantic: true},
 		{name: "unattributable", err: errors.New("go mod tidy: exit status 1")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1123,7 +1175,9 @@ func TestAssistSecondRoundStopsAfterAttemptSpent(t *testing.T) {
 }
 
 // The production tidy seam against a real go command: a minimal valid
-// module tidies clean, and a malformed go.mod fails with the tidy named.
+// module tidies clean, a malformed go.mod fails with the tidy named, and the
+// location-less module-file verdicts the toolchain prints — a missing module
+// declaration, a malformed module path — still classify as content verdicts.
 func TestRunLockfileTidyProduction(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go toolchain in PATH")
@@ -1145,6 +1199,30 @@ func TestRunLockfileTidyProduction(t *testing.T) {
 		err := runLockfileTidy(context.Background(), dir, time.Minute)
 		if err == nil || !strings.Contains(err.Error(), "go mod tidy") {
 			t.Fatalf("err = %v, want a tidy failure", err)
+		}
+	})
+	t.Run("module declaration missing", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "go.mod"), "go 1.22\n")
+		err := runLockfileTidy(context.Background(), dir, time.Minute)
+		if err == nil || !strings.Contains(err.Error(), "missing module declaration") {
+			t.Fatalf("err = %v, want the missing-module-declaration diagnostic", err)
+		}
+		var semantic *semanticError
+		if !errors.As(classifyLockfileTidyFailure(err, "go mod tidy", []string{"go.mod", "go.sum"}), &semantic) {
+			t.Fatalf("classify err = %v, want the location-less verdict to stay a semantic conflict", err)
+		}
+	})
+	t.Run("malformed module path", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "go.mod"), "module ..\n")
+		err := runLockfileTidy(context.Background(), dir, time.Minute)
+		if err == nil || !strings.Contains(err.Error(), "malformed module path") {
+			t.Fatalf("err = %v, want the malformed-module-path diagnostic", err)
+		}
+		var semantic *semanticError
+		if !errors.As(classifyLockfileTidyFailure(err, "go mod tidy", []string{"go.mod", "go.sum"}), &semantic) {
+			t.Fatalf("classify err = %v, want the location-less verdict to stay a semantic conflict", err)
 		}
 	})
 	t.Run("expired deadline", func(t *testing.T) {

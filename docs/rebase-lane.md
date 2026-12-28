@@ -485,9 +485,10 @@ environmental failure — an expired deadline, or a module-resolution, proxy,
 or network refusal, including any failure that cannot be attributed to the
 content — ends the attempt as a `failed` outcome with no human-decision
 report. A failure that is a verdict on the resolved content — the resolved
-`go.mod` does not parse — remains a semantic conflict that stops for a
-human. A resolver transport failure is a `failed` attempt, never a semantic
-conflict, so the source's failure policy, not a human queue, governs it.
+`go.mod` does not parse, carries no module declaration, or names a malformed
+module path — remains a semantic conflict that stops for a human. A resolver
+transport failure is a `failed` attempt, never a semantic conflict, so the
+source's failure policy, not a human queue, governs it.
 The episode's model-assisted attempt is reported on the
 `rebase.model.assist` run event (model, turns, files, token usage), for
 published and unresolved endings alike.

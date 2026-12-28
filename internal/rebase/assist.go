@@ -244,8 +244,9 @@ var goModDiagnosticRe = regexp.MustCompile(`go\.mod:\d+`)
 // verdict on the resolved content — module-resolution, proxy, or network
 // refusals included — is infrastructure, because an unproven verdict must
 // never become a human-decision report. Only a go.mod parse or directive
-// diagnostic blames the content the resolution wrote, and keeps the
-// semantic-conflict ending.
+// diagnostic — or one of the location-less module-file verdicts (missing
+// module declaration, malformed module path) — blames the content the
+// resolution wrote, and keeps the semantic-conflict ending.
 func classifyLockfileTidyFailure(err error, hint string, rejected []string) error {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return &lockfileTidyInfraError{err: err}
@@ -253,7 +254,9 @@ func classifyLockfileTidyFailure(err error, hint string, rejected []string) erro
 	msg := err.Error()
 	if goModDiagnosticRe.MatchString(msg) ||
 		strings.Contains(msg, "errors parsing go.mod") ||
-		strings.Contains(msg, "unknown directive") {
+		strings.Contains(msg, "unknown directive") ||
+		strings.Contains(msg, "missing module declaration") ||
+		strings.Contains(msg, "malformed module path") {
 		return &semanticError{
 			files:  rejected,
 			reason: assistUnresolvedReason(fmt.Sprintf("the allowlisted %s failed after the resolution was written: %v", hint, err)),
