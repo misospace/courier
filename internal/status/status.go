@@ -411,9 +411,10 @@ type OperatorPatch struct {
 	// +optional
 	ControlRequestAck json.RawMessage `json:"controlRequestAck,omitempty"`
 	// LastControlRequestID is the withdrawal-resistant memory of the most
-	// recent soft-stop request the controller stamped: emitted only when a
-	// stamp changes it to a non-empty value and never cleared, so a
-	// withdrawal cannot revert the action lineage to the no-request digest.
+	// recent soft-stop request the controller observed on the annotation:
+	// emitted when the observed value changes to a non-empty one and never
+	// cleared, so a withdrawal cannot revert the action lineage to the
+	// no-request digest.
 	// +optional
 	LastControlRequestID string `json:"lastControlRequestId,omitempty"`
 	// Conditions is the operator-owned condition set, raw for the same

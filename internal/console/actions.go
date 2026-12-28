@@ -150,11 +150,16 @@ type httpActionsClient struct {
 	token   []byte
 	client  *http.Client
 
-	// capOnce gates the lazy capabilities probe and capVersion caches its
-	// answer for the client's lifetime, so the console learns the action API's
-	// precondition generation once instead of probing on every action.
-	capOnce    sync.Once
+	// capMu guards the lazy capabilities probe. capVersion caches the last
+	// probed generation; capSettled marks whether that answer is definitive.
+	// A definitive answer (the API responded with a parseable report, or
+	// proved unreachable) is cached for the client's lifetime. A transient
+	// failure — timeout, cancellation, 429, 5xx, a lost body — is not cached:
+	// the next call retries, so a recovered API earns its versioned token
+	// instead of being permanently pinned to the legacy wire by one bad probe.
+	capMu      sync.Mutex
 	capVersion int
+	capSettled bool
 }
 
 func newHTTPActionsClient(base string, token []byte, timeout time.Duration) (*httpActionsClient, error) {
@@ -224,45 +229,69 @@ func (c *httpActionsClient) post(ctx context.Context, suffix, name string, body 
 }
 
 // preconditionVersion reports the precondition wire generation the action API
-// declares, probing its capabilities endpoint once and caching the answer for
-// the client's lifetime. Any failure — unreachable, refused, an unexpected
-// status, an unparseable body, or an absent field — reports 0, which the caller
-// reads as "legacy only": an unknown action API never earns a versioned token,
-// so the confirmation fails safe to the legacy attempt-state binding.
+// declares. It probes the capabilities endpoint lazily: a definitive answer
+// (the API responded with a parseable report naming a version, or proved
+// unreachable) is cached for the client's lifetime; a transient failure —
+// timeout, cancellation, 429, 5xx, a lost body — is not cached, so the next
+// call retries and a recovered API earns its versioned token. An unreachable
+// or legacy API reports 0, which the caller reads as "legacy only": an unknown
+// action API never earns a versioned token, so the confirmation fails safe to
+// the legacy attempt-state binding.
 func (c *httpActionsClient) preconditionVersion(ctx context.Context) int {
-	c.capOnce.Do(func() {
-		c.capVersion = c.probeCapabilities(ctx)
-	})
-	return c.capVersion
+	c.capMu.Lock()
+	defer c.capMu.Unlock()
+	if c.capSettled {
+		return c.capVersion
+	}
+	version, settled := c.probeCapabilities(ctx)
+	c.capVersion = version
+	c.capSettled = settled
+	return version
 }
 
 // probeCapabilities GETs the action API's capability report with the same
 // bearer token the action routes use and decodes its precondition version. It
-// never returns an error: every failure collapses to 0, the legacy wire, so a
-// caller branching on the version needs no error path.
-func (c *httpActionsClient) probeCapabilities(ctx context.Context) int {
+// returns the version and whether the answer is definitive: a 200 with a
+// parseable report, a 404 (no capabilities route), a 401/403 (credential
+// refused), or a provably unreachable server are definitive — they mean the
+// legacy wire. A timeout, cancellation, rate limit, 5xx, or a lost body is
+// transient: the caller should retry rather than cache the failure as evidence
+// of a legacy server.
+func (c *httpActionsClient) probeCapabilities(ctx context.Context) (int, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+actionCapabilitiesPath, nil)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	req.Header.Set("Authorization", "Bearer "+string(c.token))
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return 0
+		if provablyUnreached(err) {
+			return 0, true
+		}
+		return 0, false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0
+	switch resp.StatusCode {
+	case http.StatusOK:
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxActionResponse))
+		if readErr != nil {
+			return 0, false
+		}
+		var report capabilitiesResponse
+		if err := json.Unmarshal(data, &report); err != nil {
+			return 0, true
+		}
+		return report.PreconditionVersion, true
+	case http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden:
+		return 0, true
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return 0, false
+	default:
+		if resp.StatusCode >= 500 {
+			return 0, false
+		}
+		return 0, true
 	}
-	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxActionResponse))
-	if readErr != nil {
-		return 0
-	}
-	var report capabilitiesResponse
-	if err := json.Unmarshal(data, &report); err != nil {
-		return 0
-	}
-	return report.PreconditionVersion
 }
 
 // classifyActionResponse maps an action API reply to an outcome. A 2xx or 409

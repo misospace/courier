@@ -244,11 +244,65 @@ func TestSoftStopNoLivePodDoesNotStamp(t *testing.T) {
 	c := phaseClient(t, run)
 	r := softStopReconciler(t, c, now)
 
-	if _, err := r.Reconcile(context.Background(), admissionRequest("run")); err != nil {
-		t.Fatalf("Reconcile: %v", err)
+	if err := r.syncSoftStop(context.Background(), run, nil); err != nil {
+		t.Fatalf("syncSoftStop: %v", err)
 	}
-	if got := getRun(t, c, "run").Status.ControlRequest; got != nil {
-		t.Fatalf("controlRequest = %+v, want nil (no live coordinator to address it to)", got)
+	got := getRun(t, c, "run")
+	if got.Status.ControlRequest != nil {
+		t.Fatalf("controlRequest = %+v, want nil (no live coordinator to address it to)", got.Status.ControlRequest)
+	}
+	// The lineage is still persisted: the annotation value is recorded as the
+	// last-seen request ID even without a stamp, so a withdrawal cannot revert
+	// the action lineage to an older value or the no-request digest.
+	if got.Status.LastControlRequestID != "req-123" {
+		t.Fatalf("lastControlRequestId = %q, want req-123 persisted without a stamp", got.Status.LastControlRequestID)
+	}
+}
+
+// TestSoftStopAnnotationChangeWithoutStampPersistsLineage pins that the
+// retained last-control-request ID advances when the controller observes a new
+// annotation value, even if it cannot stamp a ControlRequest (no live pod).
+// A delayed duplicate confirmed against the older lineage must not match after
+// the newer value is withdrawn.
+func TestSoftStopAnnotationChangeWithoutStampPersistsLineage(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	// A was previously stamped: the record and the retained ID stand.
+	run.Status.ControlRequest = softStopRequest("req-a", "11111111-2222-3333-4444-555555555555", now.Add(-10*time.Minute))
+	run.Status.LastControlRequestID = "req-a"
+	// B supersedes A on the annotation but the controller has no live pod to
+	// stamp B with.
+	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "req-b"}
+	c := phaseClient(t, run)
+	r := softStopReconciler(t, c, now)
+
+	// Call syncSoftStop directly: a full Reconcile does more than soft-stop
+	// ingress and would clear the record for unrelated reasons.
+	if err := r.syncSoftStop(context.Background(), run, nil); err != nil {
+		t.Fatalf("syncSoftStop: %v", err)
+	}
+	got := getRun(t, c, "run")
+	// The stamp is untouched (no pod), but the lineage has advanced to B.
+	if got.Status.ControlRequest == nil || got.Status.ControlRequest.ID != "req-a" {
+		t.Fatalf("controlRequest = %+v, want req-a untouched (no live pod)", got.Status.ControlRequest)
+	}
+	if got.Status.LastControlRequestID != "req-b" {
+		t.Fatalf("lastControlRequestId = %q, want req-b persisted on annotation observation", got.Status.LastControlRequestID)
+	}
+
+	// Now B is withdrawn. The withdrawal clears the record but retains B as
+	// the lineage — it does not revert to A.
+	withdrawn := got.DeepCopy()
+	withdrawn.Annotations = map[string]string{}
+	if err := r.syncSoftStop(context.Background(), withdrawn, nil); err != nil {
+		t.Fatalf("syncSoftStop withdraw: %v", err)
+	}
+	got = getRun(t, c, "run")
+	if got.Status.ControlRequest != nil {
+		t.Fatalf("controlRequest = %+v, want nil after the withdrawal", got.Status.ControlRequest)
+	}
+	if got.Status.LastControlRequestID != "req-b" {
+		t.Fatalf("lastControlRequestId = %q, want req-b retained across the withdrawal", got.Status.LastControlRequestID)
 	}
 }
 

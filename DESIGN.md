@@ -1834,11 +1834,12 @@ before the controller stamps the record, so an annotation left armed in that gap
 is remembered as disarmed too, and the replacement is never handed it. The
 condition clears on a fresh annotation or acknowledgement, and the operator drops
 `status.controlRequest` when the run reaches a terminal phase. Re-targeting
-requires a new annotation value. Every stamp also records the request ID in
-`status.lastControlRequestId`, which withdrawal and terminal clearing never
-remove: with the record gone the action lineage's identity falls back to it, so
-the lineage never reverts to the no-request digest and a delayed duplicate of a
-withdrawn request cannot re-arm.
+requires a new annotation value. Every observed annotation value also records
+the request ID in `status.lastControlRequestId` — even when no record is
+stamped — which withdrawal and terminal clearing never remove: with the record
+gone the action lineage's identity falls back to it, so the lineage never
+reverts to the no-request digest and a delayed duplicate of a withdrawn request
+cannot re-arm.
 
 **Acknowledgement and idempotency.** The annotation value is the opaque request
 ID. If `status.controlRequest.id` already equals the current annotation value,

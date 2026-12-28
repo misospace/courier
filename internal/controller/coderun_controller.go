@@ -2097,24 +2097,34 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 	if softStopDisarmed(run, id) {
 		return nil
 	}
+	before := run.DeepCopy()
+	// Persist the lineage for accepted annotation changes independently of
+	// controller stamping: record the annotation value as the last-seen
+	// request ID even when there is no live coordinator to stamp a record
+	// for. This keeps the action lineage from reverting to an older value
+	// (or the no-request digest) across a withdrawal that lands before the
+	// controller stamps.
+	if run.Status.LastControlRequestID != id {
+		run.Status.LastControlRequestID = id
+	}
 	pod := coordinatorPodOf(pods, run)
 	if pod == nil {
 		// A request is fenced to one control incarnation; with no live
 		// coordinator there is nothing to address it to, so it is not
-		// stamped.
+		// stamped. The lineage is still persisted above.
+		if run.Status.LastControlRequestID != before.Status.LastControlRequestID {
+			return r.patchStatus(ctx, before, run)
+		}
 		return nil
 	}
-	before := run.DeepCopy()
 	// A new value stamps a fresh request and clears any prior
-	// unacknowledged-observation. The retained last-stamped ID keeps a
-	// withdrawal from reverting the action lineage to the no-request digest.
+	// unacknowledged-observation.
 	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{
 		ID:           id,
 		Kind:         courierv1alpha1.ControlRequestSoftStop,
 		TargetPodUID: string(pod.UID),
 		RequestedAt:  metav1.NewTime(r.clock()),
 	}
-	run.Status.LastControlRequestID = id
 	clearSoftStopCondition(run)
 	return r.patchStatus(ctx, before, run)
 }
@@ -3724,8 +3734,8 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 		}
 	}
 	// LastControlRequestID is the withdrawal-resistant memory of the newest
-	// stamped soft-stop request: emitted only when a stamp changes it to a
-	// non-empty value and never cleared, so a withdrawal cannot revert the
+	// observed soft-stop request: emitted when the observed value changes to a
+	// non-empty one and never cleared, so a withdrawal cannot revert the
 	// action lineage to the no-request digest.
 	if before.Status.LastControlRequestID != after.Status.LastControlRequestID && after.Status.LastControlRequestID != "" {
 		fields.LastControlRequestID = after.Status.LastControlRequestID

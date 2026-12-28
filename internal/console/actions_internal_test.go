@@ -171,7 +171,8 @@ func TestNewHTTPActionsClientRejectsBadURL(t *testing.T) {
 
 // TestActionsClientCapabilitiesProbe pins the lazy capabilities probe: the
 // client GETs the report with the actions bearer, decodes the declared
-// precondition version, and caches the answer, so repeated calls probe once.
+// precondition version, and caches the definitive answer, so repeated calls
+// probe once.
 func TestActionsClientCapabilitiesProbe(t *testing.T) {
 	var mu sync.Mutex
 	var probes int
@@ -197,7 +198,7 @@ func TestActionsClientCapabilitiesProbe(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if probes != 1 {
-		t.Fatalf("probe count = %d, want 1: the answer must be cached", probes)
+		t.Fatalf("probe count = %d, want 1: the definitive answer must be cached", probes)
 	}
 	if sawPath != actionCapabilitiesPath {
 		t.Errorf("probe path = %q, want %q", sawPath, actionCapabilitiesPath)
@@ -207,24 +208,28 @@ func TestActionsClientCapabilitiesProbe(t *testing.T) {
 	}
 }
 
-// TestActionsClientCapabilitiesProbeFailsSafe pins that every failure of the
-// probe — unreachable, refusing, or malformed — reports 0, the legacy wire, so
-// an unknown action API never earns a versioned token.
-func TestActionsClientCapabilitiesProbeFailsSafe(t *testing.T) {
+// TestActionsClientCapabilitiesProbeDefinitiveFailures pins that a definitive
+// failure — the API proved unreachable, the route is absent, the credential is
+// refused, or the report is malformed — reports 0 (legacy) and is cached, so
+// repeated calls do not re-probe.
+func TestActionsClientCapabilitiesProbeDefinitiveFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
 		body   string
 	}{
 		{"pre-negotiation-404", http.StatusNotFound, `{"error":"404 page not found"}`},
-		{"server-error", http.StatusInternalServerError, `{"error":"boom"}`},
+		{"unauthorized", http.StatusUnauthorized, `{"error":"unauthorized"}`},
+		{"forbidden", http.StatusForbidden, `{"error":"forbidden"}`},
 		{"malformed-report", http.StatusOK, `not json`},
 		{"empty-body", http.StatusOK, ``},
 		{"absent-field", http.StatusOK, `{}`},
 		{"legacy-version", http.StatusOK, `{"preconditionVersion":1}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var probes int
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probes++
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
@@ -234,13 +239,17 @@ func TestActionsClientCapabilitiesProbeFailsSafe(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := client.preconditionVersion(context.Background())
 			want := 0
 			if tc.name == "legacy-version" {
 				want = 1
 			}
-			if got != want {
-				t.Fatalf("preconditionVersion = %d, want %d", got, want)
+			for i := 0; i < 3; i++ {
+				if got := client.preconditionVersion(context.Background()); got != want {
+					t.Fatalf("call %d: preconditionVersion = %d, want %d", i, got, want)
+				}
+			}
+			if probes != 1 {
+				t.Fatalf("probe count = %d, want 1: a definitive failure must be cached", probes)
 			}
 		})
 	}
@@ -256,6 +265,52 @@ func TestActionsClientCapabilitiesProbeFailsSafe(t *testing.T) {
 			t.Fatalf("preconditionVersion = %d, want 0 for an unreachable API", got)
 		}
 	})
+}
+
+// TestActionsClientCapabilitiesProbeRetriesTransient pins that a transient
+// failure — 429, 5xx, or a timeout — is not cached as evidence of a legacy
+// server: the next call retries the probe, and a recovered API earns its
+// versioned token.
+func TestActionsClientCapabilitiesProbeRetriesTransient(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"rate-limited", http.StatusTooManyRequests, `{"error":"rate limited"}`},
+		{"server-error", http.StatusInternalServerError, `{"error":"boom"}`},
+		{"service-unavailable", http.StatusServiceUnavailable, `{"error":"busy"}`},
+		{"bad-gateway", http.StatusBadGateway, `{"error":"bad gateway"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probes++
+				if probes == 1 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"preconditionVersion":`+strconv.Itoa(precondition.PreconditionVersion)+`}`)
+			}))
+			defer srv.Close()
+			client, err := newHTTPActionsClient(srv.URL, []byte("actions-bearer"), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := client.preconditionVersion(context.Background()); got != 0 {
+				t.Fatalf("first call: preconditionVersion = %d, want 0 (transient failure)", got)
+			}
+			if got := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion {
+				t.Fatalf("second call: preconditionVersion = %d, want %d (recovered)", got, precondition.PreconditionVersion)
+			}
+			if probes != 2 {
+				t.Fatalf("probe count = %d, want 2: a transient failure must be retried", probes)
+			}
+		})
+	}
 }
 
 // TestActionsWireContractPinsOperatorAPI pins the console's action wire shapes

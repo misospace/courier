@@ -940,7 +940,7 @@ func retryRequestIdentity(run *courierv1alpha1.CoderRun) string {
 
 // softStopRequestIdentity names the request the run's soft-stop is currently
 // bound to: the annotation value when it carries one, else the durable
-// record's ID, else the last stamped request ID the controller retains across
+// record's ID, else the last observed request ID the controller retains across
 // a withdrawal, so the lineage never reverts to the no-request digest.
 func softStopRequestIdentity(run *courierv1alpha1.CoderRun) string {
 	if run == nil {
