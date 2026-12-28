@@ -342,11 +342,14 @@ func TestOpenCodeConfigLaunchAgentEqualEffortNotRejected(t *testing.T) {
 	}
 }
 
-// TestOpenCodeConfigLaunchAgentFillsRoleGap pins the fill case: the launched
-// agent is a lane role whose own resolution declares nothing (the coordinator
-// carries an override, the lane default is absent), so the coordinator's
-// resolved effort fills the launched agent's entry instead of being dropped.
-func TestOpenCodeConfigLaunchAgentFillsRoleGap(t *testing.T) {
+// TestOpenCodeConfigLaunchAgentUndeclaredRoleEffortRejects pins the
+// fail-closed boundary for a named role agent: when --opencode-agent names a
+// lane role that resolves to no effort while the coordinator declares one,
+// the role's agent entry is shared with that role's other sessions, so the
+// coordinator's declaration cannot ride it without changing requests the lane
+// never declared. The config build fails closed instead of leaking the
+// declaration into those sessions or dropping it from the primary one.
+func TestOpenCodeConfigLaunchAgentUndeclaredRoleEffortRejects(t *testing.T) {
 	roles := map[string]string{
 		"coordinator": "litellm/coordinator-model",
 		"coder":       "litellm/coder-model",
@@ -358,25 +361,15 @@ func TestOpenCodeConfigLaunchAgentFillsRoleGap(t *testing.T) {
 	}
 	for _, transport := range []string{"", "anthropic"} {
 		t.Run("transport="+transport, func(t *testing.T) {
-			raw, err := marshalOpenCodeConfig(roles, reasoning, transport, "coder", "", "", "")
-			if err != nil {
-				t.Fatalf("marshalOpenCodeConfig() error = %v", err)
+			_, err := marshalOpenCodeConfig(roles, reasoning, transport, "coder", "", "", "")
+			if err == nil {
+				t.Fatal("marshalOpenCodeConfig() error = nil, want an explicit conflicting-effort error")
 			}
-			reasoningEffort, effort := agentEffortOptions(t, raw, "coder")
-			if transport == "anthropic" {
-				if effort != "high" {
-					t.Fatalf("coder effort = %q, want the coordinator's resolved effort %q on the Anthropic wire", effort, "high")
-				}
-				if reasoningEffort != "" {
-					t.Fatalf("coder reasoningEffort = %q, want none on the Anthropic surface", reasoningEffort)
-				}
-				return
+			if !strings.Contains(err.Error(), "conflicts") || !strings.Contains(err.Error(), "--opencode-agent") {
+				t.Fatalf("marshalOpenCodeConfig() error = %v, want it to name the conflict and --opencode-agent", err)
 			}
-			if reasoningEffort != "high" {
-				t.Fatalf("coder reasoningEffort = %q, want the coordinator's resolved effort %q", reasoningEffort, "high")
-			}
-			if effort != "" {
-				t.Fatalf("coder effort = %q, want none on the OpenAI-compatible surface", effort)
+			if !strings.Contains(err.Error(), "declares no reasoning effort") {
+				t.Fatalf("marshalOpenCodeConfig() error = %v, want it to name the undeclared-effort side of the conflict", err)
 			}
 		})
 	}

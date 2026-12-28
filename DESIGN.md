@@ -3360,8 +3360,10 @@ reports it as unsupported rather than dropping or downgrading it, and a lane
 that declares no level leaves every request exactly as it is today. On the
 legacy OpenCode path the declaration rides the config entry of the agent the
 runtime launches (`--opencode-agent`); a lane that declares an effort without
-naming that agent, or whose named agent resolves to a conflicting effort,
-fails the config build rather than dropping it.
+naming that agent fails the config build rather than dropping it, and so does
+a named agent that is a lane role whose entry — shared with that role's other
+sessions — resolves to a different or absent effort, because one entry cannot
+carry two declarations without changing requests the lane never declared.
 
 `resources` is the lane's pod sizing, and the only source of the lane-sized
 pods' sizing. The lane's vocabulary is a deliberate subset of

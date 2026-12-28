@@ -127,11 +127,8 @@ func marshalOpenCodeConfig(roles map[string]string, reasoning *courierv1alpha1.R
 			setOpenCodeEffort(&entry, wire, coordinatorEffort)
 			agents[launchAgent] = entry
 		case launchDeclared == "":
-			// The named agent's own role declares nothing, so the
-			// coordinator's declaration fills the gap instead of being
-			// dropped from the primary session's request.
-			setOpenCodeEffort(&entry, wire, coordinatorEffort)
-			agents[launchAgent] = entry
+			// The role's entry is shared with its other sessions, so a second declaration cannot ride it.
+			return nil, fmt.Errorf("executor: the launched agent %q declares no reasoning effort, which conflicts with the coordinator role's declared effort %q; its agent entry is shared with that role's other sessions, so one entry cannot carry both declarations; resolve the conflict between the --opencode-agent choice and the lane's declaration", launchAgent, coordinatorEffort)
 		case launchDeclared != coordinatorEffort:
 			// The primary session carries the coordinator's declaration;
 			// one entry cannot honor both, so the conflict fails closed
