@@ -3336,10 +3336,14 @@ repository-specific image containing whatever tools its workflow needs, while
 the deployment default remains the minimal bootstrap image. Its reach is
 mode-specific. On the legacy path it selects the coordinator pod's image
 directly. On the secure path it selects the **worker** image only — the
-untrusted execution environment the lane sizes — while the control and broker
-pods always render the deployment `--harness-image`, because they carry
-Courier's trusted binaries and fixed trust contracts. A secure worker image
-selected this way must carry `/usr/local/bin/courier-worker`; the published
+untrusted execution environment the lane sizes — while the broker pod always
+renders the deployment `--harness-image` and the control pod renders
+`--control-image` (falling back to the harness image when unset), because they
+carry Courier's trusted binaries and fixed trust contracts. The control
+runtime must carry the Go toolchain the rebase pre-flight's bounded build check
+requires; the chart ships the Go-capable `courier-harness-go` image for the
+control pod. A secure worker image selected this way must carry
+`/usr/local/bin/courier-worker`; the published
 `courier-harness-go` image is the shipped contract that layers the harness
 binaries onto the Go toolchain base, so one lane image selection provisions
 both modes with the same pinned toolchain.

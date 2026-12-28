@@ -176,6 +176,11 @@ type SecureConfig struct {
 	// HarnessImage is the image carrying courier-control, courier-worker, and
 	// courier-broker.
 	HarnessImage string
+	// ControlImage is the image the control pod renders. The rebase
+	// pre-flight's bounded Go build check needs the toolchain in the control
+	// runtime, so a deployment points this at a Go-capable image (the chart
+	// ships the harness-go toolchain base); empty falls back to HarnessImage.
+	ControlImage string
 	// ProbeImage runs the disposable network-probe pods.
 	ProbeImage string
 	// CacheService optionally names "namespace/name" of the approved

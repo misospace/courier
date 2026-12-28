@@ -305,7 +305,7 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 			return ctrl.Result{}, err
 		}
 		pod, err := topology.ControlPod(run, topology.ControlInputs{
-			Image:                 s.Config.HarnessImage,
+			Image:                 s.controlImage(),
 			Run:                   invocation,
 			GatewayURL:            gateway.url,
 			GatewayKeyMounted:     gateway.keyMounted,
@@ -487,6 +487,17 @@ func (s *SecureControl) controlInvocation(ctx context.Context, run *courier.Code
 	return invocation, nil
 }
 
+// controlImage resolves the image the control pod renders: the deployment's
+// control image when set, otherwise the harness image. The rebase pre-flight's
+// bounded Go build check needs the toolchain in the control runtime, so a
+// deployment points ControlImage at a Go-capable image.
+func (s *SecureControl) controlImage() string {
+	if image := strings.TrimSpace(s.Config.ControlImage); image != "" {
+		return image
+	}
+	return s.Config.HarnessImage
+}
+
 // laneLaunchSpec is the lane-resolved execution environment one launch pass
 // renders: the pod sizing and the worker image.
 type laneLaunchSpec struct {
@@ -494,10 +505,11 @@ type laneLaunchSpec struct {
 	// workerImage is the operator-approved execution-environment seam: the
 	// lane's RuntimeImage when set, the deployment's lane runtime image
 	// otherwise, and the deployment harness image when neither exists. It
-	// selects the WORKER image only — control and broker always render the
-	// deployment HarnessImage, because they carry Courier's trusted binaries
-	// and fixed trust contracts, while the worker is the untrusted execution
-	// environment the lane sizes. A selected image must carry
+	// selects the WORKER image only — the broker always renders the
+	// deployment HarnessImage, and the control pod renders ControlImage (the
+	// harness image when unset), because they carry Courier's trusted
+	// binaries and fixed trust contracts, while the worker is the untrusted
+	// execution environment the lane sizes. A selected image must carry
 	// /usr/local/bin/courier-worker; the published harness-go image is the
 	// shipped contract that layers the harness binaries onto the Go
 	// toolchain base.

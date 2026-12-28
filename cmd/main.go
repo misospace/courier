@@ -172,6 +172,7 @@ func main() {
 	var leaderElectionID string
 	var brokerTokenReviewClusterRole string
 	var harnessImage string
+	var controlImage string
 	var laneRuntimeImage string
 	var dependencyCacheService string
 	var dependencyCachePort int
@@ -229,6 +230,7 @@ func main() {
 	flag.StringVar(&leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Lease name for leader election. Two releases sharing an operator namespace need distinct IDs; separate operator namespaces do not (#632).")
 	flag.StringVar(&brokerTokenReviewClusterRole, "broker-tokenreview-cluster-role", defaultBrokerTokenReviewClusterRole, "Name of the chart-provided ClusterRole granting broker TokenReview creation; a side-by-side release renders a distinct name so the fixed cluster-scoped name never collides (#632).")
 	flag.StringVar(&harnessImage, "harness-image", defaultsHarnessImage, "Secure mode: image carrying courier-control, courier-worker, and courier-broker.")
+	flag.StringVar(&controlImage, "control-image", "", "Secure mode: image for the control pod. The rebase preflight's bounded Go build check needs the toolchain in the control runtime, so the chart passes its shipped Go-capable harness image; empty falls back to the harness image.")
 	flag.StringVar(&laneRuntimeImage, "lane-runtime-image", "", "Secure mode: default worker image for lanes that declare no runtimeImage. The chart passes its shipped lane runtime (the harness-go toolchain base) tracked to the chart's version; empty preserves the legacy fallback to the harness image (#717).")
 	flag.StringVar(&dependencyCacheService, "dependency-cache-service", "", "Secure mode: namespace/name of the approved read-only dependency cache Service; empty means workers have no egress.")
 	flag.IntVar(&dependencyCachePort, "dependency-cache-port", 0, "Secure mode: cache port override; empty uses the Service's first port.")
@@ -1275,6 +1277,7 @@ func main() {
 			registry:                 forgeRegistry,
 			runNamespace:             runNamespace,
 			harnessImage:             harnessImage,
+			controlImage:             controlImage,
 			laneRuntimeImage:         laneRuntimeImage,
 			probeImage:               probeImage,
 			cacheService:             dependencyCacheService,
@@ -2517,6 +2520,7 @@ type secureConfig struct {
 	registry         *forge.Registry
 	runNamespace     string
 	harnessImage     string
+	controlImage     string
 	laneRuntimeImage string
 	probeImage       string
 	cacheService     string
@@ -2702,6 +2706,10 @@ func buildSecureControl(config secureConfig) (*controller.SecureControl, error) 
 	if harnessImage == "" {
 		harnessImage = defaultsHarnessImage
 	}
+	// Empty is preserved, never defaulted here: the control pod falls back to
+	// the harness image at render time, and a binary-level default would make
+	// that fallback unreachable (#1184).
+	controlImage := strings.TrimSpace(config.controlImage)
 	// Empty is preserved, never defaulted here: the legacy fallback to the
 	// harness image is laneLaunchSpec's decision at resolution time, and a
 	// binary-level default would make that fallback unreachable (#721).
@@ -2715,6 +2723,7 @@ func buildSecureControl(config secureConfig) (*controller.SecureControl, error) 
 			RunNamespace:             strings.TrimSpace(config.runNamespace),
 			Registry:                 registry,
 			HarnessImage:             harnessImage,
+			ControlImage:             controlImage,
 			LaneRuntimeImage:         laneRuntimeImage,
 			ProbeImage:               probeImage,
 			CacheService:             strings.TrimSpace(config.cacheService),

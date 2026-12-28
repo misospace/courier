@@ -584,7 +584,10 @@ rest.
   semantic-conflict ending through the native secure topology.
 - The bounded check set recognizes Go modules only and runs the Go build when
   the toolchain is available; repositories without a recognized toolchain are
-  published after the structural checks alone.
+  published after the structural checks alone. The native control runtime must
+  carry the toolchain for the check to run: the chart renders the control pod
+  from the Go-capable harness image, and a Go module in a control image without
+  the toolchain fails the attempt closed rather than publishing unchecked.
 - Mechanical conflict resolution is deliberately narrower than #1327's full
   wish list (lockfiles and version strings need their tools and are classified
    semantic here, stopping for a human). The rules can widen only with new

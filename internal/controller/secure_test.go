@@ -4734,7 +4734,8 @@ func TestSecureMatrixAdmissionCarriesNoResolvedCredentials(t *testing.T) {
 // deployment's lane runtime image — the chart-shipped toolchain base tracked
 // to the chart's version, so no deployment hand-pins a lane image version;
 // and the deployment harness image remains the fallback when neither exists.
-// Control and broker always render the harness image regardless.
+// The control pod renders ControlImage (the harness image when unset) and the
+// broker always renders the harness image.
 func TestLaunchSecureResolvesWorkerImageByPrecedence(t *testing.T) {
 	lane := &courier.LaneProfile{
 		ObjectMeta: metav1.ObjectMeta{Namespace: secureTestNamespace, Name: "default-lane"},
@@ -4773,8 +4774,49 @@ func TestLaunchSecureResolvesWorkerImageByPrecedence(t *testing.T) {
 					t.Fatalf("read %s pod: %v", component, err)
 				}
 				if pod.Spec.Containers[0].Image != "harness:test" {
-					t.Fatalf("%s image = %q; control and broker always render the harness image", component, pod.Spec.Containers[0].Image)
+					t.Fatalf("%s image = %q; the control pod falls back to the harness image when ControlImage is unset, and the broker always renders the harness image", component, pod.Spec.Containers[0].Image)
 				}
+			}
+		})
+	}
+}
+
+// TestLaunchSecureRendersControlImage pins the control-pod image seam: the
+// control pod renders the deployment's ControlImage when set — the Go-capable
+// image the rebase pre-flight's bounded build check needs in the control
+// runtime — and falls back to the harness image when unset. The broker always
+// renders the harness image.
+func TestLaunchSecureRendersControlImage(t *testing.T) {
+	lane := &courier.LaneProfile{
+		ObjectMeta: metav1.ObjectMeta{Namespace: secureTestNamespace, Name: "default-lane"},
+		Spec: courier.LaneProfileSpec{
+			Roles: map[string]string{"coordinator": "test/coordinator", "coder": "test/coder"},
+		},
+	}
+	for name, tc := range map[string]struct{ controlImage, want string }{
+		"a configured control image wins":              {"control-go:test", "control-go:test"},
+		"an unset control image falls back to harness": {"", "harness:test"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			control, c := secureControl(t, lane)
+			control.Config.ControlImage = tc.controlImage
+			run := launchedSecureRun(t, c, "default-lane", "default-lane")
+			if _, err := control.LaunchSecure(context.Background(), run); err != nil {
+				t.Fatalf("LaunchSecure: %v", err)
+			}
+			controlPod := &corev1.Pod{}
+			if err := c.Get(context.Background(), client.ObjectKey{Namespace: secureTestNamespace, Name: topology.ControlPodName(run.Name)}, controlPod); err != nil {
+				t.Fatal(err)
+			}
+			if controlPod.Spec.Containers[0].Image != tc.want {
+				t.Fatalf("control image = %q, want %q", controlPod.Spec.Containers[0].Image, tc.want)
+			}
+			broker := &corev1.Pod{}
+			if err := c.Get(context.Background(), client.ObjectKey{Namespace: secureTestNamespace, Name: topology.BrokerPodName(run.Name)}, broker); err != nil {
+				t.Fatal(err)
+			}
+			if broker.Spec.Containers[0].Image != "harness:test" {
+				t.Fatalf("broker image = %q; the broker always renders the harness image", broker.Spec.Containers[0].Image)
 			}
 		})
 	}

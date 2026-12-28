@@ -70,9 +70,10 @@ spec:
 The image deliberately does not require the `gh` CLI. Forge operations use the
 configured forge capability; `git` remains the local repository transport.
 
-`spec.runtimeImage` also selects the secure worker's image: the control and
-broker pods always render the deployment `--harness-image` (they carry
-Courier's trusted binaries), while the worker — the untrusted execution
+`spec.runtimeImage` also selects the secure worker's image: the broker pod
+always renders the deployment `--harness-image` and the control pod renders
+`--control-image` (falling back to the harness image when unset) — they carry
+Courier's trusted binaries — while the worker — the untrusted execution
 environment — renders the lane's image when set. A secure worker image must
 carry `/usr/local/bin/courier-worker`; Courier publishes
 `ghcr.io/misospace/courier-harness-go:<version>` as the secure Go toolchain
