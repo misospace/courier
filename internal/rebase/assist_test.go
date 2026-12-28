@@ -978,7 +978,7 @@ func TestAssistTidyContentVerdictStopsForHuman(t *testing.T) {
 	origTidy := runLockfileTidy
 	t.Cleanup(func() { runLockfileTidy = origTidy })
 	runLockfileTidy = func(ctx context.Context, directory string, timeout time.Duration) error {
-		return fmt.Errorf("go mod tidy: exit status 1: go.mod:3: unknown directive: bogus")
+		return fmt.Errorf("go mod tidy: exit status 1: go: errors parsing go.mod:\ngo.mod:3: unknown directive: bogus")
 	}
 	resolver := &fakeResolver{res: &AssistResolution{
 		Files: map[string]string{
@@ -1054,12 +1054,13 @@ func TestAssistTidyMissingModuleDeclarationStopsForHuman(t *testing.T) {
 }
 
 // The classifier's whole decision surface: deadline and cancellation are
-// environmental, go.mod parse and directive diagnostics and the location-less
-// module-file verdicts — missing module declaration, malformed module path —
-// are verdicts on the resolved content, and every other failure — proxy,
-// DNS, go.sum, an unreadable module file, or unattributable — defaults to
-// environmental, because an unproven verdict must never become a
-// human-decision report.
+// environmental; the go command's main-module go.mod diagnostics — a parse or
+// directive failure and the location-less missing-module-declaration and
+// malformed-module-path verdicts — are verdicts on the resolved content; and
+// every other failure defaults to environmental, because an unproven verdict
+// must never become a human-decision report. A dependency's go.mod failure is
+// a module-resolution refusal even when its diagnostic carries a go.mod:LINE
+// location, so dependency-attributed diagnostics stay environmental.
 func TestClassifyLockfileTidyFailure(t *testing.T) {
 	rejected := []string{"go.mod", "go.sum"}
 	for _, tt := range []struct {
@@ -1073,11 +1074,15 @@ func TestClassifyLockfileTidyFailure(t *testing.T) {
 		{name: "dns refusal", err: errors.New("go mod tidy: exit status 1: dial tcp: lookup proxy.golang.org on 10.0.0.53:53: no such host")},
 		{name: "missing go.sum entry", err: errors.New("go mod tidy: exit status 1: missing go.sum entry for module; to add it: go mod download")},
 		{name: "unreadable go.mod", err: errors.New("go mod tidy: exit status 1: go: open /ws/go.mod: permission denied")},
-		{name: "unknown directive", err: errors.New("go mod tidy: exit status 1: go.mod:3: unknown directive: bogus"), wantSemantic: true},
-		{name: "parse diagnostic", err: errors.New("go mod tidy: exit status 1: go.mod:5:1: expected module path"), wantSemantic: true},
+		{name: "dependency go.mod syntax error (proxy)", err: errors.New("go mod tidy: exit status 1: go: example.com/ws imports\n\texample.com/bad: example.com/bad@v1.4.0: parsing go.mod: go.mod:6: syntax error (unterminated block started at go.mod:5:1)")},
+		{name: "dependency go.mod syntax error (local replace)", err: errors.New("go mod tidy: exit status 1: go: example.com/ws imports\n\texample.com/bad: module ./bad: parsing bad/go.mod: /ws/bad/go.mod:6: syntax error (unterminated block started at /ws/bad/go.mod:5:1)")},
+		{name: "dependency missing module line", err: errors.New("go mod tidy: exit status 1: go: example.com/ws imports\n\texample.com/bad: example.com/bad@v1.7.0: parsing go.mod: missing module line")},
+		{name: "dependency module path mismatch", err: errors.New("go mod tidy: exit status 1: go: example.com/ws imports\n\texample.com/bad: example.com/bad@v1.2.0: parsing go.mod:\n\tmodule declares its path as: ..\n\t        but was required as: example.com/bad")},
+		{name: "unattributable", err: errors.New("go mod tidy: exit status 1")},
+		{name: "workspace parse diagnostic", err: errors.New("go mod tidy: exit status 1: go: errors parsing go.mod:\ngo.mod:6: syntax error (unterminated block started at /ws/go.mod:5:1)"), wantSemantic: true},
+		{name: "workspace unknown directive", err: errors.New("go mod tidy: exit status 1: go: errors parsing go.mod:\ngo.mod:5: unknown directive: bogusdirective"), wantSemantic: true},
 		{name: "missing module declaration", err: errors.New("go mod tidy: exit status 1: go: error reading go.mod: missing module declaration. To specify the module path:\n\tgo mod edit -module=example.com/mod"), wantSemantic: true},
 		{name: "malformed module path", err: errors.New(`go mod tidy: exit status 1: go: malformed module path "..": invalid path element ".."`), wantSemantic: true},
-		{name: "unattributable", err: errors.New("go mod tidy: exit status 1")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := classifyLockfileTidyFailure(tt.err, "go mod tidy", rejected)
@@ -1175,9 +1180,10 @@ func TestAssistSecondRoundStopsAfterAttemptSpent(t *testing.T) {
 }
 
 // The production tidy seam against a real go command: a minimal valid
-// module tidies clean, a malformed go.mod fails with the tidy named, and the
+// module tidies clean, a malformed go.mod fails with the tidy named, the
 // location-less module-file verdicts the toolchain prints — a missing module
-// declaration, a malformed module path — still classify as content verdicts.
+// declaration, a malformed module path — still classify as content verdicts,
+// and a dependency whose own go.mod fails to parse stays infrastructure.
 func TestRunLockfileTidyProduction(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go toolchain in PATH")
@@ -1223,6 +1229,23 @@ func TestRunLockfileTidyProduction(t *testing.T) {
 		var semantic *semanticError
 		if !errors.As(classifyLockfileTidyFailure(err, "go mod tidy", []string{"go.mod", "go.sum"}), &semantic) {
 			t.Fatalf("classify err = %v, want the location-less verdict to stay a semantic conflict", err)
+		}
+	})
+	// A dependency's go.mod parse failure is a module-resolution refusal, not
+	// a verdict on the workspace, even though its diagnostic carries go.mod:LINE.
+	t.Run("dependency go.mod failure is infrastructure", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/wsdep\n\ngo 1.22\n\nrequire example.com/bad v0.0.0\n\nreplace example.com/bad => ./bad\n")
+		writeFile(t, filepath.Join(dir, "main.go"), "package main\n\nimport _ \"example.com/bad\"\n\nfunc main() {}\n")
+		writeFile(t, filepath.Join(dir, "bad", "go.mod"), "module example.com/bad\n\ngo 1.22\n\nrequire (\n")
+		writeFile(t, filepath.Join(dir, "bad", "doc.go"), "package bad\n")
+		err := runLockfileTidy(context.Background(), dir, time.Minute)
+		if err == nil || !strings.Contains(err.Error(), "parsing") {
+			t.Fatalf("err = %v, want a dependency go.mod parse failure", err)
+		}
+		var infra *lockfileTidyInfraError
+		if !errors.As(classifyLockfileTidyFailure(err, "go mod tidy", []string{"go.mod", "go.sum"}), &infra) {
+			t.Fatalf("classify err = %v, want the dependency go.mod failure to stay infrastructure, not a content verdict", err)
 		}
 	})
 	t.Run("expired deadline", func(t *testing.T) {

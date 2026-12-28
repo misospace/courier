@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -234,27 +233,30 @@ var runLockfileTidy = func(ctx context.Context, directory string, timeout time.D
 	return nil
 }
 
-// goModDiagnosticRe matches the "go.mod:LINE" location prefix a go command
-// parse diagnostic carries — the signature of a verdict on the resolved
-// module file itself.
-var goModDiagnosticRe = regexp.MustCompile(`go\.mod:\d+`)
-
 // classifyLockfileTidyFailure maps one failed lockfile regeneration onto the
 // ending it earns: a deadline or cancellation, and any failure that is not a
 // verdict on the resolved content — module-resolution, proxy, or network
 // refusals included — is infrastructure, because an unproven verdict must
-// never become a human-decision report. Only a go.mod parse or directive
-// diagnostic — or one of the location-less module-file verdicts (missing
-// module declaration, malformed module path) — blames the content the
-// resolution wrote, and keeps the semantic-conflict ending.
+// never become a human-decision report.
+//
+// A content verdict keys on the go command's main-module go.mod diagnostics —
+// "errors parsing go.mod" for a parse or directive failure, and the
+// location-less "missing module declaration" and "malformed module path". A
+// bare go.mod:LINE location cannot attribute on its own: the go command prints
+// that same location inside a dependency's go.mod diagnostic, wrapped in the
+// dependency's identity ("example.com/bad@v1.4.0: parsing go.mod: go.mod:6: ..."
+// or "module ./bad: parsing bad/go.mod: ..."), and a dependency's module file
+// is a module-resolution refusal, not a verdict on the resolved content. A
+// workspace unknown-directive failure already rides under "errors parsing
+// go.mod", so that text is not a marker either. Dependency go.mod parse
+// failures carry none of these markers, so keying on the markers alone keeps
+// them infrastructure.
 func classifyLockfileTidyFailure(err error, hint string, rejected []string) error {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return &lockfileTidyInfraError{err: err}
 	}
 	msg := err.Error()
-	if goModDiagnosticRe.MatchString(msg) ||
-		strings.Contains(msg, "errors parsing go.mod") ||
-		strings.Contains(msg, "unknown directive") ||
+	if strings.Contains(msg, "errors parsing go.mod") ||
 		strings.Contains(msg, "missing module declaration") ||
 		strings.Contains(msg, "malformed module path") {
 		return &semanticError{
