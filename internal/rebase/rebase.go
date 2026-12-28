@@ -604,7 +604,21 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 		return fmt.Sprintf("the bounded Go build failed and its output overflowed the %d MiB stdout / %d MiB stderr capture bound; the discarded tail may carry a PR-touched-path error, so the attempt stops rather than publish on incomplete evidence",
 			maxBuildOutputBytes>>20, maxToolStderrBytes>>20), true
 	}
+	// A build cut short by its deadline never produced a complete verdict;
+	// the same incomplete evidence stops the attempt.
+	if checkCtx.Err() != nil {
+		return fmt.Sprintf("the bounded Go build check did not complete within its %s deadline; an incomplete verdict stops the attempt rather than publish",
+			timeout), true
+	}
 	failed := normalizePaths(buildFailurePaths(stdout.String()+stderr.String()), w.Directory)
+	// A build that failed before source attribution — a missing or older
+	// toolchain, an unavailable dependency, or another environment refusal
+	// that names no source path — is incomplete evidence, not a failure the
+	// PR caused elsewhere: it stops the attempt rather than publish a replay
+	// nothing verified.
+	if len(failed) == 0 {
+		return "the bounded Go build failed without naming any attributable source path; the toolchain or the environment refused the build before source attribution, so the attempt stops rather than publish on incomplete evidence", true
+	}
 	prFailed := intersect(failed, touched)
 	if len(prFailed) == 0 {
 		return fmt.Sprintf("the bounded Go build fails on paths the PR never touched (%s); the failure predates the rebase, so the mechanical publication proceeds",

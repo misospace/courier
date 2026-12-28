@@ -587,7 +587,13 @@ rest.
   published after the structural checks alone. The native control runtime must
   carry the toolchain for the check to run: the chart renders the control pod
   from the Go-capable harness image, and a Go module in a control image without
-  the toolchain fails the attempt closed rather than publishing unchecked.
+  the toolchain fails the attempt closed rather than publishing unchecked. A
+  bounded build whose verdict cannot be trusted stops the attempt rather than
+  publish: one that fails before source attribution (a missing or older
+  toolchain, an unavailable dependency) names no attributable path, and one
+  cut short by its deadline or past its capture bound is incomplete. Only a
+  completed build that fails on paths the PR never touched is treated as
+  predating the rebase.
 - Mechanical conflict resolution is deliberately narrower than #1327's full
   wish list (lockfiles and version strings need their tools and are classified
    semantic here, stopping for a human). The rules can widen only with new

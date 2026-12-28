@@ -1240,6 +1240,69 @@ func TestBoundedCheckOverflowStopsPublication(t *testing.T) {
 	}
 }
 
+// A bounded Go build that fails before source attribution — a toolchain or
+// environment refusal that names no source path — is incomplete evidence, not
+// a failure the PR caused elsewhere: the attempt stops rather than publish a
+// replay nothing verified.
+func TestBoundedCheckUnattributableFailureStopsPublication(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":   "module example.com/unattributable\n\ngo 1.21\n",
+			"notes.md": "intro\n# header\nbody\npr addition\n",
+		},
+	)
+	script := "#!/bin/sh\necho 'go: example.com/unattributable requires go >= 1.99 (running go 1.21; GOTOOLCHAIN=local)' >&2\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s), want the attempt stopped on incomplete evidence", result.Outcome, result.Reason)
+	}
+	if !strings.Contains(result.Reason, "attributable source path") {
+		t.Fatalf("reason = %q, want the unattributable-build diagnostic", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+// A bounded Go build cut short by its check deadline never produced a complete
+// verdict: the attempt stops even when the retained output names no path.
+func TestBoundedCheckTimeoutStopsPublication(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":   "module example.com/slowcheck\n\ngo 1.21\n",
+			"notes.md": "intro\n# header\nbody\npr addition\n",
+		},
+	)
+	// exec replaces the shell with sleep, so the deadline kill closes the
+	// capture pipes with the process instead of waiting out an orphan.
+	script := "#!/bin/sh\nexec sleep 30\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result, err := Execute(context.Background(), Options{
+		Repo:         "acme/widgets",
+		Base:         f.base,
+		Branch:       f.branch,
+		ExpectedHead: f.head,
+		Workspace:    f.workspace,
+		RemoteURL:    f.origin,
+		CheckTimeout: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s), want the attempt stopped on the incomplete check", result.Outcome, result.Reason)
+	}
+	if !strings.Contains(result.Reason, "deadline") {
+		t.Fatalf("reason = %q, want the check-deadline diagnostic", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
 // writeFakeGo installs an executable stand-in for the go binary and returns
 // the directory holding it, so a test can drive the bounded build check's
 // process-level outcomes without a real toolchain.
