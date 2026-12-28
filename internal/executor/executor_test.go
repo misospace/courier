@@ -1116,6 +1116,8 @@ func TestBuildCoordinatorPodRendersEffortForLaneTransport(t *testing.T) {
 		if !reflect.DeepEqual(cfg.Agents, want) {
 			t.Fatalf("opencode config agents = %#v, want the anthropic effort option on each role: %#v", cfg.Agents, want)
 		}
+		// Pin the literal wire key the Anthropic SDK reads, not the struct field.
+		assertRawAgentKey(t, annotation, "coordinator", "effort", "high")
 	})
 
 	t.Run("openai lane carries the reasoningEffort option", func(t *testing.T) {
@@ -1135,7 +1137,32 @@ func TestBuildCoordinatorPodRendersEffortForLaneTransport(t *testing.T) {
 		if !reflect.DeepEqual(cfg.Agents, want) {
 			t.Fatalf("opencode config agents = %#v, want the openai reasoningEffort option on each role: %#v", cfg.Agents, want)
 		}
+		assertRawAgentKey(t, annotation, "coordinator", "reasoningEffort", "high")
 	})
+}
+
+// assertRawAgentKey reads one agent's option from the emitted config by its
+// literal JSON key, so the test pins the wire key the provider SDK reads
+// rather than a struct field that round-trips through a matching tag.
+func assertRawAgentKey(t *testing.T, annotation, role, key, want string) {
+	t.Helper()
+	var config struct {
+		Agents map[string]map[string]any `json:"agent"`
+	}
+	if err := json.Unmarshal([]byte(annotation), &config); err != nil {
+		t.Fatalf("opencode config annotation = %q, not valid JSON: %v", annotation, err)
+	}
+	agent, ok := config.Agents[role]
+	if !ok {
+		t.Fatalf("agent %q missing from %q", role, annotation)
+	}
+	got, ok := agent[key].(string)
+	if !ok {
+		t.Fatalf("agent %q has no string option %q in %q", role, key, annotation)
+	}
+	if got != want {
+		t.Fatalf("agent %q option %q = %q, want %q", role, key, got, want)
+	}
 }
 
 func TestBuildCoordinatorPodOmitsMetricsMCPWhenUnconfigured(t *testing.T) {

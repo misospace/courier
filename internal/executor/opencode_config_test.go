@@ -8,18 +8,15 @@ import (
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 )
 
-// agentEffortOptions reads one agent's emitted effort options from the
-// marshaled OpenCode config: the OpenAI-compatible surface's reasoningEffort
-// and the Anthropic Messages surface's effort. Each is "" when the agent
-// carries none.
+// agentEffortOptions reads one agent's effort options by their literal wire
+// keys ("reasoningEffort" OpenAI-compatible, "effort" Anthropic Messages —
+// the keys the pinned provider SDKs read). Reading the raw map pins the
+// emitted key, so a dropped-key regression fails instead of round-tripping
+// through a matching wrong tag. Each is "" when the agent carries none.
 func agentEffortOptions(t *testing.T, raw []byte, role string) (reasoningEffort, effort string) {
 	t.Helper()
 	var config struct {
-		Agents map[string]struct {
-			Model           string `json:"model"`
-			ReasoningEffort string `json:"reasoningEffort"`
-			Effort          string `json:"eff"`
-		} `json:"agent"`
+		Agents map[string]map[string]any `json:"agent"`
 	}
 	if err := json.Unmarshal(raw, &config); err != nil {
 		t.Fatalf("opencode config = %q, not valid JSON: %v", raw, err)
@@ -28,7 +25,13 @@ func agentEffortOptions(t *testing.T, raw []byte, role string) (reasoningEffort,
 	if !ok {
 		t.Fatalf("agent %q missing from %q", role, raw)
 	}
-	return agent.ReasoningEffort, agent.Effort
+	if v, ok := agent["reasoningEffort"].(string); ok {
+		reasoningEffort = v
+	}
+	if v, ok := agent["effort"].(string); ok {
+		effort = v
+	}
+	return reasoningEffort, effort
 }
 
 // TestOpenCodeConfigCarriesPerRoleReasoningEffort pins #1213 on the executor

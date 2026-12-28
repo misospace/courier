@@ -53,7 +53,7 @@ type openCodeAgent struct {
 	// output_config.effort. The lane's transport selects exactly one of the
 	// two keys — OpenCode hands agent options to the SDK unconverted, so the
 	// other key would be dropped silently.
-	Effort string `json:"eff,omitempty"`
+	Effort string `json:"effort,omitempty"`
 }
 
 type openCodeMCP struct {
