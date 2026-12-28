@@ -911,6 +911,11 @@ func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	detail := RunDetail{
 		RunSummary: ProjectRunSummary(run, opts),
+		Incarnation: CoordinatorIncarnationHealth{
+			State:           IncarnationUnknown,
+			HistoryRecorded: false,
+			Note:            IncarnationNoteNoHeartbeat,
+		},
 	}
 	detail.Timeline, detail.TimelineTruncated = ProjectRunTimeline(run)
 	// The projection's own observation instant, kept apart from every entry's
@@ -923,6 +928,27 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 	detail.SourceAttempt = projectSourceAttempt(run)
 	if run == nil {
 		return detail
+	}
+
+	// Started reads the row's own started evidence with the row's own guard, so
+	// the two surfaces state one fact.
+	detail.Incarnation.Started = run.Status.StartedAt != nil && !run.Status.StartedAt.Time.IsZero()
+	detail.Incarnation.Restarts = run.Status.Restarts
+	// A recorded heartbeat is retained across pod loss, so it is history of the
+	// last-heartbeat incarnation, never a current-pod attestation.
+	if run.Status.Heartbeat == nil {
+		detail.Incarnation.Note = IncarnationNoteNoHeartbeat
+	} else if phaseConsumesCapacity(run.Status.Phase) {
+		detail.Incarnation.State = IncarnationHistorical
+		detail.Incarnation.Note = IncarnationNoteHeartbeatHistorical
+	} else if phaseIsTerminal(run.Status.Phase) || run.Status.Phase == courierv1alpha1.PhaseVerifying {
+		detail.Incarnation.State = IncarnationHistorical
+		detail.Incarnation.Note = IncarnationNoteExecutionEnded
+	} else {
+		// A launch-failure rollback keeps the heartbeat in Pending: the attempt
+		// is deferred, not ended.
+		detail.Incarnation.State = IncarnationHistorical
+		detail.Incarnation.Note = IncarnationNoteAwaitingReadmission
 	}
 
 	if diag := run.Status.TerminalDiagnostic; diag != nil {

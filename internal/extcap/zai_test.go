@@ -214,18 +214,18 @@ func TestZaiRemaining(t *testing.T) {
 			if err != nil {
 				t.Fatalf("newZaiProvider: %v", err)
 			}
-			got, err := p.Remaining(context.Background())
+			obs, err := p.Observe(context.Background())
 			switch {
 			case tc.wantErr && err == nil:
-				t.Fatalf("Remaining = %v, want error", got)
+				t.Fatalf("RemainingPercent = %v, want error", obs.RemainingPercent)
 			case !tc.wantErr && err != nil:
-				t.Fatalf("Remaining: %v", err)
+				t.Fatalf("Observe: %v", err)
 			case tc.wantErr:
 				if errors.Is(err, ErrInvalid) != tc.wantInvalid {
 					t.Fatalf("errors.Is(err, ErrInvalid) = %v, want %v (err %v)", errors.Is(err, ErrInvalid), tc.wantInvalid, err)
 				}
-			case got != tc.want:
-				t.Fatalf("Remaining = %v, want %v", got, tc.want)
+			case obs.RemainingPercent != tc.want:
+				t.Fatalf("RemainingPercent = %v, want %v", obs.RemainingPercent, tc.want)
 			}
 		})
 	}
@@ -247,13 +247,13 @@ func TestZaiRemainingNeverReportsAPercentageOnFailure(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newZaiProvider: %v", err)
 		}
-		got, err := p.Remaining(context.Background())
+		obs, err := p.Observe(context.Background())
 		srv.Close()
 		if err == nil {
-			t.Fatalf("Remaining = %v, want error", got)
+			t.Fatalf("RemainingPercent = %v, want error", obs.RemainingPercent)
 		}
-		if got != 0 {
-			t.Fatalf("Remaining = %v on a failed reading, want 0", got)
+		if obs.RemainingPercent != 0 {
+			t.Fatalf("RemainingPercent = %v on a failed reading, want 0", obs.RemainingPercent)
 		}
 	}
 }
@@ -267,7 +267,7 @@ func TestZaiOversizedBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newZaiProvider: %v", err)
 	}
-	if _, err := p.Remaining(context.Background()); err == nil || errors.Is(err, ErrInvalid) {
+	if _, err := p.Observe(context.Background()); err == nil || errors.Is(err, ErrInvalid) {
 		t.Fatalf("oversized body error = %v, want plain error", err)
 	}
 }
@@ -298,8 +298,8 @@ func TestZaiAuthorizationHeaderIsVerbatim(t *testing.T) {
 		t.Fatalf("newZaiProvider: %v", err)
 	}
 	for range 2 {
-		if _, err := p.Remaining(context.Background()); err != nil {
-			t.Fatalf("Remaining: %v", err)
+		if _, err := p.Observe(context.Background()); err != nil {
+			t.Fatalf("Observe: %v", err)
 		}
 		mu.Lock()
 		tokenIndex++
@@ -331,9 +331,9 @@ func TestZaiTokenFuncErrorNeverLeaksToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newZaiProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want lookup error")
+		t.Fatal("Observe error = nil, want lookup error")
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("error leaked token value: %v", err)
@@ -355,15 +355,15 @@ func TestZaiRedirectRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newZaiProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want redirect refusal")
+		t.Fatal("Observe error = nil, want redirect refusal")
 	}
 	if !errors.Is(err, errRedirectRefused) {
-		t.Fatalf("Remaining error = %v, want errRedirectRefused", err)
+		t.Fatalf("Observe error = %v, want errRedirectRefused", err)
 	}
 	if err.Error() != errRedirectRefused.Error() {
-		t.Fatalf("Remaining error = %q, want the fixed refusal text %q", err, errRedirectRefused)
+		t.Fatalf("Observe error = %q, want the fixed refusal text %q", err, errRedirectRefused)
 	}
 	if strings.Contains(err.Error(), "SENTINEL") {
 		t.Fatalf("redirect refusal echoed the Location target: %v", err)
@@ -383,9 +383,9 @@ func TestZaiTransportErrorQuotesNoURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newZaiProvider: %v", err)
 	}
-	_, err = p.Remaining(context.Background())
+	_, err = p.Observe(context.Background())
 	if err == nil {
-		t.Fatal("Remaining error = nil, want transport error")
+		t.Fatal("Observe error = nil, want transport error")
 	}
 	// The bare dial cause naming host:port is fine; the url.Error quote of
 	// the full request URL is what must go.

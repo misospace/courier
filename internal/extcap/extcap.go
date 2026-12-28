@@ -59,9 +59,21 @@ const (
 	// out-of-range remaining percentage.
 	ReasonInvalid = "invalid-observation"
 	// ReasonStale: the latest reading is too old to trust — either the
-	// latest successful observation aged past the check's staleness TTL, or
-	// the latest fetch reported a well-formed but too-old backend reading.
+	// latest successful observation aged past the check's staleness TTL or
+	// past the freshness bound its provider states on the reading's own data
+	// time, or the latest fetch reported a well-formed but too-old backend
+	// reading.
 	ReasonStale = "stale"
+)
+
+// Reset cycles form a closed vocabulary, like the posture reasons: an
+// adapter maps its provider's own wording onto one of these, so nothing
+// provider-authored reaches a posture. The empty string means the provider
+// states no cycle.
+const (
+	ResetCycleDaily   = "daily"
+	ResetCycleWeekly  = "weekly"
+	ResetCycleMonthly = "monthly"
 )
 
 // Posture is what admission gates and status surfaces read for one capacity
@@ -80,6 +92,13 @@ type Posture struct {
 	// BlockedSince is when the posture last transitioned from
 	// StateAvailable to non-available; zero while available.
 	BlockedSince time.Time
+	// ResetAt is the instant the limit that bound the latest successful
+	// observation refreshes; the zero time means the provider states no
+	// reset instant.
+	ResetAt time.Time
+	// ResetCycle names the recurring cycle that limit refreshes on, from the
+	// closed reset-cycle vocabulary; empty means the provider states none.
+	ResetCycle string
 }
 
 // CapacityPosturer is the admission seam between a Registry and its
@@ -237,12 +256,37 @@ func fetchQuotaDocument(ctx context.Context, client *http.Client, endpoint, pref
 	return nil
 }
 
+// Observation is one provider reading: the remaining percentage of the
+// binding limit and the reset semantics of that limit.
+type Observation struct {
+	// RemainingPercent is the remaining percentage of the binding limit, in
+	// [0,100].
+	RemainingPercent float64
+	// ResetAt is the instant the binding limit refreshes, when the provider
+	// states one. The zero time means the provider states no reset instant.
+	ResetAt time.Time
+	// ResetCycle names the recurring cycle the binding limit refreshes on.
+	// It is one of the ResetCycle* values: a closed vocabulary, so nothing
+	// provider-authored reaches a posture.
+	ResetCycle string
+	// FreshUntil is the instant past which the reading must not authorize
+	// work, when the provider stamps its data with a generation time and
+	// bounds that data's age. The zero time means the provider states no
+	// data-time bound and the registry ages the reading on its staleness
+	// TTL alone. The registry fails the posture closed as stale at the
+	// earlier of this instant and its own TTL.
+	FreshUntil time.Time
+}
+
 // Provider fetches one validated remaining-percentage reading for a check
 // (0..100). Any error is fail-closed: the Registry records only its
 // closed-vocabulary class, and error text never reaches logs, Postures, or
-// status surfaces — adapters must keep URLs and credentials out of it.
+// status surfaces — adapters must keep URLs and credentials out of it. The
+// observation also carries the reset semantics of the limit that bound the
+// reading, and the reading's effective expiry when the provider bounds the
+// age of its own data.
 type Provider interface {
-	Remaining(ctx context.Context) (float64, error)
+	Observe(ctx context.Context) (Observation, error)
 }
 
 // Options wires a Registry. The zero value uses production defaults except

@@ -83,4 +83,13 @@ var builtinProviders = map[string]providerSpec{
 			return newZaiProvider(cfg, client, lookup)
 		},
 	},
+	// The quota document is account-wide, so the check names no model and
+	// the adapter rejects one.
+	ProviderNeuralwatt: {
+		defaultBaseURL:     neuralwattDefaultBaseURL,
+		requiresCredential: true,
+		newProvider: func(cfg CheckConfig, client *http.Client, lookup TokenFunc) (Provider, error) {
+			return newNeuralwattProvider(cfg, client, lookup)
+		},
+	},
 }

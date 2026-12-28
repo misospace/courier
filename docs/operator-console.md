@@ -580,7 +580,14 @@ text stay out of every row. Unknown stays unknown: a run with no phase-entry
 stamp is left out of an age filter rather than guessed into it, and a missing
 timestamp reads as unknown freshness, never as new. The row and the detail page
 report the same heartbeat, publication, and retention-expiry values, because one
-projection produces both.
+projection produces both. Detail also carries a coordinator-incarnation block
+from durable run status only: a heartbeat is retained across pod loss, so it
+names the last-heartbeat incarnation only — the state is `historical` when a
+heartbeat is recorded and `unknown` when none is, and the note distinguishes no
+heartbeat recorded, execution ended, and a heartbeat retained by a run awaiting
+re-admission; neither state attests a current pod. It shows whether the
+container ever started and the restart count, but the object records no
+per-incarnation restart history and no pod UID crosses the surface.
 
 The console run page offers every run-list filter as plain GET query state, so
 any view is a shareable URL: `lane`, `source`, `phase`, `repo`, `mode`, `ref`,

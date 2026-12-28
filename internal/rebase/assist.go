@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/misospace/courier/internal/git"
 )
@@ -46,9 +47,10 @@ type ModelResolver interface {
 const DefaultLockfileTimeout = 10 * time.Minute
 
 // DefaultAssistMaxFileBytes bounds one conflicted file's content included
-// in the prompt. It is a prompt bound, not a resolution bound: a file
-// larger than this is included truncated, and the mechanical parser's own
-// maxConflictFileBytes still governs what the engine will accept back.
+// in the prompt. It is a prompt bound, not a resolution bound: a file larger
+// than this is never sent truncated — the conflict is routed to a full-context
+// worker instead — and the mechanical parser's own maxConflictFileBytes still
+// governs what the engine will accept back.
 const DefaultAssistMaxFileBytes = 64 << 10
 
 // DefaultAssistMaxDiffBytes bounds one side's diff included in the prompt.
@@ -60,6 +62,11 @@ const DefaultAssistMaxDiffBytes = 32 << 10
 // reaches the semantic-conflict reason text: the reason is a human
 // diagnostic, never an unbounded echo of model output.
 const maxAssistReasonBytes = 512
+
+// maxOversizedPathBytes bounds the conflicted path an oversized-input reason
+// names, so the reason stays inside the termination and refusal bounds even
+// for a pathologically long repository-relative name.
+const maxOversizedPathBytes = 200
 
 // AssistRequest is the trusted evidence one resolution turn carries. Every
 // field is repository content, diff text, or fixed instruction text
@@ -137,6 +144,19 @@ func (e *resolverUnavailableError) Error() string {
 
 func (e *resolverUnavailableError) Unwrap() error { return e.err }
 
+// lockfileTidyInfraError marks a lockfile-regeneration failure that is an
+// environmental fault — an expired deadline, or a module-resolution, proxy,
+// or network refusal — rather than a verdict on the resolved content. It is
+// a failed attempt, not a request for a human decision, and must never be
+// classified as NeedsHuman.
+type lockfileTidyInfraError struct{ err error }
+
+func (e *lockfileTidyInfraError) Error() string {
+	return fmt.Sprintf("the allowlisted lockfile regeneration failed for an environmental reason: %v", e.err)
+}
+
+func (e *lockfileTidyInfraError) Unwrap() error { return e.err }
+
 // nonRegularConflictError marks a conflicted worktree path the engine will
 // neither read nor write through: it is not a regular file — git leaves the
 // symlink itself in the worktree on a symlink content conflict — or it is
@@ -203,9 +223,48 @@ var runLockfileTidy = func(ctx context.Context, directory string, timeout time.D
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		// The context error rides the wrap so the caller can tell an expired
+		// deadline or cancellation — environmental — from a tool verdict.
+		if ctxErr := tidyCtx.Err(); ctxErr != nil {
+			return fmt.Errorf("go mod tidy: %w: %s", ctxErr, strings.TrimSpace(stderr.String()))
+		}
 		return fmt.Errorf("go mod tidy: %v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
+}
+
+// classifyLockfileTidyFailure maps one failed lockfile regeneration onto the
+// ending it earns: a deadline or cancellation, and any failure that is not a
+// verdict on the resolved content — module-resolution, proxy, or network
+// refusals included — is infrastructure, because an unproven verdict must
+// never become a human-decision report.
+//
+// A content verdict keys on the go command's main-module go.mod diagnostics —
+// "errors parsing go.mod" for a parse or directive failure, and the
+// location-less "missing module declaration" and "malformed module path". A
+// bare go.mod:LINE location cannot attribute on its own: the go command prints
+// that same location inside a dependency's go.mod diagnostic, wrapped in the
+// dependency's identity ("example.com/bad@v1.4.0: parsing go.mod: go.mod:6: ..."
+// or "module ./bad: parsing bad/go.mod: ..."), and a dependency's module file
+// is a module-resolution refusal, not a verdict on the resolved content. A
+// workspace unknown-directive failure already rides under "errors parsing
+// go.mod", so that text is not a marker either. Dependency go.mod parse
+// failures carry none of these markers, so keying on the markers alone keeps
+// them infrastructure.
+func classifyLockfileTidyFailure(err error, hint string, rejected []string) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return &lockfileTidyInfraError{err: err}
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "errors parsing go.mod") ||
+		strings.Contains(msg, "missing module declaration") ||
+		strings.Contains(msg, "malformed module path") {
+		return &semanticError{
+			files:  rejected,
+			reason: assistUnresolvedReason(fmt.Sprintf("the allowlisted %s failed after the resolution was written: %v", hint, err)),
+		}
+	}
+	return &lockfileTidyInfraError{err: err}
 }
 
 // lockfileToolHint names the recognized lockfile tool a rejected set
@@ -235,6 +294,18 @@ func lockfileToolHint(paths []string) string {
 // there is no subagent fan-out on the rebase path, because every extra
 // model turn widens the surface a replay must trust before it may publish.
 func assistRound(ctx context.Context, w *git.Workspace, opts Options, origHead string, rejected []string, report *AssistReport) error {
+	// A conflicted file over the effective assist bound is an input-size
+	// limitation, not a decision a model can make from truncated evidence:
+	// the model is never asked, and the conflict is routed to a full-context
+	// worker.
+	limit := opts.AssistOversizedFileLimit()
+	if path, size, ok := oversizedRejectedFile(w.Directory, rejected, limit); ok {
+		return &semanticError{
+			files:     rejected,
+			reason:    oversizedConflictReason(path, size, limit, opts.AssistFileByteLimit()),
+			oversized: true,
+		}
+	}
 	req, err := buildAssistRequest(ctx, w, opts, origHead, rejected)
 	if err != nil {
 		// A conflicted path the engine will not read through — not a
@@ -319,10 +390,7 @@ func assistRound(ctx context.Context, w *git.Workspace, opts Options, origHead s
 			timeout = DefaultLockfileTimeout
 		}
 		if err := runLockfileTidy(ctx, w.Directory, timeout); err != nil {
-			return &semanticError{
-				files:  rejected,
-				reason: assistUnresolvedReason(fmt.Sprintf("the allowlisted %s failed after the resolution was written: %v", hint, err)),
-			}
+			return classifyLockfileTidyFailure(err, hint, rejected)
 		}
 		// A tidy rewrite may touch both go.mod and go.sum even when only one
 		// was in the rejected set; an unstaged rewritten sibling would fail
@@ -411,7 +479,7 @@ func conflictMarkersIn(content string) string {
 // origHead is the pre-rebase PR head recorded at attempt start — the
 // conflict-time HEAD is the replay's detached state, not the PR's commits.
 func buildAssistRequest(ctx context.Context, w *git.Workspace, opts Options, origHead string, rejected []string) (AssistRequest, error) {
-	prDiff, err := boundedDiff(ctx, w.Directory, "diff", "--no-color", "--no-ext-diff", w.BaseRevisionRef()+"..."+origHead)
+	prDiff, err := boundedDiff(ctx, w.Directory, opts.AssistDiffByteLimit(), "diff", "--no-color", "--no-ext-diff", w.BaseRevisionRef()+"..."+origHead)
 	if err != nil {
 		return AssistRequest{}, fmt.Errorf("read the PR diff: %w", err)
 	}
@@ -426,13 +494,13 @@ func buildAssistRequest(ctx context.Context, w *git.Workspace, opts Options, ori
 	for _, path := range rejected {
 		args = append(args, git.LiteralPathspec(path))
 	}
-	baseDiff, err := boundedDiff(ctx, w.Directory, args...)
+	baseDiff, err := boundedDiff(ctx, w.Directory, opts.AssistDiffByteLimit(), args...)
 	if err != nil {
 		return AssistRequest{}, fmt.Errorf("read the base-side diff: %w", err)
 	}
 	conflicts := make([]ConflictFile, 0, len(rejected))
 	for _, path := range rejected {
-		content, err := boundedFileContent(w.Directory, path)
+		content, err := boundedFileContentWithLimit(w.Directory, path, opts.AssistFileByteLimit())
 		if err != nil {
 			return AssistRequest{}, fmt.Errorf("read the conflict in %s: %w", path, err)
 		}
@@ -452,24 +520,31 @@ func buildAssistRequest(ctx context.Context, w *git.Workspace, opts Options, ori
 // boundedDiff runs one hardened, read-only git diff and bounds its output.
 // The diff is prompt evidence, and its bound is the prompt bound: the
 // hardened boundary's own capture cap stays the outer wall.
-func boundedDiff(ctx context.Context, directory string, args ...string) (string, error) {
+func boundedDiff(ctx context.Context, directory string, limit int, args ...string) (string, error) {
 	out, err := git.Hardened(ctx, directory, args...)
 	if err != nil {
 		return "", err
 	}
-	return boundText(string(out), DefaultAssistMaxDiffBytes), nil
+	return boundText(string(out), limit), nil
 }
 
-// boundedFileContent reads one conflicted worktree file for the prompt,
-// truncated at the per-file prompt bound with the truncation named, so the
-// model knows it saw a prefix rather than the whole file. The read is
+// boundedFileContent reads one conflicted worktree file for the prompt under
+// the default prompt bound. Callers that carry an operator-configured bound
+// use boundedFileContentWithLimit.
+func boundedFileContent(directory, path string) (string, error) {
+	return boundedFileContentWithLimit(directory, path, DefaultAssistMaxFileBytes)
+}
+
+// boundedFileContentWithLimit reads one conflicted worktree file for the
+// prompt, truncated at the per-file prompt bound with the truncation named, so
+// the model knows it saw a prefix rather than the whole file. The read is
 // bounded at the OS handle — a huge conflicted file never enters memory
 // whole — and a path that is not a regular file, or not a name the
 // filesystem accepts at all, is refused as a nonRegularConflictError,
 // because a read through a symlink would lift prompt content from an
 // arbitrary path outside the workspace and a refused name cannot be a tree
 // entry git produced.
-func boundedFileContent(directory, path string) (string, error) {
+func boundedFileContentWithLimit(directory, path string, limit int) (string, error) {
 	full := filepath.Join(directory, filepath.FromSlash(path))
 	info, err := os.Lstat(full)
 	if err != nil {
@@ -486,17 +561,64 @@ func boundedFileContent(directory, path string) (string, error) {
 	// One byte past the bound decides truncation without reading the whole
 	// file; the note names the true size from the lstat of the regular
 	// file, not the bounded read.
-	raw := make([]byte, DefaultAssistMaxFileBytes+1)
+	raw := make([]byte, limit+1)
 	n, readErr := io.ReadFull(file, raw)
 	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
 		return "", readErr
 	}
 	raw = raw[:n]
-	if len(raw) <= DefaultAssistMaxFileBytes {
+	if len(raw) <= limit {
 		return string(raw), nil
 	}
-	return string(raw[:DefaultAssistMaxFileBytes]) +
-		fmt.Sprintf("\n[... truncated: the file is %d bytes, the prompt bound is %d ...]", info.Size(), DefaultAssistMaxFileBytes), nil
+	return string(raw[:limit]) +
+		fmt.Sprintf("\n[... truncated: the file is %d bytes, the prompt bound is %d ...]", info.Size(), limit), nil
+}
+
+// oversizedRejectedFile reports the first rejected conflicted regular file
+// whose size exceeds the effective assist bound, with its true size. A path
+// that is not a regular file, or that cannot be stated at all, is left to the
+// engine's existing refusal paths: only a regular file's size makes an input
+// oversized.
+func oversizedRejectedFile(directory string, rejected []string, limit int) (path string, size int64, oversized bool) {
+	for _, candidate := range rejected {
+		full := filepath.Join(directory, filepath.FromSlash(candidate))
+		info, err := os.Lstat(full)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Size() > int64(limit) {
+			return candidate, info.Size(), true
+		}
+	}
+	return "", 0, false
+}
+
+// oversizedConflictReason names the file over the effective assist bound and
+// routes the conflict to a full-context worker: an input-size limitation is
+// not a decision a human has to make, and it never reaches the model as
+// truncated evidence. The named bound is the one the file exceeded: the
+// operator's prompt bound when it is the stricter, the engine's fixed
+// conflict-content bound when the prompt bound reached past it.
+func oversizedConflictReason(path string, size int64, limit, promptBound int) string {
+	bound := "model prompt bound"
+	if limit < promptBound {
+		bound = "conflict content bound"
+	}
+	return fmt.Sprintf("conflicted file %q is %d bytes, over the %d-byte %s; the conflict needs a full-context worker",
+		boundPath(path, maxOversizedPathBytes), size, limit, bound)
+}
+
+// boundPath truncates a conflicted path at a rune boundary, so a bounded
+// reason never carries half a UTF-8 sequence.
+func boundPath(path string, limit int) string {
+	if len(path) <= limit {
+		return path
+	}
+	cut := path[:limit]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut
 }
 
 // boundText truncates s to limit bytes.

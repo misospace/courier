@@ -270,3 +270,57 @@ func TestNewRebaseAssistResolverEnv(t *testing.T) {
 		}
 	}
 }
+
+// The prompt bounds are operator configuration read from the run
+// environment: an absent value keeps the built-in default, a positive one
+// is carried through, and a malformed or non-positive one fails the run
+// closed rather than resolving under a bound nobody chose.
+func TestReadConfigRebaseAssistBounds(t *testing.T) {
+	base := map[string]string{
+		"COURIER_REPO_URL":  "https://git.example/acme/widgets.git",
+		"COURIER_BRANCH":    "feature/7",
+		"COURIER_GOAL":      "write to /var/tmp/courier-scratch/outcome.json",
+		"COURIER_MODEL":     "model",
+		"COURIER_WORKSPACE": "/workspace",
+	}
+	read := func(values map[string]string) (config, error) {
+		return readConfig(func(name string) string { return values[name] })
+	}
+	cfg, err := read(base)
+	if err != nil {
+		t.Fatalf("readConfig() error = %v", err)
+	}
+	if cfg.RebaseAssistMaxFileBytes != 0 || cfg.RebaseAssistMaxDiffBytes != 0 {
+		t.Fatalf("bounds = %d/%d, want the built-in defaults", cfg.RebaseAssistMaxFileBytes, cfg.RebaseAssistMaxDiffBytes)
+	}
+
+	configured := map[string]string{}
+	for name, value := range base {
+		configured[name] = value
+	}
+	configured["COURIER_REBASE_ASSIST_MAX_FILE_BYTES"] = " 131072 "
+	configured["COURIER_REBASE_ASSIST_MAX_DIFF_BYTES"] = "65536"
+	cfg, err = read(configured)
+	if err != nil {
+		t.Fatalf("readConfig() error = %v", err)
+	}
+	if cfg.RebaseAssistMaxFileBytes != 131072 || cfg.RebaseAssistMaxDiffBytes != 65536 {
+		t.Fatalf("bounds = %d/%d, want the configured 131072/65536", cfg.RebaseAssistMaxFileBytes, cfg.RebaseAssistMaxDiffBytes)
+	}
+
+	for _, value := range []string{"0", "-1", "abc", "12.5"} {
+		broken := map[string]string{}
+		for name, existing := range base {
+			broken[name] = existing
+		}
+		broken["COURIER_REBASE_ASSIST_MAX_FILE_BYTES"] = value
+		if _, err := read(broken); err == nil || !strings.Contains(err.Error(), "COURIER_REBASE_ASSIST_MAX_FILE_BYTES") {
+			t.Fatalf("file bound %q error = %v, want the fail-closed configuration error", value, err)
+		}
+		broken["COURIER_REBASE_ASSIST_MAX_FILE_BYTES"] = ""
+		broken["COURIER_REBASE_ASSIST_MAX_DIFF_BYTES"] = value
+		if _, err := read(broken); err == nil || !strings.Contains(err.Error(), "COURIER_REBASE_ASSIST_MAX_DIFF_BYTES") {
+			t.Fatalf("diff bound %q error = %v, want the fail-closed configuration error", value, err)
+		}
+	}
+}
