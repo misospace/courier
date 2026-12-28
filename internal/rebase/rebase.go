@@ -368,6 +368,16 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 				}
 				return Result{Outcome: OutcomeFailed, Reason: unavailable.Error()}, nil
 			}
+			var tidyInfra *lockfileTidyInfraError
+			if errors.As(resolveErr, &tidyInfra) {
+				// An environmental tidy failure is infrastructure, not a
+				// verdict on the resolved content; the source's attempt policy
+				// governs any reissue.
+				if abortErr := w.RebaseAbort(ctx); abortErr != nil {
+					return classifyInfra(ctx, w, "abort the failed resolution", abortErr)
+				}
+				return Result{Outcome: OutcomeFailed, Reason: tidyInfra.Error()}, nil
+			}
 			if abortErr := w.RebaseAbort(ctx); abortErr != nil {
 				return classifyInfra(ctx, w, "abort the failed resolution", abortErr)
 			}
