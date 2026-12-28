@@ -381,14 +381,19 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 
 	// Bounded repository checks before publication. A failure attributed to a
 	// PR-touched path is a semantic verdict on the replay: stop for a human,
-	// publish nothing. A failure attributed only elsewhere predates the
-	// rebase and does not block mechanical publication.
-	if reason, stop := checkRebasedTree(ctx, w, opts, touched); stop {
-		return Result{Outcome: OutcomeSemanticConflict,
-			Reason:    reason,
-			Conflict:  &ConflictReport{Base: opts.Base, Files: []string{}, Reason: reason},
-			LeaseHead: result.LeaseHead,
-		}, nil
+	// publish nothing. A check that produced no verdict at all is check
+	// infrastructure: the attempt fails, and no human decision or PR note
+	// belongs to an environment condition. A failure attributed only elsewhere
+	// predates the rebase and does not block mechanical publication.
+	if reason, verdict := checkRebasedTree(ctx, w, opts, touched); verdict != checkVerdictPass {
+		if verdict == checkVerdictSemantic {
+			return Result{Outcome: OutcomeSemanticConflict,
+				Reason:    reason,
+				Conflict:  &ConflictReport{Base: opts.Base, Files: []string{}, Reason: reason},
+				LeaseHead: result.LeaseHead,
+			}, nil
+		}
+		return Result{Outcome: OutcomeFailed, Reason: reason}, nil
 	}
 
 	newHead, err := w.Head(ctx)
@@ -569,14 +574,32 @@ func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, o
 	return nil
 }
 
-// checkRebasedTree runs the bounded repository checks. stop is true when the
-// attempt must not publish; reason is the bounded evidence. The only check
-// this release defines is a bounded Go build, and only when the repository is
-// a Go module; repositories without a recognized toolchain pass with no
-// check, which is documented behavior.
-func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touched []string) (reason string, stop bool) {
+// checkVerdict classifies one bounded-check outcome on a replay. Only a
+// verdict about the replay's own code may stop an attempt for a human; an
+// environment that produced no verdict fails the attempt instead.
+type checkVerdict int
+
+const (
+	// checkVerdictPass: the check passed, or a completed failure names only
+	// paths the PR never touched and predates the rebase.
+	checkVerdictPass checkVerdict = iota
+	// checkVerdictIncomplete: the check produced no verdict — an environment
+	// refusal, an overflowed capture, or a deadline.
+	checkVerdictIncomplete
+	// checkVerdictSemantic: the replay failed the check on a PR-touched path.
+	checkVerdictSemantic
+)
+
+// checkRebasedTree runs the bounded repository checks and classifies the
+// outcome: reason is the bounded evidence, and the verdict says whether the
+// attempt may publish, fails as check infrastructure, or stops for a human on
+// a verdict about the replay's own code. The only check this release defines
+// is a bounded Go build, and only when the repository is a Go module;
+// repositories without a recognized toolchain pass with no check, which is
+// documented behavior.
+func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touched []string) (reason string, verdict checkVerdict) {
 	if _, err := os.Stat(filepath.Join(w.Directory, "go.mod")); err != nil {
-		return "", false
+		return "", checkVerdictPass
 	}
 	timeout := opts.CheckTimeout
 	if timeout <= 0 {
@@ -594,7 +617,7 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err == nil {
-		return "", false
+		return "", checkVerdictPass
 	}
 	// A failed build whose output overflowed a capture bound cannot be
 	// attributed: the discarded tail may carry the PR-touched-path error
@@ -602,13 +625,13 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 	// attempt rather than publishing on a partial verdict.
 	if stdout.overflow || stderr.overflow {
 		return fmt.Sprintf("the bounded Go build failed and its output overflowed the %d MiB stdout / %d MiB stderr capture bound; the discarded tail may carry a PR-touched-path error, so the attempt stops rather than publish on incomplete evidence",
-			maxBuildOutputBytes>>20, maxToolStderrBytes>>20), true
+			maxBuildOutputBytes>>20, maxToolStderrBytes>>20), checkVerdictIncomplete
 	}
 	// A build cut short by its deadline never produced a complete verdict;
 	// the same incomplete evidence stops the attempt.
 	if checkCtx.Err() != nil {
 		return fmt.Sprintf("the bounded Go build check did not complete within its %s deadline; an incomplete verdict stops the attempt rather than publish",
-			timeout), true
+			timeout), checkVerdictIncomplete
 	}
 	output := stdout.String() + stderr.String()
 	// A dependency-resolution failure is an environment verdict, not a
@@ -617,7 +640,7 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 	// with the resolution diagnostic, never as a PR-touched-path failure.
 	if diagnostic := dependencyResolutionDiagnostic(output); diagnostic != "" {
 		return fmt.Sprintf("the bounded Go build could not complete: the check environment could not resolve a module dependency (%s), so no verdict on the replay exists; the attempt stops rather than publish on incomplete evidence",
-			boundText(diagnostic, 200)), true
+			boundText(diagnostic, 200)), checkVerdictIncomplete
 	}
 	failed := normalizePaths(buildFailurePaths(output), w.Directory)
 	// A build that failed before source attribution — a missing or older
@@ -626,15 +649,15 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 	// PR caused elsewhere: it stops the attempt rather than publish a replay
 	// nothing verified.
 	if len(failed) == 0 {
-		return "the bounded Go build failed without naming any attributable source path; the toolchain or the environment refused the build before source attribution, so the attempt stops rather than publish on incomplete evidence", true
+		return "the bounded Go build failed without naming any attributable source path; the toolchain or the environment refused the build before source attribution, so the attempt stops rather than publish on incomplete evidence", checkVerdictIncomplete
 	}
 	prFailed := intersect(failed, touched)
 	if len(prFailed) == 0 {
 		return fmt.Sprintf("the bounded Go build fails on paths the PR never touched (%s); the failure predates the rebase, so the mechanical publication proceeds",
-			truncateJoin(failed, 5)), false
+			truncateJoin(failed, 5)), checkVerdictPass
 	}
 	return fmt.Sprintf("the bounded Go build fails in PR-touched path(s) %s after the rebase; a mechanical replay must not publish a build it broke",
-		truncateJoin(prFailed, 5)), true
+		truncateJoin(prFailed, 5)), checkVerdictSemantic
 }
 
 // dependencyResolutionMarkers are the go command's dependency-resolution

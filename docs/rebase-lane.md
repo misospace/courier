@@ -604,7 +604,12 @@ rest.
   stops the attempt with the resolution diagnostic and is never attributed to
   a PR-touched path, because the build never compiled the source. Only a
   completed build that fails on paths the PR never touched is treated as
-  predating the rebase.
+  predating the rebase. An incomplete stop ends the attempt as the `failed`
+  outcome — exit 1, Failed, the `failed` report — and the source's attempt
+  policy governs any reissue; it never carries the semantic-conflict
+  `rebaseRefusal` evidence, human-decision report, or pull-request note,
+  because those belong to a verdict about the replay's code. Only a build
+  failure in a PR-touched path is such a verdict.
 - Mechanical conflict resolution is deliberately narrower than #1327's full
   wish list (lockfiles and version strings need their tools and are classified
    semantic here, stopping for a human). The rules can widen only with new

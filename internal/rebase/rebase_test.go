@@ -1137,7 +1137,8 @@ func TestUpToDateBranchPushesNothing(t *testing.T) {
 }
 
 // A bounded Go build broken in a PR-touched path is a semantic verdict on
-// the replay: stop for a human, publish nothing.
+// the replay: stop for a human, publish nothing, and carry the conflict
+// evidence a refusal note needs.
 func TestBoundedCheckFailureInPRTouchedPathStops(t *testing.T) {
 	f := newFixture(t,
 		map[string]string{"other.txt": "main content\n"},
@@ -1149,6 +1150,9 @@ func TestBoundedCheckFailureInPRTouchedPathStops(t *testing.T) {
 	result := execute(t, f, f.head)
 	if result.Outcome != OutcomeSemanticConflict {
 		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if result.Conflict == nil {
+		t.Fatal("conflict report = nil, want the semantic verdict's evidence")
 	}
 	if got := remoteHead(t, f); got != f.head {
 		t.Fatalf("remote head = %q, want the untouched admission head", got)
@@ -1193,7 +1197,9 @@ func TestBoundedCheckFailureOutsidePRPathsPublishes(t *testing.T) {
 // A bounded Go build that fails with output past the capture bound cannot be
 // attributed: the discarded tail may carry the PR-touched-path error that
 // would have stopped publication. The attempt stops even when the retained
-// prefix names only unrelated paths, because the evidence is incomplete.
+// prefix names only unrelated paths, because the evidence is incomplete — and
+// it stops as a failed attempt: an environment verdict carries no conflict
+// evidence, no human decision, and no PR note.
 func TestBoundedCheckOverflowStopsPublication(t *testing.T) {
 	// overBoundPayload builds build output whose unrelated diagnostics alone
 	// exceed the given bound, with the PR-touched-path error placed past it —
@@ -1227,8 +1233,11 @@ func TestBoundedCheckOverflowStopsPublication(t *testing.T) {
 			script := fmt.Sprintf("#!/bin/sh\ncat '%s' %s\nexit 1\n", payload, tt.stream)
 			t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
 			result := execute(t, f, f.head)
-			if result.Outcome != OutcomeSemanticConflict {
-				t.Fatalf("outcome = %q (%s), want the attempt stopped on incomplete evidence", result.Outcome, result.Reason)
+			if result.Outcome != OutcomeFailed {
+				t.Fatalf("outcome = %q (%s), want the attempt failed on incomplete evidence", result.Outcome, result.Reason)
+			}
+			if result.Conflict != nil {
+				t.Fatalf("conflict report = %+v, want none on an environment verdict", result.Conflict)
 			}
 			if !strings.Contains(result.Reason, "capture bound") {
 				t.Fatalf("reason = %q, want the bounded overflow diagnostic", result.Reason)
@@ -1243,7 +1252,8 @@ func TestBoundedCheckOverflowStopsPublication(t *testing.T) {
 // A bounded Go build that fails before source attribution — a toolchain or
 // environment refusal that names no source path — is incomplete evidence, not
 // a failure the PR caused elsewhere: the attempt stops rather than publish a
-// replay nothing verified.
+// replay nothing verified, and it stops as a failed attempt without conflict
+// evidence.
 func TestBoundedCheckUnattributableFailureStopsPublication(t *testing.T) {
 	f := newFixture(t,
 		map[string]string{"other.txt": "main content\n"},
@@ -1255,8 +1265,11 @@ func TestBoundedCheckUnattributableFailureStopsPublication(t *testing.T) {
 	script := "#!/bin/sh\necho 'go: example.com/unattributable requires go >= 1.99 (running go 1.21; GOTOOLCHAIN=local)' >&2\nexit 1\n"
 	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	result := execute(t, f, f.head)
-	if result.Outcome != OutcomeSemanticConflict {
-		t.Fatalf("outcome = %q (%s), want the attempt stopped on incomplete evidence", result.Outcome, result.Reason)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s), want the attempt failed on incomplete evidence", result.Outcome, result.Reason)
+	}
+	if result.Conflict != nil {
+		t.Fatalf("conflict report = %+v, want none on an environment verdict", result.Conflict)
 	}
 	if !strings.Contains(result.Reason, "attributable source path") {
 		t.Fatalf("reason = %q, want the unattributable-build diagnostic", result.Reason)
@@ -1267,7 +1280,8 @@ func TestBoundedCheckUnattributableFailureStopsPublication(t *testing.T) {
 }
 
 // A bounded Go build cut short by its check deadline never produced a complete
-// verdict: the attempt stops even when the retained output names no path.
+// verdict: the attempt stops even when the retained output names no path, and
+// it stops as a failed attempt without conflict evidence.
 func TestBoundedCheckTimeoutStopsPublication(t *testing.T) {
 	f := newFixture(t,
 		map[string]string{"other.txt": "main content\n"},
@@ -1292,8 +1306,11 @@ func TestBoundedCheckTimeoutStopsPublication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if result.Outcome != OutcomeSemanticConflict {
-		t.Fatalf("outcome = %q (%s), want the attempt stopped on the incomplete check", result.Outcome, result.Reason)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s), want the attempt failed on the incomplete check", result.Outcome, result.Reason)
+	}
+	if result.Conflict != nil {
+		t.Fatalf("conflict report = %+v, want none on an environment verdict", result.Conflict)
 	}
 	if !strings.Contains(result.Reason, "deadline") {
 		t.Fatalf("reason = %q, want the check-deadline diagnostic", result.Reason)
@@ -1307,7 +1324,9 @@ func TestBoundedCheckTimeoutStopsPublication(t *testing.T) {
 // one: the go command reports it at the import site, so the named path is the
 // importing file, never proof the replay broke the build. The attempt stops
 // on incomplete evidence with the resolution diagnostic, and the reason never
-// claims a PR-touched-path failure.
+// claims a PR-touched-path failure. Because the verdict is about the check
+// environment, not the replay's code, the attempt fails without conflict
+// evidence: no human-decision report and no PR note belong to it.
 func TestBoundedCheckDependencyResolutionStopsPublication(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1355,8 +1374,11 @@ func TestBoundedCheckDependencyResolutionStopsPublication(t *testing.T) {
 			)
 			t.Setenv("PATH", writeFakeGo(t, tt.script)+string(os.PathListSeparator)+os.Getenv("PATH"))
 			result := execute(t, f, f.head)
-			if result.Outcome != OutcomeSemanticConflict {
-				t.Fatalf("outcome = %q (%s), want the attempt stopped on incomplete evidence", result.Outcome, result.Reason)
+			if result.Outcome != OutcomeFailed {
+				t.Fatalf("outcome = %q (%s), want the attempt failed on incomplete evidence", result.Outcome, result.Reason)
+			}
+			if result.Conflict != nil {
+				t.Fatalf("conflict report = %+v, want none on an environment verdict", result.Conflict)
 			}
 			if !strings.Contains(result.Reason, "could not resolve a module dependency") {
 				t.Fatalf("reason = %q, want the dependency-resolution diagnostic", result.Reason)
