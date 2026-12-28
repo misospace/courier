@@ -660,17 +660,19 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 		truncateJoin(prFailed, 5)), checkVerdictSemantic
 }
 
-// dependencyResolutionMarkers are the go command's dependency-resolution
-// diagnostics: the build failed while fetching or verifying a module, before
-// any source compiled. A match means an environmental failure with no verdict
-// on the replay; a compiler diagnostic never contains these forms.
+// dependencyResolutionMarkers are the go command's module-resolution
+// diagnostics at the start of the diagnostic message. Transport errors are
+// recognized separately with module-fetch context because compiler diagnostics
+// can echo arbitrary string constants.
 var dependencyResolutionMarkers = []string{
 	"module lookup disabled by GOPROXY=",
 	"missing go.sum entry",
 	"no required module provides package",
 	"cannot find module providing package",
 	"unrecognized import path",
-	"is not approved for this deployment",
+}
+
+var dependencyTransportMarkers = []string{
 	"dial tcp",
 	"connection refused",
 	"no such host",
@@ -687,15 +689,91 @@ var dependencyResolutionMarkers = []string{
 func dependencyResolutionDiagnostic(output string) string {
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	moduleFetch := false
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		for _, marker := range dependencyResolutionMarkers {
-			if strings.Contains(line, marker) {
-				return line
+		raw := scanner.Text()
+		line := strings.TrimSpace(raw)
+		message := dependencyDiagnosticMessage(line)
+		if dependencyResolutionMessage(message) {
+			return line
+		}
+		if strings.HasPrefix(message, "dependency cache:") && hasModuleFetchContext(message) &&
+			strings.Contains(message, "is not approved for this deployment") {
+			return line
+		}
+		fetchLine := moduleFetchDiagnostic(message)
+		indented := len(raw) > 0 && (raw[0] == ' ' || raw[0] == '\t')
+		if fetchLine {
+			moduleFetch = true
+		} else if line != "" && !indented {
+			moduleFetch = false
+		}
+		if moduleFetch && (fetchLine || indented) {
+			for _, marker := range dependencyTransportMarkers {
+				if strings.Contains(message, marker) {
+					return line
+				}
 			}
 		}
 	}
 	return ""
+}
+
+func dependencyDiagnosticMessage(line string) string {
+	if strings.HasPrefix(line, "go:") {
+		line = strings.TrimSpace(strings.TrimPrefix(line, "go:"))
+	}
+	if idx := strings.Index(line, ".go:"); idx > 0 {
+		rest := line[idx+len(".go:"):]
+		if colon := strings.Index(rest, ": "); colon >= 0 {
+			line = strings.TrimSpace(rest[colon+2:])
+		}
+	}
+	return line
+}
+
+func dependencyResolutionMessage(message string) bool {
+	for _, marker := range dependencyResolutionMarkers {
+		if strings.HasPrefix(message, marker) {
+			return true
+		}
+		idx := strings.Index(message, ": "+marker)
+		if idx < 0 {
+			continue
+		}
+		prefix := message[:idx]
+		if (strings.Contains(prefix, "@") || strings.Contains(prefix, "/")) &&
+			!strings.ContainsAny(prefix, " \t\"") {
+			return true
+		}
+	}
+	return false
+}
+
+func moduleFetchDiagnostic(message string) bool {
+	if !hasModuleFetchContext(message) {
+		return false
+	}
+	if strings.HasPrefix(message, "Get \"") || strings.HasPrefix(message, "get \"") {
+		return true
+	}
+	prefix := message
+	if idx := strings.Index(prefix, ":"); idx >= 0 {
+		prefix = prefix[:idx]
+	}
+	if strings.ContainsAny(prefix, " \t\"") {
+		return false
+	}
+	return strings.Contains(prefix, "@") ||
+		strings.Contains(message, ": reading ") ||
+		strings.Contains(message, ": Get \"") ||
+		strings.Contains(message, ": get \"")
+}
+
+func hasModuleFetchContext(line string) bool {
+	return strings.Contains(line, "@v") ||
+		strings.Contains(line, "http://") ||
+		strings.Contains(line, "https://")
 }
 
 // buildFailurePaths extracts the file paths a Go build named in its errors,

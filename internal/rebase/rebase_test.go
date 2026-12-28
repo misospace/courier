@@ -1420,6 +1420,31 @@ func TestBoundedCheckCompileFailureOnTouchedPathStillStops(t *testing.T) {
 	}
 }
 
+func TestBoundedCheckCompilerEchoStopsAsSemanticConflict(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":    "module example.com/compilebreak\n\ngo 1.21\n",
+			"broken.go": "package main\n\nvar n int = \"dial tcp\"\n",
+		},
+	)
+	script := "#!/bin/sh\necho 'broken.go:3:13: cannot use \"dial tcp\" (untyped string constant) as int value in variable declaration' >&2\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s), want the compiler failure to remain a semantic conflict", result.Outcome, result.Reason)
+	}
+	if result.Conflict == nil {
+		t.Fatal("conflict report = nil, want the semantic verdict's evidence")
+	}
+	if !strings.Contains(result.Reason, "PR-touched path") {
+		t.Fatalf("reason = %q, want the PR-touched-path diagnostic", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
 // dependencyResolutionDiagnostic recognizes the go command's
 // dependency-resolution diagnostics and nothing else: a compiler diagnostic
 // that happens to name a file is not a resolution failure.
@@ -1429,10 +1454,21 @@ func TestDependencyResolutionDiagnostic(t *testing.T) {
 		want   string
 	}{
 		{output: "code.go:6:2: module lookup disabled by GOPROXY=off\n", want: "code.go:6:2: module lookup disabled by GOPROXY=off"},
+		{output: "go: example.com/dep@latest: module lookup disabled by GOPROXY=off\n", want: "go: example.com/dep@latest: module lookup disabled by GOPROXY=off"},
+		{output: "go: example.com/dep@latest: unrecognized import path \"example.com/dep\" (GOPROXY=off)\n", want: "go: example.com/dep@latest: unrecognized import path \"example.com/dep\" (GOPROXY=off)"},
 		{output: "code.go:6:2: missing go.sum entry for module providing package example.com/dep\n", want: "code.go:6:2: missing go.sum entry for module providing package example.com/dep"},
 		{output: "code.go:6:2: example.com/dep@v1.0.0: reading http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip: 404 Not Found\n\tserver response:\n\tdependency cache: \"example.com/dep@v1.0.0\" is not approved for this deployment\n", want: "code.go:6:2: example.com/dep@v1.0.0: reading http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip: 404 Not Found"},
 		{output: "broken.go:3:1: syntax error: unexpected EOF\n", want: ""},
 		{output: "code.go:9:9: undefined: foo\n", want: ""},
+		{output: "broken.go:3:13: cannot use \"dial tcp\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "broken.go:3:13: cannot use \"connection refused\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "broken.go:3:13: cannot use \"missing go.sum entry\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "broken.go:3:13: cannot use \"example.com/dep@latest: module lookup disabled by GOPROXY=off\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "broken.go:3:13: cannot use \"404 Not Found\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "\tdependency cache: \"example.com/dep@v1.0.0\" is not approved for this deployment\n", want: "dependency cache: \"example.com/dep@v1.0.0\" is not approved for this deployment"},
+		{output: "broken.go:3:13: cannot use \"example.com/dep@v1.0.0: Get \\\"https://proxy.example/dep/@v/v1.0.0.info\\\": dial tcp\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "code.go:6:2: example.com/dep@v1.0.0: Get \"https://proxy.example/dep/@v/v1.0.0.info\": dial tcp 127.0.0.1:1: connect: connection refused\n", want: "code.go:6:2: example.com/dep@v1.0.0: Get \"https://proxy.example/dep/@v/v1.0.0.info\": dial tcp 127.0.0.1:1: connect: connection refused"},
+		{output: "code.go:6:2: example.com/dep@v1.0.0: reading http://proxy.example/dep/@v/v1.0.0.info\n\tserver response: dial tcp 127.0.0.1:1: connect: connection refused\n", want: "server response: dial tcp 127.0.0.1:1: connect: connection refused"},
 		{output: "", want: ""},
 	} {
 		if got := dependencyResolutionDiagnostic(tt.output); got != tt.want {
