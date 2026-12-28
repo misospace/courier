@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -28,9 +29,35 @@ type actionsStub struct {
 	respBody string
 	captured *capturedAction
 	count    int
+
+	// capStatus and capBody answer the console's capabilities probe. Zero
+	// values serve the default: a 200 report declaring the versioned
+	// precondition generation.
+	capStatus int
+	capBody   string
+	capProbes int
 }
 
 func (s *actionsStub) handler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == actionCapabilitiesPath {
+		// The capabilities probe is not an action: it is counted, never
+		// captured, so a test's "was the actions API contacted" assertion
+		// only sees action POSTs.
+		s.mu.Lock()
+		s.capProbes++
+		status, body := s.capStatus, s.capBody
+		s.mu.Unlock()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if body == "" {
+			body = `{"preconditionVersion":` + strconv.Itoa(precondition.PreconditionVersion) + `}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+		return
+	}
 	raw, _ := io.ReadAll(r.Body)
 	c := &capturedAction{path: r.URL.Path, auth: r.Header.Get("Authorization"), ct: r.Header.Get("Content-Type")}
 	_ = json.Unmarshal(raw, &c.body)
@@ -52,6 +79,21 @@ func (s *actionsStub) set(status int, body string) {
 	s.mu.Lock()
 	s.status, s.respBody = status, body
 	s.mu.Unlock()
+}
+
+// setCapabilities rewrites the answer to the console's capabilities probe: a
+// zero status serves 200 and an empty body serves the default versioned
+// report, so a test can pin a legacy, failing, or malformed answer.
+func (s *actionsStub) setCapabilities(status int, body string) {
+	s.mu.Lock()
+	s.capStatus, s.capBody = status, body
+	s.mu.Unlock()
+}
+
+func (s *actionsStub) probeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.capProbes
 }
 
 func (s *actionsStub) last() *capturedAction {
@@ -931,9 +973,10 @@ func (tc lineageActionCase) payload(lineage string) map[string]any {
 }
 
 // TestActionConfirmMintsLineageToken pins the capability negotiation: a read
-// model that sends the lineage block yields the versioned lineage token, so
-// the confirmation binds the request it confirmed and not only the attempt
-// state.
+// model that sends the lineage block, paired with an actions API whose
+// capabilities report declares the versioned generation (the stub's default),
+// yields the versioned lineage token, so the confirmation binds the request it
+// confirmed and not only the attempt state.
 func TestActionConfirmMintsLineageToken(t *testing.T) {
 	for _, tc := range lineageActionCases {
 		t.Run(tc.action, func(t *testing.T) {
@@ -963,6 +1006,106 @@ func TestActionConfirmKeepsLegacyTokenWithoutLineage(t *testing.T) {
 	}
 	if want := precondition.Token("Failed", 2, "", ""); pre != want {
 		t.Fatalf("legacy precondition = %q, want %q", pre, want)
+	}
+}
+
+// TestActionConfirmKeepsLegacyTokenWhenActionsAPIIsLegacy pins the other half
+// of the capability negotiation: the read model offers lineage, but the
+// actions API reports a precondition generation below the versioned one, so
+// the confirmation keeps the legacy attempt-state token. A versioned token
+// sent to that API would be refused as a precondition mismatch no reload
+// recovers, so the console never mints one.
+func TestActionConfirmKeepsLegacyTokenWhenActionsAPIIsLegacy(t *testing.T) {
+	for _, tc := range lineageActionCases {
+		t.Run(tc.action, func(t *testing.T) {
+			f, _ := newActionFixtureWithPayload(t, tc.phase, "team-a", tc.extra(precondition.Lineage(tc.action, "prior-request")))
+			f.stub.setCapabilities(http.StatusOK, `{"preconditionVersion":1}`)
+			_, body := f.get(t, tc.path)
+			pre := hiddenValue(t, body, "precondition", preconditionRe)
+			if precondition.IsLineageToken(pre) {
+				t.Fatalf("legacy actions API produced a versioned token %q", pre)
+			}
+			if want := precondition.Token(tc.phase, 2, "", ""); pre != want {
+				t.Fatalf("precondition = %q, want %q", pre, want)
+			}
+		})
+	}
+}
+
+// TestActionConfirmKeepsLegacyTokenWhenCapabilitiesProbeFails pins the
+// fail-safe: an actions API that does not answer the capabilities probe — a
+// pre-negotiation 404, a server error, or a malformed report — keeps the
+// confirmation on the legacy token, exactly as an unreachable API does.
+func TestActionConfirmKeepsLegacyTokenWhenCapabilitiesProbeFails(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"pre-negotiation-404", http.StatusNotFound, `{"error":"404 page not found"}`},
+		{"server-error", http.StatusInternalServerError, `{"error":"boom"}`},
+		{"malformed-report", http.StatusOK, `not json`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := newActionFixtureWithPayload(t, "Failed", "team-a", map[string]any{
+				"actionLineage": map[string]any{"retry": precondition.Lineage(actionRetry, "prior-request"), "softStop": precondition.Lineage(actionSoftStop, "other-request")},
+			})
+			f.stub.setCapabilities(tc.status, tc.body)
+			_, body := f.get(t, "/runs/r1/retry")
+			pre := hiddenValue(t, body, "precondition", preconditionRe)
+			if precondition.IsLineageToken(pre) {
+				t.Fatalf("failed capabilities probe produced a versioned token %q", pre)
+			}
+			if want := precondition.Token("Failed", 2, "", ""); pre != want {
+				t.Fatalf("precondition = %q, want %q", pre, want)
+			}
+		})
+	}
+}
+
+// TestActionSubmitCarriesLegacyTokenWhenActionsAPIIsLegacy pins the round
+// trip: against a legacy actions API the console confirms and submits on the
+// legacy wire, so the API never sees a versioned token to refuse as stale.
+func TestActionSubmitCarriesLegacyTokenWhenActionsAPIIsLegacy(t *testing.T) {
+	f, _ := newActionFixtureWithPayload(t, "Failed", "team-a", map[string]any{
+		"actionLineage": map[string]any{"retry": precondition.Lineage(actionRetry, "prior-request"), "softStop": precondition.Lineage(actionSoftStop, "other-request")},
+	})
+	f.stub.setCapabilities(http.StatusOK, `{"preconditionVersion":1}`)
+	_, confirm := f.get(t, "/runs/r1/retry")
+	csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+	reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+	pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+	code, _ := f.postForm(t, "/runs/r1/retry", url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
+	if code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	c := f.stub.last()
+	if c == nil {
+		t.Fatal("actions API never called")
+	}
+	if precondition.IsLineageToken(c.body.Precondition) {
+		t.Fatalf("actions body precondition = %q, want the legacy token", c.body.Precondition)
+	}
+	if c.body.Precondition != pre {
+		t.Fatalf("actions body precondition = %q, want the confirmed token %q", c.body.Precondition, pre)
+	}
+}
+
+// TestActionCapabilitiesProbeIsCached pins that the console learns the action
+// API's precondition generation once: repeated confirmations reuse the cached
+// answer instead of probing on every action.
+func TestActionCapabilitiesProbeIsCached(t *testing.T) {
+	f, _ := newActionFixtureWithPayload(t, "Failed", "team-a", map[string]any{
+		"actionLineage": map[string]any{"retry": precondition.Lineage(actionRetry, "prior-request"), "softStop": precondition.Lineage(actionSoftStop, "other-request")},
+	})
+	for i := 0; i < 3; i++ {
+		_, body := f.get(t, "/runs/r1/retry")
+		if pre := hiddenValue(t, body, "precondition", preconditionRe); !precondition.IsLineageToken(pre) {
+			t.Fatalf("render %d did not mint a versioned token", i)
+		}
+	}
+	if n := f.stub.probeCount(); n != 1 {
+		t.Fatalf("capabilities probes = %d, want 1", n)
 	}
 }
 

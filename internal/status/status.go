@@ -410,6 +410,12 @@ type OperatorPatch struct {
 	// control pair), never write a record.
 	// +optional
 	ControlRequestAck json.RawMessage `json:"controlRequestAck,omitempty"`
+	// LastControlRequestID is the withdrawal-resistant memory of the most
+	// recent soft-stop request the controller stamped: emitted only when a
+	// stamp changes it to a non-empty value and never cleared, so a
+	// withdrawal cannot revert the action lineage to the no-request digest.
+	// +optional
+	LastControlRequestID string `json:"lastControlRequestId,omitempty"`
 	// Conditions is the operator-owned condition set, raw for the same
 	// merge-patch reason: removing the last condition requires an explicit
 	// null, which an omitted empty slice cannot express. Set it with

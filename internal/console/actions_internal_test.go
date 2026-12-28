@@ -1,14 +1,19 @@
 package console
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/operatorapi"
+	"github.com/misospace/courier/internal/precondition"
 	"github.com/misospace/courier/internal/readapi"
 )
 
@@ -164,6 +169,95 @@ func TestNewHTTPActionsClientRejectsBadURL(t *testing.T) {
 	}
 }
 
+// TestActionsClientCapabilitiesProbe pins the lazy capabilities probe: the
+// client GETs the report with the actions bearer, decodes the declared
+// precondition version, and caches the answer, so repeated calls probe once.
+func TestActionsClientCapabilitiesProbe(t *testing.T) {
+	var mu sync.Mutex
+	var probes int
+	var sawPath, sawAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sawPath, sawAuth = r.URL.Path, r.Header.Get("Authorization")
+		probes++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"preconditionVersion":`+strconv.Itoa(precondition.PreconditionVersion)+`}`)
+	}))
+	defer srv.Close()
+	client, err := newHTTPActionsClient(srv.URL, []byte("actions-bearer"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if got := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion {
+			t.Fatalf("call %d: preconditionVersion = %d, want %d", i, got, precondition.PreconditionVersion)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if probes != 1 {
+		t.Fatalf("probe count = %d, want 1: the answer must be cached", probes)
+	}
+	if sawPath != actionCapabilitiesPath {
+		t.Errorf("probe path = %q, want %q", sawPath, actionCapabilitiesPath)
+	}
+	if sawAuth != "Bearer actions-bearer" {
+		t.Errorf("probe auth = %q, want the actions bearer", sawAuth)
+	}
+}
+
+// TestActionsClientCapabilitiesProbeFailsSafe pins that every failure of the
+// probe — unreachable, refusing, or malformed — reports 0, the legacy wire, so
+// an unknown action API never earns a versioned token.
+func TestActionsClientCapabilitiesProbeFailsSafe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"pre-negotiation-404", http.StatusNotFound, `{"error":"404 page not found"}`},
+		{"server-error", http.StatusInternalServerError, `{"error":"boom"}`},
+		{"malformed-report", http.StatusOK, `not json`},
+		{"empty-body", http.StatusOK, ``},
+		{"absent-field", http.StatusOK, `{}`},
+		{"legacy-version", http.StatusOK, `{"preconditionVersion":1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			client, err := newHTTPActionsClient(srv.URL, []byte("actions-bearer"), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := client.preconditionVersion(context.Background())
+			want := 0
+			if tc.name == "legacy-version" {
+				want = 1
+			}
+			if got != want {
+				t.Fatalf("preconditionVersion = %d, want %d", got, want)
+			}
+		})
+	}
+	t.Run("unreachable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		deadURL := srv.URL
+		srv.Close()
+		client, err := newHTTPActionsClient(deadURL, []byte("actions-bearer"), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := client.preconditionVersion(context.Background()); got != 0 {
+			t.Fatalf("preconditionVersion = %d, want 0 for an unreachable API", got)
+		}
+	})
+}
+
 // TestActionsWireContractPinsOperatorAPI pins the console's action wire shapes
 // to the operator action API's exported types. The console never links that
 // package in production, so these constants and JSON tags are the contract; a
@@ -177,6 +271,11 @@ func TestActionsWireContractPinsOperatorAPI(t *testing.T) {
 	}
 	if got, want := actionRetryPathPrefix+"r1"+actionSoftStopPathSuffix, strings.ReplaceAll(operatorapi.PathSoftStop, "{name}", "r1"); got != want {
 		t.Errorf("soft-stop path = %q, want %q", got, want)
+	}
+	// The capabilities report route the console probes before it mints a
+	// versioned token must equal the operator action API's declared route.
+	if actionCapabilitiesPath != operatorapi.PathCapabilities {
+		t.Errorf("capabilities path = %q, want %q", actionCapabilitiesPath, operatorapi.PathCapabilities)
 	}
 
 	// Result vocabulary: the operator action API's exported ActionResult must

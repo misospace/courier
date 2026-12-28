@@ -578,9 +578,10 @@ func phaseEntryStamp(run *courierv1alpha1.CoderRun) string {
 }
 
 // actionRequestIdentity names the request the run's action is currently bound
-// to: the annotation value when it carries one, else the durable record's ID.
-// It is the identity the read model's lineage digest is computed over, so both
-// surfaces name "the current request" the same way.
+// to: the annotation value when it carries one, else the durable record's ID,
+// else — for soft-stop — the last stamped request ID the controller retains
+// across a withdrawal. It is the identity the read model's lineage digest is
+// computed over, so both surfaces name "the current request" the same way.
 func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string {
 	if run == nil {
 		return ""
@@ -599,6 +600,9 @@ func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string 
 		}
 		if rec := run.Status.ControlRequest; rec != nil {
 			return rec.ID
+		}
+		if run.Status.LastControlRequestID != "" {
+			return run.Status.LastControlRequestID
 		}
 	}
 	return ""

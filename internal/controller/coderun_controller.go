@@ -2106,13 +2106,15 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 	}
 	before := run.DeepCopy()
 	// A new value stamps a fresh request and clears any prior
-	// unacknowledged-observation.
+	// unacknowledged-observation. The retained last-stamped ID keeps a
+	// withdrawal from reverting the action lineage to the no-request digest.
 	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{
 		ID:           id,
 		Kind:         courierv1alpha1.ControlRequestSoftStop,
 		TargetPodUID: string(pod.UID),
 		RequestedAt:  metav1.NewTime(r.clock()),
 	}
+	run.Status.LastControlRequestID = id
 	clearSoftStopCondition(run)
 	return r.patchStatus(ctx, before, run)
 }
@@ -3720,6 +3722,13 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 				return err
 			}
 		}
+	}
+	// LastControlRequestID is the withdrawal-resistant memory of the newest
+	// stamped soft-stop request: emitted only when a stamp changes it to a
+	// non-empty value and never cleared, so a withdrawal cannot revert the
+	// action lineage to the no-request digest.
+	if before.Status.LastControlRequestID != after.Status.LastControlRequestID && after.Status.LastControlRequestID != "" {
+		fields.LastControlRequestID = after.Status.LastControlRequestID
 	}
 	if !reflect.DeepEqual(before.Status.Conditions, after.Status.Conditions) {
 		if err := fields.SetConditions(after.Status.Conditions); err != nil {

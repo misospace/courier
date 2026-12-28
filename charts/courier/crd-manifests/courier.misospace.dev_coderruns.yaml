@@ -1069,6 +1069,15 @@ spec:
               lastCommit:
                 description: LastCommit is the last commit pushed to the work branch.
                 type: string
+              lastControlRequestId:
+                description: |-
+                  LastControlRequestID records the most recent soft-stop request ID the
+                  controller has stamped, retained after the request is withdrawn so the
+                  action lineage never reverts to the no-request digest across a
+                  withdrawal. It is write-once-per-stamp and never cleared by the
+                  controller.
+                maxLength: 128
+                type: string
               lifecycleReportActiveRetryToken:
                 description: LifecycleReportActiveRetryToken persists an explicit
                   retry token while its report is transiently retrying.

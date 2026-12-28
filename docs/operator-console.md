@@ -647,10 +647,17 @@ Each control is guarded:
   takes the namespace from that read. It never takes a namespace from the form,
   so a crafted request cannot aim at another namespace.
 - The confirmation binds the target and request lineage it reviewed. The read
-  model sends an opaque `actionLineage` digest for each action. When it is
-  present, the form carries a versioned `v2:` token over the run's phase,
-  restart count, head, phase-entry stamp, and that lineage. Without it, the
-  form keeps the legacy attempt-only token. The submit recomputes the token
+  model sends an opaque `actionLineage` digest for each action, and the console
+  probes the action API's `GET /v1/capabilities` report before it mints a
+  versioned token. When the read model offers the lineage and the action API
+  reports precondition version `2` or higher, the form carries a versioned
+  `v2:` token over the run's phase, restart count, head, phase-entry stamp, and
+  that lineage. When either is missing — an older read model that sends no
+  lineage, or an action API that reports a lower version or lacks the route —
+  the form keeps the legacy attempt-only token: a versioned token sent to an
+  action API that never declared it would be refused as a precondition
+  mismatch no reload recovers. The probe happens once per console process and
+  its answer is cached. The submit recomputes the token
   from a fresh read and refuses the request before any call when the run or its
   request lineage moved on, including a relaunch that keeps the phase. The
   token also rides to the action API, which refuses with `stale-target` when

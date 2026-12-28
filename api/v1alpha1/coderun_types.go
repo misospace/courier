@@ -1794,6 +1794,15 @@ type CoderRunStatus struct {
 	// +optional
 	ControlRequestAck *ControlRequestAck `json:"controlRequestAck,omitempty"`
 
+	// LastControlRequestID records the most recent soft-stop request ID the
+	// controller has stamped, retained after the request is withdrawn so the
+	// action lineage never reverts to the no-request digest across a
+	// withdrawal. It is write-once-per-stamp and never cleared by the
+	// controller.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	LastControlRequestID string `json:"lastControlRequestId,omitempty"`
+
 	// Restarts counts infra relaunches (the crashloop backstop), not work
 	// retries.
 	// +optional

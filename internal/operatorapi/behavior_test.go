@@ -86,6 +86,63 @@ func TestHealthzUnauthenticated(t *testing.T) {
 	}
 }
 
+// --- capabilities -----------------------------------------------------------
+
+// TestCapabilitiesReportsPreconditionVersion pins the capability report a
+// frontend probes before it mints a versioned precondition token: an
+// authenticated GET answers with the precondition wire generation this server
+// understands.
+func TestCapabilitiesReportsPreconditionVersion(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{})
+	req := httptest.NewRequest(http.MethodGet, "/v1/capabilities", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var got Capabilities
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode capabilities %q: %v", rec.Body.String(), err)
+	}
+	if got.PreconditionVersion != precondition.PreconditionVersion {
+		t.Fatalf("preconditionVersion = %d, want %d", got.PreconditionVersion, precondition.PreconditionVersion)
+	}
+}
+
+// TestCapabilitiesRequiresAuth pins that the report answers to the same bearer
+// token as the action routes: an unauthenticated caller learns nothing about
+// the API's precondition generation.
+func TestCapabilitiesRequiresAuth(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{})
+	for _, tc := range []struct{ name, token string }{{"missing", ""}, {"wrong", "nope"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/capabilities", nil)
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+		})
+	}
+}
+
+// TestCapabilitiesRejectsWrongMethod pins the report to GET: a POST is a
+// method refusal, never an action.
+func TestCapabilitiesRejectsWrongMethod(t *testing.T) {
+	srv, _, _ := newTestServer(t, nil, serverOpts{})
+	req := httptest.NewRequest(http.MethodPost, "/v1/capabilities", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", rec.Code)
+	}
+}
+
 func TestWrongMethod(t *testing.T) {
 	srv, _, _ := newTestServer(t, nil, serverOpts{})
 	req := httptest.NewRequest(http.MethodGet, "/v1/runs/r1/retry", nil)
@@ -631,6 +688,105 @@ func TestSoftStopDelayedDuplicateOfSupersededRequestRefused(t *testing.T) {
 				t.Fatalf("annotation = %q, want %q left intact", v, tc.wantAnnotation)
 			}
 		})
+	}
+}
+
+// stampSoftStopRequest simulates the controller stamping request id: the
+// fenced record and the retained last-stamped ID land on the run together.
+func stampSoftStopRequest(t *testing.T, c ctrlclient.Client, id string) {
+	t.Helper()
+	var got courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	got.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: id, Kind: courierv1alpha1.ControlRequestSoftStop}
+	got.Status.LastControlRequestID = id
+	if err := c.Update(context.Background(), &got); err != nil {
+		t.Fatalf("stamp soft-stop request: %v", err)
+	}
+}
+
+// withdrawSoftStop simulates the operator clearing the soft-stop annotation:
+// the controller's withdrawal clears the record, its acknowledgement, and the
+// observation, but retains the last stamped request ID.
+func withdrawSoftStop(t *testing.T, c ctrlclient.Client) {
+	t.Helper()
+	var got courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	delete(got.Annotations, courierv1alpha1.SoftStopAnnotation)
+	got.Status.ControlRequest = nil
+	got.Status.ControlRequestAck = nil
+	if err := c.Update(context.Background(), &got); err != nil {
+		t.Fatalf("withdraw soft-stop: %v", err)
+	}
+}
+
+// TestSoftStopDelayedDuplicateAfterWithdrawalRefused pins the case the
+// retained last-stamped request ID exists for: request A was confirmed against
+// the no-request lineage, superseded by B, and B withdrawn. The controller's
+// withdrawal clears the record, its acknowledgement, and the observation, but
+// LastControlRequestID remembers B, so the lineage never reverts to the
+// no-request digest and A's delayed duplicate — still carrying the token it
+// was confirmed with — is refused instead of re-arming.
+func TestSoftStopDelayedDuplicateAfterWithdrawalRefused(t *testing.T) {
+	r := controlRun("team-a", "r1", nil, nil)
+	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+	// The operator confirms against the no-request lineage and submits A.
+	duplicate := staleLineagePrecondition(r, actionSoftStop)
+	resp := post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-a","precondition":"`+duplicate+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("submit A: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+	}
+	if got := bodyResult(t, resp); got.Result != resultRequested {
+		t.Fatalf("submit A: result = %q, want requested", got.Result)
+	}
+
+	// The controller stamps A; the operator supersedes it with B.
+	stampSoftStopRequest(t, c, "ss-a")
+	current := lineagePreconditionOf(r, actionSoftStop, precondition.Lineage(actionSoftStop, "ss-a"))
+	resp = post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-b","precondition":"`+current+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("supersede with B: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+	}
+	if got := bodyResult(t, resp); got.Result != resultSuperseding {
+		t.Fatalf("supersede with B: result = %q, want superseding", got.Result)
+	}
+
+	// The controller stamps B; the operator withdraws it: the annotation,
+	// record, and acknowledgement clear, but the last stamped ID remains.
+	stampSoftStopRequest(t, c, "ss-b")
+	withdrawSoftStop(t, c)
+
+	// A's delayed duplicate carries the confirmation prepared before any
+	// request existed. The lineage now names the retained B, so the duplicate
+	// is refused and nothing is re-armed.
+	resp = post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-a","precondition":"`+duplicate+`"}`, testToken, "")
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("delayed duplicate: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+	}
+	if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != reasonStaleTarget {
+		t.Fatalf("delayed duplicate: result = %q/%q, want refused/stale-target", got.Result, got.Reason)
+	}
+	if v, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); ok {
+		t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
+	}
+
+	// The retained ID still serves a fresh confirmation: a caller who reads
+	// the run after the withdrawal binds the retained lineage and is accepted.
+	refreshed := lineagePreconditionOf(r, actionSoftStop, precondition.Lineage(actionSoftStop, "ss-b"))
+	resp = post(t, srv, "/v1/runs/r1/soft-stop",
+		`{"requestId":"ss-c","precondition":"`+refreshed+`"}`, testToken, "")
+	if resp.Code != http.StatusAccepted {
+		t.Fatalf("fresh confirmation: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+	}
+	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); v != "ss-c" {
+		t.Fatalf("annotation = %q, want ss-c", v)
 	}
 }
 

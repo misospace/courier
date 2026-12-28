@@ -2408,3 +2408,45 @@ func TestActionLineageProjectsOpaqueRequestLineage(t *testing.T) {
 		}
 	}
 }
+
+// TestActionLineageSoftStopFallsBackToLastStampedRequest pins the
+// withdrawal-resistant fallback: when the annotation and the durable record
+// are both gone but the controller retained the last stamped request ID, the
+// soft-stop lineage names that request instead of reverting to the
+// no-request digest, so a confirmation minted before any request existed
+// cannot match after a withdrawal. The retry identity has no such fallback:
+// its record is never cleared.
+func TestActionLineageSoftStopFallsBackToLastStampedRequest(t *testing.T) {
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Status.LastControlRequestID = "ctrl-last"
+
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-last") {
+		t.Errorf("soft-stop lineage = %q, want the last stamped request's lineage", detail.ActionLineage.SoftStop)
+	}
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "") {
+		t.Errorf("retry lineage = %q, want the empty-request lineage: retry has no withdrawal fallback", detail.ActionLineage.Retry)
+	}
+
+	// The annotation and the live record still win over the retained ID.
+	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "ctrl-annot"}
+	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: "ctrl-record", Kind: courierv1alpha1.ControlRequestSoftStop}
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-annot") {
+		t.Errorf("soft-stop lineage = %q, want the annotation request's lineage", detail.ActionLineage.SoftStop)
+	}
+	delete(run.Annotations, courierv1alpha1.SoftStopAnnotation)
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-record") {
+		t.Errorf("soft-stop lineage = %q, want the record request's lineage", detail.ActionLineage.SoftStop)
+	}
+
+	// The retained ID is a receipt: it never crosses this surface.
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	if strings.Contains(string(raw), "ctrl-last") {
+		t.Errorf("request identity leak: %q appears in the projected run detail", "ctrl-last")
+	}
+}

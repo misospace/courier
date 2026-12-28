@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,6 +30,12 @@ const (
 	actionRetryPathPrefix    = "/v1/runs/"
 	actionRetryPathSuffix    = "/retry"
 	actionSoftStopPathSuffix = "/soft-stop"
+
+	// actionCapabilitiesPath is the action API's capability report route. It
+	// mirrors operatorapi.PathCapabilities; the console never links that package
+	// in production, so this constant is the wire contract the two agree on, and
+	// a test pins it.
+	actionCapabilitiesPath = "/v1/capabilities"
 
 	resultRequested        = "requested"
 	resultAlreadyRequested = "already-requested"
@@ -129,11 +136,25 @@ type actionResponse struct {
 	} `json:"control,omitempty"`
 }
 
+// capabilitiesResponse mirrors the action API's capability report on
+// actionCapabilitiesPath. Unknown fields are ignored so the report can grow;
+// PreconditionVersion names the precondition wire generation the API
+// understands, and an absent field decodes as zero — the legacy wire.
+type capabilitiesResponse struct {
+	PreconditionVersion int `json:"preconditionVersion"`
+}
+
 // httpActionsClient posts semantic actions to the operator actions API.
 type httpActionsClient struct {
 	baseURL string
 	token   []byte
 	client  *http.Client
+
+	// capOnce gates the lazy capabilities probe and capVersion caches its
+	// answer for the client's lifetime, so the console learns the action API's
+	// precondition generation once instead of probing on every action.
+	capOnce    sync.Once
+	capVersion int
 }
 
 func newHTTPActionsClient(base string, token []byte, timeout time.Duration) (*httpActionsClient, error) {
@@ -200,6 +221,48 @@ func (c *httpActionsClient) post(ctx context.Context, suffix, name string, body 
 		return actionOutcome{kind: actionUncertain}
 	}
 	return classifyActionResponse(resp.StatusCode, data)
+}
+
+// preconditionVersion reports the precondition wire generation the action API
+// declares, probing its capabilities endpoint once and caching the answer for
+// the client's lifetime. Any failure — unreachable, refused, an unexpected
+// status, an unparseable body, or an absent field — reports 0, which the caller
+// reads as "legacy only": an unknown action API never earns a versioned token,
+// so the confirmation fails safe to the legacy attempt-state binding.
+func (c *httpActionsClient) preconditionVersion(ctx context.Context) int {
+	c.capOnce.Do(func() {
+		c.capVersion = c.probeCapabilities(ctx)
+	})
+	return c.capVersion
+}
+
+// probeCapabilities GETs the action API's capability report with the same
+// bearer token the action routes use and decodes its precondition version. It
+// never returns an error: every failure collapses to 0, the legacy wire, so a
+// caller branching on the version needs no error path.
+func (c *httpActionsClient) probeCapabilities(ctx context.Context) int {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+actionCapabilitiesPath, nil)
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Authorization", "Bearer "+string(c.token))
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0
+	}
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxActionResponse))
+	if readErr != nil {
+		return 0
+	}
+	var report capabilitiesResponse
+	if err := json.Unmarshal(data, &report); err != nil {
+		return 0
+	}
+	return report.PreconditionVersion
 }
 
 // classifyActionResponse maps an action API reply to an outcome. A 2xx or 409

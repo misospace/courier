@@ -184,6 +184,58 @@ func TestSoftStopClearedAnnotationClearsRecord(t *testing.T) {
 	}
 }
 
+func TestSoftStopStampRetainsLastControlRequestID(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "req-123"}
+	pod := liveCoordinator(run, "11111111-2222-3333-4444-555555555555")
+	c := phaseClient(t, run, pod)
+	r := softStopReconciler(t, c, now)
+
+	if _, err := r.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	got := getRun(t, c, "run")
+	if got.Status.ControlRequest == nil || got.Status.ControlRequest.ID != "req-123" {
+		t.Fatalf("controlRequest = %+v, want the stamped req-123", got.Status.ControlRequest)
+	}
+	if got.Status.LastControlRequestID != "req-123" {
+		t.Fatalf("lastControlRequestId = %q, want req-123 retained by the stamp", got.Status.LastControlRequestID)
+	}
+}
+
+func TestSoftStopWithdrawalRetainsLastControlRequestID(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	// The annotation is absent (withdrawn) while the stamped pair and the
+	// retained last-stamped ID stand.
+	run.Status.ControlRequest = softStopRequest("req-123", "11111111-2222-3333-4444-555555555555", now.Add(-5*time.Minute))
+	run.Status.ControlRequestAck = &courierv1alpha1.ControlRequestAck{
+		ID: "req-123",
+		At: metav1.NewTime(now.Add(-4 * time.Minute)),
+	}
+	run.Status.LastControlRequestID = "req-123"
+	pod := liveCoordinator(run, "11111111-2222-3333-4444-555555555555")
+	c := phaseClient(t, run, pod)
+	r := softStopReconciler(t, c, now)
+
+	if _, err := r.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	got := getRun(t, c, "run")
+	if got.Status.ControlRequest != nil {
+		t.Fatalf("controlRequest = %+v, want nil after the withdrawal", got.Status.ControlRequest)
+	}
+	if got.Status.ControlRequestAck != nil {
+		t.Fatalf("controlRequestAck = %+v, want nil after the withdrawal", got.Status.ControlRequestAck)
+	}
+	// The retained ID is what keeps the action lineage from reverting to the
+	// no-request digest: it survives the withdrawal that clears the pair.
+	if got.Status.LastControlRequestID != "req-123" {
+		t.Fatalf("lastControlRequestId = %q, want req-123 retained across the withdrawal", got.Status.LastControlRequestID)
+	}
+}
+
 func TestSoftStopNoLivePodDoesNotStamp(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)

@@ -342,12 +342,12 @@ type RunDetail struct {
 	// incarnations; neither state attests a current coordinator pod.
 	Incarnation CoordinatorIncarnationHealth `json:"incarnation"`
 
-	Checkpoint        CheckpointHealth      `json:"checkpoint"`
-	CapacityPark      *CapacityParkHealth   `json:"capacityPark,omitempty"`
-	CIPark            *CIParkHealth         `json:"ciPark,omitempty"`
-	LifecycleReport   LifecycleReportHealth `json:"lifecycleReport"`
-	SourceAttempt     SourceAttemptHealth   `json:"sourceAttempt"`
-	Control           *ControlView          `json:"control,omitempty"`
+	Checkpoint      CheckpointHealth      `json:"checkpoint"`
+	CapacityPark    *CapacityParkHealth   `json:"capacityPark,omitempty"`
+	CIPark          *CIParkHealth         `json:"ciPark,omitempty"`
+	LifecycleReport LifecycleReportHealth `json:"lifecycleReport"`
+	SourceAttempt   SourceAttemptHealth   `json:"sourceAttempt"`
+	Control         *ControlView          `json:"control,omitempty"`
 	// ActionLineage binds a guarded confirmation to the request it confirmed.
 	// It is always present: a run with no request carries the lineage of "no
 	// request yet", never an absent block a caller has to interpret.

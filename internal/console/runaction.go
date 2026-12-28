@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -186,7 +187,7 @@ func (s *Server) renderActionConfirm(w http.ResponseWriter, r *http.Request, act
 		return
 	}
 	data.RequestID = requestID
-	data.Precondition = actionPreconditionToken(action, detail)
+	data.Precondition = s.actionPreconditionToken(r.Context(), action, detail)
 	data.State = "confirm"
 	s.render(w, http.StatusOK, "run-action", data)
 }
@@ -248,7 +249,7 @@ func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action st
 			return
 		}
 		data.RequestID = requestID
-		data.Precondition = actionPreconditionToken(action, detail)
+		data.Precondition = s.actionPreconditionToken(r.Context(), action, detail)
 		data.Eligible = actionEligible(action, detail.Phase)
 		data.State, data.StateClass, data.Message = "confirm", "state-warn", "The note is invalid or too long; keep it within 280 characters."
 		data.Note = note
@@ -265,11 +266,16 @@ func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action st
 		RequestID: requestID,
 		Reason:    note,
 		Actor:     "courier-console",
-		// Carry the precondition the console just verified — the attempt
-		// state, bound to the request lineage when the read model offers one
-		// — so the action API can refuse a target that moved on between this
-		// read and its own.
-		Precondition: actionPreconditionToken(action, detail),
+		// Carry the precondition the operator confirmed — the token the form
+		// submitted and this console just verified against a fresh read. It is
+		// sent verbatim, never recomputed: a replay whose request id matches the
+		// current lineage passes the local check with a stale token, and
+		// recomputing here would hand the action API a fresh token that matches
+		// its own read, turning the replay into a new write that undoes a
+		// withdrawal. The action API answers an idempotent replay from the
+		// annotation before it ever reads the precondition, so a matching
+		// annotation still converges; a withdrawn one refuses the stale token.
+		Precondition: r.PostFormValue("precondition"),
 	}
 	outcome := s.actions.post(r.Context(), actionSuffix(action), name, body)
 	data.State = "result"
@@ -296,30 +302,43 @@ func actionRequestIDOrMint(r *http.Request) string {
 // count, head, and phase-entry stamp — as the confirmation's read reported
 // them.
 //
-// The read model's lineage block is the capability answer: with it the token
-// is the versioned lineage token, which also names the request the
-// confirmation was prepared against, so a delayed duplicate of a superseded
-// request cannot satisfy a newer one; without it — an older read model that
-// sends no lineage — the token is the legacy attempt-state digest and the
-// behavior is exactly what it was.
+// The versioned lineage token needs two capability answers, and it is minted
+// only with both. The read model's lineage block names the request the
+// confirmation was prepared against. The actions API's capabilities report says
+// it understands the versioned token at all: the read API and the actions API
+// are separate services, so either can lag the other, and an actions API that
+// predates the versioned token refuses it as a precondition mismatch no reload
+// recovers. With both answers the token is the versioned lineage token, which
+// also names that request, so a delayed duplicate of a superseded request
+// cannot satisfy a newer one; without either — an older read model that sends
+// no lineage, or an actions API that does not report versioned support — the
+// token is the legacy attempt-state digest and the behavior is exactly what it
+// was.
 //
-// The submit recomputes it from its own fresh read, so a target that moved in
-// the interim — including a relaunch that keeps or restores the phase, which
-// the action API's phase gate alone cannot see — is refused before any call,
-// and the token rides to the action API, which recomputes the same digest over
-// the shared precondition package and refuses a target that moved on between
-// this read and its own. An action API that predates the versioned token
-// refuses it loudly as a precondition mismatch; it never reads it as the
-// legacy token.
+// The submit re-verifies the token against its own fresh read, so a target that
+// moved in the interim — including a relaunch that keeps or restores the phase,
+// which the action API's phase gate alone cannot see — is refused before any
+// call, and the verified token rides to the action API, which recomputes the
+// same digest over the shared precondition package and refuses a target that
+// moved on between this read and its own.
 //
 // The digest is a change detector, not a credential: those fields are visible
 // to the operator anyway, and the action API's own guards (phase, fencing,
 // idempotency) still apply to every submit.
-func actionPreconditionToken(action string, detail *RunDetailResult) string {
-	if lineage, ok := actionLineageFor(action, detail); ok {
+func (s *Server) actionPreconditionToken(ctx context.Context, action string, detail *RunDetailResult) string {
+	if lineage, ok := actionLineageFor(action, detail); ok && s.actionsLineageCapable(ctx) {
 		return precondition.LineageToken(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt, lineage)
 	}
 	return precondition.Token(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt)
+}
+
+// actionsLineageCapable reports whether the configured actions API answered its
+// capabilities probe as understanding lineage-bound v2: tokens. A nil client,
+// an unreachable or older API, or an absent reported version all answer no,
+// which keeps the confirmation on the legacy token — the same fail-safe an
+// absent read-model lineage block applies.
+func (s *Server) actionsLineageCapable(ctx context.Context) bool {
+	return s.actions != nil && s.actions.preconditionVersion(ctx) >= precondition.PreconditionVersion
 }
 
 // actionLineageFor returns the read model's lineage digest for one action and

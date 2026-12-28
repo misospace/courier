@@ -1834,7 +1834,11 @@ before the controller stamps the record, so an annotation left armed in that gap
 is remembered as disarmed too, and the replacement is never handed it. The
 condition clears on a fresh annotation or acknowledgement, and the operator drops
 `status.controlRequest` when the run reaches a terminal phase. Re-targeting
-requires a new annotation value.
+requires a new annotation value. Every stamp also records the request ID in
+`status.lastControlRequestId`, which withdrawal and terminal clearing never
+remove: with the record gone the action lineage's identity falls back to it, so
+the lineage never reverts to the no-request digest and a delayed duplicate of a
+withdrawn request cannot re-arm.
 
 **Acknowledgement and idempotency.** The annotation value is the opaque request
 ID. If `status.controlRequest.id` already equals the current annotation value,
@@ -4175,10 +4179,17 @@ never from the browser, so a crafted form cannot aim at another namespace. Each
 confirmation mints one opaque request id and embeds it in the form; a double
 submit replays it (an idempotent `already-requested`) and a fresh confirmation
 mints a new one, while the action API's own request-id keying is what keeps the
-durable intent. The form also carries an opaque precondition: when the read
-model sends `actionLineage`, the token is versioned (`v2:`) over the run's
-phase, restart count, head, phase-entry stamp, and the action's request lineage;
-when it does not, the legacy attempt-only token applies. The submit recomputes
+durable intent. The form also carries an opaque precondition whose generation is
+capability-negotiated against both services that can lag: the read model's
+`actionLineage` block names the request the confirmation binds, and the actions
+API's `GET /v1/capabilities` report says it understands the versioned token at
+all. The token is versioned (`v2:`) over the run's phase, restart count, head,
+phase-entry stamp, and the action's request lineage only when both answers are
+positive; when either is not — an older read model that sends no lineage, or an
+actions API that reports a lower precondition version or never answers the
+probe, which the console caches once and reads as no — the legacy attempt-only
+token applies, because a versioned token sent to an actions API that predates it
+is refused as a precondition mismatch no reload recovers. The submit recomputes
 it from its own fresh read and refuses a target that moved on in the interim —
 including a relaunch that keeps the phase — before any call reaches the action
 API, while a double submit of the current request still reaches the action API
@@ -5000,7 +5011,14 @@ delayed duplicate of a superseded request (`409`, `stale-target`), after
 idempotent replays of the current request answer first. A caller that sends the
 legacy attempt-only token, or no precondition, keeps the previous behavior, so
 the wire change is versioned and capability-negotiated rather than a silent
-semantic change. It reports the controller-owned record as observed,
+semantic change. The negotiation is explicit at the boundary too: the server
+serves `GET /v1/capabilities` behind the same bearer token — an authenticated,
+static report naming the precondition wire generation it understands
+(`preconditionVersion`, `2` for the lineage-bound token) — and a frontend
+probes it before it mints a versioned token, so a console paired with an older
+server that lacks the route or answers a lower version stays on the legacy wire
+instead of carrying a token that server refuses as a precondition mismatch. The
+report reads no run and touches no cluster. It reports the controller-owned record as observed,
 projected on an allowlist that omits the source attempt identity — the same
 redaction as the read model — and never claims the retry requeued or the stop
 completed. Bearer-header-only authentication means no ambient cookie credential,

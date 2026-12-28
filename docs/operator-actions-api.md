@@ -14,13 +14,29 @@ generic patch or delete endpoint for any Kubernetes resource.
 
 ## Endpoints
 
-Both routes act on one named run and are `POST` only:
+The two action routes act on one named run and are `POST` only. The API also
+serves an authenticated capability report and an unauthenticated liveness probe:
 
 ```text
 POST /v1/runs/{name}/retry        # ask to retry a terminal Failed or NeedsHuman run
 POST /v1/runs/{name}/soft-stop    # ask a Running run's coordinator to stop
+GET  /v1/capabilities             # authenticated capability report; names the precondition wire generation
 GET  /healthz                     # unauthenticated liveness; carries no data
 ```
+
+`GET /v1/capabilities` answers the same bearer token the action routes use:
+
+```json
+{ "preconditionVersion": 2 }
+```
+
+`preconditionVersion` names the precondition wire generation the server
+understands. `2` means the server accepts the lineage-bound `v2:` precondition
+token; a lower version — or a server that lacks this route entirely — means the
+legacy attempt-only token is the wire. A frontend probes it before it mints a
+versioned token, so a console paired with an older server stays on the legacy
+token instead of sending one the server refuses as a precondition mismatch. The
+report is static configuration data: it reads no run and touches no cluster.
 
 `{name}` must be a valid Kubernetes object name. A body looks like this:
 

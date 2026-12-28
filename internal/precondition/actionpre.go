@@ -47,6 +47,14 @@ const (
 // token and keeps the attempt-state-only check.
 const LineageTokenPrefix = "v2:"
 
+// PreconditionVersion is the wire generation the lineage-bound token belongs
+// to. The operator action API reports it from its capabilities endpoint: a
+// reported version at or above this number means the API understands the
+// versioned token, and a sender may mint one; a lower, absent, or failed report
+// keeps the sender on the legacy wire. The read API and the action API are
+// separate services, so each answers its own capability independently.
+const PreconditionVersion = 2
+
 // The digest domains. Each keeps its digest bytes disjoint from the others', so
 // no lineage can be mistaken for an attempt token and no lineage token for an
 // attempt token.
