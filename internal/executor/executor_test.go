@@ -1271,7 +1271,7 @@ func TestOpenCodeConfigScratchPermissionLeastPrivilege(t *testing.T) {
 		"coordinator": "litellm/qwen",
 		"coder":       "litellm/coder",
 	}
-	raw, err := marshalOpenCodeConfig(roles, "", "", "")
+	raw, err := marshalOpenCodeConfig(roles, nil, "", "", "")
 	if err != nil {
 		t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 	}
@@ -1350,7 +1350,7 @@ func TestOpenCodeConfigScratchPermissionLeastPrivilege(t *testing.T) {
 }
 
 func TestOpenCodeConfigContinuesLoopOnDeny(t *testing.T) {
-	raw, err := marshalOpenCodeConfig(map[string]string{"coordinator": "litellm/qwen"}, "", "", "")
+	raw, err := marshalOpenCodeConfig(map[string]string{"coordinator": "litellm/qwen"}, nil, "", "", "")
 	if err != nil {
 		t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 	}

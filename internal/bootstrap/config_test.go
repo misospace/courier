@@ -579,6 +579,86 @@ func TestParseContextDefaultsWhenOmitted(t *testing.T) {
 	}
 }
 
+func TestParseAcceptsReasoningPolicy(t *testing.T) {
+	profiles, err := Parse([]byte(`profiles:
+   - name: local
+     roles:
+       coordinator: gpt-5
+       coder: gpt-5
+     reasoning:
+       effort: medium
+       roles:
+         coordinator: high
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reasoning := profiles[0].Reasoning
+	if reasoning == nil {
+		t.Fatal("reasoning is nil, want the declared policy")
+	}
+	if reasoning.Effort != courierv1alpha1.ReasoningEffortMedium {
+		t.Fatalf("policy effort = %q, want the declared default", reasoning.Effort)
+	}
+	if reasoning.Roles["coordinator"] != courierv1alpha1.ReasoningEffortHigh {
+		t.Fatalf("coordinator override = %q, want the declared override", reasoning.Roles["coordinator"])
+	}
+	if len(reasoning.Roles) != 1 {
+		t.Fatalf("roles = %#v, want only the declared override", reasoning.Roles)
+	}
+}
+
+func TestParseReasoningAbsent(t *testing.T) {
+	profiles, err := Parse([]byte(`profiles:
+   - name: local
+     roles:
+       coder: gpt-5
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles[0].Reasoning != nil {
+		t.Fatalf("reasoning = %#v, want nil when the config declares none", profiles[0].Reasoning)
+	}
+}
+
+func TestParseRejectsUnknownReasoningEffort(t *testing.T) {
+	_, err := Parse([]byte(`profiles:
+   - name: local
+     roles:
+       coder: gpt-5
+     reasoning:
+       effort: ultra
+`))
+	if err == nil || !strings.Contains(err.Error(), "ultra") {
+		t.Fatalf("err = %v, want the unknown effort named", err)
+	}
+	_, err = Parse([]byte(`profiles:
+   - name: local
+     roles:
+       coder: gpt-5
+     reasoning:
+       roles:
+         coder: turbo
+`))
+	if err == nil || !strings.Contains(err.Error(), "turbo") {
+		t.Fatalf("err = %v, want the unknown role effort named", err)
+	}
+	// A present-but-empty role value is rejected here exactly as the CRD's
+	// enum rejects it at admission, not deferred to a late apply failure.
+	_, err = Parse([]byte(`profiles:
+   - name: local
+     roles:
+       coder: gpt-5
+     reasoning:
+       roles:
+         coder: ""
+`))
+	if err == nil {
+		t.Fatal("err = nil, want the empty role effort rejected")
+	}
+}
+
 func TestParseAcceptsBudgetPolicy(t *testing.T) {
 	profiles, err := Parse([]byte(`profiles:
   - name: local

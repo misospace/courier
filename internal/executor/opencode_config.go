@@ -1,6 +1,10 @@
 package executor
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+)
 
 const (
 	opencodeConfigAnnotation = "courier.misospace.dev/opencode-config"
@@ -26,6 +30,12 @@ type openCodeExperimental struct {
 type openCodeAgent struct {
 	Mode  string `json:"mode"`
 	Model string `json:"model"`
+	// ReasoningEffort is the lane's declared reasoning effort for this role
+	// (#1213), resolved from the role's override over the lane default.
+	// OpenCode passes it through to the provider as a model option, so the
+	// provider-specific translation stays below the executor; absent, the
+	// agent's requests are exactly as they are today.
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
 }
 
 type openCodeMCP struct {
@@ -36,7 +46,7 @@ type openCodeMCP struct {
 	Headers map[string]string `json:"headers,omitempty"`
 }
 
-func marshalOpenCodeConfig(roles map[string]string, githubURL, context7URL, metricsURL string) ([]byte, error) {
+func marshalOpenCodeConfig(roles map[string]string, reasoning *courierv1alpha1.ReasoningPolicy, githubURL, context7URL, metricsURL string) ([]byte, error) {
 	// permission keeps the merge denies; external reads are allowed only for
 	// the scratch directory and the read-only toolchain reference, and edits
 	// to the reference are denied on top of the read-only mount.
@@ -53,7 +63,11 @@ func marshalOpenCodeConfig(roles map[string]string, githubURL, context7URL, metr
 	}
 	agents := make(map[string]openCodeAgent, len(roles))
 	for role, model := range roles {
-		agents[role] = openCodeAgent{Mode: "all", Model: model}
+		agent := openCodeAgent{Mode: "all", Model: model}
+		if effort := declaredReasoningEffort(reasoning, role); effort != "" {
+			agent.ReasoningEffort = effort
+		}
+		agents[role] = agent
 	}
 	config := openCodeConfig{
 		Agents:       agents,
@@ -90,4 +104,20 @@ func marshalOpenCodeConfig(roles map[string]string, githubURL, context7URL, metr
 		config.MCP = nil
 	}
 	return json.Marshal(config)
+}
+
+// declaredReasoningEffort resolves one role's declared reasoning effort
+// (#1213): the role's override wins over the lane default, and an empty
+// result declares nothing for the role — the agent config carries no effort
+// and its requests are exactly as they are today. The value passes through
+// verbatim: OpenCode renders it on the provider's wire format, so no
+// translation happens here.
+func declaredReasoningEffort(reasoning *courierv1alpha1.ReasoningPolicy, role string) string {
+	if reasoning == nil {
+		return ""
+	}
+	if override, ok := reasoning.Roles[role]; ok && override != "" {
+		return string(override)
+	}
+	return string(reasoning.Effort)
 }

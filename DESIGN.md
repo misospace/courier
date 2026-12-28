@@ -3319,6 +3319,10 @@ spec:
   budget:                          # optional coordination budgets the harness enforces (#901)
     maxToolCalls: 200              # total tool calls across the coordinator and every delegate session
     wallClockSeconds: 3600         # coordinator-loop wall clock, checked at step boundaries
+  reasoning:                       # optional reasoning-effort declaration (#1213)
+    effort: medium                 # lane-wide default effort every role's requests carry
+    roles:
+      coordinator: high            # per-role override; roles may differ on one model and endpoint
   resources:                       # optional CPU/memory sizing for this lane's pods
     requests: {cpu: 500m, memory: 1Gi}
     limits: {cpu: "4", memory: 8Gi}
@@ -3343,6 +3347,17 @@ selected this way must carry `/usr/local/bin/courier-worker`; the published
 `courier-harness-go` image is the shipped contract that layers the harness
 binaries onto the Go toolchain base, so one lane image selection provisions
 both modes with the same pinned toolchain.
+
+`reasoning` is the lane's reasoning-effort declaration (#1213): a lane-wide
+default effort and optional per-role overrides, so two roles bound to the
+same model can run different effort levels against the same endpoint. The
+declared level is a request parameter, never a bound on model behavior: the
+harness resolves it per role — a role's override over the lane default — and
+each transport renders it in its own wire format, the OpenAI-compatible
+transport as `reasoning_effort` and the Messages transport as
+`output_config.effort`. A transport that cannot express a declared level
+reports it as unsupported rather than dropping or downgrading it, and a lane
+that declares no level leaves every request exactly as it is today.
 
 `resources` is the lane's pod sizing, and the only source of the lane-sized
 pods' sizing. The lane's vocabulary is a deliberate subset of

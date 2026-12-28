@@ -160,6 +160,13 @@ type ChatRequest struct {
 	// API — send it; formats that treat it as optional, like the OpenAI
 	// chat-completions request, ignore it exactly as today.
 	MaxTokens int
+	// ReasoningEffort is the reasoning-effort level the lane declared for
+	// this role (#1213), resolved per role before the session opens: the
+	// role's override over the lane default. Empty declares nothing and the
+	// request is exactly as it is today. Each transport renders the level in
+	// its own wire format; a transport that cannot express a declared level
+	// fails with an explicit error rather than dropping or downgrading it.
+	ReasoningEffort string
 }
 
 // gatewayModelID derives the gateway-visible model identifier from a bound
@@ -196,11 +203,12 @@ type wireStreamOptions struct {
 }
 
 type wireRequest struct {
-	Model         string             `json:"model"`
-	Messages      []wireMessage      `json:"messages"`
-	Tools         []wireTool         `json:"tools,omitempty"`
-	Stream        bool               `json:"stream"`
-	StreamOptions *wireStreamOptions `json:"stream_options,omitempty"`
+	Model           string             `json:"model"`
+	Messages        []wireMessage      `json:"messages"`
+	Tools           []wireTool         `json:"tools,omitempty"`
+	Stream          bool               `json:"stream"`
+	StreamOptions   *wireStreamOptions `json:"stream_options,omitempty"`
+	ReasoningEffort string             `json:"reasoning_effort,omitempty"`
 }
 
 type wireTool struct {
@@ -299,6 +307,9 @@ func (g *Gateway) post(ctx context.Context, req ChatRequest, includeUsage bool) 
 		// gateway sends one (#738); a gateway that sends none records an
 		// explicit absence.
 		StreamOptions: wireStreamOptionsFor(includeUsage),
+		// This transport's wire format names the declared effort level
+		// verbatim (#1213); no translation happens here.
+		ReasoningEffort: req.ReasoningEffort,
 	})
 	if err != nil {
 		return nil, false, fmt.Errorf("harness: encode chat request: %w", err)

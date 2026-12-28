@@ -93,6 +93,19 @@ type Invocation struct {
 	// incarnation and never mid-incarnation. A coordinator may read the
 	// policy but can never author it.
 	Context *courierv1alpha1.ContextPolicy
+	// Reasoning carries the lane's declared reasoning-effort policy
+	// (#1213): the lane-wide default effort and the per-role overrides the
+	// LaneProfile pinned at admission. It is declarations only —
+	// internal/harness resolves the per-role levels and each transport
+	// renders them on its wire format; nothing here is resolution or
+	// translation. Nil when the lane declares no policy, which leaves every
+	// request exactly as it is today. The value travels in the run-context
+	// environment (COURIER_REASONING_JSON): within one control incarnation
+	// the pod env is fixed, so a restarted pod reconstructs the identical
+	// declared policy rather than re-reading the live LaneProfile. The pin
+	// is per incarnation, not per run, exactly like the context policy
+	// above. A coordinator may read the policy but can never author it.
+	Reasoning *courierv1alpha1.ReasoningPolicy
 	// Budget carries the lane's declared coordination budget (#901): the
 	// total tool-call bound and wall-clock bound the harness enforces on
 	// the run. It is declarations only — internal/harness counts, checks,
@@ -348,6 +361,7 @@ var (
 	ErrMissingNamespace           = errors.New("executor: run namespace is required")
 	ErrMissingWorkspace           = errors.New("executor: workspace path is required")
 	ErrInvalidContextPolicy       = errors.New("executor: COURIER_CONTEXT_JSON is not a valid context policy")
+	ErrInvalidReasoningPolicy     = errors.New("executor: COURIER_REASONING_JSON is not a valid reasoning policy")
 	ErrInvalidBudgetPolicy        = errors.New("executor: COURIER_BUDGET_JSON is not a valid budget policy")
 	ErrInvalidEscalationPolicy    = errors.New("executor: COURIER_ESCALATION_JSON is not a valid escalation policy")
 	ErrInvalidSkills              = errors.New("executor: COURIER_SKILLS_JSON is not valid skill pins")
@@ -877,7 +891,11 @@ func newInvocation(run *courierv1alpha1.CoderRun, lane *courierv1alpha1.LaneProf
 		Workspace:        workspace,
 		Debug:            run.Spec.Debug,
 		Context:          lane.Spec.Context.DeepCopy(),
-		Budget:           lane.Spec.Budget.DeepCopy(),
+		// The lane's declared reasoning-effort policy (#1213): deep-copied
+		// so a later edit of the LaneProfile object cannot change what this
+		// run was admitted with.
+		Reasoning: lane.Spec.Reasoning.DeepCopy(),
+		Budget:    lane.Spec.Budget.DeepCopy(),
 		// The lane's declared escalation target (#930): operator
 		// configuration, deep-copied so a later edit of the LaneProfile
 		// object cannot change what this run was admitted with.
@@ -932,6 +950,17 @@ func RunContextEnvironment(inv Invocation) []EnvVar {
 			contextJSON = []byte("{}")
 		}
 		values = append(values, EnvVar{Name: EnvContextPolicy, Value: string(contextJSON)})
+	}
+	// The lane's declared reasoning-effort policy travels beside the context
+	// policy it rides with (#1213), and only when one is pinned: absence is
+	// meaningful to the reconstruction boundary — an old invocation or a lane
+	// with no declared effort keeps every request exactly as it is today.
+	if inv.Reasoning != nil {
+		reasoningJSON, err := json.Marshal(inv.Reasoning)
+		if err != nil {
+			reasoningJSON = []byte("{}")
+		}
+		values = append(values, EnvVar{Name: EnvReasoningPolicy, Value: string(reasoningJSON)})
 	}
 	// The lane's declared coordination budget travels beside the context it
 	// bounds (#901), and only when one is pinned: absence is meaningful to
@@ -1029,6 +1058,16 @@ const EnvLane = "COURIER_LANE"
 // them against gateway-verified limits, and a worker or model can never set
 // it.
 const EnvContextPolicy = "COURIER_CONTEXT_JSON"
+
+// EnvReasoningPolicy is the trusted environment key carrying the lane's
+// declared reasoning-effort policy to a coordinator (#1213): the
+// LaneProfile's spec.reasoning declarations as operator-authored pod-env
+// JSON. Exported so the operator's pod rendering (RunContextEnvironment)
+// and the native control's reconstruction (InvocationFromEnv) name the same
+// variable and cannot drift. The value is declarations only; internal/harness
+// resolves the per-role levels and each transport renders them, and a worker
+// or model can never set it.
+const EnvReasoningPolicy = "COURIER_REASONING_JSON"
 
 // EnvBudgetPolicy is the trusted environment key carrying the lane's
 // declared coordination budget to a coordinator (#901): the LaneProfile's
@@ -1323,6 +1362,19 @@ func InvocationFromEnv(get func(string) string) (Invocation, error) {
 			return Invocation{}, fmt.Errorf("%w: %v", ErrInvalidContextPolicy, err)
 		}
 		inv.Context = &policy
+	}
+	// The lane's declared reasoning-effort policy reconstructs like the
+	// context policy it rides beside (#1213): present means parse-or-fail —
+	// a malformed policy is a configuration failure the control pod must
+	// fail closed on, never a session that silently drops the lane's
+	// declared effort — and absent means the lane declares no effort.
+	reasoningJSON := get(EnvReasoningPolicy)
+	if strings.TrimSpace(reasoningJSON) != "" {
+		var policy courierv1alpha1.ReasoningPolicy
+		if err := json.Unmarshal([]byte(reasoningJSON), &policy); err != nil {
+			return Invocation{}, fmt.Errorf("%w: %v", ErrInvalidReasoningPolicy, err)
+		}
+		inv.Reasoning = &policy
 	}
 	// The lane's declared coordination budget reconstructs like the context
 	// policy it rides beside (#901): present means parse-or-fail — a

@@ -326,7 +326,7 @@ func TestCoordinatorImageScratchBoundary(t *testing.T) {
 
 	// The pinned opencode must accept the emitted config schema (the permission object).
 	roles := map[string]string{"coordinator": "litellm/qwen"}
-	configData, err := marshalOpenCodeConfig(roles, "", "", "")
+	configData, err := marshalOpenCodeConfig(roles, nil, "", "", "")
 	if err != nil {
 		t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 	}
