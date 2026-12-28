@@ -1053,6 +1053,91 @@ func TestBuildCoordinatorPodWiresRolesAndMCPConfig(t *testing.T) {
 	t.Fatal("opencode-config volume mount is missing")
 }
 
+// TestBuildCoordinatorPodRendersEffortForLaneTransport pins the pod-level
+// wiring of the #1213 review fix: the lane's declared transport selects the
+// effort option key in the emitted OpenCode config. An anthropic lane must
+// carry the Anthropic SDK's `effort` option (never the OpenAI-compatible
+// `reasoningEffort`, which that SDK drops), so a regression in the
+// transport→config passthrough fails here rather than silently dropping the
+// declaration on the wire.
+func TestBuildCoordinatorPodRendersEffortForLaneTransport(t *testing.T) {
+	newRun := func() *courierv1alpha1.CoderRun {
+		return &courierv1alpha1.CoderRun{
+			ObjectMeta: metav1.ObjectMeta{Name: "run-effort", Namespace: "courier-system"},
+			Spec: courierv1alpha1.CoderRunSpec{
+				Mode: courierv1alpha1.ModeResolveIssue,
+				Repo: "acme/widgets",
+				Ref:  7,
+				Lane: "local",
+			},
+			Status: courierv1alpha1.CoderRunStatus{Branch: "courier/acme/widgets/issue-7"},
+		}
+	}
+	reasoning := &courierv1alpha1.ReasoningPolicy{
+		Effort: courierv1alpha1.ReasoningEffortMedium,
+		Roles: map[string]courierv1alpha1.ReasoningEffort{
+			"coordinator": courierv1alpha1.ReasoningEffortHigh,
+		},
+	}
+	build := func(transport string) *corev1.Pod {
+		lane := &courierv1alpha1.LaneProfile{
+			ObjectMeta: metav1.ObjectMeta{Name: "local", Namespace: "courier-system"},
+			Spec: courierv1alpha1.LaneProfileSpec{
+				Roles:     map[string]string{"coordinator": "litellm/coordinator", "coder": "litellm/coder"},
+				Transport: transport,
+				Reasoning: reasoning,
+			},
+		}
+		pod, err := BuildCoordinatorPod(newRun(), lane, PodConfig{
+			Image:         "registry.example/courier-opencode:test",
+			WorkspacePath: "/workspace",
+			OpenCode:      OpenCode{Binary: "opencode", Format: "json"},
+		})
+		if err != nil {
+			t.Fatalf("BuildCoordinatorPod(transport=%q) error = %v", transport, err)
+		}
+		return pod
+	}
+
+	t.Run("anthropic lane carries the effort option", func(t *testing.T) {
+		pod := build("anthropic")
+		annotation, ok := pod.Annotations[opencodeConfigAnnotation]
+		if !ok {
+			t.Fatal("opencode config annotation is missing")
+		}
+		var cfg openCodeConfig
+		if err := json.Unmarshal([]byte(annotation), &cfg); err != nil {
+			t.Fatalf("opencode config annotation = %q, not valid JSON: %v", annotation, err)
+		}
+		want := map[string]openCodeAgent{
+			"coordinator": {Mode: "all", Model: "litellm/coordinator", Effort: "high"},
+			"coder":       {Mode: "all", Model: "litellm/coder", Effort: "medium"},
+		}
+		if !reflect.DeepEqual(cfg.Agents, want) {
+			t.Fatalf("opencode config agents = %#v, want the anthropic effort option on each role: %#v", cfg.Agents, want)
+		}
+	})
+
+	t.Run("openai lane carries the reasoningEffort option", func(t *testing.T) {
+		pod := build("openai")
+		annotation, ok := pod.Annotations[opencodeConfigAnnotation]
+		if !ok {
+			t.Fatal("opencode config annotation is missing")
+		}
+		var cfg openCodeConfig
+		if err := json.Unmarshal([]byte(annotation), &cfg); err != nil {
+			t.Fatalf("opencode config annotation = %q, not valid JSON: %v", annotation, err)
+		}
+		want := map[string]openCodeAgent{
+			"coordinator": {Mode: "all", Model: "litellm/coordinator", ReasoningEffort: "high"},
+			"coder":       {Mode: "all", Model: "litellm/coder", ReasoningEffort: "medium"},
+		}
+		if !reflect.DeepEqual(cfg.Agents, want) {
+			t.Fatalf("opencode config agents = %#v, want the openai reasoningEffort option on each role: %#v", cfg.Agents, want)
+		}
+	})
+}
+
 func TestBuildCoordinatorPodOmitsMetricsMCPWhenUnconfigured(t *testing.T) {
 	run := &courierv1alpha1.CoderRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-no-metrics", Namespace: "courier-system"},
@@ -1271,7 +1356,7 @@ func TestOpenCodeConfigScratchPermissionLeastPrivilege(t *testing.T) {
 		"coordinator": "litellm/qwen",
 		"coder":       "litellm/coder",
 	}
-	raw, err := marshalOpenCodeConfig(roles, nil, "", "", "")
+	raw, err := marshalOpenCodeConfig(roles, nil, "", "", "", "")
 	if err != nil {
 		t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 	}
@@ -1350,7 +1435,7 @@ func TestOpenCodeConfigScratchPermissionLeastPrivilege(t *testing.T) {
 }
 
 func TestOpenCodeConfigContinuesLoopOnDeny(t *testing.T) {
-	raw, err := marshalOpenCodeConfig(map[string]string{"coordinator": "litellm/qwen"}, nil, "", "", "")
+	raw, err := marshalOpenCodeConfig(map[string]string{"coordinator": "litellm/qwen"}, nil, "", "", "", "")
 	if err != nil {
 		t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 	}
