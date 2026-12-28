@@ -61,21 +61,15 @@ type fakePreflightBroker struct {
 	comments   []string
 	importErr  error
 	publishErr error
-	// lastProposedOID is the proposed OID from the last PublishLease call.
-	lastProposedOID string
-	// reobserveMatches, when true, makes Snapshot return lastProposedOID as
-	// the tip after the first call, simulating a push that landed but whose
-	// post-push observation was transiently unavailable.
-	reobserveMatches bool
+	// publishRetrySucceeds fails the first PublishLease call with publishErr
+	// and answers the retries successfully — the broker's confirmation settling
+	// a push that landed while its post-push observation was unavailable.
+	publishRetrySucceeds bool
+	publishCalls         int
 }
 
 func (b *fakePreflightBroker) Snapshot(ctx context.Context) (BrokerSnapshot, error) {
 	b.snapshots++
-	if b.reobserveMatches && b.snapshots > 1 && b.lastProposedOID != "" {
-		snap := b.snapshot
-		snap.Tip = b.lastProposedOID
-		return snap, nil
-	}
 	return b.snapshot, nil
 }
 
@@ -85,9 +79,9 @@ func (b *fakePreflightBroker) ImportLeaseBundle(ctx context.Context, bundle []by
 }
 
 func (b *fakePreflightBroker) PublishLease(ctx context.Context, expectedWorkOID, proposedOID string) (Publication, error) {
+	b.publishCalls++
 	b.publishes = append(b.publishes, expectedWorkOID+"|"+proposedOID)
-	b.lastProposedOID = proposedOID
-	if b.publishErr != nil {
+	if b.publishErr != nil && !(b.publishRetrySucceeds && b.publishCalls > 1) {
 		return Publication{}, b.publishErr
 	}
 	return Publication{OID: proposedOID}, nil
@@ -428,14 +422,17 @@ func TestRebasePreflightLeaseMovedAtPublication(t *testing.T) {
 	}
 }
 
-// A retryable refusal after the push may mean the post-push observation was
-// transiently unavailable while the push landed. The pre-flight re-observes
-// the durable remote tip and confirms the proposed OID before settling.
-func TestRebasePreflightRetryablePublishFailureReobservesAndConfirms(t *testing.T) {
+// A retryable refusal may mean the post-push observation was transiently
+// unavailable while the push landed. The pre-flight retries the broker's own
+// publication confirmation, which settles the retry by re-running its
+// mandatory postflight — the run never settles on a tip equality the broker
+// did not confirm.
+func TestRebasePreflightRetryablePublishFailureRetriesBrokerConfirmation(t *testing.T) {
+	shrinkRetryDelays(t)
 	world := newPreflightWorld(t, mechanicalMainEdits, mechanicalPREdits)
 	broker := &fakePreflightBroker{
-		publishErr:       &BrokerCallError{StatusCode: http.StatusServiceUnavailable, Category: "is temporarily unavailable", Retryable: true},
-		reobserveMatches: true,
+		publishErr:           &BrokerCallError{StatusCode: http.StatusServiceUnavailable, Category: "is temporarily unavailable", Retryable: true},
+		publishRetrySucceeds: true,
 	}
 	reader := &fakeForgeReader{records: []forge.PullRequest{preflightPullRequest(world, true)}}
 	cfg := preflightConfig(t, world, broker, reader)
@@ -446,14 +443,24 @@ func TestRebasePreflightRetryablePublishFailureReobservesAndConfirms(t *testing.
 	if result.Outcome != PreflightPublished {
 		t.Fatalf("outcome = %q (%s), want published", result.Outcome, result.Reason)
 	}
-	if broker.snapshots < 2 {
-		t.Fatalf("snapshots = %d, want at least 2 (initial + re-observation)", broker.snapshots)
+	if len(broker.publishes) < 2 {
+		t.Fatalf("publishes = %v, want the confirmation retried", broker.publishes)
+	}
+	for _, pub := range broker.publishes {
+		if pub != broker.publishes[0] {
+			t.Fatalf("publishes = %v, want every retry to re-cite the original lease", broker.publishes)
+		}
+	}
+	if broker.snapshots != 1 {
+		t.Fatalf("snapshots = %d, want 1 (settlement rides the broker's confirmation, not a re-observation)", broker.snapshots)
 	}
 }
 
-// A retryable refusal whose re-observation shows the old tip means the push
-// did not land: the pre-flight reports the publication failure.
-func TestRebasePreflightRetryablePublishFailureWithoutLandingFails(t *testing.T) {
+// A retryable refusal that never confirms means the broker never settled the
+// publication: the run reports the publication failure after the bounded
+// retries.
+func TestRebasePreflightRetryablePublishFailureWithoutConfirmationFails(t *testing.T) {
+	shrinkRetryDelays(t)
 	world := newPreflightWorld(t, mechanicalMainEdits, mechanicalPREdits)
 	broker := &fakePreflightBroker{
 		publishErr: &BrokerCallError{StatusCode: http.StatusServiceUnavailable, Category: "is temporarily unavailable", Retryable: true},
@@ -467,11 +474,14 @@ func TestRebasePreflightRetryablePublishFailureWithoutLandingFails(t *testing.T)
 	if result.Outcome != PreflightFailed {
 		t.Fatalf("outcome = %q (%s), want failed", result.Outcome, result.Reason)
 	}
+	if len(broker.publishes) < 2 {
+		t.Fatalf("publishes = %v, want the bounded retries to run", broker.publishes)
+	}
 }
 
-// A definite (non-retryable) refusal is not re-observed: the broker's denial
-// is authoritative and the run settles as a failure without another read.
-func TestRebasePreflightDefinitePublishRefusalIsNotReobserved(t *testing.T) {
+// A definite (non-retryable) refusal is not retried: the broker's denial is
+// authoritative and the run settles as a failure without another call.
+func TestRebasePreflightDefinitePublishRefusalIsNotRetried(t *testing.T) {
 	world := newPreflightWorld(t, mechanicalMainEdits, mechanicalPREdits)
 	broker := &fakePreflightBroker{
 		publishErr: &BrokerCallError{StatusCode: http.StatusUnprocessableEntity, Category: "denied the operation"},
@@ -484,6 +494,9 @@ func TestRebasePreflightDefinitePublishRefusalIsNotReobserved(t *testing.T) {
 	}
 	if result.Outcome != PreflightFailed {
 		t.Fatalf("outcome = %q (%s), want failed", result.Outcome, result.Reason)
+	}
+	if len(broker.publishes) != 1 {
+		t.Fatalf("publishes = %v, want one call (a definite refusal is not retried)", broker.publishes)
 	}
 	if broker.snapshots != 1 {
 		t.Fatalf("snapshots = %d, want 1 (no re-observation for a definite refusal)", broker.snapshots)

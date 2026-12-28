@@ -1154,9 +1154,17 @@ tip to equal the expected lease, requires the open pull request to name the
 pinned base and head, requires the proposed commit to include the live base
 tip, and then performs one force-with-lease push to the pinned work ref. The
 same mandatory post-push observation and policy checks as ordinary publication
-decide the result. A stale lease returns HTTP 409, and a pull request that no
-longer authorizes the rewrite returns HTTP 412. Trusted control maps those
-answers to the engine's remote-head-moved and not-authorized outcomes. The
+decide the result. When that observation fails transiently after the push, the
+broker records the attempted tip and answers retryably; a retry of the lease
+route settles the uncertain push only by re-running the full postflight — pull
+request identity, destination policy, and live-base containment — against that
+evidence, and only a completed postflight promotes the attempt to confirmed.
+Tip equality alone never confirms a publication, and a base that advanced while
+the observation was unavailable rejects the confirmation instead of blessing
+it. A stale lease returns HTTP 409, and a pull request that no longer
+authorizes the rewrite returns HTTP 412. Trusted control maps those
+answers to the engine's remote-head-moved and not-authorized outcomes, and
+retries only the retryable answers against the broker's own confirmation. The
 broker also serves `/v1/pull-requests/comment` for a bounded trusted comment on
 the pinned pull request of a `fix-pr` or `rebase` run; native control uses it
 to post the human-readable semantic-conflict refusal note.
