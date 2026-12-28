@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -33,7 +34,8 @@ const GatewayKeyName = "key"
 const CoordinatorUID int64 = 65532
 
 // CachePin is the operator-pinned dependency cache address (an IP literal and
-// port). Zero means no cache is configured and the worker has no egress.
+// port). Zero means no cache is configured, and neither the worker nor the
+// control pod has cache egress.
 type CachePin struct {
 	IP   string
 	Port int32
@@ -647,6 +649,38 @@ func skillVolumeName(skillName string) string {
 	return "skill-" + dnsSafeTag(skillName)
 }
 
+// toolchainCacheVolumeName is the per-pod scratch cache volume's name.
+const toolchainCacheVolumeName = "toolchain-cache"
+
+// toolchainCacheVolume renders the per-pod scratch caches (GOMODCACHE,
+// GOCACHE) writable at the cache path and read-only at the reference twin.
+func toolchainCacheVolume() (corev1.Volume, []corev1.VolumeMount) {
+	return corev1.Volume{
+		Name:         toolchainCacheVolumeName,
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+	}, []corev1.VolumeMount{{
+		Name:      toolchainCacheVolumeName,
+		MountPath: executor.ToolchainCachePath,
+	}, {
+		Name:      toolchainCacheVolumeName,
+		MountPath: executor.ToolchainReferencePath,
+		ReadOnly:  true,
+	}}
+}
+
+// cacheEnvironment renders the pinned cache proxy URL and disables the
+// checksum database, which the read-only pre-populated cache requires.
+func cacheEnvironment(cache *CachePin) []corev1.EnvVar {
+	if cache == nil || cache.IP == "" {
+		return nil
+	}
+	proxy := "http://" + net.JoinHostPort(cache.IP, strconv.FormatInt(int64(cache.Port), 10))
+	return []corev1.EnvVar{
+		{Name: EnvGoProxy, Value: proxy},
+		{Name: EnvGoSumDB, Value: "off"},
+	}
+}
+
 // WorkerPod renders the untrusted sandbox worker: no secret, certificate,
 // token, or signing key; a dedicated unbound service account with token
 // automount off; restartPolicy Never so replay state cannot silently reset.
@@ -715,34 +749,17 @@ func WorkerPod(run *courier.CoderRun, image string, controlIncarnationUID string
 		{Name: "GIT_CONFIG_KEY_0", Value: "safe.directory"},
 		{Name: "GIT_CONFIG_VALUE_0", Value: workerWorkspacePath},
 	}
-	if cache != nil && cache.IP != "" {
-		env = append(env,
-			corev1.EnvVar{Name: EnvGoProxy, Value: "http://" + cache.IP + ":" + strconv.FormatInt(int64(cache.Port), 10)},
-			corev1.EnvVar{Name: EnvGoSumDB, Value: "off"},
-		)
-	}
+	env = append(env, cacheEnvironment(cache)...)
+	cacheVolume, cacheMounts := toolchainCacheVolume()
 	volumes := []corev1.Volume{{
 		Name:         "workspace",
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-	}, {
-		// Per-pod scratch caches (GOMODCACHE, GOCACHE): recreated with
-		// the pod, writable through the pod's fsGroup identity, and
-		// read-only at the reference twin. Durable shared writable
-		// storage is deliberately out of scope (#415).
-		Name:         "toolchain-cache",
-		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-	}}
+	}, cacheVolume}
 	mounts := []corev1.VolumeMount{{
 		Name:      "workspace",
 		MountPath: workerWorkspacePath,
-	}, {
-		Name:      "toolchain-cache",
-		MountPath: executor.ToolchainCachePath,
-	}, {
-		Name:      "toolchain-cache",
-		MountPath: executor.ToolchainReferencePath,
-		ReadOnly:  true,
 	}}
+	mounts = append(mounts, cacheMounts...)
 	skillVolumes, skillMounts := renderSkillVolumes(skills)
 	volumes = append(volumes, skillVolumes...)
 	mounts = append(mounts, skillMounts...)
@@ -894,8 +911,9 @@ func brokerPod(run *courier.CoderRun, image string, projection forge.Projection,
 
 // ControlInputs carries everything the control pod needs: the run-context
 // invocation the operator assembled for the run, the resolved identity and
-// addresses of this incarnation round, and the optional model-gateway
-// configuration. The gateway key arrives through the per-run gateway Secret;
+// addresses of this incarnation round, the optional model-gateway
+// configuration, and the optional dependency cache pin. The gateway key
+// arrives through the per-run gateway Secret;
 // GatewayKeyMounted reports whether that Secret was provisioned. Resources is
 // the lane-configured sizing; the zero value renders the built-in default
 // rather than a BestEffort pod.
@@ -918,6 +936,8 @@ type ControlInputs struct {
 	Resources             corev1.ResourceRequirements
 	Skills                []SkillMount
 	SkillBundlesConfigMap string
+	// Cache is the operator-pinned dependency cache for the bounded build check.
+	Cache *CachePin
 	// CompletionAdvisoryMode and CompletionAdvisoryModel carry the
 	// deployment's advisory independent completion check (#935): the mode
 	// and the decision model the deployment's gateway serves the judge
@@ -935,6 +955,9 @@ type ControlInputs struct {
 // and its projected 600-second pod-bound broker-audience token — and no
 // forge or git credential of any kind. It is the only pod that holds the
 // model-provider key, and that key is mounted as a file, not an env value.
+//
+// It also mounts the per-pod toolchain cache and renders the pinned cache
+// proxy environment for the bounded Go build check when a cache is pinned.
 func ControlPod(run *courier.CoderRun, in ControlInputs) (*corev1.Pod, error) {
 	if in.ControlSAUID == "" || in.WorkerPodUID == "" || in.ControlIncarnationUID == "" || in.WorkerURL == "" || in.BrokerURL == "" {
 		return nil, errors.New("topology: control pod requires resolved identity and addresses")
@@ -1062,6 +1085,11 @@ func ControlPod(run *courier.CoderRun, in ControlInputs) (*corev1.Pod, error) {
 		volumes = append(volumes, configVolume)
 		mounts = append(mounts, configMount)
 	}
+	// The bounded Go build check writes its module cache here and uses the pinned proxy.
+	cacheVolume, cacheMounts := toolchainCacheVolume()
+	volumes = append(volumes, cacheVolume)
+	mounts = append(mounts, cacheMounts...)
+	env = append(env, cacheEnvironment(in.Cache)...)
 	return &corev1.Pod{
 		ObjectMeta: objectMeta(run, ControlPodName(run.Name), ComponentCoordinator),
 		Spec: corev1.PodSpec{

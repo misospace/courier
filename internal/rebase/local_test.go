@@ -1,10 +1,13 @@
 package rebase
 
 import (
+	"archive/zip"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -433,4 +436,233 @@ type localResolver struct {
 func (r *localResolver) Resolve(ctx context.Context, req AssistRequest) (*AssistResolution, error) {
 	r.calls++
 	return &AssistResolution{Files: r.files, Model: "test/model"}, nil
+}
+
+// goModuleProxy is a file-based GOPROXY holding one approved module
+// version. It is the local stand-in for the dependency cache the control pod
+// reaches in production: the version listing, the .info, .mod, and .zip
+// artifacts, and nothing else. The proxy never reaches the network.
+type goModuleProxy struct {
+	root    string
+	module  string
+	version string
+}
+
+// newGoModuleProxy writes the proxy's artifacts for one module version. The
+// module's own files are the ones the zip carries, and the .mod artifact is
+// the module's go.mod.
+func newGoModuleProxy(t *testing.T, module, version string, files map[string]string) goModuleProxy {
+	t.Helper()
+	root := t.TempDir()
+	dir := filepath.Join(root, filepath.FromSlash(module), "@v")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "list"), version+"\n")
+	writeFile(t, filepath.Join(dir, version+".info"),
+		fmt.Sprintf("{\"Version\":%q,\"Time\":\"2020-01-01T00:00:00Z\"}", version))
+	writeFile(t, filepath.Join(dir, version+".mod"), files["go.mod"])
+	writeModuleZip(t, filepath.Join(dir, version+".zip"), module, version, files)
+	return goModuleProxy{root: root, module: module, version: version}
+}
+
+// writeModuleZip writes a module zip: every file sits under the module's
+// version prefix, which is the layout the go command verifies.
+func writeModuleZip(t *testing.T, path, module, version string, files map[string]string) {
+	t.Helper()
+	out, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := zip.NewWriter(out)
+	prefix := module + "@" + version + "/"
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		entry, err := writer.Create(prefix + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write([]byte(files[name])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// goModuleSums returns the go.sum a workspace needs to build against the
+// proxy's module. The toolchain generates the sums from the same proxy the
+// build later reads, so the workspace resolves the dependency exactly as a
+// control pod resolves it through the pinned cache.
+func goModuleSums(t *testing.T, proxy goModuleProxy, workspaceModule string) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), fmt.Sprintf("module %s\n\ngo 1.21\n\nrequire %s %s\n",
+		workspaceModule, proxy.module, proxy.version))
+	writeFile(t, filepath.Join(dir, "main.go"), fmt.Sprintf("package main\n\nimport dep %q\n\nfunc main() {\n\t_ = dep.Value()\n}\n", proxy.module))
+	runGo(t, dir, proxy, tempDir(t), tempDir(t), "mod", "tidy")
+	data, err := os.ReadFile(filepath.Join(dir, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// tempDir returns a temporary directory whose cleanup tolerates the
+// read-only files the go command writes into a module cache.
+func tempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "courier-rebase-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
+			}
+			if info.IsDir() {
+				return os.Chmod(path, 0o755)
+			}
+			return os.Chmod(path, 0o600)
+		})
+		_ = os.RemoveAll(dir)
+	})
+	return dir
+}
+
+// runGo runs the go toolchain against the proxy alone. The module cache and
+// the build cache are the caller's, so the setup step never warms the cache
+// the build under test reads.
+func runGo(t *testing.T, dir string, proxy goModuleProxy, moduleCache, buildCache string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GOFLAGS=-mod=mod",
+		"GOWORK=off",
+		"GOPROXY=file://"+proxy.root,
+		"GOSUMDB=off",
+		"GOPRIVATE=",
+		"GONOPROXY=",
+		"GOTOOLCHAIN=local",
+		"GOMODCACHE="+moduleCache,
+		"GOCACHE="+buildCache,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go %s: %v: %s", strings.Join(args, " "), err, out)
+	}
+}
+
+// goModuleFixture is a local repository whose pull request touches a Go
+// module that depends on an external module, plus the file-based proxy that
+// serves it.
+type goModuleFixture struct {
+	localFixture
+	proxy goModuleProxy
+}
+
+// newGoModuleFixture builds the repository and the proxy. The pull request
+// adds the module and the dependency to the base commit's code, so the
+// bounded build check in the rebased tree needs the external module.
+func newGoModuleFixture(t *testing.T, prCode string) goModuleFixture {
+	t.Helper()
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("the go toolchain is not on PATH")
+	}
+	proxy := newGoModuleProxy(t, "example.com/dep", "v1.0.0", map[string]string{
+		"go.mod": "module example.com/dep\n\ngo 1.21\n",
+		"dep.go": "package dep\n\n// Value is the dependency's exported value.\nfunc Value() int { return 42 }\n",
+	})
+	sums := goModuleSums(t, proxy, "example.com/widgets")
+	fixture := newLocalFixture(t,
+		map[string]string{"shared.txt": "one\ntwo\nthree\nfour\n"},
+		map[string]string{
+			"go.mod":  "module example.com/widgets\n\ngo 1.21\n\nrequire example.com/dep v1.0.0\n",
+			"go.sum":  sums,
+			"code.go": prCode,
+		},
+	)
+	return goModuleFixture{localFixture: fixture, proxy: proxy}
+}
+
+// useProxy points the process at the proxy and at empty module and build
+// caches, so the bounded build check has to fetch the dependency from the
+// proxy to resolve it.
+func (f goModuleFixture) useProxy(t *testing.T) string {
+	t.Helper()
+	moduleCache := tempDir(t)
+	t.Setenv("GOPROXY", "file://"+f.proxy.root)
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOPRIVATE", "")
+	t.Setenv("GONOPROXY", "")
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("GOMODCACHE", moduleCache)
+	t.Setenv("GOCACHE", tempDir(t))
+	return moduleCache
+}
+
+// A mechanical replay of a Go module that depends on an external module
+// publishes once the bounded build check resolves the dependency through the
+// pinned dependency cache. The dependency is fetched from the proxy into an
+// empty module cache, so the check proves the resolution path rather than a
+// warm cache.
+func TestLocalRebasePublishesWhenBoundedBuildResolvesTheDependency(t *testing.T) {
+	fixture := newGoModuleFixture(t, "package main\n\nimport dep \"example.com/dep\"\n\nfunc main() {\n\tx := dep.Value()\n\t_ = x\n}\n")
+	moduleCache := fixture.useProxy(t)
+	publisher := &recordingPublish{}
+	opts := localOptions(fixture.localFixture)
+	opts.Publish = publisher.publish
+	opts.RequireCheckTool = true
+	result, err := ExecuteLocal(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if publisher.calls != 1 {
+		t.Fatalf("publish calls = %d, want exactly one", publisher.calls)
+	}
+	// The bounded build check fetched the dependency from the proxy, so the
+	// check resolved it rather than finding it in a warm cache.
+	if _, err := os.Stat(filepath.Join(moduleCache, "example.com", "dep@v1.0.0")); err != nil {
+		t.Fatalf("the dependency was not resolved through the proxy: %v", err)
+	}
+}
+
+// A build failure in a path the pull request touched stops the attempt: the
+// replay is a semantic verdict on the pull request, and nothing is
+// published.
+func TestLocalRebaseStopsOnABuildFailureInAPRTouchedPath(t *testing.T) {
+	fixture := newGoModuleFixture(t, "package main\n\nimport dep \"example.com/dep\"\n\nfunc main() {\n\tx := dep.Missing()\n\t_ = x\n}\n")
+	fixture.useProxy(t)
+	publisher := &recordingPublish{}
+	opts := localOptions(fixture.localFixture)
+	opts.Publish = publisher.publish
+	opts.RequireCheckTool = true
+	result, err := ExecuteLocal(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !strings.Contains(result.Reason, "bounded Go build") {
+		t.Fatalf("reason = %q, want the bounded build named", result.Reason)
+	}
+	if !strings.Contains(result.Reason, "code.go") {
+		t.Fatalf("reason = %q, want the PR-touched path named", result.Reason)
+	}
+	if publisher.calls != 0 {
+		t.Fatalf("publish calls = %d, want none", publisher.calls)
+	}
 }

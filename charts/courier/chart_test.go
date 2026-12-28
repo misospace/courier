@@ -4350,6 +4350,14 @@ func TestChartRendersDependencyCache(t *testing.T) {
 	if !strings.Contains(cachePolicy, "kubernetes.io/metadata.name: courier-runs") {
 		t.Fatalf("cache NetworkPolicy must admit only the run namespace:\n%s", cachePolicy)
 	}
+	// The cache admits the run's worker pods and its control pods: the
+	// worker resolves its modules there, and the control pod resolves them
+	// for its bounded Go build check.
+	for _, component := range []string{"worker", "coordinator"} {
+		if !strings.Contains(cachePolicy, "courier.misospace.dev/component: "+component) {
+			t.Fatalf("cache NetworkPolicy must admit %s pods:\n%s", component, cachePolicy)
+		}
+	}
 
 	// Release identity scopes every selector: two courier releases sharing a
 	// namespace must not route each other's workers to the wrong approved

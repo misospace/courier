@@ -16,7 +16,8 @@ import (
 //     egress is allowed only to that ClusterIP as an IP literal on the cache
 //     port. No DNS, no metadata, no API, no cross-run paths.
 //   - control: ingress from the run's own pods only; egress to its broker,
-//     its worker, cluster DNS, and the optional model-gateway slot.
+//     its worker, cluster DNS, the optional model-gateway slot, and the
+//     pinned dependency cache when the deployment pinned one.
 //   - broker: ingress only from the run's control pod on its two TLS ports;
 //     egress to cluster DNS and TCP 443 (the API server and the configured
 //     forge/git endpoints). The broker is trusted code that pins destinations
@@ -53,20 +54,8 @@ func NetworkPolicies(run *courier.CoderRun, cache *CachePin, gateway *GatewayPin
 			// reach nothing, which is the fail-closed default.
 		},
 	}
-	if cache != nil && cache.IP != "" {
-		cidr := cache.IP + "/32"
-		if isIPv6(cache.IP) {
-			cidr = cache.IP + "/128"
-		}
-		worker.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{{
-			To: []networkingv1.NetworkPolicyPeer{{
-				IPBlock: &networkingv1.IPBlock{CIDR: cidr},
-			}},
-			Ports: []networkingv1.NetworkPolicyPort{{
-				Protocol: &protocolTCP,
-				Port:     intOr(cache.Port),
-			}},
-		}}
+	if rule, ok := cacheEgressRule(cache, protocolTCP); ok {
+		worker.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{rule}
 	}
 
 	egress := []networkingv1.NetworkPolicyEgressRule{
@@ -100,6 +89,10 @@ func NetworkPolicies(run *courier.CoderRun, cache *CachePin, gateway *GatewayPin
 				Port:     intOr(gateway.Port),
 			}},
 		})
+	}
+	// The control pod's bounded build check uses the same pinned cache egress as the worker.
+	if rule, ok := cacheEgressRule(cache, protocolTCP); ok {
+		egress = append(egress, rule)
 	}
 	control := &networkingv1.NetworkPolicy{
 		ObjectMeta: objectMeta(run, ControlNetworkPolicyName(run.Name), ComponentCoordinator),
@@ -184,6 +177,30 @@ func NetworkPolicies(run *courier.CoderRun, cache *CachePin, gateway *GatewayPin
 		},
 	}
 	return []*networkingv1.NetworkPolicy{worker, control, broker}
+}
+
+// cacheEgressRule renders the one egress rule a pinned dependency cache
+// earns: the cache address as a host prefix and the cache port on TCP. The
+// address is an IP literal, so the rule names exactly the pinned cluster
+// address. An unpinned deployment gets no rule, which leaves the pod's
+// egress without any cache path.
+func cacheEgressRule(cache *CachePin, protocolTCP corev1.Protocol) (networkingv1.NetworkPolicyEgressRule, bool) {
+	if cache == nil || cache.IP == "" {
+		return networkingv1.NetworkPolicyEgressRule{}, false
+	}
+	cidr := cache.IP + "/32"
+	if isIPv6(cache.IP) {
+		cidr = cache.IP + "/128"
+	}
+	return networkingv1.NetworkPolicyEgressRule{
+		To: []networkingv1.NetworkPolicyPeer{{
+			IPBlock: &networkingv1.IPBlock{CIDR: cidr},
+		}},
+		Ports: []networkingv1.NetworkPolicyPort{{
+			Protocol: &protocolTCP,
+			Port:     intOr(cache.Port),
+		}},
+	}, true
 }
 
 func dnsEgressRule(protocolTCP, protocolUDP corev1.Protocol, dnsPort intstr.IntOrString) networkingv1.NetworkPolicyEgressRule {

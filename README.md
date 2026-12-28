@@ -192,8 +192,9 @@ each run's control, worker, and broker pods before it launches any run pod.
 The chart policies and the per-run policies do different jobs: the gateway
 policy only adds a path (control pods may reach the model gateway); the
 dependency-cache policy constrains the cache pod itself (no egress, ingress
-only from the run's workers on the cache port); the console policy guards the
-console's header identity; the per-run policies fence untrusted workers.
+only from the run's workers and control pods on the cache port); the console
+policy guards the console's header identity; the per-run policies fence
+untrusted workers.
 Secure-mode tests require the per-run policies to exist before any run pod
 is created.
 

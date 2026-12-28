@@ -7,7 +7,9 @@
 {{- end }}
 {{- if and .Values.secure.enabled $cache.enabled }}
 {{- /* The dedicated read-only dependency cache (#136): a pre-populated
-  module store served over the read-only GOPROXY subset to secure workers.
+  module store served over the read-only GOPROXY subset to secure workers
+  and to the control pod, which resolves the modules its bounded Go build
+  check needs.
   The store volume mounts read-only in the serving pod — a compromised cache
   process cannot rewrite approved artifacts — and the NetworkPolicy denies
   all cache egress: the server has no outbound client at all, and the policy
@@ -143,9 +145,11 @@ spec:
           persistentVolumeClaim:
             claimName: {{ .Release.Name }}-dependency-cache
 ---
-# Ingress admits only the secure runs' worker pods on the cache port; the
-# control and broker pods have no path here. Egress is fully denied: a cache
-# pod that starts dialing is a compromised pod, not a feature.
+# Ingress admits the secure runs' worker pods and their control pods on the
+# cache port: the worker resolves its modules there, and the control pod
+# resolves them for its bounded Go build check. The broker pods have no path
+# here. Egress is fully denied: a cache pod that starts dialing is a
+# compromised pod, not a feature.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -170,6 +174,12 @@ spec:
           podSelector:
             matchLabels:
               courier.misospace.dev/component: worker
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.secure.runNamespace }}
+          podSelector:
+            matchLabels:
+              courier.misospace.dev/component: coordinator
       ports:
         - protocol: TCP
           port: {{ $cache.port }}

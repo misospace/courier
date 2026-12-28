@@ -588,6 +588,13 @@ rest.
   carry the toolchain for the check to run: the chart renders the control pod
   from the Go-capable harness image, and a Go module in a control image without
   the toolchain fails the attempt closed rather than publishing unchecked.
+- The bounded Go build resolves external module dependencies through the
+  pinned read-only dependency cache. The native control pod mounts the per-pod
+  toolchain cache and carries the pinned `GOPROXY` and `GOSUMDB` when a cache
+  is configured. With no cache configured the control pod has no proxy address
+  or cache egress, so an external module cannot resolve through the approved
+  cache and a build failure in a PR-touched path still stops the attempt as a
+  semantic conflict.
 - Mechanical conflict resolution is deliberately narrower than #1327's full
   wish list (lockfiles and version strings need their tools and are classified
    semantic here, stopping for a human). The rules can widen only with new

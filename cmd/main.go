@@ -232,7 +232,7 @@ func main() {
 	flag.StringVar(&harnessImage, "harness-image", defaultsHarnessImage, "Secure mode: image carrying courier-control, courier-worker, and courier-broker.")
 	flag.StringVar(&controlImage, "control-image", "", "Secure mode: image for the control pod. The rebase preflight's bounded Go build check needs the toolchain in the control runtime, so the chart passes its shipped Go-capable harness image; empty falls back to the harness image.")
 	flag.StringVar(&laneRuntimeImage, "lane-runtime-image", "", "Secure mode: default worker image for lanes that declare no runtimeImage. The chart passes its shipped lane runtime (the harness-go toolchain base) tracked to the chart's version; empty preserves the legacy fallback to the harness image (#717).")
-	flag.StringVar(&dependencyCacheService, "dependency-cache-service", "", "Secure mode: namespace/name of the approved read-only dependency cache Service; empty means workers have no egress.")
+	flag.StringVar(&dependencyCacheService, "dependency-cache-service", "", "Secure mode: namespace/name of the approved read-only dependency cache Service; empty means no cache is pinned for the workers or for the control pod's bounded build check.")
 	flag.IntVar(&dependencyCachePort, "dependency-cache-port", 0, "Secure mode: cache port override; empty uses the Service's first port.")
 	flag.StringVar(&probeImage, "probe-image", defaultsProbeImage, "Secure mode: image for disposable network-probe pods.")
 	flag.StringVar(&bootstrapLaneProfilesFile, "bootstrap-lane-profiles-file", "", "Path to a YAML file of deployment-managed bootstrap LaneProfiles; empty disables bootstrap lane management.")

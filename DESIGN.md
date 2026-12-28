@@ -2517,7 +2517,9 @@ secure dependency cache.
 
 The secure topology's worker pod carries the identical contract: the same
 per-run `emptyDir` mounted read-write at the cache path and read-only at the
-reference twin, with `COURIER_TOOLCHAIN_DIR` in the worker environment. These
+reference twin, with `COURIER_TOOLCHAIN_DIR` in the worker environment. The
+secure topology's control pod carries it too, because the rebase pre-flight's
+bounded Go build check runs there and needs a writable module cache. These
 are **per-pod scratch caches**: the emptyDir is recreated with the pod, so a
 cache warms only within one run's lifetime, and durable shared writable
 storage remains deliberately out of scope (#415). The mounts cannot shadow
@@ -3617,11 +3619,12 @@ pod template, so a values change rolls the manager on a normal upgrade. The
 chart never renders LaneProfile objects, keeping the CRD-ordering hazard
 structurally closed. (#74)
 
-## Dependency cache for secure workers
+## Dependency cache for secure workers and control pods
 
-Secure workers resolve Go dependencies only through a dedicated, read-only
-module cache (`internal/dependencycache`, served by the
-`courier-dependency-cache` binary and rendered by `secure.dependencyCache` in
+Secure workers and the secure control pod resolve Go dependencies only
+through a dedicated, read-only module cache (`internal/dependencycache`,
+served by the `courier-dependency-cache` binary and rendered by
+`secure.dependencyCache` in
 the chart). The store is the Go module cache wire layout
 (`<root>/<escaped-module>/@v/<escaped-version>.{info,mod,zip}`), populated
 ahead of time with the ordinary toolchain from a trusted machine; approval is
@@ -3656,16 +3659,27 @@ The chart renders the cache Deployment (distroless manager image, read-only
 store mount, no service-account token, all capabilities dropped), its
 ClusterIP Service, the store PVC, a token-less ServiceAccount, and a
 NetworkPolicy admitting ingress only from `secure.runNamespace` worker pods
-while denying all cache egress. The operator's `--dependency-cache-service`
-pin is rendered automatically, is mutually exclusive with an external cache
-service, and must agree with the rendered Service port; release-identity
-labels scope every selector, so two courier releases sharing a namespace
-cannot route each other's workers to the wrong approved store. The store PVC
-is ReadWriteOnce, so the cache is single-replica by construction: the chart
-fails the render unless `secure.dependencyCache.replicas` is 1, because a
-second replica's pod could not attach the store volume on another node while
-the cache Service still resolved and the failure surfaced far from its
-cause.
+and control pods while denying all cache egress. The operator's
+`--dependency-cache-service` pin is rendered automatically, is mutually
+exclusive with an external cache service, and must agree with the rendered
+Service port; release-identity labels scope every selector, so two courier
+releases sharing a namespace cannot route each other's workers to the wrong
+approved store. The store PVC is ReadWriteOnce, so the cache is
+single-replica by construction: the chart fails the render unless
+`secure.dependencyCache.replicas` is 1, because a second replica's pod could
+not attach the store volume on another node while the cache Service still
+resolved and the failure surfaced far from its cause.
+
+The control pod is a second consumer of the same cache. The rebase
+pre-flight's bounded `go build ./...` check runs in the control pod, so a
+repository with external dependencies needs the cache to resolve them. The
+control pod therefore carries the same cache pins the worker carries
+(`GOPROXY=http://<ip>:<port>`, `GOSUMDB=off`), the same per-pod toolchain
+cache volume, and the same narrow egress rule to the pinned cache address.
+Without a pinned cache the control pod renders no proxy address or cache
+egress, so an external module cannot resolve through the approved cache and a
+build failure in a PR-touched path still stops the attempt instead of
+publishing.
 
 ## Deployment-provided skill bundles
 

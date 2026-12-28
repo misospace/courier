@@ -221,6 +221,8 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 	var (
 		skillMounts           []topology.SkillMount
 		skillBundlesConfigMap string
+		// cache is the operator-pinned dependency cache shared by worker and control.
+		cache *topology.CachePin
 	)
 	if workerPod == nil {
 		if controlPod != nil {
@@ -252,7 +254,7 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		cache, err := s.cachePin(ctx)
+		cache, err = s.cachePin(ctx)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -318,6 +320,8 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 			Resources:             spec.resources,
 			Skills:                skillMounts,
 			SkillBundlesConfigMap: skillBundlesConfigMap,
+			// The bounded Go build check resolves through the pinned cache.
+			Cache: cache,
 			// The deployment's advisory independent completion check
 			// (#935): rendered only when the deployment configured it;
 			// the zero pair is the disabled baseline.

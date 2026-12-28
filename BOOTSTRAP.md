@@ -555,11 +555,12 @@ default, a chart render contains zero NetworkPolicy objects, and a chart test
 guards that default. The two secure-mode chart policies also behave
 differently: the gateway policy only adds a path — control pods may reach the
 gateway — while the dependency-cache policy constrains the cache pod itself,
-denying it all egress and admitting ingress only from the run's workers on
-the cache port. Per-run policies are the other role: in secure mode the
-operator creates one NetworkPolicy for each run's control, worker, and broker
-pods at launch, before any run pod exists. That isolation is mandatory, not
-hardening you can decline, and no opt-in chart policy weakens it.
+denying it all egress and admitting ingress only from the run's workers and
+control pods on the cache port. Per-run policies are the other role: in
+secure mode the operator creates one NetworkPolicy for each run's control,
+worker, and broker pods at launch, before any run pod exists. That isolation
+is mandatory, not hardening you can decline, and no opt-in chart policy
+weakens it.
 
 A run namespace belongs to one release: two releases sharing one run
 namespace render two policies whose egress grants union. In a secure release

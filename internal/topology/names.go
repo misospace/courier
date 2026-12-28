@@ -338,8 +338,8 @@ const (
 	// credential helper cannot drift apart.
 	EnvAPITokenFile = executor.EnvAPITokenFile
 
-	// Dependency cache pins (worker only). The cache is reached as an IP
-	// literal; the worker has no DNS.
+	// Dependency cache pins (worker and control). The cache is reached as
+	// an IP literal, so no name is ever re-resolved.
 	EnvGoProxy = "GOPROXY"
 	EnvGoSumDB = "GOSUMDB"
 )

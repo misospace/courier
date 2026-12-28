@@ -1630,6 +1630,38 @@ func TestLaunchSecureWorkerImageFallsBackToHarness(t *testing.T) {
 	}
 }
 
+// The control pod's bounded Go build check resolves the module's
+// dependencies through the pinned dependency cache, so a pinned cache reaches
+// the control pod as well as the worker.
+func TestLaunchSecurePassesTheCachePinToTheControlPod(t *testing.T) {
+	control, c := secureControl(t, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "go-cache", Namespace: "cache-system"},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.96.0.7",
+			Ports:     []corev1.ServicePort{{Name: "http", Port: 8123, Protocol: corev1.ProtocolTCP}},
+		},
+	})
+	control.Config.CacheService = "cache-system/go-cache"
+	run := launchedSecureRun(t, c, "cache-control", "local")
+	if _, err := control.LaunchSecure(context.Background(), run); err != nil {
+		t.Fatalf("LaunchSecure: %v", err)
+	}
+	pod := &corev1.Pod{}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: secureTestNamespace, Name: topology.ControlPodName(run.Name)}, pod); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	for _, e := range pod.Spec.Containers[0].Env {
+		env[e.Name] = e.Value
+	}
+	if env[topology.EnvGoProxy] != "http://10.96.0.7:8123" {
+		t.Fatalf("control GOPROXY = %q", env[topology.EnvGoProxy])
+	}
+	if env[topology.EnvGoSumDB] != "off" {
+		t.Fatalf("control GOSUMDB = %q", env[topology.EnvGoSumDB])
+	}
+}
+
 // A lane whose CPU/memory sizing could never launch — a zero or negative
 // quantity — is a permanent lane misconfiguration the lane's author must fix.
 // It must terminalize as a LaneConfig needs-human rejection before any pod is
