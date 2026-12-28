@@ -908,6 +908,93 @@ func controlPolicy(t *testing.T, run *courier.CoderRun) *networkingv1.NetworkPol
 	return nil
 }
 
+// The control pod's bounded Go build check resolves modules through the same
+// operator-pinned dependency cache the worker uses: GOPROXY at the pinned IP
+// literal and GOSUMDB=off. Without a pin the control pod renders no module
+// proxy environment at all.
+func TestControlPodCachePinRendersModuleProxyEnvironment(t *testing.T) {
+	run := testRun("control-cache")
+	inputs := func(cache *CachePin) ControlInputs {
+		return ControlInputs{
+			Image:                 "harness:test",
+			ControlSAUID:          "sa-uid",
+			WorkerPodUID:          "worker-uid",
+			ControlIncarnationUID: "incarnation-1",
+			WorkerURL:             "http://r-worker.ns.svc.cluster.local:8080",
+			BrokerURL:             "https://r-broker.ns.svc.cluster.local:8443",
+			Resources:             courier.DefaultPodResources(),
+			Cache:                 cache,
+		}
+	}
+	pod, err := ControlPod(run, inputs(&CachePin{IP: "10.0.0.42", Port: 5120}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]string{}
+	for _, env := range pod.Spec.Containers[0].Env {
+		found[env.Name] = env.Value
+	}
+	if found[EnvGoProxy] != "http://10.0.0.42:5120" {
+		t.Fatalf("GOPROXY = %q", found[EnvGoProxy])
+	}
+	if found[EnvGoSumDB] != "off" {
+		t.Fatalf("GOSUMDB = %q", found[EnvGoSumDB])
+	}
+	unpinned, err := ControlPod(run, inputs(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range unpinned.Spec.Containers[0].Env {
+		if env.Name == EnvGoProxy || env.Name == EnvGoSumDB {
+			t.Fatalf("unpinned control pod carries module-proxy env %q = %q", env.Name, env.Value)
+		}
+	}
+}
+
+// The control policy's egress admits the pinned dependency cache as an IP
+// literal on the cache port — exactly the worker's rule — and nothing else
+// new: the broker, worker, and DNS rules are unchanged.
+func TestControlNetworkPolicyCacheEgress(t *testing.T) {
+	run := testRun("netpol-control-cache")
+	policies := NetworkPolicies(run, &CachePin{IP: "10.96.0.7", Port: 5120}, nil)
+	var control *networkingv1.NetworkPolicy
+	for _, p := range policies {
+		if p.Labels["courier.misospace.dev/component"] == ComponentCoordinator {
+			control = p
+		}
+	}
+	if control == nil {
+		t.Fatal("control policy missing")
+	}
+	var cacheRule *networkingv1.NetworkPolicyEgressRule
+	for i := range control.Spec.Egress {
+		if control.Spec.Egress[i].To[0].IPBlock != nil {
+			cacheRule = &control.Spec.Egress[i]
+		}
+	}
+	if cacheRule == nil {
+		t.Fatalf("control egress must admit the pinned dependency cache: %+v", control.Spec.Egress)
+	}
+	if got, want := cacheRule.To[0].IPBlock.CIDR, "10.96.0.7/32"; got != want {
+		t.Fatalf("cache egress CIDR = %q, want %q", got, want)
+	}
+	if len(cacheRule.Ports) != 1 || cacheRule.Ports[0].Port == nil || cacheRule.Ports[0].Port.IntValue() != 5120 {
+		t.Fatalf("cache egress ports = %+v", cacheRule.Ports)
+	}
+	// IPv6 cache pins use /128.
+	policies = NetworkPolicies(run, &CachePin{IP: "fd00::7", Port: 5120}, nil)
+	for _, p := range policies {
+		if p.Labels["courier.misospace.dev/component"] != ComponentCoordinator {
+			continue
+		}
+		for _, egress := range p.Spec.Egress {
+			if egress.To[0].IPBlock != nil && egress.To[0].IPBlock.CIDR != "fd00::7/128" {
+				t.Fatalf("IPv6 cache egress = %+v", egress.To)
+			}
+		}
+	}
+}
+
 func TestBrokerTLSIdentity(t *testing.T) {
 	tls, err := GenerateBrokerTLS([]string{"r-broker.ns.svc.cluster.local", "r-broker.ns.svc", "r-broker"})
 	if err != nil {

@@ -304,6 +304,14 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+		// The control pod's bounded Go build check resolves modules through
+		// the same pinned dependency cache the worker carries; an unmaterializable
+		// pin fails the launch rather than rendering a control pod whose check
+		// would fail closed on every Go module.
+		cache, err := s.cachePin(ctx)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 		pod, err := topology.ControlPod(run, topology.ControlInputs{
 			Image:                 s.controlImage(),
 			Run:                   invocation,
@@ -318,6 +326,7 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 			Resources:             spec.resources,
 			Skills:                skillMounts,
 			SkillBundlesConfigMap: skillBundlesConfigMap,
+			Cache:                 cache,
 			// The deployment's advisory independent completion check
 			// (#935): rendered only when the deployment configured it;
 			// the zero pair is the disabled baseline.

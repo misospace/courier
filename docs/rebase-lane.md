@@ -587,11 +587,22 @@ rest.
   published after the structural checks alone. The native control runtime must
   carry the toolchain for the check to run: the chart renders the control pod
   from the Go-capable harness image, and a Go module in a control image without
-  the toolchain fails the attempt closed rather than publishing unchecked. A
-  bounded build whose verdict cannot be trusted stops the attempt rather than
-  publish: one that fails before source attribution (a missing or older
-  toolchain, an unavailable dependency) names no attributable path, and one
-  cut short by its deadline or past its capture bound is incomplete. Only a
+  the toolchain fails the attempt closed rather than publishing unchecked. The
+  control pod resolves the repository's modules through the deployment's
+  dedicated read-only dependency cache — the same operator-pinned ClusterIP
+  address the worker uses, rendered as `GOPROXY` at the IP literal with
+  `GOSUMDB=off` — and the control egress policy and the cache's ingress policy
+  admit only that address, so the check runs inside the run's isolation
+  contract with no other module source reachable. A bounded build whose verdict
+  cannot be trusted stops the attempt rather than publish: one that fails
+  before source attribution (a missing or older toolchain, or another
+  environment refusal that names no source path) is incomplete, and one cut
+  short by its deadline or past its capture bound is incomplete. A dependency
+  that the check environment cannot resolve — an unapproved module, a
+  disabled or unreachable proxy, a missing `go.sum` entry — is also incomplete
+  evidence even though the go command reports it at the importing file: it
+  stops the attempt with the resolution diagnostic and is never attributed to
+  a PR-touched path, because the build never compiled the source. Only a
   completed build that fails on paths the PR never touched is treated as
   predating the rebase.
 - Mechanical conflict resolution is deliberately narrower than #1327's full

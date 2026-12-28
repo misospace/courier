@@ -1303,6 +1303,122 @@ func TestBoundedCheckTimeoutStopsPublication(t *testing.T) {
 	}
 }
 
+// A dependency-resolution failure is an environment verdict, not a semantic
+// one: the go command reports it at the import site, so the named path is the
+// importing file, never proof the replay broke the build. The attempt stops
+// on incomplete evidence with the resolution diagnostic, and the reason never
+// claims a PR-touched-path failure.
+func TestBoundedCheckDependencyResolutionStopsPublication(t *testing.T) {
+	tests := []struct {
+		name       string
+		script     string
+		diagnostic string
+	}{
+		{
+			name:       "proxy disabled",
+			script:     "#!/bin/sh\necho 'code.go:6:2: module lookup disabled by GOPROXY=off' >&2\nexit 1\n",
+			diagnostic: "module lookup disabled by GOPROXY=off",
+		},
+		{
+			name: "cache not approved",
+			script: "#!/bin/sh\n" +
+				"echo 'code.go:6:2: example.com/dep@v1.0.0: reading http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip: 404 Not Found' >&2\n" +
+				"echo '\tserver response:' >&2\n" +
+				"echo '\tdependency cache: \"example.com/dep@v1.0.0\" is not approved for this deployment (incomplete artifact set).' >&2\n" +
+				"exit 1\n",
+			diagnostic: "404 Not Found",
+		},
+		{
+			name: "missing go.sum entry",
+			script: "#!/bin/sh\n" +
+				"echo 'code.go:6:2: missing go.sum entry for module providing package example.com/dep (imported by example.com/depcheck); to add:' >&2\n" +
+				"echo '\tgo get example.com/depcheck' >&2\n" +
+				"exit 1\n",
+			diagnostic: "missing go.sum entry",
+		},
+		{
+			name: "proxy unreachable",
+			script: "#!/bin/sh\n" +
+				"echo 'code.go:6:2: example.com/dep@v1.0.0: Get \"http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip\": dial tcp 10.0.0.9:8123: connect: connection refused' >&2\n" +
+				"exit 1\n",
+			diagnostic: "connection refused",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t,
+				map[string]string{"other.txt": "main content\n"},
+				map[string]string{
+					"go.mod":  "module example.com/depcheck\n\ngo 1.21\n",
+					"code.go": "package main\n\nimport _ \"example.com/dep\"\n\nfunc main() {}\n",
+				},
+			)
+			t.Setenv("PATH", writeFakeGo(t, tt.script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			result := execute(t, f, f.head)
+			if result.Outcome != OutcomeSemanticConflict {
+				t.Fatalf("outcome = %q (%s), want the attempt stopped on incomplete evidence", result.Outcome, result.Reason)
+			}
+			if !strings.Contains(result.Reason, "could not resolve a module dependency") {
+				t.Fatalf("reason = %q, want the dependency-resolution diagnostic", result.Reason)
+			}
+			if !strings.Contains(result.Reason, tt.diagnostic) {
+				t.Fatalf("reason = %q, want it to carry the %q diagnostic", result.Reason, tt.diagnostic)
+			}
+			if strings.Contains(result.Reason, "PR-touched path") {
+				t.Fatalf("reason = %q, must not attribute a dependency failure to a PR-touched path", result.Reason)
+			}
+			if got := remoteHead(t, f); got != f.head {
+				t.Fatalf("remote head = %q, want the untouched admission head", got)
+			}
+		})
+	}
+}
+
+// A genuine compile failure in a PR-touched path is still a semantic verdict
+// on the replay: the dependency-resolution guard must not swallow it.
+func TestBoundedCheckCompileFailureOnTouchedPathStillStops(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":    "module example.com/compilebreak\n\ngo 1.21\n",
+			"broken.go": "package main\n\nfunc broken() {\n",
+		},
+	)
+	script := "#!/bin/sh\necho 'broken.go:3:1: syntax error: unexpected EOF' >&2\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !strings.Contains(result.Reason, "PR-touched path") {
+		t.Fatalf("reason = %q, want the PR-touched-path diagnostic", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+// dependencyResolutionDiagnostic recognizes the go command's
+// dependency-resolution diagnostics and nothing else: a compiler diagnostic
+// that happens to name a file is not a resolution failure.
+func TestDependencyResolutionDiagnostic(t *testing.T) {
+	for _, tt := range []struct {
+		output string
+		want   string
+	}{
+		{output: "code.go:6:2: module lookup disabled by GOPROXY=off\n", want: "code.go:6:2: module lookup disabled by GOPROXY=off"},
+		{output: "code.go:6:2: missing go.sum entry for module providing package example.com/dep\n", want: "code.go:6:2: missing go.sum entry for module providing package example.com/dep"},
+		{output: "code.go:6:2: example.com/dep@v1.0.0: reading http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip: 404 Not Found\n\tserver response:\n\tdependency cache: \"example.com/dep@v1.0.0\" is not approved for this deployment\n", want: "code.go:6:2: example.com/dep@v1.0.0: reading http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip: 404 Not Found"},
+		{output: "broken.go:3:1: syntax error: unexpected EOF\n", want: ""},
+		{output: "code.go:9:9: undefined: foo\n", want: ""},
+		{output: "", want: ""},
+	} {
+		if got := dependencyResolutionDiagnostic(tt.output); got != tt.want {
+			t.Fatalf("dependencyResolutionDiagnostic(%q) = %q, want %q", tt.output, got, tt.want)
+		}
+	}
+}
+
 // writeFakeGo installs an executable stand-in for the go binary and returns
 // the directory holding it, so a test can drive the bounded build check's
 // process-level outcomes without a real toolchain.

@@ -517,6 +517,7 @@ func (s *SecureControl) checkDryRuns(ctx context.Context, run *courier.CoderRun,
 		Resources:             resources,
 		Skills:                material.mounts,
 		SkillBundlesConfigMap: material.configMap,
+		Cache:                 cache,
 	})
 	if err != nil {
 		return fmt.Errorf("secure preflight: render control: %w", err)

@@ -143,9 +143,12 @@ spec:
           persistentVolumeClaim:
             claimName: {{ .Release.Name }}-dependency-cache
 ---
-# Ingress admits only the secure runs' worker pods on the cache port; the
-# control and broker pods have no path here. Egress is fully denied: a cache
-# pod that starts dialing is a compromised pod, not a feature.
+# Ingress admits only the secure runs' worker and control pods on the cache
+# port: the worker resolves its lane's modules through the cache, and the
+# control pod's rebase pre-flight bounded Go build check resolves the
+# repository's modules through the same cache. The broker pod has no path
+# here. Egress is fully denied: a cache pod that starts dialing is a
+# compromised pod, not a feature.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -170,6 +173,12 @@ spec:
           podSelector:
             matchLabels:
               courier.misospace.dev/component: worker
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.secure.runNamespace }}
+          podSelector:
+            matchLabels:
+              courier.misospace.dev/component: coordinator
       ports:
         - protocol: TCP
           port: {{ $cache.port }}

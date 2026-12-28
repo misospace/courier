@@ -16,7 +16,10 @@ import (
 //     egress is allowed only to that ClusterIP as an IP literal on the cache
 //     port. No DNS, no metadata, no API, no cross-run paths.
 //   - control: ingress from the run's own pods only; egress to its broker,
-//     its worker, cluster DNS, and the optional model-gateway slot.
+//     its worker, cluster DNS, the optional model-gateway slot, and — when
+//     the dependency cache is pinned — the cache's ClusterIP as an IP
+//     literal on the cache port, so the rebase pre-flight's bounded Go build
+//     check can resolve modules without any other egress.
 //   - broker: ingress only from the run's control pod on its two TLS ports;
 //     egress to cluster DNS and TCP 443 (the API server and the configured
 //     forge/git endpoints). The broker is trusted code that pins destinations
@@ -98,6 +101,25 @@ func NetworkPolicies(run *courier.CoderRun, cache *CachePin, gateway *GatewayPin
 			Ports: []networkingv1.NetworkPolicyPort{{
 				Protocol: &protocolTCP,
 				Port:     intOr(gateway.Port),
+			}},
+		})
+	}
+	// The control pod's bounded Go build check resolves modules through the
+	// same operator-pinned dependency cache the worker uses: egress is the
+	// cache's ClusterIP as an IP literal on the cache port, exactly the
+	// worker's rule, and nothing else new is reachable.
+	if cache != nil && cache.IP != "" {
+		cidr := cache.IP + "/32"
+		if isIPv6(cache.IP) {
+			cidr = cache.IP + "/128"
+		}
+		egress = append(egress, networkingv1.NetworkPolicyEgressRule{
+			To: []networkingv1.NetworkPolicyPeer{{
+				IPBlock: &networkingv1.IPBlock{CIDR: cidr},
+			}},
+			Ports: []networkingv1.NetworkPolicyPort{{
+				Protocol: &protocolTCP,
+				Port:     intOr(cache.Port),
 			}},
 		})
 	}

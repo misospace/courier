@@ -918,6 +918,12 @@ type ControlInputs struct {
 	Resources             corev1.ResourceRequirements
 	Skills                []SkillMount
 	SkillBundlesConfigMap string
+	// Cache is the operator-pinned dependency cache address. When set, the
+	// control pod resolves Go modules through it (GOPROXY at the pinned IP
+	// literal, GOSUMDB=off) exactly as the worker does, so the rebase
+	// pre-flight's bounded build check runs inside the isolation contract.
+	// Nil renders no module-proxy environment.
+	Cache *CachePin
 	// CompletionAdvisoryMode and CompletionAdvisoryModel carry the
 	// deployment's advisory independent completion check (#935): the mode
 	// and the decision model the deployment's gateway serves the judge
@@ -1019,6 +1025,16 @@ func ControlPod(run *courier.CoderRun, in ControlInputs) (*corev1.Pod, error) {
 		// An unauthenticated gateway is a deployment choice: the URL is
 		// still rendered, no key material exists.
 		env = append(env, corev1.EnvVar{Name: EnvGatewayURL, Value: in.GatewayURL})
+	}
+	// The control pod's bounded Go build check resolves modules through the
+	// same operator-pinned dependency cache the worker uses: GOPROXY at the
+	// pinned IP literal and GOSUMDB=off. The control egress policy admits
+	// only this address, so no other module source is reachable.
+	if in.Cache != nil && in.Cache.IP != "" {
+		env = append(env,
+			corev1.EnvVar{Name: EnvGoProxy, Value: "http://" + in.Cache.IP + ":" + strconv.FormatInt(int64(in.Cache.Port), 10)},
+			corev1.EnvVar{Name: EnvGoSumDB, Value: "off"},
+		)
 	}
 	// The advisory independent completion check (#935): the deployment's
 	// decision-model binding renders into the control pod only when the

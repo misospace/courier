@@ -610,7 +610,16 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 		return fmt.Sprintf("the bounded Go build check did not complete within its %s deadline; an incomplete verdict stops the attempt rather than publish",
 			timeout), true
 	}
-	failed := normalizePaths(buildFailurePaths(stdout.String()+stderr.String()), w.Directory)
+	output := stdout.String() + stderr.String()
+	// A dependency-resolution failure is an environment verdict, not a
+	// semantic one: the go command reports it at the importing file, so the
+	// named path proves nothing about the replay. Stop on incomplete evidence
+	// with the resolution diagnostic, never as a PR-touched-path failure.
+	if diagnostic := dependencyResolutionDiagnostic(output); diagnostic != "" {
+		return fmt.Sprintf("the bounded Go build could not complete: the check environment could not resolve a module dependency (%s), so no verdict on the replay exists; the attempt stops rather than publish on incomplete evidence",
+			boundText(diagnostic, 200)), true
+	}
+	failed := normalizePaths(buildFailurePaths(output), w.Directory)
 	// A build that failed before source attribution — a missing or older
 	// toolchain, an unavailable dependency, or another environment refusal
 	// that names no source path — is incomplete evidence, not a failure the
@@ -626,6 +635,44 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 	}
 	return fmt.Sprintf("the bounded Go build fails in PR-touched path(s) %s after the rebase; a mechanical replay must not publish a build it broke",
 		truncateJoin(prFailed, 5)), true
+}
+
+// dependencyResolutionMarkers are the go command's dependency-resolution
+// diagnostics: the build failed while fetching or verifying a module, before
+// any source compiled. A match means an environmental failure with no verdict
+// on the replay; a compiler diagnostic never contains these forms.
+var dependencyResolutionMarkers = []string{
+	"module lookup disabled by GOPROXY=",
+	"missing go.sum entry",
+	"no required module provides package",
+	"cannot find module providing package",
+	"unrecognized import path",
+	"is not approved for this deployment",
+	"dial tcp",
+	"connection refused",
+	"no such host",
+	"i/o timeout",
+	"TLS handshake",
+	"server response:",
+	"404 Not Found",
+	"410 Gone",
+}
+
+// dependencyResolutionDiagnostic returns the first line of the build output
+// that carries a dependency-resolution diagnostic, bounded for a reason, or
+// empty when the output names none.
+func dependencyResolutionDiagnostic(output string) string {
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		for _, marker := range dependencyResolutionMarkers {
+			if strings.Contains(line, marker) {
+				return line
+			}
+		}
+	}
+	return ""
 }
 
 // buildFailurePaths extracts the file paths a Go build named in its errors,

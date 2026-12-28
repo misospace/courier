@@ -3342,8 +3342,13 @@ renders the deployment `--harness-image` and the control pod renders
 carry Courier's trusted binaries and fixed trust contracts. The control
 runtime must carry the Go toolchain the rebase pre-flight's bounded build check
 requires; the chart ships the Go-capable `courier-harness-go` image for the
-control pod. A secure worker image selected this way must carry
-`/usr/local/bin/courier-worker`; the published
+control pod. The control pod resolves the checked repository's modules through
+the deployment's dedicated read-only dependency cache — the same
+operator-pinned ClusterIP address the worker uses, rendered as `GOPROXY` at
+the IP literal with `GOSUMDB=off` — and the control egress policy and the
+cache's ingress policy admit only that address, so the bounded check runs
+inside the run's isolation contract. A secure worker image selected this way
+must carry `/usr/local/bin/courier-worker`; the published
 `courier-harness-go` image is the shipped contract that layers the harness
 binaries onto the Go toolchain base, so one lane image selection provisions
 both modes with the same pinned toolchain.
@@ -3655,8 +3660,13 @@ logging to denials and misses.
 The chart renders the cache Deployment (distroless manager image, read-only
 store mount, no service-account token, all capabilities dropped), its
 ClusterIP Service, the store PVC, a token-less ServiceAccount, and a
-NetworkPolicy admitting ingress only from `secure.runNamespace` worker pods
-while denying all cache egress. The operator's `--dependency-cache-service`
+NetworkPolicy admitting ingress only from `secure.runNamespace` worker and
+control pods while denying all cache egress. The control pod's rebase
+pre-flight bounded Go build check resolves the repository's modules through
+this cache, exactly as the worker does: the operator pins the same
+ClusterIP address into the control pod's `GOPROXY` (an IP literal, no DNS)
+with `GOSUMDB=off`, and the control egress policy admits only that address on
+the cache port. The operator's `--dependency-cache-service`
 pin is rendered automatically, is mutually exclusive with an external cache
 service, and must agree with the rendered Service port; release-identity
 labels scope every selector, so two courier releases sharing a namespace

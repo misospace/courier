@@ -241,7 +241,10 @@ selected topology, not a configurable shared-broker fallback.
   validated against its semantic contract. Model input cannot write status or
   choose an arbitrary destination.
 - Network policy is run-scoped: control may reach its broker, model gateway,
-  and worker; broker may reach the API server and configured forge/git endpoints;
+  worker, and — when the dependency cache is pinned — the dedicated Go
+  dependency cache at an operator-pinned ClusterIP/port (the rebase
+  pre-flight's bounded Go build check resolves modules through it, exactly as
+  the worker does); broker may reach the API server and configured forge/git endpoints;
   worker may reach only the dedicated Go dependency cache at an
   operator-pinned ClusterIP/port; it has no DNS egress. The operator
   refreshes that address on cache Service replacement and reprobes before new
