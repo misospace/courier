@@ -375,6 +375,84 @@ func TestOpenCodeConfigLaunchAgentUndeclaredRoleEffortRejects(t *testing.T) {
 	}
 }
 
+// TestOpenCodeConfigLaunchAgentRoleEffortWithoutCoordinatorEffortRejects pins
+// the inverse fail-closed boundary: when --opencode-agent names a lane role
+// whose own resolution declares an effort while the coordinator role declares
+// none, the role's agent entry is shared with that role's other sessions, so
+// the primary coordinator session would carry an effort the lane never
+// declared for it. The config build fails closed instead of leaking the
+// role's declaration into the coordinator's requests.
+func TestOpenCodeConfigLaunchAgentRoleEffortWithoutCoordinatorEffortRejects(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reasoning *courierv1alpha1.ReasoningPolicy
+		agent     string
+		roles     map[string]string
+	}{
+		"role override only": {
+			reasoning: &courierv1alpha1.ReasoningPolicy{
+				Roles: map[string]courierv1alpha1.ReasoningEffort{"coder": courierv1alpha1.ReasoningEffortLow},
+			},
+			agent: "coder",
+			roles: map[string]string{
+				"coordinator": "litellm/coordinator-model",
+				"coder":       "litellm/coder-model",
+			},
+		},
+		"other role override only": {
+			reasoning: &courierv1alpha1.ReasoningPolicy{
+				Roles: map[string]courierv1alpha1.ReasoningEffort{"reviewer": courierv1alpha1.ReasoningEffortHigh},
+			},
+			agent: "reviewer",
+			roles: map[string]string{
+				"coordinator": "litellm/coordinator-model",
+				"reviewer":    "litellm/reviewer-model",
+			},
+		},
+	} {
+		for _, transport := range []string{"", "anthropic"} {
+			t.Run(name+"/transport="+transport, func(t *testing.T) {
+				_, err := marshalOpenCodeConfig(tc.roles, tc.reasoning, transport, tc.agent, "", "", "")
+				if err == nil {
+					t.Fatal("marshalOpenCodeConfig() error = nil, want an explicit conflicting-effort error")
+				}
+				if !strings.Contains(err.Error(), "conflicts") || !strings.Contains(err.Error(), "--opencode-agent") {
+					t.Fatalf("marshalOpenCodeConfig() error = %v, want it to name the conflict and --opencode-agent", err)
+				}
+			})
+		}
+	}
+}
+
+// TestOpenCodeConfigLaunchAgentRoleWithoutEffortNotRejected pins the other
+// side of the inverse boundary: when neither the coordinator nor the launched
+// role declares an effort, the named role's entry carries none and the config
+// build leaves the primary session's requests exactly as they are today.
+func TestOpenCodeConfigLaunchAgentRoleWithoutEffortNotRejected(t *testing.T) {
+	roles := map[string]string{
+		"coordinator": "litellm/coordinator-model",
+		"coder":       "litellm/coder-model",
+	}
+	for name, reasoning := range map[string]*courierv1alpha1.ReasoningPolicy{
+		"no policy": nil,
+		"other role only": {
+			Roles: map[string]courierv1alpha1.ReasoningEffort{"reviewer": courierv1alpha1.ReasoningEffortLow},
+		},
+	} {
+		for _, transport := range []string{"", "anthropic"} {
+			t.Run(name+"/transport="+transport, func(t *testing.T) {
+				raw, err := marshalOpenCodeConfig(roles, reasoning, transport, "coder", "", "", "")
+				if err != nil {
+					t.Fatalf("marshalOpenCodeConfig() error = %v", err)
+				}
+				reasoningEffort, effort := agentEffortOptions(t, raw, "coder")
+				if reasoningEffort != "" || effort != "" {
+					t.Fatalf("coder effort options = (%q, %q), want no declared effort", reasoningEffort, effort)
+				}
+			})
+		}
+	}
+}
+
 // TestOpenCodeConfigRejectsEffortWithoutLaunchAgent pins the fail-closed rule
 // for the unnamed launch agent: with no --opencode-agent the runtime launches
 // its built-in default agent, which no role entry reaches, so a declared

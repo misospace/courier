@@ -135,6 +135,21 @@ func marshalOpenCodeConfig(roles map[string]string, reasoning *courierv1alpha1.R
 			// instead of silently dropping either declaration.
 			return nil, fmt.Errorf("executor: the launched agent %q carries the declared effort %q, which conflicts with the coordinator role's declared effort %q; the primary session carries the coordinator's declaration, so resolve the conflict between the --opencode-agent choice and the lane's declaration", launchAgent, launchDeclared, coordinatorEffort)
 		}
+	default:
+		// The coordinator declares no effort, but the launched role's own
+		// entry may carry one declared for that role. The entry is shared
+		// with the role's other sessions, so the primary coordinator session
+		// would carry an effort the lane never declared for it; fail closed
+		// instead of leaking the role's declaration into its requests.
+		if entry, ok := agents[launchAgent]; ok {
+			declared := entry.Effort
+			if declared == "" {
+				declared = entry.ReasoningEffort
+			}
+			if declared != "" {
+				return nil, fmt.Errorf("executor: the launched agent %q carries the declared effort %q for its own role, which conflicts with the coordinator role declaring no reasoning effort; its agent entry is shared with that role's other sessions, so the primary coordinator session would carry an effort the lane did not declare for it; resolve the conflict between the --opencode-agent choice and the lane's declaration", launchAgent, declared)
+			}
+		}
 	}
 	config := openCodeConfig{
 		Agents:       agents,
