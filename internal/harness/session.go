@@ -233,6 +233,10 @@ type Session struct {
 
 	budget      ContextBudget
 	compactions CompactionSink
+	// reasoningEffort is the lane's declared effort level for this session's
+	// role (#1213), resolved before the session opens. Empty declares
+	// nothing: the session's requests are exactly as they are today.
+	reasoningEffort string
 	// requests receives one observation per model request the session's
 	// turns send (#738): every attempt, and the request its transport
 	// rejected and retried without the usage field, with the usage the
@@ -259,6 +263,14 @@ type SessionOption func(*Session)
 // caller resolves it once per role; the session never derives one.
 func WithContextBudget(budget ContextBudget) SessionOption {
 	return func(s *Session) { s.budget = budget }
+}
+
+// WithReasoningEffort installs the session's resolved reasoning-effort
+// level (#1213). The caller resolves it once per role; the session never
+// derives one. Empty declares nothing and the session's requests are exactly
+// as they are today.
+func WithReasoningEffort(effort string) SessionOption {
+	return func(s *Session) { s.reasoningEffort = effort }
 }
 
 // WithCompactionSink installs the applied-compaction telemetry sink.
@@ -333,10 +345,11 @@ func (s *Session) Turn(ctx context.Context, tools []ToolDef) []Event {
 	}
 	for attempt := 0; ; attempt++ {
 		events, err := s.gateway.StreamChat(ctx, ChatRequest{
-			Model:     s.binding,
-			Messages:  s.Messages,
-			Tools:     tools,
-			MaxTokens: s.budget.OutputReservation,
+			Model:           s.binding,
+			Messages:        s.Messages,
+			Tools:           tools,
+			MaxTokens:       s.budget.OutputReservation,
+			ReasoningEffort: s.reasoningEffort,
 		})
 		if err != nil {
 			// A request-build failure is the harness's own bug, not the

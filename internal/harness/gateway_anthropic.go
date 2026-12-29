@@ -147,6 +147,13 @@ func anthropicWireRequest(req ChatRequest) ([]byte, error) {
 	if wire.MaxTokens <= 0 {
 		wire.MaxTokens = anthropicMaxTokensFallback
 	}
+	if req.ReasoningEffort != "" {
+		effort, err := anthropicReasoningEffort(req.ReasoningEffort)
+		if err != nil {
+			return nil, err
+		}
+		wire.OutputConfig = &anthropicOutputConfig{Effort: effort}
+	}
 	var systemParts []string
 	leadingSystem := true
 	for _, message := range req.Messages {
@@ -282,12 +289,38 @@ func anthropicAssistantBlocks(message Message) ([]json.RawMessage, error) {
 }
 
 type anthropicWireRequestShape struct {
-	Model     string                 `json:"model"`
-	MaxTokens int                    `json:"max_tokens"`
-	Stream    bool                   `json:"stream"`
-	System    string                 `json:"system,omitempty"`
-	Messages  []anthropicWireMessage `json:"messages"`
-	Tools     []anthropicWireTool    `json:"tools,omitempty"`
+	Model     string `json:"model"`
+	MaxTokens int    `json:"max_tokens"`
+	Stream    bool   `json:"stream"`
+	System    string `json:"system,omitempty"`
+	// OutputConfig carries the lane's declared reasoning effort when one is
+	// declared (#1213): the Messages API's effort declaration, rendered from
+	// the role's resolved level in this transport's own vocabulary.
+	OutputConfig *anthropicOutputConfig `json:"output_config,omitempty"`
+	Messages     []anthropicWireMessage `json:"messages"`
+	Tools        []anthropicWireTool    `json:"tools,omitempty"`
+}
+
+// anthropicOutputConfig is the Messages API's effort declaration. The API
+// names low, medium, and high; a declared level outside that vocabulary is
+// an explicit error at request build, never a silent drop or downgrade.
+type anthropicOutputConfig struct {
+	Effort string `json:"effort"`
+}
+
+// anthropicReasoningEffort translates one resolved effort level (#1213)
+// into the Messages API's effort vocabulary. A level the API cannot express
+// — minimal among them — fails closed with an explicit error naming the
+// level: an unsupported declaration is reported, never dropped or downgraded
+// to the nearest level the API does name.
+func anthropicReasoningEffort(effort string) (string, error) {
+	switch effort {
+	case ReasoningEffortLow, ReasoningEffortMedium, ReasoningEffortHigh:
+		return effort, nil
+	default:
+		return "", fmt.Errorf("harness: the anthropic transport cannot express reasoning effort %q (supported: %s, %s, %s)",
+			effort, ReasoningEffortLow, ReasoningEffortMedium, ReasoningEffortHigh)
+	}
 }
 
 type anthropicWireMessage struct {

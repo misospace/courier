@@ -15,7 +15,10 @@ forge reports conflicting with its live base replays the branch before any
 workspace preparation, under the same lease and the same mechanical rules
 described below. This is why a conflicting pull request that carries review
 feedback is not handed to the rebase queue — the replay happens inside the fix
-run.
+run. A conflict the replay cannot resolve because a file is over the model
+prompt bound is not a decision at all (#1095). The file is never sent
+truncated. The pre-flight falls through to the ordinary path, and the merge
+preparation leaves the conflict for the full-context coordinator to resolve.
 
 ## What a rebase run is
 
@@ -88,9 +91,10 @@ binary takes an explicit branch before workspace preparation:
     A build failure in a PR-touched path is a semantic verdict; a failure only
     outside them predates the replay and does not block publication. A failed
     build whose output overflowed the capture bounds (4 MiB stdout / 1 MiB
-    stderr) stops publication instead: the discarded tail may carry the
-    PR-touched-path error, so incomplete evidence never yields an unrelated
-    verdict.
+    stderr), that did not complete within its check deadline, or that failed
+    without naming any attributable source path (an environmental refusal such
+    as a newer required toolchain) stops publication instead: incomplete
+    evidence never yields an unrelated verdict.
 5. **Publication** is `git push --force-with-lease=refs/heads/<branch>:<head>`
    to the existing PR branch and nothing else. The branch must still carry the
    leased head at push time; a concurrent writer's push is refused, never
@@ -477,15 +481,56 @@ refusal, and the attempt stops for a human with the
 attempted-and-did-not-resolve summary. When the conflict set includes
 `go.mod`/`go.sum` and the `go` tool exists, the allowlisted `go mod tidy`
 runs once inside the workspace after the resolution is written, and its
-outputs are staged again. A tidy failure leaves the conflict unresolved. A
-resolver transport failure is a `failed` attempt, never a semantic
-conflict, so the source's failure policy, not a human queue, governs it.
+outputs are staged again. A tidy failure leaves the conflict unresolved. An
+environmental failure — an expired deadline, or a module-resolution, proxy,
+or network refusal, including any failure that cannot be attributed to the
+content — ends the attempt as a `failed` outcome with no human-decision
+report. A failure that is a verdict on the resolved content — the resolved
+`go.mod` does not parse, carries no module declaration, or names a malformed
+module path — remains a semantic conflict that stops for a human. A resolver
+transport failure is a `failed` attempt, never a semantic conflict, so the
+source's failure policy, not a human queue, governs it.
 The episode's model-assisted attempt is reported on the
 `rebase.model.assist` run event (model, turns, files, token usage), for
 published and unresolved endings alike.
 
 Because these variables are rendered only on rebase-mode pods, a fix-pr run's
 pre-flight replay always runs the closed mechanical rules alone.
+
+### Prompt bounds (#1095)
+
+The prompt carries a bounded amount of repository content. It carries at most
+64 KiB of one conflicted file and at most 32 KiB of one side's diff. The
+operator configures both bounds with the manager flags
+`--rebase-model-assist-max-file-bytes` and
+`--rebase-model-assist-max-diff-bytes`. The pods that resolve conflicts
+(rebase and fix-pr) receive the values as
+`COURIER_REBASE_ASSIST_MAX_FILE_BYTES` and `COURIER_REBASE_ASSIST_MAX_DIFF_BYTES`.
+Zero is the default and keeps the built-in bound. The manager refuses a
+negative value at startup, and the executor fails the run closed when an
+environment value is malformed. A fix-pr pod carries the bounds whenever a
+bound is configured, because its pre-flight classifies oversized conflicts
+with no model resolver. A rebase pod carries them only when the capability
+is enabled.
+
+A bound is a prompt bound, never a resolution bound. The diff evidence is
+truncated at its bound and marked as truncated. The engine never sends a
+conflicted file over the file bound as a truncated prefix. A truncated file
+cannot be resolved whole, so the engine does not ask the model to resolve it.
+The engine stops the round and reports the conflict as an oversized input with
+the file, its size, and the bound.
+
+An input-size limitation is not a decision for a human. In the fix-pr
+pre-flight, an oversized conflict falls through to the ordinary path instead
+of ending the run for a human. The merge preparation leaves the conflict
+markers, and the full-context coordinator resolves the conflict with the whole
+file in its context. The pre-flight reports the routing on the
+`rebase.preflight` run event with detail status "full-context" and the reason.
+If a deployment wants the model to carry bigger files, it raises the bound.
+Raising the bound past the engine's fixed 4 MiB conflict-content bound cannot
+widen the assist path. A resolution over that bound is never written, and a
+conflicted file over it is never mechanically classified, so a file past it is
+oversized input at any prompt bound and routes to the full-context worker.
 
 The cross-repository capability negotiation that would let Dispatch route
 model-backed rebase work is not settled yet (misospace/dispatch#1540). The

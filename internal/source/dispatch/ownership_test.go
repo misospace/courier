@@ -651,6 +651,9 @@ func TestOwnershipGateRejectsForeignAttemptAtHandoutAcknowledgement(t *testing.T
 	if !strings.Contains(err.Error(), "receipt fix-9@4") {
 		t.Fatalf("AckHandout() error = %v, want the exact receipt evidence", err)
 	}
+	if strings.Contains(err.Error(), "hand-4") {
+		t.Fatalf("AckHandout() error = %v, want no handout token", err)
+	}
 	if len(paths) != 0 {
 		t.Fatalf("paths = %#v, want no acknowledgement and no release of a possibly live attempt", paths)
 	}

@@ -68,15 +68,15 @@ func TestCodexAppServerCompatibility(t *testing.T) {
 	// The end-to-end read: an app-server with no ChatGPT sign-in answers the
 	// handshake and then refuses the read, and the provider surfaces that
 	// refusal as its own error rather than an invalid observation.
-	_, err = p.Remaining(ctx)
+	_, err = p.Observe(ctx)
 	if err == nil {
-		t.Fatal("Remaining = nil error against an unauthenticated app-server, want a rate-limits refusal")
+		t.Fatal("Observe = nil error against an unauthenticated app-server, want a rate-limits refusal")
 	}
 	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("Remaining error = %v, want the app-server's rate-limits refusal\n%s", err, serverOut.String())
+		t.Fatalf("Observe error = %v, want the app-server's rate-limits refusal\n%s", err, serverOut.String())
 	}
 	if !strings.Contains(err.Error(), "refused the rate-limits read") {
-		t.Fatalf("Remaining error = %v, want a rate-limits refusal, not a transport failure\n%s", err, serverOut.String())
+		t.Fatalf("Observe error = %v, want a rate-limits refusal, not a transport failure\n%s", err, serverOut.String())
 	}
 
 	// The response shapes behind that read, through the same exchange the

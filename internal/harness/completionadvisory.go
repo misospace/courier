@@ -288,17 +288,22 @@ type completionAdvisory struct {
 	gateway   ModelTransport
 	telemetry *ModelTelemetry
 	sink      CompletionAdvisorySink
-	now       func() time.Time
-	timeout   time.Duration
+	// effort is the lane-wide default reasoning effort (#1213) the judge's
+	// request carries; empty declares nothing, and the advisory has no role override.
+	effort  string
+	now     func() time.Time
+	timeout time.Duration
 
 	used              int
 	lastStopSignature string
 }
 
-// newCompletionAdvisory builds the check from the deployment binding. A nil
-// config or mode off is the disabled baseline: no check, no requests, no
-// behavior change. An unknown mode fails construction closed.
-func newCompletionAdvisory(config *CompletionAdvisoryConfig, gateway ModelTransport, telemetry *ModelTelemetry, sink CompletionAdvisorySink) (*completionAdvisory, error) {
+// newCompletionAdvisory builds the check from the deployment binding and the
+// lane-wide default reasoning effort (#1213) the judge's request carries. A
+// nil config or mode off is the disabled baseline: no check, no requests, no
+// behavior change. An unknown mode, or an effort outside the vocabulary, fails
+// construction closed.
+func newCompletionAdvisory(config *CompletionAdvisoryConfig, gateway ModelTransport, telemetry *ModelTelemetry, sink CompletionAdvisorySink, effort string) (*completionAdvisory, error) {
 	if config == nil || config.Mode == CompletionAdvisoryOff {
 		return nil, nil
 	}
@@ -306,11 +311,18 @@ func newCompletionAdvisory(config *CompletionAdvisoryConfig, gateway ModelTransp
 	if err != nil {
 		return nil, err
 	}
+	// An empty effort declares nothing; an unknown level fails closed.
+	if effort != "" {
+		if _, err := ParseReasoningEffort(effort); err != nil {
+			return nil, fmt.Errorf("harness: completion advisory: %w", err)
+		}
+	}
 	return &completionAdvisory{
 		config:    *validated,
 		gateway:   gateway,
 		telemetry: telemetry,
 		sink:      sink,
+		effort:    effort,
 		now:       time.Now,
 		timeout:   completionAdvisoryTimeout,
 	}, nil
@@ -380,6 +392,8 @@ func (a *completionAdvisory) ask(ctx context.Context, in advisoryEvidenceInput) 
 	request := ChatRequest{
 		Model:     a.config.Model,
 		MaxTokens: advisoryMaxTokens,
+		// The lane-wide default effort (#1213) rides the judge request like every other request of the run.
+		ReasoningEffort: a.effort,
 		Messages: []Message{
 			{Role: "system", Content: advisorySystemPrompt},
 			{Role: "user", Content: advisoryEvidenceMessage(in)},

@@ -59,6 +59,12 @@ type Profile struct {
 	// #295); nil means no declared budget. Same bounds as the CRD field it
 	// mirrors; resolution stays in internal/harness.
 	Context *courierv1alpha1.ContextPolicy `json:"context,omitempty"`
+	// Reasoning declares the reasoning-effort policy for this lane (#1213):
+	// the lane-wide default effort and the per-role overrides. Nil means the
+	// lane declares no effort and every request is exactly as it is today.
+	// Same bounds as the CRD field it mirrors; resolution stays in
+	// internal/harness and translation stays in the transports.
+	Reasoning *courierv1alpha1.ReasoningPolicy `json:"reasoning,omitempty"`
 	// Budget declares the coordination budgets for this lane (#901): the
 	// total tool-call bound and wall-clock bound the harness enforces; nil
 	// means no declared budget. Same bounds as the CRD field it mirrors;
@@ -166,6 +172,11 @@ func Parse(data []byte) ([]Profile, error) {
 		}
 		if profile.Context != nil {
 			if err := normalizeContext(name, profile.Context); err != nil {
+				return nil, err
+			}
+		}
+		if profile.Reasoning != nil {
+			if err := normalizeReasoning(name, profile.Reasoning); err != nil {
 				return nil, err
 			}
 		}
@@ -303,6 +314,42 @@ func normalizeContext(name string, policy *courierv1alpha1.ContextPolicy) error 
 			return fmt.Errorf("bootstrap profile %q: context role %q outputReservation must not be negative, got %d", name, trimmedRole, budget.OutputReservation)
 		}
 		roles[trimmedRole] = budget
+	}
+	policy.Roles = roles
+	return nil
+}
+
+// normalizeReasoning validates a declared reasoning-effort policy against
+// the same bounds the CRD enforces (#1213): the effort vocabulary is the
+// CRD's own enum, and role names are trimmed and must be non-empty and
+// unique after trimming, exactly like the context policy's roles. A present
+// role value must name a vocabulary level — the CRD's enum rejects an empty
+// or padded value at admission, so bootstrap rejects it here rather than
+// letting the managed lane fail late at apply time. The lane default may be
+// absent: it is indistinguishable from an omitted field, and omission is a
+// declaration of no default.
+func normalizeReasoning(name string, policy *courierv1alpha1.ReasoningPolicy) error {
+	if policy.Effort != "" {
+		if _, err := harness.ParseReasoningEffort(string(policy.Effort)); err != nil {
+			return fmt.Errorf("bootstrap profile %q: reasoning.effort: %w", name, err)
+		}
+	}
+	if len(policy.Roles) == 0 {
+		return nil
+	}
+	roles := make(map[string]courierv1alpha1.ReasoningEffort, len(policy.Roles))
+	for role, effort := range policy.Roles {
+		trimmedRole := strings.TrimSpace(role)
+		if trimmedRole == "" {
+			return fmt.Errorf("bootstrap profile %q: reasoning role name must not be empty", name)
+		}
+		if _, ok := roles[trimmedRole]; ok {
+			return fmt.Errorf("bootstrap profile %q: duplicate reasoning role %q after trimming whitespace", name, trimmedRole)
+		}
+		if _, err := harness.ParseReasoningEffort(string(effort)); err != nil {
+			return fmt.Errorf("bootstrap profile %q: reasoning role %q: %w", name, trimmedRole, err)
+		}
+		roles[trimmedRole] = effort
 	}
 	policy.Roles = roles
 	return nil
