@@ -509,7 +509,7 @@ func TestCoordinatorImageOpenCodeEffortWire(t *testing.T) {
 			output, runErr := capture.runOpenCode(t, dockerPath, image, configDir, homeDir, tc.model, canary)
 			request := capture.requestContaining(t, canary, output, runErr)
 			if runErr != nil {
-				t.Fatalf("opencode run failed after the provider request was captured: %v; output: %s", runErr, snippet(output))
+				t.Fatalf("opencode run failed after the provider request was captured: %v; output:\n%s", runErr, output)
 			}
 			if !strings.HasSuffix(request.path, tc.pathSuffix) {
 				t.Fatalf("captured request path = %q, want it to end with %q; body: %s", request.path, tc.pathSuffix, snippet(string(request.body)))
@@ -638,10 +638,13 @@ const chatWireJSONResponse = `{"id":"chatcmpl-wireprobe","object":"chat.completi
 // title-generation request, so the agent-loop request is the one that carries
 // the probe prompt. External HTTP is pointed at a dead proxy (localhost bypasses
 // it), so the run needs no external network. The config and home dirs are fresh
-// host dirs so the run does not depend on the image's home contents.
+// host dirs so the run does not depend on the image's home contents. The
+// timeout is generous: a fresh container cold-starts a 185MB runtime binary and
+// bootstraps an instance, which a loaded CI runner can take minutes to do; a
+// timeout is an infrastructure failure, not a contract failure.
 func (c *wireCaptureServer) runOpenCode(t *testing.T, dockerPath, image, configDir, homeDir, model, prompt string) (string, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, dockerPath,
 		"run", "--rm",
@@ -664,7 +667,7 @@ func (c *wireCaptureServer) runOpenCode(t *testing.T, dockerPath, image, configD
 	)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
-		return string(out), fmt.Errorf("opencode run timed out: %w", ctx.Err())
+		return string(out), fmt.Errorf("opencode run timed out after 5 minutes: %w", ctx.Err())
 	}
 	return string(out), err
 }
@@ -696,7 +699,11 @@ func (c *wireCaptureServer) requestContaining(t *testing.T, canary, output strin
 	if first != nil {
 		return *first
 	}
-	t.Fatalf("no captured provider request contains the canary %q (run error: %v; opencode output: %s); captured %d request(s)", canary, runErr, snippet(output), len(c.requests))
+	var paths []string
+	for i := range c.requests {
+		paths = append(paths, c.requests[i].path)
+	}
+	t.Fatalf("no captured provider request contains the canary %q (run error: %v; opencode output:\n%s); captured %d request(s): %s", canary, runErr, output, len(c.requests), strings.Join(paths, ", "))
 	return wireCapturedRequest{}
 }
 
