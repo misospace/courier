@@ -268,8 +268,10 @@ The push publishes exactly the tree the gate validated and the summary binds.
 A base that advances while a fix-pr round publishes is not re-synced into the
 tree: the re-sync would merge it and push the resulting head, a tree the round
 never validated or summarized. The round ends blocked instead, and a new finish
-attempt re-validates and re-summarizes the tree it publishes. Other modes keep
-the base re-sync recovery.
+attempt re-validates and re-summarizes the tree it publishes. A fix-pr round
+with an observed tip whose publisher cannot pin the publication to it ends as
+an infrastructure failure before the summary posts, rather than falling back
+to a plain publish. Other modes keep the base re-sync recovery.
 
 One summary describes the whole round. A publication that carries several
 commits therefore carries one summary. A round that prepares no change posts

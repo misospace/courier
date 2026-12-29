@@ -1986,6 +1986,7 @@ type summaryGatePublisher struct {
 	commentErr    error
 	publishes     int
 	publishErr    error
+	pinned        []string
 	order         []string
 	integrations  int
 	landed        []string
@@ -2008,6 +2009,20 @@ func (p *summaryGatePublisher) Integrate(_ context.Context, _ IntegrationRequest
 func (p *summaryGatePublisher) Publish(context.Context) (Publication, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.publishLocked()
+}
+
+// PublishPinned implements the PublicationHeadPinner seam the way the real
+// engine does: the round publishes the exact tip it validated, recorded in
+// pinned, and the publish itself is indistinguishable from a plain one.
+func (p *summaryGatePublisher) PublishPinned(_ context.Context, head string) (Publication, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pinned = append(p.pinned, head)
+	return p.publishLocked()
+}
+
+func (p *summaryGatePublisher) publishLocked() (Publication, error) {
 	p.publishes++
 	p.order = append(p.order, "publish")
 	if p.onPublish != nil {
@@ -2043,6 +2058,61 @@ func (p *summaryGatePublisher) CommentPullRequest(_ context.Context, body string
 	p.comments++
 	p.commentedBody = body
 	return nil
+}
+
+// unpinnablePublisher is a coordinator finish-flow double with the summary
+// seams but no pinned-publication seam, the shape that must fail closed
+// once a fix-pr round has an observed integration tip to publish. It is a
+// standalone double rather than an embedding of summaryGatePublisher,
+// whose PublishPinned would satisfy the seam it must lack.
+type unpinnablePublisher struct {
+	mu           sync.Mutex
+	commentPosts int
+	publishes    int
+}
+
+func (p *unpinnablePublisher) Integrate(_ context.Context, _ IntegrationRequest) (Integration, error) {
+	return Integration{}, errors.New("not used in this test")
+}
+
+func (p *unpinnablePublisher) Publish(context.Context) (Publication, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.publishes++
+	return Publication{OID: "remote-1"}, nil
+}
+
+func (p *unpinnablePublisher) HasPublishableWork(context.Context) (bool, error) { return true, nil }
+
+func (p *unpinnablePublisher) CommentPullRequest(context.Context, string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.commentPosts++
+	return nil
+}
+
+// TestFixPRFinishRefusesAnUnpinnablePublication pins the fail-closed
+// boundary: a fix-pr round with a validated integration tip whose publisher
+// cannot pin the publication ends as an infrastructure failure before any
+// summary posts, rather than falling back to a plain publish that could
+// re-sync an advanced base and push an unvalidated head.
+func TestFixPRFinishRefusesAnUnpinnablePublication(t *testing.T) {
+	publisher := &unpinnablePublisher{}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := fixPRInvocation()
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+	recordCheck(coordinator, "round-check", "commit-1", protocol.ResultCompleted, 0)
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+		t.Fatalf("result = %+v, want an infrastructure failure for an unpinnable publication", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither: an unpinnable round posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
 }
 
 // TestFinishSuppressesFixPRSummaryWithoutPublishableWork pins the review

@@ -618,6 +618,29 @@ func TestSoftStopFixPRSummaryPrecedesNewPublication(t *testing.T) {
 // round whose tree carries no completed local check posts no summary and
 // publishes nothing — the run ends classified rather than pushing an
 // unvalidated tree.
+func TestSoftStopFixPRRefusesAnUnpinnablePublication(t *testing.T) {
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	inv.HeadSHA = "abc123def456"
+	publisher := &unpinnablePublisher{}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	coordinator.workRefBeyondAnchor = func(context.Context) (bool, error) { return true, nil }
+	coordinator.setFixPRRound(inv)
+	if _, err := coordinator.Briefs().Register(Brief{ID: "b1", Role: "coder", Objective: "Repair the parser", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.Briefs().RecordResult("b1", BriefResult{BriefID: "b1", Summary: "Repaired the parser", Commit: "commit-1"})
+	recordCheck(coordinator, "round-check", "commit-1", protocol.ResultCompleted, 0)
+
+	result := coordinator.finishSoftStop(context.Background(), inv)
+	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
+		t.Fatalf("result = %+v, want an infrastructure failure for an unpinnable publication", result)
+	}
+	if publisher.commentPosts != 0 || publisher.publishes != 0 {
+		t.Fatalf("comment posts = %d publishes = %d, want neither: an unpinnable round posts no summary and publishes nothing", publisher.commentPosts, publisher.publishes)
+	}
+}
+
 func TestSoftStopFixPRRefusesAnUnvalidatedFinalTree(t *testing.T) {
 	inv := testInvocation()
 	inv.Mode = courierv1alpha1.ModeFixPR

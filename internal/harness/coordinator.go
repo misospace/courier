@@ -1520,22 +1520,47 @@ func (c *Coordinator) postFixPRSummaryForPublication(ctx context.Context, inv ex
 	return nil
 }
 
+// requireFixPRPinnedPublication refuses a fix-pr round that has an observed
+// integration tip but whose publisher cannot pin the publication to it: a
+// plain publish could re-sync an advanced base and push a head the round
+// never validated or summarized. It runs after the validation gate and
+// before the summary, so a round that cannot publish the exact tree it
+// validated posts no summary for a tree it will not publish. A round with
+// no observed tip has no new work to pin, and the plain publish only
+// confirms the world's evidence.
+func (c *Coordinator) requireFixPRPinnedPublication(ctx context.Context) error {
+	tip, err := c.finalIntegrationTip(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errFinalTreeUnobservable, err)
+	}
+	if tip == "" {
+		return nil
+	}
+	if _, ok := c.publisher.(PublicationHeadPinner); !ok {
+		return errors.New("harness: fix-pr publication cannot be pinned to the validated integration tip: the publisher has no pinned-publication seam")
+	}
+	return nil
+}
+
 // publishRound publishes the round's integrated work. A fix-pr round pins the
 // publication to the integration tip its gate validated and its summary binds:
 // the pinned seam refuses the base re-sync plain Publish performs when the base
 // advances, because that merge would push a head the round never validated or
-// summarized. Other modes, seam-less publishers, and a round with no observed
-// tip keep the plain publish.
+// summarized. A fix-pr round with an observed tip but no pinned seam refuses
+// rather than falling back to the plain publish. Other modes, and a fix-pr
+// round with no observed tip, keep the plain publish.
 func (c *Coordinator) publishRound(ctx context.Context, inv executor.Invocation) (Publication, error) {
 	if inv.Mode == courierv1alpha1.ModeFixPR {
-		if pinner, ok := c.publisher.(PublicationHeadPinner); ok {
-			tip, err := c.finalIntegrationTip(ctx)
-			if err != nil {
-				return Publication{}, err
+		tip, err := c.finalIntegrationTip(ctx)
+		if err != nil {
+			return Publication{}, err
+		}
+		if tip != "" {
+			pinner, ok := c.publisher.(PublicationHeadPinner)
+			if !ok {
+				return Publication{}, errors.New("harness: fix-pr publication cannot be pinned to the validated integration tip: the publisher has no pinned-publication seam")
 			}
-			if tip != "" {
-				return pinner.PublishPinned(ctx, tip)
-			}
+			return pinner.PublishPinned(ctx, tip)
 		}
 	}
 	return c.publisher.Publish(ctx)
@@ -1594,6 +1619,9 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 					Kind:   courierv1alpha1.NativeResultWorkloadFailed,
 					Reason: err.Error(),
 				}
+			}
+			if err := c.requireFixPRPinnedPublication(ctx); err != nil {
+				return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: err}
 			}
 			if err := c.postFixPRSummaryForPublication(ctx, inv); err != nil {
 				var blocked *PublicationBlockedError
@@ -1848,6 +1876,9 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 				Kind:   courierv1alpha1.NativeResultWorkloadFailed,
 				Reason: err.Error(),
 			}
+		}
+		if err := c.requireFixPRPinnedPublication(ctx); err != nil {
+			return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: err}
 		}
 		if _, ok := c.publisher.(PublishableWorkChecker); ok {
 			if err := c.postFixPRSummaryForPublication(ctx, inv); err != nil {
