@@ -501,12 +501,8 @@ func TestCoordinatorImageOpenCodeEffortWire(t *testing.T) {
 				t.Fatalf("marshalOpenCodeConfig(transport=%q) error = %v", tc.transport, err)
 			}
 			configDir := writeWireProbeConfig(t, raw, tc.providerID, tc.providerNpm, "http://"+capture.addr())
-			homeDir := t.TempDir()
-			if err := os.Chmod(homeDir, 0o777); err != nil {
-				t.Fatalf("chmod home dir %s: %v", homeDir, err)
-			}
 			canary := "COURIER-EFFORT-WIRE-CANARY-1219-" + tc.name
-			output, runErr := capture.runOpenCode(t, dockerPath, image, configDir, homeDir, tc.model, canary)
+			output, runErr := capture.runOpenCode(t, dockerPath, image, configDir, tc.model, canary)
 			request := capture.requestContaining(t, canary, output, runErr)
 			if runErr != nil {
 				t.Fatalf("opencode run failed after the provider request was captured: %v; output:\n%s", runErr, output)
@@ -637,12 +633,16 @@ const chatWireJSONResponse = `{"id":"chatcmpl-wireprobe","object":"chat.completi
 // --pure skips external plugins and --title a fixed title skips the separate
 // title-generation request, so the agent-loop request is the one that carries
 // the probe prompt. External HTTP is pointed at a dead proxy (localhost bypasses
-// it), so the run needs no external network. The config and home dirs are fresh
-// host dirs so the run does not depend on the image's home contents. The
-// timeout is generous: a fresh container cold-starts a 185MB runtime binary and
+// it), so the run needs no external network. The config dir is a fresh host dir
+// mounted read-only. No home mount: the image's /home/courier is empty and
+// owned by the runtime uid, so runtime state lands in the container layer and
+// is discarded with --rm, as in the deployment pod. A host home mount would
+// leave uid-65532-owned nested dirs the host test process cannot remove,
+// failing the t.TempDir cleanup even when every assertion passes. The timeout
+// is generous: a fresh container cold-starts a 185MB runtime binary and
 // bootstraps an instance, which a loaded CI runner can take minutes to do; a
 // timeout is an infrastructure failure, not a contract failure.
-func (c *wireCaptureServer) runOpenCode(t *testing.T, dockerPath, image, configDir, homeDir, model, prompt string) (string, error) {
+func (c *wireCaptureServer) runOpenCode(t *testing.T, dockerPath, image, configDir, model, prompt string) (string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -655,7 +655,6 @@ func (c *wireCaptureServer) runOpenCode(t *testing.T, dockerPath, image, configD
 		"-e", "HTTPS_PROXY=http://127.0.0.1:9",
 		"-e", "NO_PROXY=127.0.0.1,localhost",
 		"--mount", "type=bind,src="+configDir+",dst="+opencodeConfigMountPath+",readonly",
-		"--mount", "type=bind,src="+homeDir+",dst=/home/courier",
 		"--entrypoint", "opencode",
 		image,
 		"run", "--pure", "--title", "wire-probe",
