@@ -1053,6 +1053,206 @@ func TestBuildCoordinatorPodWiresRolesAndMCPConfig(t *testing.T) {
 	t.Fatal("opencode-config volume mount is missing")
 }
 
+// TestBuildCoordinatorPodRendersEffortForLaneTransport pins the pod-level
+// wiring of the #1213 review fix: the lane's declared transport selects the
+// effort option key in the emitted OpenCode config. An anthropic lane must
+// carry the Anthropic SDK's `effort` option (never the OpenAI-compatible
+// `reasoningEffort`, which that SDK drops), so a regression in the
+// transport→config passthrough fails here rather than silently dropping the
+// declaration on the wire.
+func TestBuildCoordinatorPodRendersEffortForLaneTransport(t *testing.T) {
+	newRun := func() *courierv1alpha1.CoderRun {
+		return &courierv1alpha1.CoderRun{
+			ObjectMeta: metav1.ObjectMeta{Name: "run-effort", Namespace: "courier-system"},
+			Spec: courierv1alpha1.CoderRunSpec{
+				Mode: courierv1alpha1.ModeResolveIssue,
+				Repo: "acme/widgets",
+				Ref:  7,
+				Lane: "local",
+			},
+			Status: courierv1alpha1.CoderRunStatus{Branch: "courier/acme/widgets/issue-7"},
+		}
+	}
+	reasoning := &courierv1alpha1.ReasoningPolicy{
+		Effort: courierv1alpha1.ReasoningEffortMedium,
+		Roles: map[string]courierv1alpha1.ReasoningEffort{
+			"coordinator": courierv1alpha1.ReasoningEffortHigh,
+		},
+	}
+	build := func(transport string) *corev1.Pod {
+		lane := &courierv1alpha1.LaneProfile{
+			ObjectMeta: metav1.ObjectMeta{Name: "local", Namespace: "courier-system"},
+			Spec: courierv1alpha1.LaneProfileSpec{
+				Roles:     map[string]string{"coordinator": "litellm/coordinator", "coder": "litellm/coder"},
+				Transport: transport,
+				Reasoning: reasoning,
+			},
+		}
+		pod, err := BuildCoordinatorPod(newRun(), lane, PodConfig{
+			Image:         "registry.example/courier-opencode:test",
+			WorkspacePath: "/workspace",
+			OpenCode:      OpenCode{Binary: "opencode", Format: "json", Agent: "coordinator"},
+		})
+		if err != nil {
+			t.Fatalf("BuildCoordinatorPod(transport=%q) error = %v", transport, err)
+		}
+		return pod
+	}
+
+	t.Run("anthropic lane carries the effort option", func(t *testing.T) {
+		pod := build("anthropic")
+		annotation, ok := pod.Annotations[opencodeConfigAnnotation]
+		if !ok {
+			t.Fatal("opencode config annotation is missing")
+		}
+		var cfg openCodeConfig
+		if err := json.Unmarshal([]byte(annotation), &cfg); err != nil {
+			t.Fatalf("opencode config annotation = %q, not valid JSON: %v", annotation, err)
+		}
+		want := map[string]openCodeAgent{
+			"coordinator": {Mode: "all", Model: "litellm/coordinator", Effort: "high"},
+			"coder":       {Mode: "all", Model: "litellm/coder", Effort: "medium"},
+		}
+		if !reflect.DeepEqual(cfg.Agents, want) {
+			t.Fatalf("opencode config agents = %#v, want the anthropic effort option on each role: %#v", cfg.Agents, want)
+		}
+		// Pin the literal wire key the Anthropic SDK reads, not the struct field.
+		assertRawAgentKey(t, annotation, "coordinator", "effort", "high")
+	})
+
+	t.Run("openai lane carries the reasoningEffort option", func(t *testing.T) {
+		pod := build("openai")
+		annotation, ok := pod.Annotations[opencodeConfigAnnotation]
+		if !ok {
+			t.Fatal("opencode config annotation is missing")
+		}
+		var cfg openCodeConfig
+		if err := json.Unmarshal([]byte(annotation), &cfg); err != nil {
+			t.Fatalf("opencode config annotation = %q, not valid JSON: %v", annotation, err)
+		}
+		want := map[string]openCodeAgent{
+			"coordinator": {Mode: "all", Model: "litellm/coordinator", ReasoningEffort: "high"},
+			"coder":       {Mode: "all", Model: "litellm/coder", ReasoningEffort: "medium"},
+		}
+		if !reflect.DeepEqual(cfg.Agents, want) {
+			t.Fatalf("opencode config agents = %#v, want the openai reasoningEffort option on each role: %#v", cfg.Agents, want)
+		}
+		assertRawAgentKey(t, annotation, "coordinator", "reasoningEffort", "high")
+	})
+}
+
+// TestBuildCoordinatorPodWiresEffortToConfiguredAgent pins the pod-builder
+// end of the #1214 review fix: the agent --opencode-agent names reaches the
+// config builder, so the launched agent's entry carries the declared effort
+// even when its name is not a lane role, on the option key each lane wire
+// reads.
+func TestBuildCoordinatorPodWiresEffortToConfiguredAgent(t *testing.T) {
+	newRun := func() *courierv1alpha1.CoderRun {
+		return &courierv1alpha1.CoderRun{
+			ObjectMeta: metav1.ObjectMeta{Name: "run-launch-agent", Namespace: "courier-system"},
+			Spec: courierv1alpha1.CoderRunSpec{
+				Mode: courierv1alpha1.ModeResolveIssue,
+				Repo: "acme/widgets",
+				Ref:  7,
+				Lane: "local",
+			},
+			Status: courierv1alpha1.CoderRunStatus{Branch: "courier/acme/widgets/issue-7"},
+		}
+	}
+	build := func(transport string) *corev1.Pod {
+		lane := &courierv1alpha1.LaneProfile{
+			ObjectMeta: metav1.ObjectMeta{Name: "local", Namespace: "courier-system"},
+			Spec: courierv1alpha1.LaneProfileSpec{
+				Roles:     map[string]string{"coordinator": "litellm/coordinator", "coder": "litellm/coder"},
+				Transport: transport,
+				Reasoning: &courierv1alpha1.ReasoningPolicy{Effort: courierv1alpha1.ReasoningEffortMedium},
+			},
+		}
+		pod, err := BuildCoordinatorPod(newRun(), lane, PodConfig{
+			Image:         "registry.example/courier-opencode:test",
+			WorkspacePath: "/workspace",
+			OpenCode:      OpenCode{Binary: "opencode", Format: "json", Agent: "architect"},
+		})
+		if err != nil {
+			t.Fatalf("BuildCoordinatorPod(transport=%q) error = %v", transport, err)
+		}
+		return pod
+	}
+
+	t.Run("openai lane carries the reasoningEffort option", func(t *testing.T) {
+		pod := build("")
+		annotation, ok := pod.Annotations[opencodeConfigAnnotation]
+		if !ok {
+			t.Fatal("opencode config annotation is missing")
+		}
+		var cfg openCodeConfig
+		if err := json.Unmarshal([]byte(annotation), &cfg); err != nil {
+			t.Fatalf("opencode config annotation = %q, not valid JSON: %v", annotation, err)
+		}
+		launched, ok := cfg.Agents["architect"]
+		if !ok {
+			t.Fatalf("launched agent %q missing from %q; the primary session would omit the declared effort", "architect", annotation)
+		}
+		if launched.ReasoningEffort != "medium" {
+			t.Fatalf("launched agent reasoningEffort = %q, want %q", launched.ReasoningEffort, "medium")
+		}
+		if launched.Effort != "" {
+			t.Fatalf("launched agent effort = %q, want none on the OpenAI-compatible surface", launched.Effort)
+		}
+		if launched.Model != "litellm/coordinator" {
+			t.Fatalf("launched agent model = %q, want the coordinator model", launched.Model)
+		}
+		assertRawAgentKey(t, annotation, "architect", "reasoningEffort", "medium")
+	})
+
+	t.Run("anthropic lane carries the effort option", func(t *testing.T) {
+		pod := build("anthropic")
+		annotation, ok := pod.Annotations[opencodeConfigAnnotation]
+		if !ok {
+			t.Fatal("opencode config annotation is missing")
+		}
+		var cfg openCodeConfig
+		if err := json.Unmarshal([]byte(annotation), &cfg); err != nil {
+			t.Fatalf("opencode config annotation = %q, not valid JSON: %v", annotation, err)
+		}
+		launched, ok := cfg.Agents["architect"]
+		if !ok {
+			t.Fatalf("launched agent %q missing from %q; the primary session would omit the declared effort", "architect", annotation)
+		}
+		if launched.Effort != "medium" {
+			t.Fatalf("launched agent effort = %q, want %q", launched.Effort, "medium")
+		}
+		if launched.ReasoningEffort != "" {
+			t.Fatalf("launched agent reasoningEffort = %q, want none on the Anthropic surface", launched.ReasoningEffort)
+		}
+		assertRawAgentKey(t, annotation, "architect", "effort", "medium")
+	})
+}
+
+// assertRawAgentKey reads one agent's option from the emitted config by its
+// literal JSON key, so the test pins the wire key the provider SDK reads
+// rather than a struct field that round-trips through a matching tag.
+func assertRawAgentKey(t *testing.T, annotation, role, key, want string) {
+	t.Helper()
+	var config struct {
+		Agents map[string]map[string]any `json:"agent"`
+	}
+	if err := json.Unmarshal([]byte(annotation), &config); err != nil {
+		t.Fatalf("opencode config annotation = %q, not valid JSON: %v", annotation, err)
+	}
+	agent, ok := config.Agents[role]
+	if !ok {
+		t.Fatalf("agent %q missing from %q", role, annotation)
+	}
+	got, ok := agent[key].(string)
+	if !ok {
+		t.Fatalf("agent %q has no string option %q in %q", role, key, annotation)
+	}
+	if got != want {
+		t.Fatalf("agent %q option %q = %q, want %q", role, key, got, want)
+	}
+}
+
 func TestBuildCoordinatorPodOmitsMetricsMCPWhenUnconfigured(t *testing.T) {
 	run := &courierv1alpha1.CoderRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-no-metrics", Namespace: "courier-system"},
@@ -1271,7 +1471,7 @@ func TestOpenCodeConfigScratchPermissionLeastPrivilege(t *testing.T) {
 		"coordinator": "litellm/qwen",
 		"coder":       "litellm/coder",
 	}
-	raw, err := marshalOpenCodeConfig(roles, "", "", "")
+	raw, err := marshalOpenCodeConfig(roles, nil, "", "", "", "", "")
 	if err != nil {
 		t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 	}
@@ -1350,7 +1550,7 @@ func TestOpenCodeConfigScratchPermissionLeastPrivilege(t *testing.T) {
 }
 
 func TestOpenCodeConfigContinuesLoopOnDeny(t *testing.T) {
-	raw, err := marshalOpenCodeConfig(map[string]string{"coordinator": "litellm/qwen"}, "", "", "")
+	raw, err := marshalOpenCodeConfig(map[string]string{"coordinator": "litellm/qwen"}, nil, "", "", "", "", "")
 	if err != nil {
 		t.Fatalf("marshalOpenCodeConfig() error = %v", err)
 	}

@@ -201,7 +201,7 @@ func (c *HTTPClient) declineHandout(ctx context.Context, task Task, decline erro
 		// there is nothing this client owns to hand back.
 		return fmt.Errorf("%w: %s carries no valid PR-fix receipt (%s); declined without acceptance or release", decline, kind, why)
 	}
-	receipt := fmt.Sprintf("receipt %s@%d (handout %q)", task.PRFixItem.ID, task.PRFixItem.Generation, task.PRFixItem.HandoutToken)
+	receipt := fmt.Sprintf("receipt %s@%d", task.PRFixItem.ID, task.PRFixItem.Generation)
 	d := workDescriptor{Type: task.Type, PRFixID: task.PRFixItem.ID, Generation: task.PRFixItem.Generation, FixType: task.PRFixItem.FixType}
 	if task.PullRequest != nil {
 		d.Repo, d.Number = task.PullRequest.Repo, task.PullRequest.Number

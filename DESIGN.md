@@ -552,7 +552,8 @@ on the run branch; the declaration never substitutes for that check (#169):
       evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
       that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
       pull request merged, republishes with the fresh evidence; a definite non-resolution, a permanently
-      unreadable reading, or CI no longer verified green on the settled head parks; a transiently pending
+      unreadable reading, or CI no longer verified green on the settled head ends as an operational
+      failure returned for repair (#1225), never a human park; a transiently pending
       check set, a failed observation, or a forge review re-read that never completed (the world was
       never observed, so it proves nothing) keeps the report pending under the ordinary report-retry
       cadence. A changes-requested decision is never retired by a different commit, and
@@ -570,41 +571,49 @@ on the run branch; the declaration never substitutes for that check (#169):
       questions were answered; it hands the round back for one re-review. The
       durable wait record is written before the post, so a failed patch or a
       controller restart never posts a second notice, and a post lost after the
-      record ends in the bound's park, not a replay. The run holds its verification
+      record ends in the bound's ending, not a replay. The guard is per round
+      and survives reissue: a fresh run holds no status record, so the posted
+      notice itself is the durable guard — the classification flags an
+      answered round that already carries a follow-up notice on the forge, and
+      a reissued attempt on the same head ends as an operational failure
+      instead of posting the notice again. A timed notice on an earlier
+      round does not suppress a new one. The run holds its verification
       wait, re-reading the forge review state as fresh evidence on every wake under
       the same settlement gate: a resolved reading settles the already-addressed
-      outcome, a definite non-resolution parks, and once
-      the wall-clock bound passes without an answer the run parks for an operator —
+      outcome, and once
+      the wall-clock bound passes without an answer the run ends as an operational failure returned for repair (#1225) —
       the bound is evaluated on every wake, including wakes whose check set is
       pending or flapping and wakes whose observation itself failed, so a sustained
       forge outage cannot pin the run past the bound it promised. A forge read that never completed while the bound
       remains keeps the existing wait — it reposts no notice, starts no second
-      generation, and launches no worker — and parks only on a permanent read
+      generation, and launches no worker — and ends only on a permanent read
       failure or an exhausted window. The follow-up is one generation — no retry loop, no
-      second notice — and every failure of the route fails closed to the ordinary
-      park: no configured comment identity (no follow-up channel), a refused post,
+      second notice — and every failure of the route ends as an operational failure
+      instead of a human park: no configured comment identity (no follow-up channel), a refused post,
       an unanswered round, an unreported pull request author, a self-round, a
       comment-only review the forge reports against a commit other than the observed
       head, or a listing the forge does not time. The human head-approval settlement
       gate is
       unchanged: the follow-up never settles without an approval and never retires
       a changes request. Every other non-settling
-      outcome parks for an operator via **NeedsHuman** so an unchanged run never silently replays:
-      a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
+      outcome ends as an operational failure or no progress via **Failed** — the item returns to the
+      source's queue for repair under its own attempt policy, never silently replayed and never a human
+      decision (#1225): a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
       comment-only, decisionless, bot-only approval outside the trust policy, an approval on a stale commit, an approval the
       forge does not attribute to a repository relationship, an approval from a reviewer the repository's trust policy does not
       list, an approval on the trusted path by a reviewer that is the pull request's own author, an approval on the trusted path
       whose independence cannot be verified because the forge reported no author, or feedback
        newer than the last head approval — and a read that permanently could not be
        taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
-       source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
-       full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
-       declaration against worker capacity without new evidence or a human decision. A forge read that
-       never completed transiently (a rate limit or transport failure) is not one of these parks: the
+       source's queue considers the item for repair under its own attempt policy: a failed report
+       re-queues eligible PR-fix work, and the source's stagnation budget bounds consecutive
+       no-progress attempts, so the unchanged declaration is never replayed against worker capacity
+       without the source's own policy governing it. A forge read that
+       never completed transiently (a rate limit or transport failure) is not an ending: the
        coordinator exited before Verifying, which reserves no worker capacity, so the run holds the
        verification wait it is already in and retries the read alone on the loop's ordinary cadence,
        publishing nothing until fresh evidence decides. That retry is bounded: the first incomplete read
-       anchors a wall-clock window, and the run parks the moment the failure turns permanent or the
+       anchors a wall-clock window, and the run ends as an operational failure the moment the failure turns permanent or the
        window passes without a completed read, because an endpoint that stays unavailable would
        otherwise pin a non-terminal run — and its source item — indefinitely.
        A retained pre-migration
@@ -2546,11 +2555,18 @@ Every `followup-pr` handout is authorized against the resolved Dispatch
 bindings before acceptance (#761). The item's `originalClaimant` — the
 Dispatch identity that originally claimed the PR-fix work, supplied by the
 ownership-evidence contract (misospace/dispatch#1569) — must name a claimant
-present in the configured binding map (`agentName → queueLane`, built once
-from `resolveDispatchBindings`). For fix-pr work that claimant's configured
-queue lane must also equal the receiving connector's own queue lane by exact
-string equality. This preserves cross-agent repair inside one lane (local,
-cloud, and hyper consumers sharing the normal lane repair each other's PRs)
+present in the configured binding map (`agentName → configured queue lanes`,
+the binding's own queue lane followed by its fallback queue lanes, built once
+from `resolveDispatchBindingsWithFallbacks`). For fix-pr work that claimant's
+configured queue lanes must also contain the queue lane the offer actually
+came from, by exact string equality. The source queue lane is the lane that
+served the offer: the lane polled during discovery, the lane the work
+descriptor names at every later boundary, and the connector's own lane for a
+legacy descriptor that names none. A queue lane the connector does not poll
+is refused before the evidence is read, because work from another lane is
+never this connector's to execute. This preserves cross-agent repair inside
+one lane (local, cloud, and hyper consumers sharing the normal lane repair
+each other's PRs)
 while rejecting normal-to-frontier and frontier-to-normal repair in both
 directions and any claimant outside the configured bindings; LaneProfile names
 are never Dispatch queue-lane identities, and no alias normalization or prefix
@@ -2568,11 +2584,11 @@ rebase handout and drove the fail-closed waiting-external park loop (#786).
 A rebase-capable connector (#886) — one that declares the `rebase-executor:1`
 capability without the rebase-only work scope, so the owning lane can execute
 the mechanical rebase alongside its ordinary work — is not that exception:
-REBASE-marked work keeps full lane equality there, so the handout is admitted
-only by the connector whose queue lane owns the claimant.
+REBASE-marked work keeps full lane containment there, so the handout is
+admitted only by the connector whose configured queue lanes own the claimant.
 Evidence stays required on that path — a REBASE-marked offer whose claimant is
 absent or outside the bindings is still declined by ownership — and every
-other attempt keeps full lane equality: a REBASE-marked offer reaching a
+other attempt keeps full lane containment: a REBASE-marked offer reaching a
 connector that never declared the capability keeps the full verdict, so a
 cross-lane or evidence-less claimant is declined by ownership first and a
 same-lane one passes ownership only to meet the rebase classification's
@@ -2603,7 +2619,7 @@ acknowledgement, and pre-launch boundaries apply the membership-only verdict
 to rebase-marked attempts, keyed on the same per-binding rebase-executor
 configuration — negotiation itself is enforced fail-closed at discovery, and
 withdrawing the configuration returns a rebase-marked attempt to the full gate
-at the next boundary — while every other attempt keeps lane equality
+at the next boundary — while every other attempt keeps lane containment
 everywhere (#787): the claim/admission boundary
 (`ClaimWithReceipt`), the hand-out acknowledgement (`AckHandout`, which tells
 Dispatch this agent owns the attempt and therefore must never acknowledge an
@@ -2623,10 +2639,11 @@ without a release and stays reclaimable by the source's bounded stale-handout
 reclaimer. The refusal is terminal for the run: it
 carries `source.ErrStaleWork`, so the core drops the run instead of leaving it
 Pending, where it would reserve its lane's capacity and be re-admitted into the
-same refusal forever. The bare Dispatch connector carries the queue lane of
-the binding that owns its Dispatch agent identity, so it authorizes the same
-PR repair the binding does; a bare agent that owns no configured binding has
-no lane and authorizes no PR repair at all.
+same refusal forever. The bare Dispatch connector carries the queue lanes of
+the binding that owns its Dispatch agent identity — its own lane and that
+binding's fallback lanes — so it authorizes the same PR repair the binding
+does; a bare agent that owns no configured binding has no lane and authorizes
+no PR repair at all.
 
 ### Repository development bootstrap execution
 
@@ -3311,6 +3328,10 @@ spec:
   budget:                          # optional coordination budgets the harness enforces (#901)
     maxToolCalls: 200              # total tool calls across the coordinator and every delegate session
     wallClockSeconds: 3600         # coordinator-loop wall clock, checked at step boundaries
+  reasoning:                       # optional reasoning-effort declaration (#1213)
+    effort: medium                 # lane-wide default effort every role's requests carry
+    roles:
+      coordinator: high            # per-role override; roles may differ on one model and endpoint
   resources:                       # optional CPU/memory sizing for this lane's pods
     requests: {cpu: 500m, memory: 1Gi}
     limits: {cpu: "4", memory: 8Gi}
@@ -3335,6 +3356,23 @@ selected this way must carry `/usr/local/bin/courier-worker`; the published
 `courier-harness-go` image is the shipped contract that layers the harness
 binaries onto the Go toolchain base, so one lane image selection provisions
 both modes with the same pinned toolchain.
+
+`reasoning` is the lane's reasoning-effort declaration (#1213): a lane-wide
+default effort and optional per-role overrides, so two roles bound to the
+same model can run different effort levels against the same endpoint. The
+declared level is a request parameter, never a bound on model behavior: the
+harness resolves it per role — a role's override over the lane default — and
+each transport renders it in its own wire format, the OpenAI-compatible
+transport as `reasoning_effort` and the Messages transport as
+`output_config.effort`. A transport that cannot express a declared level
+reports it as unsupported rather than dropping or downgrading it, and a lane
+that declares no level leaves every request exactly as it is today. On the
+legacy OpenCode path the declaration rides the config entry of the agent the
+runtime launches (`--opencode-agent`); a lane that declares an effort without
+naming that agent fails the config build rather than dropping it, and so does
+a named agent that is a lane role whose entry — shared with that role's other
+sessions — resolves to a different or absent effort, because one entry cannot
+carry two declarations without changing requests the lane never declared.
 
 `resources` is the lane's pod sizing, and the only source of the lane-sized
 pods' sizing. The lane's vocabulary is a deliberate subset of
@@ -4342,11 +4380,12 @@ legitimate cluster-wide Node List per launch pass.
     evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
     that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
     pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
-    state, or CI no longer verified green on the settled head parks
-    for the operator via **NeedsHuman** so the unchanged evidence is never re-offered. Every
-    non-settling outcome parks, including a read that could not be taken (absent resolver, failed
-    listing, page-cap hit, or moved head): the source's cooldown re-offer is never used, because a
-    wait reactivation re-offers the item to a full worker run without new evidence. Neither CI nor a clean workspace alone
+    state, or CI no longer verified green on the settled head ends as an operational failure returned
+    for repair (#1225). Every non-settling outcome ends as an operational failure or no progress,
+    including a read that could not be taken (absent resolver, failed
+    listing, page-cap hit, or moved head): the source's queue considers the item for repair under its
+    own attempt policy, and **NeedsHuman** stays reserved for an explicit question that requires an
+    operator. Neither CI nor a clean workspace alone
     proves review feedback was addressed, absence of a change request is not proof of
     resolution, a change request is never retired by a new commit, an approval on another
     commit does not certify the observed head, an approval without a repository attribution
@@ -4359,7 +4398,7 @@ legitimate cluster-wide Node List per launch pass.
   evidence-gated settlement carries its own durable report intent. That replay
   keeps the pre-upgrade wait rather than a park, so the attempt it re-offers
   is settled by the same evidence-gated rule: it either settles on a positive
-  reading or parks for an operator, and the wait does not repeat.
+  reading or ends as an operational failure, and the wait does not repeat.
   The previous run remains auditable; its completion does not settle later feedback.
   **HandedOff** is the separate terminal phase for a published resolve-issue PR
   whose stable red checks the source will repair; it is not a success, so it is
@@ -4659,15 +4698,16 @@ trusted to say which host serves a repository, so the link is the consumer's
 composition once it knows its own host: the operator console (#885) composes one
 only from a strict `owner/name` repository and its configured `--forge-base-url`,
 and shows plain numbers when that origin is unset. Coordinator presence is derived from the
-run's own phase and heartbeat — the run list reads no pods — so it states only
-what this object proves, and a non-terminal run with no heartbeat is `Unknown`
-rather than absent. Row and detail cannot state two values for shared state: the
-detail embeds the row, and both read one heartbeat, publication, and
-retention-expiry computation. Detail also carries an object-only coordinator-
-incarnation block: `historical` when a heartbeat is recorded and `unknown` when
-the object names no incarnation — a retained heartbeat proves the last-heartbeat
-incarnation only, never a current pod — plus started, restart count, no restart
-history, and no pod UIDs.
+run's own phase and heartbeat (the run list reads no pods) and is heartbeat
+freshness only. A fresh heartbeat reads `Unknown`, never `Healthy`, because a
+retained heartbeat does not prove a live coordinator pod, and a non-terminal
+run with no heartbeat is `Unknown` rather than absent. Row and detail cannot
+state two values for shared state: the detail embeds the row, and both read one
+heartbeat, publication, and retention-expiry computation. Detail also carries
+an object-only coordinator-incarnation block: `historical` when a heartbeat is
+recorded and `unknown` when the object names no incarnation — a retained
+heartbeat proves the last-heartbeat incarnation only, never a current pod —
+plus started, restart count, no restart history, and no pod UIDs.
 
 ### Semantic operator actions API
 
@@ -4780,9 +4820,10 @@ queue. That binding declares `rebase-executor:1` without the rebase-only work
 scope, so Dispatch treats the poll as a capable REBASE recipient (for pool
 members) while its ordinary queue is unchanged; a REBASE offer is accepted
 only on a v1 acknowledgment granting the capability, and only when the
-claimant is bound to that connector's own queue lane — full lane equality,
-not the dedicated executor's membership-only verdict. The server-side pool
-form decides whether a dual-role lane survives: every bare name in
+claimant is bound to one of that connector's configured queue lanes — full
+lane containment, not the dedicated executor's membership-only verdict. The
+server-side pool form decides whether a dual-role lane survives: every bare
+name in
 `DISPATCH_REBASE_AGENTS` is also a dedicated-executor claimant exclusion
 for non-REBASE work (misospace/dispatch#1615), so a pool-named identity —
 the lane's own agent, or a separate same-lane identity, since the unscoped
@@ -5237,6 +5278,31 @@ degrades to the reclaimable state the reclaimer exists for, and terminal
 settlement reports release the hand-out regardless. While
 discovery is paused, Dispatch `next-task` and stale-item bookkeeping are
 deferred until a later poll.
+
+A binding may also declare fallback queue lanes: the Dispatch queue lanes
+polled after its own queue lane, in the configured order. The binding polls
+them sequentially, never in parallel, and under the same LaneProfile, so they
+share that profile's capacity, suspend, and cooldown gate. Only an explicit
+successful idle answer — the queue saying it has no work — permits the next
+queue lane. Any other answer ends the pass: a work offer ends it at the first
+assignment, and an authentication failure, a timeout, a malformed or ambiguous
+answer, an ownership refusal, and a stale decline all end it without polling
+another queue. A binding never races its queues against each other and never
+reserves work speculatively, so a fallback lane is a place to look after the
+primary lane is empty, never a way around an admission or ownership refusal. A
+dedicated rebase executor cannot declare fallback lanes: its rebase-only
+intake contract is declared for the lane it polls, so it keeps polling that
+lane alone.
+
+The queue lane that served an offer, and the agent that owns it, ride the
+opaque work identity and the claim receipt, so every later boundary
+recognizes work a fallback queue produced. They are not part of what the work
+item is: the same work offered from a different queue lane keeps the same
+dedupe identity and the same run name. Ownership authorizes only the
+configured queues — the claimant's own queue lane and its fallback lanes —
+and the queue lane the offer came from is the lane the verdict is judged
+against. The selected queue lane is named in the connector's structured log
+lines, without credentials or receipts.
 
 ### Dispatch follow-up attempts
 

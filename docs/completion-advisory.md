@@ -28,7 +28,9 @@ credential-shaped spans are replaced with a placeholder by Courier's
 last-line guard and the shared defensive pattern table, but this is not a
 guarantee that arbitrary model text carries no credential. The judge
 receives no transcript, no tools, no shell, no credentials, and no forge
-access.
+access. The request carries the lane's declared lane-wide default
+reasoning effort (#1213) like every other request of the run; the advisory
+is not a lane role, so it has no role override.
 
 Its answer must be exactly one JSON object:
 

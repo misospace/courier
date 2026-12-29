@@ -73,6 +73,19 @@ type LaneProfileSpec struct {
 	// +kubebuilder:validation:Enum=openai;anthropic
 	Transport string `json:"transport,omitempty"`
 
+	// Reasoning declares the reasoning-effort levels the lane's model
+	// requests carry (#1213): a lane-wide default effort with optional
+	// per-role overrides, so two roles can run different effort levels
+	// against the same model and endpoint. It is a request parameter the
+	// lane's transport renders in its own wire format — never a bound on
+	// model behavior — and a transport that cannot express a declared level
+	// reports it as unsupported rather than dropping or downgrading it. An
+	// absent policy leaves every request exactly as it is today. Like the
+	// other policies here, this carries declarations only; internal/harness
+	// resolves them per role and each transport translates them.
+	// +optional
+	Reasoning *ReasoningPolicy `json:"reasoning,omitempty"`
+
 	// Framing is free-text lane context injected into the coordinator prompt:
 	// hardware reality, parallelism guidance, whether a load tool is available.
 	// +optional
@@ -157,6 +170,44 @@ type LaneProfileSpec struct {
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +kubebuilder:validation:items:MaxLength=63
 	Skills []string `json:"skills,omitempty"`
+}
+
+// ReasoningEffort is one declared reasoning-effort level: Courier's
+// provider-neutral effort vocabulary (#1213). The named type carries the
+// vocabulary's enum on every schema it appears in — the lane default and
+// every per-role override — so an admission-time-rejected value can never
+// reach a transport. Each transport renders a declared level in its own wire
+// format; a transport that cannot express a level reports it as unsupported
+// rather than dropping or downgrading it.
+// +kubebuilder:validation:Enum=minimal;low;medium;high
+type ReasoningEffort string
+
+// The reasoning-effort vocabulary the enum above names. The values are
+// request parameters, never bounds on model behavior; keep them in sync with
+// the marker.
+const (
+	ReasoningEffortMinimal ReasoningEffort = "minimal"
+	ReasoningEffortLow     ReasoningEffort = "low"
+	ReasoningEffortMedium  ReasoningEffort = "medium"
+	ReasoningEffortHigh    ReasoningEffort = "high"
+)
+
+// ReasoningPolicy is a lane's declared reasoning-effort policy (#1213). It
+// carries declarations only: internal/harness resolves them per role and
+// each transport translates them onto its wire format. The zero value
+// declares nothing, and a policy that declares no effort for a role leaves
+// that role's requests exactly as they are today.
+type ReasoningPolicy struct {
+	// Effort is the lane-wide default reasoning effort every role's model
+	// requests carry unless the role overrides it.
+	// +optional
+	Effort ReasoningEffort `json:"effort,omitempty"`
+
+	// Roles maps a coordinator role name to its reasoning-effort override.
+	// An override replaces the lane default for that role; a role the lane
+	// does not name keeps the lane default.
+	// +optional
+	Roles map[string]ReasoningEffort `json:"roles,omitempty"`
 }
 
 // ContextPolicy is a lane's declared context budget for the harness (#243).
