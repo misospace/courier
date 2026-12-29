@@ -552,7 +552,8 @@ on the run branch; the declaration never substitutes for that check (#169):
       evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
       that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
       pull request merged, republishes with the fresh evidence; a definite non-resolution, a permanently
-      unreadable reading, or CI no longer verified green on the settled head parks; a transiently pending
+      unreadable reading, or CI no longer verified green on the settled head ends as an operational
+      failure returned for repair (#1225), never a human park; a transiently pending
       check set, a failed observation, or a forge review re-read that never completed (the world was
       never observed, so it proves nothing) keeps the report pending under the ordinary report-retry
       cadence. A changes-requested decision is never retired by a different commit, and
@@ -570,41 +571,49 @@ on the run branch; the declaration never substitutes for that check (#169):
       questions were answered; it hands the round back for one re-review. The
       durable wait record is written before the post, so a failed patch or a
       controller restart never posts a second notice, and a post lost after the
-      record ends in the bound's park, not a replay. The run holds its verification
+      record ends in the bound's ending, not a replay. The guard is per round
+      and survives reissue: a fresh run holds no status record, so the posted
+      notice itself is the durable guard — the classification flags an
+      answered round that already carries a follow-up notice on the forge, and
+      a reissued attempt on the same head ends as an operational failure
+      instead of posting the notice again. A timed notice on an earlier
+      round does not suppress a new one. The run holds its verification
       wait, re-reading the forge review state as fresh evidence on every wake under
       the same settlement gate: a resolved reading settles the already-addressed
-      outcome, a definite non-resolution parks, and once
-      the wall-clock bound passes without an answer the run parks for an operator —
+      outcome, and once
+      the wall-clock bound passes without an answer the run ends as an operational failure returned for repair (#1225) —
       the bound is evaluated on every wake, including wakes whose check set is
       pending or flapping and wakes whose observation itself failed, so a sustained
       forge outage cannot pin the run past the bound it promised. A forge read that never completed while the bound
       remains keeps the existing wait — it reposts no notice, starts no second
-      generation, and launches no worker — and parks only on a permanent read
+      generation, and launches no worker — and ends only on a permanent read
       failure or an exhausted window. The follow-up is one generation — no retry loop, no
-      second notice — and every failure of the route fails closed to the ordinary
-      park: no configured comment identity (no follow-up channel), a refused post,
+      second notice — and every failure of the route ends as an operational failure
+      instead of a human park: no configured comment identity (no follow-up channel), a refused post,
       an unanswered round, an unreported pull request author, a self-round, a
       comment-only review the forge reports against a commit other than the observed
       head, or a listing the forge does not time. The human head-approval settlement
       gate is
       unchanged: the follow-up never settles without an approval and never retires
       a changes request. Every other non-settling
-      outcome parks for an operator via **NeedsHuman** so an unchanged run never silently replays:
-      a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
+      outcome ends as an operational failure or no progress via **Failed** — the item returns to the
+      source's queue for repair under its own attempt policy, never silently replayed and never a human
+      decision (#1225): a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
       comment-only, decisionless, bot-only approval outside the trust policy, an approval on a stale commit, an approval the
       forge does not attribute to a repository relationship, an approval from a reviewer the repository's trust policy does not
       list, an approval on the trusted path by a reviewer that is the pull request's own author, an approval on the trusted path
       whose independence cannot be verified because the forge reported no author, or feedback
        newer than the last head approval — and a read that permanently could not be
        taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
-       source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
-       full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
-       declaration against worker capacity without new evidence or a human decision. A forge read that
-       never completed transiently (a rate limit or transport failure) is not one of these parks: the
+       source's queue considers the item for repair under its own attempt policy: a failed report
+       re-queues eligible PR-fix work, and the source's stagnation budget bounds consecutive
+       no-progress attempts, so the unchanged declaration is never replayed against worker capacity
+       without the source's own policy governing it. A forge read that
+       never completed transiently (a rate limit or transport failure) is not an ending: the
        coordinator exited before Verifying, which reserves no worker capacity, so the run holds the
        verification wait it is already in and retries the read alone on the loop's ordinary cadence,
        publishing nothing until fresh evidence decides. That retry is bounded: the first incomplete read
-       anchors a wall-clock window, and the run parks the moment the failure turns permanent or the
+       anchors a wall-clock window, and the run ends as an operational failure the moment the failure turns permanent or the
        window passes without a completed read, because an endpoint that stays unavailable would
        otherwise pin a non-terminal run — and its source item — indefinitely.
        A retained pre-migration
@@ -4371,11 +4380,12 @@ legitimate cluster-wide Node List per launch pass.
     evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
     that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
     pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
-    state, or CI no longer verified green on the settled head parks
-    for the operator via **NeedsHuman** so the unchanged evidence is never re-offered. Every
-    non-settling outcome parks, including a read that could not be taken (absent resolver, failed
-    listing, page-cap hit, or moved head): the source's cooldown re-offer is never used, because a
-    wait reactivation re-offers the item to a full worker run without new evidence. Neither CI nor a clean workspace alone
+    state, or CI no longer verified green on the settled head ends as an operational failure returned
+    for repair (#1225). Every non-settling outcome ends as an operational failure or no progress,
+    including a read that could not be taken (absent resolver, failed
+    listing, page-cap hit, or moved head): the source's queue considers the item for repair under its
+    own attempt policy, and **NeedsHuman** stays reserved for an explicit question that requires an
+    operator. Neither CI nor a clean workspace alone
     proves review feedback was addressed, absence of a change request is not proof of
     resolution, a change request is never retired by a new commit, an approval on another
     commit does not certify the observed head, an approval without a repository attribution
@@ -4388,7 +4398,7 @@ legitimate cluster-wide Node List per launch pass.
   evidence-gated settlement carries its own durable report intent. That replay
   keeps the pre-upgrade wait rather than a park, so the attempt it re-offers
   is settled by the same evidence-gated rule: it either settles on a positive
-  reading or parks for an operator, and the wait does not repeat.
+  reading or ends as an operational failure, and the wait does not repeat.
   The previous run remains auditable; its completion does not settle later feedback.
   **HandedOff** is the separate terminal phase for a published resolve-issue PR
   whose stable red checks the source will repair; it is not a success, so it is
