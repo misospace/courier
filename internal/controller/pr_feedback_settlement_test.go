@@ -654,6 +654,52 @@ func TestReviewerFollowUpBoundBoundsFailedObservationWake(t *testing.T) {
 	}
 }
 
+// A reissued run whose forge reading carries a follow-up notice for the
+// round must not post a second notice: the notice on the forge is the
+// durable per-round guard, and the run ends as no progress instead.
+func TestDeclaredNoChangeFollowUpAlreadyPostedPostsNothing(t *testing.T) {
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	client := phaseClient(t, run)
+	followUp := &fakeReviewerFollowUp{}
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: "forge list-reviews: comment-only reviewer feedback followed by a comment from the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; a reviewer decision on the questions is pending", ReviewerFollowUpPosted: true}, nil
+		}),
+		ReviewerFollowUp: followUp,
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+			t.Fatalf("Reconcile() %d error = %v", i, err)
+		}
+	}
+	if followUp.posts != 0 {
+		t.Fatalf("follow-up posts = %d, want none for a round already posted", followUp.posts)
+	}
+	var updated courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if updated.Status.Phase != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase = %q, want Failed", updated.Status.Phase)
+	}
+	if updated.Status.ReviewerFollowUp != nil {
+		t.Fatalf("ReviewerFollowUp = %#v, want no new wait record", updated.Status.ReviewerFollowUp)
+	}
+	if len(item.reports) != 1 || item.reports[0].Result != source.ResultFailed || item.reports[0].State != source.StateInProgress {
+		t.Fatalf("reports = %#v, want one failed in-progress report", item.reports)
+	}
+	if !strings.Contains(item.reports[0].Error, "already posted") {
+		t.Fatalf("report error = %q, want it to name the already-posted notice", item.reports[0].Error)
+	}
+}
+
 // A re-presented attempt against unchanged feedback evidence must never drift
 // into settlement: comment-only evidence — a fresh review comment or human
 // request without a push — ends every attempt as an operational failure
@@ -906,8 +952,7 @@ func feedbackWithDecisionNotice(repo, headSHA string) PRFeedbackEvidence {
 		Author: "courier[bot]", CreatedAt: "2026-02-05T04:06:00Z", UpdatedAt: "2026-02-05T04:06:00Z",
 		Body: forge.CourierNoticeMarkerPrefix + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->\n\n**Courier needs a decision** (run earlier-attempt)",
 	}}
-	verdict, evidence := ClassifyPRFeedback(repo, reviews, comments, nil, headSHA, PRFeedbackTrust{})
-	return PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}
+	return ClassifyPRFeedback(repo, reviews, comments, nil, headSHA, PRFeedbackTrust{})
 }
 
 // A forge read that never completed on the durable already-addressed report
@@ -1350,9 +1395,9 @@ func TestDeclaredNoChangeTrustedReviewerTimeline(t *testing.T) {
 				if repo != timelineRepo || number != 359 || headSHA != timelineHead {
 					t.Errorf("resolver read %q #%d head %q, want %q #359 head %s", repo, number, headSHA, timelineRepo, timelineHead)
 				}
-				verdict, evidence := ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, PRFeedbackTrust{Policy: tt.policy, Author: timelineAuthor})
-				settledEvidence = evidence
-				return PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
+				classified := ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, PRFeedbackTrust{Policy: tt.policy, Author: timelineAuthor})
+				settledEvidence = classified.Evidence
+				return classified, nil
 			})
 			item := &admissionSource{}
 			run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)

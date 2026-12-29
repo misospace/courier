@@ -571,7 +571,13 @@ on the run branch; the declaration never substitutes for that check (#169):
       questions were answered; it hands the round back for one re-review. The
       durable wait record is written before the post, so a failed patch or a
       controller restart never posts a second notice, and a post lost after the
-      record ends in the bound's ending, not a replay. The run holds its verification
+      record ends in the bound's ending, not a replay. The guard is per round
+      and survives reissue: a fresh run holds no status record, so the posted
+      notice itself is the durable guard — the classification flags an
+      answered round that already carries a follow-up notice on the forge, and
+      a reissued attempt on the same head ends as an operational failure
+      instead of posting the notice again. A timed notice on an earlier
+      round does not suppress a new one. The run holds its verification
       wait, re-reading the forge review state as fresh evidence on every wake under
       the same settlement gate: a resolved reading settles the already-addressed
       outcome, and once

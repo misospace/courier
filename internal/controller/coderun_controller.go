@@ -2306,6 +2306,14 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 	case PRFeedbackResolved:
 		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
 	case PRFeedbackAnsweredQuestions:
+		if evidence.ReviewerFollowUpPosted {
+			// The forge already carries this round's notice: a fresh
+			// attempt must not post it again. The durable guard is the
+			// notice itself, since a reissued run holds no status record.
+			log.FromContext(ctx).V(1).Info("answered no-change round already carries a reviewer follow-up notice; ending as no progress",
+				"run", run.Name, "pr", pr)
+			return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; the reviewer follow-up for these questions was already posted, so the round is not handed back again")
+		}
 		return r.startReviewerFollowUp(ctx, run, pr, headSHA, evidence)
 	case PRFeedbackUnresolved:
 		// Standing actionable feedback is unresolved work, not a decision:
