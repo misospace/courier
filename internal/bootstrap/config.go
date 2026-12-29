@@ -39,6 +39,16 @@ const (
 	// name, mirroring the CRD's own MaxLength on spec.escalation.target,
 	// which counts Unicode code points.
 	maxEscalationTarget = 253
+	// Capacity-parking bounds mirror the CRD's own capacityParking fields.
+	minCapacityParkSeconds      = 60
+	maxCapacityParkSeconds      = 604800
+	defaultCapacityParkSeconds  = 3600
+	minCapacityWakeAttempts     = 1
+	maxCapacityWakeAttempts     = 10
+	defaultCapacityWakeAttempts = 3
+	minCapacityProbeSeconds     = 5
+	maxCapacityProbeSeconds     = 3600
+	defaultCapacityProbeSeconds = 60
 )
 
 // Profile is the bootstrap-config form of a deployment-managed LaneProfile.
@@ -55,6 +65,9 @@ type Profile struct {
 	// CapacityGroup names the shared execution-capacity pool this lane
 	// draws from (#327); empty means the lane is its own capacity identity.
 	CapacityGroup string `json:"capacityGroup,omitempty"`
+	// CapacityParking opts this lane into resumable capacity parking (#934);
+	// nil leaves the existing capacity-recovery path unchanged.
+	CapacityParking *courierv1alpha1.CapacityParkingPolicy `json:"capacityParking,omitempty"`
 	// Context declares the per-role context budgets for this lane (#243,
 	// #295); nil means no declared budget. Same bounds as the CRD field it
 	// mirrors; resolution stays in internal/harness.
@@ -185,6 +198,11 @@ func Parse(data []byte) ([]Profile, error) {
 				return nil, err
 			}
 		}
+		if profile.CapacityParking != nil {
+			if err := normalizeCapacityParking(name, profile.CapacityParking); err != nil {
+				return nil, err
+			}
+		}
 		if profile.CIRepair != nil {
 			if err := normalizeCIRepair(name, profile.CIRepair); err != nil {
 				return nil, err
@@ -241,6 +259,27 @@ func normalizeEscalation(name string, policy *courierv1alpha1.EscalationPolicy) 
 	}
 	if utf8.RuneCountInString(policy.Target) > maxEscalationTarget {
 		return fmt.Errorf("bootstrap profile %q: escalation.target must be at most %d characters", name, maxEscalationTarget)
+	}
+	return nil
+}
+
+// normalizeCapacityParking validates the lane's opt-in capacity-parking
+// policy against the same bounds the CRD enforces and mirrors its defaults.
+func normalizeCapacityParking(name string, policy *courierv1alpha1.CapacityParkingPolicy) error {
+	if policy.MaxParkSeconds == 0 {
+		policy.MaxParkSeconds = defaultCapacityParkSeconds
+	} else if policy.MaxParkSeconds < minCapacityParkSeconds || policy.MaxParkSeconds > maxCapacityParkSeconds {
+		return fmt.Errorf("bootstrap profile %q: capacityParking.maxParkSeconds %d outside [%d,%d]", name, policy.MaxParkSeconds, minCapacityParkSeconds, maxCapacityParkSeconds)
+	}
+	if policy.MaxWakeAttempts == 0 {
+		policy.MaxWakeAttempts = defaultCapacityWakeAttempts
+	} else if policy.MaxWakeAttempts < minCapacityWakeAttempts || policy.MaxWakeAttempts > maxCapacityWakeAttempts {
+		return fmt.Errorf("bootstrap profile %q: capacityParking.maxWakeAttempts %d outside [%d,%d]", name, policy.MaxWakeAttempts, minCapacityWakeAttempts, maxCapacityWakeAttempts)
+	}
+	if policy.ProbeIntervalSeconds == 0 {
+		policy.ProbeIntervalSeconds = defaultCapacityProbeSeconds
+	} else if policy.ProbeIntervalSeconds < minCapacityProbeSeconds || policy.ProbeIntervalSeconds > maxCapacityProbeSeconds {
+		return fmt.Errorf("bootstrap profile %q: capacityParking.probeIntervalSeconds %d outside [%d,%d]", name, policy.ProbeIntervalSeconds, minCapacityProbeSeconds, maxCapacityProbeSeconds)
 	}
 	return nil
 }

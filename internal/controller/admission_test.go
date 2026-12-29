@@ -371,32 +371,36 @@ func (w fakeStatusWriter) PatchStatusObserved(ctx context.Context, name types.Na
 func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedName, patch []byte) error {
 	var document struct {
 		Status struct {
-			Phase                           courierv1alpha1.Phase              `json:"phase,omitempty"`
-			Branch                          *string                            `json:"branch,omitempty"`
-			HeadRepo                        *string                            `json:"headRepo,omitempty"`
-			HeadSHA                         *string                            `json:"headSHA,omitempty"`
-			PR                              string                             `json:"pr,omitempty"`
-			SourceReceipt                   *string                            `json:"sourceReceipt,omitempty"`
-			AdmittedAt                      *metav1.Time                       `json:"admittedAt,omitempty"`
-			StartedAt                       *metav1.Time                       `json:"startedAt,omitempty"`
-			FinishedAt                      *metav1.Time                       `json:"finishedAt,omitempty"`
-			PhaseEnteredAt                  *metav1.Time                       `json:"phaseEnteredAt,omitempty"`
-			WaitDuration                    string                             `json:"waitDuration,omitempty"`
-			RunDuration                     string                             `json:"runDuration,omitempty"`
-			CheckFingerprint                *string                            `json:"checkFingerprint,omitempty"`
-			FailedCheckFingerprint          *string                            `json:"failedCheckFingerprint,omitempty"`
-			DeclaredNoChange                *bool                              `json:"declaredNoChange,omitempty"`
-			LifecycleReportRetryToken       *string                            `json:"lifecycleReportRetryToken,omitempty"`
-			LifecycleReportActiveRetryToken *string                            `json:"lifecycleReportActiveRetryToken,omitempty"`
-			Restarts                        *int                               `json:"restarts,omitempty"`
-			Conditions                      []metav1.Condition                 `json:"conditions,omitempty"`
-			PublicationPolicy               *courierv1alpha1.PublicationPolicy `json:"publicationPolicy,omitempty"`
-			RetryRequest                    *courierv1alpha1.RetryRequest      `json:"retryRequest"`
+			Phase                           courierv1alpha1.Phase                    `json:"phase,omitempty"`
+			Branch                          *string                                  `json:"branch,omitempty"`
+			HeadRepo                        *string                                  `json:"headRepo,omitempty"`
+			HeadSHA                         *string                                  `json:"headSHA,omitempty"`
+			PR                              string                                   `json:"pr,omitempty"`
+			SourceReceipt                   *string                                  `json:"sourceReceipt,omitempty"`
+			AdmittedAt                      *metav1.Time                             `json:"admittedAt,omitempty"`
+			StartedAt                       *metav1.Time                             `json:"startedAt,omitempty"`
+			FinishedAt                      *metav1.Time                             `json:"finishedAt,omitempty"`
+			PhaseEnteredAt                  *metav1.Time                             `json:"phaseEnteredAt,omitempty"`
+			WaitDuration                    string                                   `json:"waitDuration,omitempty"`
+			RunDuration                     string                                   `json:"runDuration,omitempty"`
+			CheckFingerprint                *string                                  `json:"checkFingerprint,omitempty"`
+			FailedCheckFingerprint          *string                                  `json:"failedCheckFingerprint,omitempty"`
+			DeclaredNoChange                *bool                                    `json:"declaredNoChange,omitempty"`
+			LifecycleReportRetryToken       *string                                  `json:"lifecycleReportRetryToken,omitempty"`
+			LifecycleReportActiveRetryToken *string                                  `json:"lifecycleReportActiveRetryToken,omitempty"`
+			Restarts                        *int                                     `json:"restarts,omitempty"`
+			Conditions                      []metav1.Condition                       `json:"conditions,omitempty"`
+			PublicationPolicy               *courierv1alpha1.PublicationPolicy       `json:"publicationPolicy,omitempty"`
+			RetryRequest                    *courierv1alpha1.RetryRequest            `json:"retryRequest"`
+			WorkspaceSafety                 *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
+			NativeResult                    *courierv1alpha1.NativeResult            `json:"nativeResult,omitempty"`
 			// Raw messages: a merge patch clears these records with an
 			// explicit null, so presence must be distinguished from absence.
-			CIRepair     json.RawMessage `json:"ciRepair"`
-			CISettlement json.RawMessage `json:"ciSettlement"`
-			Escalation   json.RawMessage `json:"escalation"`
+			CIRepair           json.RawMessage `json:"ciRepair"`
+			CISettlement       json.RawMessage `json:"ciSettlement"`
+			Escalation         json.RawMessage `json:"escalation"`
+			CapacityPark       json.RawMessage `json:"capacityPark"`
+			TerminalDiagnostic json.RawMessage `json:"terminalDiagnostic"`
 		} `json:"status"`
 	}
 	if err := json.Unmarshal(patch, &document); err != nil {
@@ -468,6 +472,34 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 	}
 	if document.Status.PublicationPolicy != nil {
 		run.Status.PublicationPolicy = document.Status.PublicationPolicy
+	}
+	if document.Status.WorkspaceSafety != nil {
+		run.Status.WorkspaceSafety = document.Status.WorkspaceSafety
+	}
+	if document.Status.NativeResult != nil {
+		run.Status.NativeResult = document.Status.NativeResult
+	}
+	if document.Status.CapacityPark != nil {
+		if string(document.Status.CapacityPark) == "null" {
+			run.Status.CapacityPark = nil
+		} else {
+			park := &courierv1alpha1.CapacityParkState{}
+			if err := json.Unmarshal(document.Status.CapacityPark, park); err != nil {
+				return err
+			}
+			run.Status.CapacityPark = park
+		}
+	}
+	if document.Status.TerminalDiagnostic != nil {
+		if string(document.Status.TerminalDiagnostic) == "null" {
+			run.Status.TerminalDiagnostic = nil
+		} else {
+			diagnostic := &courierv1alpha1.TerminalDiagnostic{}
+			if err := json.Unmarshal(document.Status.TerminalDiagnostic, diagnostic); err != nil {
+				return err
+			}
+			run.Status.TerminalDiagnostic = diagnostic
+		}
 	}
 	// retryRequest is always serialized with reason and settledAt present, so a
 	// whole-object assignment matches the real merge-patch behavior for every

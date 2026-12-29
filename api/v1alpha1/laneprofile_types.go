@@ -101,6 +101,15 @@ type LaneProfileSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	CapacityGroup string `json:"capacityGroup,omitempty"`
 
+	// CapacityParking opts native runs on this lane into resumable capacity
+	// parking (#934): on confirmed provider-capacity exhaustion, an eligible
+	// checkpoint and drained writers are parked outside lane capacity and
+	// resumed after the capacity cooldown, with bounded probes and wake
+	// attempts. Nil leaves every run on its existing terminal capacity-recovery
+	// path, unchanged.
+	// +optional
+	CapacityParking *CapacityParkingPolicy `json:"capacityParking,omitempty"`
+
 	// Context declares the per-role context budgets the harness enforces on
 	// runs in this lane (#243, #295). An absent Context leaves the harness
 	// owning no budget and the executor's default compaction standing. The
@@ -170,6 +179,39 @@ type LaneProfileSpec struct {
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +kubebuilder:validation:items:MaxLength=63
 	Skills []string `json:"skills,omitempty"`
+}
+
+// CapacityParkingPolicy is a lane's opt-in resumable capacity-parking policy
+// (#934). It carries declarations only: the operator owns the park record,
+// provider-scoped cooldown/probe with jitter, admission checks, and bounded
+// fallback to the existing capacity-recovery handoff. Zero fields take the
+// documented defaults.
+type CapacityParkingPolicy struct {
+	// MaxParkSeconds bounds how long one park may wait before falling back to
+	// the existing capacity-recovery handoff. Omitted uses the default (3600).
+	// +kubebuilder:default=3600
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=604800
+	// +optional
+	MaxParkSeconds int `json:"maxParkSeconds,omitempty"`
+
+	// MaxWakeAttempts bounds how many times one park may relaunch the run
+	// before falling back to the existing capacity-recovery handoff. Omitted
+	// uses the default (3).
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10
+	// +optional
+	MaxWakeAttempts int `json:"maxWakeAttempts,omitempty"`
+
+	// ProbeIntervalSeconds is the base cadence for bounded provider-scoped
+	// waiting probes while the capacity cooldown is active. Omitted uses the
+	// default (60). A deterministic per-run jitter is added to each probe.
+	// +kubebuilder:default=60
+	// +kubebuilder:validation:Minimum=5
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	ProbeIntervalSeconds int `json:"probeIntervalSeconds,omitempty"`
 }
 
 // ReasoningEffort is one declared reasoning-effort level: Courier's

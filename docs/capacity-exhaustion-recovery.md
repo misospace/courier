@@ -136,6 +136,48 @@ Try the least invasive option that fits what you confirmed.
    5. **Let discovery run.** The source offers the fresh attempt and
       Courier materializes it as a new run. The lost run stays retained.
 
+## Resumable capacity parking and fallback
+
+A lane with `spec.capacityParking` can park a confirmed native
+`capacity_exhausted` ending without settling the source attempt. Read
+`status.capacityPark` or `capacityPark` on the run detail to see the state, wait
+reason, checkpoint validity, parked age, wake reason, and recovery result.
+
+The operator parks only when the run has a bounded checkpoint and trusted
+`empty` or `pushed` workspace-safety evidence. It waits until every other run
+pod and writer is drained. It then keeps the run in `BlockedExternal` outside
+lane capacity and renews source ownership through the optional
+`CapacityOwnershipRetainer` capability. A probe runs at `nextProbeAt` with
+jitter. A wake requires valid ownership, available lane concurrency, no active
+capacity cooldown or external-capacity block, unchanged lane model and context,
+and no operator suspension or cancellation.
+
+When a condition prevents parking or wakes fail, the run uses the existing
+capacity-recovery handoff:
+
+- If the checkpoint is missing, corrupt, over bounds, or backed by `dirty` or
+  `unknown` workspace evidence, `capacityPark.checkpointValid` is false and
+  the run uses the existing fenced handoff. It does not resume the checkpoint.
+- If the adapter lacks `CapacityOwnershipRetainer`, the operator settles the
+  attempt through `CapacityRecovery`. A valid checkpoint is marked
+  `resumeEligible`. A successor may use it only after a fresh valid claim
+  matches the immutable goal, repository, branch, lane model and context, and
+  source work identity.
+- If ownership renewal is stale, unsupported, or unavailable, the park
+  abandons to the existing handoff. A stale or superseded authority never
+  resumes.
+- If the park reaches `maxParkSeconds` or `maxWakeAttempts`, or the operator
+  cancels it, the park abandons to the existing handoff and does not resume
+  the checkpoint.
+- If the lane is suspended, the park waits without spending a wake attempt. If
+  the capacity cooldown is active, the next probe is after the cooldown with
+  jitter. Both conditions remain authoritative until they clear.
+
+An operator can inspect `status.conditions` for `CapacityRecovery` and
+`LaneProfile.status.capacityCooldown` for the lane cooldown. Do not delete a
+parked run while ownership is retained. Settle or cancel it through the
+existing controls.
+
 ## What not to do
 
 - **Do not clear the hold by hand.** The `UnsafeWork` condition is the

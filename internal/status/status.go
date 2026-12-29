@@ -422,6 +422,10 @@ type OperatorPatch struct {
 	// the patch carries an explicit null.
 	// +optional
 	CIPark *courierv1alpha1.CIParkState `json:"cipark,omitempty"`
+	// CapacityPark is the operator-owned resumable-capacity-park record (#934).
+	// It follows the same clear semantics as CIPark.
+	// +optional
+	CapacityPark *courierv1alpha1.CapacityParkState `json:"capacityPark,omitempty"`
 	// CIRepair is the operator-owned repair context (#494). It follows the
 	// same clear semantics as CIPark: assign the pointer to set the record
 	// and call ClearCIRepair to remove it.
@@ -458,6 +462,8 @@ type OperatorPatch struct {
 	// may be encoded as an explicit null, because an omitted key leaves the
 	// persisted record untouched.
 	clearCIPark                   bool
+	clearCapacityPark             bool
+	clearTerminalDiagnostic       bool
 	clearCIRepair                 bool
 	clearCISettlement             bool
 	clearCIParkDeferral           bool
@@ -478,6 +484,8 @@ func (p OperatorPatch) MarshalJSON() ([]byte, error) {
 	document := struct {
 		alias
 		CIPark                   json.RawMessage `json:"cipark,omitempty"`
+		CapacityPark             json.RawMessage `json:"capacityPark,omitempty"`
+		TerminalDiagnostic       json.RawMessage `json:"terminalDiagnostic,omitempty"`
 		CIRepair                 json.RawMessage `json:"ciRepair,omitempty"`
 		CISettlement             json.RawMessage `json:"ciSettlement,omitempty"`
 		CIParkDeferral           json.RawMessage `json:"ciparkDeferral,omitempty"`
@@ -497,6 +505,8 @@ func (p OperatorPatch) MarshalJSON() ([]byte, error) {
 		marshal func(any) ([]byte, error)
 	}{
 		{&document.CIPark, p.CIPark != nil, p.CIPark, p.clearCIPark, "cipark", json.Marshal},
+		{&document.CapacityPark, p.CapacityPark != nil, p.CapacityPark, p.clearCapacityPark, "capacityPark", json.Marshal},
+		{&document.TerminalDiagnostic, p.TerminalDiagnostic != nil, p.TerminalDiagnostic, p.clearTerminalDiagnostic, "terminalDiagnostic", json.Marshal},
 		{&document.CIRepair, p.CIRepair != nil, p.CIRepair, p.clearCIRepair, "ciRepair", json.Marshal},
 		{&document.CISettlement, p.CISettlement != nil, p.CISettlement, p.clearCISettlement, "ciSettlement", json.Marshal},
 		{&document.CIParkDeferral, p.CIParkDeferral != nil, p.CIParkDeferral, p.clearCIParkDeferral, "ciparkDeferral", json.Marshal},
@@ -571,6 +581,19 @@ func (p *OperatorPatch) ClearCIPark() {
 // ClearCIRepair emits an explicit JSON null for the repair context, clearing
 // it: a merge patch leaves an omitted nested object untouched, so only null
 // removes it.
+// ClearCapacityPark emits an explicit JSON null for the capacity-park record.
+func (p *OperatorPatch) ClearCapacityPark() {
+	p.CapacityPark = nil
+	p.clearCapacityPark = true
+}
+
+// ClearTerminalDiagnostic emits an explicit JSON null for the terminal
+// diagnostic, used only when a capacity park resumes the same run.
+func (p *OperatorPatch) ClearTerminalDiagnostic() {
+	p.TerminalDiagnostic = nil
+	p.clearTerminalDiagnostic = true
+}
+
 func (p *OperatorPatch) ClearCIRepair() {
 	p.CIRepair = nil
 	p.clearCIRepair = true

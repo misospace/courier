@@ -343,6 +343,7 @@ type RunDetail struct {
 	Incarnation CoordinatorIncarnationHealth `json:"incarnation"`
 
 	Checkpoint        CheckpointHealth      `json:"checkpoint"`
+	CapacityPark      *CapacityParkHealth   `json:"capacityPark,omitempty"`
 	CIPark            *CIParkHealth         `json:"ciPark,omitempty"`
 	LifecycleReport   LifecycleReportHealth `json:"lifecycleReport"`
 	SourceAttempt     SourceAttemptHealth   `json:"sourceAttempt"`
@@ -485,6 +486,35 @@ type PublicationHealth struct {
 	HasCheckFingerprint       bool   `json:"hasCheckFingerprint"`
 	HasFailedCheckFingerprint bool   `json:"hasFailedCheckFingerprint"`
 	DeclaredNoChange          bool   `json:"declaredNoChange"`
+}
+
+// CapacityParkHealth projects the bounded resumable-capacity-park record
+// (#934): wait reason, checkpoint validity, parked age, wake reason, and
+// recovery result. Raw source receipts and checkpoint contents are never
+// projected.
+type CapacityParkHealth struct {
+	State              string       `json:"state"`
+	ParkedAt           *metav1.Time `json:"parkedAt,omitempty"`
+	ParkedAgeSeconds   int64        `json:"parkedAgeSeconds,omitempty"`
+	WaitReason         string       `json:"waitReason,omitempty"`
+	NextProbeAt        *metav1.Time `json:"nextProbeAt,omitempty"`
+	CheckpointValid    bool         `json:"checkpointValid"`
+	CheckpointDigest   string       `json:"checkpointDigest,omitempty"`
+	WorkState          string       `json:"workState,omitempty"`
+	Branch             string       `json:"branch,omitempty"`
+	HeadSHA            string       `json:"headSHA,omitempty"`
+	LastCommit         string       `json:"lastCommit,omitempty"`
+	SourceOwnership    string       `json:"sourceOwnership,omitempty"`
+	SourceGeneration   string       `json:"sourceGeneration,omitempty"`
+	OwnershipExpiresAt *metav1.Time `json:"ownershipExpiresAt,omitempty"`
+	WritersDrained     bool         `json:"writersDrained"`
+	WakeAttempts       int          `json:"wakeAttempts"`
+	MaxWakeAttempts    int          `json:"maxWakeAttempts,omitempty"`
+	LastWakeReason     string       `json:"lastWakeReason,omitempty"`
+	LastWakeAt         *metav1.Time `json:"lastWakeAt,omitempty"`
+	RecoveryResult     string       `json:"recoveryResult,omitempty"`
+	LastRecoveryAt     *metav1.Time `json:"lastRecoveryAt,omitempty"`
+	ResumeEligible     bool         `json:"resumeEligible,omitempty"`
 }
 
 // CIParkHealth projects Status.CIPark.

@@ -372,6 +372,7 @@ func (r *CoderRunReconciler) recordCapacityCooldownLane(ctx context.Context, run
 // carries it.
 func (r *CoderRunReconciler) setCapacityRecovery(ctx context.Context, run *courierv1alpha1.CoderRun, statusValue metav1.ConditionStatus, reason, message string) error {
 	before := run.DeepCopy()
+	r.noteCapacityParkSettlement(run, statusValue, reason)
 	apimeta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               courierv1alpha1.ConditionCapacityRecovery,
 		Status:             statusValue,
