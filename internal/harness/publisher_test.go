@@ -14,6 +14,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1579,6 +1581,122 @@ func TestHasPublishableWorkTrueAfterIntegrate(t *testing.T) {
 	}
 	if !has {
 		t.Fatal("an engine with integrated work beyond the seed tip must report publishable work")
+	}
+}
+
+type stageImport struct {
+	proposed string
+	expected string
+}
+
+type stageCallLog struct {
+	mu        sync.Mutex
+	imports   []stageImport
+	publishes int
+}
+
+func (l *stageCallLog) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.imports, l.publishes = nil, 0
+}
+
+func (l *stageCallLog) counts() ([]stageImport, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]stageImport(nil), l.imports...), l.publishes
+}
+
+// stageEngine builds an engine whose broker client talks through a counting
+// proxy to the fixture's real broker, so a test can observe the import and
+// publication routes StageUnpublishedWork does or does not take.
+func stageEngine(t *testing.T, f *brokerFixture) (*PublicationEngine, *stageCallLog) {
+	t.Helper()
+	log := &stageCallLog{}
+	target, err := url.Parse(f.server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.mu.Lock()
+		switch r.URL.Path {
+		case brokerPathImport:
+			log.imports = append(log.imports, stageImport{proposed: r.Header.Get(headerProposedOID), expected: r.Header.Get(headerExpectedTip)})
+		case brokerPathPublish:
+			log.publishes++
+		}
+		log.mu.Unlock()
+		proxy.ServeHTTP(w, r)
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	dir := filepath.Join(t.TempDir(), "integration")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("integration tree directory: %v", err)
+	}
+	gitCmd(t, dir, "init", "--quiet", "--initial-branch", "integration")
+	gitCmd(t, dir, "config", "gc.auto", "0")
+	gitCmd(t, dir, "config", "gc.autoDetach", "false")
+	engine, err := NewPublicationEngine(&BrokerClient{BaseURL: server.URL, TokenSource: NewStaticBrokerTokenSource([]byte("valid-token")), HTTP: server.Client()}, NewIntegrator(dir, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return engine, log
+}
+
+// TestStageUnpublishedWorkAtSeedTipStagesNothing pins the no-work side: at
+// the seed tip there is nothing to stage, so no import and no publication
+// route is taken.
+func TestStageUnpublishedWorkAtSeedTipStagesNothing(t *testing.T) {
+	f := newBrokerFixture(t)
+	engine, log := stageEngine(t, f)
+	f.prepare(t, engine)
+	log.reset()
+	head, err := engine.StageUnpublishedWork(context.Background())
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if head != "" {
+		t.Fatalf("staged head = %q, want empty at the seed tip", head)
+	}
+	imports, publishes := log.counts()
+	if len(imports) != 0 || publishes != 0 {
+		t.Fatalf("imports = %v publishes = %d, want none at the seed tip", imports, publishes)
+	}
+}
+
+// TestStageUnpublishedWorkImportsWithoutPublishing pins the changed side:
+// the bundle is imported against the seed tip as expected tip, the staged
+// head is returned, and the publication route is never called — the remote
+// work ref stays at the seed tip.
+func TestStageUnpublishedWorkImportsWithoutPublishing(t *testing.T) {
+	f := newBrokerFixtureWithWorkRef(t, true)
+	engine, log := stageEngine(t, f)
+	tip := f.prepare(t, engine)
+	bundle := f.workerBundle(tip, "b1", "c.txt", "work\n", engine)
+	integration, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle))
+	if err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	log.reset()
+	head, err := engine.StageUnpublishedWork(context.Background())
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if head != integration.Commit {
+		t.Fatalf("staged head = %q, want the integrated commit %q", head, integration.Commit)
+	}
+	imports, publishes := log.counts()
+	if len(imports) != 1 || imports[0].proposed != integration.Commit || imports[0].expected != tip {
+		t.Fatalf("imports = %+v, want one import of %s against expected tip %s", imports, integration.Commit, tip)
+	}
+	if publishes != 0 {
+		t.Fatalf("publishes = %d, want none: staging never publishes", publishes)
+	}
+	remote, exists, err := f.remoteWorkTip()
+	if err != nil || !exists || remote != tip {
+		t.Fatalf("remote work tip = %q (exists %v, err %v), want the seed tip %q: staging must not move the work ref", remote, exists, err, tip)
 	}
 }
 

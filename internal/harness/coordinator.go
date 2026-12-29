@@ -1411,13 +1411,21 @@ func (c *Coordinator) finish(ctx context.Context, inv executor.Invocation, outco
 				if err := c.postFixPRSummary(ctx, body); err != nil {
 					var blocked *PublicationBlockedError
 					if errors.As(err, &blocked) {
+						reason := blocked.Error()
+						if head, staged := c.preserveUnpublishedFixPRWork(ctx, inv); staged {
+							reason += stagedUnpublishedWorkNote(head)
+						}
 						return executor.HarnessResult{
 							Kind:    courierv1alpha1.NativeResultBlockedExternal,
 							Outcome: executor.OutcomeBlockedExternal,
-							Reason:  blocked.Error(),
+							Reason:  reason,
 						}
 					}
-					return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Err: fmt.Errorf("harness: fix-pr summary comment failed: %w", err)}
+					note := ""
+					if head, staged := c.preserveUnpublishedFixPRWork(ctx, inv); staged {
+						note = stagedUnpublishedWorkNote(head)
+					}
+					return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Outcome: outcome, Reason: note, Err: fmt.Errorf("harness: fix-pr summary comment failed: %w", err)}
 				}
 			}
 		}
@@ -1652,6 +1660,12 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 		// round never declared is never fabricated in its place.
 		body := fixPRSummaryBody(inv, declaredSummary, c.preparedWorkHead(ctx))
 		if body == "" {
+			if head, staged := c.preserveUnpublishedFixPRWork(ctx, inv); staged {
+				return executor.HarnessResult{
+					Kind:   courierv1alpha1.NativeResultNeedsHuman,
+					Reason: "soft stop: the round held locally integrated work but declared no round summary; a fix-pr round publishes only behind its declared summary, so the work was not published" + stagedUnpublishedWorkNote(head),
+				}
+			}
 			return executor.HarnessResult{
 				Kind:   courierv1alpha1.NativeResultNeedsHuman,
 				Reason: "soft stop: the round held locally integrated work but declared no round summary; a fix-pr round publishes only behind its declared summary, so the work was not published and remains only in this pod's local integration tree",
@@ -1660,26 +1674,42 @@ func (c *Coordinator) finishSoftStop(ctx context.Context, inv executor.Invocatio
 		if err := c.postFixPRSummary(ctx, body); err != nil {
 			var blocked *PublicationBlockedError
 			if errors.As(err, &blocked) {
+				reason := blocked.Error()
+				if head, staged := c.preserveUnpublishedFixPRWork(ctx, inv); staged {
+					reason += stagedUnpublishedWorkNote(head)
+				}
 				return executor.HarnessResult{
 					Kind:    courierv1alpha1.NativeResultBlockedExternal,
 					Outcome: executor.OutcomeBlockedExternal,
-					Reason:  blocked.Error(),
+					Reason:  reason,
 				}
 			}
-			return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: soft stop summary comment failed: %w", err)}
+			note := ""
+			if head, staged := c.preserveUnpublishedFixPRWork(ctx, inv); staged {
+				note = stagedUnpublishedWorkNote(head)
+			}
+			return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Reason: note, Err: fmt.Errorf("harness: soft stop summary comment failed: %w", err)}
 		}
 	}
 	publication, err := c.publisher.Publish(ctx)
 	if err != nil {
 		var blocked *PublicationBlockedError
 		if errors.As(err, &blocked) {
+			reason := blocked.Error()
+			if head, staged := c.preserveUnpublishedFixPRWork(ctx, inv); staged {
+				reason += stagedUnpublishedWorkNote(head)
+			}
 			return executor.HarnessResult{
 				Kind:    courierv1alpha1.NativeResultBlockedExternal,
 				Outcome: executor.OutcomeBlockedExternal,
-				Reason:  blocked.Error(),
+				Reason:  reason,
 			}
 		}
-		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Err: fmt.Errorf("harness: soft stop publication failed: %w", err)}
+		note := ""
+		if head, staged := c.preserveUnpublishedFixPRWork(ctx, inv); staged {
+			note = stagedUnpublishedWorkNote(head)
+		}
+		return executor.HarnessResult{Kind: courierv1alpha1.NativeResultInfrastructureFailed, Reason: note, Err: fmt.Errorf("harness: soft stop publication failed: %w", err)}
 	}
 	if inv.Mode == courierv1alpha1.ModeFixPR && len(c.briefs.CompletedBriefs()) > 0 {
 		// This publication is the round's first push too, so the durable
@@ -1727,6 +1757,36 @@ func (c *Coordinator) publishableLocalWork(ctx context.Context) (bool, error) {
 	return checker.HasPublishableWork(ctx)
 }
 
+// preserveUnpublishedFixPRWork stages a fix-pr round's locally integrated
+// work durably in the broker. It publishes nothing and never overrides the
+// ending that calls it, and it writes no checkpoint: a checkpoint's
+// CompletedBriefs name published work, so staging is recorded in the ending's
+// reason, never as a completed brief.
+func (c *Coordinator) preserveUnpublishedFixPRWork(ctx context.Context, inv executor.Invocation) (string, bool) {
+	if inv.Mode != courierv1alpha1.ModeFixPR || c.publisher == nil {
+		return "", false
+	}
+	stager, ok := c.publisher.(UnpublishedWorkStager)
+	if !ok {
+		return "", false
+	}
+	hasWork, err := c.publishableLocalWork(ctx)
+	if err != nil || !hasWork {
+		return "", false
+	}
+	head, err := stager.StageUnpublishedWork(ctx)
+	if err != nil || head == "" {
+		return "", false
+	}
+	return head, true
+}
+
+// stagedUnpublishedWorkNote states that unpublished work was staged durably
+// in the broker and was not published.
+func stagedUnpublishedWorkNote(head string) string {
+	return fmt.Sprintf(" the round's locally integrated work was staged durably in the broker (broker import at head %s); the work was not published", head)
+}
+
 // unpublishedLocalFixPRWorkNote returns the honest note a declared non-changes
 // ending carries when the round still holds locally integrated work it could
 // not publish: a fix-pr round publishes only behind its declared round summary
@@ -1743,6 +1803,9 @@ func (c *Coordinator) publishableLocalWork(ctx context.Context) (bool, error) {
 func (c *Coordinator) unpublishedLocalFixPRWorkNote(ctx context.Context, inv executor.Invocation) string {
 	if inv.Mode != courierv1alpha1.ModeFixPR || c.publisher == nil {
 		return ""
+	}
+	if head, staged := c.preserveUnpublishedFixPRWork(ctx, inv); staged {
+		return stagedUnpublishedWorkNote(head)
 	}
 	checker, ok := c.publisher.(PublishableWorkChecker)
 	if !ok {
@@ -2440,7 +2503,13 @@ func (c *Coordinator) packAndIntegrate(ctx context.Context, brief Brief, dispatc
 	}
 	if c.mode == courierv1alpha1.ModeFixPR {
 		// The round publishes once, at the end: the integrated commit stays
-		// local until the round's summary has landed.
+		// unpublished until the round's summary has landed, but it is staged
+		// durably in the broker so an ending before publication does not lose it.
+		if stager, ok := c.publisher.(UnpublishedWorkStager); ok {
+			if _, err := stager.StageUnpublishedWork(ctx); err != nil {
+				return Integration{}, err
+			}
+		}
 		return integration, nil
 	}
 	if _, err := c.publisher.Publish(ctx); err != nil {

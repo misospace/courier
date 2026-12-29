@@ -1815,7 +1815,10 @@ admission anchor or the control pod's own integration tree holds work the
 remote never received, then republish through the broker (whose re-confirm is
 idempotent); a fix-pr round publishes such local work only behind its
 declared round summary, and a stop over integrated work with no declared
-summary parks NeedsHuman and records the unpublished work; otherwise
+summary parks NeedsHuman and records the unpublished work. Integrated fix-pr work is staged into the
+broker's private object store by the import step alone — never a push and never a published
+checkpoint — as it integrates and again on any pre-publication ending, so a pod loss retains the
+work broker-side rather than in the control pod's tree; otherwise
 `no_change_needed`. A broker publication block promotes
 the outcome to `blocked_external`. The latch, not the model, owns this decision
 and enforces exit.

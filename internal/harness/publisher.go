@@ -92,6 +92,16 @@ type IntegrationHeadProvider interface {
 	IntegrationHead(ctx context.Context) (string, error)
 }
 
+// UnpublishedWorkStager is the publication engine's optional seam that
+// durably stages integrated-but-unpublished work in the broker's private
+// object store without publishing it: the ImportBundle step of Publish
+// alone, never the push. The finish flow uses it to keep a fix-pr round's
+// work recoverable when an ending before publication would otherwise lose
+// it with the pod.
+type UnpublishedWorkStager interface {
+	StageUnpublishedWork(ctx context.Context) (string, error)
+}
+
 // PublicationEngine is the trusted control-side implementation of the
 // snapshot and publication seams: it seeds and renders snapshots from its
 // private integration tree, validates and integrates returned artifacts,
@@ -291,6 +301,33 @@ func (e *PublicationEngine) Publish(ctx context.Context) (Publication, error) {
 		expected = reconciled.expected
 	}
 	return Publication{}, &PublicationBlockedError{Reason: "the live work ref did not settle across reconciliation rounds; refusing to race it"}
+}
+
+// StageUnpublishedWork implements the UnpublishedWorkStager seam: it imports
+// the current integration bundle into the broker's private object store
+// against the same expected tip Publish would cite, and returns the head it
+// staged. It never calls broker.Publish, so the work ref never moves ahead
+// of the round's declared summary. A head still at the seed tip stages
+// nothing and returns an empty head.
+func (e *PublicationEngine) StageUnpublishedWork(ctx context.Context) (string, error) {
+	if !e.seeded {
+		if _, err := e.seed(ctx); err != nil {
+			return "", err
+		}
+	}
+	head, bundle, err := e.tree.PublishBundle(ctx)
+	if err != nil {
+		return "", err
+	}
+	if head == e.seedTip {
+		return "", nil
+	}
+	if err := retriedCall(ctx, func(ctx context.Context) error {
+		return e.broker.ImportBundle(ctx, bundle, head, e.expectedTip())
+	}); err != nil {
+		return "", e.classify(err, "the unpublished-work staging import")
+	}
+	return head, nil
 }
 
 // HasPublishableWork implements the PublishableWorkChecker seam: it reports

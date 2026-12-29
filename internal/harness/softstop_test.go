@@ -781,3 +781,53 @@ func TestStatusReporterControlRequestAckPatchShape(t *testing.T) {
 		t.Fatalf("wire shape = %s, want the broker's controlRequestAck field name", raw)
 	}
 }
+
+// TestSoftStopNoSummaryStagesUnpublishedWork pins the preservation arm for
+// the no-declared-summary soft stop: the work is staged durably and
+// checkpointed without a LastCommit, and the ending stays NeedsHuman with
+// nothing published.
+func TestSoftStopNoSummaryStagesUnpublishedWork(t *testing.T) {
+	publisher := &stagingRoundPublisher{}
+	transport := &recordingStatusTransport{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: &Gateway{BaseURL: "http://unused.invalid"}, Bindings: testBindings(),
+		Publisher:           publisher,
+		Status:              NewStatusReporter(transport, testControlUID, testWorkerUID, 0),
+		WorkRefBeyondAnchor: func(context.Context) (bool, error) { return false, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.briefs.Register(Brief{ID: "b1", Role: "coder", Objective: "Do the work", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.briefs.RecordResult("b1", BriefResult{Summary: "work done", Commit: preparedHeadOne})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	result := coordinator.finishSoftStop(context.Background(), inv, "")
+	if result.Err != nil || result.Kind != courierv1alpha1.NativeResultNeedsHuman {
+		t.Fatalf("result = %+v, want the needs-human park for the unpublished local work", result)
+	}
+	if got := publisher.stagedCount(); got != 1 {
+		t.Fatalf("stages = %d, want one preservation stage", got)
+	}
+	if publisher.count() != 0 {
+		t.Fatalf("publishes = %d, want none: a fix-pr round publishes only behind its declared summary", publisher.count())
+	}
+	if bodies := publisher.bodies(); len(bodies) != 0 {
+		t.Fatalf("comments = %d, want none: no summary is fabricated", len(bodies))
+	}
+	for _, want := range []string{"staged durably", "broker", "not published", preparedHeadOne} {
+		if !strings.Contains(result.Reason, want) {
+			t.Fatalf("reason = %q, want it to record %q", result.Reason, want)
+		}
+	}
+	if strings.Contains(result.Reason, "local integration tree") {
+		t.Fatalf("reason = %q, want the staged record, not the local-tree note", result.Reason)
+	}
+	for _, patch := range transport.sent() {
+		if patch.Checkpoint != nil {
+			t.Fatalf("checkpoint write = %#v, want none: staged work is never a completed brief", patch)
+		}
+	}
+}

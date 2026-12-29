@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"sync"
@@ -202,6 +203,56 @@ func (p *roundPublisher) bodies() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]string(nil), p.comments...)
+}
+
+// stagingRoundPublisher is a roundPublisher that also stages unpublished
+// work, so tests can pin that integration stages before finish publishes.
+type stagingRoundPublisher struct {
+	roundPublisher
+	mu       sync.Mutex
+	staged   int
+	stageErr error
+}
+
+func (p *stagingRoundPublisher) StageUnpublishedWork(_ context.Context) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.staged++
+	if p.stageErr != nil {
+		return "", p.stageErr
+	}
+	return preparedHeadOne, nil
+}
+
+func (p *stagingRoundPublisher) stagedCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.staged
+}
+
+// stagingGatePublisher is a summaryGatePublisher that also stages
+// unpublished work, so finish-flow tests can pin staging without a push.
+type stagingGatePublisher struct {
+	*summaryGatePublisher
+	mu       sync.Mutex
+	staged   int
+	stageErr error
+}
+
+func (p *stagingGatePublisher) StageUnpublishedWork(_ context.Context) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.staged++
+	if p.stageErr != nil {
+		return "", p.stageErr
+	}
+	return preparedHeadOne, nil
+}
+
+func (p *stagingGatePublisher) stagedCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.staged
 }
 
 // TestFixPRRoundPublishesOnceAfterItsDeclaredSummary pins the round's
@@ -676,5 +727,172 @@ func TestOtherModesKeepThePerBriefPublishCadence(t *testing.T) {
 	}
 	if len(checkpoints) != 1 || checkpoints[0].LastCommit != preparedHeadOne {
 		t.Fatalf("checkpoint writes = %#v, want the brief's checkpoint naming the published commit", checkpoints)
+	}
+}
+
+// TestFixPRStagingIntegrationStagesBeforeFinish pins the staging cadence:
+// integration stages the work durably before finish, and the only durable
+// checkpoint is the round's published one — staged work is never recorded
+// as a completed brief.
+func TestFixPRStagingIntegrationCheckpointsWithoutLastCommit(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	worker.snapshotTip = "snap-tip"
+	worker.packArtifact = []byte("bundle-bytes")
+
+	gateway, _, cleanup := gatewayFor(
+		gatewayResponse{body: sse(
+			contentChunk("delegating"),
+			toolCallChunk(0, "call-1", toolDelegate, `{"id":"b1","role":"coder","objective":"Do the work","successCheck":"tests pass"}`),
+			finishChunk("tool_calls"),
+		)},
+		gatewayResponse{body: sse(
+			toolCallChunk(0, "call-2", toolShell, `{"command":"echo work"}`),
+			finishChunk("tool_calls"),
+		)},
+		gatewayResponse{body: sse(contentChunk("work done"), finishChunk("stop"))},
+		gatewayResponse{body: sse(contentChunk(`{"outcome":"changes","summary":"addressed the stale import; ran the unit tests"}`), finishChunk("stop"))},
+	)
+	defer cleanup()
+
+	publisher := &stagingRoundPublisher{}
+	transport := &recordingStatusTransport{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Snapshot:  snapshotProvider("snap-tip"),
+		Publisher: publisher,
+		Status:    NewStatusReporter(transport, testControlUID, testWorkerUID, 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+	result := coordinator.Run(context.Background(), inv)
+	if result.Kind != courierv1alpha1.NativeResultPublished || result.Outcome != executor.OutcomeChanges {
+		t.Fatalf("result = %+v, want a published changes ending", result)
+	}
+	if got := publisher.stagedCount(); got != 1 {
+		t.Fatalf("stages = %d, want the brief's one staging before finish", got)
+	}
+	if got := publisher.count(); got != 1 {
+		t.Fatalf("publishes = %d, want the round's one publication", got)
+	}
+	var checkpoints []StatusPatch
+	for _, patch := range transport.sent() {
+		if patch.Checkpoint != nil {
+			checkpoints = append(checkpoints, patch)
+		}
+	}
+	if len(checkpoints) != 1 || checkpoints[0].LastCommit != "remote-1" {
+		t.Fatalf("checkpoint writes = %#v, want only the published checkpoint naming the confirmed head", checkpoints)
+	}
+}
+
+// TestFixPRNonChangesEndingStagesUnpublishedWork pins the preservation arm: a
+// declared non-changes ending stages the work durably, keeps the declared
+// outcome, writes no checkpoint, and publishes nothing.
+func TestFixPRNonChangesEndingStagesAndCheckpoints(t *testing.T) {
+	publisher := &stagingGatePublisher{summaryGatePublisher: &summaryGatePublisher{hasWork: true}}
+	transport := &recordingStatusTransport{}
+	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+	if _, err := coordinator.briefs.Register(Brief{ID: "b1", Role: "coder", Objective: "Do the work", SuccessCheck: "tests pass"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.briefs.RecordResult("b1", BriefResult{Summary: "work done", Commit: preparedHeadOne})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which storage backend?", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultNeedsHuman || result.Outcome != executor.OutcomeNeedsDecision {
+		t.Fatalf("result = %+v, want the declared needs-human ending, never overridden", result)
+	}
+	if got := publisher.stagedCount(); got != 1 {
+		t.Fatalf("stages = %d, want one preservation stage", got)
+	}
+	if publisher.publishes != 0 || publisher.comments != 0 {
+		t.Fatalf("publishes = %d comments = %d, want none on a non-changes ending", publisher.publishes, publisher.comments)
+	}
+	for _, want := range []string{"staged durably", "broker", "not published", preparedHeadOne} {
+		if !strings.Contains(result.Reason, want) {
+			t.Fatalf("reason = %q, want it to record %q", result.Reason, want)
+		}
+	}
+	if strings.Contains(result.Reason, "local integration tree") {
+		t.Fatalf("reason = %q, want the staged record, not the local-tree note", result.Reason)
+	}
+	for _, patch := range transport.sent() {
+		if patch.Checkpoint != nil {
+			t.Fatalf("checkpoint write = %#v, want none: staged work is never a completed brief", patch)
+		}
+	}
+}
+
+// TestFixPRNonChangesEndingKeepsLocalNoteWhenStagingFails pins the honest
+// fallback: a failed stage never claims preservation, so the reason keeps
+// the local-tree note and the declared outcome stands.
+func TestFixPRNonChangesEndingKeepsLocalNoteWhenStagingFails(t *testing.T) {
+	publisher := &stagingGatePublisher{summaryGatePublisher: &summaryGatePublisher{hasWork: true}, stageErr: errors.New("stage boom")}
+	coordinator := coordinatorWithFinishSeams(t, publisher, &recordingStatusTransport{})
+	inv := testInvocation()
+	inv.Mode = courierv1alpha1.ModeFixPR
+
+	result := coordinator.finish(context.Background(), inv, executor.OutcomeNeedsDecision, "", "which storage backend?", nil, nil, nil)
+	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
+		t.Fatalf("result = %+v, want the declared needs-human ending", result)
+	}
+	if strings.Contains(result.Reason, "staged durably") {
+		t.Fatalf("reason = %q, want no preservation claim when staging fails", result.Reason)
+	}
+	if !strings.Contains(result.Reason, "local integration tree") {
+		t.Fatalf("reason = %q, want the honest local-tree note", result.Reason)
+	}
+}
+
+// TestFixPRSummaryPostFailureStagesUnpublishedWork pins that a summary-post
+// failure preserves the round's work instead of losing it with the pod.
+func TestFixPRSummaryPostFailureStagesUnpublishedWork(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		commentErr error
+		wantKind   courierv1alpha1.NativeResultKind
+	}{
+		{name: "transient comment failure", commentErr: errors.New("comment boom"), wantKind: courierv1alpha1.NativeResultInfrastructureFailed},
+		{name: "blocked comment failure", commentErr: &PublicationBlockedError{Reason: "the broker denied the comment"}, wantKind: courierv1alpha1.NativeResultBlockedExternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			publisher := &stagingGatePublisher{summaryGatePublisher: &summaryGatePublisher{hasWork: true, commentErr: tc.commentErr}}
+			transport := &recordingStatusTransport{}
+			coordinator := coordinatorWithFinishSeams(t, publisher, transport)
+			if _, err := coordinator.briefs.Register(Brief{ID: "b1", Role: "coder", Objective: "Do the work", SuccessCheck: "tests pass"}); err != nil {
+				t.Fatal(err)
+			}
+			coordinator.briefs.RecordResult("b1", BriefResult{Summary: "work done", Commit: preparedHeadOne})
+			inv := testInvocation()
+			inv.Mode = courierv1alpha1.ModeFixPR
+			inv.HeadSHA = "abc123def456"
+
+			result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "addressed the stale import; ran the unit tests", "done", nil, nil, nil)
+			if result.Kind != tc.wantKind {
+				t.Fatalf("result = %+v, want kind %s", result, tc.wantKind)
+			}
+			if got := publisher.stagedCount(); got != 1 {
+				t.Fatalf("stages = %d, want one preservation stage on summary-post failure", got)
+			}
+			if publisher.publishes != 0 {
+				t.Fatalf("publishes = %d, want none: staging never publishes", publisher.publishes)
+			}
+			if !strings.Contains(result.Reason, "staged durably") || !strings.Contains(result.Reason, "not published") {
+				t.Fatalf("reason = %q, want the staged-and-not-published record", result.Reason)
+			}
+			for _, patch := range transport.sent() {
+				if patch.Checkpoint != nil {
+					t.Fatalf("checkpoint write = %#v, want none: staged work is never a completed brief", patch)
+				}
+			}
+		})
 	}
 }
