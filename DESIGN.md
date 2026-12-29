@@ -1818,7 +1818,9 @@ declared round summary, and a stop over integrated work with no declared
 summary parks NeedsHuman and records the unpublished work. Integrated fix-pr work is staged on the run's staging ref (`courier/staged/<run UID>`) on the work
 repository by the broker's import step, moving only that ref — never the pinned work ref, never a
 pull request head, and never a published checkpoint — as it integrates and again on any
-pre-publication ending, so a pod loss retains the work on the remote rather than in the control
+pre-publication ending; staging imposes no base-ancestry requirement, so a base advance during
+the run preserves rather than discards prepared work, and publication remains the gate that
+re-syncs against the live base. A pod loss retains the work on the remote rather than in the control
 pod's tree or the broker's private store; a relaunch seeds from the live world, then restores the
 staged head into its integration tree before any dispatch, keeping the live seed as publication
 evidence; otherwise

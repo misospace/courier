@@ -80,6 +80,7 @@ func (f *fakeObserver) ListComments(_ context.Context, _ int) ([]forge.Comment, 
 type fakePusher struct {
 	observer                         *fakeObserver
 	ancestor                         bool
+	ancestorByOID                    map[string]bool
 	ancestorSeq                      []bool
 	ancestorErrSeq                   []error
 	ancestorCalls                    int
@@ -96,6 +97,12 @@ type fakePusher struct {
 }
 
 func (f *fakePusher) IsAncestor(_ context.Context, _, ancestor, descendant string) (bool, error) {
+	if f.ancestorByOID != nil {
+		if answer, ok := f.ancestorByOID[ancestor]; ok {
+			return answer, nil
+		}
+		return f.ancestor, nil
+	}
 	if f.ancestorErrSeq != nil {
 		err := error(nil)
 		if f.ancestorCalls < len(f.ancestorErrSeq) {
@@ -226,6 +233,45 @@ func TestStageUnpublishedWorkRejectsNonFastForwardAndWrongTip(t *testing.T) {
 	e2 := engine(t, goodPolicy(ModeResolveIssue), o2, w2)
 	if _, err := e2.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err == nil {
 		t.Fatal("accepted a non-fast-forward stage")
+	}
+}
+
+// TestStageUnpublishedWorkPreservesWhenBaseAdvances pins the preservation
+// contract: the live base (base2) has advanced past the admitted base
+// (base1) and the proposal does not include it, yet staging must succeed —
+// Publish remains the gate that re-syncs against the live base before any
+// work-ref move.
+func TestStageUnpublishedWorkPreservesWhenBaseAdvances(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	w := &fakePusher{ancestorByOID: map[string]bool{"base1": true, "base2": false, "old": true}}
+	e := engine(t, goodPolicy(ModeFixPR), o, w)
+	w.afterPushStaged = func() {
+		o.staged = &RepositoryState{Repo: "org/repo", Ref: "courier/staged/uid-1", Exists: true, OID: "new"}
+	}
+	if _, err := e.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if w.stagedPushes != 1 || w.pushes != 0 {
+		t.Fatalf("stagedPushes = %d pushes = %d, want 1 staged push and no work-ref push", w.stagedPushes, w.pushes)
+	}
+}
+
+// TestStageUnpublishedWorkPreservesProposalBehindBothBases pins that base
+// ancestry gates nothing at staging: a proposal descending from the expected
+// work tip but from neither the admitted nor the live base is still
+// preserved, because only Publish enforces base freshness.
+func TestStageUnpublishedWorkPreservesProposalBehindBothBases(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	w := &fakePusher{ancestorByOID: map[string]bool{"base1": false, "base2": false, "old": true}}
+	e := engine(t, goodPolicy(ModeFixPR), o, w)
+	w.afterPushStaged = func() {
+		o.staged = &RepositoryState{Repo: "org/repo", Ref: "courier/staged/uid-1", Exists: true, OID: "new"}
+	}
+	if _, err := e.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if w.stagedPushes != 1 {
+		t.Fatalf("stagedPushes = %d, want 1", w.stagedPushes)
 	}
 }
 

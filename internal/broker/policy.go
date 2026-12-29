@@ -571,9 +571,12 @@ func (e *PolicyEngine) checkPR(pr *PullRequestState, workOID, trustedTip string)
 var ErrNoStagedWork = errors.New("publication policy: no staged work for this run")
 
 // StageRequest is one staged-work proposal: the proposed OID must already be
-// imported into the broker's store, must be a fast-forward of the live work
-// tip named by ExpectedWorkOID (empty only when the work ref was admitted
-// absent), and must include the live base tip.
+// imported into the broker's store and must be a fast-forward of the live
+// work tip named by ExpectedWorkOID (empty only when the work ref was
+// admitted absent, in which case the admitted base tip is the bound).
+// Staging is preservation, not publication, so it imposes no base-ancestry
+// requirement: a base that advances during the run must not discard
+// prepared work that publication would re-sync before pushing.
 type StageRequest struct {
 	RunUID          string
 	ExpectedWorkOID string
@@ -590,8 +593,11 @@ type StageResult struct {
 // staging ref, never the pinned work ref: a fresh broker (and a fresh control
 // incarnation) recovers the staged head from the remote, not from the
 // previous broker's private store. It preflights and postflights against the
-// live world exactly as Publish does, and it never moves the work ref, so a
-// staged round still publishes only behind its declared summary.
+// live world and never moves the work ref, so a staged round still publishes
+// only behind its declared summary. Unlike Publish, it imposes no
+// base-ancestry requirement: staging preserves work for recovery and must
+// survive a base advance that Publish would re-sync before pushing, and its
+// only ancestry bound is the fast-forward check against the expected tip.
 func (e *PolicyEngine) StageUnpublishedWork(ctx context.Context, req StageRequest) (StageResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -640,13 +646,9 @@ func (e *PolicyEngine) StageUnpublishedWork(ctx context.Context, req StageReques
 			return StageResult{}, errors.New("publication denied: live work tip is not an admitted or previously confirmed run tip")
 		}
 	}
-	baseIncluded, err := e.pusher.IsAncestor(ctx, p.BaseRepo, base.OID, req.ProposedOID)
-	if err != nil {
-		return StageResult{}, &providerFailure{message: "staged base ancestry check failed", cause: err}
-	}
-	if !baseIncluded {
-		return StageResult{}, errors.New("publication denied: staged commit does not include the live base tip")
-	}
+	// No base-ancestry check: staging moves only the private staging ref,
+	// so a proposal behind the live base is preserved for recovery and
+	// re-synced by Publish, which alone enforces live-base inclusion.
 	ancestor := req.ExpectedWorkOID
 	if ancestor == "" {
 		ancestor = p.BaseOID

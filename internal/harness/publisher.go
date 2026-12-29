@@ -564,11 +564,22 @@ func (e *PublicationEngine) reconcile(ctx context.Context, head, expected string
 		return nil, fmt.Errorf("harness: world ancestry check failed: %w", err)
 	}
 	baseMoved := snap.BaseTip != e.tree.BaseTip()
+	// A head behind the tree's current base needs the same re-sync as a
+	// base that advanced after seeding: staging now preserves work
+	// regardless of base ancestry, so a restored head can be behind the
+	// base the seed already absorbed.
+	headIncludesBase := e.tree.BaseTip() == ""
+	if !headIncludesBase {
+		headIncludesBase, err = couriergit.IsAncestor(ctx, e.tree.Dir, e.tree.BaseTip(), head)
+		if err != nil {
+			return nil, fmt.Errorf("harness: base ancestry check failed: %w", err)
+		}
+	}
 	// Base advance: re-sync trusted integration with the live base and let
 	// the caller retry against the merged head — but never on top of a
 	// work tip this engine cannot vouch for, whatever its ancestry: a
 	// rewind to an unadoptable tip blocks before any merge is attempted.
-	if baseMoved {
+	if baseMoved || !headIncludesBase {
 		if snap.WorkRefExists && live != expected && live != e.seedTip {
 			return nil, &PublicationBlockedError{Reason: fmt.Sprintf("the live work tip advanced beyond this run's publication evidence (live %s, expected %s); a foreign tip is never adopted", live, expected)}
 		}

@@ -1763,6 +1763,65 @@ func TestStagedWorkRestoresAcrossRebuiltBroker(t *testing.T) {
 	}
 }
 
+// TestRestoredStagedWorkBehindAdvancedBaseResyncs pins the cross-incarnation
+// re-sync: staging preserves work built on the old base, the base advances
+// before a rebuilt incarnation seeds, and publishing the restored head
+// merges the live base instead of blocking on a head that does not include
+// it.
+func TestRestoredStagedWorkBehindAdvancedBaseResyncs(t *testing.T) {
+	f := newBrokerFixtureWithWorkRef(t, true)
+	engine, _ := stageEngine(t, f)
+	tip := f.prepare(t, engine)
+	bundle := f.workerBundle(tip, "b1", "c.txt", "work\n", engine)
+	integration, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle))
+	if err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	if _, err := engine.StageUnpublishedWork(context.Background()); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	seed := t.TempDir()
+	gitCmd(t, seed, "init", "--quiet", "--initial-branch=main")
+	gitCmd(t, seed, "config", "gc.auto", "0")
+	gitCmd(t, seed, "fetch", "--quiet", "--", f.basePath, "+refs/heads/main:refs/remotes/up")
+	gitCmd(t, seed, "reset", "--quiet", "--hard", "refs/remotes/up")
+	writeFile(t, filepath.Join(seed, "base-advance.txt"), "new base work\n")
+	gitCmd(t, seed, "add", "-A")
+	gitCommit(t, seed, "base advance")
+	gitCmd(t, seed, "push", "--quiet", "--", f.basePath, "refs/heads/main:refs/heads/main")
+
+	rebuilt := f.rebuiltBroker()
+	dir := filepath.Join(t.TempDir(), "integration")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("integration tree directory: %v", err)
+	}
+	gitCmd(t, dir, "init", "--quiet", "--initial-branch", "integration")
+	gitCmd(t, dir, "config", "gc.auto", "0")
+	gitCmd(t, dir, "config", "gc.autoDetach", "false")
+	fresh, err := NewPublicationEngine(rebuilt, NewIntegrator(dir, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := fresh.PrepareSnapshot(context.Background()); err != nil {
+		t.Fatalf("seed rebuilt engine: %v", err)
+	} else if snap.Tip != integration.Commit {
+		t.Fatalf("seed snapshot tip = %q, want the restored staged head %q", snap.Tip, integration.Commit)
+	}
+	publication, err := fresh.Publish(context.Background())
+	if err != nil {
+		t.Fatalf("publish restored staged work behind advanced base: %v", err)
+	}
+	remote, _, err := f.remoteWorkTip()
+	if err != nil || remote != publication.OID {
+		t.Fatalf("remote tip = %s (err %v), want the re-synced publication %s", remote, err, publication.OID)
+	}
+	liveBase := gitRev(t, f.basePath, "rev-parse", "refs/heads/main")
+	parents := gitRev(t, f.workPath, "log", "--format=%P", "-1", remote)
+	if !strings.Contains(parents, liveBase) || !strings.Contains(parents, integration.Commit) {
+		t.Fatalf("published commit parents = %q, want live base %s and staged commit %s", parents, liveBase, integration.Commit)
+	}
+}
+
 // TestStaleStagedWorkIgnoredOnSeed pins that a staged tip behind the live
 // work tip (a cleanup that never deleted it, or a later publish) is ignored
 // at seed instead of rewinding the integration tree.
