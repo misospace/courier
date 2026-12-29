@@ -1758,7 +1758,8 @@ func (c *Coordinator) publishableLocalWork(ctx context.Context) (bool, error) {
 }
 
 // preserveUnpublishedFixPRWork stages a fix-pr round's locally integrated
-// work durably in the broker. It publishes nothing and never overrides the
+// work durably on the run's staging ref through the broker. It publishes
+// nothing and never overrides the
 // ending that calls it, and it writes no checkpoint: a checkpoint's
 // CompletedBriefs name published work, so staging is recorded in the ending's
 // reason, never as a completed brief.
@@ -1782,9 +1783,9 @@ func (c *Coordinator) preserveUnpublishedFixPRWork(ctx context.Context, inv exec
 }
 
 // stagedUnpublishedWorkNote states that unpublished work was staged durably
-// in the broker and was not published.
+// on the run's staging ref and was not published.
 func stagedUnpublishedWorkNote(head string) string {
-	return fmt.Sprintf(" the round's locally integrated work was staged durably in the broker (broker import at head %s); the work was not published", head)
+	return fmt.Sprintf(" the round's locally integrated work was staged durably on the run's staging ref (head %s); the work was not published", head)
 }
 
 // unpublishedLocalFixPRWorkNote returns the honest note a declared non-changes
@@ -2504,7 +2505,8 @@ func (c *Coordinator) packAndIntegrate(ctx context.Context, brief Brief, dispatc
 	if c.mode == courierv1alpha1.ModeFixPR {
 		// The round publishes once, at the end: the integrated commit stays
 		// unpublished until the round's summary has landed, but it is staged
-		// durably in the broker so an ending before publication does not lose it.
+		// durably on the run's staging ref so an ending before publication
+		// does not lose it.
 		if stager, ok := c.publisher.(UnpublishedWorkStager); ok {
 			if _, err := stager.StageUnpublishedWork(ctx); err != nil {
 				return Integration{}, err

@@ -817,7 +817,7 @@ func TestSoftStopNoSummaryStagesUnpublishedWork(t *testing.T) {
 	if bodies := publisher.bodies(); len(bodies) != 0 {
 		t.Fatalf("comments = %d, want none: no summary is fabricated", len(bodies))
 	}
-	for _, want := range []string{"staged durably", "broker", "not published", preparedHeadOne} {
+	for _, want := range []string{"staged durably", "staging ref", "not published", preparedHeadOne} {
 		if !strings.Contains(result.Reason, want) {
 			t.Fatalf("reason = %q, want it to record %q", result.Reason, want)
 		}

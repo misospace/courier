@@ -816,7 +816,7 @@ func TestFixPRNonChangesEndingStagesAndCheckpoints(t *testing.T) {
 	if publisher.publishes != 0 || publisher.comments != 0 {
 		t.Fatalf("publishes = %d comments = %d, want none on a non-changes ending", publisher.publishes, publisher.comments)
 	}
-	for _, want := range []string{"staged durably", "broker", "not published", preparedHeadOne} {
+	for _, want := range []string{"staged durably", "staging ref", "not published", preparedHeadOne} {
 		if !strings.Contains(result.Reason, want) {
 			t.Fatalf("reason = %q, want it to record %q", result.Reason, want)
 		}

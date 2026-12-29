@@ -93,11 +93,11 @@ type IntegrationHeadProvider interface {
 }
 
 // UnpublishedWorkStager is the publication engine's optional seam that
-// durably stages integrated-but-unpublished work in the broker's private
-// object store without publishing it: the ImportBundle step of Publish
-// alone, never the push. The finish flow uses it to keep a fix-pr round's
-// work recoverable when an ending before publication would otherwise lose
-// it with the pod.
+// durably stages integrated-but-unpublished work on the run's staging ref
+// without publishing it: the broker imports the bundle and moves only the
+// staging ref, never the pinned work ref. The finish flow uses it to keep
+// a fix-pr round's work recoverable when an ending before publication
+// would otherwise lose it with the pod.
 type UnpublishedWorkStager interface {
 	StageUnpublishedWork(ctx context.Context) (string, error)
 }
@@ -161,18 +161,57 @@ func (e *PublicationEngine) seed(ctx context.Context) (Snapshot, error) {
 	if tip != snap.Tip {
 		return Snapshot{}, errors.New("harness: seeded tree does not match the observed snapshot tip")
 	}
-	e.seeded = true
 	e.seedTip = tip
 	e.seedWorkRefExist = snap.WorkRefExists
 	e.seedAtAnchor = snap.AtAnchor
 	// The seed is the world at incarnation start: nothing this
 	// incarnation published is confirmed yet.
 	e.lastConfirmed = ""
+	// A previous incarnation may have staged work on the run's staging
+	// ref without publishing it. Restore it into the tree before any
+	// dispatch, keeping the live-world seed evidence above: the staged
+	// head is this incarnation's prepared work, not a publication. The
+	// snapshot this seed returns must then be rendered from the restored
+	// head, or the first dispatch would unpack the live tip and integrate
+	// over the restored work.
+	restored, err := e.restoreStagedWork(ctx, tip)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	e.seeded = true
+	if restored {
+		return e.tree.Render(ctx)
+	}
 	// The seed snapshot dispatches too, so it carries the contract state
 	// the same way a rendered snapshot does (#414): the first dispatch of
 	// an incarnation is the one that must bootstrap the workspace.
 	state := e.tree.ContractState(ctx, tip)
 	return Snapshot{Data: snap.Data, Tip: tip, BaseTip: e.tree.BaseTip(), ContractState: state}, nil
+}
+
+// restoreStagedWork fetches the broker's staged-head snapshot and restores
+// it into the seeded tree when the staged tip differs from the live tip.
+// It reports whether the tree's head moved. No staged work is an ordinary
+// absence; a staged tip already live is carried by the seed itself. A
+// restore failure refuses the seed: seeding without the staged work would
+// silently discard prepared work.
+func (e *PublicationEngine) restoreStagedWork(ctx context.Context, liveTip string) (bool, error) {
+	snap, err := retried(ctx, func(ctx context.Context) (BrokerSnapshot, error) {
+		return e.broker.StagedSnapshot(ctx)
+	})
+	if err != nil {
+		if errors.Is(err, ErrNoStagedWork) {
+			return false, nil
+		}
+		return false, e.classify(err, "the staged-work restore read")
+	}
+	if snap.Tip == liveTip {
+		return false, nil
+	}
+	if err := e.tree.RestoreStagedWork(ctx, snap.Data, snap.Tip, snap.BaseTip); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // WorkRefBeyondAnchor reports the broker's live observation of the pinned
@@ -279,6 +318,7 @@ func (e *PublicationEngine) Publish(ctx context.Context) (Publication, error) {
 				return Publication{}, e.classify(pubErr, "the seeded publication confirmation")
 			}
 			e.lastConfirmed = result.OID
+			e.clearStagedWork(ctx, result.OID)
 			return result, nil
 		}
 		if err := retriedCall(ctx, func(ctx context.Context) error {
@@ -289,6 +329,7 @@ func (e *PublicationEngine) Publish(ctx context.Context) (Publication, error) {
 			})
 			if pubErr == nil {
 				e.lastConfirmed = result.OID
+				e.clearStagedWork(ctx, result.OID)
 				return result, nil
 			}
 		}
@@ -303,11 +344,13 @@ func (e *PublicationEngine) Publish(ctx context.Context) (Publication, error) {
 	return Publication{}, &PublicationBlockedError{Reason: "the live work ref did not settle across reconciliation rounds; refusing to race it"}
 }
 
-// StageUnpublishedWork implements the UnpublishedWorkStager seam: it imports
-// the current integration bundle into the broker's private object store
-// against the same expected tip Publish would cite, and returns the head it
-// staged. It never calls broker.Publish, so the work ref never moves ahead
-// of the round's declared summary. A head still at the seed tip stages
+// StageUnpublishedWork implements the UnpublishedWorkStager seam: it
+// stages the current integration bundle durably on the run's staging ref
+// against the same expected tip Publish would cite, and returns the head
+// it staged. Staging moves only the staging ref, never the work ref, so
+// the work ref never moves ahead of the round's declared summary, and a
+// fresh broker recovers the staged head from the remote rather than from
+// the previous broker's private store. A head still at the seed tip stages
 // nothing and returns an empty head.
 func (e *PublicationEngine) StageUnpublishedWork(ctx context.Context) (string, error) {
 	if !e.seeded {
@@ -323,11 +366,19 @@ func (e *PublicationEngine) StageUnpublishedWork(ctx context.Context) (string, e
 		return "", nil
 	}
 	if err := retriedCall(ctx, func(ctx context.Context) error {
-		return e.broker.ImportBundle(ctx, bundle, head, e.expectedTip())
+		return e.broker.StageBundle(ctx, bundle, head, e.expectedTip())
 	}); err != nil {
-		return "", e.classify(err, "the unpublished-work staging import")
+		return "", e.classify(err, "the unpublished-work staging")
 	}
 	return head, nil
+}
+
+// clearStagedWork deletes the run's staging ref after a confirmed
+// publication at oid. Best-effort: a failure leaves a stale staging ref
+// that the next seed treats as already published when it equals the live
+// tip, and staging is never publication evidence.
+func (e *PublicationEngine) clearStagedWork(ctx context.Context, oid string) {
+	_ = e.broker.DeleteStagedWork(ctx, oid)
 }
 
 // HasPublishableWork implements the PublishableWorkChecker seam: it reports

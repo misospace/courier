@@ -170,6 +170,93 @@ func (t *Integrator) Seed(ctx context.Context, bundle []byte) (string, error) {
 	return workTip, nil
 }
 
+// RestoreStagedWork moves the integration branch to a staged head restored
+// from the broker's staged snapshot, after the tree has been seeded from
+// the live world. The bundle must carry exactly the two snapshot refs, the
+// staged tip must include the tree's current (live) head as an ancestor,
+// and the base tip must match the seeded base: a staged tip that does not
+// descend from the live world is refused rather than adopted. The caller
+// keeps its live-world seed evidence unchanged; only the local head moves.
+func (t *Integrator) RestoreStagedWork(ctx context.Context, bundle []byte, stagedTip, baseTip string) error {
+	if len(bundle) == 0 {
+		return errors.New("harness: staged snapshot is empty")
+	}
+	if len(bundle) > MaxArtifactBundleBytes {
+		return errors.New("harness: staged snapshot exceeds the bundle bound")
+	}
+	workDir, err := t.scratchDir()
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(workDir)
+	path := filepath.Join(workDir, "staged.bundle")
+	if err := os.WriteFile(path, bundle, 0o600); err != nil {
+		return fmt.Errorf("harness: stage staged snapshot: %w", err)
+	}
+	heads, err := couriergit.BundleHeads(ctx, path)
+	if err != nil {
+		return fmt.Errorf("harness: staged snapshot is malformed: %w", err)
+	}
+	tips := map[string]string{}
+	for _, head := range heads {
+		tips[head.Name] = head.OID
+	}
+	if len(tips) != 2 || tips[snapshotWorkRef] != stagedTip || tips[snapshotBaseRef] != baseTip {
+		return errors.New("harness: staged snapshot does not carry the expected staged and base tips")
+	}
+	if err := couriergit.FetchBundleRef(ctx, t.Dir, path, snapshotWorkRef, snapshotWorkRef); err != nil {
+		return fmt.Errorf("harness: staged snapshot import failed: %w", err)
+	}
+	if err := couriergit.FetchBundleRef(ctx, t.Dir, path, snapshotBaseRef, snapshotBaseRef); err != nil {
+		return fmt.Errorf("harness: staged snapshot base import failed: %w", err)
+	}
+	resolvedWork, err := couriergit.ResolveCommit(ctx, t.Dir, snapshotWorkRef)
+	if err != nil {
+		return fmt.Errorf("harness: staged work tip is unavailable: %w", err)
+	}
+	resolvedBase, err := couriergit.ResolveCommit(ctx, t.Dir, snapshotBaseRef)
+	if err != nil {
+		return fmt.Errorf("harness: staged base tip is unavailable: %w", err)
+	}
+	if resolvedWork != stagedTip || resolvedBase != baseTip {
+		return errors.New("harness: staged snapshot tips do not match the broker's claimed staged observation")
+	}
+	if baseTip != t.baseTip {
+		return errors.New("harness: staged snapshot base differs from the seeded base")
+	}
+	liveHead, err := t.Head(ctx)
+	if err != nil {
+		return fmt.Errorf("harness: integration head unavailable for staged restore: %w", err)
+	}
+	ancestor, err := couriergit.IsAncestor(ctx, t.Dir, liveHead, stagedTip)
+	if err != nil {
+		return fmt.Errorf("harness: staged ancestry check failed: %w", err)
+	}
+	if !ancestor {
+		// A staged tip behind the live head is stale: the live world
+		// already carries later work, and a failed cleanup left the
+		// staging ref pointing at it. Restore nothing.
+		stale, err := couriergit.IsAncestor(ctx, t.Dir, stagedTip, liveHead)
+		if err != nil {
+			return fmt.Errorf("harness: staged ancestry check failed: %w", err)
+		}
+		if stale {
+			return nil
+		}
+		return errors.New("harness: staged head does not descend from the live work tip")
+	}
+	if err := couriergit.UpdateRef(ctx, t.Dir, integrationBranch, stagedTip); err != nil {
+		return fmt.Errorf("harness: integration branch set failed: %w", err)
+	}
+	if _, err := couriergit.Hardened(ctx, t.Dir, "symbolic-ref", "HEAD", integrationBranch); err != nil {
+		return fmt.Errorf("harness: integration branch select failed: %w", err)
+	}
+	if _, err := couriergit.Hardened(ctx, t.Dir, "reset", "--quiet", "--hard", integrationBranch); err != nil {
+		return fmt.Errorf("harness: integration tree materialize failed: %w", err)
+	}
+	return nil
+}
+
 // Head resolves the current integration commit.
 func (t *Integrator) Head(ctx context.Context) (string, error) {
 	return couriergit.HeadOID(ctx, t.Dir)

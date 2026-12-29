@@ -12,6 +12,7 @@ import (
 
 type fakeObserver struct {
 	base, work RepositoryState
+	staged     *RepositoryState
 	pr         PullRequestState
 	pulls      []PullRequestState
 	getErr     error
@@ -39,7 +40,13 @@ func (f *fakeObserver) Repository(_ context.Context, repo, ref string) (Reposito
 	if repo == f.base.Repo && ref == f.base.Ref {
 		return f.base, nil
 	}
-	return f.work, nil
+	if ref == f.work.Ref {
+		return f.work, nil
+	}
+	if f.staged != nil && ref == f.staged.Ref {
+		return *f.staged, nil
+	}
+	return RepositoryState{Repo: repo, Ref: ref}, nil
 }
 func (f *fakeObserver) PullRequest(_ context.Context, _ int) (PullRequestState, error) {
 	if f.getErr != nil {
@@ -80,6 +87,12 @@ type fakePusher struct {
 	pushes                           int
 	pushedRepo, pushedRef, pushedOID string
 	afterPush                        func()
+	stageErr                         error
+	stagedPushes                     int
+	stagedRepo, stagedRef, stagedOID string
+	afterPushStaged                  func()
+	stagedDeletes                    int
+	afterDeleteStaged                func()
 }
 
 func (f *fakePusher) IsAncestor(_ context.Context, _, ancestor, descendant string) (bool, error) {
@@ -111,6 +124,23 @@ func (f *fakePusher) Push(_ context.Context, repo, ref, oid string) error {
 		f.afterPush()
 	}
 	return f.pushErr
+}
+
+func (f *fakePusher) PushStaged(_ context.Context, repo, ref, oid string) error {
+	f.stagedPushes++
+	f.stagedRepo, f.stagedRef, f.stagedOID = repo, ref, oid
+	if f.afterPushStaged != nil {
+		f.afterPushStaged()
+	}
+	return f.stageErr
+}
+
+func (f *fakePusher) DeleteStaged(_ context.Context, repo, ref string) error {
+	f.stagedDeletes++
+	if f.afterDeleteStaged != nil {
+		f.afterDeleteStaged()
+	}
+	return f.stageErr
 }
 
 func goodObserver(mode Mode) *fakeObserver {
@@ -162,6 +192,64 @@ func TestPublishAllowsProtectedDefaultBaseAndUsesPinnedOrdinaryPush(t *testing.T
 		t.Fatalf("unexpected publish: %#v %#v", got, w)
 	}
 }
+func TestStageUnpublishedWorkPushesStagingRefOnly(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	w := &fakePusher{ancestor: true}
+	e := engine(t, goodPolicy(ModeFixPR), o, w)
+	w.afterPushStaged = func() {
+		o.staged = &RepositoryState{Repo: "org/repo", Ref: "courier/staged/uid-1", Exists: true, OID: "new"}
+	}
+	got, err := e.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.OID != "new" || got.StagedRef != "courier/staged/uid-1" || w.stagedPushes != 1 || w.stagedRef != "courier/staged/uid-1" || w.pushes != 0 {
+		t.Fatalf("unexpected stage: %#v pushes=%d staged=%#v", got, w.pushes, w)
+	}
+	if o.work.OID != "old" {
+		t.Fatalf("work tip = %q, want unchanged old", o.work.OID)
+	}
+}
+
+func TestStageUnpublishedWorkRejectsNonFastForwardAndWrongTip(t *testing.T) {
+	o := goodObserver(ModeResolveIssue)
+	w := &fakePusher{ancestor: true}
+	e := engine(t, goodPolicy(ModeResolveIssue), o, w)
+	if _, err := e.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "stale", ProposedOID: "new"}); err == nil {
+		t.Fatal("accepted a stage against a stale expected tip")
+	}
+	if w.stagedPushes != 0 {
+		t.Fatal("staged despite a denied preflight")
+	}
+	o2 := goodObserver(ModeResolveIssue)
+	w2 := &fakePusher{ancestor: false}
+	e2 := engine(t, goodPolicy(ModeResolveIssue), o2, w2)
+	if _, err := e2.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err == nil {
+		t.Fatal("accepted a non-fast-forward stage")
+	}
+}
+
+func TestDeleteStagedWorkOnlyAtPublishedHead(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	o.staged = &RepositoryState{Repo: "org/repo", Ref: "courier/staged/uid-1", Exists: true, OID: "new"}
+	w := &fakePusher{}
+	e := engine(t, goodPolicy(ModeFixPR), o, w)
+	w.afterDeleteStaged = func() { o.staged = nil }
+	if err := e.DeleteStagedWork(context.Background(), StageRequest{RunUID: "uid-1", ProposedOID: "other"}); err == nil {
+		t.Fatal("deleted a staging ref holding a different head")
+	}
+	if err := e.DeleteStagedWork(context.Background(), StageRequest{RunUID: "uid-1", ProposedOID: "new"}); err == nil {
+		t.Fatal("deleted a staged head that is not the published work tip")
+	}
+	o.work.OID = "new"
+	if err := e.DeleteStagedWork(context.Background(), StageRequest{RunUID: "uid-1", ProposedOID: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if w.stagedDeletes != 1 {
+		t.Fatalf("stagedDeletes = %d, want 1", w.stagedDeletes)
+	}
+}
+
 func TestPublishRejectsRunUIDAndWrongRefOrRepository(t *testing.T) {
 	for _, mutate := range []func(*fakeObserver){func(o *fakeObserver) { o.work.Ref = "other" }, func(o *fakeObserver) { o.work.Repo = "fork/repo" }} {
 		o := goodObserver(ModeResolveIssue)

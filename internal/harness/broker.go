@@ -24,7 +24,10 @@ import (
 // status path is served by the broker's separate trusted listener.
 const (
 	brokerPathSnapshot            = "/v1/git/snapshot"
+	brokerPathStagedSnapshot      = "/v1/git/staged-snapshot"
 	brokerPathImport              = "/v1/bundles/import"
+	brokerPathStage               = "/v1/bundles/stage"
+	brokerPathDeleteStaged        = "/v1/bundles/staged"
 	brokerPathPublish             = "/v1/publication"
 	brokerPathPullRequest         = "/v1/pull-requests"
 	brokerPathPullRequestCmt      = "/v1/pull-requests/comment"
@@ -267,6 +270,72 @@ func (b *BrokerClient) ImportBundle(ctx context.Context, bundle []byte, proposed
 		headerProposedOID: proposedOID,
 		headerExpectedTip: expectedTip,
 	}, bundle)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// ErrNoStagedWork reports that the broker holds no staged-but-unpublished
+// work for this run. It is an ordinary absence, not a failure.
+var ErrNoStagedWork = errors.New("harness: no staged work")
+
+// StageBundle imports a proposal and stages it durably on the run's staging
+// ref on the work repository. The broker re-observes the world and checks
+// the expected tip before staging; the work ref never moves.
+func (b *BrokerClient) StageBundle(ctx context.Context, bundle []byte, proposedOID, expectedTip string) error {
+	resp, err := b.do(ctx, http.MethodPost, brokerPathStage, map[string]string{
+		headerProposedOID: proposedOID,
+		headerExpectedTip: expectedTip,
+	}, bundle)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// StagedSnapshot fetches the broker's staged-head observation: the staged
+// tip with the live base tip, rendered as a seed-shaped bundle. It returns
+// ErrNoStagedWork when the run holds no staged work.
+func (b *BrokerClient) StagedSnapshot(ctx context.Context) (BrokerSnapshot, error) {
+	resp, err := b.do(ctx, http.MethodGet, brokerPathStagedSnapshot, nil, nil)
+	if err != nil {
+		var callErr *BrokerCallError
+		if errors.As(err, &callErr) && callErr.StatusCode == http.StatusNotFound {
+			return BrokerSnapshot{}, ErrNoStagedWork
+		}
+		return BrokerSnapshot{}, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxArtifactBundleBytes+1<<20))
+	if err != nil {
+		return BrokerSnapshot{}, &BrokerCallError{Category: "staged snapshot response is unreadable", Retryable: true}
+	}
+	if len(data) == 0 || len(data) > MaxArtifactBundleBytes {
+		return BrokerSnapshot{}, &BrokerCallError{Category: "staged snapshot exceeds the bundle bound"}
+	}
+	tip := resp.Header.Get(headerSnapshotTip)
+	baseTip := resp.Header.Get(headerSnapshotBaseTip)
+	if !couriergit.ValidOID(tip) || !couriergit.ValidOID(baseTip) {
+		return BrokerSnapshot{}, &BrokerCallError{Category: "staged snapshot observation is malformed"}
+	}
+	return BrokerSnapshot{
+		Data:          data,
+		Tip:           tip,
+		BaseTip:       baseTip,
+		WorkRefExists: resp.Header.Get(headerSnapshotWorkRef) == "true",
+		AtAnchor:      resp.Header.Get(headerSnapshotAtAnchor) == "true",
+	}, nil
+}
+
+// DeleteStagedWork asks the broker to delete the run's staging ref when it
+// holds exactly the proposed (published) OID.
+func (b *BrokerClient) DeleteStagedWork(ctx context.Context, proposedOID string) error {
+	resp, err := b.do(ctx, http.MethodDelete, brokerPathDeleteStaged, map[string]string{
+		headerProposedOID: proposedOID,
+	}, nil)
 	if err != nil {
 		return err
 	}

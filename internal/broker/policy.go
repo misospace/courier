@@ -67,6 +67,30 @@ type Policy struct {
 	Criteria CriterionSet
 }
 
+// StagedRef is the run-scoped branch on the work repository that durably
+// holds staged-but-unpublished work. It is never the pinned work ref and
+// never a pull request head; publishing is the only act that moves the work
+// ref. Empty when the run UID is not staging-safe.
+func (p Policy) StagedRef() string {
+	if !stagingSafe(p.RunUID) {
+		return ""
+	}
+	return "courier/staged/" + p.RunUID
+}
+
+func stagingSafe(value string) bool {
+	if value == "" || strings.HasPrefix(value, "-") || strings.HasSuffix(value, ".") || strings.HasSuffix(value, ".lock") || strings.Contains(value, "..") || strings.Contains(value, "/") {
+		return false
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // RepositoryState is a complete live observation. Unknown protection or write
 // permission is represented by Known=false and is always denied.
 type RepositoryState struct {
@@ -111,6 +135,16 @@ type Observer interface {
 type Pusher interface {
 	IsAncestor(context.Context, string, string, string) (bool, error)
 	Push(context.Context, string, string, string) error
+}
+
+// StagedWorkPusher is the optional pusher capability that durably stages
+// unpublished work on the run's staging ref — a branch on the work repository
+// that is never the pinned work ref or a pull request head. A pusher without
+// it cannot stage; staging fails closed rather than falling back to a
+// broker-local-only copy.
+type StagedWorkPusher interface {
+	PushStaged(context.Context, string, string, string) error
+	DeleteStaged(context.Context, string, string) error
 }
 
 type CreatePullRequest struct {
@@ -530,6 +564,233 @@ func (e *PolicyEngine) checkPR(pr *PullRequestState, workOID, trustedTip string)
 		return errors.New("publication denied: pull request head is not an admitted or previously confirmed run tip")
 	}
 	return nil
+}
+
+// ErrNoStagedWork reports that the run holds no staged-but-unpublished work:
+// the staging ref does not exist. It is an ordinary absence, not a failure.
+var ErrNoStagedWork = errors.New("publication policy: no staged work for this run")
+
+// StageRequest is one staged-work proposal: the proposed OID must already be
+// imported into the broker's store, must be a fast-forward of the live work
+// tip named by ExpectedWorkOID (empty only when the work ref was admitted
+// absent), and must include the live base tip.
+type StageRequest struct {
+	RunUID          string
+	ExpectedWorkOID string
+	ProposedOID     string
+}
+
+// StageResult names the staged head and the staging ref that holds it.
+type StageResult struct {
+	OID       string `json:"oid"`
+	StagedRef string `json:"stagedRef"`
+}
+
+// StageUnpublishedWork durably stages one imported proposal on the run's
+// staging ref, never the pinned work ref: a fresh broker (and a fresh control
+// incarnation) recovers the staged head from the remote, not from the
+// previous broker's private store. It preflights and postflights against the
+// live world exactly as Publish does, and it never moves the work ref, so a
+// staged round still publishes only behind its declared summary.
+func (e *PolicyEngine) StageUnpublishedWork(ctx context.Context, req StageRequest) (StageResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.policy
+	stagedRef := p.StagedRef()
+	if stagedRef == "" || stagedRef == p.WorkRef || stagedRef == p.BaseRef {
+		return StageResult{}, errors.New("publication denied: this run has no staging ref")
+	}
+	stager, ok := e.pusher.(StagedWorkPusher)
+	if !ok {
+		return StageResult{}, errors.New("publication denied: this broker cannot stage unpublished work durably")
+	}
+	if req.RunUID == "" || req.RunUID != p.RunUID || req.ProposedOID == "" {
+		return StageResult{}, errors.New("publication denied: stage run UID and proposed OID are required")
+	}
+	if req.ExpectedWorkOID == "" && p.WorkInitiallyAbsent == false {
+		return StageResult{}, errors.New("publication denied: expected work tip is required")
+	}
+	base, work, _, err := e.observe(ctx)
+	if err != nil {
+		return StageResult{}, err
+	}
+	if err = e.checkBase(base); err != nil {
+		return StageResult{}, err
+	}
+	if err = e.checkDestination(work); err != nil {
+		return StageResult{}, err
+	}
+	if work.Exists && work.OID == req.ProposedOID {
+		return StageResult{}, errors.New("publication denied: proposed OID is already the live work tip")
+	}
+	if req.ExpectedWorkOID == "" {
+		if work.Exists {
+			return StageResult{}, errors.New("publication denied: pinned work ref is no longer absent")
+		}
+	} else if !work.Exists || work.OID != req.ExpectedWorkOID {
+		return StageResult{}, errors.New("publication denied: live work tip differs from expected tip")
+	}
+	if work.Exists {
+		trusted := e.runTip() == work.OID
+		anchor := p.WorkAnchorOID
+		if p.Mode == ModeFixPR {
+			anchor = p.HeadAnchorOID
+		}
+		if !trusted && work.OID != anchor {
+			return StageResult{}, errors.New("publication denied: live work tip is not an admitted or previously confirmed run tip")
+		}
+	}
+	baseIncluded, err := e.pusher.IsAncestor(ctx, p.BaseRepo, base.OID, req.ProposedOID)
+	if err != nil {
+		return StageResult{}, &providerFailure{message: "staged base ancestry check failed", cause: err}
+	}
+	if !baseIncluded {
+		return StageResult{}, errors.New("publication denied: staged commit does not include the live base tip")
+	}
+	ancestor := req.ExpectedWorkOID
+	if ancestor == "" {
+		ancestor = p.BaseOID
+	}
+	ok, err = e.pusher.IsAncestor(ctx, p.WorkRepo, ancestor, req.ProposedOID)
+	if err != nil {
+		return StageResult{}, &providerFailure{message: "staged fast-forward ancestry check failed", cause: err}
+	}
+	if !ok {
+		return StageResult{}, errors.New("publication denied: staged commit is not a fast-forward")
+	}
+	current, err := e.observer.Repository(ctx, p.WorkRepo, stagedRef)
+	if err != nil {
+		return StageResult{}, &providerFailure{message: "observe staging ref failed", cause: err}
+	}
+	if current.Ref != stagedRef {
+		return StageResult{}, errors.New("publication denied: observer returned a different staging ref")
+	}
+	if current.Exists && current.OID != req.ProposedOID {
+		ahead, err := e.pusher.IsAncestor(ctx, p.WorkRepo, current.OID, req.ProposedOID)
+		if err != nil {
+			return StageResult{}, &providerFailure{message: "staged ref ancestry check failed", cause: err}
+		}
+		if !ahead {
+			return StageResult{}, errors.New("publication denied: staged ref has moved with a tip this proposal does not descend from")
+		}
+	}
+	if err := stager.PushStaged(ctx, p.WorkRepo, stagedRef, req.ProposedOID); err != nil {
+		return StageResult{}, &providerFailure{message: "staging push failed", cause: err}
+	}
+	base, work, _, err = e.observe(ctx)
+	if err != nil {
+		return StageResult{}, &providerFailure{message: "post-stage observation failed", cause: err}
+	}
+	if err = e.checkBase(base); err != nil {
+		return StageResult{}, fmt.Errorf("post-stage policy check: %w", err)
+	}
+	if work.Exists && work.OID != req.ExpectedWorkOID || !work.Exists && req.ExpectedWorkOID != "" {
+		return StageResult{}, errors.New("post-stage policy check failed: work tip moved during staging")
+	}
+	staged, err := e.observer.Repository(ctx, p.WorkRepo, stagedRef)
+	if err != nil {
+		return StageResult{}, &providerFailure{message: "post-stage staging observation failed", cause: err}
+	}
+	if !staged.Exists || staged.OID != req.ProposedOID {
+		return StageResult{}, errors.New("post-stage policy check failed: staging ref does not hold the proposed OID")
+	}
+	return StageResult{OID: req.ProposedOID, StagedRef: stagedRef}, nil
+}
+
+// DeleteStagedWork removes the run's staging ref once its head has been
+// published: the published head is recoverable from the work ref itself, so
+// the staging copy is hygiene, and a failure leaves a stale ref that the
+// next seed treats as already-published when it equals the live tip.
+func (e *PolicyEngine) DeleteStagedWork(ctx context.Context, req StageRequest) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.policy
+	stagedRef := p.StagedRef()
+	if stagedRef == "" || req.RunUID == "" || req.RunUID != p.RunUID || req.ProposedOID == "" {
+		return errors.New("publication denied: delete-staged request is malformed")
+	}
+	stager, ok := e.pusher.(StagedWorkPusher)
+	if !ok {
+		return errors.New("publication denied: this broker cannot stage unpublished work durably")
+	}
+	staged, err := e.observer.Repository(ctx, p.WorkRepo, stagedRef)
+	if err != nil {
+		return &providerFailure{message: "observe staging ref failed", cause: err}
+	}
+	if !staged.Exists || staged.OID != req.ProposedOID {
+		return errors.New("publication denied: staging ref does not hold the proposed OID")
+	}
+	work, err := e.observer.Repository(ctx, p.WorkRepo, p.WorkRef)
+	if err != nil {
+		return &providerFailure{message: "observe work ref failed", cause: err}
+	}
+	if !work.Exists || work.OID != req.ProposedOID {
+		return errors.New("publication denied: proposed OID is not the published work tip")
+	}
+	if err := stager.DeleteStaged(ctx, p.WorkRepo, stagedRef); err != nil {
+		return &providerFailure{message: "staging ref deletion failed", cause: err}
+	}
+	remaining, err := e.observer.Repository(ctx, p.WorkRepo, stagedRef)
+	if err != nil {
+		return &providerFailure{message: "post-delete staging observation failed", cause: err}
+	}
+	if remaining.Exists {
+		return errors.New("post-delete policy check failed: staging ref still exists")
+	}
+	return nil
+}
+
+// StagedSnapshotForControl renders the staged head with the live base tip,
+// the same bundle shape as SnapshotForControl but with the staging ref as
+// the work ref, so a fresh incarnation can restore staged work into its
+// integration tree without treating the staging ref as the live world.
+func (e *PolicyEngine) StagedSnapshotForControl(ctx context.Context) (EngineSnapshot, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.policy
+	if e.snapshotter == nil {
+		return EngineSnapshot{}, errors.New("publication policy: snapshot capability is not configured")
+	}
+	stagedRef := p.StagedRef()
+	if stagedRef == "" {
+		return EngineSnapshot{}, ErrNoStagedWork
+	}
+	for attempt := 0; attempt < snapshotRenderRounds; attempt++ {
+		base, work, _, err := e.observe(ctx)
+		if err != nil {
+			return EngineSnapshot{}, err
+		}
+		if err = e.checkBase(base); err != nil {
+			return EngineSnapshot{}, err
+		}
+		staged, err := e.observer.Repository(ctx, p.WorkRepo, stagedRef)
+		if err != nil {
+			return EngineSnapshot{}, err
+		}
+		if !staged.Exists || staged.OID == "" {
+			return EngineSnapshot{}, ErrNoStagedWork
+		}
+		if staged.OID == work.OID && work.Exists {
+			// The staged head is already the live work tip: the world
+			// itself carries the work, so there is nothing to restore.
+			return EngineSnapshot{}, ErrNoStagedWork
+		}
+		data, err := e.snapshotter.Snapshot(ctx, SnapshotRequest{
+			WorkRepo: p.WorkRepo, WorkRef: stagedRef, WorkOID: staged.OID, WorkExists: true,
+			BaseRepo: p.BaseRepo, BaseRef: p.BaseRef, BaseOID: base.OID,
+		})
+		if errors.Is(err, ErrSnapshotTipMoved) {
+			continue
+		}
+		if err != nil {
+			return EngineSnapshot{}, err
+		}
+		return EngineSnapshot{
+			Tip: staged.OID, BaseTip: base.OID, WorkRefExists: work.Exists,
+			AtAnchor: work.Exists && work.OID == p.WorkAnchorOID, Data: data,
+		}, nil
+	}
+	return EngineSnapshot{}, fmt.Errorf("publication denied: staged refs kept moving while rendering the snapshot (%d attempts): %w", snapshotRenderRounds, ErrSnapshotTipMoved)
 }
 
 // CreatePullRequest is resolve-issue- and contribute-only and adopts no head

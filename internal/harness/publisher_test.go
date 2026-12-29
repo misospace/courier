@@ -108,7 +108,10 @@ func (o *remoteObserver) Repository(_ context.Context, repo, ref string) (broker
 		state.Writable, state.WriteKnown = !o.workProtect, true
 		return state, nil
 	}
-	return broker.RepositoryState{}, errors.New("unknown ref")
+	// Any other ref (the run's staging ref) reports its live existence and
+	// tip with unknown protection, exactly as a non-pinned ref read.
+	state.Exists, state.OID = exists, oid
+	return state, nil
 }
 
 func (o *remoteObserver) liveWorkTip() (string, bool, error) {
@@ -528,6 +531,11 @@ func commentEngine(t *testing.T, server *httptest.Server) *PublicationEngine {
 // remoteWorkTip reads the live work ref tip from the bare remote.
 func (f *brokerFixture) remoteWorkTip() (string, bool, error) {
 	return f.observer.liveWorkTip()
+}
+
+// remoteStagedTip reads the live staging ref tip from the bare remote.
+func (f *brokerFixture) remoteStagedTip() (string, bool, error) {
+	return f.observer.tip(f.workPath, f.policy.StagedRef())
 }
 
 // engineFor builds a fresh control-side publication engine over a fresh
@@ -1608,7 +1616,7 @@ func (l *stageCallLog) counts() ([]stageImport, int) {
 }
 
 // stageEngine builds an engine whose broker client talks through a counting
-// proxy to the fixture's real broker, so a test can observe the import and
+// proxy to the fixture's real broker, so a test can observe the staging and
 // publication routes StageUnpublishedWork does or does not take.
 func stageEngine(t *testing.T, f *brokerFixture) (*PublicationEngine, *stageCallLog) {
 	t.Helper()
@@ -1621,7 +1629,7 @@ func stageEngine(t *testing.T, f *brokerFixture) (*PublicationEngine, *stageCall
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.mu.Lock()
 		switch r.URL.Path {
-		case brokerPathImport:
+		case brokerPathStage:
 			log.imports = append(log.imports, stageImport{proposed: r.Header.Get(headerProposedOID), expected: r.Header.Get(headerExpectedTip)})
 		case brokerPathPublish:
 			log.publishes++
@@ -1666,11 +1674,12 @@ func TestStageUnpublishedWorkAtSeedTipStagesNothing(t *testing.T) {
 	}
 }
 
-// TestStageUnpublishedWorkImportsWithoutPublishing pins the changed side:
-// the bundle is imported against the seed tip as expected tip, the staged
-// head is returned, and the publication route is never called — the remote
-// work ref stays at the seed tip.
-func TestStageUnpublishedWorkImportsWithoutPublishing(t *testing.T) {
+// TestStageUnpublishedWorkStagesDurablyWithoutPublishing pins the changed
+// side: the bundle is staged against the seed tip as expected tip, the
+// staged head is returned and held on the remote staging ref, and the
+// publication route is never called — the remote work ref stays at the seed
+// tip.
+func TestStageUnpublishedWorkStagesDurablyWithoutPublishing(t *testing.T) {
 	f := newBrokerFixtureWithWorkRef(t, true)
 	engine, log := stageEngine(t, f)
 	tip := f.prepare(t, engine)
@@ -1689,7 +1698,7 @@ func TestStageUnpublishedWorkImportsWithoutPublishing(t *testing.T) {
 	}
 	imports, publishes := log.counts()
 	if len(imports) != 1 || imports[0].proposed != integration.Commit || imports[0].expected != tip {
-		t.Fatalf("imports = %+v, want one import of %s against expected tip %s", imports, integration.Commit, tip)
+		t.Fatalf("stages = %+v, want one stage of %s against expected tip %s", imports, integration.Commit, tip)
 	}
 	if publishes != 0 {
 		t.Fatalf("publishes = %d, want none: staging never publishes", publishes)
@@ -1697,6 +1706,103 @@ func TestStageUnpublishedWorkImportsWithoutPublishing(t *testing.T) {
 	remote, exists, err := f.remoteWorkTip()
 	if err != nil || !exists || remote != tip {
 		t.Fatalf("remote work tip = %q (exists %v, err %v), want the seed tip %q: staging must not move the work ref", remote, exists, err, tip)
+	}
+	staged, stagedExists, err := f.remoteStagedTip()
+	if err != nil || !stagedExists || staged != integration.Commit {
+		t.Fatalf("remote staged tip = %q (exists %v, err %v), want the integrated commit %q on the staging ref", staged, stagedExists, err, integration.Commit)
+	}
+}
+
+// TestStagedWorkRestoresAcrossRebuiltBroker pins the durability contract:
+// after staging, a fresh broker over the same remotes (its private store
+// empty) and a fresh engine seed from the live world, then restore the
+// staged head into the integration tree — without moving the work ref or
+// treating the staged head as published.
+func TestStagedWorkRestoresAcrossRebuiltBroker(t *testing.T) {
+	f := newBrokerFixtureWithWorkRef(t, true)
+	engine, _ := stageEngine(t, f)
+	tip := f.prepare(t, engine)
+	bundle := f.workerBundle(tip, "b1", "c.txt", "work\n", engine)
+	integration, err := engine.Integrate(context.Background(), f.request("b1", tip, bundle))
+	if err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	if _, err := engine.StageUnpublishedWork(context.Background()); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	rebuilt := f.rebuiltBroker()
+	dir := filepath.Join(t.TempDir(), "integration")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("integration tree directory: %v", err)
+	}
+	gitCmd(t, dir, "init", "--quiet", "--initial-branch", "integration")
+	gitCmd(t, dir, "config", "gc.auto", "0")
+	gitCmd(t, dir, "config", "gc.autoDetach", "false")
+	fresh, err := NewPublicationEngine(rebuilt, NewIntegrator(dir, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := fresh.PrepareSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("seed rebuilt engine: %v", err)
+	}
+	if snap.Tip != integration.Commit {
+		t.Fatalf("seed snapshot tip = %q, want the restored staged head %q", snap.Tip, integration.Commit)
+	}
+	head, err := fresh.IntegrationHead(context.Background())
+	if err != nil {
+		t.Fatalf("integration head: %v", err)
+	}
+	if head != integration.Commit {
+		t.Fatalf("restored integration head = %q, want the staged commit %q", head, integration.Commit)
+	}
+	remote, exists, err := f.remoteWorkTip()
+	if err != nil || !exists || remote != tip {
+		t.Fatalf("remote work tip = %q (exists %v, err %v), want the seed tip %q: restore must not publish", remote, exists, err, tip)
+	}
+}
+
+// TestStaleStagedWorkIgnoredOnSeed pins that a staged tip behind the live
+// work tip (a cleanup that never deleted it, or a later publish) is ignored
+// at seed instead of rewinding the integration tree.
+func TestStaleStagedWorkIgnoredOnSeed(t *testing.T) {
+	f := newBrokerFixtureWithWorkRef(t, true)
+	engine, _ := stageEngine(t, f)
+	tip := f.prepare(t, engine)
+	first := f.workerBundle(tip, "b1", "a.txt", "one\n", engine)
+	integration, err := engine.Integrate(context.Background(), f.request("b1", tip, first))
+	if err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	if _, err := engine.StageUnpublishedWork(context.Background()); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	second := f.workerBundle(integration.Commit, "b2", "b.txt", "two\n", engine)
+	integration2, err := engine.Integrate(context.Background(), f.request("b2", integration.Commit, second))
+	if err != nil {
+		t.Fatalf("integrate second: %v", err)
+	}
+	if _, err := engine.Publish(context.Background()); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	// Simulate a staging ref left behind at the earlier head: fetch the
+	// live work tip (a descendant) and push the earlier head back onto
+	// the staging ref, as a cleanup that never ran would leave it.
+	stale := t.TempDir()
+	gitCmd(t, stale, "init", "--quiet", "--initial-branch", "main")
+	gitCmd(t, stale, "fetch", "--quiet", "--", f.workPath, "refs/heads/"+f.workRef+":refs/heads/work")
+	gitCmd(t, stale, "push", "--quiet", "--", f.workPath, integration.Commit+":refs/heads/"+f.policy.StagedRef())
+	fresh, err := NewPublicationEngine(f.client(), NewIntegrator(filepath.Join(t.TempDir(), "integration"), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := fresh.PrepareSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("seed fresh engine: %v", err)
+	}
+	if snap.Tip != integration2.Commit {
+		t.Fatalf("seed snapshot tip = %q, want the live tip %q", snap.Tip, integration2.Commit)
 	}
 }
 
