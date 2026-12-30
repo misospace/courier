@@ -15,6 +15,7 @@ func TestRebaseFailureEnding(t *testing.T) {
 		handoff  bool
 	}{
 		{name: "retryable unavailable", outcome: rebase.Result{Outcome: rebase.OutcomeFailed, ResolverUnavailable: true, ResolverRetryable: true}, category: terminalCategoryProviderUnavailable, handoff: true},
+		{name: "retryable after delta", outcome: rebase.Result{Outcome: rebase.OutcomeFailed, ResolverUnavailable: true, ResolverRetryable: true, ResolverStarted: true}, category: terminalCategoryModelTransportError},
 		{name: "non-retryable unavailable", outcome: rebase.Result{Outcome: rebase.OutcomeFailed, ResolverUnavailable: true}, category: terminalCategoryModelTransportError},
 		{name: "plain failure", outcome: rebase.Result{Outcome: rebase.OutcomeFailed}, category: terminalCategoryUnknown},
 	} {

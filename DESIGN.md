@@ -5017,9 +5017,13 @@ source's failure policy, never human escalation. A retryable transport failure
 backoff; when those retries exhaust, the executor ends the run on the existing
 capacity handoff (`provider-unavailable`, workspace-safety-gated) so capacity
 recovery can re-offer it after a cooldown, rather than reporting a plain
-failure. A non-retryable transport failure stays a `failed` attempt with the
-transport category. The typed retryability rides the engine's result, so the
-semantic-refusal and moved-head endings stay distinct from both. When the conflict set
+failure. A failure after a streamed delta keeps its retryability in the
+result but is marked as started, so it stays a `failed` attempt with the
+transport category rather than taking the pre-turn capacity handoff. A
+non-retryable transport failure stays a `failed` attempt with the transport
+category. The typed retryability and started distinction ride the engine's
+result, so the semantic-refusal and moved-head endings stay distinct from
+both. When the conflict set
 implicates `go.mod`/`go.sum`, the allowlisted `go mod tidy` runs once inside
 the workspace — a tool invocation with its own bounded timeout, not a model
 constraint. The model turn itself runs on the run's context with no

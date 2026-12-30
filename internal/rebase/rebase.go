@@ -233,6 +233,9 @@ type Result struct {
 	// ResolverRetryable reports whether that resolver failure was typed
 	// retryable by the resolver.
 	ResolverRetryable bool
+	// ResolverStarted reports that a delta was observed before that resolver
+	// failure, so the turn had already begun producing output.
+	ResolverStarted bool
 }
 
 // Execute runs one rebase attempt. It is deterministic, bounded, and
@@ -372,7 +375,7 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 				if abortErr := w.RebaseAbort(ctx); abortErr != nil {
 					return classifyInfra(ctx, w, "abort the failed resolution", abortErr)
 				}
-				return Result{Outcome: OutcomeFailed, Reason: unavailable.Error(), LeaseHead: result.LeaseHead, ResolverUnavailable: true, ResolverRetryable: unavailable.retryable}, nil
+				return Result{Outcome: OutcomeFailed, Reason: unavailable.Error(), LeaseHead: result.LeaseHead, ResolverUnavailable: true, ResolverRetryable: unavailable.retryable, ResolverStarted: unavailable.started}, nil
 			}
 			var tidyInfra *lockfileTidyInfraError
 			if errors.As(resolveErr, &tidyInfra) {

@@ -111,7 +111,10 @@ func runRebaseMode(ctx context.Context, report reporter, cfg config) int {
 
 func rebaseFailureEnding(outcome rebase.Result) (courierv1alpha1.TerminalDiagnosticCategory, bool) {
 	if outcome.ResolverUnavailable {
-		if outcome.ResolverRetryable {
+		// Only a pre-delta failure takes the capacity handoff: a failure
+		// after a delta already started a turn, so re-offering it would
+		// repeat that turn.
+		if outcome.ResolverRetryable && !outcome.ResolverStarted {
 			return terminalCategoryProviderUnavailable, true
 		}
 		return terminalCategoryModelTransportError, false

@@ -139,6 +139,10 @@ type ResolverFailure struct {
 	Err          error
 	Retryable    bool
 	Availability string
+	// Started reports that a delta was observed before the failure, so the
+	// turn had already begun producing output. A retryable failure with
+	// Started set is not a pre-turn availability failure.
+	Started bool
 }
 
 func (e *ResolverFailure) Error() string {
@@ -157,6 +161,7 @@ func (e *ResolverFailure) Unwrap() error { return e.Err }
 type resolverUnavailableError struct {
 	err       error
 	retryable bool
+	started   bool
 }
 
 func (e *resolverUnavailableError) Error() string {
@@ -353,6 +358,7 @@ func assistRound(ctx context.Context, w *git.Workspace, opts Options, origHead s
 		var failure *ResolverFailure
 		if errors.As(err, &failure) {
 			unavailable.retryable = failure.Retryable
+			unavailable.started = failure.Started
 		}
 		return unavailable
 	}

@@ -73,7 +73,9 @@ func newRebaseAssistResolver(cfg config) (rebase.ModelResolver, error) {
 // Resolve sends a chat request for the engine's resolution turn and maps
 // the streamed answer into an AssistResolution. Retryable failures before
 // any delta are retried up to rebaseAssistMaxAttempts total; a delta, a
-// refusal, or a non-retryable error never retries. The request carries no
+// refusal, or a non-retryable error never retries. A failure after a delta
+// keeps its retryability but is marked Started, so the engine does not
+// treat it as a pre-turn availability failure. The request carries no
 // executor-side output bound and no turn timer: the turn runs on the
 // caller's context alone, and the gateway transport's first-byte stall
 // guard (#754) bounds a gateway that never produces a response header.
@@ -112,17 +114,17 @@ func rebaseAssistRetryDelay(attempt int, err error) time.Duration {
 	return delay
 }
 
-func classifyResolverError(err error) error {
+func classifyResolverError(err error, started bool) error {
 	if err == nil {
 		return nil
 	}
 	var gatewayErr *harness.GatewayError
 	if errors.As(err, &gatewayErr) {
-		return &rebase.ResolverFailure{Err: err, Retryable: gatewayErr.Retryable, Availability: string(gatewayErr.Availability)}
+		return &rebase.ResolverFailure{Err: err, Retryable: gatewayErr.Retryable, Availability: string(gatewayErr.Availability), Started: started}
 	}
 	var transportErr *harness.GatewayTransportError
 	if errors.As(err, &transportErr) {
-		return &rebase.ResolverFailure{Err: err, Retryable: true}
+		return &rebase.ResolverFailure{Err: err, Retryable: true, Started: started}
 	}
 	return err
 }
@@ -133,7 +135,7 @@ func (g *gatewayResolver) resolveOnce(ctx context.Context, req rebase.AssistRequ
 		Messages: []harness.Message{{Role: "user", Content: req.Prompt()}},
 	})
 	if err != nil {
-		return nil, classifyResolverError(err), false
+		return nil, classifyResolverError(err, false), false
 	}
 	var response strings.Builder
 	var usage *harness.Usage
@@ -154,7 +156,7 @@ func (g *gatewayResolver) resolveOnce(ctx context.Context, req rebase.AssistRequ
 		case harness.KindFinal:
 			usage = event.Usage
 		case harness.KindError:
-			return nil, classifyResolverError(event.Err), sawDelta
+			return nil, classifyResolverError(event.Err, sawDelta), sawDelta
 		}
 	}
 	if overCap {

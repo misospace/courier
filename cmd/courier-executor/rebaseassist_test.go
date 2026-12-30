@@ -214,7 +214,8 @@ func TestGatewayResolverRetriesTransient500BeforeDelta(t *testing.T) {
 }
 
 // A stream error after a delta is a partial turn: retrying could duplicate
-// model spend for an already-started turn, so it returns immediately.
+// model spend for an already-started turn, so it returns immediately and is
+// marked Started so the engine does not treat it as a pre-turn failure.
 func TestGatewayResolverNoRetryAfterDelta(t *testing.T) {
 	fastRebaseAssistBackoff(t)
 	body := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n" +
@@ -222,11 +223,38 @@ func TestGatewayResolverNoRetryAfterDelta(t *testing.T) {
 	sse := &sseGateway{body: body}
 	server := newAssistGateway(t, sse)
 	resolver, _ := newRebaseAssistResolver(testConfig(server.URL))
-	if _, err := resolver.Resolve(context.Background(), assistRequest()); err == nil {
+	_, err := resolver.Resolve(context.Background(), assistRequest())
+	if err == nil {
 		t.Fatal("Resolve succeeded on a mid-stream error")
+	}
+	var failure *rebase.ResolverFailure
+	if !errors.As(err, &failure) || !failure.Started {
+		t.Fatalf("err = %v, want a ResolverFailure marked Started", err)
 	}
 	if sse.callCount() != 1 {
 		t.Fatalf("gateway calls = %d, want 1 after a delta", sse.callCount())
+	}
+}
+
+// A retryable failure keeps its retryability after a delta; Started is what
+// distinguishes it from a pre-turn availability failure.
+func TestClassifyResolverErrorMarksStarted(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		started   bool
+		retryable bool
+	}{
+		{name: "gateway after delta", err: &harness.GatewayError{Status: http.StatusInternalServerError, Availability: harness.ProviderUnavailable, Retryable: true}, started: true, retryable: true},
+		{name: "gateway before delta", err: &harness.GatewayError{Status: http.StatusInternalServerError, Availability: harness.ProviderUnavailable, Retryable: true}, started: false, retryable: true},
+		{name: "transport after delta", err: &harness.GatewayTransportError{Err: errors.New("reset")}, started: true, retryable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failure, ok := classifyResolverError(tc.err, tc.started).(*rebase.ResolverFailure)
+			if !ok || failure.Started != tc.started || failure.Retryable != tc.retryable {
+				t.Fatalf("classifyResolverError(%v, %v) = %#v, want Started=%v Retryable=%v", tc.err, tc.started, failure, tc.started, tc.retryable)
+			}
+		})
 	}
 }
 
