@@ -90,6 +90,18 @@ func Lineage(action, requestID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// LineageWithGeneration binds a lineage to one acceptance occurrence: with an
+// empty generation it is exactly Lineage; otherwise it hashes the generation
+// under a distinct marker, so re-accepting the same request ID yields a
+// different lineage.
+func LineageWithGeneration(action, requestID, generation string) string {
+	if generation == "" {
+		return Lineage(action, requestID)
+	}
+	sum := sha256.Sum256([]byte(lineageDomain + "\x00" + action + "\x00" + requestID + "\x00gen:" + generation))
+	return hex.EncodeToString(sum[:])
+}
+
 // LineageToken is the versioned precondition digest: the four canonical
 // attempt values plus the request's lineage, hashed under a versioned domain
 // and prefixed so the action API can tell it from a legacy attempt token.

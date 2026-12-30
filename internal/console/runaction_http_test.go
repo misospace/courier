@@ -1211,6 +1211,69 @@ func TestActionSubmitReplaysCurrentRequest(t *testing.T) {
 	}
 }
 
+// TestActionSubmitReplaysCurrentRequestWithByIDDigest pins the double-submit
+// exception in the generation-bound shape: the main lineage carries the
+// acceptance sequence, so only the by-ID digest identifies the submitted
+// request as the one the run now carries.
+func TestActionSubmitReplaysCurrentRequestWithByIDDigest(t *testing.T) {
+	for _, tc := range lineageActionCases {
+		t.Run(tc.action, func(t *testing.T) {
+			f, mutate := newActionFixtureWithPayload(t, tc.phase, "team-a", tc.extra(precondition.Lineage(tc.action, "prior-request")))
+			_, confirm := f.get(t, tc.path)
+			csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+			reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+			pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+			retry, softStop := precondition.LineageWithGeneration(precondition.ActionRetry, "other-request", "10"), precondition.LineageWithGeneration(precondition.ActionSoftStop, "other-request", "10")
+			retryByID, softStopByID := precondition.Lineage(precondition.ActionRetry, "other-request"), precondition.Lineage(precondition.ActionSoftStop, "other-request")
+			if tc.action == actionRetry {
+				retry, retryByID = precondition.LineageWithGeneration(precondition.ActionRetry, reqID, "10"), precondition.Lineage(precondition.ActionRetry, reqID)
+			} else {
+				softStop, softStopByID = precondition.LineageWithGeneration(precondition.ActionSoftStop, reqID, "10"), precondition.Lineage(precondition.ActionSoftStop, reqID)
+			}
+			mutate(readAPIDetailPayload("r1", tc.phase, "team-a", map[string]any{"actionLineage": map[string]any{"retry": retry, "softStop": softStop, "retryById": retryByID, "softStopById": softStopByID}}))
+			f.stub.set(http.StatusOK, `{"result":"already-requested","phase":"`+tc.phase+`"}`)
+			code, body := f.postForm(t, tc.path, url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
+			if code != http.StatusOK || !strings.Contains(body, "already recorded") {
+				t.Fatalf("generation-bound replay not answered (status %d):\n%s", code, body)
+			}
+			if f.stub.last() == nil {
+				t.Fatal("actions API never called for the generation-bound replay")
+			}
+		})
+	}
+}
+
+// TestActionSubmitRefusesMismatchedByIDDigest pins that the by-ID exception
+// is earned only when the by-ID digest names the submitted request: a
+// generation-bound main lineage for the request with a by-ID digest for a
+// different one is still refused locally.
+func TestActionSubmitRefusesMismatchedByIDDigest(t *testing.T) {
+	for _, tc := range lineageActionCases {
+		t.Run(tc.action, func(t *testing.T) {
+			f, mutate := newActionFixtureWithPayload(t, tc.phase, "team-a", tc.extra(precondition.Lineage(tc.action, "prior-request")))
+			_, confirm := f.get(t, tc.path)
+			csrf := hiddenValue(t, confirm, "csrf", csrfRe)
+			reqID := hiddenValue(t, confirm, "requestId", requestIDRe)
+			pre := hiddenValue(t, confirm, "precondition", preconditionRe)
+			retry, softStop := precondition.Lineage(precondition.ActionRetry, "other-request"), precondition.Lineage(precondition.ActionSoftStop, "other-request")
+			retryByID, softStopByID := precondition.Lineage(precondition.ActionRetry, "other-request"), precondition.Lineage(precondition.ActionSoftStop, "other-request")
+			if tc.action == actionRetry {
+				retry, retryByID = precondition.LineageWithGeneration(precondition.ActionRetry, reqID, "10"), precondition.Lineage(precondition.ActionRetry, "someone-else")
+			} else {
+				softStop, softStopByID = precondition.LineageWithGeneration(precondition.ActionSoftStop, reqID, "10"), precondition.Lineage(precondition.ActionSoftStop, "someone-else")
+			}
+			mutate(readAPIDetailPayload("r1", tc.phase, "team-a", map[string]any{"actionLineage": map[string]any{"retry": retry, "softStop": softStop, "retryById": retryByID, "softStopById": softStopByID}}))
+			code, body := f.postForm(t, tc.path, url.Values{"csrf": {csrf}, "requestId": {reqID}, "precondition": {pre}})
+			if code != http.StatusOK || !strings.Contains(body, "changed since this confirmation") {
+				t.Fatalf("mismatched by-ID replay not refused (status %d):\n%s", code, body)
+			}
+			if f.stub.last() != nil {
+				t.Fatal("actions API was contacted for a mismatched by-ID replay")
+			}
+		})
+	}
+}
+
 // TestActionSubmitRefusesForgedReplayRequestID pins that the replay exception
 // is earned only by a request id of the shape this console mints: a forged
 // value the run's lineage happens to name is still refused before any call

@@ -402,6 +402,25 @@ func actionLineageFor(action string, detail *RunDetailResult) (string, bool) {
 	return lineage, true
 }
 
+func actionLineageByIDFor(action string, detail *RunDetailResult) (string, bool) {
+	if detail == nil || detail.ActionLineage == nil {
+		return "", false
+	}
+	var byID string
+	switch action {
+	case actionRetry:
+		byID = detail.ActionLineage.RetryByID
+	case actionSoftStop:
+		byID = detail.ActionLineage.SoftStopByID
+	default:
+		return "", false
+	}
+	if byID == "" {
+		return "", false
+	}
+	return byID, true
+}
+
 // actionPreconditionMatches reports whether a submitted confirmation still
 // names the target it was prepared against. A missing or malformed value never
 // matches: re-minting here would defeat the binding, so the submit refuses and
@@ -423,6 +442,9 @@ func actionPreconditionMatches(action, submitted, requestID string, detail *RunD
 	if hasLineage && precondition.IsLineageToken(submitted) {
 		if submitted == precondition.LineageToken(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt, lineage) {
 			return true
+		}
+		if byID, ok := actionLineageByIDFor(action, detail); ok {
+			return validActionRequestID(requestID) && byID == precondition.Lineage(action, requestID)
 		}
 		return validActionRequestID(requestID) && lineage == precondition.Lineage(action, requestID)
 	}

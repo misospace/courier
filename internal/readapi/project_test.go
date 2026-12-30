@@ -2574,10 +2574,57 @@ func TestActionLineageOrdersSequencedMemoriesBySequence(t *testing.T) {
 	run.Status.LastControlRequestSequence = "10"
 
 	detail := ProjectRunDetail(&run, testOptions())
-	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-accepted") {
-		t.Errorf("retry lineage = %q, want the higher-sequence accepted request", detail.ActionLineage.Retry)
+	if detail.ActionLineage.Retry != precondition.LineageWithGeneration(precondition.ActionRetry, "req-accepted", "20") {
+		t.Errorf("retry lineage = %q, want the higher-sequence accepted request, generation-bound by sequence 20", detail.ActionLineage.Retry)
 	}
-	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-accepted") {
-		t.Errorf("soft-stop lineage = %q, want the higher-sequence accepted request", detail.ActionLineage.SoftStop)
+	if detail.ActionLineage.SoftStop != precondition.LineageWithGeneration(precondition.ActionSoftStop, "ctrl-accepted", "20") {
+		t.Errorf("soft-stop lineage = %q, want the higher-sequence accepted request, generation-bound by sequence 20", detail.ActionLineage.SoftStop)
+	}
+	if detail.ActionLineage.RetryByID != precondition.Lineage(precondition.ActionRetry, "req-accepted") {
+		t.Errorf("retry by-ID lineage = %q, want the ID-only accepted request lineage", detail.ActionLineage.RetryByID)
+	}
+	if detail.ActionLineage.SoftStopByID != precondition.Lineage(precondition.ActionSoftStop, "ctrl-accepted") {
+		t.Errorf("soft-stop by-ID lineage = %q, want the ID-only accepted request lineage", detail.ActionLineage.SoftStopByID)
+	}
+}
+
+// TestActionLineageBindsOccurrenceByLastAcceptedSequence pins that re-accepting
+// the same request ID under a new last-accepted sequence changes the main
+// lineage while the by-ID digest stays the same.
+func TestActionLineageBindsOccurrenceByLastAcceptedSequence(t *testing.T) {
+	at := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{
+		courierv1alpha1.RetryAnnotation:              "req-same",
+		courierv1alpha1.LastRetryRequestAnnotation:   precondition.EncodeAcceptedRequestWithSequence("req-same", at, "10"),
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("ctrl-same", at, "10"),
+	}
+
+	first := ProjectRunDetail(&run, testOptions())
+	if first.ActionLineage.Retry != precondition.LineageWithGeneration(precondition.ActionRetry, "req-same", "10") {
+		t.Fatalf("first retry lineage = %q, want sequence-10 generation-bound lineage", first.ActionLineage.Retry)
+	}
+	if first.ActionLineage.SoftStop != precondition.LineageWithGeneration(precondition.ActionSoftStop, "ctrl-same", "10") {
+		t.Fatalf("first soft-stop lineage = %q, want sequence-10 generation-bound lineage", first.ActionLineage.SoftStop)
+	}
+
+	run.Annotations[courierv1alpha1.LastRetryRequestAnnotation] = precondition.EncodeAcceptedRequestWithSequence("req-same", at, "20")
+	run.Annotations[courierv1alpha1.LastControlRequestAnnotation] = precondition.EncodeAcceptedRequestWithSequence("ctrl-same", at, "20")
+
+	second := ProjectRunDetail(&run, testOptions())
+	if second.ActionLineage.Retry == first.ActionLineage.Retry {
+		t.Error("re-accepting the same retry ID under a new sequence must change the lineage")
+	}
+	if second.ActionLineage.SoftStop == first.ActionLineage.SoftStop {
+		t.Error("re-accepting the same soft-stop ID under a new sequence must change the lineage")
+	}
+	if second.ActionLineage.Retry != precondition.LineageWithGeneration(precondition.ActionRetry, "req-same", "20") {
+		t.Errorf("second retry lineage = %q, want sequence-20 generation-bound lineage", second.ActionLineage.Retry)
+	}
+	if second.ActionLineage.RetryByID != first.ActionLineage.RetryByID || second.ActionLineage.SoftStopByID != first.ActionLineage.SoftStopByID {
+		t.Error("by-ID digests must not change when only the acceptance sequence changes")
+	}
+	if second.ActionLineage.RetryByID != precondition.Lineage(precondition.ActionRetry, "req-same") {
+		t.Errorf("retry by-ID lineage = %q, want the ID-only lineage", second.ActionLineage.RetryByID)
 	}
 }

@@ -662,10 +662,35 @@ func memoryRequestIdentity(run *courierv1alpha1.CoderRun, action string) string 
 	return ""
 }
 
+// actionRequestIdentityWithGeneration resolves the current request ID and,
+// when the last-accepted annotation names that same ID with a sequence, that
+// sequence as the generation binding the lineage to the acceptance occurrence.
+func actionRequestIdentityWithGeneration(run *courierv1alpha1.CoderRun, action string) (string, string) {
+	id := actionRequestIdentity(run, action)
+	if run == nil {
+		return "", ""
+	}
+	var lastKey string
+	switch action {
+	case actionRetry:
+		lastKey = courierv1alpha1.LastRetryRequestAnnotation
+	case actionSoftStop:
+		lastKey = courierv1alpha1.LastControlRequestAnnotation
+	default:
+		return id, ""
+	}
+	acceptedID, _, _, sequence, present := precondition.DecodeAcceptedRequestSequence(run.Annotations[lastKey])
+	if present && acceptedID == id {
+		return id, sequence
+	}
+	return id, ""
+}
+
 // actionLineage is the opaque lineage digest of the action's current request.
 // Only the digest leaves this function: the raw request ID never does.
 func actionLineage(run *courierv1alpha1.CoderRun, action string) string {
-	return precondition.Lineage(action, actionRequestIdentity(run, action))
+	id, generation := actionRequestIdentityWithGeneration(run, action)
+	return precondition.LineageWithGeneration(action, id, generation)
 }
 
 // lineagePrecondition is the versioned precondition digest of the run's

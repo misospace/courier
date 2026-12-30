@@ -916,12 +916,30 @@ func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 // the last request ID the action API accepted and the last observed request
 // ID retained across a withdrawal, else the durable record's ID — and only
 // its digest crosses this surface: the raw request ID and its receipt
-// never do.
+// never do. The main digests also bind the occurrence via the last-accepted
+// sequence when the resolved ID matches that memory, so re-accepting the same
+// ID yields a different lineage; the by-ID digests are ID-only, for the
+// console's double-submit exception.
 func projectActionLineage(run *courierv1alpha1.CoderRun) ActionLineage {
+	retryID, retryGeneration := retryRequestIdentity(run)
+	softStopID, softStopGeneration := softStopRequestIdentity(run)
 	return ActionLineage{
-		Retry:    precondition.Lineage(precondition.ActionRetry, retryRequestIdentity(run)),
-		SoftStop: precondition.Lineage(precondition.ActionSoftStop, softStopRequestIdentity(run)),
+		Retry:        precondition.LineageWithGeneration(precondition.ActionRetry, retryID, retryGeneration),
+		SoftStop:     precondition.LineageWithGeneration(precondition.ActionSoftStop, softStopID, softStopGeneration),
+		RetryByID:    precondition.Lineage(precondition.ActionRetry, retryID),
+		SoftStopByID: precondition.Lineage(precondition.ActionSoftStop, softStopID),
 	}
+}
+
+// lastAcceptedGeneration returns the sequence of a last-accepted annotation
+// value only when its decoded ID equals the resolved identity ID and it
+// carries a sequence; otherwise it returns "".
+func lastAcceptedGeneration(raw, resolvedID string) string {
+	acceptedID, _, _, sequence, present := precondition.DecodeAcceptedRequestSequence(raw)
+	if present && acceptedID == resolvedID {
+		return sequence
+	}
+	return ""
 }
 
 // retryRequestIdentity names the request the run's retry is currently bound
@@ -934,22 +952,22 @@ func projectActionLineage(run *courierv1alpha1.CoderRun) ActionLineage {
 // record, which is never cleared and may name an older request when a newer
 // one was accepted but not yet recorded.
 // An empty result means no retry has ever been requested for this run.
-func retryRequestIdentity(run *courierv1alpha1.CoderRun) string {
+func retryRequestIdentity(run *courierv1alpha1.CoderRun) (string, string) {
 	if run == nil {
-		return ""
+		return "", ""
 	}
 	if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
-		return id
+		return id, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], id)
 	}
 	accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
 	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
 	if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastRetryRequestID, acceptedSeq, run.Status.LastRetryRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
-		return id
+		return id, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], id)
 	}
 	if rec := run.Status.RetryRequest; rec != nil {
-		return rec.ID
+		return rec.ID, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], rec.ID)
 	}
-	return ""
+	return "", ""
 }
 
 // softStopRequestIdentity names the request the run's soft-stop is currently
@@ -962,22 +980,22 @@ func retryRequestIdentity(run *courierv1alpha1.CoderRun) string {
 // record, which may name an older request when a newer one was accepted but
 // not yet stamped, so the lineage never reverts to an older request or the
 // no-request digest.
-func softStopRequestIdentity(run *courierv1alpha1.CoderRun) string {
+func softStopRequestIdentity(run *courierv1alpha1.CoderRun) (string, string) {
 	if run == nil {
-		return ""
+		return "", ""
 	}
 	if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
-		return id
+		return id, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], id)
 	}
 	accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
 	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
 	if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
-		return id
+		return id, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], id)
 	}
 	if rec := run.Status.ControlRequest; rec != nil {
-		return rec.ID
+		return rec.ID, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], rec.ID)
 	}
-	return ""
+	return "", ""
 }
 
 // ProjectRunDetail projects the single-run view. It is an allowlist: only the

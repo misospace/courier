@@ -60,6 +60,31 @@ func TestLineageIsOpaqueAndActionScoped(t *testing.T) {
 	}
 }
 
+// TestLineageWithGenerationBindsOccurrence pins generation binding: an empty
+// generation is exactly Lineage, a non-empty generation differs from it and
+// from other generations for the same ID, and the result stays 64 hex.
+func TestLineageWithGenerationBindsOccurrence(t *testing.T) {
+	if got := LineageWithGeneration(ActionRetry, "req-1", ""); got != Lineage(ActionRetry, "req-1") {
+		t.Fatalf("empty generation = %q, want Lineage %q", got, Lineage(ActionRetry, "req-1"))
+	}
+	first := LineageWithGeneration(ActionRetry, "req-1", "10")
+	if first == Lineage(ActionRetry, "req-1") {
+		t.Fatal("a non-empty generation must differ from the ID-only lineage")
+	}
+	if len(first) != 64 || strings.Trim(first, "0123456789abcdef") != "" {
+		t.Fatalf("generation-bound lineage %q is not a 64-hex digest", first)
+	}
+	if again := LineageWithGeneration(ActionRetry, "req-1", "10"); again != first {
+		t.Fatalf("generation-bound lineage is not deterministic: %q != %q", again, first)
+	}
+	if other := LineageWithGeneration(ActionRetry, "req-1", "20"); other == first {
+		t.Fatal("different generations for the same ID must yield different lineages")
+	}
+	if soft := LineageWithGeneration(ActionSoftStop, "req-1", "10"); soft == first {
+		t.Fatal("the same ID and generation under two actions must yield two lineages")
+	}
+}
+
 // TestAcceptedRequestRoundTrip pins the stamped last-accepted encoding: an ID
 // containing the separator survives, and a plain pre-stamping value decodes
 // unstamped rather than as an instant.

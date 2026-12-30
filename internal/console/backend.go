@@ -397,8 +397,10 @@ type RunDetailResult struct {
 	// block marks a read model that offers no lineage at all, which is what
 	// keeps the console on the legacy attempt-state binding.
 	ActionLineage *struct {
-		Retry    string `json:"retry"`
-		SoftStop string `json:"softStop"`
+		Retry        string `json:"retry"`
+		SoftStop     string `json:"softStop"`
+		RetryByID    string `json:"retryById"`
+		SoftStopByID string `json:"softStopById"`
 	} `json:"actionLineage,omitempty"`
 	Coordinator *struct {
 		Category   string `json:"category"`

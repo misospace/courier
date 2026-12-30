@@ -607,6 +607,10 @@ type ActionLineage struct {
 	Retry string `json:"retry"`
 	// SoftStop is the lineage of the run's current soft-stop request.
 	SoftStop string `json:"softStop"`
+	// RetryByID is the ID-only lineage of the run's current retry request.
+	RetryByID string `json:"retryById"`
+	// SoftStopByID is the ID-only lineage of the run's current soft-stop request.
+	SoftStopByID string `json:"softStopById"`
 }
 
 // AdmissionHealth projects admission evidence and the phase/reservation
