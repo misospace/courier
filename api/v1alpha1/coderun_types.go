@@ -48,6 +48,24 @@ const SoftStopAnnotation = "courier.misospace.dev/soft-stop"
 // or settled is a no-op, and re-requesting requires a fresh value.
 const RetryAnnotation = "courier.misospace.dev/retry"
 
+// LastControlRequestAnnotation records the last soft-stop request ID the
+// operator action API accepted, written in the same patch as the live
+// SoftStopAnnotation. The controller never writes it and never clears it, so
+// it outlives a withdrawal of the live annotation that lands before the
+// controller observes the request: the action lineage's identity falls back
+// to it ahead of the controller-retained status.lastControlRequestId, and a
+// delayed duplicate of an older request cannot re-arm across that window.
+const LastControlRequestAnnotation = "courier.misospace.dev/last-control-request"
+
+// LastRetryRequestAnnotation records the last retry request ID the operator
+// action API accepted, written in the same patch as the live RetryAnnotation.
+// The controller never writes it and never clears it, so it outlives a
+// withdrawal of the live annotation that lands before the controller observes
+// the request: the action lineage's identity falls back to it ahead of the
+// controller-retained status.lastRetryRequestId, and a delayed duplicate of an
+// older request cannot re-arm across that window.
+const LastRetryRequestAnnotation = "courier.misospace.dev/last-retry-request"
+
 // ControlRequestKind is the action one control request names. v1 closes the
 // CRD enum to soft-stop: the only settled action is a cooperative stop.
 // +kubebuilder:validation:Enum=soft-stop

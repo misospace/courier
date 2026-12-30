@@ -204,7 +204,7 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 	if rec := run.Status.RetryRequest; rec != nil && rec.ID != req.RequestID {
 		result = resultSuperseding
 	}
-	if err := s.writeAnnotation(ctx, run, courierv1alpha1.RetryAnnotation, req.RequestID); err != nil {
+	if err := s.writeActionRequest(ctx, run, actionRetry, req.RequestID); err != nil {
 		s.writeWriteError(w, r, actionRetry, namespace, name, req, err)
 		return
 	}
@@ -284,7 +284,7 @@ func (s *Server) handleSoftStop(w http.ResponseWriter, r *http.Request) {
 	} else if rec := run.Status.ControlRequest; rec != nil && rec.ID != req.RequestID {
 		result = resultSuperseding
 	}
-	if err := s.writeAnnotation(ctx, run, courierv1alpha1.SoftStopAnnotation, req.RequestID); err != nil {
+	if err := s.writeActionRequest(ctx, run, actionSoftStop, req.RequestID); err != nil {
 		s.writeWriteError(w, r, actionSoftStop, namespace, name, req, err)
 		return
 	}
@@ -398,17 +398,27 @@ func (s *Server) readRun(ctx context.Context, namespace, name string) (*courierv
 	return &run, 0, ""
 }
 
-// writeAnnotation sets exactly one annotation under optimistic concurrency: the
-// merge patch touches only that annotation and asserts the resource version this
-// read observed, so a concurrent change to the object — status, spec, or another
+// writeActionRequest records an accepted action under optimistic concurrency:
+// the merge patch touches only the live action annotation and the matching
+// last-accepted annotation, and asserts the resource version this read
+// observed, so a concurrent change to the object — status, spec, or another
 // annotation — makes the write conflict instead of clobbering it. The caller
-// maps the resulting conflict to a 409.
-func (s *Server) writeAnnotation(ctx context.Context, run *courierv1alpha1.CoderRun, key, value string) error {
+// maps the resulting conflict to a 409. The last-accepted annotation is
+// written at acceptance time, independently of controller observation, so the
+// lineage identity survives a withdrawal of the live annotation that lands
+// before any reconcile sees the request. The API still writes no status: the
+// controller stays the sole writer of status records.
+func (s *Server) writeActionRequest(ctx context.Context, run *courierv1alpha1.CoderRun, action, requestID string) error {
+	liveKey, lastKey := courierv1alpha1.RetryAnnotation, courierv1alpha1.LastRetryRequestAnnotation
+	if action == actionSoftStop {
+		liveKey, lastKey = courierv1alpha1.SoftStopAnnotation, courierv1alpha1.LastControlRequestAnnotation
+	}
 	base := run.DeepCopy()
 	if run.Annotations == nil {
 		run.Annotations = map[string]string{}
 	}
-	run.Annotations[key] = value
+	run.Annotations[liveKey] = requestID
+	run.Annotations[lastKey] = requestID
 	patch := ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{})
 	return s.writer.Patch(ctx, run, patch)
 }
@@ -578,12 +588,17 @@ func phaseEntryStamp(run *courierv1alpha1.CoderRun) string {
 }
 
 // actionRequestIdentity names the request the run's action is currently bound
-// to: the annotation value when it carries one, else the last observed request
-// ID the controller retains across a withdrawal, else the durable record's ID.
-// The retained ID outranks the record: a record is never cleared and may name
-// an older request when a newer one was accepted but not yet recorded. It is
-// the identity the read model's lineage digest is computed over, so both
-// surfaces name "the current request" the same way.
+// to: the live annotation value when it carries one, else the last request ID
+// this API accepted (recorded at acceptance time, so it survives a withdrawal
+// that lands before the controller observes the request), else the
+// controller-retained last-observed ID, else the durable record's ID. The
+// acceptance-time annotation outranks the retained status ID because the
+// status ID only records values the controller observed: an acceptance no
+// reconcile saw must not be outranked by an older observed value. The retained
+// IDs outrank the record: a record is never cleared and may name an older
+// request when a newer one was accepted but not yet recorded. It is the
+// identity the read model's lineage digest is computed over, so both surfaces
+// name "the current request" the same way.
 func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string {
 	if run == nil {
 		return ""
@@ -591,6 +606,9 @@ func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string 
 	switch action {
 	case actionRetry:
 		if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
+			return id
+		}
+		if id := run.Annotations[courierv1alpha1.LastRetryRequestAnnotation]; id != "" {
 			return id
 		}
 		if run.Status.LastRetryRequestID != "" {
@@ -601,6 +619,9 @@ func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string 
 		}
 	case actionSoftStop:
 		if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
+			return id
+		}
+		if id := run.Annotations[courierv1alpha1.LastControlRequestAnnotation]; id != "" {
 			return id
 		}
 		if run.Status.LastControlRequestID != "" {

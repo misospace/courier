@@ -2472,3 +2472,50 @@ func TestActionLineageFallsBackToLastObservedRequest(t *testing.T) {
 		}
 	}
 }
+
+// TestActionLineagePrefersAcceptedRequestAnnotation pins the acceptance-time
+// fallback: the last-accepted annotation the action API writes at acceptance
+// names the request even when no controller observation exists, and it
+// outranks the controller-retained status ID and the durable record. The live
+// annotation still outranks it, and the raw request IDs never cross.
+func TestActionLineagePrefersAcceptedRequestAnnotation(t *testing.T) {
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastRetryRequestAnnotation:   "req-accepted",
+		courierv1alpha1.LastControlRequestAnnotation: "ctrl-accepted",
+	}
+	run.Status.LastRetryRequestID = "req-observed"
+	run.Status.LastControlRequestID = "ctrl-observed"
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-record", State: courierv1alpha1.RetryRequestStateRefused}
+	run.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: "ctrl-record", Kind: courierv1alpha1.ControlRequestSoftStop}
+
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-accepted") {
+		t.Errorf("retry lineage = %q, want the accepted request's lineage, not the observed ID or the older record", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-accepted") {
+		t.Errorf("soft-stop lineage = %q, want the accepted request's lineage, not the observed ID or the older record", detail.ActionLineage.SoftStop)
+	}
+
+	// The live annotation still outranks the accepted request.
+	run.Annotations[courierv1alpha1.RetryAnnotation] = "req-live"
+	run.Annotations[courierv1alpha1.SoftStopAnnotation] = "ctrl-live"
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-live") {
+		t.Errorf("retry lineage = %q, want the live annotation's lineage", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-live") {
+		t.Errorf("soft-stop lineage = %q, want the live annotation's lineage", detail.ActionLineage.SoftStop)
+	}
+
+	// The accepted request IDs are receipts: they never cross this surface.
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	for _, secret := range []string{"req-accepted", "ctrl-accepted"} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("request identity leak: %q appears in the projected run detail", secret)
+		}
+	}
+}

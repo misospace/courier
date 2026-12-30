@@ -1839,7 +1839,12 @@ the request ID in `status.lastControlRequestId` — even when no record is
 stamped — which withdrawal and terminal clearing never remove: with the record
 gone the action lineage's identity falls back to it, so the lineage never
 reverts to the no-request digest and a delayed duplicate of a withdrawn request
-cannot re-arm.
+cannot re-arm. The action API independently records each request it accepts in
+annotation `courier.misospace.dev/last-control-request`, in the same optimistic
+patch as the live annotation: the identity chain is live annotation, then this
+acceptance-time annotation, then `status.lastControlRequestId`, then the
+durable record, so a withdrawal that lands before any controller observation
+cannot revert the lineage either.
 
 **Acknowledgement and idempotency.** The annotation value is the opaque request
 ID. If `status.controlRequest.id` already equals the current annotation value,
@@ -1929,7 +1934,12 @@ also records the request ID in `status.lastRetryRequestId` — even when no reco
 is stamped — which withdrawal never removes: with the annotation gone the action
 lineage's identity falls back to it ahead of the durable record, so the lineage
 never reverts to an older record and a delayed duplicate of a withdrawn request
-cannot re-arm.
+cannot re-arm. The action API independently records each request it accepts in
+annotation `courier.misospace.dev/last-retry-request`, in the same optimistic
+patch as the live annotation: the identity chain is live annotation, then this
+acceptance-time annotation, then `status.lastRetryRequestId`, then the durable
+record, so a withdrawal that lands before any controller observation cannot
+revert the lineage either.
 
 **A four-state machine, durable before dispatch.** `state` is CRD-enum-closed to
 `Requested`, `Requeued`, `Moot`, `Refused`. A fresh request that clears the core
@@ -5019,7 +5029,13 @@ versioned `v2:` precondition token binds the run's phase, restart count, head,
 and phase-entry stamp to that lineage. The server recomputes the token from its
 authoritative read and refuses a target that moved on in the interim or a
 delayed duplicate of a superseded request (`409`, `stale-target`), after
-idempotent replays of the current request answer first. A caller that sends the
+idempotent replays of the current request answer first. Every acceptance writes
+the live action annotation and the matching last-accepted annotation
+(`courier.misospace.dev/last-retry-request` or
+`courier.misospace.dev/last-control-request`) in one optimistic patch, so the
+lineage identity the recomputation reads survives a withdrawal that lands
+before the controller observes the request; the API still writes no status, and
+the controller stays the sole writer of status records. A caller that sends the
 legacy attempt-only token, or no precondition, keeps the previous behavior, so
 the wire change is versioned and capability-negotiated rather than a silent
 semantic change. The negotiation is explicit at the boundary too: the server
