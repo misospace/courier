@@ -1017,6 +1017,70 @@ func TestReplayAfterWithdrawalWithFallbackMemoryAnswersAlreadyRequested(t *testi
 	}
 }
 
+// TestLegacyReplayAfterWithdrawalRearms pins that the withdrawn-fallback
+// already-requested answer is versioned only: a legacy wire (no precondition
+// or an attempt-only token) resubmitting the same ID after a withdrawal
+// re-arms the annotation, as before the fallback block existed, regardless
+// of which fallback memory names the ID.
+func TestLegacyReplayAfterWithdrawalRearms(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		id      string
+		memory  string // last-accepted, retained, or record
+	}{
+		{name: "retry last-accepted", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, id: "req-a", memory: "last-accepted"},
+		{name: "retry retained", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, id: "req-a", memory: "retained"},
+		{name: "retry durable requested record", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, id: "req-a", memory: "record"},
+		{name: "soft-stop last-accepted", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, id: "ss-a", memory: "last-accepted"},
+		{name: "soft-stop retained", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, id: "ss-a", memory: "retained"},
+		{name: "soft-stop durable record", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, id: "ss-a", memory: "record"},
+	} {
+		for _, wire := range []string{"absent", "attempt-only"} {
+			t.Run(tc.name+"/"+wire, func(t *testing.T) {
+				r := run("r1", "team-a", tc.phase, nil)
+				switch tc.memory {
+				case "last-accepted":
+					r.Annotations = map[string]string{tc.lastKey: precondition.EncodeAcceptedRequest(tc.id, time.Now())}
+				case "retained":
+					switch tc.action {
+					case actionRetry:
+						r.Status.LastRetryRequestID = tc.id
+						r.Status.LastRetryRequestAt = precondition.EncodeStamp(time.Now())
+					case actionSoftStop:
+						r.Status.LastControlRequestID = tc.id
+						r.Status.LastControlRequestAt = precondition.EncodeStamp(time.Now())
+					}
+				case "record":
+					switch tc.action {
+					case actionRetry:
+						r.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: tc.id, State: courierv1alpha1.RetryRequestStateRequested}
+					case actionSoftStop:
+						r.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: tc.id, Kind: courierv1alpha1.ControlRequestSoftStop}
+					}
+				}
+				srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+				body := `{"requestId":"` + tc.id + `"`
+				if wire == "attempt-only" {
+					body += `,"precondition":"` + preconditionOf(t, r) + `"`
+				}
+				body += `}`
+				resp := post(t, srv, tc.path, body, testToken, "")
+				if resp.Code != http.StatusAccepted {
+					t.Fatalf("legacy replay: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+				}
+				if v, ok := annotationOf(t, c, "team-a", "r1", tc.liveKey); !ok || v != tc.id {
+					t.Fatalf("legacy replay: annotation = %q (present %v), want %s re-armed", v, ok, tc.id)
+				}
+			})
+		}
+	}
+}
+
 // TestSequencedAcceptedMemoryOutranksRetainedDespiteEarlierStamp pins that
 // the action API orders fallback memories by sequence first: an accepted
 // memory with a higher sequence and an earlier stamp names the current

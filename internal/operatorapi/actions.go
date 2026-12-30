@@ -183,9 +183,10 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A withdrawn live annotation does not cancel fallback memory naming
-	// this ID: a replay bound to that memory must answer already-requested
-	// without re-arming the annotation the withdrawal removed.
-	if run.Annotations[courierv1alpha1.RetryAnnotation] == "" && memoryRequestIdentity(run, actionRetry) == req.RequestID {
+	// this ID for a versioned replay: it answers already-requested without
+	// re-arming the annotation the withdrawal removed. Legacy wires carry
+	// no lineage, so they fall through and re-arm as before.
+	if run.Annotations[courierv1alpha1.RetryAnnotation] == "" && precondition.IsLineageToken(req.Precondition) && memoryRequestIdentity(run, actionRetry) == req.RequestID {
 		s.respond(w, r, actionRetry, namespace, name, req, run, resultAlreadyRequested, "")
 		return
 	}
@@ -267,9 +268,10 @@ func (s *Server) handleSoftStop(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A withdrawn live annotation does not cancel fallback memory naming
-	// this ID: a replay bound to that memory must answer already-requested
-	// without re-arming the annotation the withdrawal removed.
-	if run.Annotations[courierv1alpha1.SoftStopAnnotation] == "" && memoryRequestIdentity(run, actionSoftStop) == req.RequestID {
+	// this ID for a versioned replay: it answers already-requested without
+	// re-arming the annotation the withdrawal removed. Legacy wires carry
+	// no lineage, so they fall through and re-arm as before.
+	if run.Annotations[courierv1alpha1.SoftStopAnnotation] == "" && precondition.IsLineageToken(req.Precondition) && memoryRequestIdentity(run, actionSoftStop) == req.RequestID {
 		s.respond(w, r, actionSoftStop, namespace, name, req, run, resultAlreadyRequested, "")
 		return
 	}
