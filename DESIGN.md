@@ -1924,7 +1924,12 @@ is an opaque request ID, the same shape as the soft-stop ID. The controller alon
 translates it into the operator-owned `status.retryRequest` record `{id,
 requestedAt, state, reason?, attemptID?, settledAt?}` and is its sole writer. An
 invalid or empty annotation over no outstanding record writes nothing and consumes
-nothing; correcting it is the operator's to do.
+nothing; correcting it is the operator's to do. Every observed annotation value
+also records the request ID in `status.lastRetryRequestId` — even when no record
+is stamped — which withdrawal never removes: with the annotation gone the action
+lineage's identity falls back to it ahead of the durable record, so the lineage
+never reverts to an older record and a delayed duplicate of a withdrawn request
+cannot re-arm.
 
 **A four-state machine, durable before dispatch.** `state` is CRD-enum-closed to
 `Requested`, `Requeued`, `Moot`, `Refused`. A fresh request that clears the core

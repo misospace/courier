@@ -578,10 +578,12 @@ func phaseEntryStamp(run *courierv1alpha1.CoderRun) string {
 }
 
 // actionRequestIdentity names the request the run's action is currently bound
-// to: the annotation value when it carries one, else the durable record's ID,
-// else — for soft-stop — the last observed request ID the controller retains
-// across a withdrawal. It is the identity the read model's lineage digest is
-// computed over, so both surfaces name "the current request" the same way.
+// to: the annotation value when it carries one, else the last observed request
+// ID the controller retains across a withdrawal, else the durable record's ID.
+// The retained ID outranks the record: a record is never cleared and may name
+// an older request when a newer one was accepted but not yet recorded. It is
+// the identity the read model's lineage digest is computed over, so both
+// surfaces name "the current request" the same way.
 func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string {
 	if run == nil {
 		return ""
@@ -591,6 +593,9 @@ func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string 
 		if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
 			return id
 		}
+		if run.Status.LastRetryRequestID != "" {
+			return run.Status.LastRetryRequestID
+		}
 		if rec := run.Status.RetryRequest; rec != nil {
 			return rec.ID
 		}
@@ -598,11 +603,11 @@ func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string 
 		if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
 			return id
 		}
-		if rec := run.Status.ControlRequest; rec != nil {
-			return rec.ID
-		}
 		if run.Status.LastControlRequestID != "" {
 			return run.Status.LastControlRequestID
+		}
+		if rec := run.Status.ControlRequest; rec != nil {
+			return rec.ID
 		}
 	}
 	return ""

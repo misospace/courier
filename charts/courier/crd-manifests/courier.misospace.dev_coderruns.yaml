@@ -1078,6 +1078,16 @@ spec:
                   even when no record is stamped, and is never cleared by the controller.
                 maxLength: 128
                 type: string
+              lastRetryRequestId:
+                description: |-
+                  LastRetryRequestID records the most recent retry request ID the
+                  controller has observed on the annotation, retained after the request
+                  is withdrawn so the action lineage never reverts to an older durable
+                  record across a withdrawal. It is recorded on each distinct annotation
+                  value, even when no record is stamped, and is never cleared by the
+                  controller.
+                maxLength: 128
+                type: string
               lifecycleReportActiveRetryToken:
                 description: LifecycleReportActiveRetryToken persists an explicit
                   retry token while its report is transiently retrying.

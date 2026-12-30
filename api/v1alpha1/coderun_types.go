@@ -1921,6 +1921,16 @@ type CoderRunStatus struct {
 	// +optional
 	RetryRequest *RetryRequest `json:"retryRequest,omitempty"`
 
+	// LastRetryRequestID records the most recent retry request ID the
+	// controller has observed on the annotation, retained after the request
+	// is withdrawn so the action lineage never reverts to an older durable
+	// record across a withdrawal. It is recorded on each distinct annotation
+	// value, even when no record is stamped, and is never cleared by the
+	// controller.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	LastRetryRequestID string `json:"lastRetryRequestId,omitempty"`
+
 	// Conditions is the standard condition set.
 	// +optional
 	// +listType=map

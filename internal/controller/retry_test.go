@@ -193,6 +193,55 @@ func TestRetryResolveIssueRequeues(t *testing.T) {
 	}
 }
 
+// TestSyncRetryPersistsLineageWithoutRecording pins that the retained
+// last-seen request ID advances on annotation observation, not only when a
+// record is stamped: B supersedes the settled A record, but this reconcile
+// defers (the lifecycle report has not settled), so no record for B is
+// written. The lineage must still move to B, or a withdrawal of B would
+// revert the action lineage to the older A record.
+func TestSyncRetryPersistsLineageWithoutRecording(t *testing.T) {
+	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+	run.Annotations = map[string]string{courierv1alpha1.RetryAnnotation: "req-b"}
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-a", State: courierv1alpha1.RetryRequestStateRefused}
+	run.Status.LastRetryRequestID = "req-a"
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	_, _, err := r.syncRetry(context.Background(), run)
+	if err != nil {
+		t.Fatalf("syncRetry: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.LastRetryRequestID != "req-b" {
+		t.Fatalf("lastRetryRequestId = %q, want req-b persisted on annotation observation", stored.Status.LastRetryRequestID)
+	}
+	if stored.Status.RetryRequest == nil || stored.Status.RetryRequest.ID != "req-a" {
+		t.Fatalf("retryRequest = %+v, want the settled req-a record untouched (deferred)", stored.Status.RetryRequest)
+	}
+}
+
+// TestSyncRetrySettlingOutstandingRecordKeepsNewerLineage pins that settling
+// an outstanding Requested record does not regress the retained ID to the
+// settling record's ID when a newer annotation was observed first.
+func TestSyncRetrySettlingOutstandingRecordKeepsNewerLineage(t *testing.T) {
+	src := &requeueSource{admissionSource: &admissionSource{}, result: source.AttemptRequeueResult{AttemptID: "gen-2"}}
+	run := retryRun("rr", courierv1alpha1.PhaseFailed, "req-b")
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-a", RequestedAt: metav1.NewTime(reapClock), State: courierv1alpha1.RetryRequestStateRequested}
+	run.Status.LastRetryRequestID = "req-a"
+	c := phaseClient(t, run)
+
+	if _, err := retryReconciler(c, src, reapClock, nil, nil).Reconcile(context.Background(), admissionRequest("rr")); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.RetryRequest == nil || stored.Status.RetryRequest.ID != "req-a" || stored.Status.RetryRequest.State != courierv1alpha1.RetryRequestStateRequeued {
+		t.Fatalf("retryRequest = %+v, want req-a settled Requeued", stored.Status.RetryRequest)
+	}
+	if stored.Status.LastRetryRequestID != "req-b" {
+		t.Fatalf("lastRetryRequestId = %q, want req-b retained, not regressed to req-a", stored.Status.LastRetryRequestID)
+	}
+}
+
 func TestRetryAttemptIDOverCRDBoundDropped(t *testing.T) {
 	// The requeue has already committed when the identity arrives, so an
 	// adapter-supplied identity over the CRD's bound must be dropped — not

@@ -462,6 +462,13 @@ type OperatorPatch struct {
 	// predecessor's stale sub-keys under a JSON merge patch.
 	// +optional
 	RetryRequest *courierv1alpha1.RetryRequest `json:"retryRequest,omitempty"`
+	// LastRetryRequestID is the withdrawal-resistant memory of the most
+	// recent retry request the controller observed on the annotation:
+	// emitted when the observed value changes to a non-empty one and never
+	// cleared, so a withdrawal cannot revert the action lineage to an
+	// older durable record.
+	// +optional
+	LastRetryRequestID string `json:"lastRetryRequestId,omitempty"`
 
 	// clearCIPark, clearCIRepair, clearCISettlement, clearCIParkDeferral,
 	// clearNoChangeSettleRetrySince, and clearEscalation distinguish a record

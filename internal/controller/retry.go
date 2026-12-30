@@ -112,6 +112,20 @@ func (r *CoderRunReconciler) syncRetry(ctx context.Context, run *courierv1alpha1
 	record := run.Status.RetryRequest
 	annotation := run.Annotations[courierv1alpha1.RetryAnnotation]
 
+	// Persist the lineage for accepted annotation changes independently of
+	// controller recording: record the annotation value as the last-seen
+	// request ID even when this reconcile only settles an outstanding record
+	// or defers the new request. This keeps the action lineage from reverting
+	// to an older durable record across a withdrawal that lands before the
+	// controller records the newer request.
+	if validRetryRequestID(annotation) && run.Status.LastRetryRequestID != annotation {
+		before := run.DeepCopy()
+		run.Status.LastRetryRequestID = annotation
+		if err := r.patchStatus(ctx, before, run); err != nil {
+			return ctrl.Result{}, true, err
+		}
+	}
+
 	// Resolve any outstanding Requested record first. Its source call may already
 	// have committed, so it is driven to a settled state — replaying its
 	// idempotency key — before any newer annotation value is considered. A changed
@@ -214,6 +228,7 @@ func (r *CoderRunReconciler) beginRetry(ctx context.Context, run *courierv1alpha
 	// or during the call loses nothing.
 	before := run.DeepCopy()
 	now := r.clock().UTC()
+	run.Status.LastRetryRequestID = requestID
 	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
 		ID:          requestID,
 		RequestedAt: metav1.NewTime(now),
@@ -349,6 +364,11 @@ func normalizeRetryAttemptID(ctx context.Context, run *courierv1alpha1.CoderRun,
 func (r *CoderRunReconciler) settleRetryOutcome(ctx context.Context, run *courierv1alpha1.CoderRun, record *courierv1alpha1.RetryRequest, state courierv1alpha1.RetryRequestState, reason, attemptID, successor string) (ctrl.Result, bool, error) {
 	before := run.DeepCopy()
 	now := r.clock().UTC()
+	// A newer annotation may already have advanced the retained ID while
+	// this record settled; never regress it to the settling record's ID.
+	if run.Status.LastRetryRequestID == "" || run.Status.LastRetryRequestID == record.ID {
+		run.Status.LastRetryRequestID = record.ID
+	}
 	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
 		ID:          record.ID,
 		RequestedAt: record.RequestedAt,
@@ -414,6 +434,7 @@ func (r *CoderRunReconciler) materializeRetrySuccessor(ctx context.Context, run 
 func (r *CoderRunReconciler) writeRetryRefusal(ctx context.Context, run *courierv1alpha1.CoderRun, requestID, reason string) (ctrl.Result, bool, error) {
 	before := run.DeepCopy()
 	now := r.clock().UTC()
+	run.Status.LastRetryRequestID = requestID
 	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
 		ID:          requestID,
 		RequestedAt: metav1.NewTime(now),

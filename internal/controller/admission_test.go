@@ -392,6 +392,7 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 			Conditions                      []metav1.Condition                       `json:"conditions,omitempty"`
 			PublicationPolicy               *courierv1alpha1.PublicationPolicy       `json:"publicationPolicy,omitempty"`
 			RetryRequest                    *courierv1alpha1.RetryRequest            `json:"retryRequest"`
+			LastRetryRequestID              string                                   `json:"lastRetryRequestId,omitempty"`
 			WorkspaceSafety                 *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
 			NativeResult                    *courierv1alpha1.NativeResult            `json:"nativeResult,omitempty"`
 			// Raw messages: a merge patch clears these records with an
@@ -508,6 +509,9 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 	// set on a Requeued record, which is never replaced.
 	if document.Status.RetryRequest != nil {
 		run.Status.RetryRequest = document.Status.RetryRequest
+	}
+	if document.Status.LastRetryRequestID != "" {
+		run.Status.LastRetryRequestID = document.Status.LastRetryRequestID
 	}
 	if document.Status.CIRepair != nil {
 		if string(document.Status.CIRepair) == "null" {

@@ -3709,6 +3709,13 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	if !reflect.DeepEqual(before.Status.RetryRequest, after.Status.RetryRequest) {
 		fields.RetryRequest = after.Status.RetryRequest
 	}
+	// LastRetryRequestID is the withdrawal-resistant memory of the newest
+	// observed retry request: emitted when the observed value changes to a
+	// non-empty one and never cleared, so a withdrawal cannot revert the
+	// action lineage to an older durable record.
+	if before.Status.LastRetryRequestID != after.Status.LastRetryRequestID && after.Status.LastRetryRequestID != "" {
+		fields.LastRetryRequestID = after.Status.LastRetryRequestID
+	}
 	// ControlRequest is replaceable, not set-once: a changed value replaces
 	// the record and a cleared record emits an explicit null, because a merge
 	// patch leaves an omitted nested object untouched.
