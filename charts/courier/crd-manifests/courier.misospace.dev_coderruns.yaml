@@ -1086,6 +1086,13 @@ spec:
                   even when no record is stamped, and is never cleared by the controller.
                 maxLength: 128
                 type: string
+              lastControlRequestSequence:
+                description: |-
+                  LastControlRequestSequence is the resource version of the read that
+                  supplied the observation LastControlRequestID names, the primary
+                  ordering key against the action API's last-accepted sequence when
+                  both memories carry one.
+                type: string
               lastRetryRequestAt:
                 description: |-
                   LastRetryRequestAt is the RFC3339Nano instant when the controller
@@ -1103,6 +1110,13 @@ spec:
                   value, even when no record is stamped, and is never cleared by the
                   controller.
                 maxLength: 128
+                type: string
+              lastRetryRequestSequence:
+                description: |-
+                  LastRetryRequestSequence is the resource version of the read that
+                  supplied the observation LastRetryRequestID names, the primary
+                  ordering key against the action API's last-accepted sequence when
+                  both memories carry one.
                 type: string
               lifecycleReportActiveRetryToken:
                 description: LifecycleReportActiveRetryToken persists an explicit

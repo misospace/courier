@@ -182,6 +182,14 @@ func (s *Server) handleRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A withdrawn live annotation does not cancel fallback memory naming
+	// this ID: a replay bound to that memory must answer already-requested
+	// without re-arming the annotation the withdrawal removed.
+	if run.Annotations[courierv1alpha1.RetryAnnotation] == "" && memoryRequestIdentity(run, actionRetry) == req.RequestID {
+		s.respond(w, r, actionRetry, namespace, name, req, run, resultAlreadyRequested, "")
+		return
+	}
+
 	// A confirmation binds the target its operator reviewed. When the caller
 	// carries the precondition it confirmed against, the run's attempt state
 	// and — for a versioned lineage token — the request it confirmed must
@@ -254,6 +262,14 @@ func (s *Server) handleSoftStop(w http.ResponseWriter, r *http.Request) {
 
 	// The pending request already carries this exact ID: idempotent replay.
 	if run.Annotations[courierv1alpha1.SoftStopAnnotation] == req.RequestID {
+		s.respond(w, r, actionSoftStop, namespace, name, req, run, resultAlreadyRequested, "")
+		return
+	}
+
+	// A withdrawn live annotation does not cancel fallback memory naming
+	// this ID: a replay bound to that memory must answer already-requested
+	// without re-arming the annotation the withdrawal removed.
+	if run.Annotations[courierv1alpha1.SoftStopAnnotation] == "" && memoryRequestIdentity(run, actionSoftStop) == req.RequestID {
 		s.respond(w, r, actionSoftStop, namespace, name, req, run, resultAlreadyRequested, "")
 		return
 	}
@@ -413,12 +429,13 @@ func (s *Server) writeActionRequest(ctx context.Context, run *courierv1alpha1.Co
 	if action == actionSoftStop {
 		liveKey, lastKey = courierv1alpha1.SoftStopAnnotation, courierv1alpha1.LastControlRequestAnnotation
 	}
+	sequence := run.ResourceVersion
 	base := run.DeepCopy()
 	if run.Annotations == nil {
 		run.Annotations = map[string]string{}
 	}
 	run.Annotations[liveKey] = requestID
-	run.Annotations[lastKey] = precondition.EncodeAcceptedRequest(requestID, time.Now().UTC())
+	run.Annotations[lastKey] = precondition.EncodeAcceptedRequestWithSequence(requestID, time.Now().UTC(), sequence)
 	patch := ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{})
 	return s.writer.Patch(ctx, run, patch)
 }
@@ -588,18 +605,10 @@ func phaseEntryStamp(run *courierv1alpha1.CoderRun) string {
 }
 
 // actionRequestIdentity names the request the run's action is currently bound
-// to: the live annotation value when it carries one, else whichever of the
-// last request ID this API accepted (recorded at acceptance time, so it
-// survives a withdrawal that lands before the controller observes the
-// request) and the controller-retained last-observed ID is newer, by each
-// memory's stamp, else the durable record's ID. A fixed precedence between
-// the two memories would misorder interleaved API and kubectl writes: an
-// acceptance after the controller observed a kubectl value must win, and
-// so must an observation after an acceptance. The retained IDs outrank
-// the record: a record is never cleared and may name an older request
-// when a newer one was accepted but not yet recorded. It is the identity
-// the read model's lineage digest is computed over, so both surfaces
-// name "the current request" the same way.
+// to: the live annotation value when it carries one, else the memory-only
+// identity in memoryRequestIdentity. It is the identity the read model's
+// lineage digest is computed over, so both surfaces name "the current
+// request" the same way.
 func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string {
 	if run == nil {
 		return ""
@@ -609,21 +618,39 @@ func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string 
 		if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
 			return id
 		}
-		accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+	case actionSoftStop:
+		if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
+			return id
+		}
+	}
+	return memoryRequestIdentity(run, action)
+}
+
+// memoryRequestIdentity names the request from fallback memory alone: whichever
+// of the last request ID this API accepted (recorded at acceptance time, so it
+// survives a withdrawal that lands before the controller observes the request)
+// and the controller-retained last-observed ID is newer, by write sequence
+// when both carry one and by stamp otherwise, else the durable record's ID.
+// A fixed precedence between the two memories would misorder interleaved API
+// and kubectl writes: an acceptance after the controller observed a kubectl
+// value must win, and so must an observation after an acceptance. The
+// retained IDs outrank the record: a record is never cleared and may name an
+// older request when a newer one was accepted but not yet recorded.
+func memoryRequestIdentity(run *courierv1alpha1.CoderRun, action string) string {
+	switch action {
+	case actionRetry:
+		accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
 		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
-		if id := precondition.NewerRequestID(accepted, run.Status.LastRetryRequestID, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
+		if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastRetryRequestID, acceptedSeq, run.Status.LastRetryRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
 			return id
 		}
 		if rec := run.Status.RetryRequest; rec != nil {
 			return rec.ID
 		}
 	case actionSoftStop:
-		if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
-			return id
-		}
-		accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+		accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
 		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
-		if id := precondition.NewerRequestID(accepted, run.Status.LastControlRequestID, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
+		if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
 			return id
 		}
 		if rec := run.Status.ControlRequest; rec != nil {

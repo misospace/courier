@@ -422,6 +422,11 @@ type OperatorPatch struct {
 	// API's stamped last-accepted annotation.
 	// +optional
 	LastControlRequestAt string `json:"lastControlRequestAt,omitempty"`
+	// LastControlRequestSequence is the resource version of the read that
+	// supplied the observation, the primary ordering key when both
+	// memories carry it.
+	// +optional
+	LastControlRequestSequence string `json:"lastControlRequestSequence,omitempty"`
 	// Conditions is the operator-owned condition set, raw for the same
 	// merge-patch reason: removing the last condition requires an explicit
 	// null, which an omitted empty slice cannot express. Set it with
@@ -479,6 +484,11 @@ type OperatorPatch struct {
 	// API's stamped last-accepted annotation.
 	// +optional
 	LastRetryRequestAt string `json:"lastRetryRequestAt,omitempty"`
+	// LastRetryRequestSequence is the resource version of the read that
+	// supplied the observation, the primary ordering key when both
+	// memories carry it.
+	// +optional
+	LastRetryRequestSequence string `json:"lastRetryRequestSequence,omitempty"`
 
 	// clearCIPark, clearCIRepair, clearCISettlement, clearCIParkDeferral,
 	// clearNoChangeSettleRetrySince, and clearEscalation distinguish a record

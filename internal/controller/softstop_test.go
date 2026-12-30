@@ -364,6 +364,40 @@ func TestSoftStopReobservingSameIDRefreshesStampOverAcceptedMemory(t *testing.T)
 	}
 }
 
+// TestSoftStopReobservingSameIDRefreshesSequenceOverAcceptedMemory pins
+// sequence-first ordering for soft-stop: the accepted memory has a higher
+// sequence but an earlier stamp, so the retained stamp and sequence must
+// still refresh from the supplying read.
+func TestSoftStopReobservingSameIDRefreshesSequenceOverAcceptedMemory(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Annotations = map[string]string{
+		courierv1alpha1.SoftStopAnnotation:           "req-a",
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("req-b", now.Add(-2*time.Hour), "50"),
+	}
+	run.Status.LastControlRequestID = "req-a"
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(now.Add(-time.Hour))
+	run.Status.LastControlRequestSequence = "10"
+	c := phaseClient(t, run)
+	wantSeq := getRun(t, c, "run").ResourceVersion
+	run.ResourceVersion = wantSeq
+	r := softStopReconciler(t, c, now)
+
+	if err := r.syncSoftStop(context.Background(), run, nil); err != nil {
+		t.Fatalf("syncSoftStop: %v", err)
+	}
+	got := getRun(t, c, "run")
+	if got.Status.LastControlRequestID != "req-a" {
+		t.Fatalf("lastControlRequestId = %q, want req-a", got.Status.LastControlRequestID)
+	}
+	if got.Status.LastControlRequestAt != precondition.EncodeStamp(now) {
+		t.Fatalf("lastControlRequestAt = %q, want %q (refreshed by sequence)", got.Status.LastControlRequestAt, precondition.EncodeStamp(now))
+	}
+	if got.Status.LastControlRequestSequence != wantSeq {
+		t.Fatalf("lastControlRequestSequence = %q, want %q (supplying read)", got.Status.LastControlRequestSequence, wantSeq)
+	}
+}
+
 // TestSoftStopObservationFencedAgainstMovedResourceVersion pins that the
 // soft-stop lineage observation write is fenced to the resource version that
 // supplied the annotation: a concurrent acceptance moving the version between

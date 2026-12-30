@@ -121,6 +121,19 @@ func EncodeAcceptedRequest(requestID string, at time.Time) string {
 	return at.UTC().Format(time.RFC3339Nano) + "#" + requestID
 }
 
+// EncodeAcceptedRequestWithSequence renders a last-accepted annotation value
+// carrying the resource version of the read that supplied the write: the
+// sequence is the primary ordering key against the retained memory's
+// sequence, with the stamp as fallback for values that carry no sequence.
+// The sequence rides on the stamp as `+s<seq>`: a UTC RFC3339Nano stamp
+// never contains '+', so no legacy ID can be mistaken for a sequenced value.
+func EncodeAcceptedRequestWithSequence(requestID string, at time.Time, sequence string) string {
+	if sequence == "" {
+		return EncodeAcceptedRequest(requestID, at)
+	}
+	return at.UTC().Format(time.RFC3339Nano) + "+s" + sequence + "#" + requestID
+}
+
 // DecodeStamp parses a retained status stamp. It carries sub-second
 // precision, unlike metav1.Time's second-precision serialization, so a
 // retained observation can be ordered against a stamped acceptance made
@@ -143,15 +156,52 @@ func EncodeStamp(at time.Time) string {
 // existed yields the value itself with a zero stamp, which the ordering
 // below treats as unstamped rather than as an instant.
 func DecodeAcceptedRequest(value string) (string, time.Time, bool) {
-	stamp, id, ok := strings.Cut(value, "#")
+	id, at, stamped, _, _ := DecodeAcceptedRequestSequence(value)
+	return id, at, stamped
+}
+
+// DecodeAcceptedRequestSequence parses a last-accepted annotation value,
+// including the sequenced form `stamp+s<seq>#id`. A `+s<seq>` suffix on the
+// stamp (never present in a UTC RFC3339Nano stamp) marks a sequenced
+// value; otherwise the value is the legacy `stamp#id` form, so an ID
+// containing '#' round-trips. A malformed stamp makes the whole value an
+// unstamped ID.
+func DecodeAcceptedRequestSequence(value string) (id string, at time.Time, stamped bool, sequence string, sequencePresent bool) {
+	stamp, rest, ok := strings.Cut(value, "#")
 	if !ok {
-		return value, time.Time{}, false
+		return value, time.Time{}, false, "", false
 	}
-	at, err := time.Parse(time.RFC3339Nano, stamp)
+	if base, seq, ok := strings.Cut(stamp, "+s"); ok {
+		if _, err := strconv.ParseUint(seq, 10, 64); err == nil {
+			if parsed, err := time.Parse(time.RFC3339Nano, base); err == nil {
+				return rest, parsed.UTC(), true, seq, true
+			}
+		}
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, stamp)
 	if err != nil {
-		return value, time.Time{}, false
+		return value, time.Time{}, false, "", false
 	}
-	return id, at.UTC(), true
+	return rest, parsed.UTC(), true, "", false
+}
+
+// NewerRequestIDSequenced orders two memories by write sequence when both
+// carry one: a committed write's read resource version strictly orders
+// against any later committed write's. Equal or single sequences fall back
+// to the stamp ordering in NewerRequestID.
+func NewerRequestIDSequenced(accepted, retained, acceptedSeq, retainedSeq string, acceptedAt, retainedAt time.Time, acceptedStamped, retainedStamped bool) string {
+	if accepted == "" || retained == "" {
+		return NewerRequestID(accepted, retained, acceptedAt, retainedAt, acceptedStamped, retainedStamped)
+	}
+	acceptedNum, acceptedErr := strconv.ParseUint(acceptedSeq, 10, 64)
+	retainedNum, retainedErr := strconv.ParseUint(retainedSeq, 10, 64)
+	if acceptedErr == nil && retainedErr == nil && acceptedNum != retainedNum {
+		if acceptedNum > retainedNum {
+			return accepted
+		}
+		return retained
+	}
+	return NewerRequestID(accepted, retained, acceptedAt, retainedAt, acceptedStamped, retainedStamped)
 }
 
 // NewerRequestID names the current request from two stamped memories: the

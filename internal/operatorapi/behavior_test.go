@@ -844,7 +844,8 @@ func TestRetryDelayedDuplicateUnprojectedSupersededRequestRefused(t *testing.T) 
 // TestSoftStopDelayedDuplicateWithStaleRecordRefused pins that the retained
 // last-observed request ID outranks a live record naming an older request:
 // B was observed (last-seen B) but the record still names A, and the
-// annotation is gone, so a duplicate of B confirmed against A is refused.
+// annotation is gone, so a duplicate of B answers already-requested from
+// the fallback memory instead of re-arming.
 func TestSoftStopDelayedDuplicateWithStaleRecordRefused(t *testing.T) {
 	r := controlRun("team-a", "r1", nil,
 		&courierv1alpha1.ControlRequest{ID: "ss-a", Kind: courierv1alpha1.ControlRequestSoftStop})
@@ -854,11 +855,11 @@ func TestSoftStopDelayedDuplicateWithStaleRecordRefused(t *testing.T) {
 	aToken := lineagePreconditionOf(r, actionSoftStop, precondition.Lineage(actionSoftStop, "ss-a"))
 	resp := post(t, srv, "/v1/runs/r1/soft-stop",
 		`{"requestId":"ss-b","precondition":"`+aToken+`"}`, testToken, "")
-	if resp.Code != http.StatusConflict {
-		t.Fatalf("delayed duplicate: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+	if resp.Code != http.StatusOK {
+		t.Fatalf("delayed duplicate: status = %d, want 200 (body %s)", resp.Code, resp.Body.String())
 	}
-	if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != reasonStaleTarget {
-		t.Fatalf("delayed duplicate: result = %q/%q, want refused/stale-target", got.Result, got.Reason)
+	if got := bodyResult(t, resp); got.Result != resultAlreadyRequested {
+		t.Fatalf("delayed duplicate: result = %q, want already-requested", got.Result)
 	}
 	if v, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.SoftStopAnnotation); ok {
 		t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
@@ -880,7 +881,7 @@ func TestSoftStopDelayedDuplicateWithStaleRecordRefused(t *testing.T) {
 // lineage, and B is withdrawn before the controller records it. The controller
 // still records B as the last observed request ID, so the lineage stays on B
 // and a delayed duplicate of B — still carrying the token it was confirmed
-// with, bound to A — is refused instead of re-arming B.
+// with, bound to A — answers already-requested instead of re-arming B.
 func TestRetryDelayedDuplicateAfterWithdrawalRefused(t *testing.T) {
 	r := retryRun("team-a", "r1", courierv1alpha1.PhaseFailed, nil, nil)
 	srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
@@ -925,11 +926,11 @@ func TestRetryDelayedDuplicateAfterWithdrawalRefused(t *testing.T) {
 
 	resp = post(t, srv, "/v1/runs/r1/retry",
 		`{"requestId":"req-b","precondition":"`+bToken+`"}`, testToken, "")
-	if resp.Code != http.StatusConflict {
-		t.Fatalf("delayed duplicate: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+	if resp.Code != http.StatusOK {
+		t.Fatalf("delayed duplicate: status = %d, want 200 (body %s)", resp.Code, resp.Body.String())
 	}
-	if gotResult := bodyResult(t, resp); gotResult.Result != resultRefused || gotResult.Reason != reasonStaleTarget {
-		t.Fatalf("delayed duplicate: result = %q/%q, want refused/stale-target", gotResult.Result, gotResult.Reason)
+	if gotResult := bodyResult(t, resp); gotResult.Result != resultAlreadyRequested {
+		t.Fatalf("delayed duplicate: result = %q, want already-requested", gotResult.Result)
 	}
 	if v, ok := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); ok {
 		t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
@@ -944,6 +945,118 @@ func TestRetryDelayedDuplicateAfterWithdrawalRefused(t *testing.T) {
 	}
 	if v, _ := annotationOf(t, c, "team-a", "r1", courierv1alpha1.RetryAnnotation); v != "req-c" {
 		t.Fatalf("annotation = %q, want req-c", v)
+	}
+}
+
+// TestReplayAfterWithdrawalWithFallbackMemoryAnswersAlreadyRequested pins
+// that a resubmit of the same ID after the live annotation was withdrawn
+// answers already-requested when fallback memory still names that ID,
+// without re-arming the annotation. A fresh ID bound to the same fallback
+// lineage still writes.
+func TestReplayAfterWithdrawalWithFallbackMemoryAnswersAlreadyRequested(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		oldID   string
+		freshID string
+		memory  string // last-accepted, retained, or record
+	}{
+		{name: "retry last-accepted", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, oldID: "req-a", freshID: "req-b", memory: "last-accepted"},
+		{name: "retry retained", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, oldID: "req-a", freshID: "req-b", memory: "retained"},
+		{name: "retry durable requested record", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, oldID: "req-a", freshID: "req-b", memory: "record"},
+		{name: "soft-stop last-accepted", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, oldID: "ss-a", freshID: "ss-b", memory: "last-accepted"},
+		{name: "soft-stop retained", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, oldID: "ss-a", freshID: "ss-b", memory: "retained"},
+		{name: "soft-stop durable record", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, oldID: "ss-a", freshID: "ss-b", memory: "record"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", tc.phase, nil)
+			switch tc.memory {
+			case "last-accepted":
+				r.Annotations = map[string]string{tc.lastKey: precondition.EncodeAcceptedRequest(tc.oldID, time.Now())}
+			case "retained":
+				switch tc.action {
+				case actionRetry:
+					r.Status.LastRetryRequestID = tc.oldID
+					r.Status.LastRetryRequestAt = precondition.EncodeStamp(time.Now())
+				case actionSoftStop:
+					r.Status.LastControlRequestID = tc.oldID
+					r.Status.LastControlRequestAt = precondition.EncodeStamp(time.Now())
+				}
+			case "record":
+				switch tc.action {
+				case actionRetry:
+					r.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: tc.oldID, State: courierv1alpha1.RetryRequestStateRequested}
+				case actionSoftStop:
+					r.Status.ControlRequest = &courierv1alpha1.ControlRequest{ID: tc.oldID, Kind: courierv1alpha1.ControlRequestSoftStop}
+				}
+			}
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			token := lineagePreconditionOf(r, tc.action, precondition.Lineage(tc.action, tc.oldID))
+			resp := post(t, srv, tc.path, `{"requestId":"`+tc.oldID+`","precondition":"`+token+`"}`, testToken, "")
+			if resp.Code != http.StatusOK {
+				t.Fatalf("replay: status = %d, want 200 (body %s)", resp.Code, resp.Body.String())
+			}
+			if got := bodyResult(t, resp); got.Result != resultAlreadyRequested {
+				t.Fatalf("replay: result = %q, want already-requested", got.Result)
+			}
+			if _, ok := annotationOf(t, c, "team-a", "r1", tc.liveKey); ok {
+				t.Fatal("replay re-armed the withdrawn annotation")
+			}
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.freshID+`","precondition":"`+token+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("fresh: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.liveKey); v != tc.freshID {
+				t.Fatalf("fresh annotation = %q, want %s", v, tc.freshID)
+			}
+		})
+	}
+}
+
+// TestSequencedAcceptedMemoryOutranksRetainedDespiteEarlierStamp pins that
+// the action API orders fallback memories by sequence first: an accepted
+// memory with a higher sequence and an earlier stamp names the current
+// request, so a token bound to it matches and a fresh ID writes.
+func TestSequencedAcceptedMemoryOutranksRetainedDespiteEarlierStamp(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+	}{
+		{name: "retry", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation},
+		{name: "soft-stop", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", tc.phase, map[string]string{
+				tc.lastKey: precondition.EncodeAcceptedRequestWithSequence("old-accepted", time.Now().Add(-time.Hour), "20"),
+			})
+			switch tc.action {
+			case actionRetry:
+				r.Status.LastRetryRequestID = "old-retained"
+				r.Status.LastRetryRequestAt = precondition.EncodeStamp(time.Now())
+				r.Status.LastRetryRequestSequence = "10"
+			case actionSoftStop:
+				r.Status.LastControlRequestID = "old-retained"
+				r.Status.LastControlRequestAt = precondition.EncodeStamp(time.Now())
+				r.Status.LastControlRequestSequence = "10"
+			}
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+			token := lineagePreconditionOf(r, tc.action, precondition.Lineage(tc.action, "old-accepted"))
+			resp := post(t, srv, tc.path, `{"requestId":"fresh-1","precondition":"`+token+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.liveKey); v != "fresh-1" {
+				t.Fatalf("annotation = %q, want fresh-1", v)
+			}
+		})
 	}
 }
 

@@ -252,6 +252,40 @@ func TestSyncRetryReobservingSameIDRefreshesStampOverAcceptedMemory(t *testing.T
 	}
 }
 
+// TestSyncRetryReobservingSameIDRefreshesSequenceOverAcceptedMemory pins
+// sequence-first ordering: the accepted memory has a higher sequence but an
+// earlier stamp, so stamp logic alone would keep the retained stamp. The
+// refresh must still land, carrying the supplying read's resource version.
+func TestSyncRetryReobservingSameIDRefreshesSequenceOverAcceptedMemory(t *testing.T) {
+	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+	run.Annotations = map[string]string{
+		courierv1alpha1.RetryAnnotation:            "req-a",
+		courierv1alpha1.LastRetryRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("req-b", reapClock.Add(-2*time.Hour), "50"),
+	}
+	run.Status.LastRetryRequestID = "req-a"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(reapClock.Add(-time.Hour))
+	run.Status.LastRetryRequestSequence = "10"
+	c := phaseClient(t, run)
+	wantSeq := getRetryRun(t, c, "rr").ResourceVersion
+	run.ResourceVersion = wantSeq
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	_, _, err := r.syncRetry(context.Background(), run)
+	if err != nil {
+		t.Fatalf("syncRetry: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.LastRetryRequestID != "req-a" {
+		t.Fatalf("lastRetryRequestId = %q, want req-a", stored.Status.LastRetryRequestID)
+	}
+	if stored.Status.LastRetryRequestAt != precondition.EncodeStamp(reapClock) {
+		t.Fatalf("lastRetryRequestAt = %q, want %q (refreshed by sequence)", stored.Status.LastRetryRequestAt, precondition.EncodeStamp(reapClock))
+	}
+	if stored.Status.LastRetryRequestSequence != wantSeq {
+		t.Fatalf("lastRetryRequestSequence = %q, want %q (supplying read)", stored.Status.LastRetryRequestSequence, wantSeq)
+	}
+}
+
 // TestSyncRetryReobservingSameIDKeepsStampWithoutWinningAcceptedMemory
 // pins that re-observing the retained ID does not refresh the stamp when
 // no accepted memory would win over it — neither an absent last-accepted

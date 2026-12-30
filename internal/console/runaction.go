@@ -287,7 +287,8 @@ func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action st
 		// its own read, turning the replay into a new write that undoes a
 		// withdrawal. The action API answers an idempotent replay from the
 		// annotation before it ever reads the precondition, so a matching
-		// annotation still converges; a withdrawn one refuses the stale token.
+		// annotation still converges; a withdrawn one answers
+		// already-requested from fallback memory without re-arming.
 		Precondition: r.PostFormValue("precondition"),
 	}
 	outcome := s.actions.post(r.Context(), actionSuffix(action), name, body)

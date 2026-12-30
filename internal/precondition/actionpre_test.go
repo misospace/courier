@@ -77,6 +77,71 @@ func TestAcceptedRequestRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSequencedAcceptedRequestRoundTrip pins the sequenced encoding: a
+// sequence-bearing value decodes its ID, stamp, and sequence, an ID
+// containing '#' survives, and legacy or empty-sequence values decode
+// without a sequence.
+func TestSequencedAcceptedRequestRoundTrip(t *testing.T) {
+	at := time.Date(2026, 12, 30, 5, 38, 31, 244277978, time.UTC)
+	id, got, stamped, seq, present := DecodeAcceptedRequestSequence(EncodeAcceptedRequestWithSequence("req#1", at, "42"))
+	if id != "req#1" || !stamped || !got.Equal(at) || seq != "42" || !present {
+		t.Fatalf("sequenced round trip = (%q, %v, %v, %q, %v), want (req#1, %v, true, 42, true)", id, got, stamped, seq, present, at)
+	}
+	if id, got, stamped := DecodeAcceptedRequest(EncodeAcceptedRequestWithSequence("req-2", at, "7")); id != "req-2" || !stamped || !got.Equal(at) {
+		t.Fatalf("legacy decode of sequenced value = (%q, %v, %v), want (req-2, %v, true)", id, got, stamped, at)
+	}
+	if id, _, stamped, _, present := DecodeAcceptedRequestSequence(EncodeAcceptedRequest("s42#foo", at)); id != "s42#foo" || !stamped || present {
+		t.Fatalf("legacy s-prefixed decode = (%q, %v, %v), want (s42#foo, true, false)", id, stamped, present)
+	}
+	if id, _, stamped, _, present := DecodeAcceptedRequestSequence(EncodeAcceptedRequest("42#req-1", at)); id != "42#req-1" || !stamped || present {
+		t.Fatalf("legacy numeric-segment decode = (%q, %v, %v), want (42#req-1, true, false)", id, stamped, present)
+	}
+	if _, _, _, seq, present := DecodeAcceptedRequestSequence(EncodeAcceptedRequest("req-1", at)); seq != "" || present {
+		t.Fatalf("legacy sequenced decode = (seq %q, present %v), want (\"\", false)", seq, present)
+	}
+	if _, _, _, seq, present := DecodeAcceptedRequestSequence(EncodeAcceptedRequestWithSequence("req-1", at, "")); seq != "" || present {
+		t.Fatalf("empty-sequence decode = (seq %q, present %v), want (\"\", false)", seq, present)
+	}
+	if id, _, stamped, _, present := DecodeAcceptedRequestSequence("req-1"); id != "req-1" || stamped || present {
+		t.Fatalf("plain sequenced decode = (%q, %v, %v), want (req-1, false, false)", id, stamped, present)
+	}
+	if id, _, stamped, _, present := DecodeAcceptedRequestSequence("not-a-time#req-1"); id != "not-a-time#req-1" || stamped || present {
+		t.Fatalf("malformed sequenced decode = (%q, %v, %v), want (not-a-time#req-1, false, false)", id, stamped, present)
+	}
+	if id, _, stamped, _, present := DecodeAcceptedRequestSequence("not-a-time#42#req-1"); id != "not-a-time#42#req-1" || stamped || present {
+		t.Fatalf("malformed sequenced stamp = (%q, %v, %v), want (not-a-time#42#req-1, false, false)", id, stamped, present)
+	}
+}
+
+// TestNewerRequestIDSequencedOrdersBySequence pins sequence-first ordering:
+// the higher sequence wins despite an earlier stamp, equal or single
+// sequences fall back to stamps, and empty IDs delegate to stamp logic.
+func TestNewerRequestIDSequencedOrdersBySequence(t *testing.T) {
+	earlier := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Minute)
+	for _, tc := range []struct {
+		name                             string
+		accepted, retained               string
+		acceptedSeq, retainedSeq         string
+		acceptedAt, retainedAt           time.Time
+		acceptedStamped, retainedStamped bool
+		want                             string
+	}{
+		{"higher accepted seq wins despite earlier stamp", "req-a", "req-b", "20", "10", earlier, later, true, true, "req-a"},
+		{"higher retained seq wins despite earlier stamp", "req-a", "req-b", "10", "20", later, earlier, true, true, "req-b"},
+		{"equal sequences fall back to stamps", "req-a", "req-b", "10", "10", earlier, later, true, true, "req-b"},
+		{"single accepted seq falls back to stamps", "req-a", "req-b", "20", "", earlier, later, true, true, "req-b"},
+		{"single retained seq falls back to stamps", "req-a", "req-b", "", "20", later, earlier, true, true, "req-a"},
+		{"non-numeric sequences fall back to stamps", "req-a", "req-b", "x", "20", later, earlier, true, true, "req-a"},
+		{"accepted empty delegates", "", "req-b", "99", "1", later, earlier, true, true, "req-b"},
+		{"retained empty delegates", "req-a", "", "1", "99", earlier, later, true, true, "req-a"},
+	} {
+		if got := NewerRequestIDSequenced(tc.accepted, tc.retained, tc.acceptedSeq, tc.retainedSeq, tc.acceptedAt, tc.retainedAt, tc.acceptedStamped, tc.retainedStamped); got != tc.want {
+			t.Errorf("%s: NewerRequestIDSequenced = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // TestStampRoundTrip pins sub-second precision: a stamp within one second
 // of another must order distinctly, which second-precision serialization
 // would collapse.

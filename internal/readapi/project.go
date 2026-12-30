@@ -929,9 +929,10 @@ func projectActionLineage(run *courierv1alpha1.CoderRun) ActionLineage {
 // request ID the action API accepted (recorded at acceptance time, so it
 // survives a withdrawal that lands before the controller observes the
 // request) and the last observed request ID the controller retains across a
-// withdrawal is newer, by each memory's stamp, else the durable record's
-// ID. The retained ID outranks the record, which is never cleared and may
-// name an older request when a newer one was accepted but not yet recorded.
+// withdrawal is newer, by write sequence when both carry one and by stamp
+// otherwise, else the durable record's ID. The retained ID outranks the
+// record, which is never cleared and may name an older request when a newer
+// one was accepted but not yet recorded.
 // An empty result means no retry has ever been requested for this run.
 func retryRequestIdentity(run *courierv1alpha1.CoderRun) string {
 	if run == nil {
@@ -940,9 +941,9 @@ func retryRequestIdentity(run *courierv1alpha1.CoderRun) string {
 	if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
 		return id
 	}
-	accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+	accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
 	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
-	if id := precondition.NewerRequestID(accepted, run.Status.LastRetryRequestID, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
+	if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastRetryRequestID, acceptedSeq, run.Status.LastRetryRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
 		return id
 	}
 	if rec := run.Status.RetryRequest; rec != nil {
@@ -956,10 +957,11 @@ func retryRequestIdentity(run *courierv1alpha1.CoderRun) string {
 // last request ID the action API accepted (recorded at acceptance time, so
 // it survives a withdrawal that lands before the controller observes the
 // request) and the last observed request ID the controller retains across a
-// withdrawal is newer, by each memory's stamp, else the durable record's
-// ID. The retained ID outranks the record, which may name an older request
-// when a newer one was accepted but not yet stamped, so the lineage never
-// reverts to an older request or the no-request digest.
+// withdrawal is newer, by write sequence when both carry one and by stamp
+// otherwise, else the durable record's ID. The retained ID outranks the
+// record, which may name an older request when a newer one was accepted but
+// not yet stamped, so the lineage never reverts to an older request or the
+// no-request digest.
 func softStopRequestIdentity(run *courierv1alpha1.CoderRun) string {
 	if run == nil {
 		return ""
@@ -967,9 +969,9 @@ func softStopRequestIdentity(run *courierv1alpha1.CoderRun) string {
 	if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
 		return id
 	}
-	accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+	accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
 	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
-	if id := precondition.NewerRequestID(accepted, run.Status.LastControlRequestID, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
+	if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
 		return id
 	}
 	if rec := run.Status.ControlRequest; rec != nil {

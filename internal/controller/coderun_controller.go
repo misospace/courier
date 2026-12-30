@@ -2107,19 +2107,21 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 	// live value, for the same reason as the retry path: observing the
 	// same ID after an acceptance of a different ID proves the live value
 	// is newer than that acceptance.
-	accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+	accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
 	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
 	if run.Status.LastControlRequestID != id ||
-		observationSupersedesAccepted(id, accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped) {
+		observationSupersedesAccepted(id, accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped, acceptedSeq, run.Status.LastControlRequestSequence) {
 		run.Status.LastControlRequestID = id
 		run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
+		run.Status.LastControlRequestSequence = before.ResourceVersion
 	}
 	// The patches below that carry the lineage observation are fenced to the
 	// resource version that supplied the annotation, as in syncRetry: a
 	// concurrent acceptance between the read and the patch rejects them and
 	// the error requeues for a fresh read.
 	lineageChanged := before.Status.LastControlRequestID != run.Status.LastControlRequestID ||
-		before.Status.LastControlRequestAt != run.Status.LastControlRequestAt
+		before.Status.LastControlRequestAt != run.Status.LastControlRequestAt ||
+		before.Status.LastControlRequestSequence != run.Status.LastControlRequestSequence
 	if softStopDisarmed(run, id) {
 		if lineageChanged {
 			return r.patchStatusObserved(ctx, before, run)
@@ -3740,8 +3742,11 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	if before.Status.LastRetryRequestID != after.Status.LastRetryRequestID && after.Status.LastRetryRequestID != "" {
 		fields.LastRetryRequestID = after.Status.LastRetryRequestID
 		fields.LastRetryRequestAt = after.Status.LastRetryRequestAt
-	} else if before.Status.LastRetryRequestAt != after.Status.LastRetryRequestAt && after.Status.LastRetryRequestID != "" {
+		fields.LastRetryRequestSequence = after.Status.LastRetryRequestSequence
+	} else if (before.Status.LastRetryRequestAt != after.Status.LastRetryRequestAt ||
+		before.Status.LastRetryRequestSequence != after.Status.LastRetryRequestSequence) && after.Status.LastRetryRequestID != "" {
 		fields.LastRetryRequestAt = after.Status.LastRetryRequestAt
+		fields.LastRetryRequestSequence = after.Status.LastRetryRequestSequence
 	}
 	// ControlRequest is replaceable, not set-once: a changed value replaces
 	// the record and a cleared record emits an explicit null, because a merge
@@ -3776,8 +3781,11 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	if before.Status.LastControlRequestID != after.Status.LastControlRequestID && after.Status.LastControlRequestID != "" {
 		fields.LastControlRequestID = after.Status.LastControlRequestID
 		fields.LastControlRequestAt = after.Status.LastControlRequestAt
-	} else if before.Status.LastControlRequestAt != after.Status.LastControlRequestAt && after.Status.LastControlRequestID != "" {
+		fields.LastControlRequestSequence = after.Status.LastControlRequestSequence
+	} else if (before.Status.LastControlRequestAt != after.Status.LastControlRequestAt ||
+		before.Status.LastControlRequestSequence != after.Status.LastControlRequestSequence) && after.Status.LastControlRequestID != "" {
 		fields.LastControlRequestAt = after.Status.LastControlRequestAt
+		fields.LastControlRequestSequence = after.Status.LastControlRequestSequence
 	}
 	if !reflect.DeepEqual(before.Status.Conditions, after.Status.Conditions) {
 		if err := fields.SetConditions(after.Status.Conditions); err != nil {

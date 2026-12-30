@@ -2554,3 +2554,30 @@ func TestActionLineageOrdersStampedMemoriesByTime(t *testing.T) {
 		t.Errorf("soft-stop lineage = %q, want the newer accepted request", detail.ActionLineage.SoftStop)
 	}
 }
+
+// TestActionLineageOrdersSequencedMemoriesBySequence pins sequence-first
+// ordering: a higher sequence wins despite an earlier stamp, in both
+// directions.
+func TestActionLineageOrdersSequencedMemoriesBySequence(t *testing.T) {
+	earlier := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Minute)
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastRetryRequestAnnotation:   precondition.EncodeAcceptedRequestWithSequence("req-accepted", earlier, "20"),
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("ctrl-accepted", earlier, "20"),
+	}
+	run.Status.LastRetryRequestID = "req-observed"
+	run.Status.LastControlRequestID = "ctrl-observed"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(later)
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(later)
+	run.Status.LastRetryRequestSequence = "10"
+	run.Status.LastControlRequestSequence = "10"
+
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-accepted") {
+		t.Errorf("retry lineage = %q, want the higher-sequence accepted request", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-accepted") {
+		t.Errorf("soft-stop lineage = %q, want the higher-sequence accepted request", detail.ActionLineage.SoftStop)
+	}
+}

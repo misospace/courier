@@ -54,9 +54,9 @@ const RetryAnnotation = "courier.misospace.dev/retry"
 // never writes it and never clears it, so it outlives a withdrawal of the
 // live annotation that lands before the controller observes the request:
 // the action lineage's identity falls back to it against the
-// controller-retained status.lastControlRequestId, ordered by each
-// memory's stamp, and a delayed duplicate of an older request cannot
-// re-arm across that window.
+// controller-retained status.lastControlRequestId, ordered by write
+// sequence when both memories carry one and by stamp otherwise, and a
+// delayed duplicate of an older request cannot re-arm across that window.
 const LastControlRequestAnnotation = "courier.misospace.dev/last-control-request"
 
 // LastRetryRequestAnnotation records the last retry request ID the operator
@@ -65,8 +65,9 @@ const LastControlRequestAnnotation = "courier.misospace.dev/last-control-request
 // never clears it, so it outlives a withdrawal of the live annotation that
 // lands before the controller observes the request: the action lineage's
 // identity falls back to it against the controller-retained
-// status.lastRetryRequestId, ordered by each memory's stamp, and a delayed
-// duplicate of an older request cannot re-arm across that window.
+// status.lastRetryRequestId, ordered by write sequence when both
+// memories carry one and by stamp otherwise, and a delayed duplicate of
+// an older request cannot re-arm across that window.
 const LastRetryRequestAnnotation = "courier.misospace.dev/last-retry-request"
 
 // ControlRequestKind is the action one control request names. v1 closes the
@@ -1832,6 +1833,13 @@ type CoderRunStatus struct {
 	// +optional
 	LastControlRequestAt string `json:"lastControlRequestAt,omitempty"`
 
+	// LastControlRequestSequence is the resource version of the read that
+	// supplied the observation LastControlRequestID names, the primary
+	// ordering key against the action API's last-accepted sequence when
+	// both memories carry one.
+	// +optional
+	LastControlRequestSequence string `json:"lastControlRequestSequence,omitempty"`
+
 	// Restarts counts infra relaunches (the crashloop backstop), not work
 	// retries.
 	// +optional
@@ -1967,6 +1975,13 @@ type CoderRunStatus struct {
 	// current request.
 	// +optional
 	LastRetryRequestAt string `json:"lastRetryRequestAt,omitempty"`
+
+	// LastRetryRequestSequence is the resource version of the read that
+	// supplied the observation LastRetryRequestID names, the primary
+	// ordering key against the action API's last-accepted sequence when
+	// both memories carry one.
+	// +optional
+	LastRetryRequestSequence string `json:"lastRetryRequestSequence,omitempty"`
 
 	// Conditions is the standard condition set.
 	// +optional

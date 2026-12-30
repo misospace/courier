@@ -1843,8 +1843,10 @@ cannot re-arm. The action API independently records each request it accepts in
 annotation `courier.misospace.dev/last-control-request`, stamped with the
 acceptance instant, in the same optimistic patch as the live annotation: the
 identity chain is live annotation, then the newer of this acceptance-time
-annotation and `status.lastControlRequestId` (each ordered by its stamp,
-the acceptance instant against `status.lastControlRequestAt`), then the
+annotation and `status.lastControlRequestId` (ordered by the write
+sequence — the resource version of the read that supplied each memory —
+when both carry one and differ, otherwise by stamp, the acceptance instant against
+`status.lastControlRequestAt`), then the
 durable record, so a withdrawal that lands before any controller observation
 cannot revert the lineage either, and neither can a kubectl write observed
 by the controller superseding an older acceptance.
@@ -1941,8 +1943,10 @@ cannot re-arm. The action API independently records each request it accepts in
 annotation `courier.misospace.dev/last-retry-request`, stamped with the
 acceptance instant, in the same optimistic patch as the live annotation: the
 identity chain is live annotation, then the newer of this acceptance-time
-annotation and `status.lastRetryRequestId` (each ordered by its stamp, the
-acceptance instant against `status.lastRetryRequestAt`), then the durable
+annotation and `status.lastRetryRequestId` (ordered by the write
+sequence — the resource version of the read that supplied each memory —
+when both carry one and differ, otherwise by stamp, the acceptance instant against
+`status.lastRetryRequestAt`), then the durable
 record, so a withdrawal that lands before any controller observation cannot
 revert the lineage either, and neither can a kubectl write observed by the
 controller superseding an older acceptance.

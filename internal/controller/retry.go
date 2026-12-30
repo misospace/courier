@@ -100,16 +100,23 @@ func retryIdempotencyKey(run *courierv1alpha1.CoderRun, requestID string) string
 // observationSupersedesAccepted reports whether observing liveID is newer
 // than the API's last-accepted memory, mirroring NewerRequestID's ordering:
 // refresh only when the accepted memory would currently win over the
-// retained observation. An absent accepted memory supersedes nothing once
-// the retained stamp exists, and a stamped retained stamp already outranks
-// an unstamped accepted value, so neither case may refresh — refreshing
-// there would re-patch on every reconcile.
-func observationSupersedesAccepted(liveID, acceptedID string, acceptedAt time.Time, acceptedStamped bool, retainedAt time.Time, retainedStamped bool) bool {
+// retained observation. When both sequences parse, the higher sequence
+// decides (strictly); equal or missing sequences fall back to stamps. An
+// absent accepted memory supersedes nothing once the retained stamp
+// exists, and a stamped retained stamp already outranks an unstamped
+// accepted value, so neither case may refresh — refreshing there would
+// re-patch on every reconcile.
+func observationSupersedesAccepted(liveID, acceptedID string, acceptedAt time.Time, acceptedStamped bool, retainedAt time.Time, retainedStamped bool, acceptedSeq, retainedSeq string) bool {
 	if liveID == "" || liveID == acceptedID {
 		return false
 	}
 	if acceptedID == "" {
 		return !retainedStamped
+	}
+	if acceptedNum, errA := strconv.ParseUint(acceptedSeq, 10, 64); errA == nil {
+		if retainedNum, errR := strconv.ParseUint(retainedSeq, 10, 64); errR == nil && acceptedNum != retainedNum {
+			return acceptedNum > retainedNum
+		}
 	}
 	switch {
 	case acceptedStamped && retainedStamped:
@@ -154,13 +161,14 @@ func (r *CoderRunReconciler) syncRetry(ctx context.Context, run *courierv1alpha1
 	// acceptance between the read and the patch rejects it and the error
 	// requeues for a fresh read.
 	if validRetryRequestID(annotation) {
-		accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+		accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
 		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
 		if run.Status.LastRetryRequestID != annotation ||
-			observationSupersedesAccepted(annotation, accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped) {
+			observationSupersedesAccepted(annotation, accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped, acceptedSeq, run.Status.LastRetryRequestSequence) {
 			before := run.DeepCopy()
 			run.Status.LastRetryRequestID = annotation
 			run.Status.LastRetryRequestAt = precondition.EncodeStamp(r.clock())
+			run.Status.LastRetryRequestSequence = before.ResourceVersion
 			if err := r.patchStatusObserved(ctx, before, run); err != nil {
 				return ctrl.Result{}, true, err
 			}
@@ -429,11 +437,12 @@ func (r *CoderRunReconciler) settleRetryOutcome(ctx context.Context, run *courie
 	// observation is newer than that acceptance, so refresh the stamp.
 	if run.Status.LastRetryRequestID == "" || run.Status.LastRetryRequestID == record.ID {
 		run.Status.LastRetryRequestID = record.ID
-		accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+		accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
 		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
 		if run.Status.LastRetryRequestAt == "" ||
-			observationSupersedesAccepted(run.Annotations[courierv1alpha1.RetryAnnotation], accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped) {
+			observationSupersedesAccepted(run.Annotations[courierv1alpha1.RetryAnnotation], accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped, acceptedSeq, run.Status.LastRetryRequestSequence) {
 			run.Status.LastRetryRequestAt = precondition.EncodeStamp(now)
+			run.Status.LastRetryRequestSequence = run.ResourceVersion
 		}
 	}
 	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
