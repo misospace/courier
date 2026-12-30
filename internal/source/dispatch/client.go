@@ -2150,20 +2150,7 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 		}
 		final = c.reportTaskWithPR(ctx, d, outcome, "", lifecycle)
 	case source.ResultBlocked:
-		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle)
-		if lifecycle.BlockedReportParksPRFix || rebaseRefusalBody(lifecycle.RebaseRefusal) != nil {
-			// A valid structured refusal settles the queue item exclusively
-			// through the report: Dispatch transfers the episode — which
-			// requires the row QUEUED with the exact live receipt — or marks
-			// the row itself in the same settlement. An independent BLOCKED
-			// mark landing after a failed or ambiguous report would park the
-			// same live generation and clear that receipt, making the transfer
-			// impossible; the report's idempotency-keyed retry is the safe
-			// settlement path. Nil-refusal reports keep the report+mark pair.
-			final = reportErr
-		} else {
-			final = errors.Join(reportErr, c.markPRFixBlocked(ctx, d, lifecycle.Error))
-		}
+		final = c.reportBlocked(ctx, d, lifecycle)
 	case source.ResultCapacityExhausted:
 		// Do not publish a waiting-external report: settlement is exclusively
 		// performed by the fenced CapacityRecovery capability. No report was
@@ -2198,12 +2185,7 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 		// human-decision settlement: the controller selected the NeedsHuman
 		// park state for this item, so the report is the blocked report and
 		// the PR-fix queue mark (#930).
-		reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle)
-		if lifecycle.BlockedReportParksPRFix || rebaseRefusalBody(lifecycle.RebaseRefusal) != nil {
-			final = reportErr
-		} else {
-			final = errors.Join(reportErr, c.markPRFixBlocked(ctx, d, lifecycle.Error))
-		}
+		final = c.reportBlocked(ctx, d, lifecycle)
 	case source.ResultFailed:
 		// Dispatch's failed report requeues eligible PR-fix work under its
 		// existing attempt cap. A separate BLOCKED mark can target a stale
@@ -2229,6 +2211,24 @@ func (c *HTTPClient) Report(ctx context.Context, id string, lifecycle source.Lif
 	}
 	c.emitReportOutcome(final)
 	return final
+}
+
+// reportBlocked settles a blocked outcome through the blocked report, with
+// the PR-fix BLOCKED mark only when the report alone does not settle the
+// queue item. A valid structured refusal settles the queue item
+// exclusively through the report: Dispatch transfers the episode — which
+// requires the row QUEUED with the exact live receipt — or marks the row
+// itself in the same settlement. An independent BLOCKED mark landing after a
+// failed or ambiguous report would park the same live generation and clear
+// that receipt, making the transfer impossible; the report's
+// idempotency-keyed retry is the safe settlement path. Nil-refusal reports
+// keep the report+mark pair.
+func (c *HTTPClient) reportBlocked(ctx context.Context, d workDescriptor, lifecycle source.Lifecycle) error {
+	reportErr := c.reportTaskWithPR(ctx, d, "blocked", lifecycle.Error, lifecycle)
+	if lifecycle.BlockedReportParksPRFix || rebaseRefusalBody(lifecycle.RebaseRefusal) != nil {
+		return reportErr
+	}
+	return errors.Join(reportErr, c.markPRFixBlocked(ctx, d, lifecycle.Error))
 }
 
 // emitReportOutcome counts one lifecycle-report outcome (§3) at the Report
