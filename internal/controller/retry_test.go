@@ -410,6 +410,47 @@ func TestSettleRetryOutcomeReReadRefreshesTheFenceBase(t *testing.T) {
 	}
 }
 
+// TestSettleRetryOutcomeDropsStaleIncarnation pins that the settle re-read
+// proves the incarnation is unchanged: when the run is deleted and recreated
+// under the same name while the source call was in flight, the old outcome is
+// dropped instead of being written onto the replacement, whose UID and
+// resource version the fence would otherwise satisfy.
+func TestSettleRetryOutcomeDropsStaleIncarnation(t *testing.T) {
+	run := retryRun("rr", courierv1alpha1.PhaseFailed, "req-a")
+	run.UID = "old-incarnation-uid"
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
+		ID: "req-a", RequestedAt: metav1.NewTime(reapClock), State: courierv1alpha1.RetryRequestStateRequested,
+	}
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	if err := c.Delete(context.Background(), run); err != nil {
+		t.Fatalf("delete run: %v", err)
+	}
+	replacement := run.DeepCopy()
+	replacement.UID = "replacement-uid"
+	replacement.ResourceVersion = ""
+	replacement.Status.RetryRequest = nil
+	if err := c.Create(context.Background(), replacement); err != nil {
+		t.Fatalf("create replacement: %v", err)
+	}
+
+	record := run.Status.RetryRequest
+	if _, _, err := r.settleRetryOutcome(context.Background(), run, record, courierv1alpha1.RetryRequestStateRequeued, "", "gen-2", ""); err != nil {
+		t.Fatalf("settleRetryOutcome: %v", err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), admissionKey("rr"), &stored); err != nil {
+		t.Fatalf("get replacement: %v", err)
+	}
+	if stored.UID != "replacement-uid" {
+		t.Fatalf("uid = %q, want the replacement incarnation", stored.UID)
+	}
+	if stored.Status.RetryRequest != nil {
+		t.Fatalf("retryRequest = %+v, want the replacement untouched", stored.Status.RetryRequest)
+	}
+}
+
 func TestRetryAttemptIDOverCRDBoundDropped(t *testing.T) {
 	// The requeue has already committed when the identity arrives, so an
 	// adapter-supplied identity over the CRD's bound must be dropped — not

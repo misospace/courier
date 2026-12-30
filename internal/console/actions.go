@@ -289,11 +289,11 @@ func (c *httpActionsClient) preconditionVersion(ctx context.Context) (int, bool)
 // probeCapabilities GETs the action API's capability report with the same
 // bearer token the action routes use and decodes its precondition version. It
 // returns the version and whether the answer is definitive. Only a server
-// answer is definitive: a 200 with a parseable report, a 404 (no capabilities
-// route), a 401/403 (credential refused), or another non-5xx status. A
-// transport error, a rate limit, a 5xx, or a lost or malformed body is
-// unknown: the caller should retry rather than cache it as evidence of a
-// legacy server.
+// answer is definitive: a 200 with a parseable, non-null report, a 404 (no
+// capabilities route), a 401/403 (credential refused), or another non-5xx
+// status. A transport error, a rate limit, a 5xx, or a lost, malformed, or
+// null body is unknown: the caller should retry rather than cache it as
+// evidence of a legacy server.
 func (c *httpActionsClient) probeCapabilities(ctx context.Context) (int, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+actionCapabilitiesPath, nil)
 	if err != nil {
@@ -311,8 +311,10 @@ func (c *httpActionsClient) probeCapabilities(ctx context.Context) (int, bool) {
 		if readErr != nil {
 			return 0, false
 		}
-		var report capabilitiesResponse
-		if err := json.Unmarshal(data, &report); err != nil {
+		var report *capabilitiesResponse
+		if err := json.Unmarshal(data, &report); err != nil || report == nil {
+			// A null or non-object body is not a report: it is an unknown
+			// answer, never evidence of a legacy server.
 			return 0, false
 		}
 		return report.PreconditionVersion, true

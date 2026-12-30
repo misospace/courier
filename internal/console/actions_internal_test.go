@@ -355,6 +355,7 @@ func TestActionsClientCapabilitiesProbeRetriesTransient(t *testing.T) {
 		{"bad-gateway", http.StatusBadGateway, `{"error":"bad gateway"}`},
 		{"malformed-report", http.StatusOK, `not json`},
 		{"empty-body", http.StatusOK, ``},
+		{"null-body", http.StatusOK, `null`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var probes int

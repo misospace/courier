@@ -407,11 +407,18 @@ func (r *CoderRunReconciler) settleRetryOutcome(ctx context.Context, run *courie
 	// Re-read through the live reader before settling: the lineage observation
 	// written below is fenced to the resource version that supplied it, and
 	// earlier writes in this reconcile may already have moved the version past
-	// the reconcile's read. The fence rejects the write if anything moved
-	// between this read and the patch; the error requeues and the source call
-	// replays under its key.
+	// the reconcile's read. The re-read must also prove the incarnation is
+	// unchanged: a run deleted and recreated under the same name while the
+	// source call was in flight would otherwise hand the old outcome to the
+	// replacement, whose UID and version the fence would then satisfy.
+	uid := run.UID
 	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), run); err != nil {
 		return ctrl.Result{}, true, err
+	}
+	if run.UID != uid {
+		log.FromContext(ctx).V(1).Info("retry settlement dropped: the run incarnation was replaced while the source call was in flight",
+			"run", run.Name, "requestID", record.ID)
+		return ctrl.Result{}, true, nil
 	}
 	before := run.DeepCopy()
 	now := r.clock().UTC()
