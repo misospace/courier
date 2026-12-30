@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -306,6 +307,73 @@ func TestSyncRetrySettlingOutstandingRecordKeepsNewerLineage(t *testing.T) {
 	}
 	if stored.Status.LastRetryRequestID != "req-b" {
 		t.Fatalf("lastRetryRequestId = %q, want req-b retained, not regressed to req-a", stored.Status.LastRetryRequestID)
+	}
+}
+
+// observedRejectingWriter rejects only the resource-version-fenced patch, so
+// a test can pin that a rejected fence commits nothing while ordinary and
+// UID-fenced writes still apply.
+type observedRejectingWriter struct{ fakeStatusWriter }
+
+func (observedRejectingWriter) PatchStatusObserved(context.Context, types.NamespacedName, []byte, string, string) error {
+	return errors.New("observed patch rejected: resource version moved on")
+}
+
+// TestSyncRetryObservationFencedAgainstMovedResourceVersion pins that the
+// lineage observation write is fenced to the resource version that supplied
+// the annotation: when a concurrent writer (the actions API accepting a
+// different request) moves the version between the reconcile's read and the
+// patch, the write is rejected and the stale observation is not persisted —
+// the error requeues for a fresh read instead of committing a stamp newer
+// than the concurrent acceptance.
+func TestSyncRetryObservationFencedAgainstMovedResourceVersion(t *testing.T) {
+	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+	run.Annotations = map[string]string{courierv1alpha1.RetryAnnotation: "req-b"}
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-a", State: courierv1alpha1.RetryRequestStateRefused}
+	run.Status.LastRetryRequestID = "req-a"
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	var live courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), admissionKey("rr"), &live); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	before := live.DeepCopy()
+	live.Annotations[courierv1alpha1.LastRetryRequestAnnotation] = precondition.EncodeAcceptedRequest("req-c", reapClock)
+	if err := c.Patch(context.Background(), &live, client.MergeFrom(before)); err != nil {
+		t.Fatalf("concurrent acceptance patch: %v", err)
+	}
+
+	if _, _, err := r.syncRetry(context.Background(), run); err == nil {
+		t.Fatal("syncRetry: want the fenced observation rejected after the resource version moved")
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.LastRetryRequestID != "req-a" {
+		t.Fatalf("lastRetryRequestId = %q, want req-a: the stale observation must not be persisted", stored.Status.LastRetryRequestID)
+	}
+}
+
+// TestSettleRetryOutcomeFencedWriteRejectedKeepsRecordRequested pins that the
+// settle write is fenced: when the observed patch is rejected, the error
+// surfaces and the durable Requested record stands unchanged — the source call
+// replays under its idempotency key on the next reconcile rather than a stale
+// settlement committing beside a concurrent write.
+func TestSettleRetryOutcomeFencedWriteRejectedKeepsRecordRequested(t *testing.T) {
+	run := retryRun("rr", courierv1alpha1.PhaseFailed, "req-a")
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
+		ID: "req-a", RequestedAt: metav1.NewTime(reapClock), State: courierv1alpha1.RetryRequestStateRequested,
+	}
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+	r.StatusWriter = observedRejectingWriter{fakeStatusWriter{client: c}}
+
+	record := run.Status.RetryRequest
+	if _, _, err := r.settleRetryOutcome(context.Background(), run, record, courierv1alpha1.RetryRequestStateRequeued, "", "gen-2", ""); err == nil {
+		t.Fatal("settleRetryOutcome: want the fenced settle write rejected")
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.RetryRequest == nil || stored.Status.RetryRequest.State != courierv1alpha1.RetryRequestStateRequested {
+		t.Fatalf("retryRequest = %+v, want the Requested record unchanged", stored.Status.RetryRequest)
 	}
 }
 

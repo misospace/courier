@@ -2114,11 +2114,16 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		run.Status.LastControlRequestID = id
 		run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
 	}
+	// The patches below that carry the lineage observation are fenced to the
+	// resource version that supplied the annotation: a concurrent acceptance
+	// of a different request between the read and the patch rejects them
+	// instead of committing a stale observation stamped newer than that
+	// acceptance, and the error requeues for a fresh read.
 	lineageChanged := before.Status.LastControlRequestID != run.Status.LastControlRequestID ||
 		before.Status.LastControlRequestAt != run.Status.LastControlRequestAt
 	if softStopDisarmed(run, id) {
 		if lineageChanged {
-			return r.patchStatus(ctx, before, run)
+			return r.patchStatusObserved(ctx, before, run)
 		}
 		return nil
 	}
@@ -2128,7 +2133,7 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		// coordinator there is nothing to address it to, so it is not
 		// stamped. The lineage is still persisted above.
 		if lineageChanged {
-			return r.patchStatus(ctx, before, run)
+			return r.patchStatusObserved(ctx, before, run)
 		}
 		return nil
 	}
@@ -2141,7 +2146,7 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		RequestedAt:  metav1.NewTime(r.clock()),
 	}
 	clearSoftStopCondition(run)
-	return r.patchStatus(ctx, before, run)
+	return r.patchStatusObserved(ctx, before, run)
 }
 
 // clearSoftStopCondition removes the SoftStopObserved condition from a run.

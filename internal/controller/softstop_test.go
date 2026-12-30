@@ -364,6 +364,43 @@ func TestSoftStopReobservingSameIDRefreshesStampOverAcceptedMemory(t *testing.T)
 	}
 }
 
+// TestSoftStopObservationFencedAgainstMovedResourceVersion pins that the
+// soft-stop lineage observation write is fenced to the resource version that
+// supplied the annotation: a concurrent acceptance moving the version between
+// the read and the patch rejects the write instead of committing a stale
+// observation stamped newer than the acceptance.
+func TestSoftStopObservationFencedAgainstMovedResourceVersion(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "req-b"}
+	run.Status.LastControlRequestID = "req-a"
+	c := phaseClient(t, run)
+	r := &CoderRunReconciler{
+		Client:       c,
+		Now:          frozenClock(now),
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": &admissionSource{}}),
+		StatusWriter: fakeStatusWriter{client: c},
+	}
+
+	var live courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: admissionNamespace, Name: "run"}, &live); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	before := live.DeepCopy()
+	live.Annotations[courierv1alpha1.LastControlRequestAnnotation] = precondition.EncodeAcceptedRequest("req-c", now)
+	if err := c.Patch(context.Background(), &live, client.MergeFrom(before)); err != nil {
+		t.Fatalf("concurrent acceptance patch: %v", err)
+	}
+
+	if err := r.syncSoftStop(context.Background(), run, nil); err == nil {
+		t.Fatal("syncSoftStop: want the fenced observation rejected after the resource version moved")
+	}
+	got := getRun(t, c, "run")
+	if got.Status.LastControlRequestID != "req-a" {
+		t.Fatalf("lastControlRequestId = %q, want req-a: the stale observation must not be persisted", got.Status.LastControlRequestID)
+	}
+}
+
 func TestSoftStopRelaunchUnacknowledgedClearsAndObserves(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
