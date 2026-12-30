@@ -2,11 +2,19 @@ package executor
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/devenv"
@@ -422,4 +430,367 @@ func snippet(output string) string {
 		return output[:max] + "..."
 	}
 	return output
+}
+
+// TestCoordinatorImageOpenCodeEffortWire pins #1219 on the provider wire: the
+// pinned OpenCode runtime must render the lane's declared effort in the request
+// key the selected surface's provider SDK reads — a wrong config key is
+// silently ignored by that SDK and leaves the effort out of the request, so
+// this test fails in CI. The test runs the image's opencode against a localhost
+// capture server with a config emitted by marshalOpenCodeConfig for a declared
+// effort, augmented only with a fake provider whose base URL is the capture
+// server; external HTTP is pointed at a dead proxy.
+//
+// Anthropic surface: the captured /v1/messages request carries
+// output_config.effort equal to the declared level and no
+// reasoningEffort/reasoning_effort key anywhere in the body. OpenAI-compatible
+// surface: the captured /v1/chat/completions request carries reasoning_effort
+// equal to the declared level and no effort/output_config key anywhere.
+func TestCoordinatorImageOpenCodeEffortWire(t *testing.T) {
+	image := os.Getenv("COURIER_COORDINATOR_IMAGE")
+	if image == "" {
+		t.Skip("set COURIER_COORDINATOR_IMAGE to run the pinned OpenCode effort wire image test")
+	}
+	dockerPath, err := exec.LookPath("docker")
+	if err != nil {
+		t.Skip("docker CLI not found on PATH; install Docker to run the pinned OpenCode effort wire image test")
+	}
+
+	capture := newWireCaptureServer(t)
+	defer capture.Close()
+
+	for _, tc := range []struct {
+		name        string
+		transport   string
+		providerID  string
+		providerNpm string
+		model       string
+		pathSuffix  string
+		wireKey     string
+		forbidden   []string
+	}{
+		{
+			name:        "anthropic",
+			transport:   "anthropic",
+			providerID:  "wire-anthropic",
+			providerNpm: "@ai-sdk/anthropic",
+			model:       "wire-anthropic/fake-model",
+			pathSuffix:  "/v1/messages",
+			wireKey:     "output_config.effort",
+			forbidden:   []string{"reasoningEffort", "reasoning_effort"},
+		},
+		{
+			name:        "openai-compatible",
+			transport:   "",
+			providerID:  "wire-openai",
+			providerNpm: "@ai-sdk/openai-compatible",
+			model:       "wire-openai/fake-model",
+			pathSuffix:  "/v1/chat/completions",
+			wireKey:     "reasoning_effort",
+			forbidden:   []string{"effort", "output_config"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const declared = courierv1alpha1.ReasoningEffortMedium
+			raw, err := marshalOpenCodeConfig(
+				map[string]string{coordinatorRole: tc.model},
+				&courierv1alpha1.ReasoningPolicy{Effort: declared},
+				tc.transport, coordinatorRole, "", "", "",
+			)
+			if err != nil {
+				t.Fatalf("marshalOpenCodeConfig(transport=%q) error = %v", tc.transport, err)
+			}
+			configDir := writeWireProbeConfig(t, raw, tc.providerID, tc.providerNpm, "http://"+capture.addr())
+			canary := "COURIER-EFFORT-WIRE-CANARY-1219-" + tc.name
+			output, runErr := capture.runOpenCode(t, dockerPath, image, configDir, tc.model, canary)
+			request := capture.requestContaining(t, canary, output, runErr)
+			if runErr != nil {
+				t.Fatalf("opencode run failed after the provider request was captured: %v; output:\n%s", runErr, output)
+			}
+			if !strings.HasSuffix(request.path, tc.pathSuffix) {
+				t.Fatalf("captured request path = %q, want it to end with %q; body: %s", request.path, tc.pathSuffix, snippet(string(request.body)))
+			}
+			var body map[string]any
+			if err := json.Unmarshal(request.body, &body); err != nil {
+				t.Fatalf("captured request body is not JSON: %v; body: %s", err, snippet(string(request.body)))
+			}
+			assertWireEffort(t, body, tc.wireKey, string(declared), request.body)
+			if keys := findJSONKeys(body, tc.forbidden); len(keys) > 0 {
+				t.Fatalf("captured request carries forbidden effort keys %v; body: %s", keys, snippet(string(request.body)))
+			}
+		})
+	}
+}
+
+// wireCaptureServer is a localhost HTTP capture server standing in for the
+// provider endpoint: it records every request body and answers with the SSE or
+// JSON shape the request's API implies, so the pinned opencode completes its
+// run against a fake provider. The container runs with --network host, so
+// 127.0.0.1 names the test host's loopback.
+type wireCaptureServer struct {
+	listener net.Listener
+	server   *http.Server
+
+	mu       sync.Mutex
+	requests []wireCapturedRequest
+}
+
+type wireCapturedRequest struct {
+	path string
+	body []byte
+}
+
+func newWireCaptureServer(t *testing.T) *wireCaptureServer {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen wire capture server: %v", err)
+	}
+	c := &wireCaptureServer{listener: listener}
+	c.server = &http.Server{Handler: http.HandlerFunc(c.serveHTTP)}
+	go func() { _ = c.server.Serve(listener) }()
+	return c
+}
+
+func (c *wireCaptureServer) Close() { _ = c.server.Close() }
+
+func (c *wireCaptureServer) addr() string { return c.listener.Addr().String() }
+
+func (c *wireCaptureServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	c.mu.Lock()
+	c.requests = append(c.requests, wireCapturedRequest{path: r.URL.Path, body: body})
+	c.mu.Unlock()
+
+	var payload map[string]any
+	_ = json.Unmarshal(body, &payload)
+	stream, _ := payload["stream"].(bool)
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/messages"):
+		if stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(anthropicWireStreamResponse))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(anthropicWireJSONResponse))
+	case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+		if stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(chatWireStreamResponse))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatWireJSONResponse))
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}
+}
+
+// The fake provider answers a streaming request with a minimal valid event
+// sequence so the pinned opencode finishes its run and exits; the assertions
+// read the captured request, not the response.
+const anthropicWireStreamResponse = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_wireprobe","type":"message","role":"assistant","model":"fake-model","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+
+const anthropicWireJSONResponse = `{"id":"msg_wireprobe","type":"message","role":"assistant","model":"fake-model","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}`
+
+const chatWireStreamResponse = `data: {"id":"chatcmpl-wireprobe","object":"chat.completion.chunk","created":1700000000,"model":"fake-model","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-wireprobe","object":"chat.completion.chunk","created":1700000000,"model":"fake-model","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-wireprobe","object":"chat.completion.chunk","created":1700000000,"model":"fake-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`
+
+const chatWireJSONResponse = `{"id":"chatcmpl-wireprobe","object":"chat.completion","created":1700000000,"model":"fake-model","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+
+// runOpenCode launches the image's pinned opencode against the capture server.
+// --pure skips external plugins and --title a fixed title skips the separate
+// title-generation request, so the agent-loop request is the one that carries
+// the probe prompt. External HTTP is pointed at a dead proxy (localhost bypasses
+// it), so the run needs no external network. The config dir is a fresh host dir
+// mounted read-only. No home mount: the image's /home/courier is empty and
+// owned by the runtime uid, so runtime state lands in the container layer and
+// is discarded with --rm, as in the deployment pod. A host home mount would
+// leave uid-65532-owned nested dirs the host test process cannot remove,
+// failing the t.TempDir cleanup even when every assertion passes. The timeout
+// is generous: a fresh container cold-starts a 185MB runtime binary and
+// bootstraps an instance, which a loaded CI runner can take minutes to do; a
+// timeout is an infrastructure failure, not a contract failure.
+func (c *wireCaptureServer) runOpenCode(t *testing.T, dockerPath, image, configDir, model, prompt string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, dockerPath,
+		"run", "--rm",
+		"--network", "host",
+		"--user", "65532:65532",
+		"-e", "OPENCODE_CONFIG="+opencodeConfigMountPath+"/"+opencodeConfigFilename,
+		"-e", "HTTP_PROXY=http://127.0.0.1:9",
+		"-e", "HTTPS_PROXY=http://127.0.0.1:9",
+		"-e", "NO_PROXY=127.0.0.1,localhost",
+		"--mount", "type=bind,src="+configDir+",dst="+opencodeConfigMountPath+",readonly",
+		"--entrypoint", "opencode",
+		image,
+		"run", "--pure", "--title", "wire-probe",
+		"--model", model,
+		"--format", "json",
+		"--agent", coordinatorRole,
+		"--dir", "/workspace",
+		prompt,
+	)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return string(out), fmt.Errorf("opencode run timed out after 5 minutes: %w", ctx.Err())
+	}
+	return string(out), err
+}
+
+// requestContaining returns the captured provider request whose body carries
+// the probe canary, preferring the agent-loop request (a body with tools) over
+// any other canary-bearing request, and failing with the run output when none
+// did.
+func (c *wireCaptureServer) requestContaining(t *testing.T, canary, output string, runErr error) wireCapturedRequest {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var first *wireCapturedRequest
+	for i := range c.requests {
+		req := &c.requests[i]
+		if !bytes.Contains(req.body, []byte(canary)) {
+			continue
+		}
+		if first == nil {
+			first = req
+		}
+		var body map[string]any
+		if err := json.Unmarshal(req.body, &body); err == nil {
+			if tools, ok := body["tools"].([]any); ok && len(tools) > 0 {
+				return *req
+			}
+		}
+	}
+	if first != nil {
+		return *first
+	}
+	var paths []string
+	for i := range c.requests {
+		paths = append(paths, c.requests[i].path)
+	}
+	t.Fatalf("no captured provider request contains the canary %q (run error: %v; opencode output:\n%s); captured %d request(s): %s", canary, runErr, output, len(c.requests), strings.Join(paths, ", "))
+	return wireCapturedRequest{}
+}
+
+// writeWireProbeConfig takes the config emitted by marshalOpenCodeConfig and
+// adds only a fake provider whose base URL is the capture server, so the
+// emitted agent effort option is the one under test on the wire.
+func writeWireProbeConfig(t *testing.T, raw []byte, providerID, providerNpm, baseURL string) string {
+	t.Helper()
+	var config map[string]any
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatalf("marshalOpenCodeConfig output is not JSON: %v", err)
+	}
+	config["provider"] = map[string]any{
+		providerID: map[string]any{
+			"npm":  providerNpm,
+			"name": "Wire Probe",
+			"options": map[string]any{
+				"baseURL": baseURL + "/v1",
+				"apiKey":  "wire-probe",
+			},
+			"models": map[string]any{
+				"fake-model": map[string]any{
+					"name":  "Fake Model",
+					"limit": map[string]any{"context": 200000, "output": 16000},
+				},
+			},
+		},
+	}
+	augmented, err := json.Marshal(config)
+	if err != nil {
+		t.Fatalf("marshal wire probe config: %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatalf("chmod config dir %s: %v", dir, err)
+	}
+	path := filepath.Join(dir, opencodeConfigFilename)
+	if err := os.WriteFile(path, augmented, 0o644); err != nil {
+		t.Fatalf("write wire probe config %s: %v", path, err)
+	}
+	return dir
+}
+
+// assertWireEffort pins the declared level on the request key the selected
+// surface's provider SDK renders.
+func assertWireEffort(t *testing.T, body map[string]any, wireKey, want string, raw []byte) {
+	t.Helper()
+	switch wireKey {
+	case "output_config.effort":
+		outputConfig, ok := body["output_config"].(map[string]any)
+		if !ok {
+			t.Fatalf("captured request has no output_config object; body: %s", snippet(string(raw)))
+		}
+		if got, _ := outputConfig["effort"].(string); got != want {
+			t.Fatalf("captured request output_config.effort = %q, want the declared level %q; body: %s", got, want, snippet(string(raw)))
+		}
+	case "reasoning_effort":
+		if got, _ := body["reasoning_effort"].(string); got != want {
+			t.Fatalf("captured request reasoning_effort = %q, want the declared level %q; body: %s", got, want, snippet(string(raw)))
+		}
+	default:
+		t.Fatalf("unknown wire key %q", wireKey)
+	}
+}
+
+// findJSONKeys returns the dotted paths of every key in value that equals one
+// of names, so a test can pin the absence of a wrong-surface effort key anywhere
+// in the captured request body.
+func findJSONKeys(value any, names []string) []string {
+	var hits []string
+	var walk func(any, string)
+	walk = func(v any, path string) {
+		switch node := v.(type) {
+		case map[string]any:
+			for k, child := range node {
+				for _, name := range names {
+					if k == name {
+						hits = append(hits, path+"."+k)
+					}
+				}
+				walk(child, path+"."+k)
+			}
+		case []any:
+			for i, child := range node {
+				walk(child, fmt.Sprintf("%s[%d]", path, i))
+			}
+		}
+	}
+	walk(value, "$")
+	return hits
 }
