@@ -377,6 +377,39 @@ func TestSettleRetryOutcomeFencedWriteRejectedKeepsRecordRequested(t *testing.T)
 	}
 }
 
+// TestSettleRetryOutcomeReReadRefreshesTheFenceBase pins the positive side of
+// the re-read: when the resource version has moved past the caller's read —
+// an earlier patch of this reconcile or a concurrent one — the re-read
+// refreshes the fence base and the settle commits against the current
+// version instead of being rejected.
+func TestSettleRetryOutcomeReReadRefreshesTheFenceBase(t *testing.T) {
+	run := retryRun("rr", courierv1alpha1.PhaseFailed, "req-a")
+	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
+		ID: "req-a", RequestedAt: metav1.NewTime(reapClock), State: courierv1alpha1.RetryRequestStateRequested,
+	}
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	var live courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), admissionKey("rr"), &live); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	before := live.DeepCopy()
+	live.Annotations[courierv1alpha1.LastRetryRequestAnnotation] = precondition.EncodeAcceptedRequest("req-c", reapClock)
+	if err := c.Patch(context.Background(), &live, client.MergeFrom(before)); err != nil {
+		t.Fatalf("concurrent patch: %v", err)
+	}
+
+	record := run.Status.RetryRequest
+	if _, _, err := r.settleRetryOutcome(context.Background(), run, record, courierv1alpha1.RetryRequestStateRequeued, "", "gen-2", ""); err != nil {
+		t.Fatalf("settleRetryOutcome: the re-read must refresh the fence base: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.RetryRequest == nil || stored.Status.RetryRequest.State != courierv1alpha1.RetryRequestStateRequeued {
+		t.Fatalf("retryRequest = %+v, want settled Requeued", stored.Status.RetryRequest)
+	}
+}
+
 func TestRetryAttemptIDOverCRDBoundDropped(t *testing.T) {
 	// The requeue has already committed when the identity arrives, so an
 	// adapter-supplied identity over the CRD's bound must be dropped — not

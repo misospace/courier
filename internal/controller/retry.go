@@ -150,10 +150,9 @@ func (r *CoderRunReconciler) syncRetry(ctx context.Context, run *courierv1alpha1
 	// after an acceptance of a different ID proves the live value is newer
 	// than that acceptance, and a stale retained stamp would let the
 	// acceptance win after the live value is withdrawn. The write is fenced
-	// to the resource version that supplied the annotation: a concurrent
-	// acceptance of a different request between the read and this patch
-	// rejects it instead of committing a stale observation stamped newer
-	// than that acceptance, and the error requeues for a fresh read.
+	// to the resource version that supplied the annotation, so a concurrent
+	// acceptance between the read and the patch rejects it and the error
+	// requeues for a fresh read.
 	if validRetryRequestID(annotation) {
 		accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
 		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
@@ -405,13 +404,13 @@ func normalizeRetryAttemptID(ctx context.Context, run *courierv1alpha1.CoderRun,
 // The record's serialization always carries reason and settledAt, so a later
 // replacement Requested clears this record's sub-keys under a merge patch.
 func (r *CoderRunReconciler) settleRetryOutcome(ctx context.Context, run *courierv1alpha1.CoderRun, record *courierv1alpha1.RetryRequest, state courierv1alpha1.RetryRequestState, reason, attemptID, successor string) (ctrl.Result, bool, error) {
-	// Re-read before settling: the lineage observation written below is
-	// fenced to the resource version that supplied it, and the reconcile's
-	// read may already have moved past — an earlier write in this reconcile
-	// (the observation or the Requested record) or a concurrent one. The
-	// fence rejects the write if anything moved between this read and the
-	// patch; the error requeues and the source call replays under its key.
-	if err := r.Get(ctx, client.ObjectKeyFromObject(run), run); err != nil {
+	// Re-read through the live reader before settling: the lineage observation
+	// written below is fenced to the resource version that supplied it, and
+	// earlier writes in this reconcile may already have moved the version past
+	// the reconcile's read. The fence rejects the write if anything moved
+	// between this read and the patch; the error requeues and the source call
+	// replays under its key.
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), run); err != nil {
 		return ctrl.Result{}, true, err
 	}
 	before := run.DeepCopy()

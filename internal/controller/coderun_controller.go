@@ -2115,10 +2115,9 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
 	}
 	// The patches below that carry the lineage observation are fenced to the
-	// resource version that supplied the annotation: a concurrent acceptance
-	// of a different request between the read and the patch rejects them
-	// instead of committing a stale observation stamped newer than that
-	// acceptance, and the error requeues for a fresh read.
+	// resource version that supplied the annotation, as in syncRetry: a
+	// concurrent acceptance between the read and the patch rejects them and
+	// the error requeues for a fresh read.
 	lineageChanged := before.Status.LastControlRequestID != run.Status.LastControlRequestID ||
 		before.Status.LastControlRequestAt != run.Status.LastControlRequestAt
 	if softStopDisarmed(run, id) {
@@ -3496,15 +3495,18 @@ func (r *CoderRunReconciler) patchStatusFenced(ctx context.Context, before, afte
 	return r.applyStatusPatch(ctx, before, after, flavorFencedUID)
 }
 
-// patchStatusObserved is the relaunch charge write: it applies the same
-// status diff only while the run is still the observed incarnation and its
-// resource version has not moved on. The actions API records the soft-stop
-// annotation under optimistic concurrency, so a write that committed between
-// the reconcile's read and this charge fails the resource-version test and
-// the charge is not committed: the run stays Running with its coordinator
-// lost, and the next reconcile retries the relaunch from a fresh read that
-// sees the annotation and disarms it. An unfenced merge patch would commit
-// beside that write and hand the replacement its predecessor's request.
+// patchStatusObserved is the fenced write: it applies the same status diff
+// only while the run is still the observed incarnation and its resource
+// version has not moved on since the read that supplied the write. Any
+// writer that touched the run in between — the actions API recording an
+// annotation under optimistic concurrency, a harness status write, an
+// earlier patch of this very reconcile — fails the resource-version test
+// and the write is not committed; the error requeues for a fresh read.
+// The relaunch charge needs the fence so a soft-stop accepted between the
+// read and the charge is not committed beside it: an unfenced patch would
+// hand the replacement its predecessor's request. The lineage observations
+// need it so a stamp is never written from a read a concurrent acceptance
+// has moved past.
 func (r *CoderRunReconciler) patchStatusObserved(ctx context.Context, before, after *courierv1alpha1.CoderRun) error {
 	return r.applyStatusPatch(ctx, before, after, flavorObservedUIDRV)
 }
