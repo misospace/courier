@@ -5012,7 +5012,14 @@ filesystem accepts at all — stops the attempt for a human instead of being rea
 or written through, and no model-assisted code runs on that path. The resolver
 transport is a thin gateway adapter: malformed answers are refusals (a semantic
 stop for a human) and transport failures are `failed` attempts governed by the
-source's failure policy, never human escalation. When the conflict set
+source's failure policy, never human escalation. A retryable transport failure
+(5xx, transport error) before any streamed delta is retried in-process with
+backoff; when those retries exhaust, the executor ends the run on the existing
+capacity handoff (`provider-unavailable`, workspace-safety-gated) so capacity
+recovery can re-offer it after a cooldown, rather than reporting a plain
+failure. A non-retryable transport failure stays a `failed` attempt with the
+transport category. The typed retryability rides the engine's result, so the
+semantic-refusal and moved-head endings stay distinct from both. When the conflict set
 implicates `go.mod`/`go.sum`, the allowlisted `go mod tidy` runs once inside
 the workspace — a tool invocation with its own bounded timeout, not a model
 constraint. The model turn itself runs on the run's context with no

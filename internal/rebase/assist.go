@@ -132,11 +132,32 @@ type AssistReport struct {
 	Attempted     bool
 }
 
+// ResolverFailure carries typed resolver failure evidence across the
+// ModelResolver boundary: whether an immediate retry can plausibly succeed
+// and the provider-availability class, when classified.
+type ResolverFailure struct {
+	Err          error
+	Retryable    bool
+	Availability string
+}
+
+func (e *ResolverFailure) Error() string {
+	if e.Err == nil {
+		return "model-assisted resolver failure"
+	}
+	return e.Err.Error()
+}
+
+func (e *ResolverFailure) Unwrap() error { return e.Err }
+
 // resolverUnavailableError marks a resolver transport or infrastructure
 // failure. It stays distinct from a semantic conflict: an unavailable
 // resolver is a failed attempt, not a request for a human decision, and
 // must never be classified as NeedsHuman.
-type resolverUnavailableError struct{ err error }
+type resolverUnavailableError struct {
+	err       error
+	retryable bool
+}
 
 func (e *resolverUnavailableError) Error() string {
 	return fmt.Sprintf("model-assisted resolver unavailable: %v", e.err)
@@ -328,7 +349,12 @@ func assistRound(ctx context.Context, w *git.Workspace, opts Options, origHead s
 		// happened, but a turn without an answer is not one of the model's
 		// answered turns.
 		report.Attempted = true
-		return &resolverUnavailableError{err}
+		unavailable := &resolverUnavailableError{err: err}
+		var failure *ResolverFailure
+		if errors.As(err, &failure) {
+			unavailable.retryable = failure.Retryable
+		}
+		return unavailable
 	}
 	// A resolution — including a refusal — is an answered model turn.
 	report.Attempted = true

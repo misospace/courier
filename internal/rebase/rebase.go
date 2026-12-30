@@ -227,6 +227,12 @@ type Result struct {
 	// configured and at least one turn ran; nil otherwise, including every
 	// nil-resolver attempt.
 	Assist *AssistReport
+	// ResolverUnavailable reports an OutcomeFailed ending caused by a
+	// resolver transport/infrastructure failure.
+	ResolverUnavailable bool
+	// ResolverRetryable reports whether that resolver failure was typed
+	// retryable by the resolver.
+	ResolverRetryable bool
 }
 
 // Execute runs one rebase attempt. It is deterministic, bounded, and
@@ -366,7 +372,7 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 				if abortErr := w.RebaseAbort(ctx); abortErr != nil {
 					return classifyInfra(ctx, w, "abort the failed resolution", abortErr)
 				}
-				return Result{Outcome: OutcomeFailed, Reason: unavailable.Error()}, nil
+				return Result{Outcome: OutcomeFailed, Reason: unavailable.Error(), LeaseHead: result.LeaseHead, ResolverUnavailable: true, ResolverRetryable: unavailable.retryable}, nil
 			}
 			var tidyInfra *lockfileTidyInfraError
 			if errors.As(resolveErr, &tidyInfra) {
