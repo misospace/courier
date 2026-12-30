@@ -615,3 +615,56 @@ func TestInstallationTokenMinterRefusals(t *testing.T) {
 		})
 	}
 }
+
+// The publisher identity comes from the installation record the operator
+// already reads with the App assertion: the App's bot login, "<slug>[bot]".
+// An installation without a slug names no publisher.
+func TestInstallationTokenMinterPublisherLogin(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, response, want string
+		wantError            bool
+	}{
+		{name: "bot login", response: `{"account":{"login":"acme"},"app_slug":"courier-app"}`, want: "courier-app[bot]"},
+		{name: "no slug", response: `{"account":{"login":"acme"}}`, wantError: true},
+		{name: "blank slug", response: `{"account":{"login":"acme"},"app_slug":"   "}`, wantError: true},
+		{name: "foreign account", response: `{"account":{"login":"other"},"app_slug":"courier-app"}`, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lookups int
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/app/installations/42" {
+					http.NotFound(w, r)
+					return
+				}
+				lookups++
+				_, _ = io.WriteString(w, tc.response)
+			}))
+			defer server.Close()
+			minter, err := NewInstallationTokenMinter(InstallationAuth{AppID: 1, InstallationID: 42, Owner: "acme", PrivateKey: privateKey, Endpoint: server.URL, HTTPClient: server.Client(), Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			login, err := minter.PublisherLogin(context.Background())
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("PublisherLogin() = %q, want an error", login)
+				}
+				if strings.Contains(err.Error(), "courier-app") {
+					t.Fatalf("error leaked the App slug: %v", err)
+				}
+				return
+			}
+			if err != nil || login != tc.want {
+				t.Fatalf("PublisherLogin() = %q, %v; want %q", login, err, tc.want)
+			}
+			if lookups != 1 {
+				t.Fatalf("installation lookups = %d, want 1", lookups)
+			}
+		})
+	}
+}

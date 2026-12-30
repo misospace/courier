@@ -29,13 +29,15 @@ type installationMintCall struct {
 }
 
 type fixedInstallationTokenMinter struct {
-	calls     int
-	mints     []installationMintCall
-	token     string
-	expiresAt time.Time
-	err       error
-	owner     string
-	endpoint  string
+	calls        int
+	mints        []installationMintCall
+	token        string
+	expiresAt    time.Time
+	err          error
+	owner        string
+	endpoint     string
+	publisher    string
+	publisherErr error
 }
 
 func (m *fixedInstallationTokenMinter) Identity() (string, string) {
@@ -43,6 +45,16 @@ func (m *fixedInstallationTokenMinter) Identity() (string, string) {
 		return m.owner, m.endpoint
 	}
 	return "Acme", "https://api.github.com/"
+}
+
+func (m *fixedInstallationTokenMinter) PublisherLogin(context.Context) (string, error) {
+	if m.publisherErr != nil {
+		return "", m.publisherErr
+	}
+	if m.publisher != "" {
+		return m.publisher, nil
+	}
+	return "courier-app[bot]", nil
 }
 
 func (m *fixedInstallationTokenMinter) Mint(_ context.Context, repositories []string, permissions map[string]string) (string, time.Time, error) {
@@ -128,6 +140,12 @@ func TestEnsureInstallationTokenCredential(t *testing.T) {
 	if document.Version != topology.InstallationTokenDocumentVersion ||
 		document.Owner != "Acme" || document.Endpoint != "https://api.github.com/" || len(document.Entries) != 1 {
 		t.Fatalf("installation token document = %+v", document)
+	}
+	// The broker's credential cannot name its own identity, so the document
+	// carries the publisher the operator resolved from the installation
+	// record.
+	if document.Publisher != "courier-app[bot]" {
+		t.Fatalf("installation token document publisher = %q, want the resolved App bot login", document.Publisher)
 	}
 	entry, ok := document.Entry(policy.BaseRepo)
 	if !ok || entry.Token != "initial-token-1" || entry.ExpiresAt != minter.expiresAt || entry.ReadToken != "initial-token-2" || entry.ReadExpiresAt != minter.expiresAt {
@@ -233,6 +251,7 @@ func TestEnsureInstallationTokenRotationSupersedesBothProfiles(t *testing.T) {
 	run.Status.PublicationPolicy = installationPolicy(run, registration, "Acme/Widgets", "Acme/Widgets")
 	document := topology.InstallationTokenDocument{
 		Version: topology.InstallationTokenDocumentVersion, Owner: "Acme", Endpoint: "https://api.github.com/",
+		Publisher: "courier-app[bot]",
 		Entries: []topology.InstallationTokenEntry{
 			{Repository: "Acme/Widgets", Token: "live-write", ExpiresAt: now.Add(10 * time.Minute), ReadToken: "live-read", ReadExpiresAt: now.Add(6 * time.Minute)},
 		},
@@ -452,7 +471,7 @@ func TestEnsureInstallationTokenRefreshesIdentityMismatchedDocument(t *testing.T
 			}
 			run.Status.PublicationPolicy = installationPolicy(run, registration, "Acme/Widgets", "Acme/Widgets")
 			staleDocument := topology.InstallationTokenDocument{
-				Version: topology.InstallationTokenDocumentVersion, Owner: tc.owner, Endpoint: tc.endpoint,
+				Version: topology.InstallationTokenDocumentVersion, Owner: tc.owner, Endpoint: tc.endpoint, Publisher: "courier-app[bot]",
 				Entries: []topology.InstallationTokenEntry{
 					{Repository: "Acme/Widgets", Token: "drifted", ExpiresAt: now.Add(2 * time.Hour)},
 				},
@@ -521,7 +540,7 @@ func TestEnsureInstallationTokenCreateRace(t *testing.T) {
 			winner: func(run *courier.CoderRun) *corev1.Secret {
 				document := topology.InstallationTokenDocument{
 					Version: topology.InstallationTokenDocumentVersion, Owner: "SomeoneElse",
-					Endpoint: "https://api.github.com/",
+					Endpoint: "https://api.github.com/", Publisher: "courier-app[bot]",
 					Entries: []topology.InstallationTokenEntry{
 						{Repository: "SomeoneElse/Widgets", Token: "winner-drifted", ExpiresAt: now.Add(2 * time.Hour)},
 					},
@@ -539,7 +558,7 @@ func TestEnsureInstallationTokenCreateRace(t *testing.T) {
 			winner: func(run *courier.CoderRun) *corev1.Secret {
 				document := topology.InstallationTokenDocument{
 					Version: topology.InstallationTokenDocumentVersion, Owner: "Acme",
-					Endpoint: "https://api.github.com/",
+					Endpoint: "https://api.github.com/", Publisher: "courier-app[bot]",
 					Entries: []topology.InstallationTokenEntry{
 						{Repository: "Acme/Widgets", Token: "winner-aliased", ExpiresAt: now.Add(2 * time.Hour), ReadToken: "winner-aliased", ReadExpiresAt: now.Add(2 * time.Hour)},
 					},
@@ -558,7 +577,7 @@ func TestEnsureInstallationTokenCreateRace(t *testing.T) {
 			winner: func(run *courier.CoderRun) *corev1.Secret {
 				document := topology.InstallationTokenDocument{
 					Version: topology.InstallationTokenDocumentVersion, Owner: "Acme",
-					Endpoint: "https://api.github.com/",
+					Endpoint: "https://api.github.com/", Publisher: "courier-app[bot]",
 					Entries: []topology.InstallationTokenEntry{
 						{Repository: "Acme/Widgets", Token: "winner-base", ExpiresAt: now.Add(2 * time.Hour), ReadToken: "winner-base-read", ReadExpiresAt: now.Add(2 * time.Hour)},
 						{Repository: "Acme/Gadgets", Token: "winner-work", ExpiresAt: now.Add(2 * time.Hour), ReadToken: "winner-work", ReadExpiresAt: now.Add(2 * time.Hour)},
@@ -578,7 +597,7 @@ func TestEnsureInstallationTokenCreateRace(t *testing.T) {
 			winner: func(run *courier.CoderRun) *corev1.Secret {
 				document := topology.InstallationTokenDocument{
 					Version: topology.InstallationTokenDocumentVersion, Owner: "Acme",
-					Endpoint: "https://api.github.com/",
+					Endpoint: "https://api.github.com/", Publisher: "courier-app[bot]",
 					Entries: []topology.InstallationTokenEntry{
 						{Repository: "Acme/Widgets", Token: "winner-fine", ExpiresAt: now.Add(2 * time.Hour), ReadToken: "winner-read", ReadExpiresAt: now.Add(2 * time.Hour)},
 					},
@@ -596,7 +615,7 @@ func TestEnsureInstallationTokenCreateRace(t *testing.T) {
 			winner: func(run *courier.CoderRun) *corev1.Secret {
 				document := topology.InstallationTokenDocument{
 					Version: topology.InstallationTokenDocumentVersion, Owner: "Acme",
-					Endpoint: "https://api.github.com/",
+					Endpoint: "https://api.github.com/", Publisher: "courier-app[bot]",
 					Entries: []topology.InstallationTokenEntry{
 						{Repository: "Acme/Widgets", Token: "winner-partial", ExpiresAt: now.Add(2 * time.Hour)},
 					},
@@ -945,6 +964,7 @@ func TestInstallationTokenRequeueDelay(t *testing.T) {
 	// pulls the refresh pass forward to its window.
 	entries := topology.InstallationTokenDocument{
 		Version: topology.InstallationTokenDocumentVersion, Owner: "Acme", Endpoint: "https://api.github.com/",
+		Publisher: "courier-app[bot]",
 		Entries: []topology.InstallationTokenEntry{
 			{Repository: "Acme/Widgets", Token: "later", ExpiresAt: now.Add(2 * time.Hour)},
 			{Repository: "Acme/Gadgets", Token: "sooner", ExpiresAt: now.Add(90 * time.Minute)},
@@ -980,6 +1000,7 @@ func TestInstallationTokenRequeueDelay(t *testing.T) {
 	// Inside the window the next pass is immediate churn, which mints.
 	expired := topology.InstallationTokenDocument{
 		Version: topology.InstallationTokenDocumentVersion, Owner: "Acme", Endpoint: "https://api.github.com/",
+		Publisher: "courier-app[bot]",
 		Entries: []topology.InstallationTokenEntry{
 			{Repository: "Acme/Widgets", Token: "stale", ExpiresAt: now.Add(10 * time.Minute)},
 		},
@@ -1056,5 +1077,29 @@ func TestInstallationTokenRejectsShortMint(t *testing.T) {
 	}
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: run.Namespace, Name: topology.CredentialsSecretName(run.Name)}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("short mint wrote a credential Secret: %v", err)
+	}
+}
+
+// A run whose publisher cannot be named is refused: the broker's credential
+// cannot authenticate the account endpoint, so a document without a publisher
+// leaves every published comment's provenance unverifiable.
+func TestEnsureInstallationTokenRefusesAnUnnameablePublisher(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	run := secureRun("installation-no-publisher")
+	registration, err := secureRegistry().Select(run.Spec.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Status.PublicationPolicy = installationPolicy(run, registration, "Acme/Widgets", "Acme/Widgets")
+	minter := &fixedInstallationTokenMinter{token: "token", expiresAt: now.Add(2 * time.Hour), publisherErr: errors.New("GitHub App installation carries no App slug")}
+	control, c := secureControl(t, run)
+	control.Config.InstallationTokenMinter = minter
+	control.Config.Now = func() time.Time { return now }
+	err = control.ensureCredentialsCopy(context.Background(), run)
+	if err == nil || !strings.Contains(err.Error(), "publisher") {
+		t.Fatalf("unnameable publisher err = %v, want a refusal", err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: run.Namespace, Name: topology.CredentialsSecretName(run.Name)}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("unnameable publisher wrote a credential Secret: %v", err)
 	}
 }

@@ -1205,8 +1205,13 @@ timer, busy loop, or wall-clock bound. Stop ordering is serve, durable ack,
 stop new briefs, let in-flight briefs reach terminal and integrate and publish,
 end the model loop, reconcile status debt, flush active operations, derive the
 outcome, and exit. The soft-stop finish derives `changes`, `no_change_needed`,
-or `blocked_external` from the work-ref snapshot beyond the admission anchor
-via the existing broker snapshot, not from a model declaration. For a run
+or `blocked_external` from the world the pod can see: the work-ref snapshot
+beyond the admission anchor via the existing broker snapshot, and the control
+pod's own integration tree holding work the remote never received, not from a
+model declaration. Local work that the remote never received is published
+rather than reported as no change, so a soft stop cannot lose an integrated
+brief with the pod; a round whose first push that is posts its summary first,
+exactly as the declared ending posts it. For a run
 whose goal opens its pull request, a derived changes ending never claims
 published: the pull-request body is the model's declaration and the latch has
 none to substitute, so the run parks `NeedsHuman` with the branch published
@@ -2095,7 +2100,11 @@ tree; the broker confirms a non-force fast-forward publication; then trusted
 control records the completed brief and the confirmed remote OID through the
 trusted status path. The local commit is a work product; only a
 broker-confirmed remote OID is recorded as `lastCommit`. A local commit is not
-a published commit, and a failed push advances no checkpoint. If the status
+a published commit, and a failed push advances no checkpoint. When a round
+defers its publication to its own end (the `fix-pr` cadence), the same rule
+applies at that end: the round's briefs become durably complete only once the
+round's publication is confirmed, so a checkpoint never carries a commit that
+exists only in a control pod's local tree. If the status
 write fails, retry idempotently and do not acknowledge the unit complete
 until it is durable. The durability gate is mechanical, not
 model-respected: a status write that failed through its retry budget is

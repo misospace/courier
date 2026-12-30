@@ -100,6 +100,47 @@ func (t *gitTransport) Push(ctx context.Context, repo, ref, oid string) error {
 	return t.git.PushWithCredentials(ctx, endpoint, ref, oid, credentials.Username, credentials.Token)
 }
 
+// PushStaged pushes one imported commit to the run's staging ref on the
+// work repository: durable staging, never publication. The destination is
+// pinned to the policy's staging ref exactly as Push is pinned to the work
+// ref.
+func (t *gitTransport) PushStaged(ctx context.Context, repo, ref, oid string) error {
+	endpoint, ok := t.endpoint(repo)
+	if !ok {
+		return errors.New("broker git transport: repository is not pinned")
+	}
+	if repo != t.policy.WorkRepo || ref != t.policy.StagedRef() {
+		return errors.New("broker git transport: staging destination does not match pinned work repository and staging ref")
+	}
+	if t.credentials == nil {
+		return t.git.Push(ctx, endpoint, ref, oid)
+	}
+	credentials, err := t.credentials.Credentials(ctx, repo)
+	if err != nil {
+		return errors.New("broker git transport: credential provider failed")
+	}
+	return t.git.PushWithCredentials(ctx, endpoint, ref, oid, credentials.Username, credentials.Token)
+}
+
+// DeleteStaged deletes the run's staging ref from the work repository.
+func (t *gitTransport) DeleteStaged(ctx context.Context, repo, ref string) error {
+	endpoint, ok := t.endpoint(repo)
+	if !ok {
+		return errors.New("broker git transport: repository is not pinned")
+	}
+	if repo != t.policy.WorkRepo || ref != t.policy.StagedRef() {
+		return errors.New("broker git transport: staging destination does not match pinned work repository and staging ref")
+	}
+	if t.credentials == nil {
+		return t.git.DeleteRef(ctx, endpoint, ref)
+	}
+	credentials, err := t.credentials.Credentials(ctx, repo)
+	if err != nil {
+		return errors.New("broker git transport: credential provider failed")
+	}
+	return t.git.DeleteRefWithCredentials(ctx, endpoint, ref, credentials.Username, credentials.Token)
+}
+
 func (t *gitTransport) endpoint(repo string) (string, bool) {
 	endpoint, ok := t.endpoints[repo]
 	if !ok || (repo != t.policy.BaseRepo && repo != t.policy.WorkRepo) {
