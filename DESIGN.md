@@ -1840,11 +1840,14 @@ stamped — which withdrawal and terminal clearing never remove: with the record
 gone the action lineage's identity falls back to it, so the lineage never
 reverts to the no-request digest and a delayed duplicate of a withdrawn request
 cannot re-arm. The action API independently records each request it accepts in
-annotation `courier.misospace.dev/last-control-request`, in the same optimistic
-patch as the live annotation: the identity chain is live annotation, then this
-acceptance-time annotation, then `status.lastControlRequestId`, then the
+annotation `courier.misospace.dev/last-control-request`, stamped with the
+acceptance instant, in the same optimistic patch as the live annotation: the
+identity chain is live annotation, then the newer of this acceptance-time
+annotation and `status.lastControlRequestId` (each ordered by its stamp,
+the acceptance instant against `status.lastControlRequestAt`), then the
 durable record, so a withdrawal that lands before any controller observation
-cannot revert the lineage either.
+cannot revert the lineage either, and neither can a kubectl write observed
+by the controller superseding an older acceptance.
 
 **Acknowledgement and idempotency.** The annotation value is the opaque request
 ID. If `status.controlRequest.id` already equals the current annotation value,
@@ -1935,11 +1938,14 @@ is stamped — which withdrawal never removes: with the annotation gone the acti
 lineage's identity falls back to it ahead of the durable record, so the lineage
 never reverts to an older record and a delayed duplicate of a withdrawn request
 cannot re-arm. The action API independently records each request it accepts in
-annotation `courier.misospace.dev/last-retry-request`, in the same optimistic
-patch as the live annotation: the identity chain is live annotation, then this
-acceptance-time annotation, then `status.lastRetryRequestId`, then the durable
+annotation `courier.misospace.dev/last-retry-request`, stamped with the
+acceptance instant, in the same optimistic patch as the live annotation: the
+identity chain is live annotation, then the newer of this acceptance-time
+annotation and `status.lastRetryRequestId` (each ordered by its stamp, the
+acceptance instant against `status.lastRetryRequestAt`), then the durable
 record, so a withdrawal that lands before any controller observation cannot
-revert the lineage either.
+revert the lineage either, and neither can a kubectl write observed by the
+controller superseding an older acceptance.
 
 **A four-state machine, durable before dispatch.** `state` is CRD-enum-closed to
 `Requested`, `Requeued`, `Moot`, `Refused`. A fresh request that clears the core

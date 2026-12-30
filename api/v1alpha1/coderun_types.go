@@ -49,21 +49,24 @@ const SoftStopAnnotation = "courier.misospace.dev/soft-stop"
 const RetryAnnotation = "courier.misospace.dev/retry"
 
 // LastControlRequestAnnotation records the last soft-stop request ID the
-// operator action API accepted, written in the same patch as the live
-// SoftStopAnnotation. The controller never writes it and never clears it, so
-// it outlives a withdrawal of the live annotation that lands before the
-// controller observes the request: the action lineage's identity falls back
-// to it ahead of the controller-retained status.lastControlRequestId, and a
-// delayed duplicate of an older request cannot re-arm across that window.
+// operator action API accepted, stamped with the acceptance instant and
+// written in the same patch as the live SoftStopAnnotation. The controller
+// never writes it and never clears it, so it outlives a withdrawal of the
+// live annotation that lands before the controller observes the request:
+// the action lineage's identity falls back to it against the
+// controller-retained status.lastControlRequestId, ordered by each
+// memory's stamp, and a delayed duplicate of an older request cannot
+// re-arm across that window.
 const LastControlRequestAnnotation = "courier.misospace.dev/last-control-request"
 
 // LastRetryRequestAnnotation records the last retry request ID the operator
-// action API accepted, written in the same patch as the live RetryAnnotation.
-// The controller never writes it and never clears it, so it outlives a
-// withdrawal of the live annotation that lands before the controller observes
-// the request: the action lineage's identity falls back to it ahead of the
-// controller-retained status.lastRetryRequestId, and a delayed duplicate of an
-// older request cannot re-arm across that window.
+// action API accepted, stamped with the acceptance instant and written in the
+// same patch as the live RetryAnnotation. The controller never writes it and
+// never clears it, so it outlives a withdrawal of the live annotation that
+// lands before the controller observes the request: the action lineage's
+// identity falls back to it against the controller-retained
+// status.lastRetryRequestId, ordered by each memory's stamp, and a delayed
+// duplicate of an older request cannot re-arm across that window.
 const LastRetryRequestAnnotation = "courier.misospace.dev/last-retry-request"
 
 // ControlRequestKind is the action one control request names. v1 closes the
@@ -1821,6 +1824,14 @@ type CoderRunStatus struct {
 	// +kubebuilder:validation:MaxLength=128
 	LastControlRequestID string `json:"lastControlRequestId,omitempty"`
 
+	// LastControlRequestAt is the RFC3339Nano instant when the controller
+	// observed the request LastControlRequestID names. Sub-second
+	// precision orders that memory against the action API's stamped
+	// last-accepted annotation: whichever stamp is later names the
+	// current request.
+	// +optional
+	LastControlRequestAt string `json:"lastControlRequestAt,omitempty"`
+
 	// Restarts counts infra relaunches (the crashloop backstop), not work
 	// retries.
 	// +optional
@@ -1948,6 +1959,14 @@ type CoderRunStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=128
 	LastRetryRequestID string `json:"lastRetryRequestId,omitempty"`
+
+	// LastRetryRequestAt is the RFC3339Nano instant when the controller
+	// observed the request LastRetryRequestID names. Sub-second
+	// precision orders that memory against the action API's stamped
+	// last-accepted annotation: whichever stamp is later names the
+	// current request.
+	// +optional
+	LastRetryRequestAt string `json:"lastRetryRequestAt,omitempty"`
 
 	// Conditions is the standard condition set.
 	// +optional

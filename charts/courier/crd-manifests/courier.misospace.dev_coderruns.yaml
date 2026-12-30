@@ -1069,6 +1069,14 @@ spec:
               lastCommit:
                 description: LastCommit is the last commit pushed to the work branch.
                 type: string
+              lastControlRequestAt:
+                description: |-
+                  LastControlRequestAt is the RFC3339Nano instant when the controller
+                  observed the request LastControlRequestID names. Sub-second
+                  precision orders that memory against the action API's stamped
+                  last-accepted annotation: whichever stamp is later names the
+                  current request.
+                type: string
               lastControlRequestId:
                 description: |-
                   LastControlRequestID records the most recent soft-stop request ID the
@@ -1077,6 +1085,14 @@ spec:
                   across a withdrawal. It is recorded on each distinct annotation value,
                   even when no record is stamped, and is never cleared by the controller.
                 maxLength: 128
+                type: string
+              lastRetryRequestAt:
+                description: |-
+                  LastRetryRequestAt is the RFC3339Nano instant when the controller
+                  observed the request LastRetryRequestID names. Sub-second
+                  precision orders that memory against the action API's stamped
+                  last-accepted annotation: whichever stamp is later names the
+                  current request.
                 type: string
               lastRetryRequestId:
                 description: |-

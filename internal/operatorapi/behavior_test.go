@@ -1004,7 +1004,7 @@ func TestDelayedDuplicateAfterUnobservedWithdrawalRefused(t *testing.T) {
 			if resp.Code != http.StatusAccepted {
 				t.Fatalf("submit A: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
 			}
-			if v, _ := annotationOf(t, c, "team-a", "r1", tc.lastKey); v != tc.idA {
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.lastKey); func() string { id, _, _ := precondition.DecodeAcceptedRequest(v); return id }() != tc.idA {
 				t.Fatalf("last-accepted annotation = %q, want %s", v, tc.idA)
 			}
 
@@ -1032,7 +1032,7 @@ func TestDelayedDuplicateAfterUnobservedWithdrawalRefused(t *testing.T) {
 			if v, ok := annotationOf(t, c, "team-a", "r1", tc.liveKey); ok {
 				t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
 			}
-			if v, _ := annotationOf(t, c, "team-a", "r1", tc.lastKey); v != tc.idB {
+			if v, _ := annotationOf(t, c, "team-a", "r1", tc.lastKey); func() string { id, _, _ := precondition.DecodeAcceptedRequest(v); return id }() != tc.idB {
 				t.Fatalf("last-accepted annotation = %q, want %s untouched", v, tc.idB)
 			}
 
@@ -1044,6 +1044,151 @@ func TestDelayedDuplicateAfterUnobservedWithdrawalRefused(t *testing.T) {
 			}
 			if v, _ := annotationOf(t, c, "team-a", "r1", tc.liveKey); v != tc.idC {
 				t.Fatalf("annotation = %q, want %s", v, tc.idC)
+			}
+		})
+	}
+}
+
+// TestDelayedDuplicateAfterKubectlSupersessionRefused pins ordering across
+// API and kubectl writes: A is accepted through the API, then kubectl sets B
+// and the controller observes B (newer than the acceptance), then B is
+// withdrawn. The retained B, not the older last-accepted A, names the
+// current request, so A's delayed duplicate is refused.
+func TestDelayedDuplicateAfterKubectlSupersessionRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		idA     string
+		idB     string
+		idC     string
+	}{
+		{name: "retry", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, idA: "req-a", idB: "req-b", idC: "req-c"},
+		{name: "soft-stop", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, idA: "ss-a", idB: "ss-b", idC: "ss-c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", tc.phase, nil)
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+			duplicate := staleLineagePrecondition(r, tc.action)
+			resp := post(t, srv, tc.path, `{"requestId":"`+tc.idA+`","precondition":"`+duplicate+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("submit A: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+
+			// kubectl supersedes with B; the controller observes B, stamped
+			// after the API acceptance, and B is then withdrawn.
+			var got courierv1alpha1.CoderRun
+			if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			if got.Annotations == nil {
+				got.Annotations = map[string]string{}
+			}
+			got.Annotations[tc.liveKey] = tc.idB
+			observedAt := precondition.EncodeStamp(time.Now().Add(time.Minute))
+			switch tc.action {
+			case actionRetry:
+				got.Status.LastRetryRequestID = tc.idB
+				got.Status.LastRetryRequestAt = observedAt
+			case actionSoftStop:
+				got.Status.LastControlRequestID = tc.idB
+				got.Status.LastControlRequestAt = observedAt
+			}
+			if err := c.Update(context.Background(), &got); err != nil {
+				t.Fatalf("observe kubectl B: %v", err)
+			}
+			delete(got.Annotations, tc.liveKey)
+			if err := c.Update(context.Background(), &got); err != nil {
+				t.Fatalf("withdraw B: %v", err)
+			}
+
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idA+`","precondition":"`+duplicate+`"}`, testToken, "")
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("delayed duplicate: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+			}
+			if gotResult := bodyResult(t, resp); gotResult.Result != resultRefused || gotResult.Reason != reasonStaleTarget {
+				t.Fatalf("delayed duplicate: result = %q/%q, want refused/stale-target", gotResult.Result, gotResult.Reason)
+			}
+			if v, ok := annotationOf(t, c, "team-a", "r1", tc.liveKey); ok {
+				t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
+			}
+
+			refreshed := lineagePreconditionOf(r, tc.action, precondition.Lineage(tc.action, tc.idB))
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idC+`","precondition":"`+refreshed+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("fresh confirmation: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
+// TestDelayedDuplicateAfterAPIAcceptanceOverRetainedRefused pins the reverse
+// ordering: the controller retained B from an older kubectl write, then the
+// API accepts A (newer) and A is withdrawn before any observation. The
+// last-accepted A, not the older retained B, names the current request, so
+// B's delayed duplicate is refused.
+func TestDelayedDuplicateAfterAPIAcceptanceOverRetainedRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		idA     string
+		idB     string
+		idC     string
+	}{
+		{name: "retry", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, idA: "req-a", idB: "req-b", idC: "req-c"},
+		{name: "soft-stop", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, idA: "ss-a", idB: "ss-b", idC: "ss-c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run("r1", "team-a", tc.phase, map[string]string{tc.liveKey: tc.idB})
+			switch tc.action {
+			case actionRetry:
+				r.Status.LastRetryRequestID = tc.idB
+				r.Status.LastRetryRequestAt = precondition.EncodeStamp(time.Now().Add(-time.Hour))
+			case actionSoftStop:
+				r.Status.LastControlRequestID = tc.idB
+				r.Status.LastControlRequestAt = precondition.EncodeStamp(time.Now().Add(-time.Hour))
+			}
+			srv, _, c := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+			bToken := lineagePreconditionOf(r, tc.action, precondition.Lineage(tc.action, tc.idB))
+			resp := post(t, srv, tc.path, `{"requestId":"`+tc.idA+`","precondition":"`+bToken+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("submit A: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+
+			// A is withdrawn before the controller observes it; the retained
+			// B stamp predates the acceptance.
+			var got courierv1alpha1.CoderRun
+			if err := c.Get(context.Background(), ctrlclient.ObjectKey{Namespace: "team-a", Name: "r1"}, &got); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			delete(got.Annotations, tc.liveKey)
+			if err := c.Update(context.Background(), &got); err != nil {
+				t.Fatalf("withdraw A: %v", err)
+			}
+
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idB+`","precondition":"`+bToken+`"}`, testToken, "")
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("delayed duplicate: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+			}
+			if gotResult := bodyResult(t, resp); gotResult.Result != resultRefused || gotResult.Reason != reasonStaleTarget {
+				t.Fatalf("delayed duplicate: result = %q/%q, want refused/stale-target", gotResult.Result, gotResult.Reason)
+			}
+			if v, ok := annotationOf(t, c, "team-a", "r1", tc.liveKey); ok {
+				t.Fatalf("delayed duplicate re-armed the annotation with %q", v)
+			}
+
+			refreshed := lineagePreconditionOf(r, tc.action, precondition.Lineage(tc.action, tc.idA))
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idC+`","precondition":"`+refreshed+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("fresh confirmation: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
 			}
 		})
 	}

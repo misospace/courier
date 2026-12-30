@@ -418,7 +418,7 @@ func (s *Server) writeActionRequest(ctx context.Context, run *courierv1alpha1.Co
 		run.Annotations = map[string]string{}
 	}
 	run.Annotations[liveKey] = requestID
-	run.Annotations[lastKey] = requestID
+	run.Annotations[lastKey] = precondition.EncodeAcceptedRequest(requestID, time.Now().UTC())
 	patch := ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{})
 	return s.writer.Patch(ctx, run, patch)
 }
@@ -588,16 +588,17 @@ func phaseEntryStamp(run *courierv1alpha1.CoderRun) string {
 }
 
 // actionRequestIdentity names the request the run's action is currently bound
-// to: the live annotation value when it carries one, else the last request ID
-// this API accepted (recorded at acceptance time, so it survives a withdrawal
-// that lands before the controller observes the request), else the
-// controller-retained last-observed ID, else the durable record's ID. The
-// acceptance-time annotation outranks the retained status ID because the
-// status ID only records values the controller observed: an acceptance no
-// reconcile saw must not be outranked by an older observed value. The retained
-// IDs outrank the record: a record is never cleared and may name an older
-// request when a newer one was accepted but not yet recorded. It is the
-// identity the read model's lineage digest is computed over, so both surfaces
+// to: the live annotation value when it carries one, else whichever of the
+// last request ID this API accepted (recorded at acceptance time, so it
+// survives a withdrawal that lands before the controller observes the
+// request) and the controller-retained last-observed ID is newer, by each
+// memory's stamp, else the durable record's ID. A fixed precedence between
+// the two memories would misorder interleaved API and kubectl writes: an
+// acceptance after the controller observed a kubectl value must win, and
+// so must an observation after an acceptance. The retained IDs outrank
+// the record: a record is never cleared and may name an older request
+// when a newer one was accepted but not yet recorded. It is the identity
+// the read model's lineage digest is computed over, so both surfaces
 // name "the current request" the same way.
 func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string {
 	if run == nil {
@@ -608,11 +609,10 @@ func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string 
 		if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
 			return id
 		}
-		if id := run.Annotations[courierv1alpha1.LastRetryRequestAnnotation]; id != "" {
+		accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
+		if id := precondition.NewerRequestID(accepted, run.Status.LastRetryRequestID, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
 			return id
-		}
-		if run.Status.LastRetryRequestID != "" {
-			return run.Status.LastRetryRequestID
 		}
 		if rec := run.Status.RetryRequest; rec != nil {
 			return rec.ID
@@ -621,11 +621,10 @@ func actionRequestIdentity(run *courierv1alpha1.CoderRun, action string) string 
 		if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
 			return id
 		}
-		if id := run.Annotations[courierv1alpha1.LastControlRequestAnnotation]; id != "" {
+		accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
+		if id := precondition.NewerRequestID(accepted, run.Status.LastControlRequestID, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
 			return id
-		}
-		if run.Status.LastControlRequestID != "" {
-			return run.Status.LastControlRequestID
 		}
 		if rec := run.Status.ControlRequest; rec != nil {
 			return rec.ID

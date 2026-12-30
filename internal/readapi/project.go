@@ -912,10 +912,11 @@ func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 
 // projectActionLineage projects the opaque lineage of the request each guarded
 // action is currently bound to. The identity is the request the run records
-// now — the live annotation value when it carries one, else the last request
-// ID the action API accepted, else the last observed request ID retained
-// across a withdrawal, else the durable record's ID — and only its digest
-// crosses this surface: the raw request ID and its receipt never do.
+// now — the live annotation value when it carries one, else the newer of
+// the last request ID the action API accepted and the last observed request
+// ID retained across a withdrawal, else the durable record's ID — and only
+// its digest crosses this surface: the raw request ID and its receipt
+// never do.
 func projectActionLineage(run *courierv1alpha1.CoderRun) ActionLineage {
 	return ActionLineage{
 		Retry:    precondition.Lineage(precondition.ActionRetry, retryRequestIdentity(run)),
@@ -924,14 +925,12 @@ func projectActionLineage(run *courierv1alpha1.CoderRun) ActionLineage {
 }
 
 // retryRequestIdentity names the request the run's retry is currently bound
-// to: the annotation value when it carries one, else the last request ID the
-// action API accepted (recorded at acceptance time, so it survives a
-// withdrawal that lands before the controller observes the request), else the
-// last observed request ID the controller retains across a withdrawal, else
-// the durable record's ID. The acceptance-time annotation outranks the
-// controller-retained ID because the status ID only records observed values:
-// an acceptance no reconcile saw must not be outranked by an older observed
-// value. The retained ID outranks the record, which is never cleared and may
+// to: the annotation value when it carries one, else whichever of the last
+// request ID the action API accepted (recorded at acceptance time, so it
+// survives a withdrawal that lands before the controller observes the
+// request) and the last observed request ID the controller retains across a
+// withdrawal is newer, by each memory's stamp, else the durable record's
+// ID. The retained ID outranks the record, which is never cleared and may
 // name an older request when a newer one was accepted but not yet recorded.
 // An empty result means no retry has ever been requested for this run.
 func retryRequestIdentity(run *courierv1alpha1.CoderRun) string {
@@ -941,11 +940,10 @@ func retryRequestIdentity(run *courierv1alpha1.CoderRun) string {
 	if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
 		return id
 	}
-	if id := run.Annotations[courierv1alpha1.LastRetryRequestAnnotation]; id != "" {
+	accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
+	if id := precondition.NewerRequestID(accepted, run.Status.LastRetryRequestID, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
 		return id
-	}
-	if run.Status.LastRetryRequestID != "" {
-		return run.Status.LastRetryRequestID
 	}
 	if rec := run.Status.RetryRequest; rec != nil {
 		return rec.ID
@@ -954,15 +952,14 @@ func retryRequestIdentity(run *courierv1alpha1.CoderRun) string {
 }
 
 // softStopRequestIdentity names the request the run's soft-stop is currently
-// bound to: the annotation value when it carries one, else the last request ID
-// the action API accepted (recorded at acceptance time, so it survives a
-// withdrawal that lands before the controller observes the request), else the
-// last observed request ID the controller retains across a withdrawal, else
-// the durable record's ID. The acceptance-time annotation outranks the
-// controller-retained ID for the same reason retryRequestIdentity states; the
-// retained ID outranks the record, which may name an older request when a
-// newer one was accepted but not yet stamped, so the lineage never reverts to
-// an older request or the no-request digest.
+// bound to: the annotation value when it carries one, else whichever of the
+// last request ID the action API accepted (recorded at acceptance time, so
+// it survives a withdrawal that lands before the controller observes the
+// request) and the last observed request ID the controller retains across a
+// withdrawal is newer, by each memory's stamp, else the durable record's
+// ID. The retained ID outranks the record, which may name an older request
+// when a newer one was accepted but not yet stamped, so the lineage never
+// reverts to an older request or the no-request digest.
 func softStopRequestIdentity(run *courierv1alpha1.CoderRun) string {
 	if run == nil {
 		return ""
@@ -970,11 +967,10 @@ func softStopRequestIdentity(run *courierv1alpha1.CoderRun) string {
 	if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
 		return id
 	}
-	if id := run.Annotations[courierv1alpha1.LastControlRequestAnnotation]; id != "" {
+	accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
+	if id := precondition.NewerRequestID(accepted, run.Status.LastControlRequestID, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
 		return id
-	}
-	if run.Status.LastControlRequestID != "" {
-		return run.Status.LastControlRequestID
 	}
 	if rec := run.Status.ControlRequest; rec != nil {
 		return rec.ID

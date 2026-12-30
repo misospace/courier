@@ -30,6 +30,7 @@ import (
 	"github.com/misospace/courier/internal/forge"
 	couriergit "github.com/misospace/courier/internal/git"
 	courierlog "github.com/misospace/courier/internal/log"
+	"github.com/misospace/courier/internal/precondition"
 	"github.com/misospace/courier/internal/skills"
 	"github.com/misospace/courier/internal/source"
 	"github.com/misospace/courier/internal/status"
@@ -2103,6 +2104,7 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 	// across a withdrawal that lands before the controller stamps.
 	if run.Status.LastControlRequestID != id {
 		run.Status.LastControlRequestID = id
+		run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
 	}
 	if softStopDisarmed(run, id) {
 		if run.Status.LastControlRequestID != before.Status.LastControlRequestID {
@@ -3715,9 +3717,14 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	// LastRetryRequestID is the withdrawal-resistant memory of the newest
 	// observed retry request: emitted when the observed value changes to a
 	// non-empty one and never cleared, so a withdrawal cannot revert the
-	// action lineage to an older durable record.
+	// action lineage to an older durable record. Its stamp rides with it,
+	// ordering the memory against the action API's last-accepted
+	// annotation.
 	if before.Status.LastRetryRequestID != after.Status.LastRetryRequestID && after.Status.LastRetryRequestID != "" {
 		fields.LastRetryRequestID = after.Status.LastRetryRequestID
+		fields.LastRetryRequestAt = after.Status.LastRetryRequestAt
+	} else if before.Status.LastRetryRequestAt != after.Status.LastRetryRequestAt && after.Status.LastRetryRequestID != "" {
+		fields.LastRetryRequestAt = after.Status.LastRetryRequestAt
 	}
 	// ControlRequest is replaceable, not set-once: a changed value replaces
 	// the record and a cleared record emits an explicit null, because a merge
@@ -3746,9 +3753,14 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	// LastControlRequestID is the withdrawal-resistant memory of the newest
 	// observed soft-stop request: emitted when the observed value changes to a
 	// non-empty one and never cleared, so a withdrawal cannot revert the
-	// action lineage to the no-request digest.
+	// action lineage to the no-request digest. Its stamp rides with it,
+	// ordering the memory against the action API's last-accepted
+	// annotation.
 	if before.Status.LastControlRequestID != after.Status.LastControlRequestID && after.Status.LastControlRequestID != "" {
 		fields.LastControlRequestID = after.Status.LastControlRequestID
+		fields.LastControlRequestAt = after.Status.LastControlRequestAt
+	} else if before.Status.LastControlRequestAt != after.Status.LastControlRequestAt && after.Status.LastControlRequestID != "" {
+		fields.LastControlRequestAt = after.Status.LastControlRequestAt
 	}
 	if !reflect.DeepEqual(before.Status.Conditions, after.Status.Conditions) {
 		if err := fields.SetConditions(after.Status.Conditions); err != nil {

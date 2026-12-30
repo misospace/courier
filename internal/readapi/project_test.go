@@ -2519,3 +2519,38 @@ func TestActionLineagePrefersAcceptedRequestAnnotation(t *testing.T) {
 		}
 	}
 }
+
+// TestActionLineageOrdersStampedMemoriesByTime pins that a stamped
+// controller observation newer than the stamped acceptance names the
+// observed request, and the reverse ordering names the accepted one.
+func TestActionLineageOrdersStampedMemoriesByTime(t *testing.T) {
+	earlier := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Minute)
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastRetryRequestAnnotation:   precondition.EncodeAcceptedRequest("req-accepted", earlier),
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequest("ctrl-accepted", earlier),
+	}
+	run.Status.LastRetryRequestID = "req-observed"
+	run.Status.LastControlRequestID = "ctrl-observed"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(later)
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(later)
+
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-observed") {
+		t.Errorf("retry lineage = %q, want the newer observed request", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-observed") {
+		t.Errorf("soft-stop lineage = %q, want the newer observed request", detail.ActionLineage.SoftStop)
+	}
+
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(earlier.Add(-time.Minute))
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(earlier.Add(-time.Minute))
+	detail = ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.Lineage(precondition.ActionRetry, "req-accepted") {
+		t.Errorf("retry lineage = %q, want the newer accepted request", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.Lineage(precondition.ActionSoftStop, "ctrl-accepted") {
+		t.Errorf("soft-stop lineage = %q, want the newer accepted request", detail.ActionLineage.SoftStop)
+	}
+}

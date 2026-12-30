@@ -22,6 +22,7 @@ import (
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/forge"
 	courierlog "github.com/misospace/courier/internal/log"
+	"github.com/misospace/courier/internal/precondition"
 	"github.com/misospace/courier/internal/source"
 )
 
@@ -121,6 +122,7 @@ func (r *CoderRunReconciler) syncRetry(ctx context.Context, run *courierv1alpha1
 	if validRetryRequestID(annotation) && run.Status.LastRetryRequestID != annotation {
 		before := run.DeepCopy()
 		run.Status.LastRetryRequestID = annotation
+		run.Status.LastRetryRequestAt = precondition.EncodeStamp(r.clock())
 		if err := r.patchStatus(ctx, before, run); err != nil {
 			return ctrl.Result{}, true, err
 		}
@@ -229,6 +231,7 @@ func (r *CoderRunReconciler) beginRetry(ctx context.Context, run *courierv1alpha
 	before := run.DeepCopy()
 	now := r.clock().UTC()
 	run.Status.LastRetryRequestID = requestID
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(now)
 	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
 		ID:          requestID,
 		RequestedAt: metav1.NewTime(now),
@@ -368,6 +371,9 @@ func (r *CoderRunReconciler) settleRetryOutcome(ctx context.Context, run *courie
 	// this record settled; never regress it to the settling record's ID.
 	if run.Status.LastRetryRequestID == "" || run.Status.LastRetryRequestID == record.ID {
 		run.Status.LastRetryRequestID = record.ID
+		if run.Status.LastRetryRequestAt == "" {
+			run.Status.LastRetryRequestAt = precondition.EncodeStamp(now)
+		}
 	}
 	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
 		ID:          record.ID,
@@ -435,6 +441,7 @@ func (r *CoderRunReconciler) writeRetryRefusal(ctx context.Context, run *courier
 	before := run.DeepCopy()
 	now := r.clock().UTC()
 	run.Status.LastRetryRequestID = requestID
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(now)
 	run.Status.RetryRequest = &courierv1alpha1.RetryRequest{
 		ID:          requestID,
 		RequestedAt: metav1.NewTime(now),

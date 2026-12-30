@@ -3,6 +3,7 @@ package precondition
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestTokenIsLegacyAttemptDigest pins the legacy attempt token: 64 hex
@@ -56,6 +57,73 @@ func TestLineageIsOpaqueAndActionScoped(t *testing.T) {
 	}
 	if strings.Contains(first, "req-1") {
 		t.Fatalf("lineage %q leaks the raw request ID", first)
+	}
+}
+
+// TestAcceptedRequestRoundTrip pins the stamped last-accepted encoding: an ID
+// containing the separator survives, and a plain pre-stamping value decodes
+// unstamped rather than as an instant.
+func TestAcceptedRequestRoundTrip(t *testing.T) {
+	at := time.Date(2026, 12, 30, 5, 38, 31, 244277978, time.UTC)
+	id, got, stamped := DecodeAcceptedRequest(EncodeAcceptedRequest("req#1", at))
+	if id != "req#1" || !stamped || !got.Equal(at) {
+		t.Fatalf("round trip = (%q, %v, %v), want (req#1, %v, true)", id, got, stamped, at)
+	}
+	if id, _, stamped := DecodeAcceptedRequest("req-1"); id != "req-1" || stamped {
+		t.Fatalf("plain decode = (%q, %v), want (req-1, false)", id, stamped)
+	}
+	if id, _, stamped := DecodeAcceptedRequest("not-a-time#req-1"); id != "not-a-time#req-1" || stamped {
+		t.Fatalf("malformed decode = (%q, %v), want (not-a-time#req-1, false)", id, stamped)
+	}
+}
+
+// TestStampRoundTrip pins sub-second precision: a stamp within one second
+// of another must order distinctly, which second-precision serialization
+// would collapse.
+func TestStampRoundTrip(t *testing.T) {
+	at := time.Date(2026, 12, 30, 10, 0, 0, 900000000, time.UTC)
+	got, ok := DecodeStamp(EncodeStamp(at))
+	if !ok || !got.Equal(at) {
+		t.Fatalf("stamp round trip = (%v, %v), want (%v, true)", got, ok, at)
+	}
+	if _, ok := DecodeStamp(""); ok {
+		t.Fatal("an empty stamp must be unstamped")
+	}
+}
+
+// TestNewerRequestIDOrdersStampedMemories pins the ordering between the
+// last-accepted and controller-retained memories: the later stamp wins,
+// a lone stamp wins over an unstamped memory, and neither stamped keeps
+// the accepted annotation's historical precedence.
+func TestNewerRequestIDOrdersStampedMemories(t *testing.T) {
+	earlier := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Minute)
+	for _, tc := range []struct {
+		name                                   string
+		accepted, retained                     string
+		acceptedAt, retainedAt                 time.Time
+		acceptedStamped, retainedStamped, want bool
+	}{
+		{"accepted newer", "req-a", "req-b", later, earlier, true, true, false},
+		{"retained newer", "req-a", "req-b", earlier, later, true, true, true},
+		{"accepted only stamped", "req-a", "req-b", later, time.Time{}, true, false, false},
+		{"retained only stamped", "req-a", "req-b", time.Time{}, later, false, true, true},
+		{"neither stamped", "req-a", "req-b", time.Time{}, time.Time{}, false, false, false},
+		{"tied stamps prefer retained", "req-a", "req-b", later, later, true, true, true},
+		{"accepted empty", "", "req-b", time.Time{}, time.Time{}, false, false, true},
+		{"retained empty", "req-a", "", time.Time{}, time.Time{}, false, false, false},
+	} {
+		got := NewerRequestID(tc.accepted, tc.retained, tc.acceptedAt, tc.retainedAt, tc.acceptedStamped, tc.retainedStamped)
+		want := tc.accepted
+		if tc.want {
+			want = tc.retained
+		}
+		if tc.accepted == "" && tc.retained == "" {
+			want = ""
+		}
+		if got != want {
+			t.Errorf("%s: NewerRequestID = %q, want %q", tc.name, got, want)
+		}
 	}
 }
 
