@@ -2094,18 +2094,21 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		clearSoftStopCondition(run)
 		return r.patchStatus(ctx, before, run)
 	}
-	if softStopDisarmed(run, id) {
-		return nil
-	}
 	before := run.DeepCopy()
 	// Persist the lineage for accepted annotation changes independently of
 	// controller stamping: record the annotation value as the last-seen
 	// request ID even when there is no live coordinator to stamp a record
-	// for. This keeps the action lineage from reverting to an older value
-	// (or the no-request digest) across a withdrawal that lands before the
-	// controller stamps.
+	// for, and even when the value is disarmed. This keeps the action
+	// lineage from reverting to an older value (or the no-request digest)
+	// across a withdrawal that lands before the controller stamps.
 	if run.Status.LastControlRequestID != id {
 		run.Status.LastControlRequestID = id
+	}
+	if softStopDisarmed(run, id) {
+		if run.Status.LastControlRequestID != before.Status.LastControlRequestID {
+			return r.patchStatus(ctx, before, run)
+		}
+		return nil
 	}
 	pod := coordinatorPodOf(pods, run)
 	if pod == nil {

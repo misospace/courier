@@ -187,9 +187,16 @@ func (s *Server) renderActionConfirm(w http.ResponseWriter, r *http.Request, act
 		return
 	}
 	data.RequestID = requestID
-	data.Precondition = s.actionPreconditionToken(r.Context(), action, detail)
+	precondition, known := s.actionPreconditionToken(r.Context(), action, detail)
+	if !known {
+		data.State, data.StateClass, data.Message = "stale", "state-warn", capabilitiesUnknownMessage()
+		s.render(w, http.StatusOK, "run-action", data)
+		return
+	}
+	data.Precondition = precondition
 	data.State = "confirm"
 	s.render(w, http.StatusOK, "run-action", data)
+	return
 }
 
 // handleRetrySubmit and handleSoftStopSubmit record one action through the
@@ -248,8 +255,14 @@ func (s *Server) performAction(w http.ResponseWriter, r *http.Request, action st
 			http.Error(w, "could not prepare action", http.StatusInternalServerError)
 			return
 		}
+		precondition, known := s.actionPreconditionToken(r.Context(), action, detail)
+		if !known {
+			data.State, data.StateClass, data.Message = "stale", "state-warn", capabilitiesUnknownMessage()
+			s.render(w, http.StatusOK, "run-action", data)
+			return
+		}
 		data.RequestID = requestID
-		data.Precondition = s.actionPreconditionToken(r.Context(), action, detail)
+		data.Precondition = precondition
 		data.Eligible = actionEligible(action, detail.Phase)
 		data.State, data.StateClass, data.Message = "confirm", "state-warn", "The note is invalid or too long; keep it within 280 characters."
 		data.Note = note
@@ -310,10 +323,16 @@ func actionRequestIDOrMint(r *http.Request) string {
 // predates the versioned token refuses it as a precondition mismatch no reload
 // recovers. With both answers the token is the versioned lineage token, which
 // also names that request, so a delayed duplicate of a superseded request
-// cannot satisfy a newer one; without either — an older read model that sends
-// no lineage, or an actions API that does not report versioned support — the
-// token is the legacy attempt-state digest and the behavior is exactly what it
-// was.
+// cannot satisfy a newer one; with a definitive answer that the actions API
+// reports a lower generation (or no lineage block at all), the token is the
+// legacy attempt-state digest and the behavior is exactly what it was.
+//
+// When the read model offers lineage but the capabilities answer is unknown —
+// the probe did not reach a definitive server answer — no token is minted:
+// issuing a legacy token then would create a confirmation that stays
+// submittable after the API recovers, bound only to the attempt state and not
+// to the lineage. The caller withholds the form and the operator reloads, so
+// the next render retries the probe.
 //
 // The submit re-verifies the token against its own fresh read, so a target that
 // moved in the interim — including a relaunch that keeps or restores the phase,
@@ -325,20 +344,38 @@ func actionRequestIDOrMint(r *http.Request) string {
 // The digest is a change detector, not a credential: those fields are visible
 // to the operator anyway, and the action API's own guards (phase, fencing,
 // idempotency) still apply to every submit.
-func (s *Server) actionPreconditionToken(ctx context.Context, action string, detail *RunDetailResult) string {
-	if lineage, ok := actionLineageFor(action, detail); ok && s.actionsLineageCapable(ctx) {
-		return precondition.LineageToken(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt, lineage)
+func (s *Server) actionPreconditionToken(ctx context.Context, action string, detail *RunDetailResult) (string, bool) {
+	lineage, ok := actionLineageFor(action, detail)
+	if !ok {
+		return precondition.Token(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt), true
 	}
-	return precondition.Token(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt)
+	version, known := s.actionsPreconditionVersion(ctx)
+	if !known {
+		return "", false
+	}
+	if version >= precondition.PreconditionVersion {
+		return precondition.LineageToken(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt, lineage), true
+	}
+	return precondition.Token(detail.Phase, detail.Restarts, detail.HeadSHA, detail.PhaseEnteredAt), true
 }
 
-// actionsLineageCapable reports whether the configured actions API answered its
-// capabilities probe as understanding lineage-bound v2: tokens. A nil client,
-// an unreachable or older API, or an absent reported version all answer no,
-// which keeps the confirmation on the legacy token — the same fail-safe an
-// absent read-model lineage block applies.
-func (s *Server) actionsLineageCapable(ctx context.Context) bool {
-	return s.actions != nil && s.actions.preconditionVersion(ctx) >= precondition.PreconditionVersion
+// actionsPreconditionVersion reports the configured actions API's reported
+// precondition generation and whether that answer is known. A nil client
+// answers as a known legacy generation; the callers that reach this path
+// already require a configured actions client.
+func (s *Server) actionsPreconditionVersion(ctx context.Context) (int, bool) {
+	if s.actions == nil {
+		return 0, true
+	}
+	return s.actions.preconditionVersion(ctx)
+}
+
+// capabilitiesUnknownMessage is the confirm-side refusal for a lineage-bearing
+// read whose actions API capabilities could not be confirmed: no form is
+// offered, so an unprotected legacy confirmation cannot be minted against an
+// API whose versioned support is unproven.
+func capabilitiesUnknownMessage() string {
+	return "The actions API's capabilities could not be confirmed, so no confirmation is offered yet. Reload the run and try again; a confirmation is minted only once the API's precondition version is known."
 }
 
 // actionLineageFor returns the read model's lineage digest for one action and

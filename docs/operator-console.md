@@ -652,12 +652,16 @@ Each control is guarded:
   versioned token. When the read model offers the lineage and the action API
   reports precondition version `2` or higher, the form carries a versioned
   `v2:` token over the run's phase, restart count, head, phase-entry stamp, and
-  that lineage. When either is missing — an older read model that sends no
-  lineage, or an action API that reports a lower version or lacks the route —
-  the form keeps the legacy attempt-only token: a versioned token sent to an
-  action API that never declared it would be refused as a precondition
-  mismatch no reload recovers. The probe happens once per console process and
-  its answer is cached. The submit recomputes the token
+  that lineage. When either is definitively missing — an older read model that
+  sends no lineage, or an action API that reports a lower version or lacks the
+  route — the form keeps the legacy attempt-only token: a versioned token sent
+  to an action API that never declared it would be refused as a precondition
+  mismatch no reload recovers. A definitive probe answer is cached for the
+  process. An inconclusive probe (connection refused, DNS failure, timeout,
+  429, 5xx, or a malformed report) is not cached, and no form is offered
+  while lineage is present and the version is unknown: a legacy token minted
+  then would stay submittable after the API recovers, bound only to the
+  attempt state. Reloading retries the probe. The submit recomputes the token
   from a fresh read and refuses the request before any call when the run or its
   request lineage moved on, including a relaunch that keeps the phase. The
   token also rides to the action API, which refuses with `stale-target` when

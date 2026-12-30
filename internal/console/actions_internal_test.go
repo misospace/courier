@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -191,8 +192,8 @@ func TestActionsClientCapabilitiesProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		if got := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion {
-			t.Fatalf("call %d: preconditionVersion = %d, want %d", i, got, precondition.PreconditionVersion)
+		if got, known := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion || !known {
+			t.Fatalf("call %d: preconditionVersion = %d, known=%v, want %d, true", i, got, known, precondition.PreconditionVersion)
 		}
 	}
 	mu.Lock()
@@ -209,9 +210,9 @@ func TestActionsClientCapabilitiesProbe(t *testing.T) {
 }
 
 // TestActionsClientCapabilitiesProbeDefinitiveFailures pins that a definitive
-// failure — the API proved unreachable, the route is absent, the credential is
-// refused, or the report is malformed — reports 0 (legacy) and is cached, so
-// repeated calls do not re-probe.
+// server answer — the route is absent, the credential is refused, or the
+// report parses (even at a lower generation) — reports its version as known
+// and is cached, so repeated calls do not re-probe.
 func TestActionsClientCapabilitiesProbeDefinitiveFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -221,8 +222,6 @@ func TestActionsClientCapabilitiesProbeDefinitiveFailures(t *testing.T) {
 		{"pre-negotiation-404", http.StatusNotFound, `{"error":"404 page not found"}`},
 		{"unauthorized", http.StatusUnauthorized, `{"error":"unauthorized"}`},
 		{"forbidden", http.StatusForbidden, `{"error":"forbidden"}`},
-		{"malformed-report", http.StatusOK, `not json`},
-		{"empty-body", http.StatusOK, ``},
 		{"absent-field", http.StatusOK, `{}`},
 		{"legacy-version", http.StatusOK, `{"preconditionVersion":1}`},
 	} {
@@ -244,33 +243,55 @@ func TestActionsClientCapabilitiesProbeDefinitiveFailures(t *testing.T) {
 				want = 1
 			}
 			for i := 0; i < 3; i++ {
-				if got := client.preconditionVersion(context.Background()); got != want {
-					t.Fatalf("call %d: preconditionVersion = %d, want %d", i, got, want)
+				if got, known := client.preconditionVersion(context.Background()); got != want || !known {
+					t.Fatalf("call %d: preconditionVersion = %d, known=%v, want %d, true", i, got, known, want)
 				}
 			}
 			if probes != 1 {
-				t.Fatalf("probe count = %d, want 1: a definitive failure must be cached", probes)
+				t.Fatalf("probe count = %d, want 1: a definitive answer must be cached", probes)
 			}
 		})
 	}
-	t.Run("unreachable", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		deadURL := srv.URL
-		srv.Close()
-		client, err := newHTTPActionsClient(deadURL, []byte("actions-bearer"), 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := client.preconditionVersion(context.Background()); got != 0 {
-			t.Fatalf("preconditionVersion = %d, want 0 for an unreachable API", got)
-		}
-	})
 }
 
-// TestActionsClientCapabilitiesProbeRetriesTransient pins that a transient
-// failure — 429, 5xx, or a timeout — is not cached as evidence of a legacy
-// server: the next call retries the probe, and a recovered API earns its
-// versioned token.
+// TestActionsClientCapabilitiesProbeUnreachableIsRetried pins that a
+// connection refusal is unknown, not definitive legacy: the probe is not
+// cached, and a server that comes up on the same address is earned its
+// versioned token on the next call.
+func TestActionsClientCapabilitiesProbeUnreachableIsRetried(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // nothing listens: connection refused
+	client, err := newHTTPActionsClient("http://"+addr, []byte("actions-bearer"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, known := client.preconditionVersion(context.Background()); got != 0 || known {
+		t.Fatalf("unreachable: preconditionVersion = %d, known=%v, want 0, false", got, known)
+	}
+	ln2, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+	go func() {
+		_ = http.Serve(ln2, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"preconditionVersion":`+strconv.Itoa(precondition.PreconditionVersion)+`}`)
+		}))
+	}()
+	if got, known := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion || !known {
+		t.Fatalf("recovered: preconditionVersion = %d, known=%v, want %d, true", got, known, precondition.PreconditionVersion)
+	}
+}
+
+// TestActionsClientCapabilitiesProbeRetriesTransient pins that an
+// inconclusive failure — 429, 5xx, or a malformed or empty report — is not
+// cached as evidence of a legacy server: the next call retries the probe,
+// and a recovered API earns its versioned token.
 func TestActionsClientCapabilitiesProbeRetriesTransient(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -281,6 +302,8 @@ func TestActionsClientCapabilitiesProbeRetriesTransient(t *testing.T) {
 		{"server-error", http.StatusInternalServerError, `{"error":"boom"}`},
 		{"service-unavailable", http.StatusServiceUnavailable, `{"error":"busy"}`},
 		{"bad-gateway", http.StatusBadGateway, `{"error":"bad gateway"}`},
+		{"malformed-report", http.StatusOK, `not json`},
+		{"empty-body", http.StatusOK, ``},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var probes int
@@ -300,11 +323,11 @@ func TestActionsClientCapabilitiesProbeRetriesTransient(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := client.preconditionVersion(context.Background()); got != 0 {
-				t.Fatalf("first call: preconditionVersion = %d, want 0 (transient failure)", got)
+			if got, known := client.preconditionVersion(context.Background()); got != 0 || known {
+				t.Fatalf("first call: preconditionVersion = %d, known=%v, want 0, false (inconclusive failure)", got, known)
 			}
-			if got := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion {
-				t.Fatalf("second call: preconditionVersion = %d, want %d (recovered)", got, precondition.PreconditionVersion)
+			if got, known := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion || !known {
+				t.Fatalf("second call: preconditionVersion = %d, known=%v, want %d, true (recovered)", got, known, precondition.PreconditionVersion)
 			}
 			if probes != 2 {
 				t.Fatalf("probe count = %d, want 2: a transient failure must be retried", probes)

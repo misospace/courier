@@ -152,11 +152,14 @@ type httpActionsClient struct {
 
 	// capMu guards the lazy capabilities probe. capVersion caches the last
 	// probed generation; capSettled marks whether that answer is definitive.
-	// A definitive answer (the API responded with a parseable report, or
-	// proved unreachable) is cached for the client's lifetime. A transient
-	// failure — timeout, cancellation, 429, 5xx, a lost body — is not cached:
-	// the next call retries, so a recovered API earns its versioned token
-	// instead of being permanently pinned to the legacy wire by one bad probe.
+	// Only a server answer is definitive: a parseable report, a 404, 401,
+	// or 403 proving the route or credential state, or any other non-5xx
+	// status. Any transport error —
+	// connection refused, DNS failure, timeout, cancellation — and any
+	// ambiguous reply (429, 5xx, a lost or malformed body) is not cached:
+	// the next call retries, so a recovered or newly deployed API earns its
+	// versioned token instead of being permanently pinned to the legacy wire
+	// by one bad probe.
 	capMu      sync.Mutex
 	capVersion int
 	capSettled bool
@@ -229,34 +232,39 @@ func (c *httpActionsClient) post(ctx context.Context, suffix, name string, body 
 }
 
 // preconditionVersion reports the precondition wire generation the action API
-// declares. It probes the capabilities endpoint lazily: a definitive answer
-// (the API responded with a parseable report naming a version, or proved
-// unreachable) is cached for the client's lifetime; a transient failure —
-// timeout, cancellation, 429, 5xx, a lost body — is not cached, so the next
-// call retries and a recovered API earns its versioned token. An unreachable
-// or legacy API reports 0, which the caller reads as "legacy only": an unknown
-// action API never earns a versioned token, so the confirmation fails safe to
-// the legacy attempt-state binding.
-func (c *httpActionsClient) preconditionVersion(ctx context.Context) int {
+// declares, and whether that answer is known. It probes the capabilities
+// endpoint lazily: a definitive answer — the API responded with a parseable
+// report, or with a 404, 401, or 403 — is cached for the client's lifetime.
+// Any other failure is unknown, not legacy: a transport error (connection
+// refused, DNS failure, timeout, cancellation) proves only that this probe
+// did not reach an answer, and an ambiguous reply (429, 5xx, a lost or
+// malformed body) leaves the version unproven. Unknown answers are not
+// cached, so the next call retries and a recovered API earns its versioned
+// token. The caller must not treat unknown as legacy evidence: minting a
+// legacy token while the version is unproven would issue an unprotected
+// confirmation that stays submittable after the API recovers.
+func (c *httpActionsClient) preconditionVersion(ctx context.Context) (int, bool) {
 	c.capMu.Lock()
 	defer c.capMu.Unlock()
 	if c.capSettled {
-		return c.capVersion
+		return c.capVersion, true
 	}
 	version, settled := c.probeCapabilities(ctx)
-	c.capVersion = version
-	c.capSettled = settled
-	return version
+	if settled {
+		c.capVersion = version
+		c.capSettled = true
+	}
+	return version, settled
 }
 
 // probeCapabilities GETs the action API's capability report with the same
 // bearer token the action routes use and decodes its precondition version. It
-// returns the version and whether the answer is definitive: a 200 with a
-// parseable report, a 404 (no capabilities route), a 401/403 (credential
-// refused), or a provably unreachable server are definitive — they mean the
-// legacy wire. A timeout, cancellation, rate limit, 5xx, or a lost body is
-// transient: the caller should retry rather than cache the failure as evidence
-// of a legacy server.
+// returns the version and whether the answer is definitive. Only a server
+// answer is definitive: a 200 with a parseable report, a 404 (no capabilities
+// route), a 401/403 (credential refused), or another non-5xx status. A
+// transport error, a rate limit, a 5xx, or a lost or malformed body is
+// unknown: the caller should retry rather than cache it as evidence of a
+// legacy server.
 func (c *httpActionsClient) probeCapabilities(ctx context.Context) (int, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+actionCapabilitiesPath, nil)
 	if err != nil {
@@ -265,9 +273,6 @@ func (c *httpActionsClient) probeCapabilities(ctx context.Context) (int, bool) {
 	req.Header.Set("Authorization", "Bearer "+string(c.token))
 	resp, err := c.client.Do(req)
 	if err != nil {
-		if provablyUnreached(err) {
-			return 0, true
-		}
 		return 0, false
 	}
 	defer resp.Body.Close()
@@ -279,15 +284,13 @@ func (c *httpActionsClient) probeCapabilities(ctx context.Context) (int, bool) {
 		}
 		var report capabilitiesResponse
 		if err := json.Unmarshal(data, &report); err != nil {
-			return 0, true
+			return 0, false
 		}
 		return report.PreconditionVersion, true
 	case http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden:
 		return 0, true
-	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-		return 0, false
 	default:
-		if resp.StatusCode >= 500 {
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 			return 0, false
 		}
 		return 0, true

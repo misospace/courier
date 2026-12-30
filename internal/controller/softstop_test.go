@@ -306,6 +306,32 @@ func TestSoftStopAnnotationChangeWithoutStampPersistsLineage(t *testing.T) {
 	}
 }
 
+// TestSoftStopDisarmedAnnotationPersistsLineage pins that a disarmed value
+// still advances the retained lineage on observation: the disarm must not
+// short-circuit the persistence, or a withdrawal would revert the action
+// lineage to the older request.
+func TestSoftStopDisarmedAnnotationPersistsLineage(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "req-b"}
+	run.Status.LastControlRequestID = "req-a"
+	observeSoftStopDisarm(run, "req-b", now)
+	pod := liveCoordinator(run, "22222222-2222-3333-4444-555555555555")
+	c := phaseClient(t, run, pod)
+	r := softStopReconciler(t, c, now)
+
+	if err := r.syncSoftStop(context.Background(), run, []corev1.Pod{*pod}); err != nil {
+		t.Fatalf("syncSoftStop: %v", err)
+	}
+	got := getRun(t, c, "run")
+	if got.Status.ControlRequest != nil {
+		t.Fatalf("controlRequest = %+v, want nil (disarmed values never stamp)", got.Status.ControlRequest)
+	}
+	if got.Status.LastControlRequestID != "req-b" {
+		t.Fatalf("lastControlRequestId = %q, want req-b persisted for the disarmed value", got.Status.LastControlRequestID)
+	}
+}
+
 func TestSoftStopRelaunchUnacknowledgedClearsAndObserves(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)

@@ -1033,17 +1033,37 @@ func TestActionConfirmKeepsLegacyTokenWhenActionsAPIIsLegacy(t *testing.T) {
 }
 
 // TestActionConfirmKeepsLegacyTokenWhenCapabilitiesProbeFails pins the
-// fail-safe: an actions API that does not answer the capabilities probe — a
-// pre-negotiation 404, a server error, or a malformed report — keeps the
-// confirmation on the legacy token, exactly as an unreachable API does.
+// fail-safe for a definitive legacy answer: an actions API that has no
+// capabilities route (pre-negotiation 404) keeps the confirmation on the
+// legacy token, exactly as a lower reported version does.
 func TestActionConfirmKeepsLegacyTokenWhenCapabilitiesProbeFails(t *testing.T) {
+	f, _ := newActionFixtureWithPayload(t, "Failed", "team-a", map[string]any{
+		"actionLineage": map[string]any{"retry": precondition.Lineage(actionRetry, "prior-request"), "softStop": precondition.Lineage(actionSoftStop, "other-request")},
+	})
+	f.stub.setCapabilities(http.StatusNotFound, `{"error":"404 page not found"}`)
+	_, body := f.get(t, "/runs/r1/retry")
+	pre := hiddenValue(t, body, "precondition", preconditionRe)
+	if precondition.IsLineageToken(pre) {
+		t.Fatalf("failed capabilities probe produced a versioned token %q", pre)
+	}
+	if want := precondition.Token("Failed", 2, "", ""); pre != want {
+		t.Fatalf("precondition = %q, want %q", pre, want)
+	}
+}
+
+// TestActionConfirmWithholdsFormWhenCapabilitiesUnknown pins that an
+// inconclusive capabilities probe — a server error, a rate limit, or a
+// malformed report — offers no confirmation form at all when the read model
+// offers lineage: minting a legacy token then would issue an unprotected
+// confirmation that stays submittable after the API recovers.
+func TestActionConfirmWithholdsFormWhenCapabilitiesUnknown(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
 		body   string
 	}{
-		{"pre-negotiation-404", http.StatusNotFound, `{"error":"404 page not found"}`},
 		{"server-error", http.StatusInternalServerError, `{"error":"boom"}`},
+		{"rate-limited", http.StatusTooManyRequests, `{"error":"rate limited"}`},
 		{"malformed-report", http.StatusOK, `not json`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1051,13 +1071,12 @@ func TestActionConfirmKeepsLegacyTokenWhenCapabilitiesProbeFails(t *testing.T) {
 				"actionLineage": map[string]any{"retry": precondition.Lineage(actionRetry, "prior-request"), "softStop": precondition.Lineage(actionSoftStop, "other-request")},
 			})
 			f.stub.setCapabilities(tc.status, tc.body)
-			_, body := f.get(t, "/runs/r1/retry")
-			pre := hiddenValue(t, body, "precondition", preconditionRe)
-			if precondition.IsLineageToken(pre) {
-				t.Fatalf("failed capabilities probe produced a versioned token %q", pre)
+			code, body := f.get(t, "/runs/r1/retry")
+			if code != http.StatusOK || !strings.Contains(body, "capabilities could not be confirmed") {
+				t.Fatalf("unknown-capabilities confirm = %d, want the withheld message:\n%s", code, body)
 			}
-			if want := precondition.Token("Failed", 2, "", ""); pre != want {
-				t.Fatalf("precondition = %q, want %q", pre, want)
+			if strings.Contains(body, `name="requestId"`) || strings.Contains(body, `name="precondition"`) {
+				t.Fatalf("unknown capabilities offered a confirmation form:\n%s", body)
 			}
 		})
 	}

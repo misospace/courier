@@ -4191,11 +4191,16 @@ capability-negotiated against both services that can lag: the read model's
 API's `GET /v1/capabilities` report says it understands the versioned token at
 all. The token is versioned (`v2:`) over the run's phase, restart count, head,
 phase-entry stamp, and the action's request lineage only when both answers are
-positive; when either is not — an older read model that sends no lineage, or an
-actions API that reports a lower precondition version or never answers the
-probe, which the console caches once and reads as no — the legacy attempt-only
-token applies, because a versioned token sent to an actions API that predates it
-is refused as a precondition mismatch no reload recovers. The submit recomputes
+positive; when either is definitively not — an older read model that sends no
+lineage, or an actions API that answers the probe with a lower precondition
+version or no capabilities route — the legacy attempt-only token applies,
+because a versioned token sent to an actions API that predates it is refused
+as a precondition mismatch no reload recovers. An inconclusive probe (a
+transport error, a 429 or 5xx, or a malformed report) is not cached and is
+not read as legacy: no confirmation form is offered while lineage is present
+and the version is unknown, so a legacy token cannot be minted against an API
+whose versioned support is unproven and stay submittable after it recovers;
+the next render retries the probe. The submit recomputes
 it from its own fresh read and refuses a target that moved on in the interim —
 including a relaunch that keeps the phase — before any call reaches the action
 API, while a double submit of the current request still reaches the action API
