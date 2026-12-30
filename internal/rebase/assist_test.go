@@ -239,6 +239,66 @@ func TestAssistResolverErrorFailsAttempt(t *testing.T) {
 	}
 }
 
+func TestAssistResolverFailureRetryable(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"code.go": "package main\n\nfunc main() {\n\tx := 3\n\t_ = x\n}\n"},
+		map[string]string{"code.go": "package main\n\nfunc main() {\n\tx := 2\n\t_ = x\n}\n"},
+	)
+	resolver := &fakeResolver{err: &ResolverFailure{Err: errors.New("gateway returned status 500"), Retryable: true, Availability: "provider-unavailable"}}
+	result := executeAssisted(t, f, f.head, resolver)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !result.ResolverUnavailable || !result.ResolverRetryable || result.LeaseHead != f.head {
+		t.Fatalf("result = %+v, want unavailable+retryable with lease head", result)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched lease head", got)
+	}
+	if result.Assist == nil || !result.Assist.Attempted || result.Assist.Turns != 0 {
+		t.Fatalf("assist report = %#v, want Attempted true, Turns 0", result.Assist)
+	}
+}
+
+func TestAssistResolverFailureAfterDelta(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"code.go": "package main\n\nfunc main() {\n\tx := 3\n\t_ = x\n}\n"},
+		map[string]string{"code.go": "package main\n\nfunc main() {\n\tx := 2\n\t_ = x\n}\n"},
+	)
+	resolver := &fakeResolver{err: &ResolverFailure{Err: errors.New("gateway returned status 500"), Retryable: true, Availability: "provider-unavailable", Started: true}}
+	result := executeAssisted(t, f, f.head, resolver)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !result.ResolverUnavailable || !result.ResolverRetryable || !result.ResolverStarted || result.LeaseHead != f.head {
+		t.Fatalf("result = %+v, want unavailable+retryable+started with lease head", result)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched lease head", got)
+	}
+}
+
+func TestAssistResolverFailureNonRetryable(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"code.go": "package main\n\nfunc main() {\n\tx := 3\n\t_ = x\n}\n"},
+		map[string]string{"code.go": "package main\n\nfunc main() {\n\tx := 2\n\t_ = x\n}\n"},
+	)
+	resolver := &fakeResolver{err: &ResolverFailure{Err: errors.New("gateway returned status 403"), Retryable: false, Availability: "authentication-failed"}}
+	result := executeAssisted(t, f, f.head, resolver)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if !result.ResolverUnavailable || result.ResolverRetryable || result.LeaseHead != f.head {
+		t.Fatalf("result = %+v, want unavailable+non-retryable with lease head", result)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched lease head", got)
+	}
+	if result.Assist == nil || !result.Assist.Attempted || result.Assist.Turns != 0 {
+		t.Fatalf("assist report = %#v, want Attempted true, Turns 0", result.Assist)
+	}
+}
+
 // Without a configured resolver the closed rules are the entire story: the
 // two-sided conflict stops as a semantic conflict and no assist report
 // exists at all.
