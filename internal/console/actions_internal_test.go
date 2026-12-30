@@ -356,6 +356,11 @@ func TestActionsClientCapabilitiesProbeRetriesTransient(t *testing.T) {
 		{"malformed-report", http.StatusOK, `not json`},
 		{"empty-body", http.StatusOK, ``},
 		{"null-body", http.StatusOK, `null`},
+		{"null-version", http.StatusOK, `{"preconditionVersion":null}`},
+		{"string-version", http.StatusOK, `{"preconditionVersion":"2"}`},
+		{"redirect", http.StatusFound, `{"error":"moved"}`},
+		{"other-2xx", http.StatusCreated, `{"preconditionVersion":` + strconv.Itoa(precondition.PreconditionVersion) + `}`},
+		{"bad-request", http.StatusBadRequest, `{"error":"bad request"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var probes int

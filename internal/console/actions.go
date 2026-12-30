@@ -146,11 +146,12 @@ type actionResponse struct {
 }
 
 // capabilitiesResponse mirrors the action API's capability report on
-// actionCapabilitiesPath. Unknown fields are ignored so the report can grow;
-// PreconditionVersion names the precondition wire generation the API
-// understands, and an absent field decodes as zero — the legacy wire.
+// actionCapabilitiesPath. Unknown fields are ignored so the report can grow.
+// PreconditionVersion is kept raw so an absent field can be told from an
+// explicitly null one: absent decodes as zero — the legacy wire an older peer
+// sends — while an explicit null is not a version at all.
 type capabilitiesResponse struct {
-	PreconditionVersion int `json:"preconditionVersion"`
+	PreconditionVersion json.RawMessage `json:"preconditionVersion"`
 }
 
 // httpActionsClient posts semantic actions to the operator actions API.
@@ -161,11 +162,11 @@ type httpActionsClient struct {
 
 	// capMu guards the lazy capabilities probe. capVersion caches the last
 	// probed generation; capSettled marks whether that answer is definitive.
-	// Only a server answer is definitive: a parseable report, a 404, 401,
-	// or 403 proving the route or credential state, or any other non-5xx
-	// status. Any transport error —
+	// Only a server answer is definitive: a parseable report, or a 404, 401,
+	// or 403 proving the route or credential state. Any transport error —
 	// connection refused, DNS failure, timeout, cancellation — and any
-	// ambiguous reply (429, 5xx, a lost or malformed body) is not cached:
+	// ambiguous reply (any other status, a lost, malformed, or null body,
+	// or an explicitly null version) is not cached:
 	// the next call retries, so a recovered or newly deployed API earns its
 	// versioned token instead of being permanently pinned to the legacy wire
 	// by one bad probe. A definitive answer at or above the versioned
@@ -257,8 +258,9 @@ func (c *httpActionsClient) post(ctx context.Context, suffix, name string, body 
 // staying pinned to the legacy wire by the first probe. Any other failure
 // is unknown, not legacy: a transport error (connection refused, DNS
 // failure, timeout, cancellation) proves only that this probe did not reach
-// an answer, and an ambiguous reply (429, 5xx, a lost or malformed body)
-// leaves the version unproven. Unknown answers are not cached, so the next
+// an answer, and an ambiguous reply (any other status, a lost, malformed,
+// or null body, or an explicitly null version) leaves the version unproven.
+// Unknown answers are not cached, so the next
 // call retries and a recovered API earns its versioned token. The caller
 // must not treat unknown as legacy evidence: minting a legacy token while
 // the version is unproven would issue an unprotected confirmation that
@@ -289,11 +291,12 @@ func (c *httpActionsClient) preconditionVersion(ctx context.Context) (int, bool)
 // probeCapabilities GETs the action API's capability report with the same
 // bearer token the action routes use and decodes its precondition version. It
 // returns the version and whether the answer is definitive. Only a server
-// answer is definitive: a 200 with a parseable, non-null report, a 404 (no
-// capabilities route), a 401/403 (credential refused), or another non-5xx
-// status. A transport error, a rate limit, a 5xx, or a lost, malformed, or
-// null body is unknown: the caller should retry rather than cache it as
-// evidence of a legacy server.
+// answer is definitive: a 200 with a parseable report naming a version (or
+// omitting the field), a 404 (no capabilities route), or a 401/403
+// (credential refused). A transport error, any other status, or a lost,
+// malformed, or null report — including an explicitly null version — is
+// unknown: the caller should retry rather than cache it as evidence of a
+// legacy server.
 func (c *httpActionsClient) probeCapabilities(ctx context.Context) (int, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+actionCapabilitiesPath, nil)
 	if err != nil {
@@ -317,14 +320,25 @@ func (c *httpActionsClient) probeCapabilities(ctx context.Context) (int, bool) {
 			// answer, never evidence of a legacy server.
 			return 0, false
 		}
-		return report.PreconditionVersion, true
+		if len(report.PreconditionVersion) == 0 {
+			// An absent field is the legacy wire an older peer sends.
+			return 0, true
+		}
+		if string(report.PreconditionVersion) == "null" {
+			// An explicitly null version states no generation: unknown.
+			return 0, false
+		}
+		var version int
+		if err := json.Unmarshal(report.PreconditionVersion, &version); err != nil {
+			return 0, false
+		}
+		return version, true
 	case http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden:
 		return 0, true
 	default:
-		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-			return 0, false
-		}
-		return 0, true
+		// Any other status — a redirect, another 2xx, or another 4xx —
+		// does not establish the server's capability.
+		return 0, false
 	}
 }
 
