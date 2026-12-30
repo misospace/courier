@@ -661,10 +661,11 @@ Each control is guarded:
   429, 5xx, or a malformed report) is not cached, and no form is offered
   while lineage is present and the version is unknown: a legacy token minted
   then would stay submittable after the API recovers, bound only to the
-  attempt state. Reloading retries the probe. The submit recomputes the token
-  from a fresh read and refuses the request before any call when the run or its
-  request lineage moved on, including a relaunch that keeps the phase. The
-  token also rides to the action API, which refuses with `stale-target` when
+  attempt state. Reloading retries the probe. The submit re-verifies the
+  submitted token against a fresh read, sends it verbatim, and refuses the
+  request before any call when the run or its request lineage moved on,
+  including a relaunch that keeps the phase. The token also rides to the
+  action API, which refuses with `stale-target` when
   the run moved on in the gap. A delayed duplicate of a superseded request
   therefore cannot re-arm or replace the newer request. Reload the run and
   confirm again to act on the new state.

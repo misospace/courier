@@ -97,8 +97,8 @@ type runActionData struct {
 
 	Eligible bool
 	// Precondition binds the confirmation form to the target state the
-	// operator reviewed; a submit recomputes it from a fresh read and
-	// refuses a form whose target moved on.
+	// operator reviewed; a submit re-verifies it against a fresh read,
+	// sends it verbatim, and refuses a form whose target moved on.
 	Precondition string
 	RequestID    string
 	Note         string

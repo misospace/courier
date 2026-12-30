@@ -4216,9 +4216,10 @@ transport error, a 429 or 5xx, or a malformed report) is not cached and is
 not read as legacy: no confirmation form is offered while lineage is present
 and the version is unknown, so a legacy token cannot be minted against an API
 whose versioned support is unproven and stay submittable after it recovers;
-the next render retries the probe. The submit recomputes
-it from its own fresh read and refuses a target that moved on in the interim —
-including a relaunch that keeps the phase — before any call reaches the action
+the next render retries the probe. The submit re-verifies the submitted
+token against its own fresh read, sends it verbatim, and refuses a
+target that moved on in the interim — including a relaunch that keeps
+the phase — before any call reaches the action
 API, while a double submit of the current request still reaches the action API
 and replays idempotently. The checked token also rides on the action request,
 and the API recomputes the same digest from its own authoritative read before
