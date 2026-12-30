@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/precondition"
 	"github.com/misospace/courier/internal/source"
 )
 
@@ -329,6 +330,37 @@ func TestSoftStopDisarmedAnnotationPersistsLineage(t *testing.T) {
 	}
 	if got.Status.LastControlRequestID != "req-b" {
 		t.Fatalf("lastControlRequestId = %q, want req-b persisted for the disarmed value", got.Status.LastControlRequestID)
+	}
+}
+
+// TestSoftStopReobservingSameIDRefreshesStampOverAcceptedMemory pins that
+// re-observing the retained ID refreshes its stamp when the live value
+// supersedes an API-accepted different ID, with no live pod to stamp a
+// record: A was retained, the API accepted B (stamped newer), then kubectl
+// restored A. Without the refresh, the retained A stamp stays older than
+// B's acceptance, so a withdrawal of A would let B's acceptance win and a
+// delayed B confirmation match again.
+func TestSoftStopReobservingSameIDRefreshesStampOverAcceptedMemory(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Annotations = map[string]string{
+		courierv1alpha1.SoftStopAnnotation:           "req-a",
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequest("req-b", now.Add(-time.Minute)),
+	}
+	run.Status.LastControlRequestID = "req-a"
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(now.Add(-2 * time.Hour))
+	c := phaseClient(t, run)
+	r := softStopReconciler(t, c, now)
+
+	if err := r.syncSoftStop(context.Background(), run, nil); err != nil {
+		t.Fatalf("syncSoftStop: %v", err)
+	}
+	got := getRun(t, c, "run")
+	if got.Status.LastControlRequestID != "req-a" {
+		t.Fatalf("lastControlRequestId = %q, want req-a", got.Status.LastControlRequestID)
+	}
+	if got.Status.LastControlRequestAt != precondition.EncodeStamp(now) {
+		t.Fatalf("lastControlRequestAt = %q, want %q (refreshed past the req-b acceptance)", got.Status.LastControlRequestAt, precondition.EncodeStamp(now))
 	}
 }
 

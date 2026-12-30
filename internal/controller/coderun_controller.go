@@ -2101,13 +2101,23 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 	// request ID even when there is no live coordinator to stamp a record
 	// for, and even when the value is disarmed. This keeps the action
 	// lineage from reverting to an older value (or the no-request digest)
-	// across a withdrawal that lands before the controller stamps.
-	if run.Status.LastControlRequestID != id {
+	// across a withdrawal that lands before the controller stamps. The
+	// stamp refreshes on every observation that supersedes the API's
+	// last-accepted memory, even when the retained ID already names the
+	// live value, for the same reason as the retry path: observing the
+	// same ID after an acceptance of a different ID proves the live value
+	// is newer than that acceptance.
+	accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
+	if run.Status.LastControlRequestID != id ||
+		observationSupersedesAccepted(id, accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped) {
 		run.Status.LastControlRequestID = id
 		run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
 	}
+	lineageChanged := before.Status.LastControlRequestID != run.Status.LastControlRequestID ||
+		before.Status.LastControlRequestAt != run.Status.LastControlRequestAt
 	if softStopDisarmed(run, id) {
-		if run.Status.LastControlRequestID != before.Status.LastControlRequestID {
+		if lineageChanged {
 			return r.patchStatus(ctx, before, run)
 		}
 		return nil
@@ -2117,7 +2127,7 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		// A request is fenced to one control incarnation; with no live
 		// coordinator there is nothing to address it to, so it is not
 		// stamped. The lineage is still persisted above.
-		if run.Status.LastControlRequestID != before.Status.LastControlRequestID {
+		if lineageChanged {
 			return r.patchStatus(ctx, before, run)
 		}
 		return nil

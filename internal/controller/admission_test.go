@@ -393,6 +393,9 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 			PublicationPolicy               *courierv1alpha1.PublicationPolicy       `json:"publicationPolicy,omitempty"`
 			RetryRequest                    *courierv1alpha1.RetryRequest            `json:"retryRequest"`
 			LastRetryRequestID              string                                   `json:"lastRetryRequestId,omitempty"`
+			LastRetryRequestAt              string                                   `json:"lastRetryRequestAt,omitempty"`
+			LastControlRequestID            string                                   `json:"lastControlRequestId,omitempty"`
+			LastControlRequestAt            string                                   `json:"lastControlRequestAt,omitempty"`
 			WorkspaceSafety                 *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
 			NativeResult                    *courierv1alpha1.NativeResult            `json:"nativeResult,omitempty"`
 			// Raw messages: a merge patch clears these records with an
@@ -512,6 +515,15 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 	}
 	if document.Status.LastRetryRequestID != "" {
 		run.Status.LastRetryRequestID = document.Status.LastRetryRequestID
+	}
+	if document.Status.LastRetryRequestAt != "" {
+		run.Status.LastRetryRequestAt = document.Status.LastRetryRequestAt
+	}
+	if document.Status.LastControlRequestID != "" {
+		run.Status.LastControlRequestID = document.Status.LastControlRequestID
+	}
+	if document.Status.LastControlRequestAt != "" {
+		run.Status.LastControlRequestAt = document.Status.LastControlRequestAt
 	}
 	if document.Status.CIRepair != nil {
 		if string(document.Status.CIRepair) == "null" {

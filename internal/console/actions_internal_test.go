@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/operatorapi"
@@ -251,6 +252,56 @@ func TestActionsClientCapabilitiesProbeDefinitiveFailures(t *testing.T) {
 				t.Fatalf("probe count = %d, want 1: a definitive answer must be cached", probes)
 			}
 		})
+	}
+}
+
+// TestActionsClientCapabilitiesLegacyAnswerExpires pins that a definitive
+// below-version answer is cached only briefly: an API upgraded under a
+// running console must be re-probed so it earns its versioned token,
+// instead of staying pinned to the legacy wire by the first probe.
+func TestActionsClientCapabilitiesLegacyAnswerExpires(t *testing.T) {
+	var mu sync.Mutex
+	var probes int
+	upgraded := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		probes++
+		up := upgraded
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if up {
+			_, _ = io.WriteString(w, `{"preconditionVersion":`+strconv.Itoa(precondition.PreconditionVersion)+`}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"preconditionVersion":1}`)
+	}))
+	defer srv.Close()
+	client, err := newHTTPActionsClient(srv.URL, []byte("actions-bearer"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client.now = func() time.Time { return now }
+	if got, known := client.preconditionVersion(context.Background()); got != 1 || !known {
+		t.Fatalf("legacy probe: preconditionVersion = %d, known=%v, want 1, true", got, known)
+	}
+	if got, known := client.preconditionVersion(context.Background()); got != 1 || !known {
+		t.Fatalf("cached legacy probe: preconditionVersion = %d, known=%v, want 1, true", got, known)
+	}
+	mu.Lock()
+	if probes != 1 {
+		t.Fatalf("probe count = %d, want 1 before expiry", probes)
+	}
+	upgraded = true
+	mu.Unlock()
+	now = now.Add(legacyCapabilitiesTTL + time.Second)
+	if got, known := client.preconditionVersion(context.Background()); got != precondition.PreconditionVersion || !known {
+		t.Fatalf("after expiry and upgrade: preconditionVersion = %d, known=%v, want %d, true", got, known, precondition.PreconditionVersion)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if probes != 2 {
+		t.Fatalf("probe count = %d, want 2: the expired legacy answer must be re-probed", probes)
 	}
 }
 

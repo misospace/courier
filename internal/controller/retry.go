@@ -97,6 +97,32 @@ func retryIdempotencyKey(run *courierv1alpha1.CoderRun, requestID string) string
 	return key
 }
 
+// observationSupersedesAccepted reports whether observing liveID is newer
+// than the API's last-accepted memory, mirroring NewerRequestID's ordering:
+// refresh only when the accepted memory would currently win over the
+// retained observation. An absent accepted memory supersedes nothing once
+// the retained stamp exists, and a stamped retained stamp already outranks
+// an unstamped accepted value, so neither case may refresh — refreshing
+// there would re-patch on every reconcile.
+func observationSupersedesAccepted(liveID, acceptedID string, acceptedAt time.Time, acceptedStamped bool, retainedAt time.Time, retainedStamped bool) bool {
+	if liveID == "" || liveID == acceptedID {
+		return false
+	}
+	if acceptedID == "" {
+		return !retainedStamped
+	}
+	switch {
+	case acceptedStamped && retainedStamped:
+		return acceptedAt.After(retainedAt)
+	case acceptedStamped && !retainedStamped:
+		return true
+	case !acceptedStamped && retainedStamped:
+		return false
+	default:
+		return true
+	}
+}
+
 // syncRetry is the controller's translation of the RetryAnnotation into the
 // operator-owned status.retryRequest record and its four-state machine —
 // Requested, then one of the settled Requeued, Moot, Refused. It is the sole
@@ -118,13 +144,23 @@ func (r *CoderRunReconciler) syncRetry(ctx context.Context, run *courierv1alpha1
 	// request ID even when this reconcile only settles an outstanding record
 	// or defers the new request. This keeps the action lineage from reverting
 	// to an older durable record across a withdrawal that lands before the
-	// controller records the newer request.
-	if validRetryRequestID(annotation) && run.Status.LastRetryRequestID != annotation {
-		before := run.DeepCopy()
-		run.Status.LastRetryRequestID = annotation
-		run.Status.LastRetryRequestAt = precondition.EncodeStamp(r.clock())
-		if err := r.patchStatus(ctx, before, run); err != nil {
-			return ctrl.Result{}, true, err
+	// controller records the newer request. The stamp refreshes on every
+	// observation that supersedes the API's last-accepted memory, even when
+	// the retained ID already names the live value: observing the same ID
+	// after an acceptance of a different ID proves the live value is newer
+	// than that acceptance, and a stale retained stamp would let the
+	// acceptance win after the live value is withdrawn.
+	if validRetryRequestID(annotation) {
+		accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
+		if run.Status.LastRetryRequestID != annotation ||
+			observationSupersedesAccepted(annotation, accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped) {
+			before := run.DeepCopy()
+			run.Status.LastRetryRequestID = annotation
+			run.Status.LastRetryRequestAt = precondition.EncodeStamp(r.clock())
+			if err := r.patchStatus(ctx, before, run); err != nil {
+				return ctrl.Result{}, true, err
+			}
 		}
 	}
 
@@ -369,9 +405,15 @@ func (r *CoderRunReconciler) settleRetryOutcome(ctx context.Context, run *courie
 	now := r.clock().UTC()
 	// A newer annotation may already have advanced the retained ID while
 	// this record settled; never regress it to the settling record's ID.
+	// When the live annotation still names the settling record but an API
+	// acceptance of a different ID outranks the retained stamp, this
+	// observation is newer than that acceptance, so refresh the stamp.
 	if run.Status.LastRetryRequestID == "" || run.Status.LastRetryRequestID == record.ID {
 		run.Status.LastRetryRequestID = record.ID
-		if run.Status.LastRetryRequestAt == "" {
+		accepted, acceptedAt, acceptedStamped := precondition.DecodeAcceptedRequest(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+		retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
+		if run.Status.LastRetryRequestAt == "" ||
+			observationSupersedesAccepted(run.Annotations[courierv1alpha1.RetryAnnotation], accepted, acceptedAt, acceptedStamped, retainedAt, retainedStamped) {
 			run.Status.LastRetryRequestAt = precondition.EncodeStamp(now)
 		}
 	}

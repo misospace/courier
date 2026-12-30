@@ -22,6 +22,7 @@ import (
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/forge"
 	courierlog "github.com/misospace/courier/internal/log"
+	"github.com/misospace/courier/internal/precondition"
 	"github.com/misospace/courier/internal/source"
 )
 
@@ -217,6 +218,72 @@ func TestSyncRetryPersistsLineageWithoutRecording(t *testing.T) {
 	}
 	if stored.Status.RetryRequest == nil || stored.Status.RetryRequest.ID != "req-a" {
 		t.Fatalf("retryRequest = %+v, want the settled req-a record untouched (deferred)", stored.Status.RetryRequest)
+	}
+}
+
+// TestSyncRetryReobservingSameIDRefreshesStampOverAcceptedMemory pins that
+// re-observing the retained ID refreshes its stamp when the live value
+// supersedes an API-accepted different ID: A was retained, the API accepted
+// B (stamped newer), then kubectl restored A. Without the refresh, the
+// retained A stamp stays older than B's acceptance, so a withdrawal of A
+// would let B's acceptance win and a delayed B confirmation match again.
+func TestSyncRetryReobservingSameIDRefreshesStampOverAcceptedMemory(t *testing.T) {
+	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+	run.Annotations = map[string]string{
+		courierv1alpha1.RetryAnnotation:            "req-a",
+		courierv1alpha1.LastRetryRequestAnnotation: precondition.EncodeAcceptedRequest("req-b", reapClock.Add(-time.Minute)),
+	}
+	run.Status.LastRetryRequestID = "req-a"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(reapClock.Add(-2 * time.Hour))
+	c := phaseClient(t, run)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	_, _, err := r.syncRetry(context.Background(), run)
+	if err != nil {
+		t.Fatalf("syncRetry: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.LastRetryRequestID != "req-a" {
+		t.Fatalf("lastRetryRequestId = %q, want req-a", stored.Status.LastRetryRequestID)
+	}
+	if stored.Status.LastRetryRequestAt != precondition.EncodeStamp(reapClock) {
+		t.Fatalf("lastRetryRequestAt = %q, want %q (refreshed past the req-b acceptance)", stored.Status.LastRetryRequestAt, precondition.EncodeStamp(reapClock))
+	}
+}
+
+// TestSyncRetryReobservingSameIDKeepsStampWithoutWinningAcceptedMemory
+// pins that re-observing the retained ID does not refresh the stamp when
+// no accepted memory would win over it — neither an absent last-accepted
+// annotation (the kubectl-only path) nor a plain unstamped accepted value,
+// which a stamped retained observation already outranks. Refreshing there
+// would re-patch the status on every reconcile.
+func TestSyncRetryReobservingSameIDKeepsStampWithoutWinningAcceptedMemory(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		lastAccepted string
+	}{
+		{name: "no accepted memory"},
+		{name: "plain unstamped accepted value", lastAccepted: "req-b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+			run.Annotations = map[string]string{courierv1alpha1.RetryAnnotation: "req-a"}
+			if tc.lastAccepted != "" {
+				run.Annotations[courierv1alpha1.LastRetryRequestAnnotation] = tc.lastAccepted
+			}
+			run.Status.LastRetryRequestID = "req-a"
+			run.Status.LastRetryRequestAt = precondition.EncodeStamp(reapClock.Add(-time.Hour))
+			c := phaseClient(t, run)
+			r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+			_, _, err := r.syncRetry(context.Background(), run)
+			if err != nil {
+				t.Fatalf("syncRetry: %v", err)
+			}
+			if got := getRetryRun(t, c, "rr").Status.LastRetryRequestAt; got != precondition.EncodeStamp(reapClock.Add(-time.Hour)) {
+				t.Fatalf("lastRetryRequestAt = %q, want the original stamp unchanged", got)
+			}
+		})
 	}
 }
 

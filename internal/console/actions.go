@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/misospace/courier/internal/precondition"
 )
 
 // The operator actions client talks to the operator's semantic-action API
@@ -54,6 +56,13 @@ const (
 	actionReasonRunes = 280
 
 	defaultActionsTimeout = 10 * time.Second
+
+	// legacyCapabilitiesTTL bounds how long a definitive below-version
+	// capabilities answer may be cached. An API that predates lineage
+	// support can be upgraded under a running console, so a legacy answer
+	// must expire and be re-probed; caching it for the client's lifetime
+	// would keep minting attempt-only confirmations after the upgrade.
+	legacyCapabilitiesTTL = 30 * time.Second
 )
 
 // actionKind is the console's classification of one action round trip. The
@@ -159,10 +168,16 @@ type httpActionsClient struct {
 	// ambiguous reply (429, 5xx, a lost or malformed body) is not cached:
 	// the next call retries, so a recovered or newly deployed API earns its
 	// versioned token instead of being permanently pinned to the legacy wire
-	// by one bad probe.
-	capMu      sync.Mutex
-	capVersion int
-	capSettled bool
+	// by one bad probe. A definitive answer at or above the versioned
+	// generation is cached for the client's lifetime; a definitive
+	// below-version answer expires after legacyCapabilitiesTTL, so an API
+	// upgraded under this client is re-probed instead of staying pinned to
+	// the legacy wire.
+	capMu        sync.Mutex
+	capVersion   int
+	capSettled   bool
+	capExpiresAt time.Time
+	now          func() time.Time
 }
 
 func newHTTPActionsClient(base string, token []byte, timeout time.Duration) (*httpActionsClient, error) {
@@ -176,6 +191,7 @@ func newHTTPActionsClient(base string, token []byte, timeout time.Duration) (*ht
 	return &httpActionsClient{
 		baseURL: strings.TrimRight(base, "/"),
 		token:   append([]byte(nil), token...),
+		now:     time.Now,
 		client: &http.Client{
 			Timeout: timeout,
 			// The actions API never redirects: a 3xx is a misconfiguration,
@@ -234,25 +250,38 @@ func (c *httpActionsClient) post(ctx context.Context, suffix, name string, body 
 // preconditionVersion reports the precondition wire generation the action API
 // declares, and whether that answer is known. It probes the capabilities
 // endpoint lazily: a definitive answer — the API responded with a parseable
-// report, or with a 404, 401, or 403 — is cached for the client's lifetime.
-// Any other failure is unknown, not legacy: a transport error (connection
-// refused, DNS failure, timeout, cancellation) proves only that this probe
-// did not reach an answer, and an ambiguous reply (429, 5xx, a lost or
-// malformed body) leaves the version unproven. Unknown answers are not
-// cached, so the next call retries and a recovered API earns its versioned
-// token. The caller must not treat unknown as legacy evidence: minting a
-// legacy token while the version is unproven would issue an unprotected
-// confirmation that stays submittable after the API recovers.
+// report, or with a 404, 401, or 403 — is cached. A definitive answer at or
+// above the versioned generation is cached for the client's lifetime; a
+// definitive below-version answer expires after legacyCapabilitiesTTL, so an
+// API upgraded under this client earns its versioned token instead of
+// staying pinned to the legacy wire by the first probe. Any other failure
+// is unknown, not legacy: a transport error (connection refused, DNS
+// failure, timeout, cancellation) proves only that this probe did not reach
+// an answer, and an ambiguous reply (429, 5xx, a lost or malformed body)
+// leaves the version unproven. Unknown answers are not cached, so the next
+// call retries and a recovered API earns its versioned token. The caller
+// must not treat unknown as legacy evidence: minting a legacy token while
+// the version is unproven would issue an unprotected confirmation that
+// stays submittable after the API recovers.
 func (c *httpActionsClient) preconditionVersion(ctx context.Context) (int, bool) {
 	c.capMu.Lock()
 	defer c.capMu.Unlock()
-	if c.capSettled {
+	now := c.now()
+	if c.capSettled && (c.capExpiresAt.IsZero() || now.Before(c.capExpiresAt)) {
 		return c.capVersion, true
 	}
 	version, settled := c.probeCapabilities(ctx)
 	if settled {
 		c.capVersion = version
 		c.capSettled = true
+		if version >= precondition.PreconditionVersion {
+			c.capExpiresAt = time.Time{}
+		} else {
+			c.capExpiresAt = now.Add(legacyCapabilitiesTTL)
+		}
+	} else {
+		c.capSettled = false
+		c.capExpiresAt = time.Time{}
 	}
 	return version, settled
 }
