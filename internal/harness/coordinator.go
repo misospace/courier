@@ -931,9 +931,10 @@ type turnResult struct {
 
 // newSession opens one role-bound session carrying that role's resolved
 // context policy and reasoning effort, the compaction telemetry sink, and
-// the run's model telemetry (#738). A role with no resolved budget gets a
-// session that owns no policy and never compacts; a role with no declared
-// effort gets a session whose requests are exactly as they are today. When
+// the run's model telemetry (#738). A role with no resolved budget gets no
+// provider-window policy, but its transcript remains bounded by the harness;
+// a role with no declared effort gets a session whose requests are exactly as
+// they are today. When
 // the run carries a model telemetry, the session's compaction sink chains
 // the run's primary sink beside the tally: the primary keeps exactly what it
 // received before, and the tally gains the compaction account; without one

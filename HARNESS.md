@@ -1605,8 +1605,10 @@ policy on `LaneProfileSpec`, beside the existing per-role `roles` map:
   output.
 - `context.roles.<role>.maxInputTokens` declares a ceiling for the role's
   bound model; `context.roles.<role>` may override `compactAtPercent` and
-  `outputReservation`. An absent `context` leaves the harness owning no budget
-  and the executor default standing — explicitly not capacity management.
+  `outputReservation`. An absent `context` leaves the harness owning no
+  provider-window budget and the executor default standing — explicitly not
+  provider capacity management; the harness-owned cumulative transcript-growth
+  ceiling below remains in force.
 
 **Effective limit = min(declared, verified).** At session start the harness
 reads the bound model's advertised input limit from the gateway's model-info
@@ -1633,6 +1635,17 @@ surfaces the condition rather than truncating mid-task. The two acceptance condi
 reclaim tokens and still leave the protected tail too large to fit, in which
 case every digestible turn has already been spent and there is no progress left
 to make.
+
+**Undeclared-lane transcript growth ceiling (#1030).** A lane with no context
+budget owns no provider-window capacity management, but the harness still
+owns a fixed cumulative transcript-growth ceiling: 32 Mi estimated tokens
+(about 128 MiB of transcript text), measured on the same full-request
+estimate as every other boundary. When a step boundary's estimate reaches the
+ceiling, the session force-compacts with the same digest and preservation
+rules and the same `session.compacted` telemetry; if protected state alone
+cannot fit, `ErrCompactionCannotFit` fails the run closed. This is a
+memory-safety bound, not a model limit, and ordinary small unbudgeted
+transcripts never trigger it.
 
 A successful compaction also returns a calibrated `BudgetAfter` whose compact
 point is raised to at least `After+1` so the next step boundary does not
@@ -1809,11 +1822,11 @@ gate verified; there is no second gateway read that could disagree with the
 one the gate decided on. `NewCoordinator` resolves each input once at
 startup and fails closed on one it cannot resolve.
 
-A role the lane declared nothing for is recorded by no budget and never
-compacts — that is the documented unbudgeted legacy behavior, preserved for
-old invocations and profiles, and it is not capacity management. The
-capability table reports enforcement honestly: a bound role the lane declares
-nothing for shows `context-budget:<role>` `unavailable` — required=no, even
+A role the lane declared nothing for is recorded by no budget and has no
+provider-window capacity policy; its transcript is nevertheless bounded by the
+harness-owned growth ceiling above. The capability table reports enforcement
+honestly: a bound role the lane declares nothing for shows
+`context-budget:<role>` `unavailable` — required=no, even
 when the gateway verified a window, with the verified size named in the
 detail — because a healthy capability must never be paired with an unbounded
 session. Two consequences an operator must know. First, the LaneProfile CRD
