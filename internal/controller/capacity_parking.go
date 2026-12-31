@@ -629,10 +629,14 @@ func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *cou
 		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
 	}
 	if run.Spec.Mode == courierv1alpha1.ModeFixPR || run.Spec.Mode == courierv1alpha1.ModeRebase {
-		// The live head may have advanced past the recorded head only onto the
-		// last remote-confirmed commit; anything else is stale authority.
-		if park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA &&
-			(park.LastCommit == "" || liveHead.SHA != park.LastCommit) {
+		// LastCommit is the latest remote-confirmed commit the checkpoint's
+		// published work sits on; when recorded it is the sole head
+		// authority. HeadSHA authorizes only when no LastCommit was recorded.
+		if park.LastCommit != "" {
+			if liveHead.SHA != park.LastCommit {
+				return r.abandonCapacityPark(ctx, run, "stale-authority", false)
+			}
+		} else if park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA {
 			return r.abandonCapacityPark(ctx, run, "stale-authority", false)
 		}
 	} else if park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA {
@@ -731,8 +735,15 @@ func (r *CoderRunReconciler) validateCapacityResume(run *courierv1alpha1.CoderRu
 		if head.SHA == "" || (resume.HeadSHA == "" && resume.LastCommit == "") {
 			return "stale-authority", nil, false
 		}
-		if (resume.LastCommit == "" || head.SHA != resume.LastCommit) &&
-			(resume.HeadSHA == "" || head.SHA != resume.HeadSHA) {
+		// LastCommit is the latest remote-confirmed commit the checkpoint's
+		// published work sits on; when recorded it is the sole head
+		// authority, so a reset to the older HeadSHA does not pass. HeadSHA
+		// authorizes only when no LastCommit was recorded.
+		if resume.LastCommit != "" {
+			if head.SHA != resume.LastCommit {
+				return "stale-authority", nil, false
+			}
+		} else if resume.HeadSHA != "" && head.SHA != resume.HeadSHA {
 			return "stale-authority", nil, false
 		}
 	} else if resume.HeadSHA != "" && resume.HeadSHA != head.SHA {
@@ -871,8 +882,11 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 		return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
 	}
 	if run.Spec.Mode == courierv1alpha1.ModeFixPR || run.Spec.Mode == courierv1alpha1.ModeRebase {
-		if park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA &&
-			(park.LastCommit == "" || liveHead.SHA != park.LastCommit) {
+		if park.LastCommit != "" {
+			if liveHead.SHA != park.LastCommit {
+				return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
+			}
+		} else if park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA {
 			return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
 		}
 	} else if park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA {

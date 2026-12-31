@@ -962,6 +962,7 @@ func TestCapacityResumeAcceptsFixPRHeadAtLastPublishedCommit(t *testing.T) {
 		wantDisc bool
 	}{
 		{"fresh head matches confirmed last commit", "new-head", false},
+		{"fresh head reset to original head despite last commit", "old-head", true},
 		{"fresh head moved past resume authority", "unrelated-head", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
