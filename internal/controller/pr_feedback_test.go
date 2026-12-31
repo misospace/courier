@@ -998,6 +998,7 @@ func TestClassifyPRFeedbackFollowUpAlreadyPosted(t *testing.T) {
 		wantPosted     bool
 	}{
 		{name: "notice after the question marks the round posted", issueComments: []forge.Comment{answered, notice}, want: PRFeedbackAnsweredQuestions, wantPosted: true},
+		{name: "legacy marker from before the upgrade still marks the round posted", issueComments: []forge.Comment{answered, {Author: runAuthor, Body: forge.CourierNoticeMarkerPrefix + "reviewer-followup -->\n" + payload, CreatedAt: noticeAt}}, want: PRFeedbackAnsweredQuestions, wantPosted: true},
 		{name: "inline notice marks the round posted", reviewComments: []forge.Comment{notice}, issueComments: []forge.Comment{answered}, want: PRFeedbackAnsweredQuestions, wantPosted: true},
 		{name: "untimed notice suppresses conservatively", issueComments: []forge.Comment{answered, {Author: runAuthor, Body: noticeBody}}, want: PRFeedbackAnsweredQuestions, wantPosted: true},
 		{name: "notice on an earlier round does not suppress", issueComments: []forge.Comment{answered, {Author: runAuthor, Body: notice.Body, CreatedAt: "2026-02-03T03:00:00Z"}}, want: PRFeedbackAnsweredQuestions, wantPosted: false},

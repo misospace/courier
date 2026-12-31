@@ -487,8 +487,14 @@ func answeredQuestions(reviews []forge.Review, issueComments, reviewComments []f
 // isReviewerFollowUpNotice reports whether a comment is a Courier
 // reviewer-followup notice: the exact marker on its first line.
 func isReviewerFollowUpNotice(body string) bool {
-	binding, ok := forge.ParseStatusNoticeBinding(body)
-	return ok && binding.Type == forge.StatusNoticeTypeReviewerFollowUp
+	if binding, ok := forge.ParseStatusNoticeBinding(body); ok {
+		return binding.Type == forge.StatusNoticeTypeReviewerFollowUp
+	}
+	// Rounds that received a follow-up before the structured marker existed
+	// carry the legacy identity-only marker; it still proves a notice was
+	// posted on the round, so the cross-run guard keeps honoring it.
+	line, _, _ := strings.Cut(body, "\n")
+	return strings.TrimSuffix(line, "\r") == forge.CourierNoticeMarkerPrefix+"reviewer-followup -->"
 }
 
 // isCourierNotice reports whether a comment carries Courier's own notice
