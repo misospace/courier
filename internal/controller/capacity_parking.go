@@ -901,6 +901,18 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 		}
 	}
 	park := run.Status.CapacityPark
+	// A launch that succeeded but whose Running status patch failed leaves
+	// a live coordinator holding the run. No abandonment or repark path
+	// below may release the lane slot while that writer continues; let the
+	// launch retry proceed instead, exactly as the Claimed
+	// external-capacity check does.
+	live, err := r.hasLiveCoordinatorPod(ctx, run)
+	if err != nil {
+		return true, ctrl.Result{}, err
+	}
+	if live {
+		return false, ctrl.Result{}, nil
+	}
 	policy, enabled := capacityParkPolicyFor(lane)
 	if !enabled {
 		return r.abandonClaimedCapacityPark(ctx, run, "policy-disabled", false)
@@ -952,17 +964,6 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 	}
 	if park.LaneCompatDigest != "" && lane != nil && park.LaneCompatDigest != capacityParkLaneCompatDigest(lane) {
 		return r.abandonClaimedCapacityPark(ctx, run, "lane-incompatible", false)
-	}
-	// A launch that succeeded but whose Running status patch failed leaves
-	// a live coordinator holding the run. Repaking now would release the
-	// lane slot while that writer continues; let the launch retry proceed
-	// instead, exactly as the Claimed external-capacity check does.
-	live, err := r.hasLiveCoordinatorPod(ctx, run)
-	if err != nil {
-		return true, ctrl.Result{}, err
-	}
-	if live {
-		return false, ctrl.Result{}, nil
 	}
 	proof, retainErr := r.retainCapacityOwnership(ctx, adapter, item, run, lane, park, deadline)
 	if retainErr != nil {

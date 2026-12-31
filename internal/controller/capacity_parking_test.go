@@ -797,6 +797,71 @@ func TestCapacityParkClaimedResumeDoesNotReparkLiveCoordinator(t *testing.T) {
 	}
 }
 
+func TestCapacityParkClaimedResumeDoesNotAbandonLiveCoordinator(t *testing.T) {
+	// A launch that succeeded but whose Running patch failed leaves a live
+	// coordinator: even an expired park must not abandon the run and release
+	// the lane slot under it.
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	checkpoint := &courierv1alpha1.Checkpoint{Plan: "fix review", CompletedBriefs: []courierv1alpha1.Brief{{ID: "b1", Summary: "done"}}}
+	lane := admissionLane("pool-a", 1)
+	lane.Spec.CapacityParking = &courierv1alpha1.CapacityParkingPolicy{MaxParkSeconds: 3600, MaxWakeAttempts: 3, ProbeIntervalSeconds: 60}
+	run := admissionRun("fix", "pool-a", courierv1alpha1.PhaseClaimed)
+	run.UID = "run-uid"
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Spec.Ref = 42
+	run.Spec.WorkItemID = "fix-42"
+	run.Status.Branch = "fix-branch"
+	run.Status.HeadSHA = "abc123"
+	run.Status.Checkpoint = checkpoint.DeepCopy()
+	run.Status.WorkspaceSafety = &courierv1alpha1.WorkspaceSafetyEvidence{State: "pushed", Branch: "fix-branch", Head: "abc123", RemoteHead: "abc123"}
+	run.Status.CapacityPark = &courierv1alpha1.CapacityParkState{
+		State:            courierv1alpha1.CapacityParkResuming,
+		SourceOwnership:  courierv1alpha1.CapacityParkOwnershipRetained,
+		ParkedAt:         metav1.NewTime(now.Add(-2 * time.Hour)),
+		UpdatedAt:        &metav1.Time{Time: now},
+		CheckpointValid:  true,
+		CheckpointDigest: courierv1alpha1.CheckpointDigest(checkpoint),
+		Branch:           "fix-branch",
+		HeadSHA:          "abc123",
+		LaneCompatDigest: capacityParkLaneCompatDigest(lane),
+	}
+	controller := true
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: run.Name + "-coordinator", Namespace: run.Namespace, UID: types.UID("pod-uid"),
+			Labels:          map[string]string{executor.LabelRun: executor.RunLabelValue(run.Name)},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "courier.misospace.dev/v1alpha1", Kind: "CoderRun", Name: run.Name, UID: run.UID, Controller: &controller}},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: coordinatorContainerName}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	src := &parkingSource{capacitySource: &capacitySource{admissionSource: &admissionSource{}}, clock: func() time.Time { return now }}
+	c := capacityTestClient(t, lane, run, pod)
+	launches := 0
+	r := &CoderRunReconciler{
+		Client: c, Sources: NewSourceRegistry(map[string]source.Adapter{"test": src}),
+		StatusWriter: fakeStatusWriter{client: c}, Now: func() time.Time { return now },
+		PRHeadResolver: ExistingPRHeadResolverFunc(func(context.Context, *courierv1alpha1.CoderRun) (HeadRef, error) {
+			return HeadRef{Repo: "acme/widgets", Branch: "fix-branch", SHA: "abc123"}, nil
+		}),
+		Launch: func(context.Context, *courierv1alpha1.CoderRun) error { launches++; return nil },
+	}
+	if _, err := r.Reconcile(ctx, admissionRequest(run.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if launches == 0 {
+		t.Fatal("expired park abandoned a run with a live coordinator")
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(ctx, client.ObjectKeyFromObject(run), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.CapacityPark.RecoveryResult == "park-expired" {
+		t.Fatalf("expired park abandoned live coordinator: %#v", stored.Status.CapacityPark)
+	}
+}
+
 func TestCapacityParkWakeRejectsMovedResolveIssueBranch(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
