@@ -385,7 +385,9 @@ func TestCapacityCooldownRefreshesMarkerOnNewParkEpoch(t *testing.T) {
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(run), &fresh); err != nil {
 		t.Fatal(err)
 	}
-	fresh.Status.CapacityPark = &courierv1alpha1.CapacityParkState{ParkedAt: metav1.NewTime(t0.Add(10 * time.Minute))}
+	// A wake advances the epoch; a later exhaustion reuses the first
+	// park's ParkedAt, so only the wake count distinguishes the cycle.
+	fresh.Status.CapacityPark = &courierv1alpha1.CapacityParkState{ParkedAt: metav1.NewTime(t0), WakeAttempts: 1}
 	if err := c.Status().Update(context.Background(), &fresh); err != nil {
 		t.Fatal(err)
 	}

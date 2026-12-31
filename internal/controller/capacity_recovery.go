@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -229,16 +230,29 @@ func safeCapacityWorkspace(evidence *courierv1alpha1.WorkspaceSafetyEvidence, br
 // run: a retried recovery for the same run never double-counts, and a newer
 // exhaustion from a different run extends the window so repeatedly failing
 // capacity keeps pausing. Unrelated capacity identities are untouched.
+// capacityCooldownEpoch names the park epoch a cooldown marker covers: the
+// wake count of the run's current park record, or "initial" before any park
+// exists. A re-exhaustion after a wake reuses the first park's ParkedAt, so
+// the epoch — not the timestamp — distinguishes a new exhaustion cycle.
+func capacityCooldownEpoch(run *courierv1alpha1.CoderRun) string {
+	if run.Status.CapacityPark != nil {
+		return fmt.Sprintf("wake:%d", run.Status.CapacityPark.WakeAttempts)
+	}
+	return "initial"
+}
+
 func (r *CoderRunReconciler) recordCapacityCooldown(ctx context.Context, run *courierv1alpha1.CoderRun) error {
 	// Persist an attempt-owned event marker before changing shared lane state.
 	// This makes retries and A/B/A interleavings idempotent without a growing
 	// history list on the LaneProfile. A marker from an earlier park epoch
-	// does not cover a new exhaustion: when the current park began after the
-	// marker's transition, clear the marker so the write below records a new
-	// transition time the lane recompute extends the window from.
+	// does not cover a new exhaustion: when the current park's epoch differs
+	// from the marker's recorded epoch, clear the marker so the write below
+	// records a new transition time the lane recompute extends the window
+	// from.
 	if marker := apimeta.FindStatusCondition(run.Status.Conditions, conditionCapacityCooldownRecorded); marker != nil && marker.Status == metav1.ConditionTrue &&
-		run.Status.CapacityPark != nil && !run.Status.CapacityPark.ParkedAt.IsZero() &&
-		run.Status.CapacityPark.ParkedAt.After(marker.LastTransitionTime.Time) {
+		((strings.Contains(marker.Message, "epoch ") && !strings.Contains(marker.Message, "epoch "+capacityCooldownEpoch(run))) ||
+			(run.Status.CapacityPark != nil && !run.Status.CapacityPark.ParkedAt.IsZero() &&
+				run.Status.CapacityPark.ParkedAt.After(marker.LastTransitionTime.Time))) {
 		conditions := run.Status.Conditions[:0]
 		for _, condition := range run.Status.Conditions {
 			if condition.Type != conditionCapacityCooldownRecorded {
@@ -251,7 +265,7 @@ func (r *CoderRunReconciler) recordCapacityCooldown(ctx context.Context, run *co
 		before := run.DeepCopy()
 		apimeta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 			Type: conditionCapacityCooldownRecorded, Status: metav1.ConditionTrue,
-			Reason: "Recorded", Message: "confirmed capacity exhaustion registered",
+			Reason: "Recorded", Message: fmt.Sprintf("confirmed capacity exhaustion registered (epoch %s)", capacityCooldownEpoch(run)),
 			LastTransitionTime: metav1.NewTime(r.clock()),
 		})
 		if err := r.patchStatus(ctx, before, run); err != nil {
