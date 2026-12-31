@@ -539,6 +539,53 @@ func TestCapacityParkAbandonsWhenLiveForgeHeadChanges(t *testing.T) {
 	}
 }
 
+func TestCapacityParkWakeAcceptsLiveHeadAtLastPublishedCommit(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	checkpoint := &courierv1alpha1.Checkpoint{Plan: "fix review", CompletedBriefs: []courierv1alpha1.Brief{{ID: "b1", Summary: "done"}}}
+	lane := admissionLane("pool-a", 1)
+	lane.Spec.CapacityParking = &courierv1alpha1.CapacityParkingPolicy{MaxParkSeconds: 3600, MaxWakeAttempts: 3, ProbeIntervalSeconds: 60}
+	run := admissionRun("fix", "pool-a", courierv1alpha1.PhaseBlockedExternal)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Spec.Ref = 42
+	run.Spec.WorkItemID = "fix-42"
+	run.Status.Branch = "fix-branch"
+	run.Status.HeadSHA = "abc123"
+	run.Status.LastCommit = "new-head"
+	run.Status.Checkpoint = checkpoint.DeepCopy()
+	run.Status.WorkspaceSafety = &courierv1alpha1.WorkspaceSafetyEvidence{State: "pushed", Branch: "fix-branch", Head: "abc123", RemoteHead: "abc123"}
+	run.Status.CapacityPark = &courierv1alpha1.CapacityParkState{
+		State:            courierv1alpha1.CapacityParkParked,
+		ParkedAt:         metav1.NewTime(now),
+		UpdatedAt:        &metav1.Time{Time: now},
+		CheckpointValid:  true,
+		CheckpointDigest: courierv1alpha1.CheckpointDigest(checkpoint),
+		Branch:           "fix-branch",
+		HeadSHA:          "abc123",
+		LastCommit:       "new-head",
+		LaneCompatDigest: capacityParkLaneCompatDigest(lane),
+	}
+	src := &parkingSource{capacitySource: &capacitySource{admissionSource: &admissionSource{}}, clock: func() time.Time { return now }}
+	c := capacityTestClient(t, lane, run)
+	r := &CoderRunReconciler{
+		Client: c, Sources: NewSourceRegistry(map[string]source.Adapter{"test": src}),
+		StatusWriter: fakeStatusWriter{client: c}, Now: func() time.Time { return now },
+		PRHeadResolver: ExistingPRHeadResolverFunc(func(context.Context, *courierv1alpha1.CoderRun) (HeadRef, error) {
+			return HeadRef{Repo: "acme/widgets", Branch: "fix-branch", SHA: "new-head"}, nil
+		}),
+	}
+	if _, err := r.Reconcile(ctx, admissionRequest(run.Name)); err != nil {
+		t.Fatal(err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(ctx, client.ObjectKeyFromObject(run), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseClaimed || stored.Status.CapacityPark.State != courierv1alpha1.CapacityParkResuming {
+		t.Fatalf("live head at last published commit did not wake parked run: phase=%q park=%#v", stored.Status.Phase, stored.Status.CapacityPark)
+	}
+}
+
 func TestCapacityParkWaitsForOtherWriterDrain(t *testing.T) {
 	ctx := context.Background()
 	f := newParkingFixture(t, &courierv1alpha1.CapacityParkingPolicy{MaxParkSeconds: 3600, MaxWakeAttempts: 3, ProbeIntervalSeconds: 60})
@@ -651,6 +698,65 @@ func TestCapacityParkLeavesTransientAndNonCapacityEndingsOnDistinctPolicies(t *t
 	}
 	if len(fallback.settled) != 1 {
 		t.Fatalf("transient availability handoff settlements = %d, want existing fenced recovery", len(fallback.settled))
+	}
+}
+
+func TestCapacityResumeRetainedParkUsesParkHandlingNotSpecGate(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	checkpoint := &courierv1alpha1.Checkpoint{Plan: "fix review", CompletedBriefs: []courierv1alpha1.Brief{{ID: "b1", Summary: "done"}}}
+	lane := admissionLane("pool-a", 1)
+	lane.Spec.CapacityParking = &courierv1alpha1.CapacityParkingPolicy{MaxParkSeconds: 3600, MaxWakeAttempts: 3, ProbeIntervalSeconds: 60}
+	run := admissionRun("fix", "pool-a", courierv1alpha1.PhaseClaimed)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Spec.Ref = 42
+	run.Spec.WorkItemID = "fix-42"
+	run.Spec.Resume = &courierv1alpha1.CapacityResume{
+		PredecessorUID: "pred-uid",
+		Checkpoint:     checkpoint, CheckpointDigest: courierv1alpha1.CheckpointDigest(checkpoint),
+		Mode: courierv1alpha1.ModeFixPR, Repo: "acme/widgets", Ref: 42, Source: "test",
+		Branch: "fix-branch", HeadSHA: "new-head",
+		WorkIdentity:     "work/fix-42",
+		LaneCompatDigest: capacityParkLaneCompatDigest(lane),
+	}
+	run.Spec.Resume.GoalDigest = courierv1alpha1.CapacityResumeGoalDigest(run.Spec, "fix-branch")
+	run.Status.Branch = "fix-branch"
+	run.Status.HeadSHA = "new-head"
+	run.Status.Checkpoint = checkpoint.DeepCopy()
+	run.Status.CapacityPark = &courierv1alpha1.CapacityParkState{
+		State:            courierv1alpha1.CapacityParkResuming,
+		SourceOwnership:  courierv1alpha1.CapacityParkOwnershipRetained,
+		ParkedAt:         metav1.NewTime(now.Add(-2 * time.Hour)),
+		UpdatedAt:        &metav1.Time{Time: now},
+		CheckpointValid:  true,
+		CheckpointDigest: courierv1alpha1.CheckpointDigest(checkpoint),
+		Branch:           "fix-branch",
+		HeadSHA:          "new-head",
+		LaneCompatDigest: capacityParkLaneCompatDigest(lane),
+	}
+	src := &parkingSource{capacitySource: &capacitySource{admissionSource: &admissionSource{}}, clock: func() time.Time { return now }}
+	c := capacityTestClient(t, lane, run)
+	launches := 0
+	r := &CoderRunReconciler{
+		Client: c, Sources: NewSourceRegistry(map[string]source.Adapter{"test": src}),
+		StatusWriter: fakeStatusWriter{client: c}, Now: func() time.Time { return now },
+		PRHeadResolver: ExistingPRHeadResolverFunc(func(context.Context, *courierv1alpha1.CoderRun) (HeadRef, error) {
+			return HeadRef{Repo: "acme/widgets", Branch: "fix-branch", SHA: "new-head"}, nil
+		}),
+		Launch: func(context.Context, *courierv1alpha1.CoderRun) error { launches++; return nil },
+	}
+	if _, err := r.Reconcile(ctx, admissionRequest(run.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if launches != 0 {
+		t.Fatalf("expired retained park launched %d writers through the spec.resume gate", launches)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(ctx, client.ObjectKeyFromObject(run), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.CapacityPark.RecoveryResult != "park-expired" {
+		t.Fatalf("expired retained park = %#v, want park-expired abandonment", stored.Status.CapacityPark)
 	}
 }
 

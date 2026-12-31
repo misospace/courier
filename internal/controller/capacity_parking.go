@@ -580,8 +580,14 @@ func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *cou
 	if park.Branch != "" && liveHead.Branch != park.Branch {
 		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
 	}
-	if (run.Spec.Mode == courierv1alpha1.ModeFixPR || run.Spec.Mode == courierv1alpha1.ModeRebase) &&
-		park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA {
+	if run.Spec.Mode == courierv1alpha1.ModeFixPR || run.Spec.Mode == courierv1alpha1.ModeRebase {
+		// The live head may have advanced past the recorded head only onto the
+		// last remote-confirmed commit; anything else is stale authority.
+		if park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA &&
+			(park.LastCommit == "" || liveHead.SHA != park.LastCommit) {
+			return r.abandonCapacityPark(ctx, run, "stale-authority", false)
+		}
+	} else if park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA {
 		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
 	}
 	latest := &courierv1alpha1.CoderRun{}
@@ -762,23 +768,33 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 		lane = nil
 	}
 	if run.Spec.Resume != nil {
-		if run.Status.CapacityPark != nil && run.Status.CapacityPark.State != courierv1alpha1.CapacityParkResuming {
+		// A retained-ownership park that woke this successor must be judged by
+		// the park record below — expiry, checkpoint validity, ownership
+		// renewal, suspension, and cooldown — not by the spec.resume gate,
+		// which would relaunch without them. The fresh-claim record carries
+		// Settled ownership, so only a Resuming park with Retained ownership
+		// falls through to the park handling.
+		if park := run.Status.CapacityPark; park != nil && park.State == courierv1alpha1.CapacityParkResuming &&
+			park.SourceOwnership == courierv1alpha1.CapacityParkOwnershipRetained {
+			// Fall through to the retained-park checks below.
+		} else if park != nil && park.State != courierv1alpha1.CapacityParkResuming {
+			return false, ctrl.Result{}, nil
+		} else {
+			head, err := resolveRunBranch(ctx, run, r.PRHeadResolver)
+			if err != nil {
+				return true, ctrl.Result{}, err
+			}
+			reason, _, ok := r.validateCapacityResume(run, adapter, item, lane, head)
+			if ok {
+				return false, ctrl.Result{}, nil
+			}
+			before := run.DeepCopy()
+			r.recordCapacityResume(run, run.Spec.Resume, lane, head, reason, false)
+			if err := r.patchStatus(ctx, before, run); err != nil {
+				return true, ctrl.Result{}, err
+			}
 			return false, ctrl.Result{}, nil
 		}
-		head, err := resolveRunBranch(ctx, run, r.PRHeadResolver)
-		if err != nil {
-			return true, ctrl.Result{}, err
-		}
-		reason, _, ok := r.validateCapacityResume(run, adapter, item, lane, head)
-		if ok {
-			return false, ctrl.Result{}, nil
-		}
-		before := run.DeepCopy()
-		r.recordCapacityResume(run, run.Spec.Resume, lane, head, reason, false)
-		if err := r.patchStatus(ctx, before, run); err != nil {
-			return true, ctrl.Result{}, err
-		}
-		return false, ctrl.Result{}, nil
 	}
 	park := run.Status.CapacityPark
 	policy, enabled := capacityParkPolicyFor(lane)
