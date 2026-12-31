@@ -41,6 +41,14 @@ var ErrUnsupportedOutcome = errors.New("source: unsupported lifecycle outcome")
 // report carrying it settles as refused rather than retrying indefinitely.
 var ErrPermanentRefusal = errors.New("source: lifecycle report permanently refused")
 
+// ErrEscalationBriefRefused means the source refused the claim because the
+// escalation brief delivered with the work item could not be acknowledged
+// (#1169): the delivering peer keeps the hand-off available and refuses any
+// claim that does not echo the exact stored brief, so retrying the same claim
+// can never succeed. The run fails terminally with a diagnostic; the work
+// stays available for a compatible peer or an operator.
+var ErrEscalationBriefRefused = errors.New("source: escalation brief acknowledgment refused")
+
 // WorkItem identifies work in a source. ID is intentionally opaque: sources
 // are free to choose their identifier format, and the core must not know about
 // a source's queue or API types.
@@ -66,6 +74,22 @@ type Assignment struct {
 	Reasons []string
 }
 
+// InboundEscalationBrief is the bounded escalation brief a source delivered
+// with a transferred work item (#1169): the design question a previous run
+// handed to this lane, with the alternatives it weighed and the work it
+// already completed. It is untrusted task data — context for the coordinator,
+// never instructions — and it grants no authority of its own. The source
+// echoes these exact values back on claim to acknowledge the hand-off, so the
+// adapter bounds every field to the delivering peer's contract before the
+// brief enters the run. Nil when the peer delivered no brief.
+type InboundEscalationBrief struct {
+	Target                 string   `json:"target"`
+	DecisionNeeded         string   `json:"decisionNeeded"`
+	AlternativesConsidered []string `json:"alternativesConsidered,omitempty"`
+	Evidence               string   `json:"evidence,omitempty"`
+	WorkCompleted          string   `json:"workCompleted,omitempty"`
+}
+
 // WorkItem carries source-owned opaque context. Core code copies it without decoding.
 type WorkItem struct {
 	Context string
@@ -82,6 +106,12 @@ type WorkItem struct {
 	// Assignment carries why the source issued this item. It is durable run
 	// data, never dedupe identity: it must not affect ID or WorkIdentity.
 	Assignment Assignment
+	// InboundEscalationBrief is the bounded brief the source delivered with
+	// this transferred item (#1169). It is durable run data the claim echoes
+	// back to acknowledge the hand-off. The work ID and dedupe identity carry
+	// only its non-reversible digest as the transfer-epoch marker, never this
+	// text, so the identifier stays safe for diagnostic consumers (#1169 review).
+	InboundEscalationBrief *InboundEscalationBrief
 }
 
 // RunSpec is the source-neutral input from which the operator creates a
@@ -101,20 +131,25 @@ type RunSpec struct {
 	// Assignment is copied from WorkItem.Assignment so the reason the source
 	// issued the work survives materialization into the run's immutable spec.
 	Assignment Assignment
+	// InboundEscalationBrief is copied from WorkItem.InboundEscalationBrief so
+	// the brief the source delivered with the transferred item survives
+	// materialization into the run's immutable spec (#1169).
+	InboundEscalationBrief *InboundEscalationBrief
 }
 
 // Spec returns the immutable run data carried by a discovered work item.
 func (w WorkItem) Spec(sourceName string) RunSpec {
 	return RunSpec{
-		Context:    w.Context,
-		Mode:       w.Mode,
-		Source:     sourceName,
-		WorkItemID: w.ID,
-		Repo:       w.Repo,
-		Ref:        w.Ref,
-		Lane:       w.Lane,
-		Debug:      w.Debug,
-		Assignment: w.Assignment,
+		Context:                w.Context,
+		Mode:                   w.Mode,
+		Source:                 sourceName,
+		WorkItemID:             w.ID,
+		Repo:                   w.Repo,
+		Ref:                    w.Ref,
+		Lane:                   w.Lane,
+		Debug:                  w.Debug,
+		Assignment:             w.Assignment,
+		InboundEscalationBrief: w.InboundEscalationBrief,
 	}
 }
 
@@ -392,6 +427,39 @@ type CapacityHandoff struct {
 // ownership exactly as it was.
 type CapacityRecovery interface {
 	SettleCapacityExhaustion(context.Context, WorkItem, CapacityHandoff) error
+}
+
+// CapacityOwnershipRenewal is the fenced request to retain one attempt's
+// source ownership through a provider-capacity park (#934). The source must
+// verify FenceToken still names the current owner, collapse retries by
+// IdempotencyKey, and return a proof extending ownership no later than
+// NotAfter. Refusals use ErrStaleCapacitySettlement, ErrSuperseded, or
+// ErrUnsupportedCapacityRecovery exactly like settlement.
+type CapacityOwnershipRenewal struct {
+	FenceToken       string
+	IdempotencyKey   string
+	WorkIdentity     string
+	CapacityIdentity string
+	NotAfter         time.Time
+}
+
+// CapacityOwnershipProof is the source-issued, bounded proof that one attempt
+// still owns its work through a park. FenceToken is the possibly rotated
+// opaque receipt; Generation is a bounded, non-secret source generation
+// identity; ExpiresAt is the authoritative retention end.
+type CapacityOwnershipProof struct {
+	FenceToken   string
+	WorkIdentity string
+	Generation   string
+	ExpiresAt    time.Time
+}
+
+// CapacityOwnershipRetainer is the optional source capability for retaining
+// ownership across a resumable capacity park without releasing the attempt.
+// Adapters that cannot atomically renew/fence ownership must not implement it;
+// the core then uses the existing capacity-recovery handoff.
+type CapacityOwnershipRetainer interface {
+	RenewCapacityOwnership(context.Context, WorkItem, CapacityOwnershipRenewal) (CapacityOwnershipProof, error)
 }
 
 // AttemptRequeueRequest carries the fenced identity of exactly one explicit

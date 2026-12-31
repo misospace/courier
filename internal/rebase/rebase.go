@@ -227,6 +227,15 @@ type Result struct {
 	// configured and at least one turn ran; nil otherwise, including every
 	// nil-resolver attempt.
 	Assist *AssistReport
+	// ResolverUnavailable reports an OutcomeFailed ending caused by a
+	// resolver transport/infrastructure failure.
+	ResolverUnavailable bool
+	// ResolverRetryable reports whether that resolver failure was typed
+	// retryable by the resolver.
+	ResolverRetryable bool
+	// ResolverStarted reports that a delta was observed before that resolver
+	// failure, so the turn had already begun producing output.
+	ResolverStarted bool
 }
 
 // Execute runs one rebase attempt. It is deterministic, bounded, and
@@ -366,7 +375,17 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 				if abortErr := w.RebaseAbort(ctx); abortErr != nil {
 					return classifyInfra(ctx, w, "abort the failed resolution", abortErr)
 				}
-				return Result{Outcome: OutcomeFailed, Reason: unavailable.Error()}, nil
+				return Result{Outcome: OutcomeFailed, Reason: unavailable.Error(), LeaseHead: result.LeaseHead, ResolverUnavailable: true, ResolverRetryable: unavailable.retryable, ResolverStarted: unavailable.started}, nil
+			}
+			var tidyInfra *lockfileTidyInfraError
+			if errors.As(resolveErr, &tidyInfra) {
+				// An environmental tidy failure is infrastructure, not a
+				// verdict on the resolved content; the source's attempt policy
+				// governs any reissue.
+				if abortErr := w.RebaseAbort(ctx); abortErr != nil {
+					return classifyInfra(ctx, w, "abort the failed resolution", abortErr)
+				}
+				return Result{Outcome: OutcomeFailed, Reason: tidyInfra.Error()}, nil
 			}
 			if abortErr := w.RebaseAbort(ctx); abortErr != nil {
 				return classifyInfra(ctx, w, "abort the failed resolution", abortErr)
@@ -573,7 +592,10 @@ func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, o
 // attempt must not publish; reason is the bounded evidence. The only check
 // this release defines is a bounded Go build, and only when the repository is
 // a Go module; repositories without a recognized toolchain pass with no
-// check, which is documented behavior.
+// check, which is documented behavior. A build that fails without a
+// completable, attributable verdict — output past the capture bound, a
+// deadline cut short, or no named source path at all — stops the attempt
+// rather than publish on incomplete evidence.
 func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touched []string) (reason string, stop bool) {
 	if _, err := os.Stat(filepath.Join(w.Directory, "go.mod")); err != nil {
 		return "", false
@@ -604,7 +626,21 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 		return fmt.Sprintf("the bounded Go build failed and its output overflowed the %d MiB stdout / %d MiB stderr capture bound; the discarded tail may carry a PR-touched-path error, so the attempt stops rather than publish on incomplete evidence",
 			maxBuildOutputBytes>>20, maxToolStderrBytes>>20), true
 	}
+	// A build the check context cut short, by deadline or cancellation,
+	// never produced a complete verdict; the same incomplete evidence stops
+	// the attempt.
+	if err := checkCtx.Err(); err != nil {
+		return fmt.Sprintf("the bounded Go build check did not complete: %v; an incomplete verdict stops the attempt rather than publish", err), true
+	}
 	failed := normalizePaths(buildFailurePaths(stdout.String()+stderr.String()), w.Directory)
+	// A build that failed before source attribution — a missing or older
+	// toolchain, an unavailable dependency, or another environment refusal
+	// that names no source path — is incomplete evidence, not a failure the
+	// PR caused elsewhere: it stops the attempt rather than publish a replay
+	// nothing verified.
+	if len(failed) == 0 {
+		return "the bounded Go build failed without naming any attributable source path; the failure cannot be shown to predate the rebase, so the attempt stops rather than publish on incomplete evidence", true
+	}
 	prFailed := intersect(failed, touched)
 	if len(prFailed) == 0 {
 		return fmt.Sprintf("the bounded Go build fails on paths the PR never touched (%s); the failure predates the rebase, so the mechanical publication proceeds",

@@ -60,7 +60,7 @@ func (t *gitTransport) Snapshot(ctx context.Context, req SnapshotRequest) ([]byt
 	if req.BaseOID == "" || req.BaseRepo != t.policy.BaseRepo || req.BaseRef != t.policy.BaseRef {
 		return nil, errors.New("broker snapshot: base identity does not match the pinned policy")
 	}
-	if req.WorkExists && (req.WorkOID == "" || req.WorkRepo != t.policy.WorkRepo || req.WorkRef != t.policy.WorkRef) {
+	if req.WorkExists && (req.WorkOID == "" || req.WorkRepo != t.policy.WorkRepo || (req.WorkRef != t.policy.WorkRef && req.WorkRef != t.policy.StagedRef())) {
 		return nil, errors.New("broker snapshot: work identity does not match the pinned policy")
 	}
 	scratch, err := os.MkdirTemp(filepath.Dir(t.git.Directory()), "git-snapshot-")

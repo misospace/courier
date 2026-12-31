@@ -216,10 +216,9 @@ type CompactionSink interface {
 // transcript and turns provider streams into events; every message it
 // accepts or produces is data.
 //
-// budget is the resolved context policy for this session's role (budget.go).
-// A zero budget owns no policy: no compact point, no digest, ever — absence
-// of a declared and verified context window means the harness manages no
-// context capacity, which is never the same as capacity being unbounded.
+// budget is the resolved provider-window policy for this session's role (budget.go).
+// With no declared budget, provider-window capacity is unmanaged, but transcript
+// growth still has a fixed harness-owned ceiling whose compactions use the same telemetry.
 // compactions reports applied compactions to the sink.
 type Session struct {
 	gateway  ModelTransport
@@ -233,6 +232,10 @@ type Session struct {
 
 	budget      ContextBudget
 	compactions CompactionSink
+	// reasoningEffort is the lane's declared effort level for this session's
+	// role (#1213), resolved before the session opens. Empty declares
+	// nothing: the session's requests are exactly as they are today.
+	reasoningEffort string
 	// requests receives one observation per model request the session's
 	// turns send (#738): every attempt, and the request its transport
 	// rejected and retried without the usage field, with the usage the
@@ -259,6 +262,14 @@ type SessionOption func(*Session)
 // caller resolves it once per role; the session never derives one.
 func WithContextBudget(budget ContextBudget) SessionOption {
 	return func(s *Session) { s.budget = budget }
+}
+
+// WithReasoningEffort installs the session's resolved reasoning-effort
+// level (#1213). The caller resolves it once per role; the session never
+// derives one. Empty declares nothing and the session's requests are exactly
+// as they are today.
+func WithReasoningEffort(effort string) SessionOption {
+	return func(s *Session) { s.reasoningEffort = effort }
 }
 
 // WithCompactionSink installs the applied-compaction telemetry sink.
@@ -333,10 +344,11 @@ func (s *Session) Turn(ctx context.Context, tools []ToolDef) []Event {
 	}
 	for attempt := 0; ; attempt++ {
 		events, err := s.gateway.StreamChat(ctx, ChatRequest{
-			Model:     s.binding,
-			Messages:  s.Messages,
-			Tools:     tools,
-			MaxTokens: s.budget.OutputReservation,
+			Model:           s.binding,
+			Messages:        s.Messages,
+			Tools:           tools,
+			MaxTokens:       s.budget.OutputReservation,
+			ReasoningEffort: s.reasoningEffort,
 		})
 		if err != nil {
 			// A request-build failure is the harness's own bug, not the
@@ -500,13 +512,20 @@ func messageTokens(messages []Message) []int {
 // hold.
 //
 // On success the session adopts the plan's calibrated budget, so the next
-// boundary does not re-fire on the state this compaction just produced. On
-// ErrCompactionCannotFit the transcript is returned byte-for-byte unchanged
-// and the caller fails the run: dropping protected state to fit would be a
-// silent truncation of the task.
+// boundary does not re-fire on the state this compaction just produced. With
+// no declared budget, reaching the harness-owned transcript ceiling triggers
+// the same digest and telemetry; an unfittable protected state fails closed.
 func (s *Session) Compact(tools []ToolDef) (CompactEvent, bool, error) {
-	if s.budget.EffectiveLimit <= 0 {
-		return CompactEvent{}, false, nil
+	budget := s.budget
+	if budget.EffectiveLimit <= 0 {
+		fullRequestTokens := estimateToolTokens(tools)
+		for _, message := range s.Messages {
+			fullRequestTokens += estimateMessageTokens(message)
+		}
+		if fullRequestTokens < unbudgetedTranscriptCeilingTokens {
+			return CompactEvent{}, false, nil
+		}
+		budget = unbudgetedGrowthBudget()
 	}
 	protected := s.protectedMessages()
 	tokens := messageTokens(s.Messages)
@@ -523,7 +542,7 @@ func (s *Session) Compact(tools []ToolDef) (CompactEvent, bool, error) {
 		Protected:     protected,
 		DigestTokens:  digestTokens,
 		FixedTokens:   estimateToolTokens(tools),
-		Budget:        s.budget,
+		Budget:        budget,
 	})
 	if err != nil {
 		return CompactEvent{}, false, err
@@ -549,9 +568,9 @@ func (s *Session) Compact(tools []ToolDef) (CompactEvent, bool, error) {
 	// figure is never below the real one — and it re-checks the post-condition
 	// on it rather than trusting the planner's arithmetic through the change.
 	after := plan.Before - digestedTokens + estimateDigestTokens(digest)
-	if !s.budget.FitsAfterCompaction(after) {
+	if !budget.FitsAfterCompaction(after) {
 		return CompactEvent{}, false, fmt.Errorf("%w: the compacted transcript is %d tokens against an effective limit of %d with a reservation of %d",
-			ErrCompactionCannotFit, after, s.budget.EffectiveLimit, s.budget.OutputReservation)
+			ErrCompactionCannotFit, after, budget.EffectiveLimit, budget.OutputReservation)
 	}
 	s.Messages = applyCompaction(s.Messages, span, digest)
 	// Hysteresis: the next decision runs against the post-compaction
@@ -564,6 +583,37 @@ func (s *Session) Compact(tools []ToolDef) (CompactEvent, bool, error) {
 		deliverCompaction(s.compactions, event)
 	}
 	return event, true, nil
+}
+
+// EnforceTranscriptGrowth bounds mid-turn transcript growth on undeclared-
+// budget sessions (#1030 review): the step-boundary Compact alone would let
+// one multi-tool turn append every result before the next check. At or past
+// the harness ceiling the session compacts; if the protected current turn
+// still cannot fit, it fails closed before another result accumulates.
+// Declared-budget sessions keep their step-boundary compaction contract and
+// are left unchanged.
+func (s *Session) EnforceTranscriptGrowth(tools []ToolDef) error {
+	if s.budget.EffectiveLimit > 0 && s.budget.State != StateUnavailable {
+		return nil
+	}
+	fullRequestTokens := estimateToolTokens(tools)
+	for _, message := range s.Messages {
+		fullRequestTokens += estimateMessageTokens(message)
+	}
+	if fullRequestTokens < unbudgetedTranscriptCeilingTokens {
+		return nil
+	}
+	if _, _, err := s.Compact(tools); err != nil {
+		return err
+	}
+	after := estimateToolTokens(tools)
+	for _, message := range s.Messages {
+		after += estimateMessageTokens(message)
+	}
+	if after >= unbudgetedTranscriptCeilingTokens {
+		return fmt.Errorf("%w: the current turn holds %d transcript tokens against the harness ceiling of %d", ErrCompactionCannotFit, after, unbudgetedTranscriptCeilingTokens)
+	}
+	return nil
 }
 
 // protectedMessages marks the messages a compaction must never digest: every

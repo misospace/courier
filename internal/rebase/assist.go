@@ -132,17 +132,56 @@ type AssistReport struct {
 	Attempted     bool
 }
 
+// ResolverFailure carries typed resolver failure evidence across the
+// ModelResolver boundary: whether an immediate retry can plausibly succeed
+// and the provider-availability class, when classified.
+type ResolverFailure struct {
+	Err          error
+	Retryable    bool
+	Availability string
+	// Started reports that a delta was observed before the failure, so the
+	// turn had already begun producing output. A retryable failure with
+	// Started set is not a pre-turn availability failure.
+	Started bool
+}
+
+func (e *ResolverFailure) Error() string {
+	if e.Err == nil {
+		return "model-assisted resolver failure"
+	}
+	return e.Err.Error()
+}
+
+func (e *ResolverFailure) Unwrap() error { return e.Err }
+
 // resolverUnavailableError marks a resolver transport or infrastructure
 // failure. It stays distinct from a semantic conflict: an unavailable
 // resolver is a failed attempt, not a request for a human decision, and
 // must never be classified as NeedsHuman.
-type resolverUnavailableError struct{ err error }
+type resolverUnavailableError struct {
+	err       error
+	retryable bool
+	started   bool
+}
 
 func (e *resolverUnavailableError) Error() string {
 	return fmt.Sprintf("model-assisted resolver unavailable: %v", e.err)
 }
 
 func (e *resolverUnavailableError) Unwrap() error { return e.err }
+
+// lockfileTidyInfraError marks a lockfile-regeneration failure that is an
+// environmental fault — an expired deadline, or a module-resolution, proxy,
+// or network refusal — rather than a verdict on the resolved content. It is
+// a failed attempt, not a request for a human decision, and must never be
+// classified as NeedsHuman.
+type lockfileTidyInfraError struct{ err error }
+
+func (e *lockfileTidyInfraError) Error() string {
+	return fmt.Sprintf("the allowlisted lockfile regeneration failed for an environmental reason: %v", e.err)
+}
+
+func (e *lockfileTidyInfraError) Unwrap() error { return e.err }
 
 // nonRegularConflictError marks a conflicted worktree path the engine will
 // neither read nor write through: it is not a regular file — git leaves the
@@ -210,9 +249,48 @@ var runLockfileTidy = func(ctx context.Context, directory string, timeout time.D
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		// The context error rides the wrap so the caller can tell an expired
+		// deadline or cancellation — environmental — from a tool verdict.
+		if ctxErr := tidyCtx.Err(); ctxErr != nil {
+			return fmt.Errorf("go mod tidy: %w: %s", ctxErr, strings.TrimSpace(stderr.String()))
+		}
 		return fmt.Errorf("go mod tidy: %v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
+}
+
+// classifyLockfileTidyFailure maps one failed lockfile regeneration onto the
+// ending it earns: a deadline or cancellation, and any failure that is not a
+// verdict on the resolved content — module-resolution, proxy, or network
+// refusals included — is infrastructure, because an unproven verdict must
+// never become a human-decision report.
+//
+// A content verdict keys on the go command's main-module go.mod diagnostics —
+// "errors parsing go.mod" for a parse or directive failure, and the
+// location-less "missing module declaration" and "malformed module path". A
+// bare go.mod:LINE location cannot attribute on its own: the go command prints
+// that same location inside a dependency's go.mod diagnostic, wrapped in the
+// dependency's identity ("example.com/bad@v1.4.0: parsing go.mod: go.mod:6: ..."
+// or "module ./bad: parsing bad/go.mod: ..."), and a dependency's module file
+// is a module-resolution refusal, not a verdict on the resolved content. A
+// workspace unknown-directive failure already rides under "errors parsing
+// go.mod", so that text is not a marker either. Dependency go.mod parse
+// failures carry none of these markers, so keying on the markers alone keeps
+// them infrastructure.
+func classifyLockfileTidyFailure(err error, hint string, rejected []string) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return &lockfileTidyInfraError{err: err}
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "errors parsing go.mod") ||
+		strings.Contains(msg, "missing module declaration") ||
+		strings.Contains(msg, "malformed module path") {
+		return &semanticError{
+			files:  rejected,
+			reason: assistUnresolvedReason(fmt.Sprintf("the allowlisted %s failed after the resolution was written: %v", hint, err)),
+		}
+	}
+	return &lockfileTidyInfraError{err: err}
 }
 
 // lockfileToolHint names the recognized lockfile tool a rejected set
@@ -276,7 +354,13 @@ func assistRound(ctx context.Context, w *git.Workspace, opts Options, origHead s
 		// happened, but a turn without an answer is not one of the model's
 		// answered turns.
 		report.Attempted = true
-		return &resolverUnavailableError{err}
+		unavailable := &resolverUnavailableError{err: err}
+		var failure *ResolverFailure
+		if errors.As(err, &failure) {
+			unavailable.retryable = failure.Retryable
+			unavailable.started = failure.Started
+		}
+		return unavailable
 	}
 	// A resolution — including a refusal — is an answered model turn.
 	report.Attempted = true
@@ -338,10 +422,7 @@ func assistRound(ctx context.Context, w *git.Workspace, opts Options, origHead s
 			timeout = DefaultLockfileTimeout
 		}
 		if err := runLockfileTidy(ctx, w.Directory, timeout); err != nil {
-			return &semanticError{
-				files:  rejected,
-				reason: assistUnresolvedReason(fmt.Sprintf("the allowlisted %s failed after the resolution was written: %v", hint, err)),
-			}
+			return classifyLockfileTidyFailure(err, hint, rejected)
 		}
 		// A tidy rewrite may touch both go.mod and go.sum even when only one
 		// was in the rejected set; an unstaged rewritten sibling would fail

@@ -2080,7 +2080,9 @@ func TestExit3NoChangeNeededResolveIssueSettlesNothingDirectly(t *testing.T) {
 // from the world instead of being mapped straight to NeedsHuman. Only a merged
 // pull request reaches Done; an open pull request reaches AwaitingReview only
 // on stable green checks and retryable Failed on red; an unobservable pull
-// request stays NeedsHuman.
+// request stays NeedsHuman; and an open green head whose queued feedback
+// cannot be verified (no resolver) ends as an operational failure returned
+// for repair (#1225).
 func TestExit3NoChangeNeededFixPRSettlesAgainstWorld(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -2106,12 +2108,15 @@ func TestExit3NoChangeNeededFixPRSettlesAgainstWorld(t *testing.T) {
 			wantTransitions: 0,
 		},
 		{
-			name:            "open green cannot verify queued feedback",
+			// An open green head whose queued feedback cannot be verified
+			// (no resolver configured) is an operational failure returned
+			// for repair, never a human park (#1225).
+			name:            "open green cannot verify queued feedback; no resolver is an operational failure",
 			observer:        fakeWorldObserver{observation: PRObservation{PR: "42", Head: "abc", Checks: []CheckObservation{{Name: "test", State: CheckStatePassed}}}},
-			wantPhase:       courierv1alpha1.PhaseNeedsHuman,
-			wantSource:      source.StateNeedsHuman,
+			wantPhase:       courierv1alpha1.PhaseFailed,
+			wantSource:      source.StateInProgress,
 			wantReport:      true,
-			wantResult:      source.ResultBlocked,
+			wantResult:      source.ResultFailed,
 			wantTransitions: 1,
 			secondObserve:   true,
 		},
@@ -2799,12 +2804,13 @@ func TestFixPRDeclaredNoChangeRecordedOnTerminatingExit(t *testing.T) {
 	}
 }
 
-// TestFixPRDeclaredNoChangeWithoutResolverParksForOperator covers issue #267
+// TestFixPRDeclaredNoChangeWithoutResolverFailsOperational covers issue #267
 // and #1025: a green CI alone cannot verify queued feedback resolution. With
 // no evidence resolver the reading could not be taken, so the no-change
-// attempt parks for an operator without authorizing FIXED, claiming a push,
-// or re-offering the unchanged work through the queue's cooldown.
-func TestFixPRDeclaredNoChangeWithoutResolverParksForOperator(t *testing.T) {
+// attempt ends as an operational failure returned for repair — never
+// authorizing FIXED, claiming a push, re-offering the unchanged work through
+// the queue's cooldown, or parking a human (#1225).
+func TestFixPRDeclaredNoChangeWithoutResolverFailsOperational(t *testing.T) {
 	item := &admissionSource{}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
 	run.Spec.Mode = courierv1alpha1.ModeFixPR
@@ -2826,17 +2832,17 @@ func TestFixPRDeclaredNoChangeWithoutResolverParksForOperator(t *testing.T) {
 	if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
 		t.Fatalf("get run: %v", err)
 	}
-	if updated.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
-		t.Fatalf("phase = %q, want NeedsHuman", updated.Status.Phase)
+	if updated.Status.Phase != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase = %q, want Failed", updated.Status.Phase)
 	}
 	if len(item.reports) != 1 {
 		t.Fatalf("reports = %#v, want exactly one", item.reports)
 	}
-	if item.reports[0].Result != source.ResultBlocked {
-		t.Fatalf("report result = %q, want blocked (feedback resolution is unverified)", item.reports[0].Result)
+	if item.reports[0].Result != source.ResultFailed {
+		t.Fatalf("report result = %q, want failed (feedback resolution is unverified)", item.reports[0].Result)
 	}
-	if item.reports[0].State != source.StateNeedsHuman {
-		t.Fatalf("report state = %q, want needs-human", item.reports[0].State)
+	if item.reports[0].State != source.StateInProgress {
+		t.Fatalf("report state = %q, want in-progress: the item stays active for repair", item.reports[0].State)
 	}
 	if item.reports[0].PR != "42" {
 		t.Fatalf("report PR = %q, want the carried PR 42", item.reports[0].PR)

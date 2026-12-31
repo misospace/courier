@@ -291,6 +291,56 @@ func TestDispatchAttemptRequeueWireBodies(t *testing.T) {
 	})
 }
 
+// TestDispatchAttemptRequeueIdentityCarriesThePredecessorBriefEpoch pins the
+// epoch half of the attempt identity spelling (#1169 review): the requeue
+// derives the AttemptID in the exact spelling the runner's dedupe normalizes
+// offers to, and that spelling now carries the delivered brief's digest. The
+// AttemptID rides the predecessor descriptor's epoch — the requeue's only
+// transfer-epoch signal — so a reissued offer bearing the same brief
+// correlates to the predecessor.
+func TestDispatchAttemptRequeueIdentityCarriesThePredecessorBriefEpoch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/pr-fix-queue/attempt-requeue" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true, "replayed": false,
+			"prFixItem": map[string]any{"id": "queue-item-1", "generation": 4},
+		})
+	}))
+	defer server.Close()
+	client := retryTestClient(t, server.URL)
+	itemID := EncodeWorkID(Task{
+		Type:              "followup-pr",
+		PullRequest:       &PullRequest{Repo: "acme/widgets", Number: 77},
+		PRFixItem:         &PRFixItem{ID: "queue-item-1", Generation: 3, OriginalClaimant: "worker"},
+		inboundEscalation: inboundTestBrief(),
+	})
+	result, err := client.RequeueAttempt(context.Background(), itemID, source.AttemptRequeueRequest{
+		FenceToken:     retryTestQueueReceipt,
+		IdempotencyKey: "coderun/ns/rr/epoch-key",
+		Reason:         "req-1",
+	})
+	if err != nil {
+		t.Fatalf("RequeueAttempt() error = %v", err)
+	}
+	want := "followup-pr/acme/widgets#77/queue-item-1@4#" + inboundBriefDigest(inboundTestBrief())
+	if result.AttemptID != want {
+		t.Fatalf("AttemptID = %q, want %q", result.AttemptID, want)
+	}
+	successor := EncodeWorkID(Task{
+		Type:              "followup-pr",
+		PullRequest:       &PullRequest{Repo: "acme/widgets", Number: 77},
+		PRFixItem:         &PRFixItem{ID: "queue-item-1", Generation: 4, OriginalClaimant: "worker"},
+		inboundEscalation: inboundTestBrief(),
+	})
+	if got := WorkIdentity(successor); got != result.AttemptID {
+		t.Fatalf("WorkIdentity(successor) = %q, want %q", got, result.AttemptID)
+	}
+}
+
 // TestDispatchAttemptRequeueRequiresKeyAndFence pins the pre-exchange
 // validation: the route has no unfenced operator, so a missing or over-long
 // idempotency key is a configuration fault reported as a plain error, and a

@@ -472,6 +472,7 @@ func TestLaunchInstallationGitRefusals(t *testing.T) {
 		run := installationLegacyRun("app-fresh")
 		document := topology.InstallationTokenDocument{
 			Version: topology.InstallationTokenDocumentVersion, Owner: "Acme", Endpoint: "https://api.github.com/",
+			Publisher: "courier-app[bot]",
 			Entries: []topology.InstallationTokenEntry{
 				{Repository: "Acme/Widgets", Token: "fresh-token", ExpiresAt: now.Add(2 * time.Hour)},
 			},
@@ -567,6 +568,7 @@ func TestEnsureInstallationTokenRotation(t *testing.T) {
 		run := installationLegacyRun("rotate-soon")
 		document := topology.InstallationTokenDocument{
 			Version: topology.InstallationTokenDocumentVersion, Owner: "Acme", Endpoint: "https://api.github.com/",
+			Publisher: "courier-app[bot]",
 			Entries: []topology.InstallationTokenEntry{
 				{Repository: "Acme/Widgets", Token: "stale-token", ExpiresAt: now.Add(10 * time.Minute)},
 			},
@@ -586,6 +588,9 @@ func TestEnsureInstallationTokenRotation(t *testing.T) {
 		if entry, ok := rotated.Entry("Acme/Widgets"); !ok || entry.Token != "rotated-1" {
 			t.Fatalf("rotated document = %+v", rotated)
 		}
+		if rotated.Publisher != "courier-app[bot]" {
+			t.Fatalf("rotated document publisher = %q, want the resolved App bot login", rotated.Publisher)
+		}
 		var superseded []topology.InstallationTokenEntry
 		if err := json.Unmarshal(secret.Data[topology.CredKeyInstallationTokenSuperseded], &superseded); err != nil {
 			t.Fatalf("superseded entries = %s: %v", secret.Data[topology.CredKeyInstallationTokenSuperseded], err)
@@ -599,6 +604,7 @@ func TestEnsureInstallationTokenRotation(t *testing.T) {
 		run := installationLegacyRun("rotate-superseded")
 		document := topology.InstallationTokenDocument{
 			Version: topology.InstallationTokenDocumentVersion, Owner: "Acme", Endpoint: "https://api.github.com/",
+			Publisher: "courier-app[bot]",
 			Entries: []topology.InstallationTokenEntry{
 				{Repository: "Acme/Widgets", Token: "live-token", ExpiresAt: now.Add(10 * time.Minute)},
 			},
@@ -658,6 +664,7 @@ func TestEnsureInstallationTokenRotation(t *testing.T) {
 			run := installationLegacyRun("rotate-all-expired")
 			document := topology.InstallationTokenDocument{
 				Version: topology.InstallationTokenDocumentVersion, Owner: "Acme", Endpoint: "https://api.github.com/",
+				Publisher: "courier-app[bot]",
 				Entries: []topology.InstallationTokenEntry{
 					{Repository: "Acme/Widgets", Token: "dead-token", ExpiresAt: now.Add(-time.Hour)},
 				},
@@ -765,7 +772,8 @@ func TestInstallationTokenRequeueDelayLegacy(t *testing.T) {
 		t.Helper()
 		raw := legacyDocumentRaw(t, topology.InstallationTokenDocument{
 			Version: topology.InstallationTokenDocumentVersion, Owner: "Acme", Endpoint: "https://api.github.com/",
-			Entries: entries,
+			Publisher: "courier-app[bot]",
+			Entries:   entries,
 		})
 		secret := readInstallationSecret(t, c, run)
 		secret.Data = map[string][]byte{topology.CredKeyInstallationToken: raw}

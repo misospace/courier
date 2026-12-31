@@ -46,7 +46,7 @@ func escalationCoordinator(t *testing.T) *Coordinator {
 // declaration parses and hands back its bounded brief.
 func TestParseOutcomeAcceptsEscalatedDeclaration(t *testing.T) {
 	declaration := `{"outcome":"escalated","escalation":{"decisionNeeded":"Which payment provider should the run use?","alternativesConsidered":["stripe","adyen"],"evidence":"the repository names both providers","workCompleted":"the retry helper is implemented"}}`
-	outcome, _, _, brief, err := parseOutcome(declaration, courierv1alpha1.ModeResolveIssue)
+	outcome, _, _, brief, _, err := parseOutcome(declaration, courierv1alpha1.ModeResolveIssue)
 	if err != nil {
 		t.Fatalf("parseOutcome: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestParseOutcomeRejectsMalformedEscalationBrief(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, _, _, brief, err := parseOutcome(tt.declaration, courierv1alpha1.ModeResolveIssue); err == nil {
+			if _, _, _, brief, _, err := parseOutcome(tt.declaration, courierv1alpha1.ModeResolveIssue); err == nil {
 				t.Fatalf("parseOutcome accepted %s, want the declaration refused", tt.declaration)
 			} else if brief != nil {
 				t.Fatalf("parseOutcome returned a brief for a refused declaration: %#v", brief)
@@ -105,7 +105,7 @@ func TestFinishEscalatedWithLaneTargetProducesTheEscalatedEnding(t *testing.T) {
 		AlternativesConsidered: []string{"stripe"},
 		Evidence:               "the repository names both providers",
 	}
-	result := coordinator.finish(context.Background(), escalationInvocation("design-queue"), executor.OutcomeEscalated, "summary", nil, nil, brief)
+	result := coordinator.finish(context.Background(), escalationInvocation("design-queue"), executor.OutcomeEscalated, "", "summary", nil, nil, brief)
 	if result.Kind != courierv1alpha1.NativeResultEscalated {
 		t.Fatalf("result kind = %q, want %q", result.Kind, courierv1alpha1.NativeResultEscalated)
 	}
@@ -129,7 +129,7 @@ func TestFinishEscalatedWithoutLaneTargetRedactsTheFallbackReason(t *testing.T) 
 	escalationReasonRedactor.Register(synthetic)
 	coordinator := escalationCoordinator(t)
 	brief := &courierv1alpha1.EscalationBrief{DecisionNeeded: "which credential should the run use? " + synthetic}
-	result := coordinator.finish(context.Background(), escalationInvocation(""), executor.OutcomeEscalated, "summary", nil, nil, brief)
+	result := coordinator.finish(context.Background(), escalationInvocation(""), executor.OutcomeEscalated, "", "summary", nil, nil, brief)
 	if strings.Contains(result.Reason, synthetic) {
 		t.Fatalf("fallback reason retains the credential: %q", result.Reason)
 	}
@@ -145,7 +145,7 @@ func TestFinishEscalatedWithoutLaneTargetRedactsTheFallbackReason(t *testing.T) 
 func TestFinishEscalatedWithoutLaneTargetParksAsNeedsHuman(t *testing.T) {
 	coordinator := escalationCoordinator(t)
 	brief := &courierv1alpha1.EscalationBrief{DecisionNeeded: escalationDecision}
-	result := coordinator.finish(context.Background(), escalationInvocation(""), executor.OutcomeEscalated, "summary", nil, nil, brief)
+	result := coordinator.finish(context.Background(), escalationInvocation(""), executor.OutcomeEscalated, "", "summary", nil, nil, brief)
 	if result.Kind != courierv1alpha1.NativeResultNeedsHuman {
 		t.Fatalf("result kind = %q, want %q", result.Kind, courierv1alpha1.NativeResultNeedsHuman)
 	}
@@ -159,7 +159,7 @@ func TestFinishEscalatedWithoutLaneTargetParksAsNeedsHuman(t *testing.T) {
 		t.Fatalf("a lane with no escalation target carried an escalation brief: %#v", result.Escalation)
 	}
 
-	decision := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeNeedsDecision, "summary", nil, nil, nil)
+	decision := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeNeedsDecision, "", "summary", nil, nil, nil)
 	if decision.Kind != result.Kind || decision.Outcome != result.Outcome {
 		t.Fatalf("fallback ending = %+v, want the needs-decision ending %+v", result, decision)
 	}

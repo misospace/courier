@@ -73,6 +73,19 @@ type LaneProfileSpec struct {
 	// +kubebuilder:validation:Enum=openai;anthropic
 	Transport string `json:"transport,omitempty"`
 
+	// Reasoning declares the reasoning-effort levels the lane's model
+	// requests carry (#1213): a lane-wide default effort with optional
+	// per-role overrides, so two roles can run different effort levels
+	// against the same model and endpoint. It is a request parameter the
+	// lane's transport renders in its own wire format — never a bound on
+	// model behavior — and a transport that cannot express a declared level
+	// reports it as unsupported rather than dropping or downgrading it. An
+	// absent policy leaves every request exactly as it is today. Like the
+	// other policies here, this carries declarations only; internal/harness
+	// resolves them per role and each transport translates them.
+	// +optional
+	Reasoning *ReasoningPolicy `json:"reasoning,omitempty"`
+
 	// Framing is free-text lane context injected into the coordinator prompt:
 	// hardware reality, parallelism guidance, whether a load tool is available.
 	// +optional
@@ -87,6 +100,15 @@ type LaneProfileSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
 	CapacityGroup string `json:"capacityGroup,omitempty"`
+
+	// CapacityParking opts native runs on this lane into resumable capacity
+	// parking (#934): on confirmed provider-capacity exhaustion, an eligible
+	// checkpoint and drained writers are parked outside lane capacity and
+	// resumed after the capacity cooldown, with bounded probes and wake
+	// attempts. Nil leaves every run on its existing terminal capacity-recovery
+	// path, unchanged.
+	// +optional
+	CapacityParking *CapacityParkingPolicy `json:"capacityParking,omitempty"`
 
 	// Context declares the per-role context budgets the harness enforces on
 	// runs in this lane (#243, #295). An absent Context leaves the harness
@@ -157,6 +179,77 @@ type LaneProfileSpec struct {
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +kubebuilder:validation:items:MaxLength=63
 	Skills []string `json:"skills,omitempty"`
+}
+
+// CapacityParkingPolicy is a lane's opt-in resumable capacity-parking policy
+// (#934). It carries declarations only: the operator owns the park record,
+// provider-scoped cooldown/probe with jitter, admission checks, and bounded
+// fallback to the existing capacity-recovery handoff. Zero fields take the
+// documented defaults.
+type CapacityParkingPolicy struct {
+	// MaxParkSeconds bounds how long one park may wait before falling back to
+	// the existing capacity-recovery handoff. Omitted uses the default (3600).
+	// +kubebuilder:default=3600
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=604800
+	// +optional
+	MaxParkSeconds int `json:"maxParkSeconds,omitempty"`
+
+	// MaxWakeAttempts bounds how many times one park may relaunch the run
+	// before falling back to the existing capacity-recovery handoff. Omitted
+	// uses the default (3).
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10
+	// +optional
+	MaxWakeAttempts int `json:"maxWakeAttempts,omitempty"`
+
+	// ProbeIntervalSeconds is the base cadence for bounded provider-scoped
+	// waiting probes while the capacity cooldown is active. Omitted uses the
+	// default (60). A deterministic per-run jitter is added to each probe.
+	// +kubebuilder:default=60
+	// +kubebuilder:validation:Minimum=5
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	ProbeIntervalSeconds int `json:"probeIntervalSeconds,omitempty"`
+}
+
+// ReasoningEffort is one declared reasoning-effort level: Courier's
+// provider-neutral effort vocabulary (#1213). The named type carries the
+// vocabulary's enum on every schema it appears in — the lane default and
+// every per-role override — so an admission-time-rejected value can never
+// reach a transport. Each transport renders a declared level in its own wire
+// format; a transport that cannot express a level reports it as unsupported
+// rather than dropping or downgrading it.
+// +kubebuilder:validation:Enum=minimal;low;medium;high
+type ReasoningEffort string
+
+// The reasoning-effort vocabulary the enum above names. The values are
+// request parameters, never bounds on model behavior; keep them in sync with
+// the marker.
+const (
+	ReasoningEffortMinimal ReasoningEffort = "minimal"
+	ReasoningEffortLow     ReasoningEffort = "low"
+	ReasoningEffortMedium  ReasoningEffort = "medium"
+	ReasoningEffortHigh    ReasoningEffort = "high"
+)
+
+// ReasoningPolicy is a lane's declared reasoning-effort policy (#1213). It
+// carries declarations only: internal/harness resolves them per role and
+// each transport translates them onto its wire format. The zero value
+// declares nothing, and a policy that declares no effort for a role leaves
+// that role's requests exactly as they are today.
+type ReasoningPolicy struct {
+	// Effort is the lane-wide default reasoning effort every role's model
+	// requests carry unless the role overrides it.
+	// +optional
+	Effort ReasoningEffort `json:"effort,omitempty"`
+
+	// Roles maps a coordinator role name to its reasoning-effort override.
+	// An override replaces the lane default for that role; a role the lane
+	// does not name keeps the lane default.
+	// +optional
+	Roles map[string]ReasoningEffort `json:"roles,omitempty"`
 }
 
 // ContextPolicy is a lane's declared context budget for the harness (#243).

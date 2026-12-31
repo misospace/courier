@@ -16,12 +16,21 @@ type testInstallationSource struct {
 	token        string
 	err          error
 	repositories []string
+	publisher    string
+	publisherErr error
 }
 
 func (s *testInstallationSource) InstallationToken(_ context.Context, repository string) (string, time.Time, error) {
 	s.calls++
 	s.repositories = append(s.repositories, repository)
 	return s.token, time.Now().Add(time.Hour), s.err
+}
+
+func (s *testInstallationSource) PublisherLogin(context.Context) (string, error) {
+	if s.publisherErr != nil {
+		return "", s.publisherErr
+	}
+	return s.publisher, nil
 }
 
 func TestNewBrokerInstallationClientValidation(t *testing.T) {
@@ -190,6 +199,10 @@ type changingSource struct{ calls int }
 func (s *changingSource) InstallationToken(_ context.Context, _ string) (string, time.Time, error) {
 	s.calls++
 	return "token-" + string(rune('0'+s.calls)), time.Now().Add(time.Hour), nil
+}
+
+func (s *changingSource) PublisherLogin(context.Context) (string, error) {
+	return "courier-app[bot]", nil
 }
 
 func TestBrokerInstallationClientErrors(t *testing.T) {
@@ -364,6 +377,10 @@ func (s *scopedInstallationTokenSource) InstallationToken(_ context.Context, rep
 		return "", time.Time{}, errors.New("no installation token is minted for this repository")
 	}
 	return token, time.Now().Add(time.Hour), nil
+}
+
+func (s *scopedInstallationTokenSource) PublisherLogin(context.Context) (string, error) {
+	return "courier-app[bot]", nil
 }
 
 // TestBrokerInstallationClientCarriesScopedPerRepositoryTokens proves, at the

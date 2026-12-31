@@ -32,7 +32,6 @@ func TestChartRendersDispatchConfiguration(t *testing.T) {
 
 	enabled := runHelm(t, chartDir, "template", "courier", ".",
 		"--set", "dispatch.enabled=true",
-		"--set", "dispatch.prFixExclusions=true",
 		"--set", "dispatch.baseURL=https://dispatch.example.test/custom-api",
 		"--set", "dispatch.agentName=example-agent",
 		"--set", "dispatch.queueLane=queue-x",
@@ -44,7 +43,6 @@ func TestChartRendersDispatchConfiguration(t *testing.T) {
 	)
 	for _, want := range []string{
 		"--dispatch-enabled=true",
-		"--dispatch-pr-fix-exclusions=true",
 		"--dispatch-base-url=https://dispatch.example.test/custom-api",
 		"--dispatch-agent-name=example-agent",
 		"--dispatch-queue-lane=queue-x",
@@ -58,18 +56,6 @@ func TestChartRendersDispatchConfiguration(t *testing.T) {
 		}
 	}
 
-	defaultExcluded := runHelm(t, chartDir, "template", "courier", ".",
-		"--set", "dispatch.enabled=true",
-		"--set", "dispatch.baseURL=https://dispatch.example.test",
-		"--set", "dispatch.agentName=example-agent",
-		"--set", "dispatch.queueLane=queue-x",
-		"--set", "dispatch.laneProfile=lane-y",
-		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
-	)
-	if strings.Contains(defaultExcluded, "--dispatch-pr-fix-exclusions") {
-		t.Fatal("Dispatch-enabled chart output unexpectedly contains PR-fix exclusion flag")
-	}
-
 	disabled := runHelm(t, chartDir, "template", "courier", ".", "--set", "dispatch.enabled=false")
 	for _, unwanted := range []string{
 		"--dispatch-enabled",
@@ -79,12 +65,49 @@ func TestChartRendersDispatchConfiguration(t *testing.T) {
 		"--dispatch-lane",
 		"--dispatch-poll-interval",
 		"--dispatch-http-timeout",
-		"--dispatch-pr-fix-exclusions",
 		"DISPATCH_AGENT_TOKEN",
 	} {
 		if strings.Contains(disabled, unwanted) {
 			t.Fatalf("Dispatch-disabled chart output unexpectedly contains %q", unwanted)
 		}
+	}
+}
+
+// TestChartRendersDeprecatedPRFixExclusionsArg pins the compatibility
+// surface of the retired PR-fix wire exclusions (#1169 review): a deployment
+// that still passes --dispatch-pr-fix-exclusions through manager args must
+// keep rendering, because cmd/main.go registers the flag as a deprecated
+// no-op and the chart's flag registries pin it like every other registered
+// flag. The chart never appends the flag itself.
+func TestChartRendersDeprecatedPRFixExclusionsArg(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	rendered := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.queueLane=queue-x",
+		"--set", "dispatch.laneProfile=lane-y",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.tokenSecret.key=agent-token",
+		"--set-string", "controllers.main.containers.main.args={--dispatch-pr-fix-exclusions=true}",
+	)
+	args := managerContainerArgs(t, rendered)
+	found := false
+	for _, arg := range args {
+		if arg == "--dispatch-pr-fix-exclusions=true" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("rendered manager args dropped the operator-supplied deprecated PR-fix exclusion flag:\n%v", args)
 	}
 }
 
@@ -904,7 +927,7 @@ func TestChartManagerRawArgParseBoundary(t *testing.T) {
 	)
 	args := managerContainerArgs(t, rendered)
 	resolved, reachedEnd := parseGoFlagArgs(t, args, map[string]bool{
-		"dispatch-enabled": true, "dispatch-pr-fix-exclusions": true,
+		"dispatch-enabled":     true,
 		"label-source-enabled": true, "leader-elect": true,
 		"rebase-model-assist": true, "secure-mode": true, "zap-devel": true,
 	})
@@ -1136,7 +1159,7 @@ func TestChartManagerEffectiveArgvAfterParsedRegion(t *testing.T) {
 	runHelm(t, chartDir, "dependency", "build")
 
 	bools := map[string]bool{
-		"dispatch-enabled": true, "dispatch-pr-fix-exclusions": true,
+		"dispatch-enabled":     true,
 		"label-source-enabled": true, "leader-elect": true,
 		"rebase-model-assist": true, "secure-mode": true, "zap-devel": true,
 	}
@@ -1920,6 +1943,238 @@ func TestChartRendersMultipleLaneBindings(t *testing.T) {
 		if strings.Contains(out, unwanted) {
 			t.Fatalf("multi-lane chart output unexpectedly contains %q", unwanted)
 		}
+	}
+}
+
+// TestChartRendersDispatchFallbackQueueLanes pins the rendering of a lane
+// binding's fallback queue lanes. A single implicit binding keeps the bare
+// shorthand so its durable source identity does not change; explicit and
+// multi-binding forms carry the resolved agent identity.
+func TestChartRendersDispatchFallbackQueueLanes(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.lanes[0].queueLane=frontier",
+		"--set", "dispatch.lanes[0].laneProfile=frontier",
+		"--set", "dispatch.lanes[0].fallbackQueueLanes[0]=local",
+		"--set", "dispatch.lanes[0].fallbackQueueLanes[1]=remote",
+	)
+	for _, want := range []string{
+		"--dispatch-queue-lane=frontier",
+		"--dispatch-lane=frontier",
+		"--dispatch-fallback-queue-lanes=local,remote",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("chart output is missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "--dispatch-lane-binding") {
+		t.Fatalf("single implicit fallback binding unexpectedly uses lane-binding form:\n%s", out)
+	}
+
+	out = runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.lanes[0].queueLane=frontier",
+		"--set", "dispatch.lanes[0].laneProfile=frontier",
+		"--set", "dispatch.lanes[1].queueLane=normal",
+		"--set", "dispatch.lanes[1].laneProfile=default",
+		"--set", "dispatch.lanes[1].fallbackQueueLanes[0]=local",
+	)
+	if !strings.Contains(out, "--dispatch-lane-binding=normal:default:example-agent-normal:local") {
+		t.Fatalf("chart output is missing the derived-agent fallback binding arg:\n%s", out)
+	}
+
+	out = runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.lanes[0].queueLane=frontier",
+		"--set", "dispatch.lanes[0].laneProfile=frontier",
+		"--set", "dispatch.lanes[0].agentName=courier-frontier",
+		"--set", "dispatch.lanes[0].fallbackQueueLanes[0]=local",
+	)
+	if !strings.Contains(out, "--dispatch-lane-binding=frontier:frontier:courier-frontier:local") {
+		t.Fatalf("chart output is missing the explicit-agent fallback binding arg:\n%s", out)
+	}
+
+	out = runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.lanes[0].queueLane=frontier",
+		"--set", "dispatch.lanes[0].laneProfile=frontier",
+		"--set-string", "dispatch.lanes[0].fallbackQueueLanes[0]= local ",
+	)
+	if !strings.Contains(out, "--dispatch-fallback-queue-lanes=local") {
+		t.Fatalf("chart output did not trim the fallback queue lane:\n%s", out)
+	}
+	if strings.Contains(out, "--dispatch-lane-binding") {
+		t.Fatalf("single implicit fallback binding unexpectedly uses lane-binding form:\n%s", out)
+	}
+}
+
+// TestChartRendersDispatchFallbackQueueLanesEmptyKeepsBindingForm pins that a
+// binding without fallback queue lanes keeps the binding arg it always had:
+// the fallback segment never appears on its own.
+func TestChartRendersDispatchFallbackQueueLanesEmptyKeepsBindingForm(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.lanes[0].queueLane=frontier",
+		"--set", "dispatch.lanes[0].laneProfile=frontier",
+		"--set", "dispatch.lanes[0].agentName=courier-frontier",
+	)
+	if !strings.Contains(out, "--dispatch-lane-binding=frontier:frontier:courier-frontier") {
+		t.Fatalf("chart output is missing the plain binding arg:\n%s", out)
+	}
+	for _, unwanted := range []string{
+		"--dispatch-lane-binding=frontier:frontier:courier-frontier:",
+		"--dispatch-fallback-queue-lanes",
+	} {
+		if strings.Contains(out, unwanted) {
+			t.Fatalf("chart output unexpectedly contains %q", unwanted)
+		}
+	}
+}
+
+// TestChartRendersDispatchShorthandFallbackQueueLanes pins the shorthand
+// rendering: the fallback queue lanes of the single queue lane become their
+// own manager arg, next to the queue lane and the LaneProfile.
+func TestChartRendersDispatchShorthandFallbackQueueLanes(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.queueLane=frontier",
+		"--set", "dispatch.laneProfile=frontier",
+		"--set", "dispatch.fallbackQueueLanes[0]=local",
+		"--set", "dispatch.fallbackQueueLanes[1]=remote",
+	)
+	for _, want := range []string{
+		"--dispatch-queue-lane=frontier",
+		"--dispatch-lane=frontier",
+		"--dispatch-fallback-queue-lanes=local,remote",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("chart output is missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestChartRejectsInvalidDispatchFallbackQueueLanes pins the refusals: a
+// blank fallback lane, a repeated fallback lane, a fallback lane that repeats
+// the queue lane it follows, and a fallback lane on a dedicated rebase
+// executor all fail the render instead of reaching the manager.
+func TestChartRejectsInvalidDispatchFallbackQueueLanes(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	base := []string{
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+	}
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "blank fallback lane rejected",
+			args:    []string{"--set", "dispatch.lanes[0].queueLane=frontier", "--set", "dispatch.lanes[0].laneProfile=frontier", "--set", "dispatch.lanes[0].fallbackQueueLanes[0]="},
+			wantErr: "must not name a blank queue lane",
+		},
+		{
+			name:    "whitespace fallback lane rejected",
+			args:    []string{"--set", "dispatch.lanes[0].queueLane=frontier", "--set", "dispatch.lanes[0].laneProfile=frontier", "--set-string", "dispatch.lanes[0].fallbackQueueLanes[0]=   "},
+			wantErr: "must not name a blank queue lane",
+		},
+		{
+			name:    "repeated fallback lane rejected",
+			args:    []string{"--set", "dispatch.lanes[0].queueLane=frontier", "--set", "dispatch.lanes[0].laneProfile=frontier", "--set", "dispatch.lanes[0].fallbackQueueLanes[0]=local", "--set", "dispatch.lanes[0].fallbackQueueLanes[1]=local"},
+			wantErr: "duplicate fallback queue lane",
+		},
+		{
+			name:    "fallback lane repeating the queue lane rejected",
+			args:    []string{"--set", "dispatch.lanes[0].queueLane=frontier", "--set", "dispatch.lanes[0].laneProfile=frontier", "--set", "dispatch.lanes[0].fallbackQueueLanes[0]=frontier"},
+			wantErr: "repeats the queueLane of its dispatch.lanes entry",
+		},
+		{
+			name:    "fallback lane on a rebase executor rejected",
+			args:    []string{"--set", "dispatch.lanes[0].queueLane=rebase-lane", "--set", "dispatch.lanes[0].laneProfile=rebase", "--set", "dispatch.lanes[0].agentName=courier-rebase", "--set", "dispatch.lanes[0].rebaseExecutor=true", "--set", "dispatch.lanes[0].fallbackQueueLanes[0]=local"},
+			wantErr: "cannot declare fallbackQueueLanes",
+		},
+		{
+			name:    "blank shorthand fallback lane rejected",
+			args:    []string{"--set", "dispatch.queueLane=frontier", "--set", "dispatch.laneProfile=frontier", "--set", "dispatch.fallbackQueueLanes[0]="},
+			wantErr: "must not name a blank queue lane",
+		},
+		{
+			name:    "repeated shorthand fallback lane rejected",
+			args:    []string{"--set", "dispatch.queueLane=frontier", "--set", "dispatch.laneProfile=frontier", "--set", "dispatch.fallbackQueueLanes[0]=local", "--set", "dispatch.fallbackQueueLanes[1]=local"},
+			wantErr: "duplicate fallback queue lane",
+		},
+		{
+			name:    "shorthand fallback lane repeating the queue lane rejected",
+			args:    []string{"--set", "dispatch.queueLane=frontier", "--set", "dispatch.laneProfile=frontier", "--set", "dispatch.fallbackQueueLanes[0]=frontier"},
+			wantErr: "repeats dispatch.queueLane",
+		},
+		{
+			name:    "shorthand fallback lanes with lane bindings rejected",
+			args:    []string{"--set", "dispatch.lanes[0].queueLane=frontier", "--set", "dispatch.lanes[0].laneProfile=frontier", "--set", "dispatch.fallbackQueueLanes[0]=local"},
+			wantErr: "cannot be combined with dispatch.lanes",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			out, err := runHelmOutput(t, chartDir, append(append([]string{"template", "courier", "."}, base...), test.args...)...)
+			if err == nil {
+				t.Fatalf("expected helm template to fail, but it succeeded:\n%s", out)
+			}
+			if !strings.Contains(out, test.wantErr) {
+				t.Fatalf("helm template failed without the expected message %q:\n%s", test.wantErr, out)
+			}
+		})
 	}
 }
 

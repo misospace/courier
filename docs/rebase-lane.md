@@ -91,9 +91,10 @@ binary takes an explicit branch before workspace preparation:
     A build failure in a PR-touched path is a semantic verdict; a failure only
     outside them predates the replay and does not block publication. A failed
     build whose output overflowed the capture bounds (4 MiB stdout / 1 MiB
-    stderr) stops publication instead: the discarded tail may carry the
-    PR-touched-path error, so incomplete evidence never yields an unrelated
-    verdict.
+    stderr), that did not complete within its check deadline, or that failed
+    without naming any attributable source path (an environmental refusal such
+    as a newer required toolchain) stops publication instead: incomplete
+    evidence never yields an unrelated verdict.
 5. **Publication** is `git push --force-with-lease=refs/heads/<branch>:<head>`
    to the existing PR branch and nothing else. The branch must still carry the
    leased head at push time; a concurrent writer's push is refused, never
@@ -480,9 +481,15 @@ refusal, and the attempt stops for a human with the
 attempted-and-did-not-resolve summary. When the conflict set includes
 `go.mod`/`go.sum` and the `go` tool exists, the allowlisted `go mod tidy`
 runs once inside the workspace after the resolution is written, and its
-outputs are staged again. A tidy failure leaves the conflict unresolved. A
-resolver transport failure is a `failed` attempt, never a semantic
-conflict, so the source's failure policy, not a human queue, governs it.
+outputs are staged again. A tidy failure leaves the conflict unresolved. An
+environmental failure — an expired deadline, or a module-resolution, proxy,
+or network refusal, including any failure that cannot be attributed to the
+content — ends the attempt as a `failed` outcome with no human-decision
+report. A failure that is a verdict on the resolved content — the resolved
+`go.mod` does not parse, carries no module declaration, or names a malformed
+module path — remains a semantic conflict that stops for a human. A resolver
+transport failure is a `failed` attempt, never a semantic conflict, so the
+source's failure policy, not a human queue, governs it.
 The episode's model-assisted attempt is reported on the
 `rebase.model.assist` run event (model, turns, files, token usage), for
 published and unresolved endings alike.

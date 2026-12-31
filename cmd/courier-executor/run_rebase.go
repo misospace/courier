@@ -95,10 +95,31 @@ func runRebaseMode(ctx context.Context, report reporter, cfg config) int {
 		// governs any reissue, and the remote branch was never mutated.
 		report.terminate(termination{Phase: "Failed", Result: "failure", ExitCode: exitFailed, Reason: outcome.Reason, Category: terminalCategoryVerifierRejection})
 		return exitFailed
+	case rebase.OutcomeFailed:
+		category, capacityHandoff := rebaseFailureEnding(outcome)
+		if capacityHandoff {
+			report.terminate(report.availabilityRecoveryTermination(ctx, workspace, cfg, cfg.HeadSHA, category, outcome.Reason))
+			return exitNeedsHuman
+		}
+		report.terminate(termination{Phase: "Failed", Result: "failure", ExitCode: exitFailed, Reason: outcome.Reason, Category: category})
+		return exitFailed
 	default:
 		report.terminate(termination{Phase: "Failed", Result: "failure", ExitCode: exitFailed, Reason: outcome.Reason, Category: terminalCategoryUnknown})
 		return exitFailed
 	}
+}
+
+func rebaseFailureEnding(outcome rebase.Result) (courierv1alpha1.TerminalDiagnosticCategory, bool) {
+	if outcome.ResolverUnavailable {
+		// Only a pre-delta failure takes the capacity handoff: a failure
+		// after a delta already started a turn, so re-offering it would
+		// repeat that turn.
+		if outcome.ResolverRetryable && !outcome.ResolverStarted {
+			return terminalCategoryProviderUnavailable, true
+		}
+		return terminalCategoryModelTransportError, false
+	}
+	return terminalCategoryUnknown, false
 }
 
 // rebaseRefusalEvidence builds the bounded, redacted refusal evidence the

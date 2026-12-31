@@ -248,6 +248,144 @@ The coordinator writes its declaration there; it is control metadata, not a
 repository file. This avoids stale declarations without wiping `.courier` or
 manipulating the git index. Scratch is disposable, not a checkpoint.
 
+### The fix-pr follow-up summary
+
+A fix-pr round on an existing pull request posts one follow-up summary
+comment on that pull request. It posts the summary before it creates the fix
+commit and pushes. The summary names the head the round started from and the
+review findings it addresses, describes the changes it prepared, and reports
+the local validation it completed. It claims nothing about a commit that does
+not exist yet, about the publication, about CI, or about a review result.
+
+The order is the contract: local validation, then the summary, then the
+commit, then the push. A summary that arrives after the push describes the
+preceding round, so a reader can mistake it for an answer to the findings
+that the new head raised. A round whose commits already exist posts the
+summary before the push and never rewrites history to reorder them.
+
+One summary describes the whole round. A publication that carries several
+commits therefore carries one summary. A round that prepares no change posts
+none. A run that opens a pull request of its own (resolve-issue, contribute)
+gets no such instruction, because it has no prior head and no prior finding
+to name.
+
+The summary carries the round's marker as its exact first line: Courier's own
+notice marker. The native marker's identity is the run that owns the round and
+the head the round prepared; the legacy marker's identity is the run beside the
+executor attempt that composed the goal, documented below. The marker is what
+makes the summary this round's own, and it answers one question: has this work
+already been summarised? A round that prepared the same work keeps the marker
+and therefore recognizes the summary it already published, while a round that
+prepared different work — a retry after the control pod lost the previous
+attempt's local tree — carries a different marker and posts its own summary
+instead of inheriting the lost attempt's description of the round. The next
+round on the same pull request runs under a new run and a new marker.
+Because it rides Courier's notice marker, a consumer that must not read
+Courier's own writes as participant feedback never reads the summary as a
+reviewer's comment.
+
+The marker also settles the ambiguous post. Before it posts, the coordinator
+reads the pull request's comments and looks for a comment whose first line is
+the marker; such a comment means the summary already landed, so the round
+posts nothing and continues with the commit and the push. A post whose
+response is lost is the same case: the coordinator reads the comments again
+before it retries, and posts again only when no comment carries the marker. A
+listing it could not read completely is not proof that the summary is missing,
+so a round never posts on that reading alone. A marker match counts only when
+the comment's author is the run's own publishing identity; a match with
+unverified provenance is inconclusive and withholds rather than claiming a
+receipt.
+
+The summary is a coordinator instruction, not an executor notice. The
+executor's own outcome notices (coverage, escalation) are published by the
+executor after the run ends, and they never carry this summary. A summary
+comment is never proof that the work was published. The run's evidence still
+requires the pushed head that the forge observes.
+
+The legacy executor composes the instruction, because only that path's
+coordinator can act on it. Its model holds the run's configured forge
+capability, and only that capability writes the comment. The legacy marker
+carries the run beside the identity of the executor process that composed the
+goal: the legacy summary posts before the fix commit exists, so no prepared
+head can ride it, and the attempt identity is what distinguishes regenerated
+attempts. A retry that resumes the same session keeps the marker and still
+recognizes the summary it posted, while a relaunch under the same run — one
+whose re-adopted workspace lost the previous attempt's local work — carries a
+fresh marker and posts its own summary instead of inheriting the lost
+attempt's description of the round.
+
+The native control pod's model-facing forge surface is read-only, so the
+native path does not ask the model to post. Instead, trusted control posts
+the summary itself through the publisher's comment seam before the
+publication: the broker's policy engine confirms the pinned pull request
+identity and exact live head before the forge write and re-verifies after
+it. The model-facing forge surface stays read-only; the summary travels the
+trusted control route, never a model-callable write. A publisher without
+the comment seam posts no summary — the seam is additive.
+
+The native round's summary carries the content the model declares in its
+changes declaration: the review findings the round addressed, the changes it
+prepared, and the local validation it completed, in the model's own bounded
+words. The summary is required on a fix-pr changes declaration — the posted
+summary must name the findings, the changes, and the validation, so a
+declaration without a usable summary is refused and the run gets its
+clarification turn rather than a generic fallback — and it is refused outside
+a fix-pr run and on any outcome but `changes`. A declared text that carries
+Courier's own notice marker is refused with the declaration, and the renderer
+never uses one either, so a model-authored marker never sits inside Courier's
+notice.
+
+The round posts one summary, and the declared summary wins: nothing posts a
+generic summary ahead of it, so no earlier comment occupies the round's
+marker and suppresses the declared one under the marker reconciliation.
+
+The native fix-pr round publishes once, after its summary: a fix-pr round
+publishes only behind its declared round summary, and its delegated briefs
+integrate into the local integration tree and stay there until that
+publication. A declared ending other than changes never publishes the
+round's work — the run loop refuses such a declaration over a round that
+holds locally integrated work, when the publisher's work-checker seam can
+report it, and injects its clarification turn, teaching the changes shape
+that publishes behind the round's summary — and if the declaration stands
+after the clarification bound, the declared outcome is never overridden and,
+when the seam can report the work, the reason records that it was not
+published and remains only in the pod's local integration tree. A control pod that dies
+before any publication still loses the round's integrated work — the price
+of a summary that is the round's own and that lands before the round's
+first push. Every other mode keeps its per-brief publish cadence.
+
+Because a fix-pr round's work is local until it publishes, the round's briefs
+are not durably complete until then. The durable checkpoint records a brief
+only once its work is published, so a checkpoint never presents a commit that
+exists only in a lost local tree as completed work for a recovery coordinator
+to skip; the round records its briefs, with the confirmed published head, at
+every fix-pr publication — the declared changes publication and the
+soft-stop publication alike.
+
+The operator soft-stop ending derives its outcome from the world the pod can
+see, not from the remote work ref alone. A live work ref holding a tip beyond
+the admission anchor is one ground for a derived changes outcome, and so is
+the control pod's own integration tree holding work the remote never
+received. A soft stop publishes such locally integrated work only when the
+round's final turn declared a summary: the publication is the round's first
+push, and a fix-pr round publishes only behind its declared round summary,
+which posts before the push carrying the round summary the model declared on
+its final turn. A stop that ended the round before a valid declaration
+existed publishes nothing — a summary the round never declared is never
+fabricated in its place — so the ending parks NeedsHuman and records that
+the work remains only in the pod's local integration tree; the latch owns
+the ending, not the summary's content — the outcome stays world-derived and
+a declared outcome never overrides it. A soft stop that only re-confirms an
+already-published tip posts nothing, because that round already posted its
+summary. A resumed incarnation re-confirms an already-published tip
+idempotently.
+The native path also suppresses the summary when a declared changes
+outcome has no integrated work behind it, so a no-change attempt posts
+none; and its marker reconciliation reads the comment listing through a
+trusted route that only ever carries the authenticated publisher's own
+comments, so a marker match with unverified provenance never suppresses the
+post.
+
 ### Terminal states
 
 A coordinator run ends after one of:
@@ -556,7 +694,8 @@ on the run branch; the declaration never substitutes for that check (#169):
       evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
       that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
       pull request merged, republishes with the fresh evidence; a definite non-resolution, a permanently
-      unreadable reading, or CI no longer verified green on the settled head parks; a transiently pending
+      unreadable reading, or CI no longer verified green on the settled head ends as an operational
+      failure returned for repair (#1225), never a human park; a transiently pending
       check set, a failed observation, or a forge review re-read that never completed (the world was
       never observed, so it proves nothing) keeps the report pending under the ordinary report-retry
       cadence. A changes-requested decision is never retired by a different commit, and
@@ -581,41 +720,49 @@ on the run branch; the declaration never substitutes for that check (#169):
       comment keeps standing as feedback. The
       durable wait record is written before the post, so a failed patch or a
       controller restart never posts a second notice, and a post lost after the
-      record ends in the bound's park, not a replay. The run holds its verification
+      record ends in the bound's ending, not a replay. The guard is per round
+      and survives reissue: a fresh run holds no status record, so the posted
+      notice itself is the durable guard — the classification flags an
+      answered round that already carries a follow-up notice on the forge, and
+      a reissued attempt on the same head ends as an operational failure
+      instead of posting the notice again. A timed notice on an earlier
+      round does not suppress a new one. The run holds its verification
       wait, re-reading the forge review state as fresh evidence on every wake under
       the same settlement gate: a resolved reading settles the already-addressed
-      outcome, a definite non-resolution parks, and once
-      the wall-clock bound passes without an answer the run parks for an operator —
+      outcome, and once
+      the wall-clock bound passes without an answer the run ends as an operational failure returned for repair (#1225) —
       the bound is evaluated on every wake, including wakes whose check set is
       pending or flapping and wakes whose observation itself failed, so a sustained
       forge outage cannot pin the run past the bound it promised. A forge read that never completed while the bound
       remains keeps the existing wait — it reposts no notice, starts no second
-      generation, and launches no worker — and parks only on a permanent read
+      generation, and launches no worker — and ends only on a permanent read
       failure or an exhausted window. The follow-up is one generation — no retry loop, no
-      second notice — and every failure of the route fails closed to the ordinary
-      park: no configured comment identity (no follow-up channel), a refused post,
+      second notice — and every failure of the route ends as an operational failure
+      instead of a human park: no configured comment identity (no follow-up channel), a refused post,
       an unanswered round, an unreported pull request author, a self-round, a
       comment-only review the forge reports against a commit other than the observed
       head, or a listing the forge does not time. The human head-approval settlement
       gate is
       unchanged: the follow-up never settles without an approval and never retires
       a changes request. Every other non-settling
-      outcome parks for an operator via **NeedsHuman** so an unchanged run never silently replays:
-      a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
+      outcome ends as an operational failure or no progress via **Failed** — the item returns to the
+      source's queue for repair under its own attempt policy, never silently replayed and never a human
+      decision (#1225): a definite reading that is not a positive resolution — unresolved feedback, or an unknown state such as
       comment-only, decisionless, bot-only approval outside the trust policy, an approval on a stale commit, an approval the
       forge does not attribute to a repository relationship, an approval from a reviewer the repository's trust policy does not
       list, an approval on the trusted path by a reviewer that is the pull request's own author, an approval on the trusted path
       whose independence cannot be verified because the forge reported no author, or feedback
        newer than the last head approval — and a read that permanently could not be
        taken (absent resolver, or a failed listing, page-cap hit, or moved head) alike. The
-       source's cooldown re-offer is never used for these readings: a wait reactivation re-offers the item to a
-       full worker run — uncapped for consecutive waits on the PR-fix queue — replaying the unchanged
-       declaration against worker capacity without new evidence or a human decision. A forge read that
-       never completed transiently (a rate limit or transport failure) is not one of these parks: the
+       source's queue considers the item for repair under its own attempt policy: a failed report
+       re-queues eligible PR-fix work, and the source's stagnation budget bounds consecutive
+       no-progress attempts, so the unchanged declaration is never replayed against worker capacity
+       without the source's own policy governing it. A forge read that
+       never completed transiently (a rate limit or transport failure) is not an ending: the
        coordinator exited before Verifying, which reserves no worker capacity, so the run holds the
        verification wait it is already in and retries the read alone on the loop's ordinary cadence,
        publishing nothing until fresh evidence decides. That retry is bounded: the first incomplete read
-       anchors a wall-clock window, and the run parks the moment the failure turns permanent or the
+       anchors a wall-clock window, and the run ends as an operational failure the moment the failure turns permanent or the
        window passes without a completed read, because an endpoint that stays unavailable would
        otherwise pin a non-terminal run — and its source item — indefinitely.
        A retained pre-migration
@@ -1043,6 +1190,47 @@ and the deadline is recomputed from durable per-run evidence, so it survives
 controller restarts. A transient rate limit never carries the hint — its
 `Retry-After` belongs to in-process retry policy. Operators may inspect the
 `CapacityRecovery` condition and LaneProfile `capacityCooldown` status.
+
+Native runs on a lane with `LaneProfile.spec.capacityParking` can use resumable
+capacity parking (#934). The policy is opt-in. A confirmed native
+`capacity_exhausted` ending with a bounded checkpoint and trusted `empty` or
+`pushed` workspace-safety evidence parks before terminal settlement when every
+other run pod and writer is drained. The run record stores
+`status.capacityPark` with the park state, parked time, wait reason, checkpoint
+validity and canonical digest, last remote-confirmed commit, source-ownership
+posture, ownership expiry, wake attempts, wake reason, and recovery result. The
+operator releases lane capacity by moving the run to `BlockedExternal` outside
+the admitted count, and it deletes the terminated run pods after it persists
+that record. The harness records that exhausted checkpoint only for an opted-in lane, so a
+lane without the policy keeps its existing capacity ending. A run without a
+valid checkpoint, with dirty or unknown workspace evidence, or with no safe
+capture path uses the existing fenced capacity-recovery handoff unchanged.
+
+Parking keeps source ownership and execution capacity separate. An adapter may
+implement the optional `source.CapacityOwnershipRetainer` capability. The
+operator renews the fenced ownership proof throughout the wait and requires an
+expiry inside the park bound. The raw receipt stays in status, and the park
+record carries only its digest and the bounded source generation. If the
+adapter cannot retain ownership, or a renewal becomes stale, unsupported, or
+unavailable, the park abandons to the existing capacity-recovery settlement. A
+settled park may mark the checkpoint eligible for the successor only when the
+checkpoint is valid. The successor receives an immutable `spec.resume` record.
+It may use that checkpoint only after a fresh valid claim matches the immutable
+goal, repository, branch, model and context digest, and source work identity. A
+mismatch, corrupt checkpoint, newer generation, changed head, or cancellation
+discards the resume record and preserves the observed reason for audit.
+
+Wake is bounded. The operator probes only at `nextProbeAt` with deterministic
+jitter, requires current lane admission and concurrency, no active capacity
+cooldown or external-capacity block, unchanged model and context compatibility,
+a valid ownership proof, and no operator suspension or cancellation. Each wake
+increments `wakeAttempts` and returns the same run to `Claimed` without spending
+a source claim, a code-repair attempt, or a model call. Provider waiting never
+counts as model stagnation or consumes the declared coordination budget. Park
+age and wake attempts have configured bounds. At either bound, a failed
+renewal, or a stale checkpoint the run falls back to the existing handoff. The
+operator read API projects the bounded `capacityPark` view with waiting reason,
+checkpoint validity, parked age, wake reason, and recovery result.
 
 Opt-in external capacity admission (#981) gates the same capacity identity on a
 provider's *observed* remaining quota rather than a run's exhaustion report.
@@ -1667,13 +1855,28 @@ non-goal.
 deletes the pod. On acceptance, the latch blocks new brief dispatches only;
 shell, brief cancellation, and forge tools stay available so the model can run
 final local validation, commit, and declare `changes`. Every in-flight brief
-reaches terminal, integrates, and publishes, preserving live partial work in
-each per-brief commit. After the last in-flight brief integrates, the model turn
-loop ends, then a dedicated soft-stop finish path reconciles status debt, flushes
+reaches terminal and integrates, preserving live partial work in each per-brief
+commit; every mode but fix-pr publishes each integrated brief as it completes,
+and a fix-pr round publishes once when it ends — only behind its declared
+round summary. After the last in-flight brief
+integrates, the model turn loop ends, then a dedicated soft-stop finish path
+reconciles status debt, flushes
 active operations, and derives the outcome from the world rather than trusting a
 model declaration: `changes` iff the run's work ref holds a tip beyond the
-admission anchor, then republish through the broker (whose re-confirm is
-idempotent); otherwise `no_change_needed`. A broker publication block promotes
+admission anchor or the control pod's own integration tree holds work the
+remote never received, then republish through the broker (whose re-confirm is
+idempotent); a fix-pr round publishes such local work only behind its
+declared round summary, and a stop over integrated work with no declared
+summary parks NeedsHuman and records the unpublished work. Integrated fix-pr work is staged on the run's staging ref (`courier/staged/<run UID>`) on the work
+repository by the broker's import step, moving only that ref — never the pinned work ref, never a
+pull request head, and never a published checkpoint — as it integrates and again on any
+pre-publication ending; staging imposes no base-ancestry requirement, so a base advance during
+the run preserves rather than discards prepared work, and publication remains the gate that
+re-syncs against the live base. A pod loss retains the work on the remote rather than in the control
+pod's tree or the broker's private store; a relaunch seeds from the live world, then restores the
+staged head into its integration tree before any dispatch, keeping the live seed as publication
+evidence; otherwise
+`no_change_needed`. A broker publication block promotes
 the outcome to `blocked_external`. The latch, not the model, owns this decision
 and enforces exit.
 
@@ -1742,8 +1945,8 @@ admission is never missed) settle `Refused` immediately. A retryable phase also
 waits behind the run's own unsettled lifecycle report — requeueing the source's
 work before the run has reported its ending would move source state out from under
 an in-flight report — so the request defers, not refuses, until the report lands.
-This is the same settled-report duty (`Published`, `Superseded`, or
-`PermanentRefusal`) that gates reap, so a run parked behind a pending or
+This is the same settled-report duty (`Published`, `Superseded`,
+`PermanentRefusal`, or `NotRequired`) that gates reap, so a run parked behind a pending or
 source-unsupported report defers retry exactly as it defers reap, staying parked
 without a timer until the operator's existing lifecycle-report retry resolves it;
 retry never advances past a report the run itself is not yet allowed to be reaped
@@ -1844,9 +2047,20 @@ world wins on conflict.
   briefs with their compact handoffs (`id`, summary, commit). PR/phase state,
   branch, and last-pushed commit belong to ordinary run status and are recovered
   or verified from the external world where applicable; they are not checkpoint
-  fields. Compact handoffs keep this well under etcd's ~1.5 MB object limit.
-  The current `Checkpoint` type and trusted status contract are detailed in
-  [HARNESS.md](./HARNESS.md).
+  fields. A brief is recorded as completed only once its work is published: a
+  commit that exists only in a control pod's local tree is not world state, and
+  a checkpoint that presented it as completed would tell a resumed coordinator
+  to skip work the world never received. Compact handoffs keep this well under
+  etcd's ~1.5 MB object limit. The current `Checkpoint` type and trusted status
+  contract are detailed in [HARNESS.md](./HARNESS.md).
+
+  A capacity-parked resume carries a validated checkpoint into a fresh model
+  session through the goal contract and `COURIER_RESUME_CHECKPOINT_JSON`. Trusted
+  control seeds the completed briefs and consumed budget, so the new session
+  cannot re-use a completed brief ID or reset its budget. Provider park wait
+  time does not count against the wall clock. A checkpoint never claims that
+  uncommitted workspace bytes were captured. Only `empty` or `pushed` trusted
+  workspace-safety evidence makes it eligible for parking.
 - **Re-read on resume (the world):** git branch and commits, PR state, CI status,
   source/dispatch state. Never checkpointed; always looked up.
 - **Workspace: ephemeral `emptyDir`,** rebuilt from git on every start. Nothing
@@ -2488,8 +2702,12 @@ wire and read the model-metadata entry for the gateway-visible id, falling
 back to the binding's own spelling only when the gateway lists no such entry,
 so a gateway that lists bare model names serves a prefixed binding; the
 binding identity in telemetry, capability names, and the run's pinned model
-surface stays the configured pair. A gateway status failure names the
-gateway-visible id the request carried, so a rejected startup probe reports
+surface stays the configured pair. When the gateway lists several rows for one
+spelling, the verified limit is the smallest positive limit across the rows of
+the deciding spelling (the gateway-visible id, or the binding's own spelling as
+fallback), independent of the gateway's listing order, and a row in that set
+without a positive limit fails the read closed. A gateway status failure names
+the gateway-visible id the request carried, so a rejected startup probe reports
 which id was refused rather than only that authorization failed. The
 harness-owned default client behind both transports carries a first-byte
 stall bound (#754): a gateway that accepts the connection and never produces a
@@ -2557,11 +2775,18 @@ Every `followup-pr` handout is authorized against the resolved Dispatch
 bindings before acceptance (#761). The item's `originalClaimant` — the
 Dispatch identity that originally claimed the PR-fix work, supplied by the
 ownership-evidence contract (misospace/dispatch#1569) — must name a claimant
-present in the configured binding map (`agentName → queueLane`, built once
-from `resolveDispatchBindings`). For fix-pr work that claimant's configured
-queue lane must also equal the receiving connector's own queue lane by exact
-string equality. This preserves cross-agent repair inside one lane (local,
-cloud, and hyper consumers sharing the normal lane repair each other's PRs)
+present in the configured binding map (`agentName → configured queue lanes`,
+the binding's own queue lane followed by its fallback queue lanes, built once
+from `resolveDispatchBindingsWithFallbacks`). For fix-pr work that claimant's
+configured queue lanes must also contain the queue lane the offer actually
+came from, by exact string equality. The source queue lane is the lane that
+served the offer: the lane polled during discovery, the lane the work
+descriptor names at every later boundary, and the connector's own lane for a
+legacy descriptor that names none. A queue lane the connector does not poll
+is refused before the evidence is read, because work from another lane is
+never this connector's to execute. This preserves cross-agent repair inside
+one lane (local, cloud, and hyper consumers sharing the normal lane repair
+each other's PRs)
 while rejecting normal-to-frontier and frontier-to-normal repair in both
 directions and any claimant outside the configured bindings; LaneProfile names
 are never Dispatch queue-lane identities, and no alias normalization or prefix
@@ -2579,11 +2804,11 @@ rebase handout and drove the fail-closed waiting-external park loop (#786).
 A rebase-capable connector (#886) — one that declares the `rebase-executor:1`
 capability without the rebase-only work scope, so the owning lane can execute
 the mechanical rebase alongside its ordinary work — is not that exception:
-REBASE-marked work keeps full lane equality there, so the handout is admitted
-only by the connector whose queue lane owns the claimant.
+REBASE-marked work keeps full lane containment there, so the handout is
+admitted only by the connector whose configured queue lanes own the claimant.
 Evidence stays required on that path — a REBASE-marked offer whose claimant is
 absent or outside the bindings is still declined by ownership — and every
-other attempt keeps full lane equality: a REBASE-marked offer reaching a
+other attempt keeps full lane containment: a REBASE-marked offer reaching a
 connector that never declared the capability keeps the full verdict, so a
 cross-lane or evidence-less claimant is declined by ownership first and a
 same-lane one passes ownership only to meet the rebase classification's
@@ -2614,7 +2839,7 @@ acknowledgement, and pre-launch boundaries apply the membership-only verdict
 to rebase-marked attempts, keyed on the same per-binding rebase-executor
 configuration — negotiation itself is enforced fail-closed at discovery, and
 withdrawing the configuration returns a rebase-marked attempt to the full gate
-at the next boundary — while every other attempt keeps lane equality
+at the next boundary — while every other attempt keeps lane containment
 everywhere (#787): the claim/admission boundary
 (`ClaimWithReceipt`), the hand-out acknowledgement (`AckHandout`, which tells
 Dispatch this agent owns the attempt and therefore must never acknowledge an
@@ -2634,10 +2859,11 @@ without a release and stays reclaimable by the source's bounded stale-handout
 reclaimer. The refusal is terminal for the run: it
 carries `source.ErrStaleWork`, so the core drops the run instead of leaving it
 Pending, where it would reserve its lane's capacity and be re-admitted into the
-same refusal forever. The bare Dispatch connector carries the queue lane of
-the binding that owns its Dispatch agent identity, so it authorizes the same
-PR repair the binding does; a bare agent that owns no configured binding has
-no lane and authorizes no PR repair at all.
+same refusal forever. The bare Dispatch connector carries the queue lanes of
+the binding that owns its Dispatch agent identity — its own lane and that
+binding's fallback lanes — so it authorizes the same PR repair the binding
+does; a bare agent that owns no configured binding has no lane and authorizes
+no PR repair at all.
 
 ### Repository development bootstrap execution
 
@@ -3222,6 +3448,12 @@ spec:                       # set once by the source adapter, then immutable
   workItemID: <opaque ID understood by the source adapter>
   assignmentKind: merge-conflict | ci-failure | review-feedback | other # optional; the adapter's normalized why-the-source-issued-this classification
   assignmentReasons: [<bounded untrusted source free text>] # optional; why the source issued the run, never dedupe identity
+  inboundEscalationBrief:         # optional; the brief a transferred work item arrived with (#1169)
+    target: <escalation target>   # the lane the previous run handed this work to
+    decisionNeeded: <...>
+    alternativesConsidered: [<...>, ...]
+    evidence: <...>               # optional
+    workCompleted: <...>          # optional
   repo: owner/name
   ref: <issue# or pr#>           # required for resolve-issue/fix-pr; empty for contribute
   workRepo: owner/name           # approved fork; required for contribute, empty otherwise
@@ -3322,6 +3554,10 @@ spec:
   budget:                          # optional coordination budgets the harness enforces (#901)
     maxToolCalls: 200              # total tool calls across the coordinator and every delegate session
     wallClockSeconds: 3600         # coordinator-loop wall clock, checked at step boundaries
+  reasoning:                       # optional reasoning-effort declaration (#1213)
+    effort: medium                 # lane-wide default effort every role's requests carry
+    roles:
+      coordinator: high            # per-role override; roles may differ on one model and endpoint
   resources:                       # optional CPU/memory sizing for this lane's pods
     requests: {cpu: 500m, memory: 1Gi}
     limits: {cpu: "4", memory: 8Gi}
@@ -3346,6 +3582,23 @@ selected this way must carry `/usr/local/bin/courier-worker`; the published
 `courier-harness-go` image is the shipped contract that layers the harness
 binaries onto the Go toolchain base, so one lane image selection provisions
 both modes with the same pinned toolchain.
+
+`reasoning` is the lane's reasoning-effort declaration (#1213): a lane-wide
+default effort and optional per-role overrides, so two roles bound to the
+same model can run different effort levels against the same endpoint. The
+declared level is a request parameter, never a bound on model behavior: the
+harness resolves it per role — a role's override over the lane default — and
+each transport renders it in its own wire format, the OpenAI-compatible
+transport as `reasoning_effort` and the Messages transport as
+`output_config.effort`. A transport that cannot express a declared level
+reports it as unsupported rather than dropping or downgrading it, and a lane
+that declares no level leaves every request exactly as it is today. On the
+legacy OpenCode path the declaration rides the config entry of the agent the
+runtime launches (`--opencode-agent`); a lane that declares an effort without
+naming that agent fails the config build rather than dropping it, and so does
+a named agent that is a lane role whose entry — shared with that role's other
+sessions — resolves to a different or absent effort, because one entry cannot
+carry two declarations without changing requests the lane never declared.
 
 `resources` is the lane's pod sizing, and the only source of the lane-sized
 pods' sizing. The lane's vocabulary is a deliberate subset of
@@ -4356,11 +4609,12 @@ legitimate cluster-wide Node List per launch pass.
     evidence: the retry first re-reads the forge at the head the settlement observed and re-verifies
     that head's CI, and the fresh readings decide — resolved with CI still green on that head, or the
     pull request merged, republishes with the fresh evidence; a definite non-resolution, an unreadable
-    state, or CI no longer verified green on the settled head parks
-    for the operator via **NeedsHuman** so the unchanged evidence is never re-offered. Every
-    non-settling outcome parks, including a read that could not be taken (absent resolver, failed
-    listing, page-cap hit, or moved head): the source's cooldown re-offer is never used, because a
-    wait reactivation re-offers the item to a full worker run without new evidence. Neither CI nor a clean workspace alone
+    state, or CI no longer verified green on the settled head ends as an operational failure returned
+    for repair (#1225). Every non-settling outcome ends as an operational failure or no progress,
+    including a read that could not be taken (absent resolver, failed
+    listing, page-cap hit, or moved head): the source's queue considers the item for repair under its
+    own attempt policy, and **NeedsHuman** stays reserved for an explicit question that requires an
+    operator. Neither CI nor a clean workspace alone
     proves review feedback was addressed, absence of a change request is not proof of
     resolution, a change request is never retired by a new commit, an approval on another
     commit does not certify the observed head, an approval without a repository attribution
@@ -4373,7 +4627,7 @@ legitimate cluster-wide Node List per launch pass.
   evidence-gated settlement carries its own durable report intent. That replay
   keeps the pre-upgrade wait rather than a park, so the attempt it re-offers
   is settled by the same evidence-gated rule: it either settles on a positive
-  reading or parks for an operator, and the wait does not repeat.
+  reading or ends as an operational failure, and the wait does not repeat.
   The previous run remains auditable; its completion does not settle later feedback.
   **HandedOff** is the separate terminal phase for a published resolve-issue PR
   whose stable red checks the source will repair; it is not a success, so it is
@@ -4673,15 +4927,16 @@ trusted to say which host serves a repository, so the link is the consumer's
 composition once it knows its own host: the operator console (#885) composes one
 only from a strict `owner/name` repository and its configured `--forge-base-url`,
 and shows plain numbers when that origin is unset. Coordinator presence is derived from the
-run's own phase and heartbeat — the run list reads no pods — so it states only
-what this object proves, and a non-terminal run with no heartbeat is `Unknown`
-rather than absent. Row and detail cannot state two values for shared state: the
-detail embeds the row, and both read one heartbeat, publication, and
-retention-expiry computation. Detail also carries an object-only coordinator-
-incarnation block: `historical` when a heartbeat is recorded and `unknown` when
-the object names no incarnation — a retained heartbeat proves the last-heartbeat
-incarnation only, never a current pod — plus started, restart count, no restart
-history, and no pod UIDs.
+run's own phase and heartbeat (the run list reads no pods) and is heartbeat
+freshness only. A fresh heartbeat reads `Unknown`, never `Healthy`, because a
+retained heartbeat does not prove a live coordinator pod, and a non-terminal
+run with no heartbeat is `Unknown` rather than absent. Row and detail cannot
+state two values for shared state: the detail embeds the row, and both read one
+heartbeat, publication, and retention-expiry computation. Detail also carries
+an object-only coordinator-incarnation block: `historical` when a heartbeat is
+recorded and `unknown` when the object names no incarnation — a retained
+heartbeat proves the last-heartbeat incarnation only, never a current pod —
+plus started, restart count, no restart history, and no pod UIDs.
 
 ### Semantic operator actions API
 
@@ -4794,9 +5049,10 @@ queue. That binding declares `rebase-executor:1` without the rebase-only work
 scope, so Dispatch treats the poll as a capable REBASE recipient (for pool
 members) while its ordinary queue is unchanged; a REBASE offer is accepted
 only on a v1 acknowledgment granting the capability, and only when the
-claimant is bound to that connector's own queue lane — full lane equality,
-not the dedicated executor's membership-only verdict. The server-side pool
-form decides whether a dual-role lane survives: every bare name in
+claimant is bound to one of that connector's configured queue lanes — full
+lane containment, not the dedicated executor's membership-only verdict. The
+server-side pool form decides whether a dual-role lane survives: every bare
+name in
 `DISPATCH_REBASE_AGENTS` is also a dedicated-executor claimant exclusion
 for non-REBASE work (misospace/dispatch#1615), so a pool-named identity —
 the lane's own agent, or a separate same-lane identity, since the unscoped
@@ -4829,7 +5085,18 @@ filesystem accepts at all — stops the attempt for a human instead of being rea
 or written through, and no model-assisted code runs on that path. The resolver
 transport is a thin gateway adapter: malformed answers are refusals (a semantic
 stop for a human) and transport failures are `failed` attempts governed by the
-source's failure policy, never human escalation. When the conflict set
+source's failure policy, never human escalation. A retryable transport failure
+(5xx, transport error) before any streamed delta is retried in-process with
+backoff; when those retries exhaust, the executor ends the run on the existing
+capacity handoff (`provider-unavailable`, workspace-safety-gated) so capacity
+recovery can re-offer it after a cooldown, rather than reporting a plain
+failure. A failure after a streamed delta keeps its retryability in the
+result but is marked as started, so it stays a `failed` attempt with the
+transport category rather than taking the pre-turn capacity handoff. A
+non-retryable transport failure stays a `failed` attempt with the transport
+category. The typed retryability and started distinction ride the engine's
+result, so the semantic-refusal and moved-head endings stay distinct from
+both. When the conflict set
 implicates `go.mod`/`go.sum`, the allowlisted `go mod tidy` runs once inside
 the workspace — a tool invocation with its own bounded timeout, not a model
 constraint. The model turn itself runs on the run's context with no
@@ -4887,7 +5154,7 @@ never renders the enablement environment or builds the resolver.
 
 **Closed-unmerged PRs:** A run terminalizes as `NeedsHuman` with a precise reason; no new CRD phase. Today a `Verifying` run whose PR is closed without merge observes an empty `PRObservation` and transitions to `NeedsHuman` (#146); the gap is a PR closed after the run already settled `AwaitingReview`, which is never observed. The slow, bounded world observation added for #250 (merged -> `Done`) classifies the run's exact recorded PR identity as: merged -> `Done` (existing resolve + reap); open -> stay `AwaitingReview`; closed without merge -> `NeedsHuman` with a new `PullRequestClosedUnmerged` condition (`Status=True`, reason `ClosedUnmerged`) whose message carries the recorded PR identity, under the existing needs-human source policy (a `blocked` lifecycle report; the source parks the item and owns retry/escalation); absent, ambiguous, or a transient forge error -> no transition, stay `AwaitingReview`, and retry the observation later. A missing or unreadable PR is never treated as closed. The observation's slow cadence is durable: the `courier.misospace.dev/merge-observed-at` annotation on the run records when the recorded pull request was last read, and every wake before that cadence has passed skips the forge read entirely — whatever caused the wake, including a wake the run's own duties produce. The marker is stamped only on the paths that leave the run in `AwaitingReview`; a run that transitions to `Done` or `NeedsHuman` leaves the observation behind. The `NeedsHuman` transition publishes a `blocked` source lifecycle, and the per-phase `courier.misospace.dev/needs-human-at` annotation is stamped by the reaper on the first reap-eligible reconcile after that report settles (not derived from the original `FinishedAt`), so the seven-day inspection window starts at the operator-visible close event. No new CRD phase: `Done` would falsely attest shipped work, and a bespoke `Closed` phase is unnecessary because an existing non-successful phase already covers it. Implementation hook (#277): the `AwaitingReview` observation branch reads the run's exact recorded pull request through the configured forge `read-pull-request` capability (`PullRequestReader` / `forge.PullRequest`, the same #250 seam), where `State` distinguishes a closed pull request from an open or absent one; no `PRObservation` signal is needed, because the `Verifying` path already maps a missing pull request to `NeedsHuman`.
 
-**Deletion gates:** A terminal run is deleted only when all hold: (a) phase is `Done` (existing path) or `Failed`/`NeedsHuman` past its per-phase annotation window; (b) the lifecycle report has reached a **positive, settled state** — the run carries a `LifecycleReported` condition with `Status=True` and a permitted reason (`Published`, `Superseded`, or `PermanentRefusal` — the only reasons the condition's `Status=True` carries; `Accepted` belongs to the separate `LifecycleReportSupported` capability condition); a missing, `Unknown`, or `False` condition does **not** satisfy this gate, because a legacy, partially-upgraded, or corrupted terminal CoderRun with no published/superseded/permanently-refused report proof must not be deleted (it is the only durable retry intent and a transient `Unknown` does not prove success); a superseded report means a newer generation owns the item and the older run is reclaimable; a permanently-refused report means the source proved it will never accept this report (closed target, moved ownership, or a refused worker identity), so holding the run retries nothing and it too is reclaimable; for that settlement it is the source's own durable state, not a landed park transition, that keeps the identity from being re-offered; (c) the source report reached settlement: for `NeedsHuman` that is a `blocked` transition, which parks the source item so `source.Runner.Poll` will not re-offer it; a non-CI `Failed` settles as the operational failure outcome instead, and the item is not parked for a human; for `Done`, `Resolve` (source `done`) precedes the clock — except that a `Resolve` refused permanently (the same closed-target or moved-ownership class gate (b) settles reports on) starts the clock too: an identical retry can never succeed, and the run's evidence stays intact through the retention window (#664); (d) owned resources: evidence Secrets and coordinator pods are owner-referenced to the run and are garbage-collected with it, so the retention window is also the evidence inspection window; (e) no park close is outstanding: a run that still owes the source its close is not deleted, because deletion would drop the owed close with the object, so its retention window starts only once the close has landed; (f) no explicit retry is outstanding: a run carrying a `Requested` retry record is not deleted, because deletion would drop the durable requeue intent with the object, and once the record settles the ordinary window applies unchanged — the window is never restarted or extended (see "Operator-initiated explicit retry"). Operators who need longer raise the TTL before it expires or retrieve evidence out-of-band (label `courier.misospace.dev/evidence=<run>`). No separate evidence clock or sweeper is added; this aligns #198/#200/#202 without duplicating them. The implementation must include regression tests for the legacy missing-condition case, the `Unknown` capability case, the still-`False` (pending) case, the `True-Published` case, the `True-Superseded` case, and the controller-restart case (gate evaluation is derived from the condition and the per-phase annotation on the object, not process memory).
+**Deletion gates:** A terminal run is deleted only when all hold: (a) phase is `Done` (existing path) or `Failed`/`NeedsHuman` past its per-phase annotation window; (b) the lifecycle report has reached a **positive, settled state** — the run carries a `LifecycleReported` condition with `Status=True` and a permitted reason (`Published`, `Superseded`, `PermanentRefusal`, or `NotRequired` — the only reasons the condition's `Status=True` carries; `Accepted` belongs to the separate `LifecycleReportSupported` capability condition); a missing, `Unknown`, or `False` condition does **not** satisfy this gate, because a legacy, partially-upgraded, or corrupted terminal CoderRun with no published/superseded/permanently-refused report proof must not be deleted (it is the only durable retry intent and a transient `Unknown` does not prove success); a superseded report means a newer generation owns the item and the older run is reclaimable; a permanently-refused report means the source proved it will never accept this report (closed target, moved ownership, or a refused worker identity), so holding the run retries nothing and it too is reclaimable; `NotRequired` means the run terminalized before the source's claim acquired any work (an escalation-brief acknowledgment refusal, #1169), so no report exists to retry and the run is reclaimable like the others; for that settlement it is the source's own durable state, not a landed park transition, that keeps the identity from being re-offered; (c) the source report reached settlement: for `NeedsHuman` that is a `blocked` transition, which parks the source item so `source.Runner.Poll` will not re-offer it; a non-CI `Failed` settles as the operational failure outcome instead, and the item is not parked for a human; for `Done`, `Resolve` (source `done`) precedes the clock — except that a `Resolve` refused permanently (the same closed-target or moved-ownership class gate (b) settles reports on) starts the clock too: an identical retry can never succeed, and the run's evidence stays intact through the retention window (#664); (d) owned resources: evidence Secrets and coordinator pods are owner-referenced to the run and are garbage-collected with it, so the retention window is also the evidence inspection window; (e) no park close is outstanding: a run that still owes the source its close is not deleted, because deletion would drop the owed close with the object, so its retention window starts only once the close has landed; (f) no explicit retry is outstanding: a run carrying a `Requested` retry record is not deleted, because deletion would drop the durable requeue intent with the object, and once the record settles the ordinary window applies unchanged — the window is never restarted or extended (see "Operator-initiated explicit retry"). Operators who need longer raise the TTL before it expires or retrieve evidence out-of-band (label `courier.misospace.dev/evidence=<run>`). No separate evidence clock or sweeper is added; this aligns #198/#200/#202 without duplicating them. The implementation must include regression tests for the legacy missing-condition case, the `Unknown` capability case, the still-`False` (pending) case, the `True-Published` case, the `True-Superseded` case, the `True-NotRequired` case, and the controller-restart case (gate evaluation is derived from the condition and the per-phase annotation on the object, not process memory).
 
 **No accidental resubmission:** The runner dedupes only against currently-existing CoderRuns. Reaping a `Failed`/`NeedsHuman` run whose source report is positively settled is safe because the source, not the CoderRun, is the dedupe authority: a `NeedsHuman` report parks the item, and a `Failed` report leaves it under the source's own attempt policy. If a source later re-offers the same identity (for example a human unblocks it), that is a new, intended dispatch that materializes a fresh CoderRun, not a duplicate of the reaped attempt. Deleting before the report reaches a positive, settled state is forbidden by gate (b). No automatic retry loop is added to fix retention; retry and escalation stay source-owned.
 
@@ -4978,6 +5245,20 @@ do not extend its deadline. Successfully settled
 exhaustion history permits rediscovery with a fresh opaque source attempt ID;
 the successor name incorporates the settled predecessor UID, and the old run
 is retained for diagnostics. Source-issued ownership is reacquired before launch.
+
+Opt-in native resumable capacity parking (#934) extends this channel without
+changing the default. A lane's `capacityParking` policy parks a confirmed
+native exhaustion only after writers drain and a valid checkpoint and safe
+workspace proof exist. It releases the lane slot and keeps the run in
+`BlockedExternal` with a durable `status.capacityPark` record. An optional
+`source.CapacityOwnershipRetainer` capability renews and fences source ownership
+across the wait. Unsupported or unsafe parks settle through the existing
+`CapacityRecovery` handoff. An eligible checkpoint resumes in the successor only
+after a fresh valid claim matches its immutable goal, branch, lane
+compatibility, and source identity. Bounded probes with jitter honor cooldown,
+concurrency, suspension, external capacity, and ownership expiry. Cancellation,
+corruption, expired ownership, and changed authority discard the resume record.
+The operator read model projects the bounded waiting and recovery fields.
 
 A capacity-exhaustion run whose every pod — the only handle to its pod-scoped
 workspace — is gone, while the workspace-safety evidence does not prove partial
@@ -5139,6 +5420,29 @@ Pluggable adapters over a generic interface. An adapter both *creates* runs and
   misospace/dispatch#1226; its task report does not settle the PR-fix queue.
   Courier still recognizes unsupported-outcome HTTP 400 responses from older
   or incompatible Dispatch servers and waits for explicit operator retry.
+  A transferred work item may also arrive carrying the inbound half of an
+  escalation lane transfer: a bounded brief (`target`, `decisionNeeded`,
+  `alternativesConsidered`, optional `evidence` and `workCompleted`) that the
+  previous run's lane handed to this one. The adapter parses it under the same
+  contract the delivering peer enforces — absent and malformed stay
+  distinguishable, and a malformed brief skips the offer without failing the
+  poll. The brief persists on the immutable `spec.inboundEscalationBrief`,
+  bounded in runes, and passes through the run's trusted redactor before it
+  reaches the coordinator prompt. The claim echoes the delivered brief back
+  exactly as `escalationBrief`, threaded from the run's durable spec; the
+  encoded work ID and its dedupe identity carry only a non-reversible digest
+  of the brief — the transfer-epoch marker that keeps a re-transfer carrying a
+  changed brief from being absorbed by a run retained for the earlier one, and
+  the queue-backed follow-up identity spells the epoch beside its generation
+  fence — never the model-authored text, so the identifier stays safe for the
+  diagnostic consumers that log it. A claim the peer refuses with its
+  acknowledgment error is terminal for the run: the refusal happens before any
+  lease or label write, so there is nothing to release, and the terminalization
+  publishes no lifecycle report — the run's `LifecycleReported` condition
+  settles as `NotRequired` in the same status patch as the terminal phase, so
+  the source's failed-attempt accounting never fires for work that never
+  executed. A peer that sends no brief keeps byte-identical behavior in both
+  directions.
 - **github-label (implemented; gitlab / forgejo / tangled planned)** — a
   labeled issue becomes a resolve-issue run and a labeled pull request becomes
   a fix-pr run. Both labels are configurable (defaults `courier` and
@@ -5193,31 +5497,30 @@ itself and block its own admission. Verifying and later phases do not reserve
 execution capacity. The gate uses one pre-discovery list snapshot, not an atomic
 capacity lease, and checks only once per poll; stale reads or a source returning a
 batch may still materialize work beyond available slots. It also cannot make
-Dispatch hide an already-discovered Pending head from a free sibling profile;
-that needs Dispatch-side queue exclusion. Where supported, discovery passes
-retained same-source work IDs as opaque exclusions when the Dispatch client is
-explicitly opted in; exclusion support defaults off and must be enabled only
-after deployment has confirmed the Dispatch contract. Enabled requests are
-bounded to a maximum of 32 unique valid entries of 300 characters each — the
-historical contract ceiling, kept as the default and overridable per client
-(`WithPRFixExclusionLimit`) with the configured maximum exported as
-`courier_connector_exclusion_limit` data. The runner orders
-exclusions most-relevant-first — pre-terminal runs before terminal retained
-runs (whose attempts are usually settled; ranking is a truncation heuristic,
-not settlement authority, and a terminal run with a still-pending report ranks
-with the retained group), newest first within each group — so when more entries
-qualify than the cap allows, the client keeps the most relevant head and drops
-the tail with a warning instead of failing closed (#286); an exclusion overflow
-must degrade discovery, not starve it. Progress after truncation is a
-two-sided contract: Dispatch's per-agent, per-generation handout ledger scans
-past candidates the agent was already handed, and Courier's same-identity
-dedupe absorbs any re-offered truncated-out generation without materializing a
-duplicate run. Every response must acknowledge `prFixExclusions.version: 1`
-before either a task or idle result is processed. Missing or malformed
-acknowledgements fail
-closed without retry or side effects. Exclusions are dedupe hints, not claims
-or ownership. The hand-out itself is acknowledged, not excluded: the moment a
-runner materializes the CoderRun that owns a queue-backed attempt, the adapter
+Dispatch hide an already-discovered Pending head from a free sibling profile.
+Courier previously offered Dispatch-side queue exclusion for retained work —
+discovery passed retained same-source work IDs as opaque `exclude_pr_fix`
+exclusions — but that wire mechanism is retired (#1169 review): the Dispatch
+connector reports the `discovery-exclusions` capability unsupported and
+degrades `DiscoverExcluding`/`DiscoverForCapacity` to plain discovery. The
+retired `--dispatch-pr-fix-exclusions` opt-in flag remains registered as a
+deprecated, ignored option — the manager logs a startup deprecation warning —
+so an existing deployment still passing it through manager arguments keeps
+parsing. The runner still ranks retained runs and passes them through the
+source-neutral exclusion contract, but Dispatch no longer encodes them. The
+wire fence is generation-granular and agent-agnostic, so it could not express an inbound
+brief's transfer epoch: any retained queue-backed followup-pr generation can
+receive a brief later, and a re-transfer under a changed brief is a distinct
+delivery the epoch-bearing local dedupe identity must materialize — a
+generation fence would suppress it Dispatch-side, before the identity ever
+applies. And because the runner fences every retained run in the namespace,
+one agent's retained run suppressed that generation for every other eligible
+agent, including one that could actually run it. No wire exclusion was safe
+to send, so the exact fence is local: the runner's epoch-exact `WorkIdentity`
+dedupe absorbs a re-offer of the same delivery, and Dispatch's per-agent,
+per-generation hand-out ledger scans past candidates the agent was already
+handed. The hand-out itself is acknowledged, not excluded:
+the moment a runner materializes the CoderRun that owns a queue-backed attempt, the adapter
 acks the stamped hand-out through Dispatch's generation-pinned, idempotent
 `pr-fix-queue/ack` endpoint (#456) — the #1211 worker contract that keeps a
 settled park's hand-out fully accounted and keeps the stale-handout reclaimer
@@ -5251,6 +5554,31 @@ degrades to the reclaimable state the reclaimer exists for, and terminal
 settlement reports release the hand-out regardless. While
 discovery is paused, Dispatch `next-task` and stale-item bookkeeping are
 deferred until a later poll.
+
+A binding may also declare fallback queue lanes: the Dispatch queue lanes
+polled after its own queue lane, in the configured order. The binding polls
+them sequentially, never in parallel, and under the same LaneProfile, so they
+share that profile's capacity, suspend, and cooldown gate. Only an explicit
+successful idle answer — the queue saying it has no work — permits the next
+queue lane. Any other answer ends the pass: a work offer ends it at the first
+assignment, and an authentication failure, a timeout, a malformed or ambiguous
+answer, an ownership refusal, and a stale decline all end it without polling
+another queue. A binding never races its queues against each other and never
+reserves work speculatively, so a fallback lane is a place to look after the
+primary lane is empty, never a way around an admission or ownership refusal. A
+dedicated rebase executor cannot declare fallback lanes: its rebase-only
+intake contract is declared for the lane it polls, so it keeps polling that
+lane alone.
+
+The queue lane that served an offer, and the agent that owns it, ride the
+opaque work identity and the claim receipt, so every later boundary
+recognizes work a fallback queue produced. They are not part of what the work
+item is: the same work offered from a different queue lane keeps the same
+dedupe identity and the same run name. Ownership authorizes only the
+configured queues — the claimant's own queue lane and its fallback lanes —
+and the queue lane the offer came from is the lane the verdict is judged
+against. The selected queue lane is named in the connector's structured log
+lines, without credentials or receipts.
 
 ### Dispatch follow-up attempts
 
@@ -5595,7 +5923,7 @@ control code — registration grants no shell, forge, or Kubernetes authority.
   registration and to the operator's own identity — instead of duplicating it
   into two, and the chart's label-source guard accepts the seam as a
   credential argument, mirroring the Go rule.
-   GitHub App authentication can replace the static identity for operator observation and admission reads, and can supply secure brokers' forge and git credentials. The operator retains the private key, refreshes its own read-only tokens, and mints and rotates short-lived tokens into that run's credentials Secret — one token per pinned repository, each carrying only the permissions the run needs against that repository, because GitHub applies an installation token's permissions to every repository the token names: the base repository's token carries the publication writes (issues, pull requests) and the reads that gate them but no contents write, and the work repository's token carries contents write for fetch and push plus administration read so the broker can establish the pinned work ref's effective protection before serving, but no publication write; a same-repository run is the one case whose single token legitimately carries both profiles. Every secure App-mode run also mints a second, read-scoped token per pinned repository: it carries only the read permissions the model-facing `/v1/forge/call` vocabulary needs and never a write scope, and the broker serves that route through a client bound to this profile whose transport refuses a write method before any token is spent, so a regression in the route vocabulary cannot reach a write-capable credential. The read profile is a credential of its own, never a copy of the write token: an entry whose read token aliases its write token is malformed — the operator refuses it when rendering the document, and the broker's per-read validation and the launcher's freshness and create-race checks re-establish the same distinctness, so a drifted Secret can never hand the write credential to the model-facing reader. The document shape carries both profiles per entry; legacy git-transport documents omit the read profile. A document-shape version bump refuses across image generations in both directions, so an operator upgrade that moves the version breaks in-flight App-mode runs' credentials until their topology relaunches — drained like a static↔App switch, never served half-recognized. An existing credentials Secret is only trusted or updated once it is proven controlled by this exact run UID, its document owner and endpoint match the run's pinned identity, and a create that loses a race re-reads and re-validates the winner; a foreign or stale-owner object fails closed rather than being read or overwritten. The broker reads the Secret through the API server and never sees the private key or a pod-environment credential, and it asks for a token by full owner/name identity, so a fetch, push, or API request against one repository is never accompanied by a token minted for another. App mode never falls back to a static token, and a run whose pinned repositories have different owners cannot launch. The broker's git credential provider serves the token only for the run's pinned base and work repositories, and the broker refuses a token document whose shape it does not fully recognize. Rotation runs at launch and from the running-phase observer: a run that no observer supervises simply lets its tokens expire, and its broker then refuses every App-mode operation — fail-closed, never a silent fallback — until relaunch or the next supervised pass re-mints. See [HARNESS.md](./HARNESS.md) for setup and limits. Label discovery and settlement still use the static credential chain.
+   GitHub App authentication can replace the static identity for operator observation and admission reads, and can supply secure brokers' forge and git credentials. The operator retains the private key, refreshes its own read-only tokens, and mints and rotates short-lived tokens into that run's credentials Secret — one token per pinned repository, each carrying only the permissions the run needs against that repository, because GitHub applies an installation token's permissions to every repository the token names: the base repository's token carries the publication writes (issues, pull requests) and the reads that gate them but no contents write, and the work repository's token carries contents write for fetch and push plus administration read so the broker can establish the pinned work ref's effective protection before serving, but no publication write; a same-repository run is the one case whose single token legitimately carries both profiles. Every secure App-mode run also mints a second, read-scoped token per pinned repository: it carries only the read permissions the model-facing `/v1/forge/call` vocabulary needs and never a write scope, and the broker serves that route through a client bound to this profile whose transport refuses a write method before any token is spent, so a regression in the route vocabulary cannot reach a write-capable credential. The read profile is a credential of its own, never a copy of the write token: an entry whose read token aliases its write token is malformed — the operator refuses it when rendering the document, and the broker's per-read validation and the launcher's freshness and create-race checks re-establish the same distinctness, so a drifted Secret can never hand the write credential to the model-facing reader. The document shape carries both profiles per entry; legacy git-transport documents omit the read profile. The document also names the publisher the credential publishes as — the App's bot account — because an installation token cannot authenticate the account endpoint and so cannot name its own identity: the operator resolves the App slug from the installation record it already reads with the App assertion and hands the bot login to the broker, and a broker that cannot name its publisher refuses to start rather than publishing under an unverifiable identity. A document-shape version bump refuses across image generations in both directions, so an operator upgrade that moves the version breaks in-flight App-mode runs' credentials until their topology relaunches — drained like a static↔App switch, never served half-recognized. An existing credentials Secret is only trusted or updated once it is proven controlled by this exact run UID, its document owner and endpoint match the run's pinned identity, and a create that loses a race re-reads and re-validates the winner; a foreign or stale-owner object fails closed rather than being read or overwritten. The broker reads the Secret through the API server and never sees the private key or a pod-environment credential, and it asks for a token by full owner/name identity, so a fetch, push, or API request against one repository is never accompanied by a token minted for another. App mode never falls back to a static token, and a run whose pinned repositories have different owners cannot launch. The broker's git credential provider serves the token only for the run's pinned base and work repositories, and the broker refuses a token document whose shape it does not fully recognize. Rotation runs at launch and from the running-phase observer: a run that no observer supervises simply lets its tokens expire, and its broker then refuses every App-mode operation — fail-closed, never a silent fallback — until relaunch or the next supervised pass re-mints. See [HARNESS.md](./HARNESS.md) for setup and limits. Label discovery and settlement still use the static credential chain.
 - With the App configured, the legacy coordinator path (#871) gets the same
   refreshable credential shape for its git checkout, fetch, push, and rebase:
   the launcher mints the run's installation-token document with the

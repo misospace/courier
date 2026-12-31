@@ -343,6 +343,26 @@ LaneProfile; bindings sharing a profile share its concurrency and suspend gate.
 Dispatch uses the agent token for `next-task`, claim/status, unclaim, and
 task-report requests.
 
+A binding can also poll fallback queue lanes in order. Set
+`fallbackQueueLanes` on a `dispatch.lanes` entry, or set
+`dispatch.fallbackQueueLanes` with the shorthand `queueLane` and
+`laneProfile`. The primary queue is always polled first. The binding polls a
+fallback lane only when the previous queue returns an explicit idle answer. It
+stops at the first assignment, and it stops on an error, refusal, or ambiguous
+answer. All queues for the binding share its LaneProfile capacity, cooldown,
+and suspend gate. A fallback list cannot name a blank queue lane, repeat a
+queue lane, or repeat the primary queue lane. A dedicated rebase executor
+(`rebaseExecutor: true`) cannot declare fallback lanes. For example:
+
+```yaml
+dispatch:
+  lanes:
+    - agentName: courier-cloud
+      laneProfile: minimax
+      queueLane: frontier
+      fallbackQueueLanes: [local]
+```
+
 ## Manual first run
 
 Install the chart, then apply a lane and a manual run:
@@ -369,12 +389,19 @@ ignored (#403). A lane's `skills` lists approved skill bundles from the
 deployment's skill registry by logical name (e.g. `- simple-english`); names
 must match registered bundles, and the selection is pinned per run at
 admission so a later registry edit never silently alters a live run. The
-optional `suspended` field declares whether the bootstrap reconciler manages
-the lane's suspend annotation (#987): `true` sets the annotation and pauses
-new work, `false` removes it, and omitting the field leaves the annotation to
-operators. A declared value is authoritative: a conflicting manual edit to
-the annotation is reverted on the next reconcile pass. Runs already admitted
-finish normally in either case.
+optional `reasoning` field declares the reasoning effort the lane's model
+requests carry (#1213): a lane-wide default `effort` and optional per-role
+overrides under `roles` (`minimal`, `low`, `medium`, or `high`), so two roles
+can run different effort levels against the same model and endpoint. Each
+transport renders a declared level in its own wire format, and a transport
+that cannot express a declared level reports it as unsupported instead of
+dropping or downgrading it. Omitting the field leaves every request as it is
+today. The optional `suspended` field declares whether the bootstrap
+reconciler manages the lane's suspend annotation (#987): `true` sets the
+annotation and pauses new work, `false` removes it, and omitting the field
+leaves the annotation to operators. A declared value is authoritative: a
+conflicting manual edit to the annotation is reverted on the next reconcile
+pass. Runs already admitted finish normally in either case.
 
 ```yaml
 # charts/courier values

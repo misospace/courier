@@ -285,6 +285,41 @@ func (b *runBudgetLedger) begin() {
 	}
 }
 
+// seedConsumption restores the coordination budget a resumed run inherited
+// from its parked predecessor (#934): the tool-call tally continues from the
+// predecessor's count, and the wall clock starts at the consumed elapsed
+// time, so the capacity park's wait never counts against the lane's bound.
+// A seeded ledger is already started, so begin keeps the resumed instant.
+func (b *runBudgetLedger) seedConsumption(toolCallsUsed int, wallClockSecondsUsed int64) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if toolCallsUsed > 0 {
+		b.toolCalls += toolCallsUsed
+	}
+	if wallClockSecondsUsed > 0 {
+		b.started = b.now().Add(-time.Duration(wallClockSecondsUsed) * time.Second)
+	}
+}
+
+// wallClockUsed reports the wall-clock seconds the ledger has consumed since
+// the session loop began, whether or not the lane declared a wall-clock
+// bound: a resumed run's inherited consumption is part of its durable budget
+// even where no bound exists.
+func (b *runBudgetLedger) wallClockUsed() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.started.IsZero() {
+		return 0
+	}
+	return int64(b.now().Sub(b.started) / time.Second)
+}
+
 // reserveToolCall counts one requested tool call against the total and
 // reports whether it may execute. It reserves before execution: the bound is
 // on calls attempted past the ceiling. Past the ceiling it refuses the call
