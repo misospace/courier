@@ -457,6 +457,54 @@ func (r *CoderRunReconciler) maybeEnterCapacityPark(ctx context.Context, run *co
 	return ctrl.Result{}, false, nil
 }
 
+// resolveLiveHead resolves the head a capacity-resume authority check must
+// judge against: the live forge head for fix-pr and rebase runs, and the
+// derived branch plus its live commit for resolve-issue and contribute runs.
+// A work branch that does not exist yet yields no SHA rather than an error,
+// so first claims are not failed by an absent branch. Without a configured
+// BranchHeadResolver, resolve-issue and contribute runs keep the branch-only
+// authority resolveRunBranch provides.
+func (r *CoderRunReconciler) resolveLiveHead(ctx context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
+	switch run.Spec.Mode {
+	case courierv1alpha1.ModeResolveIssue:
+		head, err := resolveRunBranch(ctx, run, r.PRHeadResolver)
+		if err != nil {
+			return head, err
+		}
+		if r.BranchHeadResolver == nil {
+			return head, nil
+		}
+		sha, found, err := r.BranchHeadResolver.ResolveBranchHead(ctx, run.Spec.Repo, head.Branch)
+		if err != nil || !found {
+			if err != nil {
+				return HeadRef{}, err
+			}
+			return head, nil
+		}
+		head.SHA = sha
+		return head, nil
+	case courierv1alpha1.ModeContribute:
+		head, err := resolveRunBranch(ctx, run, r.PRHeadResolver)
+		if err != nil {
+			return head, err
+		}
+		if r.BranchHeadResolver == nil {
+			return head, nil
+		}
+		sha, found, err := r.BranchHeadResolver.ResolveBranchHead(ctx, run.Spec.WorkRepo, head.Branch)
+		if err != nil || !found {
+			if err != nil {
+				return HeadRef{}, err
+			}
+			return head, nil
+		}
+		head.SHA = sha
+		return head, nil
+	default:
+		return resolveRunBranch(ctx, run, r.PRHeadResolver)
+	}
+}
+
 func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *courierv1alpha1.CoderRun) (ctrl.Result, error) {
 	fresh := &courierv1alpha1.CoderRun{}
 	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), fresh); err != nil {
@@ -573,7 +621,7 @@ func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *cou
 	if !laneHasCapacity(runs.Items, run.Spec.Lane, lane.Spec.Concurrency) {
 		return r.updateCapacityParkWait(ctx, run, park, policy.MaxPark, rotatedReceipt, "lane-full", boundedParkProbe(now, time.Time{}, policy.ProbeInterval, run, "full"))
 	}
-	liveHead, err := resolveRunBranch(ctx, run, r.PRHeadResolver)
+	liveHead, err := r.resolveLiveHead(ctx, run)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -780,7 +828,7 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 		} else if park != nil && park.State != courierv1alpha1.CapacityParkResuming {
 			return false, ctrl.Result{}, nil
 		} else {
-			head, err := resolveRunBranch(ctx, run, r.PRHeadResolver)
+			head, err := r.resolveLiveHead(ctx, run)
 			if err != nil {
 				return true, ctrl.Result{}, err
 			}
@@ -812,10 +860,22 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 	if !capacityParkCheckpointStillValid(run, park) {
 		return r.abandonClaimedCapacityPark(ctx, run, "checkpoint-corrupt", false)
 	}
-	if park.Branch != "" && run.Status.Branch != park.Branch {
+	// The parked head is judged against the live forge, not the run's
+	// persisted status: a pull request or work branch can change between
+	// the wake check and this launch retry.
+	liveHead, err := r.resolveLiveHead(ctx, run)
+	if err != nil {
+		return true, ctrl.Result{}, err
+	}
+	if park.Branch != "" && liveHead.Branch != park.Branch {
 		return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
 	}
-	if park.HeadSHA != "" && run.Status.HeadSHA != "" && run.Status.HeadSHA != park.HeadSHA {
+	if run.Spec.Mode == courierv1alpha1.ModeFixPR || run.Spec.Mode == courierv1alpha1.ModeRebase {
+		if park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA &&
+			(park.LastCommit == "" || liveHead.SHA != park.LastCommit) {
+			return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
+		}
+	} else if park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA {
 		return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
 	}
 	if park.LaneCompatDigest != "" && lane != nil && park.LaneCompatDigest != capacityParkLaneCompatDigest(lane) {

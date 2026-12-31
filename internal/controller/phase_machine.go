@@ -187,6 +187,21 @@ func (f ExistingPRHeadResolverFunc) ResolveHead(ctx context.Context, run *courie
 	return f(ctx, run)
 }
 
+// BranchHeadResolver reads the live commit a work branch currently points
+// at. found reports whether the branch exists; a branch that has not been
+// created yet reports found=false with no error, so first claims for new
+// work are not failed by an absent branch.
+type BranchHeadResolver interface {
+	ResolveBranchHead(context.Context, string, string) (sha string, found bool, err error)
+}
+
+// BranchHeadResolverFunc adapts a function to BranchHeadResolver.
+type BranchHeadResolverFunc func(context.Context, string, string) (string, bool, error)
+
+func (f BranchHeadResolverFunc) ResolveBranchHead(ctx context.Context, repo, branch string) (string, bool, error) {
+	return f(ctx, repo, branch)
+}
+
 func sourceWorkItem(run *courierv1alpha1.CoderRun) (source.WorkItem, error) {
 	if run == nil || strings.TrimSpace(run.Spec.WorkItemID) == "" {
 		return source.WorkItem{}, ErrMissingWorkItemID

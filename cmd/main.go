@@ -1260,6 +1260,7 @@ func main() {
 		Events:                     runEvents,
 		Evidence:                   evidenceIntake,
 		PRHeadResolver:             existingPRHeadResolver(worldObserver),
+		BranchHeadResolver:         existingBranchHeadResolver(worldObserver),
 		DoneRetention:              doneRetention,
 		FailedRetention:            failedRetention,
 		NeedsHumanRetention:        needsHumanRetention,
@@ -1384,6 +1385,14 @@ func existingPRHeadResolver(observer controller.WorldObserver) controller.Existi
 		return nil
 	}
 	resolver, _ := observer.(controller.ExistingPRHeadResolver)
+	return resolver
+}
+
+func existingBranchHeadResolver(observer controller.WorldObserver) controller.BranchHeadResolver {
+	if observer == nil {
+		return nil
+	}
+	resolver, _ := observer.(controller.BranchHeadResolver)
 	return resolver
 }
 

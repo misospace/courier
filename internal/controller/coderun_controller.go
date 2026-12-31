@@ -167,6 +167,12 @@ type CoderRunReconciler struct {
 	// branch is synthesized from the PR number.
 	PRHeadResolver ExistingPRHeadResolver
 
+	// BranchHeadResolver reads the live commit a work branch points at, for
+	// capacity-resume authority checks on resolve-issue and contribute runs,
+	// whose branches are derived from the spec rather than a pull request.
+	// Optional: without it, those runs keep the branch-only authority check.
+	BranchHeadResolver BranchHeadResolver
+
 	// StatusWriter is the status transport used for operator-owned fields.
 	// Nil falls back to a JSON merge patch through the reconciler's client.
 	StatusWriter status.PatchWriter
@@ -642,8 +648,14 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	before = run.DeepCopy()
 	if run.Spec.Resume != nil {
-		reason, _, ok := r.validateCapacityResume(&run, adapter, item, &lane, head)
-		r.recordCapacityResume(&run, run.Spec.Resume, &lane, head, reason, ok)
+		// A resumed run's authority is judged against the live head, not a
+		// branch-only derivation; a resolver failure retries the claim.
+		validateHead, err := r.resolveLiveHead(ctx, &run)
+		if err != nil {
+			return ctrl.Result{}, r.releaseClaim(ctx, &run, adapter, item, err)
+		}
+		reason, _, ok := r.validateCapacityResume(&run, adapter, item, &lane, validateHead)
+		r.recordCapacityResume(&run, run.Spec.Resume, &lane, validateHead, reason, ok)
 	}
 	run.Status.Branch = head.Branch
 	run.Status.HeadRepo = head.Repo

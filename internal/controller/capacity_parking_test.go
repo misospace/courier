@@ -586,6 +586,104 @@ func TestCapacityParkWakeAcceptsLiveHeadAtLastPublishedCommit(t *testing.T) {
 	}
 }
 
+func TestCapacityParkWakeRejectsMovedResolveIssueBranch(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	checkpoint := &courierv1alpha1.Checkpoint{Plan: "fix review", CompletedBriefs: []courierv1alpha1.Brief{{ID: "b1", Summary: "done"}}}
+	lane := admissionLane("pool-a", 1)
+	lane.Spec.CapacityParking = &courierv1alpha1.CapacityParkingPolicy{MaxParkSeconds: 3600, MaxWakeAttempts: 3, ProbeIntervalSeconds: 60}
+	run := admissionRun("issue", "pool-a", courierv1alpha1.PhaseBlockedExternal)
+	run.Spec.Mode = courierv1alpha1.ModeResolveIssue
+	run.Spec.Ref = 1
+	run.Spec.WorkItemID = "work-item"
+	branchName := branch.ResolveIssueBranch("acme/widgets", 1)
+	run.Status.Branch = branchName
+	run.Status.HeadSHA = "abc123"
+	run.Status.Checkpoint = checkpoint.DeepCopy()
+	run.Status.WorkspaceSafety = &courierv1alpha1.WorkspaceSafetyEvidence{State: "pushed", Branch: branchName, Head: "abc123", RemoteHead: "abc123"}
+	run.Status.CapacityPark = &courierv1alpha1.CapacityParkState{
+		State:            courierv1alpha1.CapacityParkParked,
+		ParkedAt:         metav1.NewTime(now),
+		UpdatedAt:        &metav1.Time{Time: now},
+		CheckpointValid:  true,
+		CheckpointDigest: courierv1alpha1.CheckpointDigest(checkpoint),
+		Branch:           branchName,
+		HeadSHA:          "abc123",
+		LaneCompatDigest: capacityParkLaneCompatDigest(lane),
+	}
+	src := &parkingSource{capacitySource: &capacitySource{admissionSource: &admissionSource{}}, clock: func() time.Time { return now }}
+	c := capacityTestClient(t, lane, run)
+	r := &CoderRunReconciler{
+		Client: c, Sources: NewSourceRegistry(map[string]source.Adapter{"test": src}),
+		StatusWriter: fakeStatusWriter{client: c}, Now: func() time.Time { return now },
+		BranchHeadResolver: BranchHeadResolverFunc(func(context.Context, string, string) (string, bool, error) {
+			return "moved-sha", true, nil
+		}),
+	}
+	if _, err := r.Reconcile(ctx, admissionRequest(run.Name)); err != nil {
+		t.Fatal(err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(ctx, client.ObjectKeyFromObject(run), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.CapacityPark.RecoveryResult != "stale-authority" || stored.Status.Phase == courierv1alpha1.PhaseClaimed {
+		t.Fatalf("moved resolve-issue branch woke parked run: phase=%q park=%#v", stored.Status.Phase, stored.Status.CapacityPark)
+	}
+}
+
+func TestCapacityParkClaimedResumeRejectsMovedLiveHead(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	checkpoint := &courierv1alpha1.Checkpoint{Plan: "fix review", CompletedBriefs: []courierv1alpha1.Brief{{ID: "b1", Summary: "done"}}}
+	lane := admissionLane("pool-a", 1)
+	lane.Spec.CapacityParking = &courierv1alpha1.CapacityParkingPolicy{MaxParkSeconds: 3600, MaxWakeAttempts: 3, ProbeIntervalSeconds: 60}
+	run := admissionRun("fix", "pool-a", courierv1alpha1.PhaseClaimed)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Spec.Ref = 42
+	run.Spec.WorkItemID = "fix-42"
+	run.Status.Branch = "fix-branch"
+	run.Status.HeadSHA = "abc123"
+	run.Status.Checkpoint = checkpoint.DeepCopy()
+	run.Status.WorkspaceSafety = &courierv1alpha1.WorkspaceSafetyEvidence{State: "pushed", Branch: "fix-branch", Head: "abc123", RemoteHead: "abc123"}
+	run.Status.CapacityPark = &courierv1alpha1.CapacityParkState{
+		State:            courierv1alpha1.CapacityParkResuming,
+		SourceOwnership:  courierv1alpha1.CapacityParkOwnershipRetained,
+		ParkedAt:         metav1.NewTime(now),
+		UpdatedAt:        &metav1.Time{Time: now},
+		CheckpointValid:  true,
+		CheckpointDigest: courierv1alpha1.CheckpointDigest(checkpoint),
+		Branch:           "fix-branch",
+		HeadSHA:          "abc123",
+		LastCommit:       "abc123",
+		LaneCompatDigest: capacityParkLaneCompatDigest(lane),
+	}
+	src := &parkingSource{capacitySource: &capacitySource{admissionSource: &admissionSource{}}, clock: func() time.Time { return now }}
+	c := capacityTestClient(t, lane, run)
+	launches := 0
+	r := &CoderRunReconciler{
+		Client: c, Sources: NewSourceRegistry(map[string]source.Adapter{"test": src}),
+		StatusWriter: fakeStatusWriter{client: c}, Now: func() time.Time { return now },
+		PRHeadResolver: ExistingPRHeadResolverFunc(func(context.Context, *courierv1alpha1.CoderRun) (HeadRef, error) {
+			return HeadRef{Repo: "acme/widgets", Branch: "fix-branch", SHA: "moved-sha"}, nil
+		}),
+		Launch: func(context.Context, *courierv1alpha1.CoderRun) error { launches++; return nil },
+	}
+	if _, err := r.Reconcile(ctx, admissionRequest(run.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if launches != 0 {
+		t.Fatalf("moved live head launched %d writers through claimed resume", launches)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(ctx, client.ObjectKeyFromObject(run), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.CapacityPark.RecoveryResult != "stale-authority" {
+		t.Fatalf("moved live head in claimed resume = %#v, want stale-authority", stored.Status.CapacityPark)
+	}
+}
+
 func TestCapacityParkWaitsForOtherWriterDrain(t *testing.T) {
 	ctx := context.Background()
 	f := newParkingFixture(t, &courierv1alpha1.CapacityParkingPolicy{MaxParkSeconds: 3600, MaxWakeAttempts: 3, ProbeIntervalSeconds: 60})
