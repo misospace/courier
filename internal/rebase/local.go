@@ -167,9 +167,14 @@ func executeLocalAttempt(ctx context.Context, opts LocalOptions, assist *AssistR
 			Reason: fmt.Sprintf("the workspace head %s is not the leased head %s; refusing to replay a stale checkout", short(origHead), short(opts.ExpectedHead)),
 		}, nil
 	}
-	// The replayed commits' changed paths: used to attribute bounded-check
-	// failures; never to widen the mechanical rules.
-	touched, err := w.DiffPaths(ctx, w.BaseRevisionRef(), origHead)
+	// The replayed commits' changed paths, taken from the fork point so
+	// base-only changes made after the fork never read as PR changes; used to
+	// attribute bounded-check failures, never to widen the mechanical rules.
+	forkPoint, err := w.MergeBase(ctx, w.BaseRevisionRef(), origHead)
+	if err != nil {
+		return localInfra(ctx, w, opts, "find the PR's fork point against the base", err)
+	}
+	touched, err := w.DiffPaths(ctx, forkPoint, origHead)
 	if err != nil {
 		return localInfra(ctx, w, opts, "list the PR's changed paths", err)
 	}

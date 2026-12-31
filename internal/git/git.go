@@ -875,6 +875,21 @@ func (w *Workspace) EnsureBaseRemote(ctx context.Context) error {
 	return w.ensureBaseRemote(ctx)
 }
 
+// MergeBase returns the best common ancestor of two revisions. The fork
+// point is the only sound base for a PR's own changed paths: diffing the live
+// base tip directly would include base-only changes made after the fork.
+func (w *Workspace) MergeBase(ctx context.Context, a, b string) (string, error) {
+	out, err := run(ctx, w.Directory, "merge-base", a, b)
+	if err != nil {
+		return "", err
+	}
+	base := strings.TrimSpace(string(out))
+	if base == "" {
+		return "", fmt.Errorf("git merge-base: %s and %s share no common ancestor", a, b)
+	}
+	return base, nil
+}
+
 // DiffPaths lists the paths that differ between two revisions.
 func (w *Workspace) DiffPaths(ctx context.Context, from, to string) ([]string, error) {
 	out, err := run(ctx, w.Directory, "diff", "--name-only", from, to)

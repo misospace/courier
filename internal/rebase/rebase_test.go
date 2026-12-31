@@ -1194,6 +1194,44 @@ func TestBoundedCheckFailureOutsidePRPathsPublishes(t *testing.T) {
 	}
 }
 
+// A build failure in a file the base changed after the PR forked is not the
+// PR's doing: the touched-path set must come from the fork point, not the
+// live base tip, or base-only changes read as PR changes and block a valid
+// replay.
+func TestBoundedCheckBaseOnlyFailureAfterForkPublishes(t *testing.T) {
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "go.mod"), "module example.com/forkpoint\n\ngo 1.21\n")
+	writeFile(t, filepath.Join(origin, "notes.md"), "intro\n")
+	writeFile(t, filepath.Join(origin, "code.go"), "package main\n\nfunc main() {}\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "notes.md"), "intro\npr\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr note")
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "broken.go"), "package main\n\nfunc broken() {\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "main breaks the build after the fork")
+	head := runGit(t, origin, "rev-parse", "pr-branch")
+	script := "#!/bin/sh\necho 'broken.go:3:1: syntax error: unexpected EOF' >&2\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	workspace := filepath.Join(t.TempDir(), "ws")
+	if _, err := git.Prepare(context.Background(), git.PrepareOptions{
+		RemoteURL: origin, Directory: workspace, Base: "main", Branch: "pr-branch", SkipBaseSync: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := fixture{origin: origin, workspace: workspace, base: "main", branch: "pr-branch", head: head}
+	result := execute(t, f, head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s), want a publish on a base-only failure", result.Outcome, result.Reason)
+	}
+}
+
 // A bounded Go build that fails with output past the capture bound cannot be
 // attributed: the discarded tail may carry the PR-touched-path error that
 // would have stopped publication. The attempt stops even when the retained

@@ -639,6 +639,35 @@ func TestLocalRebasePublishesWhenBoundedBuildResolvesTheDependency(t *testing.T)
 	}
 }
 
+// A build failure in a path only the base touched after the fork is not a
+// verdict on the PR: the local preflight's touched-path set comes from the
+// fork point, so a base-only breakage does not block publication.
+func TestLocalRebasePublishesWhenBaseAloneBreaksTheBuildAfterFork(t *testing.T) {
+	f := newLocalFixture(t,
+		map[string]string{
+			"go.mod":    "module example.com/widgets\n\ngo 1.21\n",
+			"broken.go": "package main\n\nfunc broken() {\n",
+		},
+		map[string]string{"notes.md": "pr\n"},
+	)
+	script := "#!/bin/sh\necho 'broken.go:3:1: syntax error: unexpected EOF' >&2\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	publisher := &recordingPublish{}
+	opts := localOptions(f)
+	opts.Publish = publisher.publish
+	opts.RequireCheckTool = true
+	result, err := ExecuteLocal(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s), want a publish on a base-only failure", result.Outcome, result.Reason)
+	}
+	if publisher.calls != 1 {
+		t.Fatalf("publish calls = %d, want exactly one", publisher.calls)
+	}
+}
+
 // A build failure in a path the pull request touched stops the attempt: the
 // replay is a semantic verdict on the pull request, and nothing is
 // published.

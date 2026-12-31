@@ -322,9 +322,15 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 			Reason: fmt.Sprintf("workspace head %s is not the leased PR branch head %s; refusing to replay a stale checkout", short(origHead), short(head)),
 		}, nil
 	}
-	// PR-touched files: the diff the replayed commits own. Used to attribute
-	// bounded-check failures; never to widen the mechanical rules.
-	touched, err := w.DiffPaths(ctx, w.BaseRevisionRef(), origHead)
+	// PR-touched files: the diff the replayed commits own, taken from the
+	// fork point so base-only changes made after the fork never read as PR
+	// changes. Used to attribute bounded-check failures; never to widen the
+	// mechanical rules.
+	forkPoint, err := w.MergeBase(ctx, w.BaseRevisionRef(), origHead)
+	if err != nil {
+		return classifyInfra(ctx, w, "find the PR's fork point against the base", err)
+	}
+	touched, err := w.DiffPaths(ctx, forkPoint, origHead)
 	if err != nil {
 		return classifyInfra(ctx, w, "list the PR's changed paths", err)
 	}
