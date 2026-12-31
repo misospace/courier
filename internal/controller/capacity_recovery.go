@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -217,8 +218,11 @@ func safeCapacityWorkspace(evidence *courierv1alpha1.WorkspaceSafetyEvidence, br
 	case "empty":
 		return true
 	case "pushed":
+		// Production evidence names the private integration branch, not the
+		// remote work branch; either naming is safe once head and remote
+		// head agree.
 		return evidence.RemoteHead != "" && evidence.Head != "" && evidence.RemoteHead == evidence.Head &&
-			evidence.Branch != "" && evidence.Branch == branch && branch != ""
+			branch != "" && (evidence.Branch == branch || evidence.Branch == "integration")
 	default:
 		return false
 	}
@@ -229,21 +233,51 @@ func safeCapacityWorkspace(evidence *courierv1alpha1.WorkspaceSafetyEvidence, br
 // run: a retried recovery for the same run never double-counts, and a newer
 // exhaustion from a different run extends the window so repeatedly failing
 // capacity keeps pausing. Unrelated capacity identities are untouched.
+// capacityCooldownEpoch names the park epoch a cooldown marker covers: the
+// wake count of the run's current park record, or "initial" before any park
+// exists. A re-exhaustion after a wake reuses the first park's ParkedAt, so
+// the epoch — not the timestamp — distinguishes a new exhaustion cycle.
+func capacityCooldownEpoch(run *courierv1alpha1.CoderRun) string {
+	if run.Status.CapacityPark != nil {
+		return fmt.Sprintf("wake:%d", run.Status.CapacityPark.WakeAttempts)
+	}
+	return "initial"
+}
+
 func (r *CoderRunReconciler) recordCapacityCooldown(ctx context.Context, run *courierv1alpha1.CoderRun) error {
 	// Persist an attempt-owned event marker before changing shared lane state.
 	// This makes retries and A/B/A interleavings idempotent without a growing
-	// history list on the LaneProfile.
+	// history list on the LaneProfile. A marker from an earlier park epoch
+	// does not cover a new exhaustion: when the current park's epoch differs
+	// from the marker's recorded epoch, clear the marker so the write below
+	// records a new transition time the lane recompute extends the window
+	// from.
+	if marker := apimeta.FindStatusCondition(run.Status.Conditions, conditionCapacityCooldownRecorded); marker != nil && marker.Status == metav1.ConditionTrue &&
+		((strings.Contains(marker.Message, "epoch ") && !strings.Contains(marker.Message, "epoch "+capacityCooldownEpoch(run))) ||
+			(run.Status.CapacityPark != nil && !run.Status.CapacityPark.ParkedAt.IsZero() &&
+				run.Status.CapacityPark.ParkedAt.After(marker.LastTransitionTime.Time))) {
+		conditions := run.Status.Conditions[:0]
+		for _, condition := range run.Status.Conditions {
+			if condition.Type != conditionCapacityCooldownRecorded {
+				conditions = append(conditions, condition)
+			}
+		}
+		run.Status.Conditions = conditions
+	}
 	if !capacityCooldownRecorded(run) {
 		before := run.DeepCopy()
 		apimeta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 			Type: conditionCapacityCooldownRecorded, Status: metav1.ConditionTrue,
-			Reason: "Recorded", Message: "confirmed capacity exhaustion registered",
+			Reason: "Recorded", Message: fmt.Sprintf("confirmed capacity exhaustion registered (epoch %s)", capacityCooldownEpoch(run)),
 			LastTransitionTime: metav1.NewTime(r.clock()),
 		})
 		if err := r.patchStatus(ctx, before, run); err != nil {
 			return err
 		}
 	}
+	// Always recompute the lane cooldown from durable markers: the marker
+	// write above is only the first write, and a retry must repair a lane
+	// write lost to a stop or conflict rather than trusting the marker.
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		return r.recordCapacityCooldownLane(ctx, run)
 	})
@@ -372,6 +406,7 @@ func (r *CoderRunReconciler) recordCapacityCooldownLane(ctx context.Context, run
 // carries it.
 func (r *CoderRunReconciler) setCapacityRecovery(ctx context.Context, run *courierv1alpha1.CoderRun, statusValue metav1.ConditionStatus, reason, message string) error {
 	before := run.DeepCopy()
+	r.noteCapacityParkSettlement(run, statusValue, reason)
 	apimeta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type:               courierv1alpha1.ConditionCapacityRecovery,
 		Status:             statusValue,

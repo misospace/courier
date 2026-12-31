@@ -171,7 +171,7 @@ func TestCommentPullRequestPostsTheBody(t *testing.T) {
 	if err := client.CommentPullRequest(context.Background(), "the replay needs a human"); err != nil {
 		t.Fatal(err)
 	}
-	if path != brokerPathCommentPR {
+	if path != brokerPathPullRequestCmt {
 		t.Fatalf("path = %q, want the comment route", path)
 	}
 	if request.Body != "the replay needs a human" {

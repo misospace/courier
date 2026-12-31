@@ -32,7 +32,6 @@ func TestChartRendersDispatchConfiguration(t *testing.T) {
 
 	enabled := runHelm(t, chartDir, "template", "courier", ".",
 		"--set", "dispatch.enabled=true",
-		"--set", "dispatch.prFixExclusions=true",
 		"--set", "dispatch.baseURL=https://dispatch.example.test/custom-api",
 		"--set", "dispatch.agentName=example-agent",
 		"--set", "dispatch.queueLane=queue-x",
@@ -44,7 +43,6 @@ func TestChartRendersDispatchConfiguration(t *testing.T) {
 	)
 	for _, want := range []string{
 		"--dispatch-enabled=true",
-		"--dispatch-pr-fix-exclusions=true",
 		"--dispatch-base-url=https://dispatch.example.test/custom-api",
 		"--dispatch-agent-name=example-agent",
 		"--dispatch-queue-lane=queue-x",
@@ -58,18 +56,6 @@ func TestChartRendersDispatchConfiguration(t *testing.T) {
 		}
 	}
 
-	defaultExcluded := runHelm(t, chartDir, "template", "courier", ".",
-		"--set", "dispatch.enabled=true",
-		"--set", "dispatch.baseURL=https://dispatch.example.test",
-		"--set", "dispatch.agentName=example-agent",
-		"--set", "dispatch.queueLane=queue-x",
-		"--set", "dispatch.laneProfile=lane-y",
-		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
-	)
-	if strings.Contains(defaultExcluded, "--dispatch-pr-fix-exclusions") {
-		t.Fatal("Dispatch-enabled chart output unexpectedly contains PR-fix exclusion flag")
-	}
-
 	disabled := runHelm(t, chartDir, "template", "courier", ".", "--set", "dispatch.enabled=false")
 	for _, unwanted := range []string{
 		"--dispatch-enabled",
@@ -79,12 +65,49 @@ func TestChartRendersDispatchConfiguration(t *testing.T) {
 		"--dispatch-lane",
 		"--dispatch-poll-interval",
 		"--dispatch-http-timeout",
-		"--dispatch-pr-fix-exclusions",
 		"DISPATCH_AGENT_TOKEN",
 	} {
 		if strings.Contains(disabled, unwanted) {
 			t.Fatalf("Dispatch-disabled chart output unexpectedly contains %q", unwanted)
 		}
+	}
+}
+
+// TestChartRendersDeprecatedPRFixExclusionsArg pins the compatibility
+// surface of the retired PR-fix wire exclusions (#1169 review): a deployment
+// that still passes --dispatch-pr-fix-exclusions through manager args must
+// keep rendering, because cmd/main.go registers the flag as a deprecated
+// no-op and the chart's flag registries pin it like every other registered
+// flag. The chart never appends the flag itself.
+func TestChartRendersDeprecatedPRFixExclusionsArg(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	rendered := runHelm(t, chartDir, "template", "courier", ".",
+		"--set", "dispatch.enabled=true",
+		"--set", "dispatch.baseURL=https://dispatch.example.test",
+		"--set", "dispatch.agentName=example-agent",
+		"--set", "dispatch.queueLane=queue-x",
+		"--set", "dispatch.laneProfile=lane-y",
+		"--set", "dispatch.tokenSecret.name=dispatch-token-secret",
+		"--set", "dispatch.tokenSecret.key=agent-token",
+		"--set-string", "controllers.main.containers.main.args={--dispatch-pr-fix-exclusions=true}",
+	)
+	args := managerContainerArgs(t, rendered)
+	found := false
+	for _, arg := range args {
+		if arg == "--dispatch-pr-fix-exclusions=true" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("rendered manager args dropped the operator-supplied deprecated PR-fix exclusion flag:\n%v", args)
 	}
 }
 
@@ -904,7 +927,7 @@ func TestChartManagerRawArgParseBoundary(t *testing.T) {
 	)
 	args := managerContainerArgs(t, rendered)
 	resolved, reachedEnd := parseGoFlagArgs(t, args, map[string]bool{
-		"dispatch-enabled": true, "dispatch-pr-fix-exclusions": true,
+		"dispatch-enabled":     true,
 		"label-source-enabled": true, "leader-elect": true,
 		"rebase-model-assist": true, "secure-mode": true, "zap-devel": true,
 	})
@@ -1136,7 +1159,7 @@ func TestChartManagerEffectiveArgvAfterParsedRegion(t *testing.T) {
 	runHelm(t, chartDir, "dependency", "build")
 
 	bools := map[string]bool{
-		"dispatch-enabled": true, "dispatch-pr-fix-exclusions": true,
+		"dispatch-enabled":     true,
 		"label-source-enabled": true, "leader-elect": true,
 		"rebase-model-assist": true, "secure-mode": true, "zap-devel": true,
 	}

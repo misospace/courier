@@ -127,10 +127,58 @@ func TestModelInputLimitReadsAdvertisedLimit(t *testing.T) {
 			want:  64000,
 		},
 		{
-			name:  "the first matching entry wins",
-			body:  `{"data":[{"model_name":"other/model","max_input_tokens":1024},{"model_name":"test/coordinator","max_input_tokens":96000},{"model_name":"test/coordinator","max_input_tokens":2048}]}`,
+			name:  "the smallest pool limit wins when the larger row is listed first",
+			body:  `{"data":[{"model_name":"coordinator","max_input_tokens":1048576},{"model_name":"coordinator","max_input_tokens":384000}]}`,
+			model: "test/coordinator",
+			want:  384000,
+		},
+		{
+			name:  "the smallest pool limit wins when the smaller row is listed first",
+			body:  `{"data":[{"model_name":"coordinator","max_input_tokens":384000},{"model_name":"coordinator","max_input_tokens":1048576}]}`,
+			model: "test/coordinator",
+			want:  384000,
+		},
+		{
+			name:  "the smallest pool limit wins for the configured spelling, larger row first",
+			body:  `{"data":[{"model_name":"test/coordinator","max_input_tokens":96000},{"model_name":"test/coordinator","max_input_tokens":2048}]}`,
+			model: "test/coordinator",
+			want:  2048,
+		},
+		{
+			name:  "the smallest pool limit wins for the configured spelling, smaller row first",
+			body:  `{"data":[{"model_name":"test/coordinator","max_input_tokens":2048},{"model_name":"test/coordinator","max_input_tokens":96000}]}`,
+			model: "test/coordinator",
+			want:  2048,
+		},
+		{
+			// Wire precedence decides the set even when the wire row's limit is
+			// larger: a global minimum across both spellings would answer 2048.
+			name:  "wire precedence keeps the larger wire limit, configured row first",
+			body:  `{"data":[{"model_name":"test/coordinator","max_input_tokens":2048},{"model_name":"coordinator","max_input_tokens":96000}]}`,
 			model: "test/coordinator",
 			want:  96000,
+		},
+		{
+			name:  "wire precedence keeps the larger wire limit, wire row first",
+			body:  `{"data":[{"model_name":"coordinator","max_input_tokens":96000},{"model_name":"test/coordinator","max_input_tokens":2048}]}`,
+			model: "test/coordinator",
+			want:  96000,
+		},
+		{
+			// A bare binding has no provider half, so both spellings coincide and
+			// the pool rule applies to the single class.
+			name:  "a bare binding pool takes the smallest limit",
+			body:  `{"data":[{"model_name":"coordinator","max_input_tokens":1048576},{"model_name":"coordinator","max_input_tokens":384000}]}`,
+			model: "coordinator",
+			want:  384000,
+		},
+		{
+			// The configured spelling is the fallback only: its rows never join
+			// the deciding set while a wire row exists, limitless ones included.
+			name:  "a limitless fallback row is ignored when a wire row decides",
+			body:  `{"data":[{"model_name":"coordinator","max_input_tokens":384000},{"model_name":"test/coordinator"}]}`,
+			model: "test/coordinator",
+			want:  384000,
 		},
 		{
 			name:  "trailing whitespace after the envelope is accepted",
@@ -233,6 +281,45 @@ func TestModelInputLimitFailureMessages(t *testing.T) {
 		{
 			name:  "a zero limit is not a usable window",
 			body:  `{"data":[{"model_name":"test/coordinator","max_input_tokens":0}]}`,
+			model: "test/coordinator",
+			want:  `harness: gateway advertises no input limit for model "test/coordinator"`,
+		},
+		{
+			name:  "a pool row without a limit fails closed when the usable row is first",
+			body:  `{"data":[{"model_name":"coordinator","max_input_tokens":384000},{"model_name":"coordinator"}]}`,
+			model: "test/coordinator",
+			want:  `harness: gateway advertises no input limit for model "test/coordinator"`,
+		},
+		{
+			name:  "a pool row without a limit fails closed when the limitless row is first",
+			body:  `{"data":[{"model_name":"coordinator"},{"model_name":"coordinator","max_input_tokens":384000}]}`,
+			model: "test/coordinator",
+			want:  `harness: gateway advertises no input limit for model "test/coordinator"`,
+		},
+		{
+			name:  "a pool row with a zero limit fails closed when the usable row is first",
+			body:  `{"data":[{"model_name":"coordinator","max_input_tokens":384000},{"model_name":"coordinator","max_input_tokens":0}]}`,
+			model: "test/coordinator",
+			want:  `harness: gateway advertises no input limit for model "test/coordinator"`,
+		},
+		{
+			name:  "a pool row with a zero limit fails closed when the zero row is first",
+			body:  `{"data":[{"model_name":"coordinator","max_input_tokens":0},{"model_name":"coordinator","max_input_tokens":384000}]}`,
+			model: "test/coordinator",
+			want:  `harness: gateway advertises no input limit for model "test/coordinator"`,
+		},
+		{
+			// The safeguard holds inside the deciding set even when the fallback
+			// spelling offers a usable row: wire precedence does not mask a
+			// limitless wire row behind it.
+			name:  "a limitless wire row fails closed beside a usable fallback row",
+			body:  `{"data":[{"model_name":"coordinator"},{"model_name":"test/coordinator","max_input_tokens":96000}]}`,
+			model: "test/coordinator",
+			want:  `harness: gateway advertises no input limit for model "test/coordinator"`,
+		},
+		{
+			name:  "a limitless configured-spelling pool row fails closed",
+			body:  `{"data":[{"model_name":"test/coordinator","max_input_tokens":96000},{"model_name":"test/coordinator"}]}`,
 			model: "test/coordinator",
 			want:  `harness: gateway advertises no input limit for model "test/coordinator"`,
 		},
@@ -470,6 +557,42 @@ func TestContextBudgetCapabilityStates(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestContextBudgetDeclaredCeilingBelowPoolVerifiedLimitWins pins that a
+// pool's smallest positive verified limit still loses to a smaller explicit
+// role budget: the capability is healthy and the effective limit is the
+// declared ceiling, not any single gateway row.
+func TestContextBudgetDeclaredCeilingBelowPoolVerifiedLimitWins(t *testing.T) {
+	gateway, _, cleanup := modelInfoGateway(t, servingModelInfo(
+		`{"data":[{"model_name":"coordinator","max_input_tokens":1048576},{"model_name":"coordinator","max_input_tokens":384000}]}`))
+	defer cleanup()
+	deps := budgetProbeDeps(gateway)
+	deps.Context = ContextPolicy{Roles: map[string]RoleContextPolicy{"coordinator": {MaxInputTokens: 128000}}}
+	recorded := map[string]ContextBudgetInput{}
+	deps.OnContextBudget = func(role string, input ContextBudgetInput) {
+		recorded[role] = input
+	}
+
+	caps := ProbeCapabilities(context.Background(), deps)
+	capability, ok := findCapability(caps, "context-budget:coordinator")
+	if !ok || capability.State != StateHealthy || !capability.Required {
+		t.Fatalf("context-budget:coordinator = %+v, want healthy and required", capability)
+	}
+	if _, err := Gate(caps); err != nil {
+		t.Fatalf("gate = %v, want the pool-verified budget to pass", err)
+	}
+	input := recorded["coordinator"]
+	if input.DeclaredMaxInputTokens != 128000 || input.ProbedMaxInputTokens != 384000 {
+		t.Fatalf("recorded input = %+v, want declared 128000 with the pool's smallest verified 384000", input)
+	}
+	budget, err := ResolveContextBudget(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget.State != StateHealthy || budget.EffectiveLimit != 128000 {
+		t.Fatalf("resolved budget = %+v, want healthy at the declared 128000", budget)
 	}
 }
 

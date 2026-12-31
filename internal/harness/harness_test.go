@@ -2770,6 +2770,47 @@ func TestToolResultEventsAreEmitted(t *testing.T) {
 	}
 }
 
+// The unbudgeted transcript ceiling is a memory bound, so the pump enforces
+// it per tool result: one turn requesting several large results cannot run
+// past the ceiling before the next step boundary and must fail closed.
+func TestPumpStopsMidTurnAtUnbudgetedTranscriptCeiling(t *testing.T) {
+	originalCeiling := unbudgetedTranscriptCeilingTokens
+	unbudgetedTranscriptCeilingTokens = 2000
+	t.Cleanup(func() { unbudgetedTranscriptCeilingTokens = originalCeiling })
+
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.completeAll = true
+	gateway, _, cleanup := gatewayFor(
+		gatewayResponse{body: sse(
+			toolCallChunk(0, "call-1", toolShell, `{"command":"echo one`+strings.Repeat(" ", 8000)+`"}`),
+			toolCallChunk(1, "call-2", toolShell, `{"command":"echo two`+strings.Repeat(" ", 8000)+`"}`),
+			finishChunk("tool_calls"),
+		)},
+	)
+	defer cleanup()
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: gateway,
+		Bindings:  testBindings(),
+		Worker:    delegator,
+		Snapshot:  snapshotProvider("snap-tip"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := NewSession(gateway, testBindings(), RoleCoordinator, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := coordinator.pump(context.Background(), session, "", coordinator.coordinatorTools())
+	if !errors.Is(turn.harnessErr, ErrCompactionCannotFit) {
+		t.Fatalf("pump error = %v, want ErrCompactionCannotFit at the unbudgeted ceiling", turn.harnessErr)
+	}
+	if len(turn.toolResults) != 1 {
+		t.Fatalf("tool results = %d, want the turn stopped after the first result crossed the ceiling", len(turn.toolResults))
+	}
+}
+
 // An unbound role must not burn the stable brief ID: the binding is
 // validated before registration, so the model can re-delegate the same work
 // unit with a corrected request.

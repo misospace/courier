@@ -16,9 +16,10 @@ import (
 // A bare no-change without an evidence resolver must never reach Dispatch's
 // already_addressed head-guard bypass: the observer exposes CI, not review
 // resolution, so without the controller's forge-evidence reading the actual
-// wire outcome is an operator park — a blocked report plus a BLOCKED queue
-// mark, never a recoverable re-offer. Only a resolved reading may settle
-// already_addressed (the companion test below).
+// wire outcome is an operational failure returned for repair under Dispatch's
+// attempt cap — a failed report and no queue mark, never already_addressed.
+// Only a resolved reading may settle already_addressed (the companion test
+// below).
 func TestNoChangeActualDispatchReportDoesNotAuthorizeFeedbackSettlement(t *testing.T) {
 	for _, scenario := range []struct {
 		name     string
@@ -26,7 +27,7 @@ func TestNoChangeActualDispatchReportDoesNotAuthorizeFeedbackSettlement(t *testi
 		want     string
 		wantMark string
 	}{
-		{"unreadable review evidence on unchanged green head", 3, "blocked", "BLOCKED"},
+		{"unreadable review evidence on unchanged green head", 3, "failed", ""},
 		{"pushed work keeps ordinary head guard", 0, "pr_updated", ""},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -138,7 +139,7 @@ func TestNoChangeResolvedForgeEvidenceReachesAlreadyAddressedOnTheWire(t *testin
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"dispatch": adapter}),
 		StatusWriter: fakeStatusWriter{client: kube},
 		Observer:     fakeWorldObserver{observation: greenObservation("unchanged-head", "test")},
-		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string, notices PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			if headSHA != "unchanged-head" {
 				t.Errorf("resolver head = %q, want unchanged-head", headSHA)
 			}
@@ -159,10 +160,10 @@ func TestNoChangeResolvedForgeEvidenceReachesAlreadyAddressedOnTheWire(t *testin
 }
 
 // An unchanged unknown review — the exact trigger shape #1025 hands out —
-// parks the run for an operator through the production Dispatch adapter: a
-// blocked report plus a BLOCKED queue mark, never already_addressed and never
-// a recoverable re-offer.
-func TestNoChangeUnknownReviewParksForOperatorOnTheWire(t *testing.T) {
+// ends the run as an operational failure through the production Dispatch
+// adapter: the failed report requeues the item under Dispatch's attempt cap
+// for repair, never already_addressed and never a BLOCKED park.
+func TestNoChangeUnknownReviewReturnsForRepairOnTheWire(t *testing.T) {
 	var outcomes []string
 	var marks []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -204,7 +205,7 @@ func TestNoChangeUnknownReviewParksForOperatorOnTheWire(t *testing.T) {
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"dispatch": adapter}),
 		StatusWriter: fakeStatusWriter{client: kube},
 		Observer:     fakeWorldObserver{observation: greenObservation("unchanged-head", "test")},
-		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string, notices PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			if headSHA != "unchanged-head" {
 				t.Errorf("resolver head = %q, want unchanged-head", headSHA)
 			}
@@ -216,10 +217,10 @@ func TestNoChangeUnknownReviewParksForOperatorOnTheWire(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(outcomes) != 1 || outcomes[0] != "blocked" {
-		t.Fatalf("outcomes=%v, want exactly one blocked park report, never already_addressed", outcomes)
+	if len(outcomes) != 1 || outcomes[0] != "failed" {
+		t.Fatalf("outcomes=%v, want exactly one failed report returned for repair, never already_addressed", outcomes)
 	}
-	if len(marks) != 1 || marks[0]["status"] != "BLOCKED" {
-		t.Fatalf("marks=%#v, want one BLOCKED operator park, never a re-offer", marks)
+	if len(marks) != 0 {
+		t.Fatalf("marks=%#v, want no queue mark: the failed report requeues under Dispatch's own attempt policy", marks)
 	}
 }

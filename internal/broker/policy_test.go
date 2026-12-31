@@ -12,11 +12,25 @@ import (
 
 type fakeObserver struct {
 	base, work RepositoryState
+	staged     *RepositoryState
 	pr         PullRequestState
 	pulls      []PullRequestState
 	getErr     error
 	created    CreatePullRequest
 	updated    UpdatePullRequest
+	// commentErr injects a forge-write failure into CommentPullRequest;
+	// commentedNumber and commentedBody record the pinned write, and
+	// comments counts the posts so a test can tell a posted comment from a
+	// refused one.
+	commentErr      error
+	commentedNumber int
+	commentedBody   string
+	comments        int
+
+	// listComments is the forge's current comment listing; listCommentsErr
+	// injects a listing failure into ListComments.
+	listComments    []forge.Comment
+	listCommentsErr error
 }
 
 func (f *fakeObserver) Repository(_ context.Context, repo, ref string) (RepositoryState, error) {
@@ -26,7 +40,13 @@ func (f *fakeObserver) Repository(_ context.Context, repo, ref string) (Reposito
 	if repo == f.base.Repo && ref == f.base.Ref {
 		return f.base, nil
 	}
-	return f.work, nil
+	if ref == f.work.Ref {
+		return f.work, nil
+	}
+	if f.staged != nil && ref == f.staged.Ref {
+		return *f.staged, nil
+	}
+	return RepositoryState{Repo: repo, Ref: ref}, nil
 }
 func (f *fakeObserver) PullRequest(_ context.Context, _ int) (PullRequestState, error) {
 	if f.getErr != nil {
@@ -45,10 +65,22 @@ func (f *fakeObserver) UpdatePullRequest(_ context.Context, _ int, in UpdatePull
 	f.updated = in
 	return nil
 }
+func (f *fakeObserver) CommentPullRequest(_ context.Context, number int, body string) error {
+	f.comments++
+	f.commentedNumber, f.commentedBody = number, body
+	return f.commentErr
+}
+func (f *fakeObserver) ListComments(_ context.Context, _ int) ([]forge.Comment, error) {
+	if f.listCommentsErr != nil {
+		return nil, f.listCommentsErr
+	}
+	return append([]forge.Comment(nil), f.listComments...), nil
+}
 
 type fakePusher struct {
 	observer                         *fakeObserver
 	ancestor                         bool
+	ancestorByOID                    map[string]bool
 	ancestorSeq                      []bool
 	ancestorErrSeq                   []error
 	ancestorCalls                    int
@@ -56,9 +88,21 @@ type fakePusher struct {
 	pushes                           int
 	pushedRepo, pushedRef, pushedOID string
 	afterPush                        func()
+	stageErr                         error
+	stagedPushes                     int
+	stagedRepo, stagedRef, stagedOID string
+	afterPushStaged                  func()
+	stagedDeletes                    int
+	afterDeleteStaged                func()
 }
 
 func (f *fakePusher) IsAncestor(_ context.Context, _, ancestor, descendant string) (bool, error) {
+	if f.ancestorByOID != nil {
+		if answer, ok := f.ancestorByOID[ancestor]; ok {
+			return answer, nil
+		}
+		return f.ancestor, nil
+	}
 	if f.ancestorErrSeq != nil {
 		err := error(nil)
 		if f.ancestorCalls < len(f.ancestorErrSeq) {
@@ -87,6 +131,23 @@ func (f *fakePusher) Push(_ context.Context, repo, ref, oid string) error {
 		f.afterPush()
 	}
 	return f.pushErr
+}
+
+func (f *fakePusher) PushStaged(_ context.Context, repo, ref, oid string) error {
+	f.stagedPushes++
+	f.stagedRepo, f.stagedRef, f.stagedOID = repo, ref, oid
+	if f.afterPushStaged != nil {
+		f.afterPushStaged()
+	}
+	return f.stageErr
+}
+
+func (f *fakePusher) DeleteStaged(_ context.Context, repo, ref string) error {
+	f.stagedDeletes++
+	if f.afterDeleteStaged != nil {
+		f.afterDeleteStaged()
+	}
+	return f.stageErr
 }
 
 func goodObserver(mode Mode) *fakeObserver {
@@ -138,6 +199,103 @@ func TestPublishAllowsProtectedDefaultBaseAndUsesPinnedOrdinaryPush(t *testing.T
 		t.Fatalf("unexpected publish: %#v %#v", got, w)
 	}
 }
+func TestStageUnpublishedWorkPushesStagingRefOnly(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	w := &fakePusher{ancestor: true}
+	e := engine(t, goodPolicy(ModeFixPR), o, w)
+	w.afterPushStaged = func() {
+		o.staged = &RepositoryState{Repo: "org/repo", Ref: "courier/staged/uid-1", Exists: true, OID: "new"}
+	}
+	got, err := e.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.OID != "new" || got.StagedRef != "courier/staged/uid-1" || w.stagedPushes != 1 || w.stagedRef != "courier/staged/uid-1" || w.pushes != 0 {
+		t.Fatalf("unexpected stage: %#v pushes=%d staged=%#v", got, w.pushes, w)
+	}
+	if o.work.OID != "old" {
+		t.Fatalf("work tip = %q, want unchanged old", o.work.OID)
+	}
+}
+
+func TestStageUnpublishedWorkRejectsNonFastForwardAndWrongTip(t *testing.T) {
+	o := goodObserver(ModeResolveIssue)
+	w := &fakePusher{ancestor: true}
+	e := engine(t, goodPolicy(ModeResolveIssue), o, w)
+	if _, err := e.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "stale", ProposedOID: "new"}); err == nil {
+		t.Fatal("accepted a stage against a stale expected tip")
+	}
+	if w.stagedPushes != 0 {
+		t.Fatal("staged despite a denied preflight")
+	}
+	o2 := goodObserver(ModeResolveIssue)
+	w2 := &fakePusher{ancestor: false}
+	e2 := engine(t, goodPolicy(ModeResolveIssue), o2, w2)
+	if _, err := e2.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err == nil {
+		t.Fatal("accepted a non-fast-forward stage")
+	}
+}
+
+// TestStageUnpublishedWorkPreservesWhenBaseAdvances pins the preservation
+// contract: the live base (base2) has advanced past the admitted base
+// (base1) and the proposal does not include it, yet staging must succeed —
+// Publish remains the gate that re-syncs against the live base before any
+// work-ref move.
+func TestStageUnpublishedWorkPreservesWhenBaseAdvances(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	w := &fakePusher{ancestorByOID: map[string]bool{"base1": true, "base2": false, "old": true}}
+	e := engine(t, goodPolicy(ModeFixPR), o, w)
+	w.afterPushStaged = func() {
+		o.staged = &RepositoryState{Repo: "org/repo", Ref: "courier/staged/uid-1", Exists: true, OID: "new"}
+	}
+	if _, err := e.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if w.stagedPushes != 1 || w.pushes != 0 {
+		t.Fatalf("stagedPushes = %d pushes = %d, want 1 staged push and no work-ref push", w.stagedPushes, w.pushes)
+	}
+}
+
+// TestStageUnpublishedWorkPreservesProposalBehindBothBases pins that base
+// ancestry gates nothing at staging: a proposal descending from the expected
+// work tip but from neither the admitted nor the live base is still
+// preserved, because only Publish enforces base freshness.
+func TestStageUnpublishedWorkPreservesProposalBehindBothBases(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	w := &fakePusher{ancestorByOID: map[string]bool{"base1": false, "base2": false, "old": true}}
+	e := engine(t, goodPolicy(ModeFixPR), o, w)
+	w.afterPushStaged = func() {
+		o.staged = &RepositoryState{Repo: "org/repo", Ref: "courier/staged/uid-1", Exists: true, OID: "new"}
+	}
+	if _, err := e.StageUnpublishedWork(context.Background(), StageRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if w.stagedPushes != 1 {
+		t.Fatalf("stagedPushes = %d, want 1", w.stagedPushes)
+	}
+}
+
+func TestDeleteStagedWorkOnlyAtPublishedHead(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	o.staged = &RepositoryState{Repo: "org/repo", Ref: "courier/staged/uid-1", Exists: true, OID: "new"}
+	w := &fakePusher{}
+	e := engine(t, goodPolicy(ModeFixPR), o, w)
+	w.afterDeleteStaged = func() { o.staged = nil }
+	if err := e.DeleteStagedWork(context.Background(), StageRequest{RunUID: "uid-1", ProposedOID: "other"}); err == nil {
+		t.Fatal("deleted a staging ref holding a different head")
+	}
+	if err := e.DeleteStagedWork(context.Background(), StageRequest{RunUID: "uid-1", ProposedOID: "new"}); err == nil {
+		t.Fatal("deleted a staged head that is not the published work tip")
+	}
+	o.work.OID = "new"
+	if err := e.DeleteStagedWork(context.Background(), StageRequest{RunUID: "uid-1", ProposedOID: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	if w.stagedDeletes != 1 {
+		t.Fatalf("stagedDeletes = %d, want 1", w.stagedDeletes)
+	}
+}
+
 func TestPublishRejectsRunUIDAndWrongRefOrRepository(t *testing.T) {
 	for _, mutate := range []func(*fakeObserver){func(o *fakeObserver) { o.work.Ref = "other" }, func(o *fakeObserver) { o.work.Repo = "fork/repo" }} {
 		o := goodObserver(ModeResolveIssue)
@@ -820,6 +978,209 @@ func TestUpdateFixPRAllowsConfirmedHeadAfterPublishAndRejectsForeignTip(t *testi
 	o.pr.HeadOID = "foreign"
 	if err := e.UpdateFixPR(context.Background(), UpdatePullRequest{Title: "x"}); err == nil {
 		t.Fatal("accepted foreign head for metadata update")
+	}
+}
+
+// TestCommentFixPRPostsPinnedSummary pins the trusted control path's forge
+// write for the follow-up summary: a fix-pr policy posts the comment on the
+// pinned pull request at the pinned head, and the observer records exactly
+// that write.
+func TestCommentFixPRPostsPinnedSummary(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	e := engine(t, goodPolicy(ModeFixPR), o, &fakePusher{})
+	if err := e.CommentPullRequest(context.Background(), "<!-- courier-notice:fix-pr-summary:run-1 -->\n\nsummary"); err != nil {
+		t.Fatalf("allowed comment rejected: %v", err)
+	}
+	if o.comments != 1 || o.commentedNumber != 7 || !strings.Contains(o.commentedBody, "fix-pr-summary:run-1") {
+		t.Fatalf("pinned PR was not commented as pinned: comments=%d number=%d body=%q", o.comments, o.commentedNumber, o.commentedBody)
+	}
+}
+
+// TestCommentFixPRGuardsPinnedIdentity pins the mode and identity gates: only
+// a fix-pr policy comments, only on the pinned open pull request at its exact
+// live head, and never with an empty body.
+func TestCommentFixPRGuardsPinnedIdentity(t *testing.T) {
+	for _, mutate := range []func(*fakeObserver){
+		func(o *fakeObserver) { o.pr.HeadRepo = "foreign/repo" },
+		func(o *fakeObserver) { o.work.OID = "foreign" },
+		func(o *fakeObserver) { o.pr.State = "closed" },
+		func(o *fakeObserver) { o.pr.Number = 99 },
+	} {
+		candidate := goodObserver(ModeFixPR)
+		mutate(candidate)
+		if err := engine(t, goodPolicy(ModeFixPR), candidate, &fakePusher{}).CommentPullRequest(context.Background(), "body"); err == nil {
+			t.Fatal("accepted foreign PR identity, head, closed PR, or wrong number")
+		}
+	}
+	o := goodObserver(ModeFixPR)
+	e := engine(t, goodPolicy(ModeFixPR), o, &fakePusher{})
+	if err := e.CommentPullRequest(context.Background(), "   \n  "); err == nil {
+		t.Fatal("accepted empty comment")
+	}
+	if o.comments != 0 {
+		t.Fatalf("empty comment reached the forge: %d posts", o.comments)
+	}
+	if err := engine(t, goodPolicy(ModeResolveIssue), goodObserver(ModeResolveIssue), &fakePusher{}).CommentPullRequest(context.Background(), "bad"); err == nil {
+		t.Fatal("resolve-issue commented a PR")
+	}
+	if err := engine(t, contributePolicy(), goodObserver(ModeContribute), &fakePusher{}).CommentPullRequest(context.Background(), "bad"); err == nil {
+		t.Fatal("contribute commented a PR")
+	}
+}
+
+// TestCommentFixPRAllowsConfirmedHeadAfterPublishAndRejectsForeignTip mirrors
+// the metadata-update contract for the comment route: a comment posts at the
+// exact confirmed published head, and a foreign tip this run never published
+// is never commented on.
+func TestCommentFixPRAllowsConfirmedHeadAfterPublishAndRejectsForeignTip(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	w := &fakePusher{ancestor: true}
+	e := engine(t, goodPolicy(ModeFixPR), o, w)
+	w.afterPush = func() { o.work.OID = "new"; o.pr.HeadOID = "new" }
+	if _, err := e.Publish(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err != nil {
+		t.Fatalf("publish old->new failed: %v", err)
+	}
+	if err := e.CommentPullRequest(context.Background(), "summary at confirmed tip"); err != nil {
+		t.Fatalf("comment at confirmed new tip rejected: %v", err)
+	}
+	if o.commentedBody != "summary at confirmed tip" {
+		t.Fatalf("pinned PR was not commented: %#v", o)
+	}
+	o.work.OID = "foreign"
+	o.pr.HeadOID = "foreign"
+	if err := e.CommentPullRequest(context.Background(), "x"); err == nil {
+		t.Fatal("accepted foreign head for comment")
+	}
+}
+
+// TestCommentFixPRClassifiesProviderFailure pins the route boundary of the
+// comment write's classification: a transient forge failure stays retryable
+// (the world was never observed), a definite refusal stays definite.
+func TestCommentFixPRClassifiesProviderFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		transient bool
+	}{
+		{"transient", transientForgeError{}, true},
+		{"definite", errors.New("provider refused the comment"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := goodObserver(ModeFixPR)
+			o.commentErr = tc.err
+			e := engine(t, goodPolicy(ModeFixPR), o, &fakePusher{})
+			err := e.CommentPullRequest(context.Background(), "body")
+			if err == nil {
+				t.Fatal("comment succeeded despite the injected forge failure")
+			}
+			if got := forge.IsTransientAvailability(err); got != tc.transient {
+				t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, tc.transient, err)
+			}
+		})
+	}
+}
+
+// TestListPullRequestCommentsRequiresFixPR pins the mode gate: the comment
+// listing is the fix-pr trusted control path's marker-dedup read, so a
+// non-fix-pr policy is refused before any observer read.
+func TestListPullRequestCommentsRequiresFixPR(t *testing.T) {
+	for _, tc := range []struct {
+		mode   Mode
+		policy Policy
+	}{
+		{ModeResolveIssue, goodPolicy(ModeResolveIssue)},
+		{ModeContribute, contributePolicy()},
+	} {
+		e, err := NewPolicyEngine(tc.policy, goodObserver(tc.mode), &fakePusher{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.ListPullRequestComments(context.Background()); err == nil {
+			t.Fatalf("%s policy read the comment listing", tc.mode)
+		}
+	}
+}
+
+// TestListPullRequestCommentsReturnsPinnedListing pins the happy path: a
+// fix-pr policy at the pinned head reads the complete listing on the pinned
+// pull request through the observer.
+func TestListPullRequestCommentsReturnsPinnedListing(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	o.listComments = []forge.Comment{{ID: "1", Body: "marker"}, {ID: "2", Body: "summary"}}
+	e := engine(t, goodPolicy(ModeFixPR), o, &fakePusher{})
+	comments, err := e.ListPullRequestComments(context.Background())
+	if err != nil {
+		t.Fatalf("allowed listing rejected: %v", err)
+	}
+	if len(comments) != 2 || comments[0].ID != "1" || comments[1].ID != "2" {
+		t.Fatalf("listing = %#v, want the pinned listing", comments)
+	}
+}
+
+// TestListPullRequestCommentsWrapsProviderFailure pins the classification
+// boundary: an observer listing failure is wrapped in providerFailure, and
+// the classification survives — transient stays retryable, definite stays a
+// denial.
+func TestListPullRequestCommentsWrapsProviderFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		transient bool
+	}{
+		{"transient", transientForgeError{}, true},
+		{"definite", errors.New("provider refused the listing"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := goodObserver(ModeFixPR)
+			o.listCommentsErr = tc.err
+			e := engine(t, goodPolicy(ModeFixPR), o, &fakePusher{})
+			_, err := e.ListPullRequestComments(context.Background())
+			if err == nil {
+				t.Fatal("listing succeeded despite the injected observer failure")
+			}
+			var failure *providerFailure
+			if !errors.As(err, &failure) {
+				t.Fatalf("error = %v (%T), want a providerFailure wrap", err, err)
+			}
+			if got := forge.IsTransientAvailability(err); got != tc.transient {
+				t.Fatalf("IsTransientAvailability = %v, want %v: %v", got, tc.transient, err)
+			}
+		})
+	}
+}
+
+// postCommentMutationObserver mutates the world right after the comment write
+// lands, so a test injects a post-write identity move into the re-observation.
+type postCommentMutationObserver struct {
+	*fakeObserver
+	after func()
+}
+
+func (o *postCommentMutationObserver) CommentPullRequest(ctx context.Context, number int, body string) error {
+	err := o.fakeObserver.CommentPullRequest(ctx, number, body)
+	if o.after != nil {
+		after := o.after
+		o.after = nil
+		after()
+	}
+	return err
+}
+
+// TestCommentFixPRPostWriteIdentityCheck pins the mandatory post-write
+// re-observation: a comment that landed on a pull request whose identity moved
+// underneath it is never reported as posted.
+func TestCommentFixPRPostWriteIdentityCheck(t *testing.T) {
+	o := goodObserver(ModeFixPR)
+	mutating := &postCommentMutationObserver{fakeObserver: o}
+	mutating.after = func() { o.pr.HeadOID = "moved" }
+	e, err := NewPolicyEngine(goodPolicy(ModeFixPR), mutating, &fakePusher{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CommentPullRequest(context.Background(), "body"); err == nil {
+		t.Fatal("comment reported posted despite the post-write identity move")
+	} else if !strings.Contains(err.Error(), "post-comment") {
+		t.Fatalf("post-write failure mis-worded: %v", err)
 	}
 }
 

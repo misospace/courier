@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/misospace/courier/internal/forge"
@@ -17,9 +18,9 @@ import (
 const reviewerFollowUpRequeueDelay = 5 * time.Minute
 
 // defaultReviewerFollowUpBound is how long a posted reviewer follow-up waits
-// for a reviewer answer before the run parks for an operator (#1118). The
-// follow-up is one generation: the bound passes once, the park happens once,
-// and no retry loop follows.
+// for a reviewer answer before the run ends as an operational failure (#1118,
+// #1225). The follow-up is one generation: the bound passes once, the ending
+// happens once, and no retry loop follows.
 const defaultReviewerFollowUpBound = 1 * time.Hour
 
 // ReviewerFollowUpPoster is the optional forge write seam a declared no-change
@@ -28,8 +29,8 @@ const defaultReviewerFollowUpBound = 1 * time.Hour
 // through the configured forge comment capability — never a forge-specific
 // CLI. The write identity is the deployment's explicitly configured forge
 // comment identity, the same one the already-done announcements use (#727); a
-// deployment without it has no follow-up channel, and the answered round fails
-// closed to the operator park like every other unsettled reading.
+// deployment without it has no follow-up channel, and the answered round ends
+// as an operational failure like every other unsettled reading (#1225).
 type ReviewerFollowUpPoster interface {
 	// PostReviewerFollowUp posts the bounded follow-up notice as a comment on
 	// the pull request. An error means the notice did not publish: the caller
@@ -38,28 +39,42 @@ type ReviewerFollowUpPoster interface {
 	PostReviewerFollowUp(ctx context.Context, repo string, number int, body string) error
 }
 
+// ReviewerFollowUpPublisher is the optional identity seam a follow-up poster
+// answers with the forge login its notices are attributed to (#1206): the
+// posting credential's own authenticated publisher, resolved through the same
+// provider that posts the notice. A poster that cannot answer leaves the
+// deployment's notice identity unestablished, and no comment is ever exempted
+// as Courier's own write.
+type ReviewerFollowUpPublisher interface {
+	// FollowUpPublisher reports the forge login the poster's credential
+	// authenticates as for the repository hosting the run.
+	FollowUpPublisher(ctx context.Context, repo string) (string, error)
+}
+
 // reviewerFollowUpNoticeMax bounds the follow-up notice. It is larger than
 // the evidence bound on purpose: the notice carries the fixed framing plus
 // the already-bounded evidence, and a direct pull-request comment has no
 // downstream 500-byte constraint to satisfy. The limit keeps the rendered
-// text bounded in depth; the marker, framing plus the evidence bound cannot
-// reach it, so the request is never cut mid-word and the marker survives.
+// text bounded in depth; the body bound reserves the marker's rendered width,
+// so the trusted marker always survives and the request is never cut
+// mid-word.
 const reviewerFollowUpNoticeMax = 1000
 
-// reviewerFollowUpNoticeMarker is the notice's exact first line: Courier's
-// own notice marker, so the classifier and any later reader recognize this
-// write as the operator's, never as the author answering.
-const reviewerFollowUpNoticeMarker = forge.CourierNoticeMarkerPrefix + "reviewer-followup -->"
-
 // reviewerFollowUpNotice renders the bounded follow-up notice from trusted
-// fields only — the classified reading's bounded evidence and the wait bound,
-// under the notice marker first line. The claim matches the classifier's
-// evidence: an author comment followed the comment-only review, which is not
-// stated as proof the questions were answered. Review and comment bodies
-// never reach the notice, and the rendered text passes the credential
-// redactor and the notice bound; the marker is machine text and stands
-// outside both.
-func reviewerFollowUpNotice(evidence PRFeedbackEvidence, bound time.Duration) string {
-	text := fmt.Sprintf("Courier: a comment from this pull request's author followed its comment-only review feedback without a code change. This is the run's one bounded reviewer follow-up: please re-review the open questions against the discussion. %s If no reviewer decision settles or blocks these questions within %s, the run parks for an operator decision.", evidence.Evidence, bound)
-	return boundTextTo(reviewerFollowUpNoticeMarker+"\n"+prFeedbackRedactor.Redact(text), reviewerFollowUpNoticeMax)
+// fields only — the structured binding, classified reading's bounded evidence,
+// and wait bound. The first-line marker binds type, run, repository, pull
+// request, head, and generation, and its digest lets settlement verify this
+// run's unedited notice. The claim matches the evidence; review and comment
+// bodies never reach the notice. Redaction and the body bound preserve marker.
+func reviewerFollowUpNotice(binding forge.StatusNoticeBinding, evidence PRFeedbackEvidence, bound time.Duration) string {
+	text := fmt.Sprintf("Courier: a comment from this pull request's author followed its comment-only review feedback without a code change. This is the run's one bounded reviewer follow-up: please re-review the open questions against the discussion. %s If no reviewer decision settles or blocks these questions within %s, the run ends as an operational failure and the work returns to the queue for repair.", evidence.Evidence, bound)
+	probe := binding
+	probe.Digest = strings.Repeat("0", 64)
+	bodyBound := reviewerFollowUpNoticeMax - len(forge.StatusNoticeMarkerLine(probe)) - 1
+	if bodyBound < 0 {
+		bodyBound = 0
+	}
+	body := boundTextTo(prFeedbackRedactor.Redact(text), bodyBound)
+	binding.Digest = forge.StatusNoticeDigest(body)
+	return forge.StatusNoticeMarkerLine(binding) + "\n" + body
 }

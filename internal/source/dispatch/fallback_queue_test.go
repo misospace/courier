@@ -675,7 +675,7 @@ func TestFallbackQueueRestartPreservesTheActualQueueAndAgent(t *testing.T) {
 	// A restarted connector with the same configuration claims, acknowledges,
 	// revalidates, and settles the attempt it discovered.
 	second := newClient([]string{"local"})
-	receipt, err := second.ClaimWithReceipt(context.Background(), items[0].ID, items[0].Context)
+	receipt, err := second.ClaimWithReceipt(context.Background(), items[0].ID, items[0].Context, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -759,7 +759,7 @@ func TestFallbackQueueNarrowedConnectorRefusesTheOldDescriptor(t *testing.T) {
 	}
 	narrow.WithOwnershipQueues(map[string][]string{"worker": {"local"}})
 	narrow.WithPullRequestStateChecker(PullRequestStateCheckerFunc(openPullRequestState))
-	if _, err := narrow.ClaimWithReceipt(context.Background(), items[0].ID, items[0].Context); err == nil {
+	if _, err := narrow.ClaimWithReceipt(context.Background(), items[0].ID, items[0].Context, nil); err == nil {
 		t.Fatal("expected the narrowed connector to refuse the fallback descriptor")
 	}
 	ackErr := narrow.AckHandout(context.Background(), source.WorkItem{ID: items[0].ID})

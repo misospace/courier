@@ -239,6 +239,14 @@ func rebaseConflictingFixPRBranch(ctx context.Context, report reporter, cfg conf
 		report.eventVerbose(courierlog.EventRebasePreflight, courierlog.StatusNeedsHuman, preflightEventPayload(result))
 		report.terminate(termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: result.Reason, Category: terminalCategoryUnknown})
 		return exitNeedsHuman, true
+	case rebase.OutcomeFailed:
+		category, capacityHandoff := rebaseFailureEnding(result)
+		if capacityHandoff {
+			report.terminate(report.availabilityRecoveryTermination(ctx, workspace, cfg, leaseHead, category, result.Reason))
+			return exitNeedsHuman, true
+		}
+		report.terminate(termination{Phase: "Failed", Result: "failure", ExitCode: exitFailed, Reason: result.Reason, Category: category})
+		return exitFailed, true
 	default:
 		report.terminate(termination{Phase: "Failed", Result: "failure", ExitCode: exitFailed, Reason: result.Reason, Category: terminalCategoryUnknown})
 		return exitFailed, true

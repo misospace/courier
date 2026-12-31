@@ -362,7 +362,7 @@ func PolicySecret(run *courier.CoderRun, document BrokerPolicyDocument) (*corev1
 // InstallationTokenDocumentVersion is the schema version of
 // InstallationTokenDocument. A broker that does not know the version refuses
 // the document rather than guessing.
-const InstallationTokenDocumentVersion = 2
+const InstallationTokenDocumentVersion = 3
 
 // InstallationTokenDocument is the on-wire content of the per-run credentials
 // Secret's installation-token entry: one short-lived GitHub App installation
@@ -375,10 +375,16 @@ const InstallationTokenDocumentVersion = 2
 // Secret, never pod environment, so no token value is exposed through
 // environment dumps.
 type InstallationTokenDocument struct {
-	Version  int                      `json:"version"`
-	Owner    string                   `json:"owner"`
-	Endpoint string                   `json:"endpoint"`
-	Entries  []InstallationTokenEntry `json:"entries"`
+	Version  int    `json:"version"`
+	Owner    string `json:"owner"`
+	Endpoint string `json:"endpoint"`
+	// Publisher is the forge login the installation credential publishes as —
+	// the GitHub App's bot account, "<app-slug>[bot]". The operator resolves
+	// it from the installation record it reads with the App assertion, because
+	// a broker holding only an installation token cannot name its own
+	// identity: the token cannot authenticate the account endpoint.
+	Publisher string                   `json:"publisher"`
+	Entries   []InstallationTokenEntry `json:"entries"`
 }
 
 // InstallationTokenEntry is the credential minted for exactly one repository.
@@ -440,9 +446,12 @@ func GatewaySecret(run *courier.CoderRun, key []byte) (*corev1.Secret, error) {
 
 // InstallationTokenCredentials renders the per-run credentials Secret carrying
 // only the installation-token entry. Static credential entries are deliberately
-// absent: an App-mode broker has no static credential to fall back to.
+// absent: an App-mode broker has no static credential to fall back to. A
+// document without the publisher login is refused: the broker cannot name the
+// identity its credential publishes as without it.
 func InstallationTokenCredentials(run *courier.CoderRun, document InstallationTokenDocument) (*corev1.Secret, error) {
-	if document.Version != InstallationTokenDocumentVersion || document.Owner == "" || len(document.Entries) == 0 {
+	if document.Version != InstallationTokenDocumentVersion || document.Owner == "" ||
+		strings.TrimSpace(document.Publisher) == "" || len(document.Entries) == 0 {
 		return nil, errors.New("topology: installation-token document is incomplete or unsupported")
 	}
 	seen := make(map[string]struct{}, len(document.Entries))
@@ -648,6 +657,34 @@ func skillVolumeName(skillName string) string {
 	return "skill-" + dnsSafeTag(skillName)
 }
 
+// toolchainCacheVolume renders the per-pod scratch caches (GOMODCACHE,
+// GOCACHE) writable at the cache path and read-only at the reference twin.
+func toolchainCacheVolume() (corev1.Volume, []corev1.VolumeMount) {
+	return corev1.Volume{
+		Name:         "toolchain-cache",
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+	}, []corev1.VolumeMount{{
+		Name:      "toolchain-cache",
+		MountPath: executor.ToolchainCachePath,
+	}, {
+		Name:      "toolchain-cache",
+		MountPath: executor.ToolchainReferencePath,
+		ReadOnly:  true,
+	}}
+}
+
+// cacheEnvironment renders the pinned cache proxy URL and disables the
+// checksum database, which the read-only pre-populated cache requires.
+func cacheEnvironment(cache *CachePin) []corev1.EnvVar {
+	if cache == nil || cache.IP == "" {
+		return nil
+	}
+	return []corev1.EnvVar{
+		{Name: EnvGoProxy, Value: "http://" + net.JoinHostPort(cache.IP, strconv.FormatInt(int64(cache.Port), 10))},
+		{Name: EnvGoSumDB, Value: "off"},
+	}
+}
+
 // WorkerPod renders the untrusted sandbox worker: no secret, certificate,
 // token, or signing key; a dedicated unbound service account with token
 // automount off; restartPolicy Never so replay state cannot silently reset.
@@ -716,34 +753,17 @@ func WorkerPod(run *courier.CoderRun, image string, controlIncarnationUID string
 		{Name: "GIT_CONFIG_KEY_0", Value: "safe.directory"},
 		{Name: "GIT_CONFIG_VALUE_0", Value: workerWorkspacePath},
 	}
-	if cache != nil && cache.IP != "" {
-		env = append(env,
-			corev1.EnvVar{Name: EnvGoProxy, Value: "http://" + cache.IP + ":" + strconv.FormatInt(int64(cache.Port), 10)},
-			corev1.EnvVar{Name: EnvGoSumDB, Value: "off"},
-		)
-	}
+	env = append(env, cacheEnvironment(cache)...)
+	cacheVolume, cacheMounts := toolchainCacheVolume()
 	volumes := []corev1.Volume{{
 		Name:         "workspace",
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-	}, {
-		// Per-pod scratch caches (GOMODCACHE, GOCACHE): recreated with
-		// the pod, writable through the pod's fsGroup identity, and
-		// read-only at the reference twin. Durable shared writable
-		// storage is deliberately out of scope (#415).
-		Name:         "toolchain-cache",
-		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-	}}
+	}, cacheVolume}
 	mounts := []corev1.VolumeMount{{
 		Name:      "workspace",
 		MountPath: workerWorkspacePath,
-	}, {
-		Name:      "toolchain-cache",
-		MountPath: executor.ToolchainCachePath,
-	}, {
-		Name:      "toolchain-cache",
-		MountPath: executor.ToolchainReferencePath,
-		ReadOnly:  true,
 	}}
+	mounts = append(mounts, cacheMounts...)
 	skillVolumes, skillMounts := renderSkillVolumes(skills)
 	volumes = append(volumes, skillVolumes...)
 	mounts = append(mounts, skillMounts...)
@@ -1031,12 +1051,7 @@ func ControlPod(run *courier.CoderRun, in ControlInputs) (*corev1.Pod, error) {
 	// same operator-pinned dependency cache the worker uses: GOPROXY at the
 	// pinned IP literal and GOSUMDB=off. The control egress policy admits
 	// only this address, so no other module source is reachable.
-	if in.Cache != nil && in.Cache.IP != "" {
-		env = append(env,
-			corev1.EnvVar{Name: EnvGoProxy, Value: "http://" + net.JoinHostPort(in.Cache.IP, strconv.FormatInt(int64(in.Cache.Port), 10))},
-			corev1.EnvVar{Name: EnvGoSumDB, Value: "off"},
-		)
-	}
+	env = append(env, cacheEnvironment(in.Cache)...)
 	cacheVolume, cacheMounts := toolchainCacheVolume()
 	volumes = append(volumes, cacheVolume)
 	mounts = append(mounts, cacheMounts...)

@@ -98,7 +98,7 @@ func (m *InstallationTokenMinter) Mint(ctx context.Context, repositories []strin
 		}
 	}
 	now := c.now()
-	if err := c.verifyInstallation(ctx, now); err != nil {
+	if _, err := c.verifyInstallation(ctx, now); err != nil {
 		return "", time.Time{}, err
 	}
 	jwt, err := c.appJWT(now)
@@ -153,6 +153,26 @@ func (m *InstallationTokenMinter) Mint(ctx context.Context, repositories []strin
 	return result.Token, result.ExpiresAt, nil
 }
 
+// PublisherLogin reports the forge login this App's installation publishes
+// as: the App's bot account, "<app-slug>[bot]". The installation record is
+// the only source of that identity the operator can read with the App
+// assertion; an installation token itself cannot name its owner, because the
+// account endpoint rejects installation credentials. The slug never travels in
+// an error string.
+func (m *InstallationTokenMinter) PublisherLogin(ctx context.Context) (string, error) {
+	if m == nil || m.credential == nil {
+		return "", errors.New("GitHub App installation credential is unavailable")
+	}
+	slug, err := m.credential.verifyInstallation(ctx, m.credential.now())
+	if err != nil {
+		return "", err
+	}
+	if slug == "" {
+		return "", errors.New("GitHub App installation carries no App slug")
+	}
+	return slug + "[bot]", nil
+}
+
 type installationCredential struct {
 	mu             sync.Mutex
 	appID          int64
@@ -166,13 +186,14 @@ type installationCredential struct {
 	cache          map[string]installationToken
 	inflight       map[string]*tokenRequest
 	installation   installationResult
-	installPending *tokenRequest
+	installPending *installationRequest
 }
 
 type installationResult struct {
 	checked bool
 	err     error
 	until   time.Time
+	appSlug string
 }
 
 type tokenRequest struct {
@@ -180,6 +201,15 @@ type tokenRequest struct {
 	value     string
 	expiresAt time.Time
 	err       error
+}
+
+// installationRequest is the single-flight guard for one installation lookup.
+// It carries the App slug the lookup resolved, so a concurrent caller that
+// waits on the same lookup reads the same identity.
+type installationRequest struct {
+	done    chan struct{}
+	appSlug string
+	err     error
 }
 
 type installationToken struct {
@@ -305,7 +335,7 @@ func (c *installationCredential) token(ctx context.Context, repository string) (
 }
 
 func (c *installationCredential) refreshToken(ctx context.Context, repository string, now time.Time) (string, time.Time, error) {
-	if err := c.verifyInstallation(ctx, now); err != nil {
+	if _, err := c.verifyInstallation(ctx, now); err != nil {
 		return "", time.Time{}, err
 	}
 	jwt, err := c.appJWT(now)
@@ -378,67 +408,72 @@ func requestedReadPermissions() map[string]string {
 	}
 }
 
-func (c *installationCredential) verifyInstallation(ctx context.Context, now time.Time) error {
+// verifyInstallation proves the installation still belongs to the configured
+// account and returns the App slug the installation record carried. The slug
+// is empty when the record carried none; only PublisherLogin treats that as
+// an error, so a mint never depends on the bot login.
+func (c *installationCredential) verifyInstallation(ctx context.Context, now time.Time) (string, error) {
 	c.mu.Lock()
 	if c.installation.checked && now.Before(c.installation.until) {
-		err := c.installation.err
+		slug, err := c.installation.appSlug, c.installation.err
 		c.mu.Unlock()
-		return err
+		return slug, err
 	}
 	if pending := c.installPending; pending != nil {
 		c.mu.Unlock()
 		select {
 		case <-pending.done:
-			return pending.err
+			return pending.appSlug, pending.err
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", ctx.Err()
 		}
 	}
-	pending := &tokenRequest{done: make(chan struct{})}
+	pending := &installationRequest{done: make(chan struct{})}
 	c.installPending = pending
 	c.mu.Unlock()
-	pending.err = c.lookupInstallation(ctx, now)
+	pending.appSlug, pending.err = c.lookupInstallation(ctx, now)
 	c.mu.Lock()
 	cacheDuration := 5 * time.Minute
 	if pending.err != nil {
 		cacheDuration = negativeCacheDuration
 	}
-	c.installation = installationResult{checked: true, err: pending.err, until: c.now().Add(cacheDuration)}
+	c.installation = installationResult{checked: true, err: pending.err, until: c.now().Add(cacheDuration), appSlug: pending.appSlug}
 	c.installPending = nil
 	close(pending.done)
 	c.mu.Unlock()
-	return pending.err
+	return pending.appSlug, pending.err
 }
 
-func (c *installationCredential) lookupInstallation(ctx context.Context, now time.Time) error {
+func (c *installationCredential) lookupInstallation(ctx context.Context, now time.Time) (string, error) {
 	jwt, err := c.appJWT(now)
 	if err != nil {
-		return errors.New("GitHub App authentication could not create an app assertion")
+		return "", errors.New("GitHub App authentication could not create an app assertion")
 	}
 	endpoint := *c.endpoint
 	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/app/installations/" + strconv.FormatInt(c.installationID, 10)
 	endpoint.RawPath = ""
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return errors.New("GitHub App installation lookup request could not be created")
+		return "", errors.New("GitHub App installation lookup request could not be created")
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
 	request.Header.Set("Authorization", "Bearer "+jwt)
 	resp, err := c.doAppRequest(request)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var result struct {
 		Account struct {
 			Login string `json:"login"`
 		} `json:"account"`
+		AppSlug string `json:"app_slug"`
 	}
 	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result)
 	_ = resp.Body.Close()
 	if decodeErr != nil || strings.TrimSpace(result.Account.Login) == "" || !strings.EqualFold(result.Account.Login, c.owner) {
-		err = errors.New("GitHub App installation account does not match the configured repository owner")
+		return "", errors.New("GitHub App installation account does not match the configured repository owner")
 	}
-	return err
+	return strings.TrimSpace(result.AppSlug), nil
 }
 
 func (c *installationCredential) doAppRequest(request *http.Request) (*http.Response, error) {

@@ -32,9 +32,10 @@ func (o *ciparkAlternatingObserver) Observe(context.Context, string, HeadRef) (P
 
 // A run that holds a posted reviewer follow-up and then parks on CI must
 // still evaluate that follow-up's bound: the park's waits are the ordinary
-// path's waits, so a bound that passes while the run waits on CI parks the run
-// for an operator instead of letting the park window expire first (#1158).
-func TestCIParkReviewerFollowUpBoundParksForOperator(t *testing.T) {
+// path's waits, so a bound that passes while the run waits on CI ends the run
+// as an operational failure instead of letting the park window expire first
+// (#1158, #1225).
+func TestCIParkReviewerFollowUpBoundEndsAsOperationalFailure(t *testing.T) {
 	item := &ciparkSource{}
 	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
 	run.Spec.Mode = courierv1alpha1.ModeFixPR
@@ -83,7 +84,7 @@ func TestCIParkReviewerFollowUpBoundParksForOperator(t *testing.T) {
 	}
 
 	// The bound passes while the run is still waiting on CI: the next wait
-	// parks the run for an operator instead of waiting again.
+	// ends the run as an operational failure instead of waiting again.
 	now = now.Add(10 * time.Minute)
 	if _, err := reconciler.Reconcile(ctx, admissionRequest("run")); err != nil {
 		t.Fatalf("bound Reconcile() error = %v", err)
@@ -92,17 +93,20 @@ func TestCIParkReviewerFollowUpBoundParksForOperator(t *testing.T) {
 	if err := client.Get(ctx, admissionKey("run"), &parked); err != nil {
 		t.Fatalf("get run after the bound: %v", err)
 	}
-	if parked.Status.Phase != courierv1alpha1.PhaseNeedsHuman {
-		t.Fatalf("phase = %q, want the operator park once the follow-up bound passed", parked.Status.Phase)
+	if parked.Status.Phase != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase = %q, want the operational failure once the follow-up bound passed", parked.Status.Phase)
 	}
-	if len(item.reports) != 1 || item.reports[0].Result != source.ResultBlocked {
-		t.Fatalf("reports = %#v, want one blocked park report", item.reports)
+	if len(item.reports) != 1 || item.reports[0].Result != source.ResultFailed {
+		t.Fatalf("reports = %#v, want one failed report", item.reports)
+	}
+	if item.reports[0].State != source.StateInProgress {
+		t.Fatalf("report state = %q, want %q: the item stays active for repair", item.reports[0].State, source.StateInProgress)
 	}
 	if !strings.Contains(item.reports[0].Error, "bounded follow-up") {
 		t.Fatalf("report error = %q, want it to name the expired bounded follow-up", item.reports[0].Error)
 	}
 
-	// The park's source-side liability is settled exactly once: the notice
+	// The ending's source-side liability is settled exactly once: the notice
 	// was never duplicated, and the deferral it established was released once.
 	if len(item.parks) != 1 {
 		t.Fatalf("park notices = %d, want exactly one across the whole wait", len(item.parks))

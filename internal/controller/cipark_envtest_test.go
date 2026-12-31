@@ -2644,10 +2644,10 @@ func TestEnvtestCIParkGreenLookupFailureKeepsTheConversionAtomic(t *testing.T) {
 
 // TestEnvtestCIParkNoChangeGreenStillReleasesDeferral pins the green
 // ending's other terminal branch: a fix-PR run whose checks settle green on
-// a declared no-change parks for an operator on authoritative feedback
-// resolution instead of claiming a push — and that ending, too, is a park
-// that ended without a reservation, so the deferral is released before the
-// run blocks.
+// a declared no-change ends as an operational failure on authoritative
+// feedback resolution instead of claiming a push (#1225) — and that ending,
+// too, is a park that ended without a reservation, so the deferral is
+// released before the run ends.
 func TestEnvtestCIParkNoChangeGreenStillReleasesDeferral(t *testing.T) {
 	if envtestClient == nil {
 		t.Skip("KUBEBUILDER_ASSETS is not set")
@@ -2666,12 +2666,12 @@ func TestEnvtestCIParkNoChangeGreenStillReleasesDeferral(t *testing.T) {
 	h.world.set(greenObservation("sha-1", "build"))
 	h.reconcile()
 	h.reconcile()
-	if got := h.phase(); got != courierv1alpha1.PhaseNeedsHuman {
-		t.Fatalf("phase after the settled green no-change observation = %q, want NeedsHuman", got)
+	if got := h.phase(); got != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase after the settled green no-change observation = %q, want Failed", got)
 	}
 	ended := h.run()
 	if ended.Status.CIParkDeferral != nil {
-		t.Fatalf("status.ciparkDeferral = %#v at the parked ending, want nil", ended.Status.CIParkDeferral)
+		t.Fatalf("status.ciparkDeferral = %#v at the ended ending, want nil", ended.Status.CIParkDeferral)
 	}
 	if len(adapter.releases) != 1 {
 		t.Fatalf("releases = %#v, want exactly one close", adapter.releases)
@@ -2680,7 +2680,7 @@ func TestEnvtestCIParkNoChangeGreenStillReleasesDeferral(t *testing.T) {
 		t.Fatalf("release key = %q, want the parking notice's own key %q", adapter.releases[0].IdempotencyKey, adapter.parks[0].IdempotencyKey)
 	}
 	if ended.Status.CIParkRelease != nil {
-		t.Fatalf("status.ciparkRelease = %#v at the parked ending, want nil (the delivery cleared it)", ended.Status.CIParkRelease)
+		t.Fatalf("status.ciparkRelease = %#v at the ended ending, want nil (the delivery cleared it)", ended.Status.CIParkRelease)
 	}
 }
 
@@ -2700,7 +2700,7 @@ func TestEnvtestCIParkNoChangeRetryBoundAppliesToRequeues(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -2730,21 +2730,21 @@ func TestEnvtestCIParkNoChangeRetryBoundAppliesToRequeues(t *testing.T) {
 	h.world.set(greenObservation("sha-1", "build"))
 	now = anchored.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound)
 	h.reconcile()
-	if got := h.phase(); got != courierv1alpha1.PhaseNeedsHuman {
-		t.Fatalf("phase after CI-park requeue past no-change retry bound = %q, want NeedsHuman", got)
+	if got := h.phase(); got != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase after CI-park requeue past no-change retry bound = %q, want Failed", got)
 	}
 	parked := h.run()
 	if parked.Status.CIParkDeferral != nil {
-		t.Fatalf("status.ciparkDeferral = %#v after bounded park, want nil", parked.Status.CIParkDeferral)
+		t.Fatalf("status.ciparkDeferral = %#v after the bounded ending, want nil", parked.Status.CIParkDeferral)
 	}
 	if parked.Status.CIPark != nil {
-		t.Fatalf("status.cipark = %#v after bounded park, want the abandon to have cleared the record", parked.Status.CIPark)
+		t.Fatalf("status.cipark = %#v after the bounded ending, want the abandon to have cleared the record", parked.Status.CIPark)
 	}
 	if len(adapter.parks) != 1 {
 		t.Fatalf("park notices = %d, want exactly one accepted deferral", len(adapter.parks))
 	}
 	if len(adapter.releases) != 2 {
-		t.Fatalf("releases = %#v, want the green settle's close and the expiration park's idempotent re-close", adapter.releases)
+		t.Fatalf("releases = %#v, want the green settle's close and the expiration ending's idempotent re-close", adapter.releases)
 	}
 	for i, release := range adapter.releases {
 		if release.IdempotencyKey != adapter.parks[0].IdempotencyKey {
@@ -2752,11 +2752,11 @@ func TestEnvtestCIParkNoChangeRetryBoundAppliesToRequeues(t *testing.T) {
 		}
 	}
 	if len(adapter.admissionSource.reports) != 1 {
-		t.Fatalf("source reports = %#v, want exactly one blocked NeedsHuman report", adapter.admissionSource.reports)
+		t.Fatalf("source reports = %#v, want exactly one failed report", adapter.admissionSource.reports)
 	}
 	report := adapter.admissionSource.reports[0]
-	if report.Result != source.ResultBlocked || report.State != source.StateNeedsHuman {
-		t.Fatalf("source report = %#v, want blocked NeedsHuman", report)
+	if report.Result != source.ResultFailed || report.State != source.StateInProgress {
+		t.Fatalf("source report = %#v, want failed in-progress", report)
 	}
 	h.reconcile()
 	if len(adapter.releases) != 2 || len(adapter.admissionSource.reports) != 1 {
@@ -2780,7 +2780,7 @@ func TestEnvtestCIParkRepairClearsRetryAnchor(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -2872,7 +2872,7 @@ func TestEnvtestCIParkCapacityWaitSurvivesReviewWindowExpiry(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -2979,7 +2979,7 @@ func TestEnvtestCIParkFailureSettlementSurvivesReviewWindowExpiry(t *testing.T) 
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -3042,8 +3042,9 @@ func TestEnvtestCIParkFailureSettlementSurvivesReviewWindowExpiry(t *testing.T) 
 // window and the first observation of a repairable failure arrives at or after
 // the deadline, the settlement survives the park — but if CI then returns
 // green instead of failing a second time, the flap clears the settlement's
-// recorded candidate and the still-anchored window parks the run, so a
-// recurring flap cannot keep the run in Verifying forever.
+// recorded candidate and the still-anchored window ends the run as an
+// operational failure, so a recurring flap cannot keep the run in Verifying
+// forever (#1225).
 func TestEnvtestCIParkFailureSettleFlapParksAtTheReviewWindow(t *testing.T) {
 	if envtestClient == nil {
 		t.Skip("KUBEBUILDER_ASSETS is not set")
@@ -3060,7 +3061,7 @@ func TestEnvtestCIParkFailureSettleFlapParksAtTheReviewWindow(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -3091,19 +3092,19 @@ func TestEnvtestCIParkFailureSettleFlapParksAtTheReviewWindow(t *testing.T) {
 	}
 
 	// CI returns green instead of failing a second time: the flap clears the
-	// settlement's recorded candidate, and the still-anchored window parks
-	// the run — the exemption did not disarm it.
+	// settlement's recorded candidate, and the still-anchored window ends the
+	// run as an operational failure — the exemption did not disarm it.
 	h.world.set(greenObservation("sha-1", "build"))
 	h.reconcile()
-	if got := h.phase(); got != courierv1alpha1.PhaseNeedsHuman {
-		t.Fatalf("phase after the green flap = %q, want NeedsHuman: a recurring flap must not hold the run in Verifying forever", got)
+	if got := h.phase(); got != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase after the green flap = %q, want Failed: a recurring flap must not hold the run in Verifying forever", got)
 	}
 	parked := h.run()
 	if parked.Status.CIPark != nil {
-		t.Fatalf("status.cipark = %#v after the bounded park, want the abandon to have cleared the record", parked.Status.CIPark)
+		t.Fatalf("status.cipark = %#v after the bounded ending, want the abandon to have cleared the record", parked.Status.CIPark)
 	}
 	if len(adapter.admissionSource.reports) != 1 {
-		t.Fatalf("source reports = %#v, want exactly one blocked NeedsHuman report", adapter.admissionSource.reports)
+		t.Fatalf("source reports = %#v, want exactly one failed report", adapter.admissionSource.reports)
 	}
 }
 
@@ -3133,7 +3134,7 @@ func TestEnvtestCIParkAlternatingFailuresHitTheParkWindow(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -3180,10 +3181,11 @@ func TestEnvtestCIParkAlternatingFailuresHitTheParkWindow(t *testing.T) {
 }
 
 // TestEnvtestCIParkExpiryParkAfterRepairSettlesSourceSide pins the expiration
-// park's source-side settlement across a repair: the repaired head gets its
+// ending's source-side settlement across a repair: the repaired head gets its
 // own retry window (the old head's spent deadline does not carry over), and
-// the expiration park on a failed wake abandons the re-established park and
-// re-closes the source under the repaired head's own key before the run ends.
+// the expiration ending on a failed wake abandons the re-established park and
+// re-closes the source under the repaired head's own key before the run ends
+// (#1225).
 func TestEnvtestCIParkExpiryParkAfterRepairSettlesSourceSide(t *testing.T) {
 	if envtestClient == nil {
 		t.Skip("KUBEBUILDER_ASSETS is not set")
@@ -3195,7 +3197,7 @@ func TestEnvtestCIParkExpiryParkAfterRepairSettlesSourceSide(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -3259,29 +3261,29 @@ func TestEnvtestCIParkExpiryParkAfterRepairSettlesSourceSide(t *testing.T) {
 	}
 
 	// The forge goes unreachable past the new head's window: the expiration
-	// park must re-close the source under the repaired head's own key before
+	// ending must re-close the source under the repaired head's own key before
 	// the run ends.
 	now = reanchored.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound)
 	h.reconciler.Observer = unreachableWorld{}
 	h.reconcile()
-	if got := h.phase(); got != courierv1alpha1.PhaseNeedsHuman {
-		t.Fatalf("phase after the expiration park on a failed wake = %q, want NeedsHuman", got)
+	if got := h.phase(); got != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase after the expiration ending on a failed wake = %q, want Failed", got)
 	}
 	parked := h.run()
 	if parked.Status.CIPark != nil {
-		t.Fatalf("status.cipark = %#v after the expiration park, want the abandon to have cleared the record", parked.Status.CIPark)
+		t.Fatalf("status.cipark = %#v after the expiration ending, want the abandon to have cleared the record", parked.Status.CIPark)
 	}
 	if parked.Status.CIParkDeferral != nil {
 		t.Fatalf("status.ciparkDeferral = %#v, want nil", parked.Status.CIParkDeferral)
 	}
 	if len(adapter.releases) != 3 {
-		t.Fatalf("releases = %#v, want the two green settles' closes and the expiration park's re-close", adapter.releases)
+		t.Fatalf("releases = %#v, want the two green settles' closes and the expiration ending's re-close", adapter.releases)
 	}
 	if adapter.releases[2].IdempotencyKey != adapter.parks[1].IdempotencyKey {
 		t.Fatalf("release key = %q, want the repaired head's notice key %q", adapter.releases[2].IdempotencyKey, adapter.parks[1].IdempotencyKey)
 	}
 	if len(adapter.admissionSource.reports) != 1 {
-		t.Fatalf("source reports = %#v, want exactly one blocked NeedsHuman report", adapter.admissionSource.reports)
+		t.Fatalf("source reports = %#v, want exactly one failed report", adapter.admissionSource.reports)
 	}
 	h.reconcile()
 	if len(adapter.releases) != 3 || len(adapter.parks) != 2 || len(adapter.admissionSource.reports) != 1 {

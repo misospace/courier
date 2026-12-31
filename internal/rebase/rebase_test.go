@@ -1282,6 +1282,33 @@ func TestBoundedCheckUnattributableFailureStopsPublication(t *testing.T) {
 // A bounded Go build cut short by its check deadline never produced a complete
 // verdict: the attempt stops even when the retained output names no path, and
 // it stops as a failed attempt without conflict evidence.
+// A bounded Go build that fails with no output at all names no attributable
+// source path: incomplete evidence stops publication as a failed attempt.
+func TestBoundedCheckSilentFailureStopsPublication(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":     "module example.com/silentbuild\n\ngo 1.21\n",
+			"touched.go": "package main\n\nfunc touched() {}\n",
+		},
+	)
+	script := "#!/bin/sh\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s), want the attempt failed on incomplete evidence", result.Outcome, result.Reason)
+	}
+	if result.Conflict != nil {
+		t.Fatalf("conflict report = %+v, want none on an environment verdict", result.Conflict)
+	}
+	if !strings.Contains(result.Reason, "attributable source path") {
+		t.Fatalf("reason = %q, want the unattributable-build diagnostic", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
 func TestBoundedCheckTimeoutStopsPublication(t *testing.T) {
 	f := newFixture(t,
 		map[string]string{"other.txt": "main content\n"},

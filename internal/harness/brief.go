@@ -307,6 +307,34 @@ func (r *BriefRegistry) CompletedBriefs() []courierv1alpha1.Brief {
 	return out
 }
 
+// SeedCompleted restores the briefs a resumed run inherited from a durable
+// checkpoint (#934). Each seeded brief is spent, not in flight: its ID is
+// registered, its result is recorded, and the ledger holds no work of it —
+// so the run's own checkpoints keep the earlier work and a re-dispatch of a
+// seeded ID is refused as the duplicate it is. The checkpoint carries a
+// brief's identity, outcome, and commit, not its contract, so the seeded
+// entry holds that identity alone.
+func (r *BriefRegistry) SeedCompleted(checkpoint *courierv1alpha1.Checkpoint) {
+	if checkpoint == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, brief := range checkpoint.CompletedBriefs {
+		id := strings.TrimSpace(brief.ID)
+		if id == "" {
+			continue
+		}
+		if _, ok := r.briefs[id]; ok {
+			continue
+		}
+		r.briefs[id] = Brief{ID: id}
+		r.order = append(r.order, id)
+		r.results[id] = BriefResult{BriefID: id, Summary: brief.Summary, Commit: brief.Commit}
+		r.terminal[id] = struct{}{}
+	}
+}
+
 // newOpID mints a fresh operation ID: unique within the run across retries
 // and pod restarts, single URL path segment, carrying the kind and the brief
 // it belongs to (empty for coordinator-level work).

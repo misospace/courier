@@ -617,8 +617,9 @@ func TestParseRetryAfter(t *testing.T) {
 // queue-backed follow-up and rebase drop the embedded hand-out token and any
 // over-length, issue work references the issue coordinates, an unaddressable
 // or pathologically long id falls back to a bounded digest, the value is
-// stable across re-encodes of one attempt, and it is distinct across PR-fix
-// generations.
+// stable across re-encodes of one attempt, it is distinct across PR-fix
+// generations, and a delivered brief never rides the display reference — the
+// dedupe identity carries the transfer epoch, this projection stays epoch-free.
 func TestObservationWorkItemIDProjection(t *testing.T) {
 	longToken := strings.Repeat("t", 400)
 	longRepo := strings.Repeat("o", 300) + "/r"
@@ -643,6 +644,22 @@ func TestObservationWorkItemIDProjection(t *testing.T) {
 		}
 		if strings.Contains(got, longToken) || strings.Contains(got, id) {
 			t.Fatalf("itemId %q leaked the token or the raw encoded id", got)
+		}
+	})
+
+	t.Run("queue-backed follow-up with a brief stays epoch-free", func(t *testing.T) {
+		id := EncodeWorkID(Task{
+			Type:              "followup-pr",
+			PullRequest:       &PullRequest{Repo: "acme/widgets", Number: 42},
+			PRFixItem:         &PRFixItem{ID: "fix-a", Generation: 3, HandoutToken: "handout-1"},
+			inboundEscalation: inboundTestBrief(),
+		})
+		got := observationWorkItemID(id)
+		if want := "followup-pr/acme/widgets#42/fix-a@3"; got != want {
+			t.Fatalf("itemId = %q, want the epoch-free display spelling %q", got, want)
+		}
+		if strings.Contains(got, inboundBriefDigest(inboundTestBrief())) {
+			t.Fatalf("itemId %q carried the brief digest into the display reference", got)
 		}
 	})
 

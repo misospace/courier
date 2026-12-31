@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -232,6 +233,35 @@ func (o Observer) ResolveHead(ctx context.Context, run *courierv1alpha1.CoderRun
 	return controller.HeadRef{Repo: pull.Head.Repo.FullName, Branch: pull.Head.Ref, SHA: pull.Head.SHA, BaseRef: pull.Base.Ref}, nil
 }
 
+// ResolveBranchHead reads the live commit a work branch points at through
+// the forge capability on the operator's own read identity. A branch that
+// does not exist yet reports found=false with no error, so first claims for
+// new work are not failed by an absent branch; other read failures surface
+// as errors so a capacity-resume check retries rather than trusting a
+// persisted head.
+func (o Observer) ResolveBranchHead(ctx context.Context, repo, branch string) (string, bool, error) {
+	if o.Client == nil {
+		return "", false, fmt.Errorf("GitHub observer: nil client")
+	}
+	owner, name, err := splitRepository(repo)
+	if err != nil {
+		return "", false, err
+	}
+	client, err := o.ClientForRepository(repo)
+	if err != nil {
+		return "", false, err
+	}
+	ref, err := client.GetBranchRef(ctx, owner, name, branch)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == 404 {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return ref.Object.SHA, true, nil
+}
+
 // Capabilities reports the forge capabilities of the observer's provider. The
 // capability set belongs to the GitHub adapter, not to one endpoint, so the
 // observer's own client answers for every registration it can route to.
@@ -309,7 +339,11 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 // trusted reviewer policy (#1117) to the forge-reported review and pull
 // request identities: a listed reviewer's head-correlated approval may settle
 // where a human-association approval would, but an approval by the pull
-// request's own author never settles through the policy. The classification
+// request's own author never settles through the policy. notices carries the
+// caller's trusted publication context for its own status notices (#1206):
+// the reading exempts a comment from the newer-feedback fence only when the
+// comment proves every field of that context, and never resolves any of it
+// from the listing itself. The classification
 // carries the registration serving the read, so the global trust posture
 // (#1180) settles only on the forge registration the deployment bound it to:
 // an approval read through another endpoint — where the same login names a
@@ -319,7 +353,7 @@ func (o Observer) ReviewHandoff(ctx context.Context, repo string, number int, re
 // closed rather than certifying stale or partial evidence. Any other error —
 // invalid input, an unsupported capability, or a failed read — likewise means
 // the evidence is incomplete.
-func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string) (controller.PRFeedbackEvidence, error) {
+func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headSHA string, notices controller.PRFeedbackNotices) (controller.PRFeedbackEvidence, error) {
 	if strings.TrimSpace(repo) == "" {
 		return controller.PRFeedbackEvidence{}, fmt.Errorf("GitHub observer: empty repository")
 	}
@@ -377,12 +411,11 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	if registration != nil {
 		servingRegistration = registration.Name
 	}
-	verdict, evidence := controller.ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, controller.PRFeedbackTrust{
+	return controller.ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, controller.PRFeedbackTrust{
 		Policy:       o.TrustedReviewers,
 		Author:       pull.Author,
 		Registration: servingRegistration,
-	})
-	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
+	}, notices), nil
 }
 
 func splitRepository(repository string) (string, string, error) {

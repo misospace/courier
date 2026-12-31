@@ -595,8 +595,11 @@ func capacityWorkspaceProvenSafe(run *courierv1alpha1.CoderRun) bool {
 	case "empty":
 		return true
 	case "pushed":
+		// Production evidence names the private integration branch, not the
+		// remote work branch; either naming is safe once head and remote
+		// head agree.
 		return evidence.RemoteHead != "" && evidence.Head != "" && evidence.RemoteHead == evidence.Head &&
-			evidence.Branch != "" && evidence.Branch == run.Status.Branch && run.Status.Branch != ""
+			run.Status.Branch != "" && (evidence.Branch == run.Status.Branch || evidence.Branch == "integration")
 	}
 	return false
 }
@@ -729,15 +732,13 @@ func projectHeartbeat(run *courierv1alpha1.CoderRun, opts Options) HeartbeatHeal
 	return HeartbeatHealth{HasHeartbeat: false, Freshness: FreshnessUnknown}
 }
 
-// projectCoordinatorPresence derives coordinator liveness from this object's
+// projectCoordinatorPresence derives coordinator presence from this object's
 // phase and heartbeat. It is never a pod read: the run list projects no pods.
-// A fresh heartbeat is affirmative liveness only in a phase that carries
-// execution evidence — a run holds a coordinator pod exactly while it consumes
-// an execution slot (Claimed, Running). Verifying is reached after the executor
-// exits and retains its heartbeat while observeVerifying watches the forge, and
-// a CI park holds no pod, so a historical heartbeat there is not current
-// liveness: the row says execution ended (Empty), not Healthy. Missing or zero
-// timestamp evidence stays Unknown, never Stale.
+// A fresh heartbeat cannot attest a live pod because a relaunch retains it
+// while the replacement pod is withheld, so pod-bearing phases stay Unknown
+// for a fresh heartbeat. A stale heartbeat still reads Stale because that is
+// heartbeat freshness only. Verifying and terminal phases read Empty because
+// execution ended. Missing or zero timestamp evidence stays Unknown.
 func projectCoordinatorPresence(run *courierv1alpha1.CoderRun, heartbeat HeartbeatHealth) CoordinatorPresence {
 	presence := CoordinatorPresence{
 		Started:      run.Status.StartedAt != nil && !run.Status.StartedAt.Time.IsZero(),
@@ -747,7 +748,7 @@ func projectCoordinatorPresence(run *courierv1alpha1.CoderRun, heartbeat Heartbe
 	case phaseConsumesCapacity(run.Status.Phase):
 		switch heartbeat.Freshness {
 		case FreshnessFresh:
-			presence.Availability = AvailabilityHealthy
+			presence.Availability = AvailabilityUnknown
 		case FreshnessStale:
 			presence.Availability = AvailabilityStale
 		}
@@ -977,6 +978,38 @@ func ProjectRunDetail(run *courierv1alpha1.CoderRun, opts Options) RunDetail {
 
 	if cp := run.Status.Checkpoint; cp != nil {
 		detail.Checkpoint = CheckpointHealth{Present: true, BriefCount: len(cp.CompletedBriefs)}
+	}
+
+	if park := run.Status.CapacityPark; park != nil {
+		health := &CapacityParkHealth{
+			State:              bound(string(park.State)),
+			ParkedAt:           park.ParkedAt.DeepCopy(),
+			WaitReason:         bound(park.WaitReason),
+			NextProbeAt:        park.NextProbeAt.DeepCopy(),
+			CheckpointValid:    park.CheckpointValid,
+			CheckpointDigest:   bound(park.CheckpointDigest),
+			WorkState:          bound(park.WorkState),
+			Branch:             bound(park.Branch),
+			HeadSHA:            bound(park.HeadSHA),
+			LastCommit:         bound(park.LastCommit),
+			SourceOwnership:    bound(string(park.SourceOwnership)),
+			SourceGeneration:   bound(park.SourceGeneration),
+			OwnershipExpiresAt: park.OwnershipExpiresAt.DeepCopy(),
+			WritersDrained:     park.WritersDrained,
+			WakeAttempts:       park.WakeAttempts,
+			MaxWakeAttempts:    park.MaxWakeAttempts,
+			LastWakeReason:     bound(park.LastWakeReason),
+			LastWakeAt:         park.LastWakeAt.DeepCopy(),
+			RecoveryResult:     bound(park.RecoveryResult),
+			LastRecoveryAt:     park.LastRecoveryAt.DeepCopy(),
+			ResumeEligible:     park.ResumeEligible,
+		}
+		if !park.ParkedAt.IsZero() {
+			if age := int64(opts.now().Sub(park.ParkedAt.Time) / time.Second); age > 0 {
+				health.ParkedAgeSeconds = age
+			}
+		}
+		detail.CapacityPark = health
 	}
 
 	if park := run.Status.CIPark; park != nil {

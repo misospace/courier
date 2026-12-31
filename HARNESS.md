@@ -1249,8 +1249,13 @@ timer, busy loop, or wall-clock bound. Stop ordering is serve, durable ack,
 stop new briefs, let in-flight briefs reach terminal and integrate and publish,
 end the model loop, reconcile status debt, flush active operations, derive the
 outcome, and exit. The soft-stop finish derives `changes`, `no_change_needed`,
-or `blocked_external` from the work-ref snapshot beyond the admission anchor
-via the existing broker snapshot, not from a model declaration. For a run
+or `blocked_external` from the world the pod can see: the work-ref snapshot
+beyond the admission anchor via the existing broker snapshot, and the control
+pod's own integration tree holding work the remote never received, not from a
+model declaration. Local work that the remote never received is published
+rather than reported as no change, so a soft stop cannot lose an integrated
+brief with the pod; a round whose first push that is posts its summary first,
+exactly as the declared ending posts it. For a run
 whose goal opens its pull request, a derived changes ending never claims
 published: the pull-request body is the model's declaration and the latch has
 none to substitute, so the run parks `NeedsHuman` with the branch published
@@ -1644,8 +1649,10 @@ policy on `LaneProfileSpec`, beside the existing per-role `roles` map:
   output.
 - `context.roles.<role>.maxInputTokens` declares a ceiling for the role's
   bound model; `context.roles.<role>` may override `compactAtPercent` and
-  `outputReservation`. An absent `context` leaves the harness owning no budget
-  and the executor default standing — explicitly not capacity management.
+  `outputReservation`. An absent `context` leaves the harness owning no
+  provider-window budget and the executor default standing — explicitly not
+  provider capacity management; the harness-owned cumulative transcript-growth
+  ceiling below remains in force.
 
 **Effective limit = min(declared, verified).** At session start the harness
 reads the bound model's advertised input limit from the gateway's model-info
@@ -1672,6 +1679,17 @@ surfaces the condition rather than truncating mid-task. The two acceptance condi
 reclaim tokens and still leave the protected tail too large to fit, in which
 case every digestible turn has already been spent and there is no progress left
 to make.
+
+**Undeclared-lane transcript growth ceiling (#1030).** A lane with no context
+budget owns no provider-window capacity management, but the harness still
+owns a fixed cumulative transcript-growth ceiling: 32 Mi estimated tokens
+(about 128 MiB of transcript text), measured on the same full-request
+estimate as every other boundary. When a step boundary's estimate reaches the
+ceiling, the session force-compacts with the same digest and preservation
+rules and the same `session.compacted` telemetry; if protected state alone
+cannot fit, `ErrCompactionCannotFit` fails the run closed. This is a
+memory-safety bound, not a model limit, and ordinary small unbudgeted
+transcripts never trigger it.
 
 A successful compaction also returns a calibrated `BudgetAfter` whose compact
 point is raised to at least `After+1` so the next step boundary does not
@@ -1848,11 +1866,11 @@ gate verified; there is no second gateway read that could disagree with the
 one the gate decided on. `NewCoordinator` resolves each input once at
 startup and fails closed on one it cannot resolve.
 
-A role the lane declared nothing for is recorded by no budget and never
-compacts — that is the documented unbudgeted legacy behavior, preserved for
-old invocations and profiles, and it is not capacity management. The
-capability table reports enforcement honestly: a bound role the lane declares
-nothing for shows `context-budget:<role>` `unavailable` — required=no, even
+A role the lane declared nothing for is recorded by no budget and has no
+provider-window capacity policy; its transcript is nevertheless bounded by the
+harness-owned growth ceiling above. The capability table reports enforcement
+honestly: a bound role the lane declares nothing for shows
+`context-budget:<role>` `unavailable` — required=no, even
 when the gateway verified a window, with the verified size named in the
 detail — because a healthy capability must never be paired with an unbounded
 session. Two consequences an operator must know. First, the LaneProfile CRD
@@ -2130,8 +2148,12 @@ finite detection of an observationally indistinguishable live wedge.
 ## 7. Checkpoint, heartbeat, and publication ordering
 
 Git, PR, and CI are the durable world. Checkpoints store only what that world
-cannot tell, and keep the exact existing `Checkpoint` type — `plan` plus
-ordered `completedBriefs` of `{id, summary, commit}` — with no new fields.
+cannot tell: `plan`, ordered `completedBriefs` of `{id, summary, commit}`, and
+the consumed coordination budget (`budget.toolCallsUsed`,
+`budget.wallClockSecondsUsed`). The budget snapshot lets a capacity-parked
+resume preserve spent budgets and exclude park wait time from the wall clock.
+No other field belongs in the checkpoint, and a checkpoint never claims that
+uncommitted workspace bytes were captured.
 
 **Commit per completed brief.** For each completed integration unit: control
 validates and integrates the worker artifact and commits it in its private
@@ -2139,7 +2161,11 @@ tree; the broker confirms a non-force fast-forward publication; then trusted
 control records the completed brief and the confirmed remote OID through the
 trusted status path. The local commit is a work product; only a
 broker-confirmed remote OID is recorded as `lastCommit`. A local commit is not
-a published commit, and a failed push advances no checkpoint. If the status
+a published commit, and a failed push advances no checkpoint. When a round
+defers its publication to its own end (the `fix-pr` cadence), the same rule
+applies at that end: the round's briefs become durably complete only once the
+round's publication is confirmed, so a checkpoint never carries a commit that
+exists only in a control pod's local tree. If the status
 write fails, retry idempotently and do not acknowledge the unit complete
 until it is durable. The durability gate is mechanical, not
 model-respected: a status write that failed through its retry budget is
@@ -2171,12 +2197,23 @@ atomicity between a forge push and Kubernetes status: those are two systems.
 Use idempotent retries and reconciliation.
 
 A mechanical-CI repair resume follows the same rule in its smallest form. What
-survives the pod is the checkpoint — `plan` plus the ordered `completedBriefs` —
-and the bounded failed-check evidence the operator recorded; the transcript
-does not survive it, and the workspace is re-seeded from the run branch, so the
-git state is fresh and the forge state is re-read. The resumed coordinator is
-handed that context as a contract in its goal, and inherits no conversation
-from the session that published the work.
+survives the pod is the checkpoint, which carries `plan`, the ordered
+`completedBriefs`, and the consumed budget, plus the bounded failed-check
+evidence the operator recorded. The transcript does not survive it, and the
+workspace is re-seeded from the run branch, so the git state is fresh and the
+forge state is re-read. The resumed coordinator is handed that context as a
+contract in its goal, and inherits no conversation from the session that
+published the work.
+
+A capacity-parking resume follows the same rule. Only an opted-in lane
+persists the capacity-exhaustion checkpoint, so a lane without capacity parking
+keeps its existing capacity ending. The operator passes the validated
+checkpoint in the goal contract and `COURIER_RESUME_CHECKPOINT_JSON`.
+Trusted control seeds the completed briefs and consumed budget, so the new
+session cannot re-use a completed brief ID or reset its budget. Provider wait
+time does not count against the wall clock or as model stagnation. If the
+checkpoint or source ownership is unavailable, the run settles through the
+existing capacity-recovery handoff instead.
 
 ## 8. Failure classification
 

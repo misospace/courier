@@ -119,8 +119,8 @@ func TestServerCommentRouteIsGatedAndWritesTheComment(t *testing.T) {
 	empty.Header.Set("Authorization", "Bearer valid-token")
 	emptyRec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(emptyRec, empty)
-	if emptyRec.Code != http.StatusBadRequest {
-		t.Fatalf("empty comment body status = %d, want 400", emptyRec.Code)
+	if emptyRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("empty comment body status = %d, want 422", emptyRec.Code)
 	}
 	if len(o.bodies) != 1 {
 		t.Fatalf("refused comment reached the observer: %#v", o.bodies)

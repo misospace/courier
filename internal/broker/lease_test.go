@@ -39,12 +39,12 @@ type commentingObserver struct {
 	after   func()
 }
 
-func (o *commentingObserver) CommentPullRequest(_ context.Context, body string) (forge.Comment, error) {
+func (o *commentingObserver) CommentPullRequest(_ context.Context, _ int, body string) error {
 	o.bodies = append(o.bodies, body)
 	if o.after != nil {
 		o.after()
 	}
-	return o.comment, o.err
+	return o.err
 }
 
 func leaseEngine(t *testing.T, p Policy, o Observer, w *fakeLeasePusher) *PolicyEngine {
@@ -419,21 +419,17 @@ func TestCommentPullRequestIsGatedAndRechecksIdentity(t *testing.T) {
 	o := &commentingObserver{fakeObserver: goodObserver(ModeFixPR), comment: forge.Comment{ID: "c1"}}
 	w := &fakeLeasePusher{ancestor: true}
 	e := leaseEngine(t, goodPolicy(ModeFixPR), o, w)
-	comment, err := e.CommentPullRequest(context.Background(), "a trusted note")
-	if err != nil {
+	if err := e.CommentPullRequest(context.Background(), "a trusted note"); err != nil {
 		t.Fatalf("comment failed: %v", err)
-	}
-	if comment.ID != "c1" {
-		t.Fatalf("unexpected comment: %#v", comment)
 	}
 	if len(o.bodies) != 1 || o.bodies[0] != "a trusted note" {
 		t.Fatalf("comment bodies = %#v", o.bodies)
 	}
 
-	if _, err := e.CommentPullRequest(context.Background(), "   "); err == nil {
+	if err := e.CommentPullRequest(context.Background(), "   "); err == nil {
 		t.Fatal("accepted an empty comment body")
 	}
-	if _, err := e.CommentPullRequest(context.Background(), strings.Repeat("x", maxCommentBodyBytes+1)); err == nil {
+	if err := e.CommentPullRequest(context.Background(), strings.Repeat("x", maxCommentBodyBytes+1)); err == nil {
 		t.Fatal("accepted an oversized comment body")
 	}
 	if len(o.bodies) != 1 {
@@ -445,7 +441,7 @@ func TestCommentPullRequestIsGatedAndRechecksIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveEngine.CommentPullRequest(context.Background(), "note"); err == nil {
+	if err := resolveEngine.CommentPullRequest(context.Background(), "note"); err == nil {
 		t.Fatal("commented under a policy that may not comment")
 	}
 }
@@ -455,16 +451,7 @@ func TestCommentPullRequestRejectsChangedPullRequestAfterTheWrite(t *testing.T) 
 	o.after = func() { o.pr.HeadRepo = "fork/repo" }
 	w := &fakeLeasePusher{ancestor: true}
 	e := leaseEngine(t, goodPolicy(ModeRebase), o, w)
-	if _, err := e.CommentPullRequest(context.Background(), "note"); err == nil {
+	if err := e.CommentPullRequest(context.Background(), "note"); err == nil {
 		t.Fatal("accepted a comment whose pull request changed under it")
-	}
-}
-
-func TestCommentPullRequestRequiresCommentCapableObserver(t *testing.T) {
-	o := goodObserver(ModeRebase)
-	w := &fakeLeasePusher{ancestor: true}
-	e := leaseEngine(t, goodPolicy(ModeRebase), o, w)
-	if _, err := e.CommentPullRequest(context.Background(), "note"); err == nil {
-		t.Fatal("commented through an observer that cannot comment")
 	}
 }
