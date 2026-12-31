@@ -133,16 +133,6 @@ bounded exfiltration of worker-visible data; minimize logs and do not promise
 source confidentiality. This component needs its own issue, separate from
 #123 (#136). NetworkPolicy is defense in depth, not identity.
 
-The trusted control pod is a second consumer of that same cache. Its bounded
-`go build ./...` rebase pre-flight check runs in the control pod, so a
-repository with external Go dependencies needs the cache to resolve them. The
-control pod therefore mounts the per-pod toolchain cache the worker mounts
-and carries the same `GOPROXY` and `GOSUMDB` pins, and its NetworkPolicy
-allows the same narrow egress to the pinned cache address. With no cache
-configured the control pod renders no proxy address or cache egress, so an
-external module cannot resolve through the approved cache and a build failure
-in a PR-touched path still stops the attempt instead of publishing.
-
 ### Why a per-run broker
 
 A shared broker would amortize startup, memory, and forge connections and scale
@@ -251,8 +241,10 @@ selected topology, not a configurable shared-broker fallback.
   validated against its semantic contract. Model input cannot write status or
   choose an arbitrary destination.
 - Network policy is run-scoped: control may reach its broker, model gateway,
-  worker, and the pinned Go dependency cache; broker may reach the API server
-  and configured forge/git endpoints;
+  worker, and — when the dependency cache is pinned — the dedicated Go
+  dependency cache at an operator-pinned ClusterIP/port (the rebase
+  pre-flight's bounded Go build check resolves modules through it, exactly as
+  the worker does); broker may reach the API server and configured forge/git endpoints;
   worker may reach only the dedicated Go dependency cache at an
   operator-pinned ClusterIP/port; it has no DNS egress. The operator
   refreshes that address on cache Service replacement and reprobes before new
@@ -1165,9 +1157,17 @@ tip to equal the expected lease, requires the open pull request to name the
 pinned base and head, requires the proposed commit to include the live base
 tip, and then performs one force-with-lease push to the pinned work ref. The
 same mandatory post-push observation and policy checks as ordinary publication
-decide the result. A stale lease returns HTTP 409, and a pull request that no
-longer authorizes the rewrite returns HTTP 412. Trusted control maps those
-answers to the engine's remote-head-moved and not-authorized outcomes. The
+decide the result. When that observation fails transiently after the push, the
+broker records the attempted tip and answers retryably; a retry of the lease
+route settles the uncertain push only by re-running the full postflight — pull
+request identity, destination policy, and live-base containment — against that
+evidence, and only a completed postflight promotes the attempt to confirmed.
+Tip equality alone never confirms a publication, and a base that advanced while
+the observation was unavailable rejects the confirmation instead of blessing
+it. A stale lease returns HTTP 409, and a pull request that no longer
+authorizes the rewrite returns HTTP 412. Trusted control maps those
+answers to the engine's remote-head-moved and not-authorized outcomes, and
+retries only the retryable answers against the broker's own confirmation. The
 broker also serves `/v1/pull-requests/comment` for a bounded trusted comment on
 the pinned pull request of a `fix-pr` or `rebase` run; native control uses it
 to post the human-readable semantic-conflict refusal note.
@@ -2413,8 +2413,7 @@ and the acceptance tests below are satisfied.
 - **Network boundary:** before workload exposure, concrete live deny probes in
   both directions prove worker cannot reach control, broker, API, metadata,
   model gateway, forge, or other cluster/run services; allowed control-to-worker,
-  control-to-broker, control-to-cache, broker-to-API/forge, and worker-to-cache
-  paths are tested.
+  control-to-broker, broker-to-API/forge, and worker-to-cache paths are tested.
   The worker-to-cache path is exercised at the pinned ClusterIP as an IP
   literal with no DNS and no CA/secret mount in the worker; a cache Service
   replacement refreshes the pinned address and reprobes before new dispatch,
@@ -2426,9 +2425,8 @@ and the acceptance tests below are satisfied.
   checksum requests serve only approved cached versions; a miss returns the
   diagnostic with no upstream I/O; arbitrary CONNECT/URLs, redirects, oversized
   requests, and unsupported ecosystems are rejected with actionable
-  diagnostics. The worker and the control pod run `GOSUMDB=off` (offline
-  checksum verification against the workspace `go.sum` and the approved
-  store). Verify logs omit
+  diagnostics. The worker runs `GOSUMDB=off` (offline checksum verification
+  against the workspace `go.sum` and the approved store). Verify logs omit
   repository content while acknowledging approved cache keys remain a bounded
   exfiltration channel.
 - **Worker boundary:** worker accepts tasks only from trusted control and can

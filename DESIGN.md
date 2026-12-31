@@ -2517,9 +2517,7 @@ secure dependency cache.
 
 The secure topology's worker pod carries the identical contract: the same
 per-run `emptyDir` mounted read-write at the cache path and read-only at the
-reference twin, with `COURIER_TOOLCHAIN_DIR` in the worker environment. The
-secure topology's control pod carries it too, because the rebase pre-flight's
-bounded Go build check runs there and needs a writable module cache. These
+reference twin, with `COURIER_TOOLCHAIN_DIR` in the worker environment. These
 are **per-pod scratch caches**: the emptyDir is recreated with the pod, so a
 cache warms only within one run's lifetime, and durable shared writable
 storage remains deliberately out of scope (#415). The mounts cannot shadow
@@ -3344,8 +3342,13 @@ renders the deployment `--harness-image` and the control pod renders
 carry Courier's trusted binaries and fixed trust contracts. The control
 runtime must carry the Go toolchain the rebase pre-flight's bounded build check
 requires; the chart ships the Go-capable `courier-harness-go` image for the
-control pod. A secure worker image selected this way must carry
-`/usr/local/bin/courier-worker`; the published
+control pod. The control pod resolves the checked repository's modules through
+the deployment's dedicated read-only dependency cache — the same
+operator-pinned ClusterIP address the worker uses, rendered as `GOPROXY` at
+the IP literal with `GOSUMDB=off` — and the control egress policy and the
+cache's ingress policy admit only that address, so the bounded check runs
+inside the run's isolation contract. A secure worker image selected this way
+must carry `/usr/local/bin/courier-worker`; the published
 `courier-harness-go` image is the shipped contract that layers the harness
 binaries onto the Go toolchain base, so one lane image selection provisions
 both modes with the same pinned toolchain.
@@ -3619,12 +3622,11 @@ pod template, so a values change rolls the manager on a normal upgrade. The
 chart never renders LaneProfile objects, keeping the CRD-ordering hazard
 structurally closed. (#74)
 
-## Dependency cache for secure workers and control pods
+## Dependency cache for secure workers
 
-Secure workers and the secure control pod resolve Go dependencies only
-through a dedicated, read-only module cache (`internal/dependencycache`,
-served by the `courier-dependency-cache` binary and rendered by
-`secure.dependencyCache` in
+Secure workers resolve Go dependencies only through a dedicated, read-only
+module cache (`internal/dependencycache`, served by the
+`courier-dependency-cache` binary and rendered by `secure.dependencyCache` in
 the chart). The store is the Go module cache wire layout
 (`<root>/<escaped-module>/@v/<escaped-version>.{info,mod,zip}`), populated
 ahead of time with the ordinary toolchain from a trusted machine; approval is
@@ -3658,28 +3660,22 @@ logging to denials and misses.
 The chart renders the cache Deployment (distroless manager image, read-only
 store mount, no service-account token, all capabilities dropped), its
 ClusterIP Service, the store PVC, a token-less ServiceAccount, and a
-NetworkPolicy admitting ingress only from `secure.runNamespace` worker pods
-and control pods while denying all cache egress. The operator's
-`--dependency-cache-service` pin is rendered automatically, is mutually
-exclusive with an external cache service, and must agree with the rendered
-Service port; release-identity labels scope every selector, so two courier
-releases sharing a namespace cannot route each other's workers to the wrong
-approved store. The store PVC is ReadWriteOnce, so the cache is
-single-replica by construction: the chart fails the render unless
-`secure.dependencyCache.replicas` is 1, because a second replica's pod could
-not attach the store volume on another node while the cache Service still
-resolved and the failure surfaced far from its cause.
-
-The control pod is a second consumer of the same cache. The rebase
-pre-flight's bounded `go build ./...` check runs in the control pod, so a
-repository with external dependencies needs the cache to resolve them. The
-control pod therefore carries the same cache pins the worker carries
-(`GOPROXY=http://<ip>:<port>`, `GOSUMDB=off`), the same per-pod toolchain
-cache volume, and the same narrow egress rule to the pinned cache address.
-Without a pinned cache the control pod renders no proxy address or cache
-egress, so an external module cannot resolve through the approved cache and a
-build failure in a PR-touched path still stops the attempt instead of
-publishing.
+NetworkPolicy admitting ingress only from `secure.runNamespace` worker and
+control pods while denying all cache egress. The control pod's rebase
+pre-flight bounded Go build check resolves the repository's modules through
+this cache, exactly as the worker does: the operator pins the same
+ClusterIP address into the control pod's `GOPROXY` (an IP literal, no DNS)
+with `GOSUMDB=off`, and the control egress policy admits only that address on
+the cache port. The operator's `--dependency-cache-service`
+pin is rendered automatically, is mutually exclusive with an external cache
+service, and must agree with the rendered Service port; release-identity
+labels scope every selector, so two courier releases sharing a namespace
+cannot route each other's workers to the wrong approved store. The store PVC
+is ReadWriteOnce, so the cache is single-replica by construction: the chart
+fails the render unless `secure.dependencyCache.replicas` is 1, because a
+second replica's pod could not attach the store volume on another node while
+the cache Service still resolved and the failure surfaced far from its
+cause.
 
 ## Deployment-provided skill bundles
 

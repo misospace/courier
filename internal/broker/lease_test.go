@@ -253,6 +253,168 @@ func TestPublishLeaseDropsConfirmationWhenPostPushPullRequestCheckFails(t *testi
 	}
 }
 
+// A leased push whose mandatory post-push observation failed transiently
+// leaves only the attempt evidence. The retry the retryable answer enables
+// confirms idempotently — but only by re-running the full postflight: the
+// pull-request identity and the live-base containment are re-checked, and
+// only a completed postflight promotes the attempt to confirmed.
+func TestPublishLeaseRetryConfirmsAttemptedTipAfterFullPostflight(t *testing.T) {
+	world := goodObserver(ModeRebase)
+	o := &postPushFailureObserver{fakeObserver: world, fail: transientForgeError{}}
+	w := &fakeLeasePusher{ancestor: true}
+	e, err := NewPolicyEngine(goodPolicy(ModeRebase), o, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.afterPush = func() { world.work.OID, world.pr.HeadOID, o.pushed = "new", "new", true }
+	if _, err := e.PublishLease(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err == nil || !forge.IsTransientAvailability(err) {
+		t.Fatalf("the injected post-push observation failure did not fail publication transiently: %v", err)
+	}
+	if e.attempted != "new" || e.confirmed != "" {
+		t.Fatalf("attempted = %q confirmed = %q, want only the attempt recorded", e.attempted, e.confirmed)
+	}
+	o.fail = nil
+	got, err := e.PublishLease(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+	if err != nil {
+		t.Fatalf("the retry did not confirm the landed push: %v", err)
+	}
+	if got.OID != "new" || !got.AlreadyPublished {
+		t.Fatalf("unexpected confirmation: %#v", got)
+	}
+	if e.confirmed != "new" || e.attempted != "" {
+		t.Fatalf("confirmed = %q attempted = %q, want the completed postflight to promote the attempt", e.confirmed, e.attempted)
+	}
+	if w.leasePushes != 1 {
+		t.Fatalf("lease pushes = %d, want the confirmation to push nothing again", w.leasePushes)
+	}
+}
+
+// The confirmation shortcut re-runs the mandatory live-base containment: a
+// base that advanced while the observation was unavailable rejects the retry
+// instead of blessing the already-live tip, and keeps the attempt evidence
+// the way the ordinary publication shortcut does.
+func TestPublishLeaseRetryRefusesConfirmationWhenLiveBaseAdvanced(t *testing.T) {
+	world := goodObserver(ModeRebase)
+	o := &postPushFailureObserver{fakeObserver: world, fail: transientForgeError{}}
+	// The pre-push base inclusion passes; the retry's mandatory live-base
+	// revalidation is the second answer and is false.
+	w := &fakeLeasePusher{ancestorSeq: []bool{true, false}}
+	e, err := NewPolicyEngine(goodPolicy(ModeRebase), o, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.afterPush = func() { world.work.OID, world.pr.HeadOID, o.pushed = "new", "new", true }
+	if _, err := e.PublishLease(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err == nil {
+		t.Fatal("the injected post-push observation failure did not fail publication")
+	}
+	o.fail = nil
+	world.base.OID = "base3"
+	_, err = e.PublishLease(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+	if err == nil || !strings.Contains(err.Error(), "no longer an ancestor") {
+		t.Fatalf("retry refusal = %v, want the live-base containment rejection", err)
+	}
+	if e.confirmed != "" {
+		t.Fatalf("failed confirmation promoted the attempt: %q", e.confirmed)
+	}
+	if e.attempted != "new" {
+		t.Fatalf("attempted tip = %q, want the rejection to keep the attempt evidence", e.attempted)
+	}
+	if w.leasePushes != 1 {
+		t.Fatalf("lease pushes = %d, want the refused retry to push nothing again", w.leasePushes)
+	}
+}
+
+// The confirmation shortcut forwards a failed live-base ancestry revalidation
+// with its classification and keeps the attempt evidence a later retry still
+// needs, mirroring the ordinary publication shortcut.
+func TestPublishLeaseShortcutAncestryReadFailureKeepsAttemptEvidence(t *testing.T) {
+	world := goodObserver(ModeRebase)
+	o := &postPushFailureObserver{fakeObserver: world, fail: transientForgeError{}}
+	// The first call's pre-push inclusion passes; the retry's shortcut
+	// ancestry read fails transiently; a later retry reads healthy.
+	w := &fakeLeasePusher{ancestor: true, ancestorErrSeq: []error{nil, transientForgeError{}}}
+	e, err := NewPolicyEngine(goodPolicy(ModeRebase), o, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.afterPush = func() { world.work.OID, world.pr.HeadOID, o.pushed = "new", "new", true }
+	if _, err := e.PublishLease(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err == nil {
+		t.Fatal("the injected post-push observation failure did not fail publication")
+	}
+	if e.attempted != "new" {
+		t.Fatalf("attempted tip = %q, want the proposed OID", e.attempted)
+	}
+	o.fail = nil
+	_, err = e.PublishLease(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+	if err == nil || !forge.IsTransientAvailability(err) {
+		t.Fatalf("shortcut ancestry failure = %v, want a retryable provider failure", err)
+	}
+	if e.attempted != "new" || e.confirmed != "" {
+		t.Fatalf("attempted = %q confirmed = %q, want the failure to keep the attempt evidence", e.attempted, e.confirmed)
+	}
+	w.ancestorErrSeq = nil
+	got, err := e.PublishLease(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+	if err != nil {
+		t.Fatalf("the healthy retry did not confirm: %v", err)
+	}
+	if got.OID != "new" || !got.AlreadyPublished || e.confirmed != "new" || e.attempted != "" {
+		t.Fatalf("unexpected confirmation: %#v confirmed=%q attempted=%q", got, e.confirmed, e.attempted)
+	}
+	if w.leasePushes != 1 {
+		t.Fatalf("lease pushes = %d, want the confirmation to push nothing again", w.leasePushes)
+	}
+}
+
+// Tip equality without the broker's own attempt evidence is never a
+// confirmation: a fresh process (a restarted broker) or a foreign writer
+// that left the proposal live answers the stale lease, not a published
+// result.
+func TestPublishLeaseDoesNotConfirmLiveTipWithoutOwnEvidence(t *testing.T) {
+	o := goodObserver(ModeRebase)
+	o.work.OID = "new"
+	o.pr.HeadOID = "new"
+	w := &fakeLeasePusher{ancestor: true}
+	e := leaseEngine(t, goodPolicy(ModeRebase), o, w)
+	_, err := e.PublishLease(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+	if !errors.Is(err, ErrLeaseMoved) {
+		t.Fatalf("refusal = %v, want the stale lease", err)
+	}
+	if e.confirmed != "" || e.attempted != "" {
+		t.Fatalf("confirmed = %q attempted = %q, want tip equality alone to confirm nothing", e.confirmed, e.attempted)
+	}
+	if w.leasePushes != 0 {
+		t.Fatal("pushed on a refused confirmation")
+	}
+}
+
+// The confirmation shortcut re-validates the pull-request identity: a head
+// that moved while the observation was unavailable rejects the retry instead
+// of confirming a rewrite the live pull request no longer carries.
+func TestPublishLeaseRetryRefusesConfirmationWhenPullRequestHeadMoved(t *testing.T) {
+	world := goodObserver(ModeRebase)
+	o := &postPushFailureObserver{fakeObserver: world, fail: transientForgeError{}}
+	w := &fakeLeasePusher{ancestor: true}
+	e, err := NewPolicyEngine(goodPolicy(ModeRebase), o, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The work ref lands on the proposal; the pull request head does not
+	// follow it before the observation fails.
+	w.afterPush = func() { world.work.OID, o.pushed = "new", true }
+	if _, err := e.PublishLease(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"}); err == nil {
+		t.Fatal("the injected post-push observation failure did not fail publication")
+	}
+	o.fail = nil
+	world.pr.HeadOID = "raced"
+	_, err = e.PublishLease(context.Background(), PublicationRequest{RunUID: "uid-1", ExpectedWorkOID: "old", ProposedOID: "new"})
+	if err == nil || !strings.Contains(err.Error(), "pull request head differs") {
+		t.Fatalf("retry refusal = %v, want the pull-request identity rejection", err)
+	}
+	if e.confirmed != "" {
+		t.Fatalf("failed confirmation promoted the attempt: %q", e.confirmed)
+	}
+}
+
 func TestCommentPullRequestIsGatedAndRechecksIdentity(t *testing.T) {
 	o := &commentingObserver{fakeObserver: goodObserver(ModeFixPR), comment: forge.Comment{ID: "c1"}}
 	w := &fakeLeasePusher{ancestor: true}

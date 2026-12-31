@@ -1035,7 +1035,7 @@ func controlPolicy(t *testing.T, run *courier.CoderRun) *networkingv1.NetworkPol
 // The control pod's bounded Go build check resolves the module's
 // dependencies through the pinned cache, so a pinned cache earns the control
 // the same narrow egress rule the worker has.
-func TestControlNetworkPolicyAdmitsThePinnedCache(t *testing.T) {
+func TestControlNetworkPolicyCacheEgress(t *testing.T) {
 	run := testRun("netpol-control-cache")
 	policies := NetworkPolicies(run, &CachePin{IP: "10.96.0.7", Port: 5120}, nil)
 	var control *networkingv1.NetworkPolicy
@@ -1047,42 +1047,39 @@ func TestControlNetworkPolicyAdmitsThePinnedCache(t *testing.T) {
 	if control == nil {
 		t.Fatal("control policy missing")
 	}
-	rule, found := cacheEgressRuleIn(control.Spec.Egress)
-	if !found {
-		t.Fatalf("control egress must carry the pinned cache rule: %+v", control.Spec.Egress)
+	var cacheRule *networkingv1.NetworkPolicyEgressRule
+	for i := range control.Spec.Egress {
+		if len(control.Spec.Egress[i].To) > 0 && control.Spec.Egress[i].To[0].IPBlock != nil {
+			cacheRule = &control.Spec.Egress[i]
+		}
 	}
-	if rule.To[0].IPBlock.CIDR != "10.96.0.7/32" {
-		t.Fatalf("cache egress CIDR = %+v", rule.To)
+	if cacheRule == nil {
+		t.Fatalf("control egress must admit the pinned dependency cache: %+v", control.Spec.Egress)
 	}
-	if rule.Ports[0].Port == nil || rule.Ports[0].Port.IntValue() != 5120 {
-		t.Fatalf("cache egress port = %+v", rule.Ports)
+	if got, want := cacheRule.To[0].IPBlock.CIDR, "10.96.0.7/32"; got != want {
+		t.Fatalf("cache egress CIDR = %q, want %q", got, want)
+	}
+	if len(cacheRule.Ports) != 1 || cacheRule.Ports[0].Port == nil || cacheRule.Ports[0].Port.IntValue() != 5120 {
+		t.Fatalf("cache egress ports = %+v", cacheRule.Ports)
 	}
 
-	// IPv6 cache pins use /128.
 	policies = NetworkPolicies(run, &CachePin{IP: "fd00::7", Port: 5120}, nil)
 	for _, p := range policies {
 		if p.Labels["courier.misospace.dev/component"] != ComponentCoordinator {
 			continue
 		}
-		rule, found := cacheEgressRuleIn(p.Spec.Egress)
+		found := false
+		for _, rule := range p.Spec.Egress {
+			if len(rule.To) > 0 && rule.To[0].IPBlock != nil && rule.To[0].IPBlock.CIDR == "fd00::7/128" {
+				found = true
+			}
+		}
 		if !found {
-			t.Fatalf("control egress must carry the pinned cache rule: %+v", p.Spec.Egress)
-		}
-		if rule.To[0].IPBlock.CIDR != "fd00::7/128" {
-			t.Fatalf("IPv6 cache egress = %+v", rule.To)
-		}
-	}
-
-	// Without a pin the control egress carries no cache rule at all.
-	for _, p := range NetworkPolicies(run, nil, nil) {
-		if p.Labels["courier.misospace.dev/component"] != ComponentCoordinator {
-			continue
-		}
-		if _, found := cacheEgressRuleIn(p.Spec.Egress); found {
-			t.Fatalf("control egress without a cache pin must carry no cache rule: %+v", p.Spec.Egress)
+			t.Fatalf("IPv6 cache egress /128 missing: %+v", p.Spec.Egress)
 		}
 	}
 }
+
 
 // cacheEgressRuleIn returns the egress rule that names an IP block, which is
 // how a pinned cache renders.

@@ -381,14 +381,19 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 
 	// Bounded repository checks before publication. A failure attributed to a
 	// PR-touched path is a semantic verdict on the replay: stop for a human,
-	// publish nothing. A failure attributed only elsewhere predates the
-	// rebase and does not block mechanical publication.
-	if reason, stop := checkRebasedTree(ctx, w, opts, touched); stop {
-		return Result{Outcome: OutcomeSemanticConflict,
-			Reason:    reason,
-			Conflict:  &ConflictReport{Base: opts.Base, Files: []string{}, Reason: reason},
-			LeaseHead: result.LeaseHead,
-		}, nil
+	// publish nothing. A check that produced no verdict at all is check
+	// infrastructure: the attempt fails, and no human decision or PR note
+	// belongs to an environment condition. A failure attributed only elsewhere
+	// predates the rebase and does not block mechanical publication.
+	if reason, verdict := checkRebasedTree(ctx, w, opts, touched); verdict != checkVerdictPass {
+		if verdict == checkVerdictSemantic {
+			return Result{Outcome: OutcomeSemanticConflict,
+				Reason:    reason,
+				Conflict:  &ConflictReport{Base: opts.Base, Files: []string{}, Reason: reason},
+				LeaseHead: result.LeaseHead,
+			}, nil
+		}
+		return Result{Outcome: OutcomeFailed, Reason: reason}, nil
 	}
 
 	newHead, err := w.Head(ctx)
@@ -569,14 +574,32 @@ func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, o
 	return nil
 }
 
-// checkRebasedTree runs the bounded repository checks. stop is true when the
-// attempt must not publish; reason is the bounded evidence. The only check
-// this release defines is a bounded Go build, and only when the repository is
-// a Go module; repositories without a recognized toolchain pass with no
-// check, which is documented behavior.
-func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touched []string) (reason string, stop bool) {
+// checkVerdict classifies one bounded-check outcome on a replay. Only a
+// verdict about the replay's own code may stop an attempt for a human; an
+// environment that produced no verdict fails the attempt instead.
+type checkVerdict int
+
+const (
+	// checkVerdictPass: the check passed, or a completed failure names only
+	// paths the PR never touched and predates the rebase.
+	checkVerdictPass checkVerdict = iota
+	// checkVerdictIncomplete: the check produced no verdict — an environment
+	// refusal, an overflowed capture, or a deadline.
+	checkVerdictIncomplete
+	// checkVerdictSemantic: the replay failed the check on a PR-touched path.
+	checkVerdictSemantic
+)
+
+// checkRebasedTree runs the bounded repository checks and classifies the
+// outcome: reason is the bounded evidence, and the verdict says whether the
+// attempt may publish, fails as check infrastructure, or stops for a human on
+// a verdict about the replay's own code. The only check this release defines
+// is a bounded Go build, and only when the repository is a Go module;
+// repositories without a recognized toolchain pass with no check, which is
+// documented behavior.
+func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touched []string) (reason string, verdict checkVerdict) {
 	if _, err := os.Stat(filepath.Join(w.Directory, "go.mod")); err != nil {
-		return "", false
+		return "", checkVerdictPass
 	}
 	timeout := opts.CheckTimeout
 	if timeout <= 0 {
@@ -594,7 +617,7 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err == nil {
-		return "", false
+		return "", checkVerdictPass
 	}
 	// A failed build whose output overflowed a capture bound cannot be
 	// attributed: the discarded tail may carry the PR-touched-path error
@@ -602,16 +625,155 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 	// attempt rather than publishing on a partial verdict.
 	if stdout.overflow || stderr.overflow {
 		return fmt.Sprintf("the bounded Go build failed and its output overflowed the %d MiB stdout / %d MiB stderr capture bound; the discarded tail may carry a PR-touched-path error, so the attempt stops rather than publish on incomplete evidence",
-			maxBuildOutputBytes>>20, maxToolStderrBytes>>20), true
+			maxBuildOutputBytes>>20, maxToolStderrBytes>>20), checkVerdictIncomplete
 	}
-	failed := normalizePaths(buildFailurePaths(stdout.String()+stderr.String()), w.Directory)
+	// A build cut short by its deadline never produced a complete verdict;
+	// the same incomplete evidence stops the attempt.
+	if checkCtx.Err() != nil {
+		return fmt.Sprintf("the bounded Go build check did not complete within its %s deadline; an incomplete verdict stops the attempt rather than publish",
+			timeout), checkVerdictIncomplete
+	}
+	output := stdout.String() + stderr.String()
+	// A dependency-resolution failure is an environment verdict, not a
+	// semantic one: the go command reports it at the importing file, so the
+	// named path proves nothing about the replay. Stop on incomplete evidence
+	// with the resolution diagnostic, never as a PR-touched-path failure.
+	if diagnostic := dependencyResolutionDiagnostic(output); diagnostic != "" {
+		return fmt.Sprintf("the bounded Go build could not complete: the check environment could not resolve a module dependency (%s), so no verdict on the replay exists; the attempt stops rather than publish on incomplete evidence",
+			boundText(diagnostic, 200)), checkVerdictIncomplete
+	}
+	failed := normalizePaths(buildFailurePaths(output), w.Directory)
+	// A build that failed before source attribution — a missing or older
+	// toolchain, an unavailable dependency, or another environment refusal
+	// that names no source path — is incomplete evidence, not a failure the
+	// PR caused elsewhere: it stops the attempt rather than publish a replay
+	// nothing verified.
+	if len(failed) == 0 {
+		return "the bounded Go build failed without naming any attributable source path; the toolchain or the environment refused the build before source attribution, so the attempt stops rather than publish on incomplete evidence", checkVerdictIncomplete
+	}
 	prFailed := intersect(failed, touched)
 	if len(prFailed) == 0 {
 		return fmt.Sprintf("the bounded Go build fails on paths the PR never touched (%s); the failure predates the rebase, so the mechanical publication proceeds",
-			truncateJoin(failed, 5)), false
+			truncateJoin(failed, 5)), checkVerdictPass
 	}
 	return fmt.Sprintf("the bounded Go build fails in PR-touched path(s) %s after the rebase; a mechanical replay must not publish a build it broke",
-		truncateJoin(prFailed, 5)), true
+		truncateJoin(prFailed, 5)), checkVerdictSemantic
+}
+
+// dependencyResolutionMarkers are the go command's module-resolution
+// diagnostics at the start of the diagnostic message. Transport errors are
+// recognized separately with module-fetch context because compiler diagnostics
+// can echo arbitrary string constants.
+var dependencyResolutionMarkers = []string{
+	"module lookup disabled by GOPROXY=",
+	"missing go.sum entry",
+	"no required module provides package",
+	"cannot find module providing package",
+	"unrecognized import path",
+}
+
+var dependencyTransportMarkers = []string{
+	"dial tcp",
+	"connection refused",
+	"no such host",
+	"i/o timeout",
+	"TLS handshake",
+	"server response:",
+	"404 Not Found",
+	"410 Gone",
+}
+
+// dependencyResolutionDiagnostic returns the first line of the build output
+// that carries a dependency-resolution diagnostic, bounded for a reason, or
+// empty when the output names none.
+func dependencyResolutionDiagnostic(output string) string {
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	moduleFetch := false
+	for scanner.Scan() {
+		raw := scanner.Text()
+		line := strings.TrimSpace(raw)
+		message := dependencyDiagnosticMessage(line)
+		if dependencyResolutionMessage(message) {
+			return line
+		}
+		if strings.HasPrefix(message, "dependency cache:") && hasModuleFetchContext(message) &&
+			strings.Contains(message, "is not approved for this deployment") {
+			return line
+		}
+		fetchLine := moduleFetchDiagnostic(message)
+		indented := len(raw) > 0 && (raw[0] == ' ' || raw[0] == '\t')
+		if fetchLine {
+			moduleFetch = true
+		} else if line != "" && !indented {
+			moduleFetch = false
+		}
+		if moduleFetch && (fetchLine || indented) {
+			for _, marker := range dependencyTransportMarkers {
+				if strings.Contains(message, marker) {
+					return line
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func dependencyDiagnosticMessage(line string) string {
+	if strings.HasPrefix(line, "go:") {
+		line = strings.TrimSpace(strings.TrimPrefix(line, "go:"))
+	}
+	if idx := strings.Index(line, ".go:"); idx > 0 {
+		rest := line[idx+len(".go:"):]
+		if colon := strings.Index(rest, ": "); colon >= 0 {
+			line = strings.TrimSpace(rest[colon+2:])
+		}
+	}
+	return line
+}
+
+func dependencyResolutionMessage(message string) bool {
+	for _, marker := range dependencyResolutionMarkers {
+		if strings.HasPrefix(message, marker) {
+			return true
+		}
+		idx := strings.Index(message, ": "+marker)
+		if idx < 0 {
+			continue
+		}
+		prefix := message[:idx]
+		if (strings.Contains(prefix, "@") || strings.Contains(prefix, "/")) &&
+			!strings.ContainsAny(prefix, " \t\"") {
+			return true
+		}
+	}
+	return false
+}
+
+func moduleFetchDiagnostic(message string) bool {
+	if !hasModuleFetchContext(message) {
+		return false
+	}
+	if strings.HasPrefix(message, "Get \"") || strings.HasPrefix(message, "get \"") {
+		return true
+	}
+	prefix := message
+	if idx := strings.Index(prefix, ":"); idx >= 0 {
+		prefix = prefix[:idx]
+	}
+	if strings.ContainsAny(prefix, " \t\"") {
+		return false
+	}
+	return strings.Contains(prefix, "@") ||
+		strings.Contains(message, ": reading ") ||
+		strings.Contains(message, ": Get \"") ||
+		strings.Contains(message, ": get \"")
+}
+
+func hasModuleFetchContext(line string) bool {
+	return strings.Contains(line, "@v") ||
+		strings.Contains(line, "http://") ||
+		strings.Contains(line, "https://")
 }
 
 // buildFailurePaths extracts the file paths a Go build named in its errors,

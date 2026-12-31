@@ -259,21 +259,17 @@ func RunRebasePreflight(ctx context.Context, cfg RebasePreflightConfig) (RebaseP
 		if err := cfg.Broker.ImportLeaseBundle(ctx, bundle, head, leaseHead); err != nil {
 			return rebase.LocalPublishFailed, "the broker refused the leased import: " + brokerReason(err), nil
 		}
-		if _, err := cfg.Broker.PublishLease(ctx, leaseHead, head); err != nil {
+		// The broker's response decides: a retryable refusal is retried against
+		// the broker's own confirmation, which settles an uncertain push by
+		// re-running its mandatory postflight — never by a tip equality alone.
+		if _, err := retried(ctx, func(ctx context.Context) (Publication, error) {
+			return cfg.Broker.PublishLease(ctx, leaseHead, head)
+		}); err != nil {
 			switch {
 			case errors.Is(err, ErrLeaseMoved):
 				return rebase.LocalPublishLeaseMoved, "the broker refused the leased publication because the work ref moved: " + err.Error(), nil
 			case errors.Is(err, ErrLeaseNotAuthorized):
 				return rebase.LocalPublishNotAuthorized, "the broker refused the leased publication because the pull request no longer authorizes it: " + err.Error(), nil
-			}
-			// A retryable refusal means the broker's post-push observation was
-			// transiently unavailable: the push may already have landed. Re-observe
-			// the durable remote tip before settling the run — an uncertain outcome
-			// is not a failure when the proposed OID is live.
-			if isBrokerRetryable(err) {
-				if snapshot, snapshotErr := cfg.Broker.Snapshot(ctx); snapshotErr == nil && snapshot.Tip == head {
-					return rebase.LocalPublishPublished, "", nil
-				}
 			}
 			return rebase.LocalPublishFailed, "the broker refused the leased publication: " + brokerReason(err), nil
 		}

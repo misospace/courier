@@ -534,6 +534,31 @@ func (e *PolicyEngine) PublishLease(ctx context.Context, req PublicationRequest)
 	if err = e.checkDestination(work); err != nil {
 		return PublicationResult{}, err
 	}
+	// This process may have issued the push for this exact proposal while its
+	// mandatory post-push observation was transiently unavailable (the attempt
+	// evidence). Confirm it idempotently only by re-running the full postflight
+	// against the world just observed — pull-request identity, the admitted
+	// anchor guard, and live-base containment — never on the live tip alone: a
+	// base that advanced or a pull request that moved rejects the confirmation
+	// instead of blessing it, and only a completed postflight promotes the
+	// attempt to confirmed.
+	if work.Exists && work.OID == req.ProposedOID && e.runTip() == work.OID {
+		if err := e.checkPR(pr, work.OID, e.runTip()); err != nil {
+			return PublicationResult{}, err
+		}
+		if !p.WorkInitiallyAbsent && work.OID == p.WorkAnchorOID {
+			return PublicationResult{}, errors.New("publication denied: proposed OID is the admitted anchor, not a new publication")
+		}
+		baseIncluded, err := e.pusher.IsAncestor(ctx, p.BaseRepo, base.OID, req.ProposedOID)
+		if err != nil {
+			return PublicationResult{}, &providerFailure{message: "live base ancestry check failed", cause: err}
+		}
+		if !baseIncluded {
+			return PublicationResult{}, errors.New("publication denied: live base tip is no longer an ancestor of the live proposal")
+		}
+		e.confirmed, e.attempted = work.OID, ""
+		return PublicationResult{OID: req.ProposedOID, AlreadyPublished: true}, nil
+	}
 	if !work.Exists || work.OID != req.ExpectedWorkOID {
 		return PublicationResult{}, fmt.Errorf("%w: live work tip differs from the expected lease tip", ErrLeaseMoved)
 	}

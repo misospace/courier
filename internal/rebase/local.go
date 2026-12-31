@@ -236,13 +236,17 @@ func executeLocalAttempt(ctx context.Context, opts LocalOptions, assist *AssistR
 	}
 	// Bounded repository checks before publication. A failure attributed to a
 	// replayed path is a semantic verdict on the replay: stop for a human,
-	// publish nothing.
-	if reason, stop := checkRebasedTree(ctx, w, internal, touched); stop {
-		return Result{Outcome: OutcomeSemanticConflict,
-			Reason:    reason,
-			Conflict:  &ConflictReport{Base: opts.Base, Files: []string{}, Reason: reason},
-			LeaseHead: opts.ExpectedHead,
-		}, nil
+	// publish nothing. A check that produced no verdict at all fails the
+	// attempt as check infrastructure; no human decision belongs to it.
+	if reason, verdict := checkRebasedTree(ctx, w, internal, touched); verdict != checkVerdictPass {
+		if verdict == checkVerdictSemantic {
+			return Result{Outcome: OutcomeSemanticConflict,
+				Reason:    reason,
+				Conflict:  &ConflictReport{Base: opts.Base, Files: []string{}, Reason: reason},
+				LeaseHead: opts.ExpectedHead,
+			}, nil
+		}
+		return Result{Outcome: OutcomeFailed, Reason: reason, LeaseHead: opts.ExpectedHead}, nil
 	}
 
 	newHead, err := w.Head(ctx)
