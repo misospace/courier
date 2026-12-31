@@ -46,6 +46,22 @@ const (
 	MaxCompactAtPercent = 99
 )
 
+// unbudgetedTranscriptCeilingTokens bounds cumulative transcript growth without inventing a provider limit; tests may shrink it, production never reassigns it.
+var unbudgetedTranscriptCeilingTokens = 32 << 20
+
+// unbudgetedGrowthBudget synthesizes the policy a no-budget session compacts
+// under at the growth ceiling (#1030): a memory bound, never a claimed
+// provider window, so its state stays unavailable.
+func unbudgetedGrowthBudget() ContextBudget {
+	return ContextBudget{
+		State:             StateUnavailable,
+		EffectiveLimit:    unbudgetedTranscriptCeilingTokens,
+		CompactPoint:      unbudgetedTranscriptCeilingTokens,
+		OutputReservation: 0,
+		Detail:            "harness-owned cumulative transcript growth bound for a lane that declared no context budget (#1030); not a gateway-verified model limit",
+	}
+}
+
 var (
 	// ErrNoContextCapacity reports a role with neither a declared budget nor a
 	// gateway-verified model input limit. The harness refuses to substitute an

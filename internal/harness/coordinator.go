@@ -1012,9 +1012,10 @@ type turnResult struct {
 
 // newSession opens one role-bound session carrying that role's resolved
 // context policy and reasoning effort, the compaction telemetry sink, and
-// the run's model telemetry (#738). A role with no resolved budget gets a
-// session that owns no policy and never compacts; a role with no declared
-// effort gets a session whose requests are exactly as they are today. When
+// the run's model telemetry (#738). A role with no resolved budget gets no
+// provider-window policy, but its transcript remains bounded by the harness;
+// a role with no declared effort gets a session whose requests are exactly as
+// they are today. When
 // the run carries a model telemetry, the session's compaction sink chains
 // the run's primary sink beside the tally: the primary keeps exactly what it
 // received before, and the tally gains the compaction account; without one
@@ -1105,6 +1106,12 @@ func (c *Coordinator) pump(ctx context.Context, session *Session, briefID string
 		event := Event{Kind: KindToolResult, Result: result}
 		session.Append(ToolResultMessage(event.Result))
 		toolResults = append(toolResults, event)
+		// An undeclared-budget session's ceiling is a memory bound, so it is
+		// enforced per result, not only at the next step boundary: one turn
+		// can request many large tool results before Compact runs again.
+		if err := session.EnforceTranscriptGrowth(tools); err != nil {
+			return turnResult{toolResults: toolResults, harnessErr: err}
+		}
 		// A delegated session that died on deferred provider availability
 		// (#320) ends the run now, before this session's next request: the
 		// coordinator's own binding may be healthy, and letting it take
