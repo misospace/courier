@@ -632,6 +632,64 @@ func TestCapacityParkWakeRejectsVanishedResolveIssueBranch(t *testing.T) {
 	}
 }
 
+func TestSafeCapacityWorkspaceAcceptsIntegrationBranchEvidence(t *testing.T) {
+	// Production evidence names the private integration branch, not the
+	// remote work branch; a pushed state with matching head and remote
+	// head is safe either way.
+	evidence := &courierv1alpha1.WorkspaceSafetyEvidence{State: "pushed", Branch: "integration", Head: "abc123", RemoteHead: "abc123"}
+	if !safeCapacityWorkspace(evidence, "courier/acme/widgets/issue-1", "abc123") {
+		t.Fatal("integration-branch pushed evidence rejected")
+	}
+	evidence.Branch = "other-branch"
+	if safeCapacityWorkspace(evidence, "courier/acme/widgets/issue-1", "abc123") {
+		t.Fatal("unrelated branch evidence accepted")
+	}
+}
+
+func TestCapacityParkWakeAcceptsUnpublishedEmptyBranch(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	checkpoint := &courierv1alpha1.Checkpoint{Plan: "fix review", CompletedBriefs: []courierv1alpha1.Brief{{ID: "b1", Summary: "done"}}}
+	lane := admissionLane("pool-a", 1)
+	lane.Spec.CapacityParking = &courierv1alpha1.CapacityParkingPolicy{MaxParkSeconds: 3600, MaxWakeAttempts: 3, ProbeIntervalSeconds: 60}
+	run := admissionRun("issue", "pool-a", courierv1alpha1.PhaseBlockedExternal)
+	run.Spec.Mode = courierv1alpha1.ModeResolveIssue
+	run.Spec.Ref = 1
+	run.Spec.WorkItemID = "work-item"
+	branchName := branch.ResolveIssueBranch("acme/widgets", 1)
+	run.Status.Branch = branchName
+	run.Status.Checkpoint = checkpoint.DeepCopy()
+	run.Status.WorkspaceSafety = &courierv1alpha1.WorkspaceSafetyEvidence{State: "empty", Branch: branchName, Head: "abc123", RemoteHead: "abc123"}
+	run.Status.CapacityPark = &courierv1alpha1.CapacityParkState{
+		State:            courierv1alpha1.CapacityParkParked,
+		ParkedAt:         metav1.NewTime(now),
+		UpdatedAt:        &metav1.Time{Time: now},
+		CheckpointValid:  true,
+		CheckpointDigest: courierv1alpha1.CheckpointDigest(checkpoint),
+		Branch:           branchName,
+		LaneCompatDigest: capacityParkLaneCompatDigest(lane),
+	}
+	src := &parkingSource{capacitySource: &capacitySource{admissionSource: &admissionSource{}}, clock: func() time.Time { return now }}
+	c := capacityTestClient(t, lane, run)
+	r := &CoderRunReconciler{
+		Client: c, Sources: NewSourceRegistry(map[string]source.Adapter{"test": src}),
+		StatusWriter: fakeStatusWriter{client: c}, Now: func() time.Time { return now },
+		BranchHeadResolver: BranchHeadResolverFunc(func(context.Context, string, string) (string, bool, error) {
+			return "", false, nil
+		}),
+	}
+	if _, err := r.Reconcile(ctx, admissionRequest(run.Name)); err != nil {
+		t.Fatal(err)
+	}
+	var stored courierv1alpha1.CoderRun
+	if err := c.Get(ctx, client.ObjectKeyFromObject(run), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != courierv1alpha1.PhaseClaimed || stored.Status.CapacityPark.State != courierv1alpha1.CapacityParkResuming {
+		t.Fatalf("unpublished empty park did not wake: phase=%q park=%#v", stored.Status.Phase, stored.Status.CapacityPark)
+	}
+}
+
 func TestCapacityParkWakeRejectsMovedResolveIssueBranch(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)

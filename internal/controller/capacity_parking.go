@@ -619,7 +619,12 @@ func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *cou
 	}
 	liveHead, shaKnown, err := r.resolveLiveHead(ctx, run)
 	if errors.Is(err, errLiveHeadBranchMissing) {
-		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
+		if park.WorkState == "pushed" || park.HeadSHA != "" || park.LastCommit != "" {
+			return r.abandonCapacityPark(ctx, run, "stale-authority", false)
+		}
+		// An unpublished empty park never published a branch; absence is
+		// expected and the branch-only check below still applies.
+		liveHead, shaKnown, err = HeadRef{Branch: park.Branch}, false, nil
 	}
 	if err != nil {
 		return ctrl.Result{}, err
@@ -857,7 +862,7 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 			return false, ctrl.Result{}, nil
 		} else {
 			head, _, err := r.resolveLiveHead(ctx, run)
-			if errors.Is(err, errLiveHeadBranchMissing) {
+			if errors.Is(err, errLiveHeadBranchMissing) && (run.Spec.Resume.HeadSHA != "" || run.Spec.Resume.LastCommit != "") {
 				before := run.DeepCopy()
 				r.recordCapacityResume(run, run.Spec.Resume, lane, head, "stale-authority", false)
 				if err := r.patchStatus(ctx, before, run); err != nil {
@@ -865,7 +870,14 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 				}
 				return false, ctrl.Result{}, nil
 			}
-			if err != nil {
+			if errors.Is(err, errLiveHeadBranchMissing) {
+				// An unpublished empty resume has no live SHA to judge;
+				// fall back to the derived branch for validation.
+				head, err = resolveRunBranch(ctx, run, r.PRHeadResolver)
+				if err != nil {
+					return true, ctrl.Result{}, err
+				}
+			} else if err != nil {
 				return true, ctrl.Result{}, err
 			}
 			reason, _, ok := r.validateCapacityResume(run, adapter, item, lane, head)
@@ -901,7 +913,10 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 	// the wake check and this launch retry.
 	liveHead, shaKnown, err := r.resolveLiveHead(ctx, run)
 	if errors.Is(err, errLiveHeadBranchMissing) {
-		return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
+		if park.WorkState == "pushed" || park.HeadSHA != "" || park.LastCommit != "" {
+			return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
+		}
+		liveHead, shaKnown, err = HeadRef{Branch: park.Branch}, false, nil
 	}
 	if err != nil {
 		return true, ctrl.Result{}, err

@@ -595,8 +595,11 @@ func capacityWorkspaceProvenSafe(run *courierv1alpha1.CoderRun) bool {
 	case "empty":
 		return true
 	case "pushed":
+		// Production evidence names the private integration branch, not the
+		// remote work branch; either naming is safe once head and remote
+		// head agree.
 		return evidence.RemoteHead != "" && evidence.Head != "" && evidence.RemoteHead == evidence.Head &&
-			evidence.Branch != "" && evidence.Branch == run.Status.Branch && run.Status.Branch != ""
+			run.Status.Branch != "" && (evidence.Branch == run.Status.Branch || evidence.Branch == "integration")
 	}
 	return false
 }
