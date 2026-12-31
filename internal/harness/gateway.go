@@ -404,6 +404,10 @@ func (g *Gateway) ModelInputLimit(ctx context.Context, model string) (int, error
 // transport whose gateway lacks it returns the explicit error and the role's
 // declared ceiling stays `configured` (#716 — the endpoint is never a
 // universal protocol requirement, and a missing limit is never invented).
+// A gateway may list several rows for one model, so the verified limit is
+// the smallest positive limit across all rows of the deciding spelling,
+// independent of listing order; any deciding row without a positive limit
+// fails closed rather than letting a larger row mask it.
 func modelInfoInputLimit(ctx context.Context, client *http.Client, baseURL, apiKey, model string, signals ExhaustionSignals) (int, error) {
 	if client == nil {
 		client = ownedModelClient
@@ -436,30 +440,42 @@ func modelInfoInputLimit(ctx context.Context, client *http.Client, baseURL, apiK
 	if decoder.More() {
 		return 0, errors.New("harness: gateway model info is undecodable")
 	}
-	limit, named := 0, false
-	// The request wire carries the model half, so an entry under the
-	// gateway-visible id decides the verified limit; the configured binding's
-	// own spelling is the fallback for a gateway that lists only it. Without
-	// this preference the gateway's response order would decide which of two
-	// differently-sized deployments a declared budget gets verified against.
+	// The request wire carries the model half, so rows under the
+	// gateway-visible id decide the verified limit; the configured binding's
+	// own spelling is the fallback for a gateway that lists only it. Scan
+	// every row: within the deciding set the smallest positive limit wins,
+	// so listing order never picks a larger deployment's window.
 	wireID := gatewayModelID(model)
-	wireLimit, wireNamed := 0, false
+	var wireLimit, configuredLimit int
+	wireSeen, configuredSeen, wireUnusable, configuredUnusable := false, false, false, false
 	for _, entry := range report.Data {
-		if entry.ModelName == wireID || entry.ID == wireID {
-			wireLimit, wireNamed = entry.inputLimit(), true
-			break
-		}
-		if !named && (entry.ModelName == model || entry.ID == model) {
-			limit, named = entry.inputLimit(), true
+		switch {
+		case entry.ModelName == wireID || entry.ID == wireID:
+			wireSeen = true
+			if limit := entry.inputLimit(); limit <= 0 {
+				wireUnusable = true
+			} else if wireLimit == 0 || limit < wireLimit {
+				wireLimit = limit
+			}
+		case entry.ModelName == model || entry.ID == model:
+			configuredSeen = true
+			if limit := entry.inputLimit(); limit <= 0 {
+				configuredUnusable = true
+			} else if configuredLimit == 0 || limit < configuredLimit {
+				configuredLimit = limit
+			}
 		}
 	}
-	if wireNamed {
-		limit, named = wireLimit, true
+	limit, unusable, named := 0, false, false
+	if wireSeen {
+		limit, unusable, named = wireLimit, wireUnusable, true
+	} else if configuredSeen {
+		limit, unusable, named = configuredLimit, configuredUnusable, true
 	}
 	if !named {
 		return 0, fmt.Errorf("harness: gateway model info names no entry for model %q", model)
 	}
-	if limit <= 0 {
+	if unusable {
 		return 0, fmt.Errorf("harness: gateway advertises no input limit for model %q", model)
 	}
 	return limit, nil
