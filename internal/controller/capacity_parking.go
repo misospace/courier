@@ -513,16 +513,17 @@ func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *cou
 	if err := r.deleteParkedRunPods(ctx, run); err != nil {
 		return ctrl.Result{}, err
 	}
-	if !capacityCooldownRecorded(run) {
-		if err := r.recordCapacityCooldown(ctx, run); err != nil {
-			return ctrl.Result{}, err
-		}
-		reloaded := &courierv1alpha1.CoderRun{}
-		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), reloaded); err != nil {
-			return ctrl.Result{}, err
-		}
-		run = reloaded
+	// Always re-register the cooldown and reload: the marker condition
+	// alone does not prove the lane write landed, and a stop or conflict
+	// between the two writes must be repaired on retry.
+	if err := r.recordCapacityCooldown(ctx, run); err != nil {
+		return ctrl.Result{}, err
 	}
+	reloaded := &courierv1alpha1.CoderRun{}
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), reloaded); err != nil {
+		return ctrl.Result{}, err
+	}
+	run = reloaded
 	park := run.Status.CapacityPark.DeepCopy()
 	now := r.clock().UTC()
 	rotatedReceipt := ""
@@ -726,7 +727,17 @@ func (r *CoderRunReconciler) validateCapacityResume(run *courierv1alpha1.CoderRu
 		resume.Source != run.Spec.Source || resume.SourceAgent != run.Spec.SourceAgent {
 		return "stale-authority", nil, false
 	}
-	goalDigest := courierv1alpha1.CapacityResumeGoalDigest(run.Spec, head.Branch)
+	objective := ""
+	if run.Spec.Mode == courierv1alpha1.ModeContribute {
+		execution, err := r.Sources.ContributionExecution(run)
+		if err != nil {
+			// The successor's objective cannot be resolved, so the resume
+			// record cannot be bound to it; fail closed.
+			return "stale-authority", nil, false
+		}
+		objective = execution.Goal
+	}
+	goalDigest := source.CapacityResumeGoalDigest(run.Spec, head.Branch, objective)
 	if (resume.GoalDigest != "" || goalDigest != "") && resume.GoalDigest != goalDigest {
 		return "stale-authority", nil, false
 	}

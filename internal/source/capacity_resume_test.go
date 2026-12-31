@@ -90,6 +90,36 @@ func TestCapacityResumeFromPredecessorRequiresSettledEligibleCheckpoint(t *testi
 	}
 }
 
+type contributionGoalAdapter struct {
+	testAdapter
+	goal string
+}
+
+func (a *contributionGoalAdapter) WorkIdentity(id string) string { return "work/" + id }
+func (a *contributionGoalAdapter) ContributionExecution(run *courierv1alpha1.CoderRun) (ContributionExecution, error) {
+	return ContributionExecution{Goal: a.goal, BaseRef: "main"}, nil
+}
+
+func TestCapacityResumeGoalDigestBindsContributeObjective(t *testing.T) {
+	predecessor := settledCapacityPredecessor()
+	predecessor.Spec.Mode = courierv1alpha1.ModeContribute
+	predecessor.Spec.WorkRepo = "acme/fork"
+	first := capacityResumeFromPredecessor(&contributionGoalAdapter{goal: "objective A"}, predecessor)
+	second := capacityResumeFromPredecessor(&contributionGoalAdapter{goal: "objective B"}, predecessor)
+	if first == nil || second == nil {
+		t.Fatalf("contribute predecessors produced resume = %#v / %#v", first, second)
+	}
+	if first.GoalDigest == second.GoalDigest {
+		t.Fatalf("goal digests collide across objectives: %s", first.GoalDigest)
+	}
+	if first.GoalDigest != CapacityResumeGoalDigest(predecessor.Spec, predecessor.Status.Branch, "objective A") {
+		t.Fatalf("goal digest = %s, want the objective-bound digest", first.GoalDigest)
+	}
+	if got := capacityResumeFromPredecessor(&capacityResumeAdapter{}, predecessor); got != nil {
+		t.Fatalf("contribute predecessor without a contribution provider produced resume: %#v", got)
+	}
+}
+
 func TestRunnerCarriesResumeCheckpointIntoSuccessorSpec(t *testing.T) {
 	ctx := context.Background()
 	predecessor := settledCapacityPredecessor()

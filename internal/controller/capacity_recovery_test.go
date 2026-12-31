@@ -362,6 +362,49 @@ func TestCapacityCooldownCountsInterleavedSharedCapacityRunsOnce(t *testing.T) {
 	}
 }
 
+func TestCapacityCooldownRefreshesMarkerOnNewParkEpoch(t *testing.T) {
+	lane := admissionLane("pool-a", 1)
+	c := capacityTestClient(t, lane)
+	t0 := time.Date(2026, 10, 13, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("a", "pool-a", courierv1alpha1.PhaseBlockedExternal)
+	run.UID = types.UID("uid-a")
+	run.Status.TerminalDiagnostic = &courierv1alpha1.TerminalDiagnostic{Category: courierv1alpha1.TerminalDiagnosticCategoryCapacityExhaustion}
+	if err := c.Create(context.Background(), run); err != nil {
+		t.Fatal(err)
+	}
+	now := t0
+	r := &CoderRunReconciler{Client: c, Now: func() time.Time { return now }}
+	var fresh courierv1alpha1.CoderRun
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(run), &fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.recordCapacityCooldown(context.Background(), &fresh); err != nil {
+		t.Fatal(err)
+	}
+	// A new park epoch after the first marker must start a fresh window.
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(run), &fresh); err != nil {
+		t.Fatal(err)
+	}
+	fresh.Status.CapacityPark = &courierv1alpha1.CapacityParkState{ParkedAt: metav1.NewTime(t0.Add(10 * time.Minute))}
+	if err := c.Status().Update(context.Background(), &fresh); err != nil {
+		t.Fatal(err)
+	}
+	now = t0.Add(20 * time.Minute)
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(run), &fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.recordCapacityCooldown(context.Background(), &fresh); err != nil {
+		t.Fatal(err)
+	}
+	var got courierv1alpha1.LaneProfile
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(lane), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.CapacityCooldown == nil || !got.Status.CapacityCooldown.NextEligibleAt.Time.Equal(t0.Add(35*time.Minute)) {
+		t.Fatalf("cooldown = %#v, want window extended from the new park epoch", got.Status.CapacityCooldown)
+	}
+}
+
 func TestCapacityCooldownExpiresWithoutRenewingOnOldRun(t *testing.T) {
 	lane := admissionLane("pool-a", 1)
 	c := capacityTestClient(t, lane)

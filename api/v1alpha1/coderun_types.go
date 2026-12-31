@@ -1,9 +1,6 @@
 package v1alpha1
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode"
@@ -450,26 +447,6 @@ type CheckpointBudget struct {
 // (#934). The successor may use its checkpoint only after a fresh valid claim
 // whose immutable goal, repository, branch, and source identity match this
 // record; any mismatch discards it as stale authority.
-// CapacityResumeGoalDigest hashes the immutable objective fields that authorize
-// reusing a capacity checkpoint. Branch is resolved from the live head.
-func CapacityResumeGoalDigest(spec CoderRunSpec, branch string) string {
-	objective := struct {
-		Mode              Mode     `json:"mode"`
-		Repo              string   `json:"repo"`
-		WorkRepo          string   `json:"workRepo"`
-		Ref               int      `json:"ref"`
-		Branch            string   `json:"branch"`
-		AssignmentKind    string   `json:"assignmentKind"`
-		AssignmentReasons []string `json:"assignmentReasons"`
-	}{spec.Mode, spec.Repo, spec.WorkRepo, spec.Ref, branch, spec.AssignmentKind, spec.AssignmentReasons}
-	encoded, err := json.Marshal(objective)
-	if err != nil {
-		return ""
-	}
-	digest := sha256.Sum256(encoded)
-	return "sha256:" + hex.EncodeToString(digest[:])
-}
-
 type CapacityResume struct {
 	// GoalDigest identifies the immutable objective carried by this checkpoint.
 	// +optional

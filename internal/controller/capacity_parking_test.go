@@ -845,6 +845,64 @@ func TestCapacityParkLeavesTransientAndNonCapacityEndingsOnDistinctPolicies(t *t
 	}
 }
 
+type contributionObjectiveSource struct {
+	admissionSource
+	goal string
+}
+
+func (s *contributionObjectiveSource) WorkIdentity(id string) string { return "work/" + id }
+func (s *contributionObjectiveSource) ContributionExecution(run *courierv1alpha1.CoderRun) (executor.ContributionExecution, error) {
+	return executor.ContributionExecution{Goal: s.goal, BaseRef: "main"}, nil
+}
+
+func TestCapacityResumeBindsContributeObjective(t *testing.T) {
+	checkpoint := &courierv1alpha1.Checkpoint{Plan: "contribute", CompletedBriefs: []courierv1alpha1.Brief{{ID: "b1", Summary: "done"}}}
+	lane := admissionLane("pool-a", 1)
+	lane.Spec.CapacityParking = &courierv1alpha1.CapacityParkingPolicy{MaxParkSeconds: 3600, MaxWakeAttempts: 3, ProbeIntervalSeconds: 60}
+	mkRun := func(objective string) *courierv1alpha1.CoderRun {
+		run := admissionRun("contrib", "pool-a", courierv1alpha1.PhasePending)
+		run.Spec.Mode = courierv1alpha1.ModeContribute
+		run.Spec.Ref = 7
+		run.Spec.WorkRepo = "acme/fork"
+		run.Spec.WorkItemID = "contrib-1"
+		run.Spec.Resume = &courierv1alpha1.CapacityResume{
+			PredecessorUID: "pred-uid",
+			Checkpoint:     checkpoint, CheckpointDigest: courierv1alpha1.CheckpointDigest(checkpoint),
+			Mode: courierv1alpha1.ModeContribute, Repo: "acme/widgets", Ref: 7, WorkRepo: "acme/fork",
+			Source: "test", Branch: "goal-branch",
+			WorkIdentity:     "work/contrib-1",
+			LaneCompatDigest: capacityParkLaneCompatDigest(lane),
+		}
+		run.Spec.Resume.GoalDigest = source.CapacityResumeGoalDigest(run.Spec, "goal-branch", objective)
+		return run
+	}
+	for _, tc := range []struct {
+		name      string
+		recorded  string
+		resolved  string
+		wantStale bool
+	}{
+		{"matching objective resumes", "objective A", "objective A", false},
+		{"changed objective discards", "objective A", "objective B", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := mkRun(tc.recorded)
+			src := &contributionObjectiveSource{goal: tc.resolved}
+			r := &CoderRunReconciler{
+				Client:  capacityTestClient(t, lane, run),
+				Sources: NewSourceRegistry(map[string]source.Adapter{"test": src}),
+			}
+			reason, _, ok := r.validateCapacityResume(run, src, source.WorkItem{ID: "contrib-1"}, lane, HeadRef{Branch: "goal-branch"})
+			if tc.wantStale && (ok || reason != "stale-authority") {
+				t.Fatalf("validateCapacityResume = (%q, %v), want stale-authority", reason, ok)
+			}
+			if !tc.wantStale && !ok {
+				t.Fatalf("validateCapacityResume = (%q, %v), want resume", reason, ok)
+			}
+		})
+	}
+}
+
 func TestCapacityResumeRetainedParkUsesParkHandlingNotSpecGate(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
@@ -863,7 +921,7 @@ func TestCapacityResumeRetainedParkUsesParkHandlingNotSpecGate(t *testing.T) {
 		WorkIdentity:     "work/fix-42",
 		LaneCompatDigest: capacityParkLaneCompatDigest(lane),
 	}
-	run.Spec.Resume.GoalDigest = courierv1alpha1.CapacityResumeGoalDigest(run.Spec, "fix-branch")
+	run.Spec.Resume.GoalDigest = source.CapacityResumeGoalDigest(run.Spec, "fix-branch", "")
 	run.Status.Branch = "fix-branch"
 	run.Status.HeadSHA = "new-head"
 	run.Status.Checkpoint = checkpoint.DeepCopy()
@@ -917,7 +975,7 @@ func TestCapacityResumeRequiresFreshClaimAndMatchingAuthority(t *testing.T) {
 			PredecessorUID:   "predecessor-uid",
 			Checkpoint:       checkpoint.DeepCopy(),
 			CheckpointDigest: courierv1alpha1.CheckpointDigest(checkpoint),
-			GoalDigest:       courierv1alpha1.CapacityResumeGoalDigest(courierv1alpha1.CoderRunSpec{Mode: courierv1alpha1.ModeResolveIssue, Repo: "acme/widgets", Ref: 1}, branchName),
+			GoalDigest:       source.CapacityResumeGoalDigest(courierv1alpha1.CoderRunSpec{Mode: courierv1alpha1.ModeResolveIssue, Repo: "acme/widgets", Ref: 1}, branchName, ""),
 			Mode:             courierv1alpha1.ModeResolveIssue,
 			Repo:             "acme/widgets",
 			Ref:              1,
@@ -934,7 +992,7 @@ func TestCapacityResumeRequiresFreshClaimAndMatchingAuthority(t *testing.T) {
 		run.Spec.Resume = resume()
 		run.Spec.AssignmentKind = "ci-failure"
 		run.Spec.AssignmentReasons = []string{"checks failed"}
-		run.Spec.Resume.GoalDigest = courierv1alpha1.CapacityResumeGoalDigest(run.Spec, branchName)
+		run.Spec.Resume.GoalDigest = source.CapacityResumeGoalDigest(run.Spec, branchName, "")
 		run.Spec.Resume.WorkIdentity = "work/fresh-work"
 		run.Spec.Resume.LaneCompatDigest = capacityParkLaneCompatDigest(lane)
 		src := &parkingSource{capacitySource: &capacitySource{admissionSource: &admissionSource{}}, clock: func() time.Time { return now }}
@@ -973,7 +1031,7 @@ func TestCapacityResumeRequiresFreshClaimAndMatchingAuthority(t *testing.T) {
 		run.Spec.Resume.LaneCompatDigest = capacityParkLaneCompatDigest(lane)
 		run.Spec.AssignmentKind = "ci-failure"
 		run.Spec.AssignmentReasons = []string{"changed objective"}
-		run.Spec.Resume.GoalDigest = courierv1alpha1.CapacityResumeGoalDigest(courierv1alpha1.CoderRunSpec{Mode: courierv1alpha1.ModeResolveIssue, Repo: "acme/widgets", Ref: 1}, branchName)
+		run.Spec.Resume.GoalDigest = source.CapacityResumeGoalDigest(courierv1alpha1.CoderRunSpec{Mode: courierv1alpha1.ModeResolveIssue, Repo: "acme/widgets", Ref: 1}, branchName, "")
 		src := &parkingSource{capacitySource: &capacitySource{admissionSource: &admissionSource{}}, clock: func() time.Time { return now }}
 		c := capacityTestClient(t, lane, run)
 		launches := 0
@@ -1024,7 +1082,7 @@ func TestCapacityResumeAcceptsFixPRHeadAtLastPublishedCommit(t *testing.T) {
 				WorkIdentity:     "work/fix-42",
 				LaneCompatDigest: capacityParkLaneCompatDigest(lane),
 			}
-			run.Spec.Resume.GoalDigest = courierv1alpha1.CapacityResumeGoalDigest(run.Spec, "fix-branch")
+			run.Spec.Resume.GoalDigest = source.CapacityResumeGoalDigest(run.Spec, "fix-branch", "")
 			src := &parkingSource{capacitySource: &capacitySource{admissionSource: &admissionSource{}}, clock: func() time.Time { return now }}
 			c := capacityTestClient(t, lane, run)
 			launches := 0

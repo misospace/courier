@@ -232,7 +232,21 @@ func safeCapacityWorkspace(evidence *courierv1alpha1.WorkspaceSafetyEvidence, br
 func (r *CoderRunReconciler) recordCapacityCooldown(ctx context.Context, run *courierv1alpha1.CoderRun) error {
 	// Persist an attempt-owned event marker before changing shared lane state.
 	// This makes retries and A/B/A interleavings idempotent without a growing
-	// history list on the LaneProfile.
+	// history list on the LaneProfile. A marker from an earlier park epoch
+	// does not cover a new exhaustion: when the current park began after the
+	// marker's transition, clear the marker so the write below records a new
+	// transition time the lane recompute extends the window from.
+	if marker := apimeta.FindStatusCondition(run.Status.Conditions, conditionCapacityCooldownRecorded); marker != nil && marker.Status == metav1.ConditionTrue &&
+		run.Status.CapacityPark != nil && !run.Status.CapacityPark.ParkedAt.IsZero() &&
+		run.Status.CapacityPark.ParkedAt.After(marker.LastTransitionTime.Time) {
+		conditions := run.Status.Conditions[:0]
+		for _, condition := range run.Status.Conditions {
+			if condition.Type != conditionCapacityCooldownRecorded {
+				conditions = append(conditions, condition)
+			}
+		}
+		run.Status.Conditions = conditions
+	}
 	if !capacityCooldownRecorded(run) {
 		before := run.DeepCopy()
 		apimeta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
@@ -244,6 +258,9 @@ func (r *CoderRunReconciler) recordCapacityCooldown(ctx context.Context, run *co
 			return err
 		}
 	}
+	// Always recompute the lane cooldown from durable markers: the marker
+	// write above is only the first write, and a retry must repair a lane
+	// write lost to a stop or conflict rather than trusting the marker.
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		return r.recordCapacityCooldownLane(ctx, run)
 	})
