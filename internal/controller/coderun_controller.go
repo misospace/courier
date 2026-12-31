@@ -650,7 +650,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if run.Spec.Resume != nil {
 		// A resumed run's authority is judged against the live head, not a
 		// branch-only derivation; a resolver failure retries the claim.
-		validateHead, err := r.resolveLiveHead(ctx, &run)
+		validateHead, _, err := r.resolveLiveHead(ctx, &run)
 		if err != nil {
 			return ctrl.Result{}, r.releaseClaim(ctx, &run, adapter, item, err)
 		}
