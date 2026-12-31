@@ -149,20 +149,25 @@ func TestResumeCheckpointSelectsOnlyVerifiedAuthority(t *testing.T) {
 	}
 
 	// A run resuming its own park record reads the checkpoint in its status.
+	newer := &courierv1alpha1.Checkpoint{Plan: "newer second-park checkpoint"}
 	resuming := &courierv1alpha1.CoderRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-2", Namespace: "courier-system"},
-		Spec:       courierv1alpha1.CoderRunSpec{Mode: courierv1alpha1.ModeResolveIssue, Ref: 7},
+		Spec:       courierv1alpha1.CoderRunSpec{Mode: courierv1alpha1.ModeResolveIssue, Ref: 7, Resume: &courierv1alpha1.CapacityResume{Checkpoint: checkpoint, CheckpointDigest: digest}},
 		Status: courierv1alpha1.CoderRunStatus{
-			Checkpoint: checkpoint,
+			Checkpoint: newer,
 			CapacityPark: &courierv1alpha1.CapacityParkState{
 				State:            courierv1alpha1.CapacityParkResuming,
 				CheckpointValid:  true,
-				CheckpointDigest: digest,
+				CheckpointDigest: courierv1alpha1.CheckpointDigest(newer),
 			},
 		},
 	}
+	if got := resumeCheckpoint(resuming); got != newer {
+		t.Fatalf("selected checkpoint = %+v, want the newer verified status checkpoint", got)
+	}
+	resuming.Status.CapacityPark.CheckpointDigest = "sha256:" + strings.Repeat("1", 64)
 	if got := resumeCheckpoint(resuming); got != checkpoint {
-		t.Fatalf("selected checkpoint = %+v, want the verified status checkpoint", got)
+		t.Fatalf("selected checkpoint = %+v, want the verified spec fallback", got)
 	}
 
 	invalid := &courierv1alpha1.CapacityParkState{

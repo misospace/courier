@@ -504,12 +504,6 @@ func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *cou
 	if !capacityParkCheckpointStillValid(run, park) {
 		return r.abandonCapacityPark(ctx, run, "checkpoint-corrupt", false)
 	}
-	if park.Branch != "" && run.Status.Branch != park.Branch {
-		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
-	}
-	if park.HeadSHA != "" && run.Status.HeadSHA != "" && run.Status.HeadSHA != park.HeadSHA {
-		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
-	}
 	if park.LaneCompatDigest != "" && park.LaneCompatDigest != capacityParkLaneCompatDigest(lane) {
 		return r.abandonCapacityPark(ctx, run, "lane-incompatible", false)
 	}
@@ -578,6 +572,17 @@ func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *cou
 	}
 	if !laneHasCapacity(runs.Items, run.Spec.Lane, lane.Spec.Concurrency) {
 		return r.updateCapacityParkWait(ctx, run, park, policy.MaxPark, rotatedReceipt, "lane-full", boundedParkProbe(now, time.Time{}, policy.ProbeInterval, run, "full"))
+	}
+	liveHead, err := resolveRunBranch(ctx, run, r.PRHeadResolver)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if park.Branch != "" && liveHead.Branch != park.Branch {
+		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
+	}
+	if (run.Spec.Mode == courierv1alpha1.ModeFixPR || run.Spec.Mode == courierv1alpha1.ModeRebase) &&
+		park.HeadSHA != "" && liveHead.SHA != "" && liveHead.SHA != park.HeadSHA {
+		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
 	}
 	latest := &courierv1alpha1.CoderRun{}
 	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), latest); err != nil {
@@ -659,6 +664,10 @@ func (r *CoderRunReconciler) validateCapacityResume(run *courierv1alpha1.CoderRu
 	if resume.Mode != run.Spec.Mode || resume.Repo != run.Spec.Repo ||
 		resume.WorkRepo != run.Spec.WorkRepo || resume.Ref != run.Spec.Ref ||
 		resume.Source != run.Spec.Source || resume.SourceAgent != run.Spec.SourceAgent {
+		return "stale-authority", nil, false
+	}
+	goalDigest := courierv1alpha1.CapacityResumeGoalDigest(run.Spec, head.Branch)
+	if (resume.GoalDigest != "" || goalDigest != "") && resume.GoalDigest != goalDigest {
 		return "stale-authority", nil, false
 	}
 	if head.Branch == "" || resume.Branch == "" || head.Branch != resume.Branch {
@@ -756,7 +765,10 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 		if run.Status.CapacityPark != nil && run.Status.CapacityPark.State != courierv1alpha1.CapacityParkResuming {
 			return false, ctrl.Result{}, nil
 		}
-		head := HeadRef{Repo: run.Status.HeadRepo, Branch: run.Status.Branch, SHA: run.Status.HeadSHA}
+		head, err := resolveRunBranch(ctx, run, r.PRHeadResolver)
+		if err != nil {
+			return true, ctrl.Result{}, err
+		}
 		reason, _, ok := r.validateCapacityResume(run, adapter, item, lane, head)
 		if ok {
 			return false, ctrl.Result{}, nil

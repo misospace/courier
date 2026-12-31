@@ -39,6 +39,7 @@ func capacityResumeFromPredecessor(adapter Adapter, predecessor *courierv1alpha1
 	}
 	resume := &courierv1alpha1.CapacityResume{
 		PredecessorUID:   string(predecessor.UID),
+		GoalDigest:       courierv1alpha1.CapacityResumeGoalDigest(predecessor.Spec, predecessor.Status.Branch),
 		Checkpoint:       checkpoint.DeepCopy(),
 		CheckpointDigest: digest,
 		Mode:             predecessor.Spec.Mode,

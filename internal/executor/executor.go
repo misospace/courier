@@ -845,35 +845,28 @@ func repairTruncate(text string, limit int) string {
 }
 
 // resumeCheckpoint selects the durable checkpoint a run resumes from (#934).
-//
-// The successor's own spec record wins when it is present, digest-matched,
-// bounded, and not discarded; a run resuming its own park record falls back to
-// the checkpoint in its status, and only while that park is resuming and its
-// recorded digest still matches. Everything else resumes nothing: a
-// checkpoint that does not verify is stale authority, never a starting state.
+// A verified status checkpoint from the current resuming park wins over the
+// predecessor's spec checkpoint; otherwise a verified spec checkpoint may be
+// used. Everything else resumes nothing: an unverified checkpoint is not state.
 func resumeCheckpoint(run *courierv1alpha1.CoderRun) *courierv1alpha1.Checkpoint {
 	if run == nil {
 		return nil
 	}
 	park := run.Status.CapacityPark
-	if resume := run.Spec.Resume; resume != nil && resume.Checkpoint != nil &&
-		(park == nil || park.State == courierv1alpha1.CapacityParkResuming) {
-		if resume.CheckpointDigest == courierv1alpha1.CheckpointDigest(resume.Checkpoint) &&
-			courierv1alpha1.CheckpointWithinBounds(resume.Checkpoint) {
-			return resume.Checkpoint
+	if park != nil && park.State == courierv1alpha1.CapacityParkResuming && park.CheckpointValid {
+		checkpoint := run.Status.Checkpoint
+		if checkpoint != nil && courierv1alpha1.CheckpointWithinBounds(checkpoint) &&
+			park.CheckpointDigest == courierv1alpha1.CheckpointDigest(checkpoint) {
+			return checkpoint
 		}
 	}
-	if park == nil || park.State != courierv1alpha1.CapacityParkResuming || !park.CheckpointValid {
-		return nil
+	if resume := run.Spec.Resume; resume != nil && resume.Checkpoint != nil &&
+		(park == nil || park.State == courierv1alpha1.CapacityParkResuming) &&
+		resume.CheckpointDigest == courierv1alpha1.CheckpointDigest(resume.Checkpoint) &&
+		courierv1alpha1.CheckpointWithinBounds(resume.Checkpoint) {
+		return resume.Checkpoint
 	}
-	checkpoint := run.Status.Checkpoint
-	if checkpoint == nil || !courierv1alpha1.CheckpointWithinBounds(checkpoint) {
-		return nil
-	}
-	if park.CheckpointDigest != courierv1alpha1.CheckpointDigest(checkpoint) {
-		return nil
-	}
-	return checkpoint
+	return nil
 }
 
 // capacityResumeContract renders the bounded capacity-resume contract a run

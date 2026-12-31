@@ -253,6 +253,11 @@ spec:
                     description: CheckpointDigest is the canonical sha256 of Checkpoint.
                     pattern: ^sha256:[0-9a-f]{64}$
                     type: string
+                  goalDigest:
+                    description: GoalDigest identifies the immutable objective carried
+                      by this checkpoint.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
                   headSHA:
                     description: |-
                       HeadSHA is the head observed when the parked attempt resolved its head.
