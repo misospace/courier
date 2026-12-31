@@ -651,11 +651,16 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		// A resumed run's authority is judged against the live head, not a
 		// branch-only derivation; a resolver failure retries the claim.
 		validateHead, _, err := r.resolveLiveHead(ctx, &run)
-		if err != nil {
+		if errors.Is(err, errLiveHeadBranchMissing) {
+			// The published work branch is gone: the checkpoint's authority
+			// is stale, so discard the resume instead of retrying the claim.
+			r.recordCapacityResume(&run, run.Spec.Resume, &lane, validateHead, "stale-authority", false)
+		} else if err != nil {
 			return ctrl.Result{}, r.releaseClaim(ctx, &run, adapter, item, err)
+		} else {
+			reason, _, ok := r.validateCapacityResume(&run, adapter, item, &lane, validateHead)
+			r.recordCapacityResume(&run, run.Spec.Resume, &lane, validateHead, reason, ok)
 		}
-		reason, _, ok := r.validateCapacityResume(&run, adapter, item, &lane, validateHead)
-		r.recordCapacityResume(&run, run.Spec.Resume, &lane, validateHead, reason, ok)
 	}
 	run.Status.Branch = head.Branch
 	run.Status.HeadRepo = head.Repo

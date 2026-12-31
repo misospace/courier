@@ -460,11 +460,17 @@ func (r *CoderRunReconciler) maybeEnterCapacityPark(ctx context.Context, run *co
 // resolveLiveHead resolves the head a capacity-resume authority check must
 // judge against: the live forge head for fix-pr and rebase runs, and the
 // derived branch plus its live commit for resolve-issue and contribute runs.
-// shaKnown reports whether a live commit was actually read; a work branch
-// that does not exist yet yields no SHA rather than an error, so first
-// claims are not failed by an absent branch. Without a configured
-// BranchHeadResolver, resolve-issue and contribute runs report shaKnown
-// false and keep the branch-only authority resolveRunBranch provides.
+// shaKnown reports whether a live commit was actually read. Without a
+// configured BranchHeadResolver, resolve-issue and contribute runs report
+// shaKnown false and keep the branch-only authority resolveRunBranch
+// provides. With a resolver configured, a missing branch is
+// errLiveHeadBranchMissing: every caller is a capacity-resume check, and a
+// branch that was published at park time and is now gone is stale authority,
+// not an inconclusive read.
+// errLiveHeadBranchMissing marks a capacity-resume check whose work branch
+// was published at park time but no longer exists on the forge.
+var errLiveHeadBranchMissing = errors.New("capacity resume: work branch no longer exists")
+
 func (r *CoderRunReconciler) resolveLiveHead(ctx context.Context, run *courierv1alpha1.CoderRun) (head HeadRef, shaKnown bool, err error) {
 	switch run.Spec.Mode {
 	case courierv1alpha1.ModeResolveIssue, courierv1alpha1.ModeContribute:
@@ -484,7 +490,7 @@ func (r *CoderRunReconciler) resolveLiveHead(ctx context.Context, run *courierv1
 			return HeadRef{}, false, err
 		}
 		if !found {
-			return head, false, nil
+			return HeadRef{}, false, errLiveHeadBranchMissing
 		}
 		head.SHA = sha
 		return head, true, nil
@@ -611,6 +617,9 @@ func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *cou
 		return r.updateCapacityParkWait(ctx, run, park, policy.MaxPark, rotatedReceipt, "lane-full", boundedParkProbe(now, time.Time{}, policy.ProbeInterval, run, "full"))
 	}
 	liveHead, shaKnown, err := r.resolveLiveHead(ctx, run)
+	if errors.Is(err, errLiveHeadBranchMissing) {
+		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -837,6 +846,14 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 			return false, ctrl.Result{}, nil
 		} else {
 			head, _, err := r.resolveLiveHead(ctx, run)
+			if errors.Is(err, errLiveHeadBranchMissing) {
+				before := run.DeepCopy()
+				r.recordCapacityResume(run, run.Spec.Resume, lane, head, "stale-authority", false)
+				if err := r.patchStatus(ctx, before, run); err != nil {
+					return true, ctrl.Result{}, err
+				}
+				return false, ctrl.Result{}, nil
+			}
 			if err != nil {
 				return true, ctrl.Result{}, err
 			}
@@ -872,6 +889,9 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 	// persisted status: a pull request or work branch can change between
 	// the wake check and this launch retry.
 	liveHead, shaKnown, err := r.resolveLiveHead(ctx, run)
+	if errors.Is(err, errLiveHeadBranchMissing) {
+		return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
+	}
 	if err != nil {
 		return true, ctrl.Result{}, err
 	}
