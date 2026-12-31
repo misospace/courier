@@ -801,16 +801,16 @@ func hasModuleFetchContext(line string) bool {
 		strings.Contains(line, "https://")
 }
 
-// buildFailurePaths extracts the file paths a Go build named in its errors,
-// bounded to the first maxBuildErrorPaths distinct entries.
+// buildFailurePaths extracts every file path a Go build named in its
+// errors. The build's output is already bounded by the capture limits, so
+// every captured diagnostic is inspected: stopping at a path cap could miss
+// a PR-touched error reported after unrelated paths and publish a broken
+// replay.
 func buildFailurePaths(output string) []string {
-	const maxBuildErrorPaths = 64
 	seen := map[string]struct{}{}
 	var paths []string
-	scanner := bufio.NewScanner(strings.NewReader(output))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() && len(paths) < maxBuildErrorPaths {
-		line := strings.TrimSpace(scanner.Text())
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(raw)
 		idx := strings.Index(line, ".go:")
 		if idx <= 0 {
 			continue

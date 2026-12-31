@@ -1159,6 +1159,34 @@ func TestBoundedCheckFailureInPRTouchedPathStops(t *testing.T) {
 	}
 }
 
+// A PR-touched build error reported after many unrelated paths must still be
+// seen: the failure-path extraction inspects every captured diagnostic rather
+// than stopping at a path cap that could hide the replay's own breakage.
+func TestBoundedCheckPRTouchedErrorAfterManyUnrelatedPathsStops(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":    "module example.com/manypaths\n\ngo 1.21\n",
+			"broken.go": "package main\n\nfunc broken() {\n",
+		},
+	)
+	script := "#!/bin/sh\n" +
+		"for i in $(seq 1 70); do echo \"unrelated$i.go:1:1: syntax error\"; done\n" +
+		"echo 'broken.go:3:1: syntax error: unexpected EOF' >&2\n" +
+		"exit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s), want the PR-touched error after unrelated paths to stop publication", result.Outcome, result.Reason)
+	}
+	if result.Conflict == nil || !strings.Contains(result.Reason, "PR-touched path") {
+		t.Fatalf("result = %+v, want a semantic conflict naming the PR-touched path", result)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
 // A bounded Go build failure on paths the PR never touched predates the
 // rebase and does not block the mechanical publication.
 func TestBoundedCheckFailureOutsidePRPathsPublishes(t *testing.T) {
