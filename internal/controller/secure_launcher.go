@@ -1254,11 +1254,20 @@ func (s *SecureControl) ensureInstallationTokenCredential(ctx context.Context, r
 		}
 		entries = append(entries, topology.InstallationTokenEntry{Repository: capability.repository, Token: token, ExpiresAt: expiresAt, ReadToken: readToken, ReadExpiresAt: readExpiresAt})
 	}
+	// The broker's installation token cannot authenticate the account
+	// endpoint, so it cannot name its own identity: the operator resolves
+	// the App's bot login from the installation record and hands it over in
+	// the document. A run whose publisher cannot be named does not launch.
+	publisher, err := s.Config.InstallationTokenMinter.PublisherLogin(ctx)
+	if err != nil {
+		return fmt.Errorf("secure topology: resolve installation publisher: %w", err)
+	}
 	document := topology.InstallationTokenDocument{
-		Version:  topology.InstallationTokenDocumentVersion,
-		Owner:    baseOwner,
-		Endpoint: registration.Endpoint,
-		Entries:  entries,
+		Version:   topology.InstallationTokenDocumentVersion,
+		Owner:     baseOwner,
+		Endpoint:  registration.Endpoint,
+		Publisher: publisher,
+		Entries:   entries,
 	}
 	secret, err := topology.InstallationTokenCredentials(run, document)
 	if err != nil {
@@ -1321,17 +1330,19 @@ func (s *SecureControl) ensureInstallationTokenCredential(ctx context.Context, r
 
 // installationDocumentFresh reports that the stored document is the supported
 // version bound to this run's owner, endpoint, and pinned repositories, that
-// every entry carries a read profile distinct from its write token, and that
-// every credential outlives the refresh window. Owner and endpoint are
-// re-checked on the fast path so a document that drifted away from the run's
-// identity is refreshed rather than served.
+// every entry carries a read profile distinct from its write token, that every
+// credential outlives the refresh window, and that the document names the
+// publisher the broker needs. Owner and endpoint are re-checked on the fast
+// path so a document that drifted away from the run's identity is refreshed
+// rather than served.
 func installationDocumentFresh(raw []byte, policy *courier.PublicationPolicy, owner, endpoint string, now time.Time) bool {
 	var document topology.InstallationTokenDocument
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return false
 	}
 	if document.Version != topology.InstallationTokenDocumentVersion ||
-		!strings.EqualFold(document.Owner, owner) || !installationEndpointMatches(document.Endpoint, endpoint) {
+		!strings.EqualFold(document.Owner, owner) || !installationEndpointMatches(document.Endpoint, endpoint) ||
+		strings.TrimSpace(document.Publisher) == "" {
 		return false
 	}
 	for _, repository := range []string{policy.BaseRepo, policy.WorkRepo} {
@@ -1346,11 +1357,14 @@ func installationDocumentFresh(raw []byte, policy *courier.PublicationPolicy, ow
 
 // installationDocumentCoversRepositories reports that the document carries a
 // non-empty entry for every pinned repository, with a read profile distinct
-// from its write token, ignoring expiry. The create race uses it so a winner
-// owned by this run but missing a pinned repository or carrying an aliased
-// read profile is refused rather than trusted until some later pass happens
-// to notice.
+// from its write token, and names the publisher the broker needs, ignoring
+// expiry. The create race uses it so a winner owned by this run but missing a
+// pinned repository or carrying an aliased read profile is refused rather than
+// trusted until some later pass happens to notice.
 func installationDocumentCoversRepositories(document topology.InstallationTokenDocument, policy *courier.PublicationPolicy) bool {
+	if strings.TrimSpace(document.Publisher) == "" {
+		return false
+	}
 	for _, repository := range []string{policy.BaseRepo, policy.WorkRepo} {
 		entry, ok := document.Entry(repository)
 		if !ok || entry.Token == "" || entry.ReadToken == "" || entry.ReadToken == entry.Token {

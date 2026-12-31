@@ -72,7 +72,7 @@ func TestFinishOpensTheDeclaredPullRequestOnceAndRecordsItsIdentity(t *testing.T
 	transport := &recordingStatusTransport{}
 	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
 
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "", "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultPublished || result.Outcome != executor.OutcomeChanges {
 		t.Fatalf("result = %+v, want a published changes ending", result)
 	}
@@ -109,7 +109,7 @@ func TestFinishCoverageRidesTheReason(t *testing.T) {
 	transport := &recordingStatusTransport{}
 	coordinator := coordinatorWithFinishSeams(t, &coveragePublisher{}, transport)
 
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "", "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultPublished {
 		t.Fatalf("result = %+v, want a published ending", result)
 	}
@@ -130,7 +130,7 @@ func TestFinishAdoptsTheSamePullRequestIdentityOnRelaunch(t *testing.T) {
 
 	inv := testInvocation()
 	for attempt := 0; attempt < 2; attempt++ {
-		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
+		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "", "done", nil, pullRequestDeclaration, nil)
 		if result.Kind != courierv1alpha1.NativeResultPublished {
 			t.Fatalf("attempt %d result = %+v, want a published ending", attempt, result)
 		}
@@ -163,7 +163,7 @@ func TestFinishIsBlockedExternalWhenThePullRequestCreateIsRefused(t *testing.T) 
 	transport := &recordingStatusTransport{}
 	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
 
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "", "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultBlockedExternal || result.Outcome != executor.OutcomeBlockedExternal {
 		t.Fatalf("result = %+v, want a blocked_external ending", result)
 	}
@@ -188,8 +188,13 @@ func TestFinishOpensNoPullRequestForRunsWithoutThatPath(t *testing.T) {
 		coordinator := coordinatorWithFinishSeams(t, publisher, transport)
 		inv := testInvocation()
 		inv.Mode = mode
-
-		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, "done", nil, nil, nil)
+		// A fix-pr changes declaration carries its round summary; a rebase
+		// declaration carries none. Neither mode opens a pull request.
+		summary := ""
+		if mode == courierv1alpha1.ModeFixPR {
+			summary = "addressed the findings"
+		}
+		result := coordinator.finish(context.Background(), inv, executor.OutcomeChanges, summary, "done", nil, nil, nil)
 		if result.Kind != courierv1alpha1.NativeResultPublished {
 			t.Fatalf("mode %s: result = %+v, want a published ending", mode, result)
 		}
@@ -211,7 +216,7 @@ func TestFinishIsInfrastructureFailureWithoutThePullRequestPath(t *testing.T) {
 	transport := &recordingStatusTransport{}
 	coordinator := coordinatorWithFinishSeams(t, &stubPublisher{}, transport)
 
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "", "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
 		t.Fatalf("result = %+v, want an infrastructure failure without the pull-request path", result)
 	}
@@ -243,7 +248,7 @@ func TestFinishIsInfrastructureFailureWhenTheIdentityNeverBecomesDurable(t *test
 	transport := &pullRequestFailingTransport{}
 	coordinator := coordinatorWithFinishSeams(t, publisher, transport)
 
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "", "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
 		t.Fatalf("result = %+v, want an infrastructure failure on the lost status write", result)
 	}
@@ -261,34 +266,46 @@ func TestParseOutcomePullRequestDeclaration(t *testing.T) {
 	var longBody = `{"outcome":"changes","prTitle":"Resolve issue #7","prBody":"` + strings.Repeat("b", 64*1024+1) + `","x":1}`
 
 	for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeResolveIssue, courierv1alpha1.ModeContribute} {
-		if _, _, _, _, err := parseOutcome(`{"outcome":"changes"}`, mode); err == nil {
+		if _, _, _, _, _, err := parseOutcome(`{"outcome":"changes"}`, mode); err == nil {
 			t.Fatalf("mode %s: a bare changes declaration parsed without the required prTitle and prBody", mode)
 		}
-		if _, _, _, _, err := parseOutcome(`{"outcome":"changes","prTitle":"Resolve issue #7"}`, mode); err == nil {
+		if _, _, _, _, _, err := parseOutcome(`{"outcome":"changes","prTitle":"Resolve issue #7"}`, mode); err == nil {
 			t.Fatalf("mode %s: a changes declaration missing prBody parsed", mode)
 		}
-		if _, _, pr, _, err := parseOutcome(valid, mode); err != nil || pr == nil ||
+		if _, _, pr, _, _, err := parseOutcome(valid, mode); err != nil || pr == nil ||
 			pr.title != "Resolve issue #7" || pr.body != "Closes #7. Ships the fix." {
 			t.Fatalf("mode %s: the valid declaration must parse into the declared title and body: pr = %#v, err = %v", mode, pr, err)
 		}
-		if _, _, _, _, err := parseOutcome(longTitle, mode); err == nil {
+		if _, _, _, _, _, err := parseOutcome(longTitle, mode); err == nil {
 			t.Fatalf("mode %s: an over-bound prTitle parsed", mode)
 		}
 	}
-	for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeFixPR, courierv1alpha1.ModeRebase} {
-		if _, _, pr, _, err := parseOutcome(`{"outcome":"changes"}`, mode); err != nil || pr != nil {
+	for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeRebase, courierv1alpha1.Mode("")} {
+		if _, _, pr, _, _, err := parseOutcome(`{"outcome":"changes"}`, mode); err != nil || pr != nil {
 			t.Fatalf("mode %s: a bare changes declaration must parse with no pull-request data: pr = %#v, err = %v", mode, pr, err)
 		}
-		if _, _, _, _, err := parseOutcome(valid, mode); err == nil {
+		if _, _, _, _, _, err := parseOutcome(valid, mode); err == nil {
 			t.Fatalf("mode %s: a pr-carrying changes declaration parsed although this run never opens a pull request", mode)
 		}
 	}
-	if _, _, _, _, err := parseOutcome(`{"outcome":"no_change_needed","evidence":"done","prTitle":"Resolve issue #7","prBody":"Closes #7. Ships the fix."}`, courierv1alpha1.ModeResolveIssue); err == nil {
+	// A fix-pr changes declaration must carry the round's summary: the posted
+	// summary names the findings, the changes, and the validation, so a bare
+	// declaration is refused rather than rendered generically.
+	if _, _, _, _, _, err := parseOutcome(`{"outcome":"changes"}`, courierv1alpha1.ModeFixPR); err == nil {
+		t.Fatal("a bare changes declaration parsed for fix-pr although its round summary is required")
+	}
+	if _, _, _, _, summary, err := parseOutcome(`{"outcome":"changes","summary":"did the work"}`, courierv1alpha1.ModeFixPR); err != nil || summary == "" {
+		t.Fatalf("the summary-carrying changes declaration must parse for fix-pr: summary = %q, err = %v", summary, err)
+	}
+	if _, _, _, _, _, err := parseOutcome(valid, courierv1alpha1.ModeFixPR); err == nil {
+		t.Fatal("a pr-carrying changes declaration parsed for fix-pr although this run never opens a pull request")
+	}
+	if _, _, _, _, _, err := parseOutcome(`{"outcome":"no_change_needed","evidence":"done","prTitle":"Resolve issue #7","prBody":"Closes #7. Ships the fix."}`, courierv1alpha1.ModeResolveIssue); err == nil {
 		t.Fatal("pull-request fields on a non-changes outcome parsed")
 	}
 	// The bound is checked before the JSON tail: an over-bound body rides in
 	// a document whose parse would otherwise succeed.
-	if _, _, _, _, err := parseOutcome(longBody, courierv1alpha1.ModeResolveIssue); err == nil {
+	if _, _, _, _, _, err := parseOutcome(longBody, courierv1alpha1.ModeResolveIssue); err == nil {
 		t.Fatal("an over-bound prBody parsed")
 	}
 }
@@ -298,26 +315,29 @@ func TestParseOutcomePullRequestDeclaration(t *testing.T) {
 // mode's text teaches must parse for that mode, and the text for a run that
 // never opens a pull request never documents the pull-request fields as
 // declarable — the grammar the model reads is exactly the grammar
-// parseOutcome accepts for its run.
+// parseOutcome accepts for its run. A fix-pr run's text teaches the round's
+// summary field as required, never the bare changes shape, and the summary
+// shape it documents parses there and nowhere else.
 func TestHarnessFramingCarriesTheModeGrammar(t *testing.T) {
 	const prShape = `{"outcome":"changes","prTitle":"...","prBody":"..."}`
 	const bareShape = `{"outcome":"changes"}`
+	const summaryShape = `{"outcome":"changes","summary":"..."}`
 	for _, text := range []func(courierv1alpha1.Mode) string{harnessFraming, func(mode courierv1alpha1.Mode) string { return outcomeClarification(mode, nil) }} {
 		for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeResolveIssue, courierv1alpha1.ModeContribute} {
 			doc := text(mode)
 			if !strings.Contains(doc, prShape) {
 				t.Fatalf("mode %s: the mode text never teaches the required pr-carrying changes shape", mode)
 			}
-			if _, _, pr, _, err := parseOutcome(prShape, mode); err != nil || pr == nil {
+			if _, _, pr, _, _, err := parseOutcome(prShape, mode); err != nil || pr == nil {
 				t.Fatalf("mode %s: the changes shape the text teaches must parse: pr = %#v, err = %v", mode, pr, err)
 			}
 			// The text claims a bare changes declaration is refused here;
 			// the parser must say the same.
-			if _, _, _, _, err := parseOutcome(bareShape, mode); err == nil {
+			if _, _, _, _, _, err := parseOutcome(bareShape, mode); err == nil {
 				t.Fatalf("mode %s: the mode text claims a bare changes declaration is refused, but the parser accepted it", mode)
 			}
 		}
-		for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeFixPR, courierv1alpha1.ModeRebase, courierv1alpha1.Mode("")} {
+		for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeRebase, courierv1alpha1.Mode("")} {
 			doc := text(mode)
 			if !strings.Contains(doc, bareShape) {
 				t.Fatalf("mode %s: the mode text never teaches the bare changes shape", mode)
@@ -325,10 +345,63 @@ func TestHarnessFramingCarriesTheModeGrammar(t *testing.T) {
 			if strings.Contains(doc, `"prTitle"`) {
 				t.Fatalf("mode %s: the mode text documents pull-request fields to a run that never opens one", mode)
 			}
-			if _, _, pr, _, err := parseOutcome(bareShape, mode); err != nil || pr != nil {
+			if _, _, pr, _, _, err := parseOutcome(bareShape, mode); err != nil || pr != nil {
 				t.Fatalf("mode %s: the changes shape the text teaches must parse: pr = %#v, err = %v", mode, pr, err)
 			}
 		}
+		// The fix-pr grammar teaches the round's summary field as required:
+		// the shape it documents parses for a fix-pr run and for no other
+		// mode, the bare shape never appears in its text, and the parser
+		// refuses the bare shape there just as the text says.
+		doc := text(courierv1alpha1.ModeFixPR)
+		if !strings.Contains(doc, summaryShape) {
+			t.Fatalf("the fix-pr text never teaches the round summary shape:\n%s", doc)
+		}
+		if strings.Contains(doc, bareShape) {
+			t.Fatalf("the fix-pr text teaches the bare changes shape although its round summary is required:\n%s", doc)
+		}
+		if _, _, _, _, _, err := parseOutcome(bareShape, courierv1alpha1.ModeFixPR); err == nil {
+			t.Fatal("the fix-pr text claims a changes declaration without a summary is refused, but the parser accepted it")
+		}
+		if _, _, _, _, summary, err := parseOutcome(summaryShape, courierv1alpha1.ModeFixPR); err != nil || summary == "" {
+			t.Fatalf("the summary shape the fix-pr text teaches must parse: summary = %q, err = %v", summary, err)
+		}
+		for _, mode := range []courierv1alpha1.Mode{courierv1alpha1.ModeResolveIssue, courierv1alpha1.ModeContribute, courierv1alpha1.ModeRebase} {
+			if _, _, _, _, _, err := parseOutcome(summaryShape, mode); err == nil {
+				t.Fatalf("mode %s: a round summary parsed although only a fix-pr run posts one", mode)
+			}
+		}
+	}
+}
+
+// TestFixPRFramingMatchesTheRoundCadence ties the fix-pr framing to the
+// round's real cadence: the round publishes once, after the declaration
+// reaches trusted control, so the text asks for locally integrated and
+// validated work and names the publication as control's act. A text that
+// demands a push the coordinator cannot make is a goal it can never meet,
+// and a coordinator that believes it may never declare the outcome that
+// triggers the publication. Every other mode publishes each brief as it
+// completes, so its text still names the push.
+func TestFixPRFramingMatchesTheRoundCadence(t *testing.T) {
+	text := harnessFraming(courierv1alpha1.ModeFixPR)
+	if strings.Contains(text, "pushed to the run branch") {
+		t.Fatalf("the fix-pr framing demands a push before the declaration:\n%s", text)
+	}
+	if strings.Contains(text, "integrated and published head") {
+		t.Fatalf("the fix-pr framing validates against a head this round has not published:\n%s", text)
+	}
+	if !strings.Contains(text, "locally integrated and validated") {
+		t.Fatalf("the fix-pr framing never asks for the locally integrated and validated work:\n%s", text)
+	}
+	if !strings.Contains(text, "trusted control publishes the integrated work") {
+		t.Fatalf("the fix-pr framing never names the publication as trusted control's act:\n%s", text)
+	}
+	clarification := outcomeClarification(courierv1alpha1.ModeFixPR, nil)
+	if strings.Contains(clarification, "pushed to the run branch") {
+		t.Fatalf("the fix-pr clarification demands a push before the declaration:\n%s", clarification)
+	}
+	if !strings.Contains(harnessFraming(courierv1alpha1.ModeRebase), "pushed to the run branch") {
+		t.Fatal("a mode that publishes each brief as it completes must still name the push")
 	}
 }
 
@@ -346,7 +419,7 @@ func TestOutcomeClarificationIsLaneGated(t *testing.T) {
 	if !strings.Contains(granted, escalatedShape) {
 		t.Fatalf("escalation lane: the clarification never offers the escalated declaration shape:\n%s", granted)
 	}
-	if _, _, _, escalation, err := parseOutcome(escalatedShape, courierv1alpha1.ModeResolveIssue); err != nil || escalation == nil {
+	if _, _, _, escalation, _, err := parseOutcome(escalatedShape, courierv1alpha1.ModeResolveIssue); err != nil || escalation == nil {
 		t.Fatalf("escalation lane: the escalated shape the text teaches must parse: err = %v", err)
 	}
 	for _, bound := range []string{
@@ -520,11 +593,106 @@ func TestFinishOpensNoPullRequestWithoutAStatusPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "done", nil, pullRequestDeclaration, nil)
+	result := coordinator.finish(context.Background(), testInvocation(), executor.OutcomeChanges, "", "done", nil, pullRequestDeclaration, nil)
 	if result.Kind != courierv1alpha1.NativeResultInfrastructureFailed {
 		t.Fatalf("result = %+v, want an infrastructure failure without a status path", result)
 	}
 	if publisher.opens() != 0 {
 		t.Fatalf("pull-request opens = %d, want none without a status path", publisher.opens())
+	}
+}
+
+// headProviderPublisher is a mockPublisher that also implements the
+// IntegrationHeadProvider seam, returning a fixed head.
+type headProviderPublisher struct {
+	mockPublisher
+	head string
+}
+
+func (p *headProviderPublisher) IntegrationHead(context.Context) (string, error) {
+	return p.head, nil
+}
+
+// TestPreparedWorkHeadUsesIntegrationHeadProvider pins that when the
+// publisher implements the IntegrationHeadProvider seam, preparedWorkHead
+// returns the integration tree head rather than a registration-ordered
+// brief commit. This is the fix for the ordering bug: briefs registered as
+// [A, B, C] may integrate as [C, A, B], and the actual head is B's commit,
+// not C's (the last in registration order).
+func TestPreparedWorkHeadUsesIntegrationHeadProvider(t *testing.T) {
+	publisher := &headProviderPublisher{head: "actual-integration-head"}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: &Gateway{BaseURL: "http://gateway.invalid"},
+		Bindings:  testBindings(),
+		Publisher: publisher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Record a brief result with a different commit to prove the seam wins.
+	if _, err := coordinator.briefs.Register(Brief{ID: "brief-1", Role: "worker", Objective: "test", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.briefs.RecordResult("brief-1", BriefResult{
+		BriefID: "brief-1",
+		Summary: "done",
+		Commit:  "registration-order-commit",
+	})
+	head := coordinator.preparedWorkHead(context.Background())
+	if head != "actual-integration-head" {
+		t.Fatalf("preparedWorkHead = %q, want the integration head %q", head, "actual-integration-head")
+	}
+}
+
+// TestPreparedWorkHeadFallsBackToBriefRegistry pins that when the publisher
+// does not implement the IntegrationHeadProvider seam, preparedWorkHead
+// falls back to the brief registry's recorded commits.
+func TestPreparedWorkHeadFallsBackToBriefRegistry(t *testing.T) {
+	publisher := &mockPublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: &Gateway{BaseURL: "http://gateway.invalid"},
+		Bindings:  testBindings(),
+		Publisher: publisher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.briefs.Register(Brief{ID: "brief-1", Role: "worker", Objective: "test", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.briefs.Register(Brief{ID: "brief-2", Role: "worker", Objective: "test", SuccessCheck: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.briefs.RecordResult("brief-1", BriefResult{
+		BriefID: "brief-1",
+		Summary: "done",
+		Commit:  "commit-from-brief-1",
+	})
+	coordinator.briefs.RecordResult("brief-2", BriefResult{
+		BriefID: "brief-2",
+		Summary: "done",
+		Commit:  "commit-from-brief-2",
+	})
+	head := coordinator.preparedWorkHead(context.Background())
+	if head != "commit-from-brief-2" {
+		t.Fatalf("preparedWorkHead = %q, want the last registered brief's commit %q", head, "commit-from-brief-2")
+	}
+}
+
+// TestPreparedWorkHeadEmptyWhenNoCommits pins that preparedWorkHead returns
+// an empty string when no brief has a recorded commit.
+func TestPreparedWorkHeadEmptyWhenNoCommits(t *testing.T) {
+	publisher := &mockPublisher{}
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: &Gateway{BaseURL: "http://gateway.invalid"},
+		Bindings:  testBindings(),
+		Publisher: publisher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := coordinator.preparedWorkHead(context.Background())
+	if head != "" {
+		t.Fatalf("preparedWorkHead = %q, want empty when no commits are recorded", head)
 	}
 }

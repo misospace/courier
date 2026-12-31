@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/misospace/courier/internal/harness"
 	"github.com/misospace/courier/internal/rebase"
@@ -25,7 +26,11 @@ const (
 	// not a work cap: the engine's own content bound
 	// (rebase.maxConflictFileBytes) governs what may be written.
 	rebaseAssistMaxResponseBytes = 4 << 20
+	rebaseAssistMaxAttempts      = 3
+	rebaseAssistMaxRetryAfter    = 30 * time.Second
 )
+
+var rebaseAssistBackoffBase = 500 * time.Millisecond
 
 // gatewayResolver implements rebase.ModelResolver over the harness Gateway.
 // Model is the configured coordinator model: the rebase assist borrows the
@@ -65,35 +70,81 @@ func newRebaseAssistResolver(cfg config) (rebase.ModelResolver, error) {
 	}, nil
 }
 
-// Resolve sends one chat request for the engine's resolution turn and maps
-// the streamed answer into an AssistResolution. One call, one turn, no
-// retry and no re-ask: the engine issues at most one model-assisted attempt
-// per episode, so a transport that retried or re-asked here would spend
-// model turns outside the engine's accounting. The request carries no
-// executor-side output bound and no turn timer: the OpenAI-compatible
-// gateway request the harness Gateway builds sends no max_tokens field at
-// all, and the turn runs on the caller's context alone — the run's own
-// context (SIGTERM) governs it, exactly as every harness session model turn
-// does. The only bound below that context is the gateway transport's shared
-// first-byte stall guard (#754): a gateway that never produces a response
-// header fails the turn as a transport error instead of holding the rebase
-// lane's serialized slot. What the executor binds is what may be written,
-// not what the model may say: the engine's content bound and validation
-// still govern that.
+// Resolve sends a chat request for the engine's resolution turn and maps
+// the streamed answer into an AssistResolution. Retryable failures before
+// any delta are retried up to rebaseAssistMaxAttempts total; a delta, a
+// refusal, or a non-retryable error never retries. A failure after a delta
+// keeps its retryability but is marked Started, so the engine does not
+// treat it as a pre-turn availability failure. The request carries no
+// executor-side output bound and no turn timer: the turn runs on the
+// caller's context alone, and the gateway transport's first-byte stall
+// guard (#754) bounds a gateway that never produces a response header.
 func (g *gatewayResolver) Resolve(ctx context.Context, req rebase.AssistRequest) (*rebase.AssistResolution, error) {
+	var lastErr error
+	for attempt := 0; attempt < rebaseAssistMaxAttempts; attempt++ {
+		resolution, err, sawDelta := g.resolveOnce(ctx, req)
+		if err == nil {
+			return resolution, nil
+		}
+		lastErr = err
+		var failure *rebase.ResolverFailure
+		if !errors.As(err, &failure) || sawDelta || !failure.Retryable || attempt == rebaseAssistMaxAttempts-1 || ctx.Err() != nil {
+			return nil, err
+		}
+		delay := rebaseAssistRetryDelay(attempt, err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, err
+		case <-timer.C:
+		}
+	}
+	return nil, lastErr
+}
+
+func rebaseAssistRetryDelay(attempt int, err error) time.Duration {
+	delay := rebaseAssistBackoffBase << attempt
+	var gatewayErr *harness.GatewayError
+	if errors.As(err, &gatewayErr) && gatewayErr.RetryAfter > 0 {
+		if hint := min(gatewayErr.RetryAfter, rebaseAssistMaxRetryAfter); hint > delay {
+			delay = hint
+		}
+	}
+	return delay
+}
+
+func classifyResolverError(err error, started bool) error {
+	if err == nil {
+		return nil
+	}
+	var gatewayErr *harness.GatewayError
+	if errors.As(err, &gatewayErr) {
+		return &rebase.ResolverFailure{Err: err, Retryable: gatewayErr.Retryable, Availability: string(gatewayErr.Availability), Started: started}
+	}
+	var transportErr *harness.GatewayTransportError
+	if errors.As(err, &transportErr) {
+		return &rebase.ResolverFailure{Err: err, Retryable: true, Started: started}
+	}
+	return err
+}
+
+func (g *gatewayResolver) resolveOnce(ctx context.Context, req rebase.AssistRequest) (*rebase.AssistResolution, error, bool) {
 	events, err := g.gateway.StreamChat(ctx, harness.ChatRequest{
 		Model:    g.model,
 		Messages: []harness.Message{{Role: "user", Content: req.Prompt()}},
 	})
 	if err != nil {
-		return nil, err
+		return nil, classifyResolverError(err, false), false
 	}
 	var response strings.Builder
 	var usage *harness.Usage
 	overCap := false
+	sawDelta := false
 	for _, event := range events {
 		switch event.Kind {
 		case harness.KindDelta:
+			sawDelta = true
 			if response.Len()+len(event.Text) > rebaseAssistMaxResponseBytes {
 				// The cap stops the assembly, not the drain: the stream's
 				// terminal usage still rides back, so a turn the bound cut
@@ -105,10 +156,7 @@ func (g *gatewayResolver) Resolve(ctx context.Context, req rebase.AssistRequest)
 		case harness.KindFinal:
 			usage = event.Usage
 		case harness.KindError:
-			// The gateway's error is already redacted and classified; it is
-			// the resolver-unavailable verdict the engine classifies as a
-			// failed attempt, never a semantic one.
-			return nil, event.Err
+			return nil, classifyResolverError(event.Err, sawDelta), sawDelta
 		}
 	}
 	if overCap {
@@ -120,7 +168,7 @@ func (g *gatewayResolver) Resolve(ctx context.Context, req rebase.AssistRequest)
 			resolution.InputTokens = usage.InputTokens
 			resolution.OutputTokens = usage.OutputTokens
 		}
-		return resolution, nil
+		return resolution, nil, sawDelta
 	}
 	resolution := parseAssistResolution(response.String())
 	resolution.Model = g.model
@@ -128,7 +176,7 @@ func (g *gatewayResolver) Resolve(ctx context.Context, req rebase.AssistRequest)
 		resolution.InputTokens = usage.InputTokens
 		resolution.OutputTokens = usage.OutputTokens
 	}
-	return resolution, nil
+	return resolution, nil, sawDelta
 }
 
 // assistWire is the JSON shape the prompt instructs the model to answer

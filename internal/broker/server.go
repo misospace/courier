@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -22,9 +23,14 @@ import (
 const (
 	PathPublish        = "/v1/publication"
 	PathImportBundle   = "/v1/bundles/import"
+	PathStageBundle    = "/v1/bundles/stage"
+	PathDeleteStaged   = "/v1/bundles/staged"
+	PathStagedSnapshot = "/v1/git/staged-snapshot"
 	PathSnapshot       = "/v1/git/snapshot"
 	PathCreatePR       = "/v1/pull-requests"
 	PathUpdatePR       = "/v1/pull-requests/update"
+	PathCommentPR      = "/v1/pull-requests/comment"
+	PathListComments   = "/v1/pull-requests/comments"
 	PathTrustedStatus  = "/trusted/v1/status"
 	PathForgeCall      = "/v1/forge/call"
 	PathControlRequest = "/trusted/v1/control-request"
@@ -113,15 +119,22 @@ func NewServer(config ServerConfig) (*Server, error) {
 	mux.HandleFunc("POST "+PathPublish, s.publish)
 	if s.importer != nil {
 		mux.HandleFunc("POST "+PathImportBundle, s.importBundle)
+		mux.HandleFunc("POST "+PathStageBundle, s.stageBundle)
 	}
+	mux.HandleFunc("DELETE "+PathDeleteStaged, s.deleteStaged)
 	if s.snapshot != nil {
 		mux.HandleFunc("GET "+PathSnapshot, s.snapshotForControl)
+		mux.HandleFunc("GET "+PathStagedSnapshot, s.stagedSnapshotForControl)
 	}
 	if s.capabilities != nil {
 		mux.HandleFunc("GET "+PathCapabilities, s.capabilityHandler)
 	}
 	mux.HandleFunc("POST "+PathCreatePR, s.createPR)
 	mux.HandleFunc("PATCH "+PathUpdatePR, s.updatePR)
+	mux.HandleFunc("POST "+PathCommentPR, s.commentPR)
+	if s.policy.policy.Mode == ModeFixPR {
+		mux.HandleFunc("GET "+PathListComments, s.listComments)
+	}
 	if s.forgeReader != nil {
 		mux.HandleFunc("POST "+PathForgeCall, s.forgeCall)
 	}
@@ -246,18 +259,123 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (Identity,
 // Bound request buffering and disk use; this is a transport resource limit, not a work-policy limit.
 const maxBundleRequestBytes = 65 << 20
 
+// importBundle answers the bundle-import route: the shared import below,
+// nothing more.
 func (s *Server) importBundle(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.importBundleRequest(w, r, false); !ok {
+		return
+	}
+	respond(w, map[string]bool{"imported": true}, nil)
+}
+
+// stageBundle answers the durable-staging route: the same validated import
+// as the import route, then the policy engine stages the imported proposal
+// on the run's staging ref — never the work ref.
+func (s *Server) stageBundle(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	proposed, expected, ok := s.importBundleRequest(w, r, true)
+	if !ok {
+		return
+	}
+	result, err := s.policy.StageUnpublishedWork(r.Context(), StageRequest{
+		RunUID: string(identity.RunUID), ExpectedWorkOID: expected, ProposedOID: proposed,
+	})
+	if err != nil {
+		if forge.IsTransientAvailability(err) {
+			http.Error(w, "operation is temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "staging denied", http.StatusUnprocessableEntity)
+		return
+	}
+	respond(w, result, nil)
+}
+
+// deleteStaged answers the staging-ref cleanup route: the caller names the
+// proposed OID the staging ref must hold, and the policy engine deletes
+// the ref only when it holds exactly that published head.
+func (s *Server) deleteStaged(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if r.URL.RawQuery != "" || (r.Body != nil && r.ContentLength != 0) {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	proposed := r.Header.Get("X-Courier-Proposed-OID")
+	if !validObjectID(proposed) {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	if err := s.policy.DeleteStagedWork(r.Context(), StageRequest{RunUID: string(identity.RunUID), ProposedOID: proposed}); err != nil {
+		if forge.IsTransientAvailability(err) {
+			http.Error(w, "operation is temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "staging deletion denied", http.StatusUnprocessableEntity)
+		return
+	}
+	respond(w, map[string]bool{"deleted": true}, nil)
+}
+
+// stagedSnapshotForControl serves the staged head with the live base tip in
+// the snapshot bundle shape, so a fresh incarnation can restore staged work
+// after a broker replacement. No staged work is an ordinary absence (404).
+func (s *Server) stagedSnapshotForControl(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authenticate(w, r); !ok {
 		return
+	}
+	if r.URL.RawQuery != "" || r.Body != nil && r.ContentLength != 0 {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	snap, err := s.policy.StagedSnapshotForControl(r.Context())
+	if err != nil {
+		if errors.Is(err, ErrNoStagedWork) {
+			http.Error(w, "no staged work", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, ErrSnapshotTipMoved) {
+			http.Error(w, "snapshot race, retry", http.StatusServiceUnavailable)
+			return
+		}
+		if forge.IsTransientAvailability(err) {
+			http.Error(w, "operation is temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "operation denied", http.StatusUnprocessableEntity)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Courier-Snapshot-Tip", snap.Tip)
+	w.Header().Set("X-Courier-Snapshot-Base-Tip", snap.BaseTip)
+	w.Header().Set("X-Courier-Snapshot-Work-Ref-Exists", fmt.Sprintf("%t", snap.WorkRefExists))
+	w.Header().Set("X-Courier-Snapshot-At-Anchor", fmt.Sprintf("%t", snap.AtAnchor))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(snap.Data)
+}
+
+// importBundleRequest validates and imports one bundle request, answering
+// every refusal itself and returning the proposed and expected OIDs only on
+// success.
+func (s *Server) importBundleRequest(w http.ResponseWriter, r *http.Request, authenticated bool) (string, string, bool) {
+	if !authenticated {
+		if _, ok := s.authenticate(w, r); !ok {
+			return "", "", false
+		}
 	}
 	info, err := os.Lstat(s.scratchDir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		http.Error(w, "bundle import unavailable", http.StatusInternalServerError)
-		return
+		return "", "", false
 	}
 	if r.URL.RawQuery != "" || r.ContentLength == 0 || r.ContentLength > maxBundleRequestBytes {
 		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
+		return "", "", false
 	}
 	// The proposed and expected OIDs travel in headers and the bundle bytes
 	// form the raw body: the settled §5 bundle bound must be expressible on
@@ -272,42 +390,42 @@ func (s *Server) importBundle(w http.ResponseWriter, r *http.Request) {
 	bundle, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBundleRequestBytes))
 	if err != nil {
 		denyBodyRead(w, err)
-		return
+		return "", "", false
 	}
 	if len(bundle) == 0 {
 		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
+		return "", "", false
 	}
 	if !validObjectID(req.ProposedOID) || req.ExpectedTip != "" && !validObjectID(req.ExpectedTip) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
+		return "", "", false
 	}
 	if valid, err := s.validImportTip(r.Context(), req.ExpectedTip); err != nil {
 		respondImportObservation(w, err)
-		return
+		return "", "", false
 	} else if !valid {
 		http.Error(w, "import denied", http.StatusUnprocessableEntity)
-		return
+		return "", "", false
 	}
 	if err := r.Context().Err(); err != nil {
 		http.Error(w, "request canceled", http.StatusRequestTimeout)
-		return
+		return "", "", false
 	}
 	s.importMu.Lock()
 	defer s.importMu.Unlock()
 	if err := r.Context().Err(); err != nil {
 		http.Error(w, "request canceled", http.StatusRequestTimeout)
-		return
+		return "", "", false
 	}
 	info, err = os.Lstat(s.scratchDir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		http.Error(w, "bundle import unavailable", http.StatusInternalServerError)
-		return
+		return "", "", false
 	}
 	file, err := os.CreateTemp(s.scratchDir, "bundle-*")
 	if err != nil {
 		http.Error(w, "bundle import failed", http.StatusInternalServerError)
-		return
+		return "", "", false
 	}
 	path := file.Name()
 	defer os.Remove(path)
@@ -317,26 +435,26 @@ func (s *Server) importBundle(w http.ResponseWriter, r *http.Request) {
 	closeErr := file.Close()
 	if err != nil || closeErr != nil {
 		http.Error(w, "bundle import failed", http.StatusUnprocessableEntity)
-		return
+		return "", "", false
 	}
 	// Re-observe while serialized with other imports so an admitted tip cannot
 	// change between the initial check and importing the worker bundle.
 	if valid, err := s.validImportTip(r.Context(), req.ExpectedTip); err != nil {
 		respondImportObservation(w, err)
-		return
+		return "", "", false
 	} else if !valid {
 		http.Error(w, "import denied", http.StatusUnprocessableEntity)
-		return
+		return "", "", false
 	}
 	if err = s.importer.ImportBundle(r.Context(), path, req.ProposedOID, req.ExpectedTip); err != nil {
 		http.Error(w, "bundle import failed", http.StatusUnprocessableEntity)
-		return
+		return "", "", false
 	}
 	if err = r.Context().Err(); err != nil {
 		http.Error(w, "request canceled", http.StatusRequestTimeout)
-		return
+		return "", "", false
 	}
-	respond(w, map[string]bool{"imported": true}, nil)
+	return req.ProposedOID, req.ExpectedTip, true
 }
 
 // validImportTip reports whether the bundle's tip is one this run may
@@ -473,6 +591,64 @@ func (s *Server) updatePR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, map[string]bool{"updated": true}, s.policy.UpdateFixPR(r.Context(), UpdatePullRequest{Title: req.Title, Body: req.Body}))
+}
+
+// commentPR posts one comment on the pinned fix-pr pull request. This is the
+// trusted control path's forge write for the follow-up summary: the route is
+// authenticated against the run's control identity and the policy engine
+// enforces the fix-pr gate, the pinned PR identity, and the exact live head
+// before the forge write. The model-facing forge surface stays read-only.
+func (s *Server) commentPR(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	var req struct {
+		Body string `json:"body"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	respond(w, map[string]bool{"commented": true}, s.policy.CommentPullRequest(r.Context(), req.Body))
+}
+
+// maxCommentsListResponseBytes bounds the comment-listing answer: the listing
+// carries every comment body on the pinned pull request, and the bound keeps a
+// runaway listing from consuming the response budget. A listing beyond it is a
+// definite refusal, not an availability failure.
+const maxCommentsListResponseBytes = 4 << 20
+
+// listComments answers the complete comment listing on the pinned fix-pr
+// pull request: the trusted control path's marker-dedup read, so a follow-up
+// summary can reconcile against existing comments before posting and after an
+// ambiguous failure. The route carries no body and no query; the policy engine
+// confirms the pinned PR identity and exact live head under a fresh
+// observation before the forge read.
+func (s *Server) listComments(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	if r.URL.RawQuery != "" || r.Body != nil && r.ContentLength != 0 {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	comments, err := s.policy.ListPullRequestComments(r.Context())
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(comments); err != nil {
+		respond(w, nil, err)
+		return
+	}
+	if buf.Len() > maxCommentsListResponseBytes {
+		http.Error(w, "comment listing exceeds the response bound", http.StatusUnprocessableEntity)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		return
+	}
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {

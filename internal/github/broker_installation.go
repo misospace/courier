@@ -15,9 +15,12 @@ import (
 // refresh on expiry and refuse a repository outside the run's pinned set, so
 // a request is never accompanied by a token scoped to a different repository.
 // A returned token is short-lived and must never be embedded in error strings
-// or logs.
+// or logs. PublisherLogin reports the login the credential publishes as — the
+// App's bot account — so the broker can tie a listed comment's author to its
+// own publisher without an account lookup the installation token cannot make.
 type InstallationTokenSource interface {
 	InstallationToken(ctx context.Context, repository string) (token string, expiresAt time.Time, err error)
+	PublisherLogin(ctx context.Context) (string, error)
 }
 
 // BrokerInstallationAuth is the non-secret identity a broker installation
@@ -72,6 +75,10 @@ func NewBrokerInstallationClient(auth BrokerInstallationAuth, source Installatio
 	client.endpointBound = true
 	client.appInstallation = true
 	client.readOnly = auth.ReadOnly
+	// The credential names its own publisher identity: an installation token
+	// cannot authenticate the account endpoint, so the identity has to come
+	// from the source that minted it.
+	client.publisher = source.PublisherLogin
 	return client, nil
 }
 
