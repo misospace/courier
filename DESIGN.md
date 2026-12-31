@@ -2642,8 +2642,12 @@ wire and read the model-metadata entry for the gateway-visible id, falling
 back to the binding's own spelling only when the gateway lists no such entry,
 so a gateway that lists bare model names serves a prefixed binding; the
 binding identity in telemetry, capability names, and the run's pinned model
-surface stays the configured pair. A gateway status failure names the
-gateway-visible id the request carried, so a rejected startup probe reports
+surface stays the configured pair. When the gateway lists several rows for one
+spelling, the verified limit is the smallest positive limit across the rows of
+the deciding spelling (the gateway-visible id, or the binding's own spelling as
+fallback), independent of the gateway's listing order, and a row in that set
+without a positive limit fails the read closed. A gateway status failure names
+the gateway-visible id the request carried, so a rejected startup probe reports
 which id was refused rather than only that authorization failed. The
 harness-owned default client behind both transports carries a first-byte
 stall bound (#754): a gateway that accepts the connection and never produces a
