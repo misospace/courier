@@ -706,6 +706,10 @@ var dependencyTransportMarkers = []string{
 	"server response:",
 	"404 Not Found",
 	"410 Gone",
+	// A proxy 5xx (including the dependency cache's storage-error 500) is an
+	// environment failure, not a verdict on the replay's code.
+	"500 Internal Server Error",
+	"dependency cache storage error",
 }
 
 // dependencyResolutionDiagnostic returns the first line of the build output

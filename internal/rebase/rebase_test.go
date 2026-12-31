@@ -1552,6 +1552,8 @@ func TestDependencyResolutionDiagnostic(t *testing.T) {
 		{output: "code.go:6:2: missing go.sum entry for module providing package example.com/dep\n", want: "code.go:6:2: missing go.sum entry for module providing package example.com/dep"},
 		{output: "code.go:6:2: example.com/dep@v1.0.0: reading http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip: 404 Not Found\n\tserver response:\n\tdependency cache: \"example.com/dep@v1.0.0\" is not approved for this deployment\n", want: "code.go:6:2: example.com/dep@v1.0.0: reading http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip: 404 Not Found"},
 		{output: "broken.go:3:1: syntax error: unexpected EOF\n", want: ""},
+		{output: "code.go:6:2: example.com/dep@v1.0.0: reading http://proxy.example/dep/@v/v1.0.0.info: 500 Internal Server Error\n", want: "code.go:6:2: example.com/dep@v1.0.0: reading http://proxy.example/dep/@v/v1.0.0.info: 500 Internal Server Error"},
+		{output: "code.go:6:2: example.com/dep@v1.0.0: reading http://proxy.example/dep/@v/v1.0.0.info\n\tserver response: 500 Internal Server Error\n\tdependency cache storage error: contact the deployment administrator\n", want: "server response: 500 Internal Server Error"},
 		{output: "code.go:9:9: undefined: foo\n", want: ""},
 		{output: "broken.go:3:13: cannot use \"dial tcp\" (untyped string constant) as int value in variable declaration\n", want: ""},
 		{output: "broken.go:3:13: cannot use \"connection refused\" (untyped string constant) as int value in variable declaration\n", want: ""},
