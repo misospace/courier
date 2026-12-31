@@ -585,6 +585,37 @@ func (s *Session) Compact(tools []ToolDef) (CompactEvent, bool, error) {
 	return event, true, nil
 }
 
+// EnforceTranscriptGrowth bounds mid-turn transcript growth on undeclared-
+// budget sessions (#1030 review): the step-boundary Compact alone would let
+// one multi-tool turn append every result before the next check. At or past
+// the harness ceiling the session compacts; if the protected current turn
+// still cannot fit, it fails closed before another result accumulates.
+// Declared-budget sessions keep their step-boundary compaction contract and
+// are left unchanged.
+func (s *Session) EnforceTranscriptGrowth(tools []ToolDef) error {
+	if s.budget.EffectiveLimit > 0 && s.budget.State != StateUnavailable {
+		return nil
+	}
+	fullRequestTokens := estimateToolTokens(tools)
+	for _, message := range s.Messages {
+		fullRequestTokens += estimateMessageTokens(message)
+	}
+	if fullRequestTokens < unbudgetedTranscriptCeilingTokens {
+		return nil
+	}
+	if _, _, err := s.Compact(tools); err != nil {
+		return err
+	}
+	after := estimateToolTokens(tools)
+	for _, message := range s.Messages {
+		after += estimateMessageTokens(message)
+	}
+	if after >= unbudgetedTranscriptCeilingTokens {
+		return fmt.Errorf("%w: the current turn holds %d transcript tokens against the harness ceiling of %d", ErrCompactionCannotFit, after, unbudgetedTranscriptCeilingTokens)
+	}
+	return nil
+}
+
 // protectedMessages marks the messages a compaction must never digest: every
 // pinned message, and the most recent turn — the last assistant message and
 // everything after it, which is the turn the next model call must answer.

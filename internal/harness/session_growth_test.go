@@ -90,6 +90,52 @@ func TestUnbudgetedSessionFailsClosedWhenProtectedStateExceedsCeiling(t *testing
 	}
 }
 
+func TestUnbudgetedEnforceTranscriptGrowthBoundsMidTurnGrowth(t *testing.T) {
+	originalCeiling := unbudgetedTranscriptCeilingTokens
+	unbudgetedTranscriptCeilingTokens = 800
+	t.Cleanup(func() { unbudgetedTranscriptCeilingTokens = originalCeiling })
+
+	session := &Session{}
+	session.Pin(Message{Role: "system", Content: "goal"})
+	appendTurns(session, 6)
+	session.Append(Message{Role: "assistant", Content: "calling tool"})
+	// Mid-turn growth: one large tool result crosses the ceiling while the
+	// step boundary has not run yet, and the protected current turn still
+	// fits after compaction.
+	session.Append(Message{Role: "tool", Content: strings.Repeat("x", 100*tokensPerChar)})
+	sink := &recordingSink{}
+	session.compactions = sink
+	if err := session.EnforceTranscriptGrowth(nil); err != nil {
+		t.Fatalf("EnforceTranscriptGrowth() = %v, want compaction to fit", err)
+	}
+	if len(sink.events) != 1 {
+		t.Fatalf("compaction events = %d, want the mid-turn compaction", len(sink.events))
+	}
+	// A second call on a declared-budget session is untouched.
+	declared := &Session{budget: ContextBudget{State: StateHealthy, EffectiveLimit: 100, CompactPoint: 80}}
+	declared.Append(Message{Role: "tool", Content: strings.Repeat("y", 1000*tokensPerChar)})
+	before := append([]Message(nil), declared.Messages...)
+	if err := declared.EnforceTranscriptGrowth(nil); err != nil {
+		t.Fatalf("declared session EnforceTranscriptGrowth() = %v, want no-op", err)
+	}
+	if !sameMessages(declared.Messages, before) {
+		t.Fatal("declared-budget session changed mid-turn")
+	}
+}
+
+func TestUnbudgetedEnforceTranscriptGrowthFailsClosedWhenTurnAloneExceedsCeiling(t *testing.T) {
+	originalCeiling := unbudgetedTranscriptCeilingTokens
+	unbudgetedTranscriptCeilingTokens = 200
+	t.Cleanup(func() { unbudgetedTranscriptCeilingTokens = originalCeiling })
+
+	session := &Session{}
+	session.Append(Message{Role: "assistant", Content: "requesting"})
+	session.Append(Message{Role: "tool", Content: strings.Repeat("z", 300*tokensPerChar)})
+	if err := session.EnforceTranscriptGrowth(nil); !errors.Is(err, ErrCompactionCannotFit) {
+		t.Fatalf("EnforceTranscriptGrowth() = %v, want ErrCompactionCannotFit", err)
+	}
+}
+
 func TestUnbudgetedCompactionAccountsToolDeclarations(t *testing.T) {
 	originalCeiling := unbudgetedTranscriptCeilingTokens
 	unbudgetedTranscriptCeilingTokens = 500
