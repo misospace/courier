@@ -10,14 +10,15 @@ signal, it names the signal a later, separately-scoped instrumentation decision
 would emit; it does not add one.
 
 The motivating incident is the `PR-fix exclusions exceed maximum 32` discovery
-stall described in #289 and #286 — since resolved by truncating to the cap
-(#293), which is why the stall no longer appears in logs. The pressure that
-caused it does not go away with it, so this document exists so an operator can
-*see* that pressure without Courier core learning Dispatch's name or its cap. It
-does **not** settle the truncation/overflow behavior — #286 owns the strategy
-and #287 owns retention — and it must not be read as choosing a behavioral
-workaround or as describing the connector's current overflow path. Observability
-reports pressure; it never silently decides how much work to drop.
+stall described in #289 and #286 — first resolved by truncating to the cap
+(#293), and since by retiring wire exclusions for Dispatch entirely (#1169
+review), so the stall no longer appears in logs. The pressure that caused it
+motivated this document: it exists so an operator can *see* such pressure
+without Courier core learning a connector's name or its cap. It does **not**
+settle any connector's truncation/overflow behavior — that stays with each
+connector and #286/#287 — and it must not be read as choosing a behavioral
+workaround. Observability reports pressure; it never silently decides how much
+work to drop.
 
 ## 1. Purpose, scope, and boundaries
 
@@ -100,9 +101,9 @@ dashboard renders them per the connector's declared capability.
   `reason` (connector-declared bounded vocabulary), and `state` (see §4). Numeric
   observations (`requested`, `limit`, `accepted`, latency) travel as **values**,
   never as label values.
-- **Values (connector-owned):** the Dispatch adapter owns the meanings of
-  `exclude_pr_fix`, `prFixExclusions.version`, HTTP status classes, generation
-  numbers, and the exclusion cap. A non-Dispatch connector owns its own.
+- **Values (connector-owned):** the Dispatch adapter owns the meanings of its
+  HTTP status classes, PR-fix generation numbers, and hand-out acknowledgements.
+  A non-Dispatch connector owns its own.
 
 Naming rule: the metric family is `courier_connector_*` (Courier owns the
 transport and shape), and the connector's identity is a bounded label, so a
@@ -134,16 +135,10 @@ cannot advertise a capability Courier has no seam for.
 
 ### 3.1 Exclusion pressure and overflow
 
-Courier's Dispatch adapter already bounds an acknowledged exclusion request:
-`exclude_pr_fix_version=1`, one `exclude_pr_fix=<repo>#<number>@<generation>`
-value per retained PR-fix generation, each value at most 300 characters, and at
-most 32 unique values per request (`internal/source/dispatch/client.go:208-246`;
-the cap is mirrored in DESIGN.md's Sources section). The cap is a **contract
-maximum**; the design treats it as connector-declared data rather than a core
-constant, even though in today's adapter it is a hardcoded value rather than a
-configurable one.
-
-The connector emits, per discovery cycle in which exclusions were attempted:
+A connector that implements `source.DiscoveryExcluder` may report the pressure of
+its exclusion requests. The contract is connector-owned: core never interprets
+these values. Per discovery cycle in which exclusions were attempted, the
+connector may emit:
 
 | Signal | Reason | Value | Meaning |
 | --- | --- | --- | --- |
@@ -152,50 +147,34 @@ The connector emits, per discovery cycle in which exclusions were attempted:
 | `exclusion` | `overflow` | count | descriptors dropped or refused because `requested > limit` |
 | `exclusion` | `pressure` | ratio | `requested / limit`; a derived, non-authoritative convenience |
 
-The configured limit is exported as **data**: a `courier_connector_exclusion_limit`
-gauge labelled only by `connector`. `requested` and `accepted` are values, so a
-health rule compares them to the connector's declared limit. **No core rule, and
-no alert, hardcodes 32.** A connector with a different limit — or no exclusion
-capability at all — needs no rule change.
+A connector that bounds its requests exports the configured limit as **data**: a
+`courier_connector_exclusion_limit` gauge labelled only by `connector`.
+`requested` and `accepted` are values, so a health rule compares them to the
+connector's declared limit. **No core rule, and no alert, hardcodes any cap.** A
+connector with a different limit — or no exclusion capability at all — needs no
+rule change. `overflow` is the observable that lets an operator see exclusion
+pressure under whichever strategy a connector takes; which strategy that is stays
+a **behavior decision this document does not make**.
 
-`overflow` is the observable that lets an operator see exclusion pressure under
-whichever strategy a connector takes. Which strategy that is stays a **behavior
-decision this document does not make** — but the current state of the code is
-stated here so the design does not describe a path that no longer ships.
-
-**Shipped today: truncation.** The Dispatch adapter keeps the first
-`maxPRFixExclusions` unique valid descriptors and drops the tail with a log line
-naming what was kept and dropped, instead of failing the request closed
-(`internal/source/dispatch/client.go:232-238`; the behavior decision is #286's,
-shipped by #293). Truncation is one connector's answer; a connector that refuses
-the request, or truncates under a different rule, reports the same three values.
-
-**Fail-closed, and a different thing entirely.** Two paths still fail the whole
-request closed, and neither one is overflow handling:
-
-- **Invalid exclusion descriptors.** A descriptor whose repo does not match the
-  contract's repo pattern, whose number or generation falls outside the safe
-  range, or whose value exceeds the 300-character maximum, fails discovery
-  rather than being dropped (`internal/source/dispatch/client.go:221-227`). A
-  work ID that does not decode to a PR-fix generation at all is skipped, not
-  fatal (`internal/source/dispatch/client.go:216-219`).
-- **Acknowledgement gate.** A response carrying no `prFixExclusions` object, or
-  one naming a version other than 1, fails closed before any task or idle result
-  is processed (`internal/source/dispatch/client.go:266-276`; §3.2). That is a
-  `missing`/`invalid`/`version-unsupported` acknowledgement, never an `overflow`.
-
-Because the two are distinct, an operator reading `overflow = 0` alongside a
-`missing` acknowledgement sees a failed contract, not a connector that found
-nothing to exclude. In every strategy the pressure stays visible, and a partial
-exclusion set must not be reported as full coverage: `accepted < requested` is
-always accompanied by an `overflow` observation.
+**The Dispatch connector reports `discovery-exclusions` unsupported and emits
+none of the signals above.** It no longer encodes exclusions on the wire (#1169
+review): the generation-granular, agent-agnostic `exclude_pr_fix` fence could not
+express an inbound brief's transfer epoch — any retained queue-backed followup-pr
+generation can receive a brief later, and a re-transfer under a changed brief is a
+distinct delivery the epoch-bearing local dedupe identity must materialize — and
+because the runner fences every retained run in the namespace, one agent's
+retained run suppressed that generation for every other eligible agent. The exact
+fence is local: the runner's epoch-exact `WorkIdentity` dedupe absorbs a re-offer
+of the same delivery, and Dispatch's per-agent, per-generation hand-out ledger
+scans past candidates the agent was already handed. The generic exclusion surface
+stays in `internal/connector` for a connector that does encode exclusions; no
+current connector emits it.
 
 ### 3.2 Acknowledgement support and mismatch
 
-The exclusion contract requires the source to acknowledge
-`prFixExclusions.version: 1` before a task or idle result is processed
-(`internal/source/dispatch/client.go:266-276`). Acknowledgement is distinct
-from success and has its own reasons:
+A connector whose exclusion contract requires the source to acknowledge the
+request reports acknowledgement as its own signal, distinct from success and with
+its own reasons:
 
 | Reason | State | Meaning |
 | --- | --- | --- |
@@ -206,9 +185,10 @@ from success and has its own reasons:
 
 `missing`/`invalid`/`version-unsupported` are never rendered as success or as a
 zero. `version-unsupported` is specifically the signal that the source is older
-than the connector's exclusion contract; the operator can then decide whether to
-disable the opt-in (`WithPRFixExclusions(false)`) rather than read a silent
-failure as "no exclusions needed".
+than the connector's exclusion contract; a connector that exercises it reports it
+rather than reading a silent failure as "no exclusions needed". The Dispatch
+connector no longer participates in this contract (it reports
+`discovery-exclusions` unsupported), so it emits no acknowledgement signals.
 
 ### 3.3 Protocol errors
 
@@ -280,11 +260,13 @@ on each handshake with its source:
 - a **capability set** with a per-capability state of `supported`,
   `unsupported`, or `unknown`.
 
-For the exclusion contract specifically, the existing wire already carries a
-negotiation: the request names `exclude_pr_fix_version=1` and the response must
-acknowledge a compatible version. The connector reports the negotiated version
-as data; a source that does not support version 1 yields
-`ack=version-unsupported`, not a failed request dressed up as success.
+A contract can also carry its own wire-level version negotiation: a request
+names a contract version and the response must acknowledge a compatible version.
+The connector reports the negotiated version as data; a source that does not
+support the requested version yields an `unsupported` acknowledgement, not a
+failed request dressed up as success. The Dispatch exclusion contract carried
+exactly such a handshake; it was retired with wire exclusions (#1169 review), so
+the Dispatch connector now reports `discovery-exclusions` unsupported.
 
 **Absent and unsupported diagnostics are first-class states, distinct from
 success.** Every signal resolves to exactly one of:
@@ -401,45 +383,29 @@ set and supplies Dispatch-specific values:
 | --- | --- | --- |
 | `ci-park-lifecycle` | supported | generation-fenced deferral via `CIParkLifecycle`; coded 409 refusal vocabulary (fence-held, fence-gone, opportunity-missing, head-superseded, fence-settled) counted once under `identity` with the code as reason, pinned by internal/source/dispatch/cipark_test.go; reserve-side closed/merged refusals count `revalidation` (closed-unmerged/merged); unknown codes stay `protocol-error`/`http-4xx` |
 | `discovery` | supported | task types `implement`/`followup-pr`; idle vs task |
-| `discovery-exclusions` | supported (opt-in) | `exclude_pr_fix_version=1`; descriptor `<repo>#<number>@<generation>`; limit **32**; max value length 300 |
+| `discovery-exclusions` | unsupported | retired (#1169 review): no wire exclusions, so no exclusion or acknowledgement signals |
 | `lifecycle-report` | supported | outcomes `ready`/`blocked`/`blocked-external`/`failed`/`handed-off`; `waiting-external` |
 | `pre-launch-revalidation` | supported | stale/current from `PreLaunch` |
 | `work-identity` | supported | PR-fix id + generation |
 | `availability` | supported | bounded preflight of `next-task` |
 
-**Observing an exclusion overflow, step by step, with no Dispatch logic in
-core.** A binding retains enough PR-fix generations that the connector's unique
-descriptor set exceeds its configured limit.
-
-1. The runner polls and passes retained same-source work IDs to
-   `DiscoverExcluding` (`internal/source/runner.go:141-170`).
-2. The connector decodes them, counts unique valid descriptors, and finds
-   `requested = 34 > limit = 32`. It emits
-   `connector.diagnostic{connector="dispatch", signal="exclusion",
-   reason="overflow", value=2, limit=32}` and increments
-   `courier_connector_diagnostics_total{connector="dispatch",
-   signal="exclusion", reason="overflow"}`.
-3. It exports `courier_connector_exclusion_requested{connector="dispatch"} = 34`
-   and `courier_connector_exclusion_limit{connector="dispatch"} = 32`.
-4. Core's generic signals show discovery paused or failing
-   (`courier_source_discovery_*`); the connector diagnostic explains why.
-5. A **connector-agnostic** dashboard panel "Exclusion pressure" reads
-   `requested` and `limit` for every connector that declares the
-   `discovery-exclusions` capability, plots `requested/limit`, and alerts when
-   `requested >= limit`. The rule contains no `dispatch` string and no `32`.
-6. The behavior taken at overflow — refuse, truncate, or something else — is
-   #286's decision (the current adapter truncates and logs the drop, §3.1) and is
-   visible in the `accepted` value. The observability layer reports it; it does
-   not choose it.
+**Dispatch reports `discovery-exclusions` unsupported.** Wire exclusions are
+retired (#1169 review): the generation-granular, agent-agnostic `exclude_pr_fix`
+fence could not express an inbound brief's transfer epoch — any retained
+queue-backed followup-pr generation can receive a brief later, and a re-transfer
+under a changed brief is a distinct delivery the epoch-bearing local dedupe
+identity must materialize — and one agent's retained run suppressed that
+generation for every other eligible agent. The connector emits no exclusion or
+acknowledgement signals; the exact fence is the runner's epoch-exact
+`WorkIdentity` dedupe plus Dispatch's per-agent, per-generation hand-out ledger.
+The generic exclusion-pressure contract (§3.1) remains for a connector that does
+encode exclusions.
 
 **What is unknown when Dispatch telemetry is absent.** Courier can only report
 what it sent and what Dispatch acknowledged. It cannot observe Dispatch's
-internal queue depth, why Dispatch declined a task, whether a partial exclusion
-set actually starved a sibling lane, Dispatch's own dedupe/retention state, or
-Dispatch's internal latency. Those remain `unknown`; they are neither `healthy`
-nor zero. If Dispatch never acknowledges the exclusion contract, the connector
-reports `ack=version-unsupported` (or `missing`) and the operator knows that
-exclusion-based dedupe is not in effect for that deployment.
+internal queue depth, why Dispatch declined a task, Dispatch's own dedupe or
+retention state, or Dispatch's internal latency. Those remain `unknown`; they
+are neither `healthy` nor zero.
 
 ## 8. Worked example: a non-Dispatch connector
 
@@ -470,13 +436,13 @@ degrades to fewer panels rather than to a broken dashboard.
 
 ## 9. Relationship to the behavior fixes
 
-- **#286** (observed overflow) owns whether and how an over-limit exclusion set
-  is truncated; #293 shipped truncation with a warning (§3.1). This document
-  makes the pressure and the `accepted`/`requested` gap observable, so the
-  chosen strategy is visible to an operator; it does not prescribe a truncation
-  algorithm. A partial exclusion set is safe to send because the exclusion
-  request is a dedupe hint, not a claim — but only the `accepted < requested`
-  gap proves that happened, which is why the gap is a first-class observation.
+- **#286** (observed overflow) owned whether and how an over-limit exclusion set
+  is truncated; #293 shipped truncation with a warning. Wire exclusions were
+  subsequently retired for Dispatch (#1169 review), so that overflow path no
+  longer ships there; the generic exclusion-pressure contract (§3.1) stays
+  observable for a connector that does encode exclusions. This document makes
+  the pressure and the `accepted < requested` gap first-class observations — it
+  reports the gap, it never prescribes a truncation algorithm.
 - **#287** (retention) owns how many retained generations exist to be excluded
   in the first place. Retention and observability must agree on counts: the
   exclusion set is a set of decoded/deduplicated PR-fix generation descriptors,

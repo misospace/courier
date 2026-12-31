@@ -256,7 +256,8 @@ func main() {
 	flag.IntVar(&rebaseModelAssistMaxFileBytes, "rebase-model-assist-max-file-bytes", 0, "Prompt bound in bytes for one conflicted file included in a model-assisted rebase prompt (#1095); 0 keeps the built-in default. A conflicted file over the bound is never sent truncated: the conflict routes to a full-context worker instead. A bound past the engine's fixed 4 MiB conflict-content bound cannot widen the assist path.")
 	flag.IntVar(&rebaseModelAssistMaxDiffBytes, "rebase-model-assist-max-diff-bytes", 0, "Prompt bound in bytes for one side's diff included in a model-assisted rebase prompt (#1095); 0 keeps the built-in default.")
 	flag.BoolVar(&dispatchEnabled, "dispatch-enabled", false, "Enable Dispatch source discovery.")
-	flag.BoolVar(&dispatchPRFixExclusions, "dispatch-pr-fix-exclusions", false, "Enable Dispatch PR-fix exclusion acknowledgements.")
+	// Deprecated no-op kept registered so an existing deployment still passing the flag parses instead of exiting at startup.
+	flag.BoolVar(&dispatchPRFixExclusions, "dispatch-pr-fix-exclusions", false, "Deprecated and ignored: Dispatch PR-fix wire exclusions are retired (#1169); discovery encodes no exclusions, so the option has no effect.")
 	flag.StringVar(&dispatchBaseURL, "dispatch-base-url", "", "Dispatch base URL.")
 	flag.StringVar(&dispatchAgentName, "dispatch-agent-name", "", "Dispatch agent name.")
 	flag.StringVar(&dispatchQueueLane, "dispatch-queue-lane", "", "Dispatch queue lane sent to next-task.")
@@ -306,6 +307,10 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if dispatchPRFixExclusions {
+		setupLog.Warn("--dispatch-pr-fix-exclusions is deprecated and ignored: Dispatch PR-fix wire exclusions are retired (#1169); the connector reports the discovery-exclusions capability unsupported and discovery encodes no exclusions, so the option has no effect")
+	}
 
 	// The pre-start credential Secret reads below use the manager's API
 	// reader. An API server that accepts the connection but never answers
@@ -1069,9 +1074,6 @@ func main() {
 			legacyClient.WithRebaseCapable(true)
 			setupLog.Info("Dispatch bare connector declares the rebase-executor capability without the rebase-only work scope", "agentName", strings.TrimSpace(dispatchAgentName))
 		}
-		if dispatchPRFixExclusions {
-			legacyClient.WithPRFixExclusions(true)
-		}
 		sources.Register("dispatch", dispatch.New(legacyClient, dispatch.WithConnectorDiagnostics(diagnostics)))
 		for _, binding := range bindings {
 			bindingClient, err := dispatch.NewClientWithLanes(dispatchBaseURL, binding.agentName, binding.queueLane, binding.fallbackQueueLanes, token, dispatchHTTPTimeout)
@@ -1081,9 +1083,6 @@ func main() {
 			}
 			bindingClient.WithPullRequestStateChecker(checker)
 			bindingClient.WithOwnershipQueues(ownershipQueues)
-			if dispatchPRFixExclusions {
-				bindingClient.WithPRFixExclusions(true)
-			}
 			// A rebase executor is an explicit per-binding operator choice
 			// (#715): the binding sends the versioned rebase capability
 			// request and fail-closes on every negotiation refusal. Every

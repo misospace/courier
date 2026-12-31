@@ -778,10 +778,10 @@ func (c *TerminalCollector) Collect(ch chan<- prometheus.Metric) {
 		}
 		awaitingReap[run.Status.Phase]++
 		// Mirror the reaper's hold gate: only a positively settled report
-		// (True with reason Published, Superseded, or PermanentRefusal)
-		// leaves the backlog, so a True condition with an unexpected reason
-		// stays counted, exactly as lifecycleReportSettled holds the run in
-		// place.
+		// (True with reason Published, Superseded, PermanentRefusal, or
+		// NotRequired) leaves the backlog, so a True condition with an
+		// unexpected reason stays counted, exactly as lifecycleReportSettled
+		// holds the run in place.
 		if lifecycleReportSettled(run) {
 			continue
 		}

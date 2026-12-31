@@ -52,11 +52,6 @@ func validateConnectorName(name string) {
 // and bounded, and every unrecognised value folds onto connector.ReasonOther
 // at the envelope boundary.
 const (
-	reasonAckOK                 = "ok"
-	reasonAckMissing            = "missing"
-	reasonAckInvalid            = "invalid"
-	reasonAckVersionUnsupported = "version-unsupported"
-
 	reasonTransportError      = "transport-error"
 	reasonAuthError           = "auth-error"
 	reasonHTTP4xx             = "http-4xx"
@@ -120,12 +115,9 @@ const (
 )
 
 // reasonVocabulary is the closed reason vocabulary declared per signal at
-// registration (§6.1). It must include connector.ReasonOverflow under the
-// exclusion signal so overflow cycles count under their catalogue reason.
+// registration (§6.1).
 func reasonVocabulary() map[string][]string {
 	return map[string][]string{
-		connector.SignalExclusion:     {connector.ReasonOverflow},
-		connector.SignalAck:           {reasonAckOK, reasonAckMissing, reasonAckInvalid, reasonAckVersionUnsupported},
 		connector.SignalProtocolError: {reasonTransportError, reasonAuthError, reasonHTTP4xx, reasonHTTP5xx, reasonMalformedResponse, reasonUnsupportedTaskType, reasonInvalidDescriptor, reasonAmbiguousTaskResponse, reasonRebaseCapabilityMissing, reasonRebaseCapabilityInvalid, reasonRebaseCapabilityVersion, reasonRebaseScopeWrong, reasonRebaseScopeUnenforced, reasonRebaseCapabilityDenied, reasonRebaseFilterIgnored, reasonRebaseTaskInvalid, reasonRebaseDeclined, reasonOwnershipEvidenceMissing, reasonOwnershipClaimantUnknown, reasonOwnershipLaneMismatch},
 		connector.SignalReport:        {reasonReportPublished, reasonReportUnsupported, reasonReportRetryable, reasonReportPermanentRefusal},
 		connector.SignalRevalidation:  {reasonRevalidationCurrent, reasonRevalidationStaleHead, reasonRevalidationClosedUnmerged, reasonRevalidationMerged},

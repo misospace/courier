@@ -27,8 +27,6 @@ type diagnosticsFixture struct {
 	client  *HTTPClient
 	adapter *Adapter
 	server  *httptest.Server
-
-	excluded [][]string
 }
 
 // newDiagnosticsFixture builds the fixture around a handler that receives
@@ -58,17 +56,10 @@ func newDiagnosticsFixture(t *testing.T, configure func(*HTTPClient), handle fun
 	return f
 }
 
-// nextTaskIdle answers next-task with an idle response, recording the
-// exclude_pr_fix values of the request, and optionally carrying an
-// exclusion acknowledgement payload.
-func nextTaskIdle(ack any) func(*diagnosticsFixture, http.ResponseWriter, *http.Request) {
+// nextTaskIdle answers next-task with an idle response.
+func nextTaskIdle() func(*diagnosticsFixture, http.ResponseWriter, *http.Request) {
 	return func(f *diagnosticsFixture, w http.ResponseWriter, r *http.Request) {
-		f.excluded = append(f.excluded, r.URL.Query()["exclude_pr_fix"])
-		response := map[string]any{"type": "idle", "shouldRun": false}
-		if ack != nil {
-			response["prFixExclusions"] = ack
-		}
-		_ = json.NewEncoder(w).Encode(response)
+		_ = json.NewEncoder(w).Encode(map[string]any{"type": "idle", "shouldRun": false})
 	}
 }
 
@@ -78,14 +69,6 @@ func followupWorkID(number int) string {
 		PullRequest: &PullRequest{Repo: "acme/widgets", Number: number},
 		PRFixItem:   &PRFixItem{ID: fmt.Sprintf("item-%d", number), Generation: 1, OriginalClaimant: "worker"},
 	})
-}
-
-func uniqueExclusions(count int) []source.WorkItem {
-	items := make([]source.WorkItem, count)
-	for i := range items {
-		items[i] = source.WorkItem{ID: followupWorkID(i + 1)}
-	}
-	return items
 }
 
 func findSeries(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) (*dto.Metric, bool) {
@@ -183,121 +166,6 @@ func totalProtocolErrors(t *testing.T, f *diagnosticsFixture) float64 {
 	return total
 }
 
-// TestOneOverflowDiagnosticPerExclusionCycle is the one-overflow-per-cycle
-// assertion (§11.2): 34 unique valid descriptors against the 32-entry
-// contract cap truncate to 32, count the overflow diagnostic exactly once,
-// and leave the drop count in the overflow gauge, never in extra events.
-func TestOneOverflowDiagnosticPerExclusionCycle(t *testing.T) {
-	f := newDiagnosticsFixture(t, func(c *HTTPClient) { c.WithPRFixExclusions(true) }, nextTaskIdle(map[string]any{"version": 1}))
-	if _, err := f.client.DiscoverExcluding(context.Background(), uniqueExclusions(34)); err != nil {
-		t.Fatal(err)
-	}
-	if got := diagnosticsCounter(t, f, connector.SignalExclusion, connector.ReasonOverflow); got != 1 {
-		t.Fatalf("overflow counter = %v, want exactly 1", got)
-	}
-	conn := map[string]string{"connector": defaultConnectorName}
-	for name, want := range map[string]float64{
-		connector.MetricExclusionRequested: 34,
-		connector.MetricExclusionAccepted:  32,
-		connector.MetricExclusionOverflow:  2,
-		connector.MetricExclusionLimit:     32,
-		connector.MetricExclusionPressure:  34.0 / 32.0,
-	} {
-		if got, ok := gaugeValue(t, f.reg, name, conn); !ok || got != want {
-			t.Errorf("%s = %v, ok=%v; want %v", name, got, ok, want)
-		}
-	}
-	requested, _ := gaugeValue(t, f.reg, connector.MetricExclusionRequested, conn)
-	accepted, _ := gaugeValue(t, f.reg, connector.MetricExclusionAccepted, conn)
-	overflow, _ := gaugeValue(t, f.reg, connector.MetricExclusionOverflow, conn)
-	if accepted < requested && overflow <= 0 {
-		t.Errorf("accepted %v < requested %v but overflow = %v", accepted, requested, overflow)
-	}
-}
-
-// TestExclusionLimitExportedAndTruncationConfigurable is the configurable
-// limit assertion: WithPRFixExclusionLimit(5) truncates at 5 and exports the
-// limit gauge as data; the default stays 32 when unset.
-func TestExclusionLimitExportedAndTruncationConfigurable(t *testing.T) {
-	f := newDiagnosticsFixture(t, func(c *HTTPClient) {
-		c.WithPRFixExclusions(true).WithPRFixExclusionLimit(5)
-	}, nextTaskIdle(map[string]any{"version": 1}))
-	if _, err := f.client.DiscoverExcluding(context.Background(), uniqueExclusions(7)); err != nil {
-		t.Fatal(err)
-	}
-	if got := len(f.excluded[0]); got != 5 {
-		t.Fatalf("request carried %d exclusions, want 5", got)
-	}
-	conn := map[string]string{"connector": defaultConnectorName}
-	for name, want := range map[string]float64{
-		connector.MetricExclusionLimit:     5,
-		connector.MetricExclusionRequested: 7,
-		connector.MetricExclusionAccepted:  5,
-		connector.MetricExclusionOverflow:  2,
-	} {
-		if got, ok := gaugeValue(t, f.reg, name, conn); !ok || got != want {
-			t.Errorf("%s = %v, ok=%v; want %v", name, got, ok, want)
-		}
-	}
-	if got := diagnosticsCounter(t, f, connector.SignalExclusion, connector.ReasonOverflow); got != 1 {
-		t.Errorf("overflow counter = %v, want 1", got)
-	}
-
-	// The unset default exports the historical contract maximum, and an
-	// invalid limit keeps the default rather than introducing a zero cap.
-	for _, tc := range []struct {
-		name      string
-		configure func(*HTTPClient)
-	}{
-		{"default", func(c *HTTPClient) { c.WithPRFixExclusions(true) }},
-		{"invalid-zero", func(c *HTTPClient) { c.WithPRFixExclusions(true).WithPRFixExclusionLimit(0) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newDiagnosticsFixture(t, tc.configure, nextTaskIdle(nil))
-			if got, ok := gaugeValue(t, f.reg, connector.MetricExclusionLimit, conn); !ok || got != 32 {
-				t.Errorf("exclusion limit gauge = %v, ok=%v; want 32", got, ok)
-			}
-		})
-	}
-}
-
-// TestAcknowledgementStateDiagnostics fixtures each acknowledgement state
-// (§3.2): a well-formed acknowledgement counts ok, and every failure state
-// counts its own reason — never a fabricated success.
-func TestAcknowledgementStateDiagnostics(t *testing.T) {
-	cases := []struct {
-		name   string
-		ack    any
-		reason string
-	}{
-		{"ok", map[string]any{"version": 1, "skipped": []any{}}, reasonAckOK},
-		{"missing", nil, reasonAckMissing},
-		{"invalid", "bogus", reasonAckInvalid},
-		{"version-unsupported", map[string]any{"version": 2}, reasonAckVersionUnsupported},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newDiagnosticsFixture(t, func(c *HTTPClient) { c.WithPRFixExclusions(true) }, nextTaskIdle(tc.ack))
-			_, err := f.client.DiscoverExcluding(context.Background(), uniqueExclusions(1))
-			if tc.reason == reasonAckOK {
-				if err != nil {
-					t.Fatalf("well-formed acknowledgement failed discovery: %v", err)
-				}
-			} else if err == nil {
-				t.Fatal("failed acknowledgement was accepted as success")
-			}
-			if got := diagnosticsCounter(t, f, connector.SignalAck, tc.reason); got != 1 {
-				t.Fatalf("ack/%s counter = %v, want 1", tc.reason, got)
-			}
-			if tc.reason != reasonAckOK {
-				if got := diagnosticsCounter(t, f, connector.SignalAck, reasonAckOK); got != -1 {
-					t.Fatalf("failed acknowledgement fabricated an ack/ok count of %v", got)
-				}
-			}
-		})
-	}
-}
-
 // TestOneProtocolErrorPerFailingPoll is the bounded-retry assertion (§11.2):
 // N consecutive failing polls produce exactly N protocol-error diagnostics —
 // one per attempt, no coalescing, no fan-out.
@@ -373,26 +241,24 @@ func TestUndeclaredReasonFoldsToOther(t *testing.T) {
 	}
 }
 
-// TestCapabilityCatalogueAndClosedLabels exercises discovery, exclusions,
-// reporting, and pre-launch revalidation end to end, then asserts every
-// gathered courier_connector_* series stays inside the closed label
-// vocabularies (§11.1, §6.1): connector name, signal, reason, state, and
-// capability only — no repo names, PR numbers, SHAs, or URLs.
+// TestCapabilityCatalogueAndClosedLabels exercises discovery, reporting, and
+// pre-launch revalidation end to end, then asserts every gathered
+// courier_connector_* series stays inside the closed label vocabularies
+// (§11.1, §6.1): connector name, signal, reason, state, and capability only
+// — no repo names, PR numbers, SHAs, or URLs.
 func TestCapabilityCatalogueAndClosedLabels(t *testing.T) {
 	var marks int
 	f := newDiagnosticsFixture(t, func(c *HTTPClient) {
-		c.WithPRFixExclusions(true).WithPullRequestStateChecker(PullRequestStateCheckerFunc(
+		c.WithPullRequestStateChecker(PullRequestStateCheckerFunc(
 			func(context.Context, string, int) (PullRequestState, error) {
 				return PullRequestState{State: "open"}, nil
 			}))
 	}, func(f *diagnosticsFixture, w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/agents/worker/next-task":
-			f.excluded = append(f.excluded, r.URL.Query()["exclude_pr_fix"])
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"type": "implement", "shouldRun": true,
-				"issue":           map[string]any{"id": "issue-1", "repoFullName": "acme/widgets", "number": 42},
-				"prFixExclusions": map[string]any{"version": 1},
+				"issue": map[string]any{"id": "issue-1", "repoFullName": "acme/widgets", "number": 42},
 			})
 		case strings.HasSuffix(r.URL.Path, "/tasks/report"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
@@ -404,9 +270,8 @@ func TestCapabilityCatalogueAndClosedLabels(t *testing.T) {
 		}
 	})
 
-	// Discovery with an overflowing exclusion set, then the identity and
-	// report paths over the offered work.
-	items, err := f.client.DiscoverExcluding(context.Background(), uniqueExclusions(34))
+	// Discovery of the offered work, then the identity and report paths over it.
+	items, err := f.client.Discover(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,12 +338,11 @@ func TestCapabilityCatalogueAndClosedLabels(t *testing.T) {
 
 // TestUntracedDeploymentEmitsWithoutCorrelationLabels is the
 // no-correlation-label invariant (§11.4): a full discovery cycle with no
-// tracing configured still emits the capability catalogue, diagnostics
-// counters, and exclusion gauges, and no gathered series carries a
-// correlation identifier label.
+// tracing configured still emits the capability catalogue and diagnostics
+// counters, and no gathered series carries a correlation identifier label.
 func TestUntracedDeploymentEmitsWithoutCorrelationLabels(t *testing.T) {
-	f := newDiagnosticsFixture(t, func(c *HTTPClient) { c.WithPRFixExclusions(true) }, nextTaskIdle(map[string]any{"version": 1}))
-	if _, err := f.client.DiscoverExcluding(context.Background(), uniqueExclusions(2)); err != nil {
+	f := newDiagnosticsFixture(t, nil, nextTaskIdle())
+	if _, err := f.client.Discover(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := findSeries(t, f.reg, connector.MetricCapabilityInfo, map[string]string{
@@ -486,20 +350,8 @@ func TestUntracedDeploymentEmitsWithoutCorrelationLabels(t *testing.T) {
 	}); !ok {
 		t.Fatal("capability catalogue did not emit")
 	}
-	if got := diagnosticsCounter(t, f, connector.SignalAck, reasonAckOK); got != 1 {
-		t.Fatalf("ack/ok counter = %v, want 1", got)
-	}
 	if got := diagnosticsCounter(t, f, connector.SignalAvailability, connector.AvailabilityAvailable); got != 1 {
 		t.Fatalf("availability/available counter = %v, want 1", got)
-	}
-	conn := map[string]string{"connector": defaultConnectorName}
-	for _, name := range []string{
-		connector.MetricExclusionRequested, connector.MetricExclusionAccepted,
-		connector.MetricExclusionOverflow, connector.MetricExclusionLimit,
-	} {
-		if _, ok := gaugeValue(t, f.reg, name, conn); !ok {
-			t.Errorf("gauge %s did not emit", name)
-		}
 	}
 	for _, series := range gatheredConnectorSeries(t, f.reg) {
 		for key := range series {
@@ -507,36 +359,6 @@ func TestUntracedDeploymentEmitsWithoutCorrelationLabels(t *testing.T) {
 				t.Errorf("series carries correlation label %q: %v", key, series)
 			}
 		}
-	}
-}
-
-// TestInvalidDescriptorFailsClosedWithDiagnostic pins the invalid-descriptor
-// fatal path (§3.1): a descriptor failing the repo contract fails discovery,
-// counts protocol-error/invalid-descriptor once, and no exclusion cycle is
-// reported for the aborted attempt; a non-decodable ID stays silently
-// skipped.
-func TestInvalidDescriptorFailsClosedWithDiagnostic(t *testing.T) {
-	var polls int
-	f := newDiagnosticsFixture(t, func(c *HTTPClient) { c.WithPRFixExclusions(true) }, func(f *diagnosticsFixture, w http.ResponseWriter, r *http.Request) {
-		polls++
-		nextTaskIdle(map[string]any{"version": 1})(f, w, r)
-	})
-	items := []source.WorkItem{
-		{ID: "not-a-work-id"}, // decode-skipped, silent
-		{ID: followupWorkID(1)},
-		{ID: EncodeWorkID(Task{Type: "followup-pr", PullRequest: &PullRequest{Repo: "not a repo!", Number: 2}, PRFixItem: &PRFixItem{ID: "item-2", Generation: 1}})},
-	}
-	if _, err := f.client.DiscoverExcluding(context.Background(), items); err == nil {
-		t.Fatal("invalid exclusion descriptor was accepted")
-	}
-	if got := diagnosticsCounter(t, f, connector.SignalProtocolError, reasonInvalidDescriptor); got != 1 {
-		t.Fatalf("protocol-error/invalid-descriptor counter = %v, want 1", got)
-	}
-	if polls != 0 {
-		t.Fatalf("discovery requests = %d, want 0 (failed closed before send)", polls)
-	}
-	if got, ok := gaugeValue(t, f.reg, connector.MetricExclusionRequested, map[string]string{"connector": defaultConnectorName}); ok {
-		t.Errorf("aborted cycle exported exclusion_requested = %v, want no cycle observation", got)
 	}
 }
 
@@ -696,13 +518,13 @@ func TestPreLaunchRevalidationDiagnostics(t *testing.T) {
 // unreachable when the source cannot be reached at all.
 func TestDefaultDiscoveryAvailabilityStates(t *testing.T) {
 	t.Run("unknown-at-construction", func(t *testing.T) {
-		f := newDiagnosticsFixture(t, nil, nextTaskIdle(nil))
+		f := newDiagnosticsFixture(t, nil, nextTaskIdle())
 		if got := diagnosticsCounter(t, f, connector.SignalAvailability, connector.AvailabilityUnknown); got != 1 {
 			t.Fatalf("availability/unknown counter at construction = %v, want 1", got)
 		}
 	})
 	t.Run("available-after-success", func(t *testing.T) {
-		f := newDiagnosticsFixture(t, nil, nextTaskIdle(nil))
+		f := newDiagnosticsFixture(t, nil, nextTaskIdle())
 		if _, err := f.client.Discover(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -759,12 +581,6 @@ func TestConfiguredAdaptersKeepIndependentSeries(t *testing.T) {
 			"connector": name, "signal": connector.SignalAvailability, "reason": connector.AvailabilityUnknown,
 		}); !ok || got != 1 {
 			t.Fatalf("%s availability/unknown counter = %v, ok=%v; want 1 under its own series", name, got, ok)
-		}
-		if _, ok := gaugeValue(t, reg, connector.MetricExclusionLimit, map[string]string{"connector": name}); !ok {
-			t.Fatalf("%s exclusion limit gauge missing", name)
-		}
-		if _, ok := gaugeValue(t, reg, connector.MetricExclusionPressure, map[string]string{"connector": name}); ok {
-			t.Fatalf("%s exclusion pressure gauge exists without a cycle; series leaked from another connector", name)
 		}
 		if _, ok := findSeries(t, reg, connector.MetricCapabilityInfo, map[string]string{
 			"connector": name, "capability": connector.CapabilityDiscovery, "state": connector.CapabilitySupported,
@@ -825,9 +641,6 @@ func TestLegacyAndShorthandAdaptersShareOneConnectorIdentity(t *testing.T) {
 		"connector": defaultConnectorName, "signal": connector.SignalProtocolError, "reason": reasonHTTP5xx,
 	}); !ok || got != 2 {
 		t.Fatalf("bare dispatch protocol-error counter = %v, ok=%v; want 2 on the one shared series", got, ok)
-	}
-	if _, ok := gaugeValue(t, reg, connector.MetricExclusionLimit, map[string]string{"connector": defaultConnectorName}); !ok {
-		t.Fatal("bare dispatch exclusion limit gauge missing")
 	}
 	if _, ok := findSeries(t, reg, connector.MetricCapabilityInfo, map[string]string{
 		"connector": defaultConnectorName, "capability": connector.CapabilityDiscovery, "state": connector.CapabilitySupported,
