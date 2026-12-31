@@ -155,6 +155,15 @@ type Coordinator struct {
 	// (#935): nil is the disabled baseline — the check never runs and the
 	// run's behavior is exactly the pre-#935 behavior.
 	completionAdvisory *completionAdvisory
+
+	// baseCheckpoint is the durable checkpoint a capacity-parked run resumed
+	// from (#934): the earlier plan and the briefs already completed are the
+	// run's starting state, so every checkpoint the run writes keeps them.
+	baseCheckpoint *courierv1alpha1.Checkpoint
+	// capacityParking is the lane's opt-in resumable-parking declaration:
+	// only an opted-in lane persists a capacity-exhaustion checkpoint and
+	// fails closed when that write does not land.
+	capacityParking bool
 }
 
 // setRunMode records the run's mode, so the paths that shape the round's
@@ -620,6 +629,12 @@ func criteriaEnvelopeSection(criteriaJSON string) string {
 // as undeclared, or hits an infrastructure error. It implements the trusted
 // side of HARNESS.md §5: planning, delegation, and the terminal declaration.
 func (c *Coordinator) Run(ctx context.Context, inv executor.Invocation) executor.HarnessResult {
+	// The capacity-park resume seeds the run's starting state (#934) before
+	// the session loop begins: the earlier plan, the briefs already
+	// completed, and the coordination budget already consumed. The park's
+	// wait itself never counts against the budget.
+	c.capacityParking = inv.CapacityParking
+	c.seedResume(inv.Resume)
 	c.setRunMode(inv)
 	session, err := c.newSession(RoleCoordinator)
 	if err != nil {
@@ -728,6 +743,15 @@ func (c *Coordinator) Run(ctx context.Context, inv executor.Invocation) executor
 						}
 					}
 					result.WorkspaceSafety = &evidence
+					// The park is resumable only when its checkpoint is
+					// durable (#934): a failed write ends the run as an
+					// infrastructure failure rather than claiming a
+					// parkable ending with no checkpoint behind it.
+					if c.capacityParking {
+						if err := c.persistCapacityCheckpoint(ctx); err != nil {
+							return c.infrastructureEnding(ctx, err)
+						}
+					}
 				}
 				return result
 			}
@@ -821,6 +845,63 @@ func (c *Coordinator) Run(ctx context.Context, inv executor.Invocation) executor
 			budgetGraceTurnsUsed++
 		}
 	}
+}
+
+// seedResume applies the durable checkpoint a capacity-parked run resumed
+// from (#934): the earlier plan, the briefs already completed, and the
+// coordination budget already consumed become the run's starting state. The
+// budget's wall clock resumes from the consumed elapsed time, so the park's
+// wait never counts against the lane's bound.
+func (c *Coordinator) seedResume(checkpoint *courierv1alpha1.Checkpoint) {
+	c.baseCheckpoint = checkpoint
+	if checkpoint == nil {
+		return
+	}
+	c.briefs.SeedCompleted(checkpoint)
+	if budget := checkpoint.Budget; budget != nil {
+		c.runBudget.seedConsumption(budget.ToolCallsUsed, budget.WallClockSecondsUsed)
+	}
+}
+
+// checkpoint renders the run's durable checkpoint (§7): the plan the run
+// inherited from a resumed predecessor, the briefs completed so far, and the
+// coordination budget consumed so far. It is the single source of the
+// checkpoint the run publishes, so a brief completion and a capacity park
+// record the same shape.
+func (c *Coordinator) checkpoint() *courierv1alpha1.Checkpoint {
+	checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: c.briefs.CompletedBriefs()}
+	if c.baseCheckpoint != nil {
+		checkpoint.Plan = c.baseCheckpoint.Plan
+	}
+	if budget := c.budgetSnapshot(); budget != nil {
+		checkpoint.Budget = budget
+	}
+	return checkpoint
+}
+
+// budgetSnapshot renders the consumed coordination budget a checkpoint
+// carries: the tool calls and wall-clock seconds the run has spent, including
+// the consumption a resumed run inherited. A run with no declared budget has
+// no ledger to count further spending, so the inherited count is carried
+// forward rather than dropped.
+func (c *Coordinator) budgetSnapshot() *courierv1alpha1.CheckpointBudget {
+	if !c.capacityParking && c.baseCheckpoint == nil {
+		return nil
+	}
+	toolCalls := 0
+	wallClock := int64(0)
+	switch {
+	case c.runBudget != nil:
+		toolCalls = c.runBudget.consumption().ToolCalls
+		wallClock = c.runBudget.wallClockUsed()
+	case c.baseCheckpoint != nil && c.baseCheckpoint.Budget != nil:
+		toolCalls = c.baseCheckpoint.Budget.ToolCallsUsed
+		wallClock = c.baseCheckpoint.Budget.WallClockSecondsUsed
+	}
+	if toolCalls == 0 && wallClock == 0 {
+		return nil
+	}
+	return &courierv1alpha1.CheckpointBudget{ToolCallsUsed: toolCalls, WallClockSecondsUsed: wallClock}
 }
 
 // advisoryAssessment snapshots the #935 decision point: the deterministic
@@ -1094,6 +1175,21 @@ func (c *Coordinator) settleStatus(ctx context.Context) error {
 	_ = c.status.Flush(ctx)
 	if err := c.status.ReconcileDebt(ctx); err != nil {
 		return fmt.Errorf("harness: a completed brief lacks a durable status record: %w", err)
+	}
+	return nil
+}
+
+// persistCapacityCheckpoint records the durable checkpoint a capacity-
+// exhausted run parks with (#934): the park resumes the work only from a
+// checkpoint that is durable, so a failed write is an infrastructure failure
+// rather than a parkable ending with nothing behind it. A run with no status
+// path writes nothing, exactly as it does today.
+func (c *Coordinator) persistCapacityCheckpoint(ctx context.Context) error {
+	if c.status == nil {
+		return nil
+	}
+	if err := c.status.CheckpointPublished(ctx, c.checkpoint(), ""); err != nil {
+		return fmt.Errorf("harness: the capacity-park checkpoint did not become durable: %w", err)
 	}
 	return nil
 }
@@ -2450,8 +2546,7 @@ func (c *Coordinator) runDelegate(ctx context.Context, call ToolCall, result Too
 		if integration.Changed {
 			lastCommit = integration.Commit
 		}
-		checkpoint := &courierv1alpha1.Checkpoint{CompletedBriefs: c.briefs.CompletedBriefs()}
-		if err := c.status.CheckpointPublished(ctx, checkpoint, lastCommit); err != nil {
+		if err := c.status.CheckpointPublished(ctx, c.checkpoint(), lastCommit); err != nil {
 			result.IsError = true
 			result.Content = noticeBriefRecordPrefix + safeToolError(err)
 			return result

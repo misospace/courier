@@ -387,6 +387,13 @@ type CoderRunSpec struct {
 	// Debug, when true, raises the pod log level for this run only.
 	// +optional
 	Debug bool `json:"debug,omitempty"`
+
+	// Resume carries a settled capacity-exhaustion predecessor's checkpoint
+	// into its successor run (#934). It is set by materialization from the
+	// predecessor and is otherwise absent; the successor validates it only
+	// after a fresh valid claim.
+	// +optional
+	Resume *CapacityResume `json:"resume,omitempty"`
 }
 
 // Brief is a completed delegation unit recorded in the checkpoint.
@@ -411,6 +418,241 @@ type Checkpoint struct {
 	// CompletedBriefs are the delegation units finished so far, in order.
 	// +optional
 	CompletedBriefs []Brief `json:"completedBriefs,omitempty"`
+	// Budget records the coordination budgets consumed before the checkpoint
+	// was recorded, so a capacity-parked resume preserves consumed budgets
+	// instead of resetting them. The harness writes it with the checkpoint;
+	// the operator never authors budget telemetry.
+	// +optional
+	Budget *CheckpointBudget `json:"budget,omitempty"`
+}
+
+// CheckpointBudget is the consumed coordination-budget snapshot carried by a
+// durable checkpoint. Remaining budget is derived against the lane's declared
+// policy at resume, never stored as a stale absolute.
+type CheckpointBudget struct {
+	// ToolCallsUsed counts tool calls reserved by the coordinator and delegate
+	// sessions before this checkpoint.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	ToolCallsUsed int `json:"toolCallsUsed,omitempty"`
+	// WallClockSecondsUsed counts the session-loop wall-clock seconds consumed
+	// before this checkpoint, excluding provider-capacity park wait time.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	WallClockSecondsUsed int64 `json:"wallClockSecondsUsed,omitempty"`
+}
+
+// CapacityResume is the immutable resumable-work identity carried from a
+// settled capacity-exhaustion predecessor into its successor run's spec
+// (#934). The successor may use its checkpoint only after a fresh valid claim
+// whose immutable goal, repository, branch, and source identity match this
+// record; any mismatch discards it as stale authority.
+type CapacityResume struct {
+	// GoalDigest identifies the immutable objective carried by this checkpoint.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	GoalDigest string `json:"goalDigest,omitempty"`
+	// PredecessorUID is the settled predecessor CoderRun's UID.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	PredecessorUID string `json:"predecessorUID"`
+	// Checkpoint is the bounded durable checkpoint captured at capacity
+	// exhaustion.
+	Checkpoint *Checkpoint `json:"checkpoint"`
+	// CheckpointDigest is the canonical sha256 of Checkpoint.
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	CheckpointDigest string `json:"checkpointDigest"`
+	// Mode is the immutable run mode the checkpoint belongs to.
+	Mode Mode `json:"mode"`
+	// Repo is the immutable target repository.
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=253
+	Repo string `json:"repo"`
+	// WorkRepo is the immutable contribution fork repository when set.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	WorkRepo string `json:"workRepo,omitempty"`
+	// Ref is the immutable issue or pull request number.
+	// +optional
+	Ref int `json:"ref,omitempty"`
+	// Source is the immutable source adapter name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Source string `json:"source"`
+	// SourceAgent is the immutable source agent binding when set.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	SourceAgent string `json:"sourceAgent,omitempty"`
+	// WorkIdentity is the source-normalized work identity when the adapter
+	// provides one.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	WorkIdentity string `json:"workIdentity,omitempty"`
+	// Branch is the immutable work branch the checkpoint belongs to.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Branch string `json:"branch"`
+	// HeadSHA is the head observed when the parked attempt resolved its head.
+	// Empty means the mode resolved no head commit at claim time.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	HeadSHA string `json:"headSHA,omitempty"`
+	// PR is the predecessor's pull request identity when recorded.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	PR string `json:"pr,omitempty"`
+	// LastCommit is the last remote-confirmed commit recorded at the park.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	LastCommit string `json:"lastCommit,omitempty"`
+	// LaneCompatDigest is the canonical sha256 of the predecessor lane's
+	// model/context compatibility inputs.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	LaneCompatDigest string `json:"laneCompatDigest,omitempty"`
+	// ParkedAt is when the predecessor's park began, carried for audit.
+	// +optional
+	ParkedAt *metav1.Time `json:"parkedAt,omitempty"`
+}
+
+// CapacityParkPhase is the durable lifecycle state of a capacity park.
+// +kubebuilder:validation:Enum=parked;resuming;resumed;settling;settled;discarded
+type CapacityParkPhase string
+
+const (
+	// CapacityParkParked: writers are drained and the run waits outside lane
+	// capacity for a bounded wake.
+	CapacityParkParked CapacityParkPhase = "parked"
+	// CapacityParkResuming: the park woke the run and it is returning to
+	// Claimed for a single relaunch.
+	CapacityParkResuming CapacityParkPhase = "resuming"
+	// CapacityParkResumed: the resumed incarnation started; the record stays for
+	// audit and a later exhaustion updates it.
+	CapacityParkResumed CapacityParkPhase = "resumed"
+	// CapacityParkSettling: the park handed off to the existing fenced
+	// capacity-recovery settlement.
+	CapacityParkSettling CapacityParkPhase = "settling"
+	// CapacityParkSettled: the existing capacity-recovery settlement completed.
+	CapacityParkSettled CapacityParkPhase = "settled"
+	// CapacityParkDiscarded: the checkpoint was invalid, stale, or cancelled
+	// and was not resumed.
+	CapacityParkDiscarded CapacityParkPhase = "discarded"
+)
+
+// CapacityParkOwnership is the source-ownership posture recorded by a park.
+// +kubebuilder:validation:Enum=retained;settled;none
+type CapacityParkOwnership string
+
+const (
+	// CapacityParkOwnershipRetained: the source adapter renewed and fenced the
+	// attempt throughout the wait; no lifecycle settlement was sent.
+	CapacityParkOwnershipRetained CapacityParkOwnership = "retained"
+	// CapacityParkOwnershipSettled: the source adapter could not retain
+	// ownership, so the run settled through the existing capacity-recovery
+	// handoff.
+	CapacityParkOwnershipSettled CapacityParkOwnership = "settled"
+	// CapacityParkOwnershipNone: no source ownership was retained or settled.
+	CapacityParkOwnershipNone CapacityParkOwnership = "none"
+)
+
+// CapacityParkState is the operator-owned durable record of one resumable
+// capacity park (#934). It is bounded, carries no workspace contents or raw
+// source receipts (only digests and closed posture vocabulary), and survives
+// pod deletion and controller restart.
+type CapacityParkState struct {
+	// State is the park lifecycle phase.
+	State CapacityParkPhase `json:"state"`
+	// ParkedAt is when writers were verified drained and the run entered the
+	// park. It is preserved across repeated exhaustions of the same run.
+	ParkedAt metav1.Time `json:"parkedAt"`
+	// UpdatedAt is when the park record last changed.
+	// +optional
+	UpdatedAt *metav1.Time `json:"updatedAt,omitempty"`
+	// WaitReason is the bounded operator-facing reason the park is waiting.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	WaitReason string `json:"waitReason,omitempty"`
+	// NextProbeAt is the next bounded provider-scoped probe time.
+	// +optional
+	NextProbeAt *metav1.Time `json:"nextProbeAt,omitempty"`
+	// CheckpointValid records whether a trusted, bounded checkpoint existed
+	// when the park was entered and still matches its digest.
+	CheckpointValid bool `json:"checkpointValid"`
+	// CheckpointDigest is the canonical sha256 identity of the checkpoint.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	CheckpointDigest string `json:"checkpointDigest,omitempty"`
+	// WorkState is the trusted workspace-safety state recorded at park entry:
+	// empty or pushed means no uncommitted workspace bytes are claimed as
+	// captured; anything else is ineligible.
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	WorkState string `json:"workState,omitempty"`
+	// Branch is the work branch recorded at park entry.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	Branch string `json:"branch,omitempty"`
+	// HeadSHA is the resolved head recorded at park entry.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	HeadSHA string `json:"headSHA,omitempty"`
+	// LastCommit is the last remote-confirmed commit recorded at park entry.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	LastCommit string `json:"lastCommit,omitempty"`
+	// SourceOwnership is the source-ownership posture: retained across the
+	// wait, settled through the existing handoff, or none.
+	// +optional
+	SourceOwnership CapacityParkOwnership `json:"sourceOwnership,omitempty"`
+	// SourceGeneration is the opaque source generation/receipt identity
+	// reported by the retention capability, bounded and non-secret.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	SourceGeneration string `json:"sourceGeneration,omitempty"`
+	// SourceReceiptDigest is the sha256 of the source receipt used for
+	// ownership retention; the raw receipt never enters this record.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	SourceReceiptDigest string `json:"sourceReceiptDigest,omitempty"`
+	// OwnershipExpiresAt is when the retained ownership proof expires unless
+	// renewed. Present only for retained ownership.
+	// +optional
+	OwnershipExpiresAt *metav1.Time `json:"ownershipExpiresAt,omitempty"`
+	// WritersDrained records that every run writer/delegate was verified
+	// stopped before capacity was released.
+	WritersDrained bool `json:"writersDrained,omitempty"`
+	// WakeAttempts counts bounded relaunches this park consumed.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	WakeAttempts int `json:"wakeAttempts,omitempty"`
+	// MaxWakeAttempts is the bounded wake budget captured at park entry.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	MaxWakeAttempts int `json:"maxWakeAttempts,omitempty"`
+	// LastWakeReason is the bounded reason for the most recent wake.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	LastWakeReason string `json:"lastWakeReason,omitempty"`
+	// LastWakeAt is when the most recent wake was recorded.
+	// +optional
+	LastWakeAt *metav1.Time `json:"lastWakeAt,omitempty"`
+	// RecoveryResult is the closed, bounded result of the park's recovery:
+	// resumed, fallback-settled, checkpoint-invalid, operator-cancelled,
+	// park-expired, wake-budget-exhausted, stale-authority, or checkpoint-corrupt.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	RecoveryResult string `json:"recoveryResult,omitempty"`
+	// LastRecoveryAt is when RecoveryResult was recorded.
+	// +optional
+	LastRecoveryAt *metav1.Time `json:"lastRecoveryAt,omitempty"`
+	// ResumeEligible reports that the existing handoff settled the source
+	// attempt while preserving this checkpoint for a fresh-claim successor.
+	ResumeEligible bool `json:"resumeEligible,omitempty"`
+	// LaneCompatDigest is the canonical sha256 of the lane's model/context
+	// compatibility inputs captured at park entry.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^sha256:[0-9a-f]{64}$`
+	LaneCompatDigest string `json:"laneCompatDigest,omitempty"`
 }
 
 // Heartbeat records the last successful coordinator activity, for liveness.
@@ -1606,6 +1848,13 @@ type CoderRunStatus struct {
 	// its digest.
 	// +optional
 	ModelSurface *ModelSurfaceProvenance `json:"modelSurface,omitempty"`
+
+	// CapacityPark is the durable resumable-capacity-park record (#934).
+	// Nil means the run has no capacity park; an opt-in lane's confirmation
+	// writes it so the wait, checkpoint validity, wake attempts, and recovery
+	// result stay observable across pod deletion and controller restart.
+	// +optional
+	CapacityPark *CapacityParkState `json:"capacityPark,omitempty"`
 
 	// CIPark is the durable park-and-resume record while the run waits on
 	// CI in Verifying. Nil means the run is not parked (#475).

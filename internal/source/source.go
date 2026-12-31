@@ -429,6 +429,39 @@ type CapacityRecovery interface {
 	SettleCapacityExhaustion(context.Context, WorkItem, CapacityHandoff) error
 }
 
+// CapacityOwnershipRenewal is the fenced request to retain one attempt's
+// source ownership through a provider-capacity park (#934). The source must
+// verify FenceToken still names the current owner, collapse retries by
+// IdempotencyKey, and return a proof extending ownership no later than
+// NotAfter. Refusals use ErrStaleCapacitySettlement, ErrSuperseded, or
+// ErrUnsupportedCapacityRecovery exactly like settlement.
+type CapacityOwnershipRenewal struct {
+	FenceToken       string
+	IdempotencyKey   string
+	WorkIdentity     string
+	CapacityIdentity string
+	NotAfter         time.Time
+}
+
+// CapacityOwnershipProof is the source-issued, bounded proof that one attempt
+// still owns its work through a park. FenceToken is the possibly rotated
+// opaque receipt; Generation is a bounded, non-secret source generation
+// identity; ExpiresAt is the authoritative retention end.
+type CapacityOwnershipProof struct {
+	FenceToken   string
+	WorkIdentity string
+	Generation   string
+	ExpiresAt    time.Time
+}
+
+// CapacityOwnershipRetainer is the optional source capability for retaining
+// ownership across a resumable capacity park without releasing the attempt.
+// Adapters that cannot atomically renew/fence ownership must not implement it;
+// the core then uses the existing capacity-recovery handoff.
+type CapacityOwnershipRetainer interface {
+	RenewCapacityOwnership(context.Context, WorkItem, CapacityOwnershipRenewal) (CapacityOwnershipProof, error)
+}
+
 // AttemptRequeueRequest carries the fenced identity of exactly one explicit
 // operator retry (#97/#606). It is shaped after the fenced capacity-settlement
 // boundary (CapacityHandoff), not the ordinary lifecycle report, because a retry

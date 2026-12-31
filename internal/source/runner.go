@@ -524,6 +524,7 @@ func (r *Runner) Poll(ctx context.Context) error {
 		name := RunName(r.Config.Source, itemIdentity)
 		if predecessor := settledPredecessor(runs.Items, r.Config.Source, itemIdentity, r); predecessor != nil {
 			name = SuccessorRunName(r.Config.Source, itemIdentity, predecessor.UID)
+			run.Spec.Resume = capacityResumeFromPredecessor(r.Adapter, predecessor)
 		}
 		run.Name = name
 		if err := r.Create(ctx, run); err != nil && !apierrors.IsAlreadyExists(err) {

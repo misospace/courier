@@ -167,6 +167,12 @@ type CoderRunReconciler struct {
 	// branch is synthesized from the PR number.
 	PRHeadResolver ExistingPRHeadResolver
 
+	// BranchHeadResolver reads the live commit a work branch points at, for
+	// capacity-resume authority checks on resolve-issue and contribute runs,
+	// whose branches are derived from the spec rather than a pull request.
+	// Optional: without it, those runs keep the branch-only authority check.
+	BranchHeadResolver BranchHeadResolver
+
 	// StatusWriter is the status transport used for operator-owned fields.
 	// Nil falls back to a JSON merge patch through the reconciler's client.
 	StatusWriter status.PatchWriter
@@ -454,6 +460,9 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
+	if capacityParkPending(&run) {
+		return r.reconcileCapacityPark(ctx, &run)
+	}
 	if run.Status.Phase == courierv1alpha1.PhaseRunning {
 		return r.observeRunning(ctx, &run)
 	}
@@ -638,6 +647,29 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, r.releaseClaim(ctx, &run, adapter, item, err)
 	}
 	before = run.DeepCopy()
+	if run.Spec.Resume != nil {
+		// A resumed run's authority is judged against the live head, not a
+		// branch-only derivation; a resolver failure retries the claim.
+		validateHead, _, err := r.resolveLiveHead(ctx, &run)
+		if errors.Is(err, errLiveHeadBranchMissing) && (run.Spec.Resume.HeadSHA != "" || run.Spec.Resume.LastCommit != "") {
+			// The published work branch is gone: the checkpoint's authority
+			// is stale, so discard the resume instead of retrying the claim.
+			r.recordCapacityResume(&run, run.Spec.Resume, &lane, validateHead, "stale-authority", false)
+		} else if err != nil && !errors.Is(err, errLiveHeadBranchMissing) {
+			return ctrl.Result{}, r.releaseClaim(ctx, &run, adapter, item, err)
+		} else {
+			if errors.Is(err, errLiveHeadBranchMissing) {
+				// An unpublished empty resume has no live SHA to judge;
+				// fall back to the derived branch for validation.
+				validateHead, err = resolveRunBranch(ctx, &run, r.PRHeadResolver)
+				if err != nil {
+					return ctrl.Result{}, r.releaseClaim(ctx, &run, adapter, item, err)
+				}
+			}
+			reason, _, ok := r.validateCapacityResume(&run, adapter, item, &lane, validateHead)
+			r.recordCapacityResume(&run, run.Spec.Resume, &lane, validateHead, reason, ok)
+		}
+	}
 	run.Status.Branch = head.Branch
 	run.Status.HeadRepo = head.Repo
 	run.Status.HeadSHA = head.SHA
@@ -712,6 +744,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, r.releaseClaim(ctx, &run, adapter, item, err)
 		}
 		run.Status.Phase = courierv1alpha1.PhaseRunning
+		r.markCapacityParkResumed(&run)
 		if err := r.patchStatus(ctx, beforeLaunch, &run); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -1021,6 +1054,9 @@ func (r *CoderRunReconciler) resumeClaimed(ctx context.Context, run *courierv1al
 			return ctrl.Result{}, r.releaseClaim(ctx, run, adapter, item, err)
 		}
 	}
+	if handled, result, err := r.reconcileClaimedResume(ctx, run, adapter, item); handled || err != nil {
+		return result, err
+	}
 	if r.ExternalCapacity != nil {
 		var lane courierv1alpha1.LaneProfile
 		if err := r.Get(ctx, client.ObjectKey{Namespace: run.Namespace, Name: run.Spec.Lane}, &lane); err != nil {
@@ -1086,6 +1122,7 @@ func (r *CoderRunReconciler) resumeClaimed(ctx context.Context, run *courierv1al
 		return ctrl.Result{}, r.releaseClaim(ctx, run, adapter, item, err)
 	}
 	run.Status.Phase = courierv1alpha1.PhaseRunning
+	r.markCapacityParkResumed(run)
 	if err := r.patchStatus(ctx, beforeLaunch, run); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1940,6 +1977,11 @@ func (r *CoderRunReconciler) observeRunning(ctx context.Context, run *courierv1a
 			// it never alters the phase, result, or category computed above.
 			intent.diagnostic.Notice = coordinatorHandoffNotice(pod)
 		}
+		if phase == courierv1alpha1.PhaseBlockedExternal && hasTrusted && trusted.Kind == courierv1alpha1.NativeResultCapacityExhausted {
+			if result, handled, err := r.maybeEnterCapacityPark(ctx, run, pod, intent); handled {
+				return result, err
+			}
+		}
 		result, err := r.transitionTerminal(ctx, run, phase, "", intent, terminationSummary)
 		if err == nil && noChangeHold {
 			// Best-effort, once per run: the hold's explanation belongs on the
@@ -2649,7 +2691,7 @@ func (r *CoderRunReconciler) transitionTerminal(ctx context.Context, run *courie
 	// Write the terminal phase first so the run stops holding lane capacity
 	// regardless of whether the source lifecycle report below succeeds. The
 	// run's own terminalization must never depend on the source.
-	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || run.Status.NoChangeSettleHeadSHA != before.Status.NoChangeSettleHeadSHA || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Escalation, before.Status.Escalation) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
+	if run.Status.Phase != before.Status.Phase || run.Status.PR != before.Status.PR || run.Status.NoChangeSettleHeadSHA != before.Status.NoChangeSettleHeadSHA || !reflect.DeepEqual(run.Status.Telemetry, before.Status.Telemetry) || !reflect.DeepEqual(run.Status.TerminalDiagnostic, before.Status.TerminalDiagnostic) || !reflect.DeepEqual(run.Status.ControlRequest, before.Status.ControlRequest) || !reflect.DeepEqual(run.Status.ControlRequestAck, before.Status.ControlRequestAck) || !reflect.DeepEqual(run.Status.WorkspaceSafety, before.Status.WorkspaceSafety) || !reflect.DeepEqual(run.Status.Escalation, before.Status.Escalation) || !reflect.DeepEqual(run.Status.Conditions, before.Status.Conditions) || !reflect.DeepEqual(run.Status.CapacityPark, before.Status.CapacityPark) || !reflect.DeepEqual(run.Status.CIRepair, before.Status.CIRepair) || !reflect.DeepEqual(run.Status.CISettlement, before.Status.CISettlement) {
 		// The settlement write is fenced to the observed run incarnation: a
 		// run replaced while the ending is classified never receives it.
 		if err := r.patchStatusFenced(ctx, before, run); err != nil {
@@ -3526,6 +3568,9 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 	if before.Status.TerminalDiagnostic == nil && after.Status.TerminalDiagnostic != nil {
 		fields.TerminalDiagnostic = after.Status.TerminalDiagnostic
 	}
+	if before.Status.TerminalDiagnostic != nil && after.Status.TerminalDiagnostic == nil {
+		fields.ClearTerminalDiagnostic()
+	}
 	// The escalation record belongs to the settling transition (#930): the
 	// operator writes the record it stamped, even over the control's fenced
 	// pre-exit write, because At is when the operator recorded it. A clear
@@ -3549,6 +3594,13 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 			fields.ClearCIPark()
 		} else {
 			fields.CIPark = after.Status.CIPark
+		}
+	}
+	if !reflect.DeepEqual(before.Status.CapacityPark, after.Status.CapacityPark) {
+		if after.Status.CapacityPark == nil {
+			fields.ClearCapacityPark()
+		} else {
+			fields.CapacityPark = after.Status.CapacityPark
 		}
 	}
 	// CIRepair is the operator-owned repair context (#494). The record is

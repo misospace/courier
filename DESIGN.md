@@ -1180,6 +1180,47 @@ controller restarts. A transient rate limit never carries the hint — its
 `Retry-After` belongs to in-process retry policy. Operators may inspect the
 `CapacityRecovery` condition and LaneProfile `capacityCooldown` status.
 
+Native runs on a lane with `LaneProfile.spec.capacityParking` can use resumable
+capacity parking (#934). The policy is opt-in. A confirmed native
+`capacity_exhausted` ending with a bounded checkpoint and trusted `empty` or
+`pushed` workspace-safety evidence parks before terminal settlement when every
+other run pod and writer is drained. The run record stores
+`status.capacityPark` with the park state, parked time, wait reason, checkpoint
+validity and canonical digest, last remote-confirmed commit, source-ownership
+posture, ownership expiry, wake attempts, wake reason, and recovery result. The
+operator releases lane capacity by moving the run to `BlockedExternal` outside
+the admitted count, and it deletes the terminated run pods after it persists
+that record. The harness records that exhausted checkpoint only for an opted-in lane, so a
+lane without the policy keeps its existing capacity ending. A run without a
+valid checkpoint, with dirty or unknown workspace evidence, or with no safe
+capture path uses the existing fenced capacity-recovery handoff unchanged.
+
+Parking keeps source ownership and execution capacity separate. An adapter may
+implement the optional `source.CapacityOwnershipRetainer` capability. The
+operator renews the fenced ownership proof throughout the wait and requires an
+expiry inside the park bound. The raw receipt stays in status, and the park
+record carries only its digest and the bounded source generation. If the
+adapter cannot retain ownership, or a renewal becomes stale, unsupported, or
+unavailable, the park abandons to the existing capacity-recovery settlement. A
+settled park may mark the checkpoint eligible for the successor only when the
+checkpoint is valid. The successor receives an immutable `spec.resume` record.
+It may use that checkpoint only after a fresh valid claim matches the immutable
+goal, repository, branch, model and context digest, and source work identity. A
+mismatch, corrupt checkpoint, newer generation, changed head, or cancellation
+discards the resume record and preserves the observed reason for audit.
+
+Wake is bounded. The operator probes only at `nextProbeAt` with deterministic
+jitter, requires current lane admission and concurrency, no active capacity
+cooldown or external-capacity block, unchanged model and context compatibility,
+a valid ownership proof, and no operator suspension or cancellation. Each wake
+increments `wakeAttempts` and returns the same run to `Claimed` without spending
+a source claim, a code-repair attempt, or a model call. Provider waiting never
+counts as model stagnation or consumes the declared coordination budget. Park
+age and wake attempts have configured bounds. At either bound, a failed
+renewal, or a stale checkpoint the run falls back to the existing handoff. The
+operator read API projects the bounded `capacityPark` view with waiting reason,
+checkpoint validity, parked age, wake reason, and recovery result.
+
 Opt-in external capacity admission (#981) gates the same capacity identity on a
 provider's *observed* remaining quota rather than a run's exhaustion report.
 `internal/extcap` runs one poller per configured check (checks file rendered by
@@ -2001,6 +2042,14 @@ world wins on conflict.
   to skip work the world never received. Compact handoffs keep this well under
   etcd's ~1.5 MB object limit. The current `Checkpoint` type and trusted status
   contract are detailed in [HARNESS.md](./HARNESS.md).
+
+  A capacity-parked resume carries a validated checkpoint into a fresh model
+  session through the goal contract and `COURIER_RESUME_CHECKPOINT_JSON`. Trusted
+  control seeds the completed briefs and consumed budget, so the new session
+  cannot re-use a completed brief ID or reset its budget. Provider park wait
+  time does not count against the wall clock. A checkpoint never claims that
+  uncommitted workspace bytes were captured. Only `empty` or `pushed` trusted
+  workspace-safety evidence makes it eligible for parking.
 - **Re-read on resume (the world):** git branch and commits, PR state, CI status,
   source/dispatch state. Never checkpointed; always looked up.
 - **Workspace: ephemeral `emptyDir`,** rebuilt from git on every start. Nothing
@@ -5182,6 +5231,20 @@ do not extend its deadline. Successfully settled
 exhaustion history permits rediscovery with a fresh opaque source attempt ID;
 the successor name incorporates the settled predecessor UID, and the old run
 is retained for diagnostics. Source-issued ownership is reacquired before launch.
+
+Opt-in native resumable capacity parking (#934) extends this channel without
+changing the default. A lane's `capacityParking` policy parks a confirmed
+native exhaustion only after writers drain and a valid checkpoint and safe
+workspace proof exist. It releases the lane slot and keeps the run in
+`BlockedExternal` with a durable `status.capacityPark` record. An optional
+`source.CapacityOwnershipRetainer` capability renews and fences source ownership
+across the wait. Unsupported or unsafe parks settle through the existing
+`CapacityRecovery` handoff. An eligible checkpoint resumes in the successor only
+after a fresh valid claim matches its immutable goal, branch, lane
+compatibility, and source identity. Bounded probes with jitter honor cooldown,
+concurrency, suspension, external capacity, and ownership expiry. Cancellation,
+corruption, expired ownership, and changed authority discard the resume record.
+The operator read model projects the bounded waiting and recovery fields.
 
 A capacity-exhaustion run whose every pod — the only handle to its pod-scoped
 workspace — is gone, while the workspace-safety evidence does not prove partial

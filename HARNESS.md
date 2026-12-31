@@ -2091,8 +2091,12 @@ finite detection of an observationally indistinguishable live wedge.
 ## 7. Checkpoint, heartbeat, and publication ordering
 
 Git, PR, and CI are the durable world. Checkpoints store only what that world
-cannot tell, and keep the exact existing `Checkpoint` type — `plan` plus
-ordered `completedBriefs` of `{id, summary, commit}` — with no new fields.
+cannot tell: `plan`, ordered `completedBriefs` of `{id, summary, commit}`, and
+the consumed coordination budget (`budget.toolCallsUsed`,
+`budget.wallClockSecondsUsed`). The budget snapshot lets a capacity-parked
+resume preserve spent budgets and exclude park wait time from the wall clock.
+No other field belongs in the checkpoint, and a checkpoint never claims that
+uncommitted workspace bytes were captured.
 
 **Commit per completed brief.** For each completed integration unit: control
 validates and integrates the worker artifact and commits it in its private
@@ -2136,12 +2140,23 @@ atomicity between a forge push and Kubernetes status: those are two systems.
 Use idempotent retries and reconciliation.
 
 A mechanical-CI repair resume follows the same rule in its smallest form. What
-survives the pod is the checkpoint — `plan` plus the ordered `completedBriefs` —
-and the bounded failed-check evidence the operator recorded; the transcript
-does not survive it, and the workspace is re-seeded from the run branch, so the
-git state is fresh and the forge state is re-read. The resumed coordinator is
-handed that context as a contract in its goal, and inherits no conversation
-from the session that published the work.
+survives the pod is the checkpoint, which carries `plan`, the ordered
+`completedBriefs`, and the consumed budget, plus the bounded failed-check
+evidence the operator recorded. The transcript does not survive it, and the
+workspace is re-seeded from the run branch, so the git state is fresh and the
+forge state is re-read. The resumed coordinator is handed that context as a
+contract in its goal, and inherits no conversation from the session that
+published the work.
+
+A capacity-parking resume follows the same rule. Only an opted-in lane
+persists the capacity-exhaustion checkpoint, so a lane without capacity parking
+keeps its existing capacity ending. The operator passes the validated
+checkpoint in the goal contract and `COURIER_RESUME_CHECKPOINT_JSON`.
+Trusted control seeds the completed briefs and consumed budget, so the new
+session cannot re-use a completed brief ID or reset its budget. Provider wait
+time does not count against the wall clock or as model stagnation. If the
+checkpoint or source ownership is unavailable, the run settles through the
+existing capacity-recovery handoff instead.
 
 ## 8. Failure classification
 

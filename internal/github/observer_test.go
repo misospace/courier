@@ -60,6 +60,35 @@ func observerServer(t *testing.T, pulls func(page string) string, checks string,
 	return client, &headQuery
 }
 
+func TestResolveBranchHeadReportsSHAAndMissingBranch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/demo/git/ref/heads/work":
+			_, _ = io.WriteString(w, `{"ref":"refs/heads/work","object":{"sha":"live-sha","type":"commit"}}`)
+		case "/repos/acme/demo/git/ref/heads/absent":
+			http.NotFound(w, r)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewClient(server.URL, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := Observer{Client: client}
+	sha, found, err := observer.ResolveBranchHead(context.Background(), "acme/demo", "work")
+	if err != nil || !found || sha != "live-sha" {
+		t.Fatalf("ResolveBranchHead(work) = (%q, %v, %v), want (live-sha, true, nil)", sha, found, err)
+	}
+	sha, found, err = observer.ResolveBranchHead(context.Background(), "acme/demo", "absent")
+	if err != nil || found || sha != "" {
+		t.Fatalf("ResolveBranchHead(absent) = (%q, %v, %v), want (\"\", false, nil)", sha, found, err)
+	}
+}
+
 func TestObserveReportsPullRequestWithVerifiedIdentity(t *testing.T) {
 	client, headQuery := observerServer(t,
 		func(string) string { return "[" + verifiedPull(7, "open", "work", "sha-7") + "]" },

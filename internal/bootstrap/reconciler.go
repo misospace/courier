@@ -251,6 +251,9 @@ func desiredSpec(profile *Profile) courierv1alpha1.LaneProfileSpec {
 		Resources: profile.Resources,
 		// DeepCopy for the same reason: the managed object must never share
 		// provider-owned policy with the cached profile.
+		CapacityParking: profile.CapacityParking.DeepCopy(),
+		// DeepCopy for the same reason: the managed object must never share
+		// provider-owned policy with the cached profile.
 		CIRepair: profile.CIRepair.DeepCopy(),
 		// DeepCopy for the same reason: the managed object must never share
 		// provider-owned policy with the cached profile (#930).

@@ -182,6 +182,162 @@ spec:
                 minLength: 3
                 pattern: ^[^/]+/[^/]+$
                 type: string
+              resume:
+                description: |-
+                  Resume carries a settled capacity-exhaustion predecessor's checkpoint
+                  into its successor run (#934). It is set by materialization from the
+                  predecessor and is otherwise absent; the successor validates it only
+                  after a fresh valid claim.
+                properties:
+                  branch:
+                    description: Branch is the immutable work branch the checkpoint
+                      belongs to.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  checkpoint:
+                    description: |-
+                      Checkpoint is the bounded durable checkpoint captured at capacity
+                      exhaustion.
+                    properties:
+                      budget:
+                        description: |-
+                          Budget records the coordination budgets consumed before the checkpoint
+                          was recorded, so a capacity-parked resume preserves consumed budgets
+                          instead of resetting them. The harness writes it with the checkpoint;
+                          the operator never authors budget telemetry.
+                        properties:
+                          toolCallsUsed:
+                            description: |-
+                              ToolCallsUsed counts tool calls reserved by the coordinator and delegate
+                              sessions before this checkpoint.
+                            minimum: 0
+                            type: integer
+                          wallClockSecondsUsed:
+                            description: |-
+                              WallClockSecondsUsed counts the session-loop wall-clock seconds consumed
+                              before this checkpoint, excluding provider-capacity park wait time.
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        type: object
+                      completedBriefs:
+                        description: CompletedBriefs are the delegation units finished
+                          so far, in order.
+                        items:
+                          description: Brief is a completed delegation unit recorded
+                            in the checkpoint.
+                          properties:
+                            commit:
+                              description: Commit is the pushed commit produced by
+                                the brief, if any.
+                              type: string
+                            id:
+                              description: ID identifies the brief within the run.
+                              type: string
+                            summary:
+                              description: |-
+                                Summary is the objective/outcome of the brief; it also serves as the
+                                recovery record when the checkpoint is lost and only git remains.
+                              type: string
+                          required:
+                          - id
+                          - summary
+                          type: object
+                        type: array
+                      plan:
+                        description: Plan is the coordinator's working plan.
+                        type: string
+                    type: object
+                  checkpointDigest:
+                    description: CheckpointDigest is the canonical sha256 of Checkpoint.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
+                  goalDigest:
+                    description: GoalDigest identifies the immutable objective carried
+                      by this checkpoint.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
+                  headSHA:
+                    description: |-
+                      HeadSHA is the head observed when the parked attempt resolved its head.
+                      Empty means the mode resolved no head commit at claim time.
+                    maxLength: 64
+                    type: string
+                  laneCompatDigest:
+                    description: |-
+                      LaneCompatDigest is the canonical sha256 of the predecessor lane's
+                      model/context compatibility inputs.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
+                  lastCommit:
+                    description: LastCommit is the last remote-confirmed commit recorded
+                      at the park.
+                    maxLength: 64
+                    type: string
+                  mode:
+                    description: Mode is the immutable run mode the checkpoint belongs
+                      to.
+                    enum:
+                    - resolve-issue
+                    - fix-pr
+                    - contribute
+                    - rebase
+                    type: string
+                  parkedAt:
+                    description: ParkedAt is when the predecessor's park began, carried
+                      for audit.
+                    format: date-time
+                    type: string
+                  pr:
+                    description: PR is the predecessor's pull request identity when
+                      recorded.
+                    maxLength: 256
+                    type: string
+                  predecessorUID:
+                    description: PredecessorUID is the settled predecessor CoderRun's
+                      UID.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                  ref:
+                    description: Ref is the immutable issue or pull request number.
+                    type: integer
+                  repo:
+                    description: Repo is the immutable target repository.
+                    maxLength: 253
+                    minLength: 3
+                    type: string
+                  source:
+                    description: Source is the immutable source adapter name.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                  sourceAgent:
+                    description: SourceAgent is the immutable source agent binding
+                      when set.
+                    maxLength: 128
+                    type: string
+                  workIdentity:
+                    description: |-
+                      WorkIdentity is the source-normalized work identity when the adapter
+                      provides one.
+                    maxLength: 256
+                    type: string
+                  workRepo:
+                    description: WorkRepo is the immutable contribution fork repository
+                      when set.
+                    maxLength: 253
+                    type: string
+                required:
+                - branch
+                - checkpoint
+                - checkpointDigest
+                - mode
+                - predecessorUID
+                - repo
+                - source
+                type: object
               source:
                 description: |-
                   Source names the adapter that created this run
@@ -286,6 +442,151 @@ spec:
                   Branch is the observed work branch. Resolve-issue runs derive it from the
                   repository and issue; fix-pr runs adopt the branch attached to the PR.
                 type: string
+              capacityPark:
+                description: |-
+                  CapacityPark is the durable resumable-capacity-park record (#934).
+                  Nil means the run has no capacity park; an opt-in lane's confirmation
+                  writes it so the wait, checkpoint validity, wake attempts, and recovery
+                  result stay observable across pod deletion and controller restart.
+                properties:
+                  branch:
+                    description: Branch is the work branch recorded at park entry.
+                    maxLength: 253
+                    type: string
+                  checkpointDigest:
+                    description: CheckpointDigest is the canonical sha256 identity
+                      of the checkpoint.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
+                  checkpointValid:
+                    description: |-
+                      CheckpointValid records whether a trusted, bounded checkpoint existed
+                      when the park was entered and still matches its digest.
+                    type: boolean
+                  headSHA:
+                    description: HeadSHA is the resolved head recorded at park entry.
+                    maxLength: 64
+                    type: string
+                  laneCompatDigest:
+                    description: |-
+                      LaneCompatDigest is the canonical sha256 of the lane's model/context
+                      compatibility inputs captured at park entry.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
+                  lastCommit:
+                    description: LastCommit is the last remote-confirmed commit recorded
+                      at park entry.
+                    maxLength: 64
+                    type: string
+                  lastRecoveryAt:
+                    description: LastRecoveryAt is when RecoveryResult was recorded.
+                    format: date-time
+                    type: string
+                  lastWakeAt:
+                    description: LastWakeAt is when the most recent wake was recorded.
+                    format: date-time
+                    type: string
+                  lastWakeReason:
+                    description: LastWakeReason is the bounded reason for the most
+                      recent wake.
+                    maxLength: 64
+                    type: string
+                  maxWakeAttempts:
+                    description: MaxWakeAttempts is the bounded wake budget captured
+                      at park entry.
+                    minimum: 0
+                    type: integer
+                  nextProbeAt:
+                    description: NextProbeAt is the next bounded provider-scoped probe
+                      time.
+                    format: date-time
+                    type: string
+                  ownershipExpiresAt:
+                    description: |-
+                      OwnershipExpiresAt is when the retained ownership proof expires unless
+                      renewed. Present only for retained ownership.
+                    format: date-time
+                    type: string
+                  parkedAt:
+                    description: |-
+                      ParkedAt is when writers were verified drained and the run entered the
+                      park. It is preserved across repeated exhaustions of the same run.
+                    format: date-time
+                    type: string
+                  recoveryResult:
+                    description: |-
+                      RecoveryResult is the closed, bounded result of the park's recovery:
+                      resumed, fallback-settled, checkpoint-invalid, operator-cancelled,
+                      park-expired, wake-budget-exhausted, stale-authority, or checkpoint-corrupt.
+                    maxLength: 128
+                    type: string
+                  resumeEligible:
+                    description: |-
+                      ResumeEligible reports that the existing handoff settled the source
+                      attempt while preserving this checkpoint for a fresh-claim successor.
+                    type: boolean
+                  sourceGeneration:
+                    description: |-
+                      SourceGeneration is the opaque source generation/receipt identity
+                      reported by the retention capability, bounded and non-secret.
+                    maxLength: 128
+                    type: string
+                  sourceOwnership:
+                    description: |-
+                      SourceOwnership is the source-ownership posture: retained across the
+                      wait, settled through the existing handoff, or none.
+                    enum:
+                    - retained
+                    - settled
+                    - none
+                    type: string
+                  sourceReceiptDigest:
+                    description: |-
+                      SourceReceiptDigest is the sha256 of the source receipt used for
+                      ownership retention; the raw receipt never enters this record.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
+                  state:
+                    description: State is the park lifecycle phase.
+                    enum:
+                    - parked
+                    - resuming
+                    - resumed
+                    - settling
+                    - settled
+                    - discarded
+                    type: string
+                  updatedAt:
+                    description: UpdatedAt is when the park record last changed.
+                    format: date-time
+                    type: string
+                  waitReason:
+                    description: WaitReason is the bounded operator-facing reason
+                      the park is waiting.
+                    maxLength: 64
+                    type: string
+                  wakeAttempts:
+                    description: WakeAttempts counts bounded relaunches this park
+                      consumed.
+                    minimum: 0
+                    type: integer
+                  workState:
+                    description: |-
+                      WorkState is the trusted workspace-safety state recorded at park entry:
+                      empty or pushed means no uncommitted workspace bytes are claimed as
+                      captured; anything else is ineligible.
+                    maxLength: 32
+                    type: string
+                  writersDrained:
+                    description: |-
+                      WritersDrained records that every run writer/delegate was verified
+                      stopped before capacity was released.
+                    type: boolean
+                required:
+                - checkpointValid
+                - parkedAt
+                - state
+                type: object
               checkFingerprint:
                 description: |-
                   CheckFingerprint is the operator's compact identity of the last all-green
@@ -299,6 +600,27 @@ spec:
                 description: Checkpoint is the compact resumable state written by
                   the harness.
                 properties:
+                  budget:
+                    description: |-
+                      Budget records the coordination budgets consumed before the checkpoint
+                      was recorded, so a capacity-parked resume preserves consumed budgets
+                      instead of resetting them. The harness writes it with the checkpoint;
+                      the operator never authors budget telemetry.
+                    properties:
+                      toolCallsUsed:
+                        description: |-
+                          ToolCallsUsed counts tool calls reserved by the coordinator and delegate
+                          sessions before this checkpoint.
+                        minimum: 0
+                        type: integer
+                      wallClockSecondsUsed:
+                        description: |-
+                          WallClockSecondsUsed counts the session-loop wall-clock seconds consumed
+                          before this checkpoint, excluding provider-capacity park wait time.
+                        format: int64
+                        minimum: 0
+                        type: integer
+                    type: object
                   completedBriefs:
                     description: CompletedBriefs are the delegation units finished
                       so far, in order.
