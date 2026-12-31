@@ -2700,7 +2700,7 @@ func TestEnvtestCIParkNoChangeRetryBoundAppliesToRequeues(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -2780,7 +2780,7 @@ func TestEnvtestCIParkRepairClearsRetryAnchor(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -2872,7 +2872,7 @@ func TestEnvtestCIParkCapacityWaitSurvivesReviewWindowExpiry(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -2979,7 +2979,7 @@ func TestEnvtestCIParkFailureSettlementSurvivesReviewWindowExpiry(t *testing.T) 
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -3061,7 +3061,7 @@ func TestEnvtestCIParkFailureSettleFlapParksAtTheReviewWindow(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -3134,7 +3134,7 @@ func TestEnvtestCIParkAlternatingFailuresHitTheParkWindow(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})
@@ -3197,7 +3197,7 @@ func TestEnvtestCIParkExpiryParkAfterRepairSettlesSourceSide(t *testing.T) {
 	h.reconciler.PRHeadResolver = ExistingPRHeadResolverFunc(func(_ context.Context, run *courierv1alpha1.CoderRun) (HeadRef, error) {
 		return HeadRef{Repo: run.Spec.Repo, Branch: "refs/pull/14/head", SHA: "sha-1"}, nil
 	})
-	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+	h.reconciler.PRFeedback = PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 		return PRFeedbackEvidence{}, transientResolutionError{}
 	})
 	h.park("sha-1", CheckObservation{Name: "build", State: CheckStatePending})

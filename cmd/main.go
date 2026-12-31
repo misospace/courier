@@ -1468,6 +1468,22 @@ type reviewerFollowUpCommenter struct {
 
 var _ controller.ReviewerFollowUpPoster = reviewerFollowUpCommenter{}
 
+// FollowUpPublisher reports the forge login the follow-up identity's own
+// credential authenticates as for the repository, resolved through the same
+// provider that posts the notice (#1206). The settlement reads it back as the
+// trusted origin of the run's follow-up comment; a provider that cannot answer
+// leaves the identity unestablished, and no comment is exempted.
+func (c reviewerFollowUpCommenter) FollowUpPublisher(ctx context.Context, repo string) (string, error) {
+	if repo == "" {
+		return "", fmt.Errorf("reviewer follow-up: run has no repository")
+	}
+	provider, err := c.observer.ProviderForRepository(repo)
+	if err != nil {
+		return "", fmt.Errorf("reviewer follow-up: %w", err)
+	}
+	return provider.AuthenticatedPublisher(ctx)
+}
+
 func (c reviewerFollowUpCommenter) PostReviewerFollowUp(ctx context.Context, repo string, number int, body string) error {
 	if repo == "" {
 		return fmt.Errorf("reviewer follow-up: run has no repository")

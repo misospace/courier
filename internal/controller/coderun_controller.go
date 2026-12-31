@@ -2487,7 +2487,14 @@ func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *cou
 	if err := r.patchStatus(ctx, before, run); err != nil {
 		return ctrl.Result{}, err
 	}
-	body := reviewerFollowUpNotice(evidence, r.reviewerFollowUpBound())
+	body := reviewerFollowUpNotice(forge.StatusNoticeBinding{
+		Type:  forge.StatusNoticeTypeReviewerFollowUp,
+		RunID: run.Name,
+		Repo:  run.Spec.Repo,
+		Ref:   number,
+		Head:  headSHA,
+		At:    run.Status.ReviewerFollowUp.At.Time.UTC().Format(time.RFC3339),
+	}, evidence, r.reviewerFollowUpBound())
 	if err := r.ReviewerFollowUp.PostReviewerFollowUp(ctx, run.Spec.Repo, number, body); err != nil {
 		log.FromContext(ctx).V(1).Info("reviewer follow-up post failed; ending as an operational failure",
 			"run", run.Name, "pr", pr, "error", err.Error())
@@ -2574,7 +2581,8 @@ func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
 // only retry this read re-offer it — the first settle under its bounded
 // window, the bounded follow-up under its bound, the durable report retry
 // under its cadence — while a permanent failure ends the run as an
-// operational failure (#1225).
+// operational failure (#1225). The reading carries the run's trusted notice
+// context (#1206), so its verified reviewer follow-up is not participant feedback.
 func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, error) {
 	if r.PRFeedback == nil {
 		return PRFeedbackEvidence{}, errors.New("no pull-request feedback resolver is configured")
@@ -2583,13 +2591,46 @@ func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *cour
 	if err != nil || number <= 0 {
 		return PRFeedbackEvidence{}, fmt.Errorf("invalid pull request reference %q", pr)
 	}
-	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA)
+	notices := r.noChangeNoticeContext(ctx, run, number)
+	evidence, err := r.PRFeedback.PRFeedback(ctx, run.Spec.Repo, number, headSHA, notices)
 	if err != nil {
 		log.FromContext(ctx).V(1).Info("no-change feedback evidence unavailable; failing closed",
 			"run", run.Name, "error", err.Error())
 		return PRFeedbackEvidence{}, err
 	}
 	return evidence, nil
+}
+
+// noChangeNoticeContext assembles the trusted publication context a no-change
+// reading applies to its own status notices (#1206): the run's recorded
+// reviewer follow-up generation and head, and the posting credential's own
+// authenticated publisher. A run without a recorded follow-up, a deployment
+// without a follow-up channel, or a publisher the posting credential cannot
+// resolve yields an empty or partial context, and the reading exempts nothing
+// — every newer comment keeps standing as feedback.
+func (r *CoderRunReconciler) noChangeNoticeContext(ctx context.Context, run *courierv1alpha1.CoderRun, ref int) PRFeedbackNotices {
+	record := run.Status.ReviewerFollowUp
+	if record == nil || r.ReviewerFollowUp == nil {
+		return PRFeedbackNotices{}
+	}
+	notices := PRFeedbackNotices{
+		RunID:        run.Name,
+		Ref:          ref,
+		FollowUpAt:   record.At.Time.UTC().Format(time.RFC3339),
+		FollowUpHead: strings.TrimSpace(record.HeadSHA),
+	}
+	publisher, ok := r.ReviewerFollowUp.(ReviewerFollowUpPublisher)
+	if !ok {
+		return notices
+	}
+	login, err := publisher.FollowUpPublisher(ctx, run.Spec.Repo)
+	if err != nil {
+		log.FromContext(ctx).V(1).Info("reviewer follow-up publisher identity unresolved; no notice will be exempted",
+			"run", run.Name, "error", err.Error())
+		return notices
+	}
+	notices.Publisher = strings.TrimSpace(login)
+	return notices
 }
 
 // enrichTerminalPR best-effort refreshes the observed PR for a run that

@@ -42,7 +42,7 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 	}{
 		{
 			name: "resolved reading settles already-addressed",
-			resolver: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+			resolver: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string, _ PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				if repo != "acme/widgets" || number != 42 || headSHA != "abc" {
 					t.Errorf("resolver read %q #%d head %q, want acme/widgets #42 head abc", repo, number, headSHA)
 				}
@@ -55,7 +55,7 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 		},
 		{
 			name: "unresolved reading returns the item for repair",
-			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{Verdict: PRFeedbackUnresolved, Evidence: unresolvedEvidence}, nil
 			}),
 			wantPhase:         courierv1alpha1.PhaseFailed,
@@ -65,7 +65,7 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 		},
 		{
 			name: "newer Courier decision notice ends as no progress",
-			resolver: PRFeedbackResolverFunc(func(_ context.Context, repo string, _ int, headSHA string) (PRFeedbackEvidence, error) {
+			resolver: PRFeedbackResolverFunc(func(_ context.Context, repo string, _ int, headSHA string, _ PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				return feedbackWithDecisionNotice(repo, headSHA), nil
 			}),
 			wantPhase:  courierv1alpha1.PhaseFailed,
@@ -74,7 +74,7 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 		},
 		{
 			name: "unknown reading ends as no progress",
-			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{Verdict: PRFeedbackUnknown, Evidence: "forge list-reviews: no review decision on head abc; 1 review(s) observed; only an approved review decision settles resolution"}, nil
 			}),
 			wantPhase:  courierv1alpha1.PhaseFailed,
@@ -83,7 +83,7 @@ func TestDeclaredNoChangeSettlesOnlyOnResolvedForgeEvidence(t *testing.T) {
 		},
 		{
 			name: "failed read ends as an operational failure",
-			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			resolver: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{}, errors.New("forge list-reviews unavailable")
 			}),
 			wantPhase:         courierv1alpha1.PhaseFailed,
@@ -176,7 +176,7 @@ func TestDeclaredNoChangeSettleTransientReadKeepsVerificationWait(t *testing.T) 
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			reads++
 			if reads <= 2 {
 				return PRFeedbackEvidence{}, transientResolutionError{}
@@ -258,7 +258,7 @@ func TestDeclaredNoChangeSettleTransientReadBoundedFailsOperational(t *testing.T
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			reads++
 			return PRFeedbackEvidence{}, transientResolutionError{}
 		}),
@@ -345,7 +345,7 @@ func TestDeclaredNoChangeRetryWindowBoundsPendingCIWake(t *testing.T) {
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     observer,
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			reads++
 			return PRFeedbackEvidence{}, transientResolutionError{}
 		}),
@@ -428,7 +428,7 @@ func TestDeclaredNoChangeRetryWindowBoundsFailedObservationWake(t *testing.T) {
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     observer,
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			return PRFeedbackEvidence{}, transientResolutionError{}
 		}),
 		Now: func() time.Time { return now },
@@ -509,7 +509,7 @@ func TestDeclaredNoChangeRetryWindowYieldsToStartedFollowUp(t *testing.T) {
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     observer,
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			reads++
 			if reads == 1 {
 				return PRFeedbackEvidence{}, transientResolutionError{}
@@ -585,7 +585,7 @@ func TestReviewerFollowUpBoundBoundsFailedObservationWake(t *testing.T) {
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     observer,
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
 		}),
 		ReviewerFollowUp: followUp,
@@ -669,7 +669,7 @@ func TestDeclaredNoChangeFollowUpAlreadyPostedPostsNothing(t *testing.T) {
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: "forge list-reviews: comment-only reviewer feedback followed by a comment from the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; a reviewer decision on the questions is pending", ReviewerFollowUpPosted: true}, nil
 		}),
 		ReviewerFollowUp: followUp,
@@ -718,7 +718,7 @@ func TestDeclaredNoChangeReofferOnUnchangedEvidenceReturnsForRepair(t *testing.T
 			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 			StatusWriter: status.KubePatchWriter{Client: client},
 			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				reads++
 				return PRFeedbackEvidence{Verdict: PRFeedbackUnknown, Evidence: "forge list-reviews: no review decision on head abc; 1 review(s) observed; only an approved review decision settles resolution"}, nil
 			}),
@@ -766,7 +766,7 @@ func TestDeclaredNoChangeAlreadyAddressedReportRetriesWithSameEvidence(t *testin
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string, _ PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			if repo != "acme/widgets" || number != 42 || headSHA != "abc" {
 				t.Errorf("resolver read %q #%d head %q, want acme/widgets #42 head abc", repo, number, headSHA)
 			}
@@ -881,7 +881,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryReReadsForge(t *testing.T) {
 				Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 				StatusWriter: status.KubePatchWriter{Client: client},
 				Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-				PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+				PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 					reads++
 					if reads == 1 {
 						return PRFeedbackEvidence{Verdict: PRFeedbackResolved, Evidence: resolvedEvidence}, nil
@@ -952,7 +952,7 @@ func feedbackWithDecisionNotice(repo, headSHA string) PRFeedbackEvidence {
 		Author: "courier[bot]", CreatedAt: "2026-02-05T04:06:00Z", UpdatedAt: "2026-02-05T04:06:00Z",
 		Body: forge.CourierNoticeMarkerPrefix + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->\n\n**Courier needs a decision** (run earlier-attempt)",
 	}}
-	return ClassifyPRFeedback(repo, reviews, comments, nil, headSHA, PRFeedbackTrust{})
+	return ClassifyPRFeedback(repo, reviews, comments, nil, headSHA, PRFeedbackTrust{}, PRFeedbackNotices{})
 }
 
 // A forge read that never completed on the durable already-addressed report
@@ -975,7 +975,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryTransientRereadRequeues(t *testing
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			reads++
 			if reads == 1 {
 				return PRFeedbackEvidence{Verdict: PRFeedbackResolved, Evidence: resolvedEvidence}, nil
@@ -1046,7 +1046,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryFallsBackToClaimHead(t *testing.T)
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     fakeWorldObserver{observation: greenObservation("legacy-head", "check-a")},
-		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string, _ PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			if repo != "acme/widgets" || number != 42 || headSHA != "legacy-head" {
 				t.Errorf("resolver read %q #%d head %q, want acme/widgets #42 head legacy-head", repo, number, headSHA)
 			}
@@ -1136,7 +1136,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryRevalidatesCI(t *testing.T) {
 				Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 				StatusWriter: status.KubePatchWriter{Client: client},
 				Observer:     &switchingWorldObserver{settle: greenObservation("abc", "test"), retry: tt.retryWorld, retryErr: tt.retryErr},
-				PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+				PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 					return PRFeedbackEvidence{Verdict: PRFeedbackResolved, Evidence: resolvedEvidence}, nil
 				}),
 			}
@@ -1224,7 +1224,7 @@ func TestDeclaredNoChangeAlreadyAddressedRetryWithoutObserverFails(t *testing.T)
 		Client:       client,
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			return PRFeedbackEvidence{Verdict: PRFeedbackResolved, Evidence: evidence}, nil
 		}),
 	}
@@ -1391,11 +1391,11 @@ func TestDeclaredNoChangeTrustedReviewerTimeline(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var settledEvidence string
-			resolver := PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+			resolver := PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string, _ PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				if repo != timelineRepo || number != 359 || headSHA != timelineHead {
 					t.Errorf("resolver read %q #%d head %q, want %q #359 head %s", repo, number, headSHA, timelineRepo, timelineHead)
 				}
-				classified := ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, PRFeedbackTrust{Policy: tt.policy, Author: timelineAuthor})
+				classified := ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, PRFeedbackTrust{Policy: tt.policy, Author: timelineAuthor}, PRFeedbackNotices{})
 				settledEvidence = classified.Evidence
 				return classified, nil
 			})
@@ -1510,7 +1510,7 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 			StatusWriter: status.KubePatchWriter{Client: client},
 			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
 			}),
 		}
@@ -1544,7 +1544,7 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 			StatusWriter: status.KubePatchWriter{Client: client},
 			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
 			}),
 			ReviewerFollowUp: followUp,
@@ -1593,7 +1593,7 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 			StatusWriter: status.KubePatchWriter{Client: client},
 			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
 			}),
 			ReviewerFollowUp: followUp,
@@ -1622,7 +1622,7 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 			StatusWriter: status.KubePatchWriter{Client: client},
 			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-			PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string) (PRFeedbackEvidence, error) {
+			PRFeedback: PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string, _ PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				reads++
 				if repo != "acme/widgets" || number != 42 || headSHA != "abc" {
 					t.Errorf("resolver read %q #%d head %q, want acme/widgets #42 head abc", repo, number, headSHA)
@@ -1653,8 +1653,9 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 		if !strings.Contains(body, "abc") || !strings.Contains(body, answeredEvidence) {
 			t.Fatalf("notice body = %q, want it rendered from the trusted fields (head and evidence)", body)
 		}
-		if firstLine, _, _ := strings.Cut(body, "\n"); firstLine != reviewerFollowUpNoticeMarker {
-			t.Fatalf("notice first line = %q, want the Courier notice marker %q", firstLine, reviewerFollowUpNoticeMarker)
+		binding, ok := forge.ParseStatusNoticeBinding(body)
+		if !ok || binding.Type != forge.StatusNoticeTypeReviewerFollowUp || binding.RunID != "run" || binding.Repo != "acme/widgets" || binding.Ref != 42 || binding.Head != "abc" {
+			t.Fatalf("notice binding = %#v (valid=%t), want a reviewer-follow-up marker bound to this run and PR", binding, ok)
 		}
 		if strings.Contains(body, "the worker answered") {
 			t.Fatalf("notice body = %q, want the claim kept to the evidence shape, never that the questions were answered", body)
@@ -1684,7 +1685,7 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 			StatusWriter: status.KubePatchWriter{Client: client},
 			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				reads++
 				if reads == 1 {
 					return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
@@ -1721,7 +1722,7 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 			StatusWriter: status.KubePatchWriter{Client: client},
 			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				reads++
 				if reads == 1 {
 					return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
@@ -1758,7 +1759,7 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 			StatusWriter: status.KubePatchWriter{Client: client},
 			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				reads++
 				if reads == 1 {
 					return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
@@ -1800,7 +1801,7 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 			StatusWriter: status.KubePatchWriter{Client: client},
 			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				reads++
 				switch reads {
 				case 1:
@@ -1867,7 +1868,7 @@ func TestDeclaredNoChangeAnsweredQuestionsTakeBoundedReviewerFollowUp(t *testing
 			Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 			StatusWriter: status.KubePatchWriter{Client: client},
 			Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+			PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 				reads++
 				if reads == 1 {
 					return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
@@ -1919,7 +1920,7 @@ func TestDeclaredNoChangeReviewerFollowUpBoundEndsAsNoProgress(t *testing.T) {
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
 		}),
 		ReviewerFollowUp: followUp,
@@ -1990,7 +1991,7 @@ func TestDeclaredNoChangeReviewerFollowUpSettlesResolvedWakeAfterBound(t *testin
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			reads++
 			if reads == 1 {
 				return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
@@ -2065,7 +2066,7 @@ func TestDeclaredNoChangeReviewerFollowUpBoundEndsWithUnsettledChecks(t *testing
 					Head:   "abc",
 					Checks: []CheckObservation{{Name: "check-a", State: CheckStatePending}},
 				}},
-				PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+				PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 					reads++
 					return PRFeedbackEvidence{}, nil
 				}),
@@ -2166,7 +2167,7 @@ func TestDeclaredNoChangeFailureReportRetriesWithSameReason(t *testing.T) {
 		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
 		StatusWriter: status.KubePatchWriter{Client: client},
 		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
-		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string) (PRFeedbackEvidence, error) {
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
 			return PRFeedbackEvidence{Verdict: PRFeedbackUnresolved, Evidence: unresolvedEvidence}, nil
 		}),
 	}
@@ -2212,3 +2213,449 @@ func TestDeclaredNoChangeFailureReportRetriesWithSameReason(t *testing.T) {
 		t.Fatalf("LifecycleReported = %#v, want True/Published after the retry", cond)
 	}
 }
+
+// verifiedFollowUpPoster is the reviewer follow-up write seam of a run whose
+// posting identity also answers the trusted-origin identity seam (#1206): the
+// forge login the notice is attributed to, resolved the way the posting
+// credential itself answers. An empty publisher models a posting identity that
+// cannot vouch for itself, which leaves the notice unestablished and exempts no
+// comment.
+type verifiedFollowUpPoster struct {
+	fakeReviewerFollowUp
+	publisher string
+}
+
+func (f *verifiedFollowUpPoster) FollowUpPublisher(context.Context, string) (string, error) {
+	if strings.TrimSpace(f.publisher) == "" {
+		return "", errors.New("follow-up identity cannot vouch for itself")
+	}
+	return f.publisher, nil
+}
+
+// followUpNoticeCase is one fence-boundary case for the run's own trusted
+// reviewer follow-up notice (#1206). The zero case is the verified notice
+// exactly as the producer posted it.
+type followUpNoticeCase struct {
+	// rebind re-renders the captured notice with altered binding fields and
+	// the payload intact — a well-formed notice from another context.
+	rebind func(forge.StatusNoticeBinding) forge.StatusNoticeBinding
+	// editBody alters the notice payload, so the body no longer digests to
+	// the marker's digest.
+	editBody bool
+	// mutateFromRead applies rebind/editBody only from that resolver read
+	// onward (zero applies them to every read), modeling an edit that lands
+	// between the settlement and the report retry.
+	mutateFromRead int
+	// noticeAuthor overrides the login the notice comment is attributed to.
+	noticeAuthor string
+	// noticeUpdated overrides the forge-reported update time of the notice.
+	noticeUpdated string
+	// noticeUntimed models a forge response reporting neither the notice's
+	// publication nor its update time.
+	noticeUntimed bool
+	// humanAfter adds a human comment newer than the approval beside the
+	// notice.
+	humanAfter bool
+}
+
+// followUpNoticeResolver classifies the real forge shape through the real
+// classifier (#1206): the answered comment-only question round holds until
+// the producer's notice is captured, and the listing then also carries the
+// reviewer's approval — timed after the answered read and before the notice's
+// delayed delivery — and the notice exactly as the producer posted it, with
+// the case's mutation applied. The notices parameter is the controller's own
+// trusted context, built from the durable record and the posting identity.
+func followUpNoticeResolver(poster *verifiedFollowUpPoster, tc followUpNoticeCase, noticesSeen *[]PRFeedbackNotices) PRFeedbackResolverFunc {
+	reads := 0
+	return PRFeedbackResolverFunc(func(_ context.Context, repo string, number int, headSHA string, notices PRFeedbackNotices) (PRFeedbackEvidence, error) {
+		reads++
+		if noticesSeen != nil {
+			*noticesSeen = append(*noticesSeen, notices)
+		}
+		reviews := []forge.Review{{
+			Author: "reviewer", AuthorAssociation: "MEMBER", State: "COMMENTED",
+			Commit: headSHA, SubmittedAt: "2026-02-05T04:00:00Z",
+		}}
+		comments := []forge.Comment{{
+			Author: "fix-author", Body: "answered the reviewer's questions",
+			CreatedAt: "2026-02-05T04:01:00Z", UpdatedAt: "2026-02-05T04:01:00Z",
+		}}
+		if poster.posts > 0 {
+			body := poster.bodies[0]
+			if (tc.rebind != nil || tc.editBody) && (tc.mutateFromRead == 0 || reads >= tc.mutateFromRead) {
+				if tc.rebind != nil {
+					if binding, ok := forge.ParseStatusNoticeBinding(body); ok {
+						_, payload, _ := strings.Cut(body, "\n")
+						body = forge.StatusNoticeMarkerLine(tc.rebind(binding)) + "\n" + payload
+					}
+				}
+				if tc.editBody {
+					firstLine, payload, _ := strings.Cut(body, "\n")
+					body = firstLine + "\n" + payload + " (edited)"
+				}
+			}
+			author := tc.noticeAuthor
+			if author == "" {
+				author = "courier-bot"
+			}
+			created, updated := "2026-02-05T04:04:00Z", "2026-02-05T04:04:00Z"
+			if tc.noticeUpdated != "" {
+				updated = tc.noticeUpdated
+			}
+			if tc.noticeUntimed {
+				created, updated = "", ""
+			}
+			comments = append(comments, forge.Comment{Author: author, Body: body, CreatedAt: created, UpdatedAt: updated})
+			if tc.humanAfter {
+				comments = append(comments, forge.Comment{
+					Author: "human-reviewer", Body: "also check the migration script",
+					CreatedAt: "2026-02-05T04:05:00Z", UpdatedAt: "2026-02-05T04:05:00Z",
+				})
+			}
+			reviews = append(reviews, forge.Review{
+				Author: "approver", AuthorAssociation: "MEMBER", State: "APPROVED",
+				Commit: headSHA, SubmittedAt: "2026-02-05T04:03:00Z",
+			})
+		}
+		return ClassifyPRFeedback(repo, reviews, comments, nil, headSHA, PRFeedbackTrust{Author: "fix-author"}, notices), nil
+	})
+}
+
+// The trusted status notice (#1206): the run's own reviewer follow-up notice —
+// the one Courier write inside the settlement lifecycle — is traced through
+// its real producer. The answered round posts the notice through the configured
+// seam; the reviewer's approval lands between that answered read and the
+// notice's delayed delivery; and the settlement reading classifies the listing
+// through the real classifier with the controller's trusted context, so the
+// verified notice never fences the approval and the already-addressed outcome
+// settles and republishes on the report retry.
+func TestDeclaredNoChangeSettlesPastVerifiedReviewerFollowUpNotice(t *testing.T) {
+	item := &admissionSource{reportErrors: []error{errors.New("transient report failure")}}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	client := phaseClient(t, run)
+	poster := &verifiedFollowUpPoster{publisher: "courier-bot"}
+	var noticesSeen []PRFeedbackNotices
+	reconciler := &CoderRunReconciler{
+		Client:           client,
+		Sources:          NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter:     status.KubePatchWriter{Client: client},
+		Observer:         fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+		PRFeedback:       followUpNoticeResolver(poster, followUpNoticeCase{}, &noticesSeen),
+		ReviewerFollowUp: poster,
+	}
+	// The first reconcile establishes the green fingerprint; the settlement
+	// wake reads the answered round and posts the notice; the follow-up wake
+	// reads the approval and the delivered notice, settles, and fails to
+	// report.
+	for pass := 0; pass < 3; pass++ {
+		if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+			t.Fatalf("Reconcile() pass %d error = %v", pass, err)
+		}
+	}
+	if poster.posts != 1 {
+		t.Fatalf("follow-up posts = %d, want exactly one", poster.posts)
+	}
+	var settled courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &settled); err != nil {
+		t.Fatalf("get run after settlement: %v", err)
+	}
+	if settled.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
+		t.Fatalf("phase = %q, want the verified notice past fencing the approval into AwaitingReview", settled.Status.Phase)
+	}
+	if settled.Status.ReviewerFollowUp == nil {
+		t.Fatal("ReviewerFollowUp = nil, want the durable record to stand")
+	}
+	recordedAt := settled.Status.ReviewerFollowUp.At.Time.UTC().Format(time.RFC3339)
+
+	// The producer's notice carries the trusted binding: its type, run,
+	// repository, reference, head, and generating generation, and its body
+	// digests to the marker's digest.
+	binding, ok := forge.ParseStatusNoticeBinding(poster.bodies[0])
+	if !ok {
+		t.Fatalf("posted notice first line = %q, want a trusted status notice marker", firstLineOf(poster.bodies[0]))
+	}
+	if binding.Type != forge.StatusNoticeTypeReviewerFollowUp || binding.RunID != "run" ||
+		binding.Repo != "acme/widgets" || binding.Ref != 42 || binding.Head != "abc" || binding.At != recordedAt {
+		t.Fatalf("notice binding = %#v, want the reviewer-followup binding for this run, PR, head, and generation", binding)
+	}
+	if forge.StatusNoticeBodyDigest(poster.bodies[0]) != binding.Digest {
+		t.Fatal("posted notice body does not digest to its marker's digest")
+	}
+
+	// The controller's trusted context carried the recording identity, run,
+	// reference, generation, head, and the posting credential's publisher.
+	if len(noticesSeen) < 2 {
+		t.Fatalf("notices seen = %d, want the settlement reads recorded", len(noticesSeen))
+	}
+	notices := noticesSeen[1]
+	if notices.Publisher != "courier-bot" || notices.RunID != "run" || notices.Ref != 42 ||
+		notices.FollowUpAt != recordedAt || notices.FollowUpHead != "abc" {
+		t.Fatalf("notices context = %#v, want the recorded follow-up identity under the posting publisher", notices)
+	}
+	if len(item.reports) != 1 || item.reports[0].Result != source.ResultAlreadyAddressed {
+		t.Fatalf("reports = %#v, want the failed already-addressed report", item.reports)
+	}
+	cond := apimeta.FindStatusCondition(settled.Status.Conditions, lifecycleReportedCondition)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != lifecycleReportPendingAlreadyAddressedReason {
+		t.Fatalf("LifecycleReported = %#v, want the pending already-addressed condition after the failed report", cond)
+	}
+
+	// The report retry re-reads the forge with the verified notice still in
+	// the listing and republishes the fresh evidence — never the stored claim.
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("retry Reconcile() error = %v", err)
+	}
+	var updated courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &updated); err != nil {
+		t.Fatalf("get run after retry: %v", err)
+	}
+	if updated.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
+		t.Fatalf("phase = %q, want the retry to hold AwaitingReview", updated.Status.Phase)
+	}
+	if len(item.reports) != 2 {
+		t.Fatalf("reports = %#v, want the failed settle report and exactly one retry report", item.reports)
+	}
+	retry := item.reports[1]
+	if retry.Result != source.ResultAlreadyAddressed || retry.State != source.StateInReview {
+		t.Fatalf("retry report = %#v, want the fresh already-addressed report", retry)
+	}
+	if !strings.Contains(retry.Evidence, "1 approval(s)") {
+		t.Fatalf("retry evidence = %q, want the fresh resolved reading", retry.Evidence)
+	}
+	cond = apimeta.FindStatusCondition(updated.Status.Conditions, lifecycleReportedCondition)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != lifecycleReportPublishedReason {
+		t.Fatalf("LifecycleReported = %#v, want True/Published after the retry", cond)
+	}
+}
+
+// A notice edited in place between the settlement and the report retry fails
+// the retry's fresh re-read: the verified notice is no longer the published
+// body's proof, the stale already-addressed claim is never republished, and
+// the run parks (#1206).
+func TestDeclaredNoChangeFollowUpNoticeRetryReReadsTrust(t *testing.T) {
+	item := &admissionSource{reportErrors: []error{errors.New("transient report failure")}}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	client := phaseClient(t, run)
+	poster := &verifiedFollowUpPoster{publisher: "courier-bot"}
+	reconciler := &CoderRunReconciler{
+		Client:           client,
+		Sources:          NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter:     status.KubePatchWriter{Client: client},
+		Observer:         fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+		PRFeedback:       followUpNoticeResolver(poster, followUpNoticeCase{editBody: true, mutateFromRead: 3}, nil),
+		ReviewerFollowUp: poster,
+	}
+	for pass := 0; pass < 3; pass++ {
+		if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+			t.Fatalf("Reconcile() pass %d error = %v", pass, err)
+		}
+	}
+	var settled courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &settled); err != nil {
+		t.Fatalf("get run after settlement: %v", err)
+	}
+	if settled.Status.Phase != courierv1alpha1.PhaseAwaitingReview {
+		t.Fatalf("phase = %q, want the verified notice to settle the initial reading", settled.Status.Phase)
+	}
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("retry Reconcile() error = %v", err)
+	}
+	var parked courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &parked); err != nil {
+		t.Fatalf("get run after retry: %v", err)
+	}
+	if parked.Status.Phase != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase = %q, want the unverified reading to end as no progress instead of republishing", parked.Status.Phase)
+	}
+	if len(item.reports) != 2 {
+		t.Fatalf("reports = %#v, want the failed settle report and the retry report", item.reports)
+	}
+	if item.reports[1].Result == source.ResultAlreadyAddressed {
+		t.Fatalf("retry report = %#v, want the stale already-addressed claim never republished", item.reports[1])
+	}
+	if item.reports[1].Result != source.ResultFailed || item.reports[1].State != source.StateInProgress {
+		t.Fatalf("retry report = %#v, want a failed in-progress report from the unverified re-read", item.reports[1])
+	}
+}
+
+// Every fence boundary of the trusted status notice (#1206): a comment is
+// exempted only when the trusted publication evidence proves its type,
+// unchanged content, repository, pull request, exact attempt, and head commit.
+// A marker or bot login alone proves nothing, and every other newer comment —
+// human or Courier's — keeps standing as feedback and parks the settlement.
+func TestDeclaredNoChangeReviewerFollowUpNoticeFenceBoundaries(t *testing.T) {
+	tests := []struct {
+		name      string
+		notice    followUpNoticeCase
+		publisher string
+	}{
+		{
+			name: "a notice bound to another head stays feedback",
+			notice: followUpNoticeCase{rebind: func(b forge.StatusNoticeBinding) forge.StatusNoticeBinding {
+				b.Head = "def5678901234567890123456789012345678901"
+				return b
+			}},
+			publisher: "courier-bot",
+		},
+		{
+			name:      "a notice from an earlier run stays feedback",
+			notice:    followUpNoticeCase{rebind: func(b forge.StatusNoticeBinding) forge.StatusNoticeBinding { b.RunID = "earlier-run"; return b }},
+			publisher: "courier-bot",
+		},
+		{
+			name:      "a notice from another generation stays feedback",
+			notice:    followUpNoticeCase{rebind: func(b forge.StatusNoticeBinding) forge.StatusNoticeBinding { b.At = "2026-02-05T03:00:00Z"; return b }},
+			publisher: "courier-bot",
+		},
+		{
+			name:      "a decision notice stays feedback however it is marked",
+			notice:    followUpNoticeCase{rebind: func(b forge.StatusNoticeBinding) forge.StatusNoticeBinding { b.Type = "needs-decision"; return b }},
+			publisher: "courier-bot",
+		},
+		{
+			name:      "a copied marker from another account stays feedback",
+			notice:    followUpNoticeCase{noticeAuthor: "someone-else"},
+			publisher: "courier-bot",
+		},
+		{
+			name:      "an edited notice body stays feedback",
+			notice:    followUpNoticeCase{editBody: true},
+			publisher: "courier-bot",
+		},
+		{
+			name:      "a notice edited after publication stays feedback",
+			notice:    followUpNoticeCase{noticeUpdated: "2026-02-05T04:06:00Z"},
+			publisher: "courier-bot",
+		},
+		{
+			name:      "a notice the forge does not fully time stays feedback",
+			notice:    followUpNoticeCase{noticeUntimed: true},
+			publisher: "courier-bot",
+		},
+		{
+			name:      "a verified notice beside newer human feedback stays a fence",
+			notice:    followUpNoticeCase{humanAfter: true},
+			publisher: "courier-bot",
+		},
+		{
+			name:      "an unresolved publisher identity exempts no notice",
+			notice:    followUpNoticeCase{},
+			publisher: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			item := &admissionSource{}
+			run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+			run.Spec.Mode = courierv1alpha1.ModeFixPR
+			run.Status.DeclaredNoChange = true
+			client := phaseClient(t, run)
+			poster := &verifiedFollowUpPoster{publisher: tt.publisher}
+			reconciler := &CoderRunReconciler{
+				Client:           client,
+				Sources:          NewSourceRegistry(map[string]source.Adapter{"test": item}),
+				StatusWriter:     status.KubePatchWriter{Client: client},
+				Observer:         fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+				PRFeedback:       followUpNoticeResolver(poster, tt.notice, nil),
+				ReviewerFollowUp: poster,
+			}
+			for pass := 0; pass < 3; pass++ {
+				if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+					t.Fatalf("Reconcile() pass %d error = %v", pass, err)
+				}
+			}
+			var parked courierv1alpha1.CoderRun
+			if err := client.Get(context.Background(), admissionKey("run"), &parked); err != nil {
+				t.Fatalf("get run: %v", err)
+			}
+			if parked.Status.Phase != courierv1alpha1.PhaseFailed {
+				t.Fatalf("phase = %q, want unverified notice feedback to end as no progress", parked.Status.Phase)
+			}
+			if len(item.reports) != 1 || item.reports[0].Result != source.ResultFailed || item.reports[0].State != source.StateInProgress {
+				t.Fatalf("reports = %#v, want one failed in-progress report", item.reports)
+			}
+			if poster.posts != 1 {
+				t.Fatalf("follow-up posts = %d, want exactly one", poster.posts)
+			}
+		})
+	}
+}
+
+func firstLineOf(body string) string {
+	line, _, _ := strings.Cut(body, "\n")
+	return line
+}
+
+// A reviewer that never answers ends in the operator park once the bound
+// passes: the follow-up is one generation, the park happens once, and no loop
+// follows (#1118).
+func TestDeclaredNoChangeReviewerFollowUpBoundParksForOperator(t *testing.T) {
+	const answeredEvidence = "forge list-reviews: comment-only reviewer feedback followed by a comment from the pull request's author without a push on head abc; 1 review(s) and 1 comment(s) observed; a reviewer decision on the questions is pending"
+	item := &admissionSource{}
+	run := admissionRun("run", "local", courierv1alpha1.PhaseVerifying)
+	run.Spec.Mode = courierv1alpha1.ModeFixPR
+	run.Status.DeclaredNoChange = true
+	client := phaseClient(t, run)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	followUp := &fakeReviewerFollowUp{}
+	reconciler := &CoderRunReconciler{
+		Client:       client,
+		Sources:      NewSourceRegistry(map[string]source.Adapter{"test": item}),
+		StatusWriter: status.KubePatchWriter{Client: client},
+		Observer:     fakeWorldObserver{observation: greenObservation("abc", "check-a")},
+		PRFeedback: PRFeedbackResolverFunc(func(context.Context, string, int, string, PRFeedbackNotices) (PRFeedbackEvidence, error) {
+			return PRFeedbackEvidence{Verdict: PRFeedbackAnsweredQuestions, Evidence: answeredEvidence}, nil
+		}),
+		ReviewerFollowUp: followUp,
+		Now:              func() time.Time { return now },
+	}
+	for pass := 0; pass < 2; pass++ {
+		if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+			t.Fatalf("Reconcile() pass %d error = %v", pass, err)
+		}
+	}
+	var waiting courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &waiting); err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if waiting.Status.Phase != courierv1alpha1.PhaseVerifying || waiting.Status.ReviewerFollowUp == nil {
+		t.Fatalf("phase = %q, follow-up = %#v, want the run holding its wait", waiting.Status.Phase, waiting.Status.ReviewerFollowUp)
+	}
+	// The bound passes without a reviewer answer: the next wake parks.
+	now = now.Add(defaultReviewerFollowUpBound)
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("bound Reconcile() error = %v", err)
+	}
+	var parked courierv1alpha1.CoderRun
+	if err := client.Get(context.Background(), admissionKey("run"), &parked); err != nil {
+		t.Fatalf("get run after bound: %v", err)
+	}
+	if parked.Status.Phase != courierv1alpha1.PhaseFailed {
+		t.Fatalf("phase = %q, want the no-progress ending after the bound", parked.Status.Phase)
+	}
+	if len(item.reports) != 1 || item.reports[0].Result != source.ResultFailed || item.reports[0].State != source.StateInProgress {
+		t.Fatalf("reports = %#v, want one failed in-progress report", item.reports)
+	}
+	if !strings.Contains(item.reports[0].Error, "bounded follow-up") {
+		t.Fatalf("report error = %q, want it to name the expired bound", item.reports[0].Error)
+	}
+	// The park is terminal: further wakes never post a second follow-up and
+	// never re-report.
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("run")); err != nil {
+		t.Fatalf("post-bound Reconcile() error = %v", err)
+	}
+	if followUp.posts != 1 {
+		t.Fatalf("follow-up posts = %d, want exactly one across the whole wait", followUp.posts)
+	}
+	if len(item.reports) != 1 {
+		t.Fatalf("reports = %#v, want the park reported exactly once", item.reports)
+	}
+}
+
+// A resolved reading that lands after the bound still settles: the bound
+// exists so a silent reviewer parks the run, never to discard a positive,
+// fully-gated resolution (#1118).

@@ -356,7 +356,7 @@ func TestClassifyPRFeedback(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			evidence := ClassifyPRFeedback("acme/widgets", tc.reviews, tc.issueComments, tc.reviewComments, tc.headSHA, PRFeedbackTrust{})
+			evidence := ClassifyPRFeedback("acme/widgets", tc.reviews, tc.issueComments, tc.reviewComments, tc.headSHA, PRFeedbackTrust{}, PRFeedbackNotices{})
 			if evidence.Verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", evidence.Verdict, tc.want)
 			}
@@ -396,9 +396,10 @@ func TestClassifyPRFeedbackBodiesNeverDecide(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			evidence := ClassifyPRFeedback("acme/widgets", tc.reviews, nil, nil, testHead, PRFeedbackTrust{})
+			evidence := ClassifyPRFeedback("acme/widgets", tc.reviews, nil, nil, testHead, PRFeedbackTrust{}, PRFeedbackNotices{})
 			if evidence.Verdict != tc.want {
 				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", evidence.Verdict, tc.want)
+
 			}
 		})
 	}
@@ -590,9 +591,9 @@ func TestClassifyPRFeedbackTrustedReviewers(t *testing.T) {
 				}
 				trust.Policy = policy
 			}
-			evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, nil, tc.headSHA, trust)
+			evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, nil, tc.headSHA, trust, PRFeedbackNotices{})
 			if evidence.Verdict != tc.want {
-				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", evidence.Verdict, tc.want, evidence.Evidence)
+				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", evidence.Verdict, tc.want)
 			}
 			if tc.wantEvidenceIn != "" && !strings.Contains(evidence.Evidence, tc.wantEvidenceIn) {
 				t.Fatalf("ClassifyPRFeedback() evidence = %q, want it to carry %q", evidence.Evidence, tc.wantEvidenceIn)
@@ -724,9 +725,9 @@ func TestClassifyPRFeedbackGlobalTrustedReviewer(t *testing.T) {
 				repo = "zeke/tools"
 			}
 			trust := PRFeedbackTrust{Policy: policy, Author: tc.trustAuthor, Registration: tc.registration}
-			evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, nil, testHead, trust)
+			evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, nil, testHead, trust, PRFeedbackNotices{})
 			if evidence.Verdict != tc.want {
-				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", evidence.Verdict, tc.want, evidence.Evidence)
+				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", evidence.Verdict, tc.want)
 			}
 			if tc.wantEvidenceIn != "" && !strings.Contains(evidence.Evidence, tc.wantEvidenceIn) {
 				t.Fatalf("ClassifyPRFeedback() evidence = %q, want it to carry %q", evidence.Evidence, tc.wantEvidenceIn)
@@ -823,7 +824,7 @@ func TestClassifyPRFeedbackAnsweredQuestions(t *testing.T) {
 			name:    "an earlier reviewer follow-up notice does not answer",
 			reviews: []forge.Review{asked},
 			issueComments: []forge.Comment{
-				{Author: runAuthor, Body: reviewerFollowUpNoticeMarker + "\n\n" + "Courier: a comment followed the feedback", CreatedAt: answerAt},
+				{Author: runAuthor, Body: forge.CourierNoticeMarkerPrefix + "reviewer-followup -->" + "\n\n" + "Courier: a comment followed the feedback", CreatedAt: answerAt},
 			},
 			author: runAuthor,
 			want:   PRFeedbackUnknown,
@@ -950,9 +951,9 @@ func TestClassifyPRFeedbackAnsweredQuestions(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, tc.reviewComments, testHead, PRFeedbackTrust{Author: tc.author})
+			evidence := ClassifyPRFeedback(repo, tc.reviews, tc.issueComments, tc.reviewComments, testHead, PRFeedbackTrust{Author: tc.author}, PRFeedbackNotices{})
 			if evidence.Verdict != tc.want {
-				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", evidence.Verdict, tc.want, evidence.Evidence)
+				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q", evidence.Verdict, tc.want)
 			}
 			if strings.TrimSpace(evidence.Evidence) == "" {
 				t.Fatal("ClassifyPRFeedback() evidence is empty, want bounded non-empty text")
@@ -982,7 +983,13 @@ func TestClassifyPRFeedbackFollowUpAlreadyPosted(t *testing.T) {
 	)
 	asked := forge.Review{Author: reviewer, State: "COMMENTED", SubmittedAt: question, Commit: testHead}
 	answered := forge.Comment{Author: runAuthor, Body: "confirmed", CreatedAt: answerAt}
-	notice := forge.Comment{Author: runAuthor, Body: reviewerFollowUpNoticeMarker + "\nCourier: follow-up", CreatedAt: noticeAt}
+	payload := "Courier: follow-up"
+	binding := forge.StatusNoticeBinding{
+		Type: forge.StatusNoticeTypeReviewerFollowUp, RunID: "run", Repo: repo,
+		Ref: 42, Head: testHead, At: noticeAt, Digest: forge.StatusNoticeDigest(payload),
+	}
+	noticeBody := forge.StatusNoticeMarkerLine(binding) + "\n" + payload
+	notice := forge.Comment{Author: runAuthor, Body: noticeBody, CreatedAt: noticeAt}
 	tests := []struct {
 		name           string
 		issueComments  []forge.Comment
@@ -991,20 +998,208 @@ func TestClassifyPRFeedbackFollowUpAlreadyPosted(t *testing.T) {
 		wantPosted     bool
 	}{
 		{name: "notice after the question marks the round posted", issueComments: []forge.Comment{answered, notice}, want: PRFeedbackAnsweredQuestions, wantPosted: true},
+		{name: "legacy marker from before the upgrade still marks the round posted", issueComments: []forge.Comment{answered, {Author: runAuthor, Body: forge.CourierNoticeMarkerPrefix + "reviewer-followup -->\n" + payload, CreatedAt: noticeAt}}, want: PRFeedbackAnsweredQuestions, wantPosted: true},
 		{name: "inline notice marks the round posted", reviewComments: []forge.Comment{notice}, issueComments: []forge.Comment{answered}, want: PRFeedbackAnsweredQuestions, wantPosted: true},
-		{name: "untimed notice suppresses conservatively", issueComments: []forge.Comment{answered, {Author: runAuthor, Body: reviewerFollowUpNoticeMarker + "\nCourier: follow-up"}}, want: PRFeedbackAnsweredQuestions, wantPosted: true},
+		{name: "untimed notice suppresses conservatively", issueComments: []forge.Comment{answered, {Author: runAuthor, Body: noticeBody}}, want: PRFeedbackAnsweredQuestions, wantPosted: true},
 		{name: "notice on an earlier round does not suppress", issueComments: []forge.Comment{answered, {Author: runAuthor, Body: notice.Body, CreatedAt: "2026-02-03T03:00:00Z"}}, want: PRFeedbackAnsweredQuestions, wantPosted: false},
-		{name: "marker off the first line is not a notice", issueComments: []forge.Comment{answered, {Author: runAuthor, Body: "quoting " + reviewerFollowUpNoticeMarker, CreatedAt: noticeAt}}, want: PRFeedbackAnsweredQuestions, wantPosted: false},
+		{name: "marker off the first line is not a notice", issueComments: []forge.Comment{answered, {Author: runAuthor, Body: "quoting " + forge.StatusNoticeMarkerLine(forge.StatusNoticeBinding{Type: forge.StatusNoticeTypeReviewerFollowUp}), CreatedAt: noticeAt}}, want: PRFeedbackAnsweredQuestions, wantPosted: false},
 		{name: "notice without an answer is unknown", issueComments: []forge.Comment{notice}, want: PRFeedbackUnknown, wantPosted: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			evidence := ClassifyPRFeedback(repo, []forge.Review{asked}, tc.issueComments, tc.reviewComments, testHead, PRFeedbackTrust{Author: runAuthor})
+			evidence := ClassifyPRFeedback(repo, []forge.Review{asked}, tc.issueComments, tc.reviewComments, testHead, PRFeedbackTrust{Author: runAuthor}, PRFeedbackNotices{})
 			if evidence.Verdict != tc.want {
 				t.Fatalf("verdict = %q, want %q (evidence: %s)", evidence.Verdict, tc.want, evidence.Evidence)
 			}
 			if evidence.ReviewerFollowUpPosted != tc.wantPosted {
 				t.Fatalf("ReviewerFollowUpPosted = %v, want %v", evidence.ReviewerFollowUpPosted, tc.wantPosted)
+			}
+		})
+	}
+}
+
+// The trusted status-notice fence exception (#1206) is the one comment shape
+// the newer-feedback fence exempts: the run's own reviewer follow-up notice,
+// verified against the settlement's trusted publication context. Every field of
+// the context must be proven by the comment — the posting publisher, the run,
+// the repository, the pull request, the recorded generation, the settled head,
+// the unedited body digest, and a fully reported publication time — and a
+// review is never excepted. This table pins the classifier directly; the
+// settlement flow pins it through the real producer.
+func TestClassifyPRFeedbackTrustedStatusNotice(t *testing.T) {
+	const (
+		repo       = "acme/widgets"
+		head       = testHead
+		approvalAt = "2026-02-05T04:05:06Z"
+		noticeAt   = "2026-02-05T04:06:00Z"
+		generation = "2026-02-05T04:00:00Z"
+		publisher  = "courier-bot"
+	)
+	approved := forge.Review{Author: "pr-reviewer", AuthorAssociation: "MEMBER", State: "APPROVED", SubmittedAt: approvalAt, Commit: head}
+	notices := PRFeedbackNotices{Publisher: publisher, RunID: "run", Ref: 42, FollowUpAt: generation, FollowUpHead: head}
+
+	// notice renders the producer's reviewer-followup notice for the trusted
+	// context, then applies the case's deviation to the rendered comment.
+	notice := func(deviate func(c *forge.Comment, b *forge.StatusNoticeBinding)) forge.Comment {
+		binding := forge.StatusNoticeBinding{
+			Type: forge.StatusNoticeTypeReviewerFollowUp, RunID: "run", Repo: repo,
+			Ref: 42, Head: head, At: generation,
+		}
+		payload := "Courier: please re-review the open questions."
+		binding.Digest = forge.StatusNoticeDigest(payload)
+		c := forge.Comment{
+			Author: publisher, Body: forge.StatusNoticeMarkerLine(binding) + "\n" + payload,
+			CreatedAt: noticeAt, UpdatedAt: noticeAt,
+		}
+		if deviate != nil {
+			deviate(&c, &binding)
+		}
+		return c
+	}
+	// rebind re-renders the comment's marker from the case's altered binding,
+	// keeping the payload so only the binding fields deviate.
+	rebind := func(mutate func(b *forge.StatusNoticeBinding)) func(*forge.Comment, *forge.StatusNoticeBinding) {
+		return func(c *forge.Comment, b *forge.StatusNoticeBinding) {
+			_, payload, _ := strings.Cut(c.Body, "\n")
+			b.Digest = forge.StatusNoticeDigest(payload)
+			mutate(b)
+			c.Body = forge.StatusNoticeMarkerLine(*b) + "\n" + payload
+		}
+	}
+
+	tests := []struct {
+		name    string
+		comment forge.Comment
+		notices PRFeedbackNotices
+		reviews []forge.Review
+		want    PRFeedbackVerdict
+	}{
+		{
+			name:    "a verified notice never fences the head approval",
+			comment: notice(nil),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackResolved,
+		},
+		{
+			name:    "an empty notice context exempts nothing",
+			comment: notice(nil),
+			notices: PRFeedbackNotices{},
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name:    "a notice from another type stays feedback",
+			comment: notice(rebind(func(b *forge.StatusNoticeBinding) { b.Type = "needs-decision" })),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name:    "a notice from another run stays feedback",
+			comment: notice(rebind(func(b *forge.StatusNoticeBinding) { b.RunID = "earlier-run" })),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name:    "a notice for another repository stays feedback",
+			comment: notice(rebind(func(b *forge.StatusNoticeBinding) { b.Repo = "other/widgets" })),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name:    "a notice for another pull request stays feedback",
+			comment: notice(rebind(func(b *forge.StatusNoticeBinding) { b.Ref = 43 })),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name:    "a notice from another generation stays feedback",
+			comment: notice(rebind(func(b *forge.StatusNoticeBinding) { b.At = "2026-02-05T03:00:00Z" })),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name:    "a notice against another head stays feedback",
+			comment: notice(rebind(func(b *forge.StatusNoticeBinding) { b.Head = "feed1234" })),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name: "a copied marker from another account stays feedback",
+			comment: func() forge.Comment {
+				c := notice(nil)
+				c.Author = "someone-else"
+				return c
+			}(),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name: "an edited notice body stays feedback",
+			comment: func() forge.Comment {
+				c := notice(nil)
+				c.Body += " (edited)"
+				return c
+			}(),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name: "a notice edited after publication stays feedback",
+			comment: func() forge.Comment {
+				c := notice(nil)
+				c.UpdatedAt = "2026-02-05T04:07:00Z"
+				return c
+			}(),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name: "a notice the forge does not fully time stays feedback",
+			comment: func() forge.Comment {
+				c := notice(nil)
+				c.CreatedAt, c.UpdatedAt = "", ""
+				return c
+			}(),
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name:    "an ordinary comment from the publisher stays feedback",
+			comment: forge.Comment{Author: publisher, Body: "a routine update", CreatedAt: noticeAt, UpdatedAt: noticeAt},
+			notices: notices,
+			reviews: []forge.Review{approved},
+			want:    PRFeedbackUnknown,
+		},
+		{
+			name:    "a review is never excepted, however it is marked",
+			comment: notice(nil),
+			notices: notices,
+			reviews: []forge.Review{
+				approved,
+				{Author: publisher, State: "COMMENTED", Body: forge.StatusNoticeMarkerLine(forge.StatusNoticeBinding{Type: forge.StatusNoticeTypeReviewerFollowUp}), SubmittedAt: "2026-02-05T04:06:00Z", Commit: head},
+			},
+			want: PRFeedbackUnknown,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			evidence := ClassifyPRFeedback(repo, tc.reviews, []forge.Comment{tc.comment}, nil, head, PRFeedbackTrust{}, tc.notices)
+			if evidence.Verdict != tc.want {
+				t.Fatalf("ClassifyPRFeedback() verdict = %q, want %q (evidence: %s)", evidence.Verdict, tc.want, evidence.Evidence)
+			}
+			if strings.TrimSpace(evidence.Evidence) == "" {
+				t.Fatal("ClassifyPRFeedback() evidence is empty, want bounded non-empty text")
 			}
 		})
 	}
