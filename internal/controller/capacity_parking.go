@@ -632,6 +632,11 @@ func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *cou
 	if park.Branch != "" && liveHead.Branch != park.Branch {
 		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
 	}
+	if shaKnown && liveHead.SHA != "" && park.HeadSHA == "" && park.LastCommit == "" {
+		// A live head appeared where the park recorded no authority: the
+		// world changed under the checkpoint.
+		return r.abandonCapacityPark(ctx, run, "stale-authority", false)
+	}
 	if run.Spec.Mode == courierv1alpha1.ModeFixPR || run.Spec.Mode == courierv1alpha1.ModeRebase {
 		// LastCommit is the latest remote-confirmed commit the checkpoint's
 		// published work sits on; when recorded it is the sole head
@@ -768,6 +773,9 @@ func (r *CoderRunReconciler) validateCapacityResume(run *courierv1alpha1.CoderRu
 		if head.SHA != resume.LastCommit {
 			return "stale-authority", nil, false
 		}
+	} else if resume.HeadSHA == "" && resume.LastCommit == "" && head.SHA != "" {
+		// A live head appeared where the resume record held no authority.
+		return "stale-authority", nil, false
 	} else if resume.HeadSHA != "" && resume.HeadSHA != head.SHA {
 		return "stale-authority", nil, false
 	}
@@ -924,6 +932,9 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 	if park.Branch != "" && liveHead.Branch != park.Branch {
 		return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
 	}
+	if shaKnown && liveHead.SHA != "" && park.HeadSHA == "" && park.LastCommit == "" {
+		return r.abandonClaimedCapacityPark(ctx, run, "stale-authority", false)
+	}
 	if run.Spec.Mode == courierv1alpha1.ModeFixPR || run.Spec.Mode == courierv1alpha1.ModeRebase {
 		if park.LastCommit != "" {
 			if liveHead.SHA != park.LastCommit {
@@ -941,6 +952,17 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 	}
 	if park.LaneCompatDigest != "" && lane != nil && park.LaneCompatDigest != capacityParkLaneCompatDigest(lane) {
 		return r.abandonClaimedCapacityPark(ctx, run, "lane-incompatible", false)
+	}
+	// A launch that succeeded but whose Running status patch failed leaves
+	// a live coordinator holding the run. Repaking now would release the
+	// lane slot while that writer continues; let the launch retry proceed
+	// instead, exactly as the Claimed external-capacity check does.
+	live, err := r.hasLiveCoordinatorPod(ctx, run)
+	if err != nil {
+		return true, ctrl.Result{}, err
+	}
+	if live {
+		return false, ctrl.Result{}, nil
 	}
 	proof, retainErr := r.retainCapacityOwnership(ctx, adapter, item, run, lane, park, deadline)
 	if retainErr != nil {
