@@ -73,6 +73,7 @@ const (
 	lifecycleReportPendingBlockedReportParksPRFixReason     = "PendingBlockedReportParksPRFix"
 	lifecycleReportPendingWithErrorReason                   = "PendingWithError"
 	lifecycleReportPendingExternalVerificationFailureReason = "PendingExternalVerificationFailure"
+	lifecycleReportPendingNoChangeFailureReason             = "PendingNoChangeFailure"
 	lifecycleReportUnsupportedOutcomeReason                 = "UnsupportedOutcome"
 	lifecycleReportPublishedReason                          = "Published"
 	lifecycleReportSupersededReason                         = "Superseded"
@@ -115,6 +116,11 @@ type terminalLifecycleIntent struct {
 	// certified head, not the claim-time head. Meaningful only with
 	// alreadyAddressed.
 	noChangeSettleHead string
+	// noChangeFailure is the bounded report reason for a declared no-change
+	// settlement that ends as an operational failure or no progress (#1225):
+	// the standing feedback, the unreadable forge state, or the expired wait —
+	// never a human decision. Meaningful only for a Failed ending.
+	noChangeFailure string
 	// escalation is the escalation record of an escalated ending (#930): the
 	// lane's target, the coordinator's bounded brief, the incarnation fence,
 	// and the instant the operator recorded it. Meaningful only for an
@@ -180,21 +186,21 @@ type CoderRunReconciler struct {
 	// request through the configured forge capability at a declared no-change
 	// settlement (#1025): only a positive resolved reading may settle the run
 	// as AwaitingReview with the source's already-addressed result. Nil — or
-	// any failed or unresolved reading — fails closed to an operator park, so
-	// unchanged work is never re-offered through the queue's cooldown.
+	// any failed or unresolved reading — ends the run as an operational
+	// failure returned for repair, never a human park (#1225).
 	PRFeedback PRFeedbackResolver
 
 	// ReviewerFollowUp, when set, is the optional forge write seam the
 	// declared no-change settlement uses to hand answered reviewer questions
 	// back to the reviewer (#1118): one bounded follow-up notice per run,
 	// posted through the configured forge comment capability. Nil — or a failed
-	// post — leaves the answered round parked for an operator like every other
-	// unsettled reading.
+	// post — ends the answered round as an operational failure like every
+	// other unsettled reading (#1225).
 	ReviewerFollowUp ReviewerFollowUpPoster
 
 	// ReviewerFollowUpBound is how long a posted reviewer follow-up waits for
-	// a reviewer answer before the run parks for an operator (#1118). Zero
-	// uses the package default.
+	// a reviewer answer before the run ends as an operational failure (#1118,
+	// #1225). Zero uses the package default.
 	ReviewerFollowUpBound time.Duration
 
 	// WorkItemComments, when set, posts the bounded operator-authored
@@ -2138,23 +2144,22 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	if err != nil {
 		// A posted follow-up's bound governs even a failed observation: a
 		// sustained forge outage cannot pin the run past the bound it promised.
-		// The park reports the answer as unverified, not absent: the outage means
-		// the controller never read whether the reviewer answered.
+		// The ending reports the answer as unverified, not absent: the outage
+		// means the controller never read whether the reviewer answered. It is
+		// an operational failure, never a human decision (#1225).
 		if r.reviewerFollowUpBoundPassed(run) {
-			log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed but the forge was unreachable; parking for an operator decision",
+			log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed but the forge was unreachable; ending as an operational failure",
 				"run", run.Name, "pr", run.Status.PR)
-			// Settle the park's source side before the run ends, as every loop
-			// bail-out does (#553): the failed observation grades an in-flight
-			// attempt failed-closed and releases any live deferral.
+			// Settle the ending's source side before the run ends, as every
+			// loop bail-out does (#553): the failed observation grades an
+			// in-flight attempt failed-closed and releases any live deferral.
 			if _, err := r.abandonCIPark(ctx, run, observation); err != nil {
 				return ctrl.Result{}, err
 			}
-			return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, run.Status.PR, terminalLifecycleIntent{
-				error: fmt.Sprintf("no changes pushed; the reviewer follow-up's %s bound passed, but the forge was unreachable on this wake, so whether the reviewer answered could not be verified", r.reviewerFollowUpBound()),
-			}, nil)
+			return r.failNoChangeSettlement(ctx, run, run.Status.PR, fmt.Sprintf("no changes pushed; the reviewer follow-up's %s bound passed, but the forge was unreachable on this wake, so whether the reviewer answered could not be verified", r.reviewerFollowUpBound()))
 		}
 		if r.noChangeSettleRetryExpired(run) {
-			return r.parkNoChangeSettleRetryExpired(ctx, run, run.Status.PR, observation)
+			return r.failNoChangeSettleRetryExpired(ctx, run, run.Status.PR, observation)
 		}
 		return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 	}
@@ -2188,15 +2193,15 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	if handled {
 		// A CI-park requeue is still a verification wait, so the anchored
 		// no-change retry window bounds it too: once the window passes a
-		// declared no-change run parks for an operator instead of requeueing
-		// and holding its source item past the bound (#1159). A failure
-		// settlement awaiting its second observation is exempt, since parking
-		// would stop an authorized repair mid-recovery. The exemption reads
-		// the settlement's recorded candidate, so a green or pending flap
-		// clears it and parks at the window again.
+		// declared no-change run ends as an operational failure instead of
+		// requeueing and holding its source item past the bound (#1159, #1225).
+		// A failure settlement awaiting its second observation is exempt,
+		// since ending would stop an authorized repair mid-recovery. The
+		// exemption reads the settlement's recorded candidate, so a green or
+		// pending flap clears it and ends at the window again.
 		if run.Status.Phase == courierv1alpha1.PhaseVerifying && r.noChangeSettleRetryExpired(run) &&
 			run.Status.FailedCheckFingerprint == "" {
-			return r.parkNoChangeSettleRetryExpired(ctx, run, observation.PR, observation)
+			return r.failNoChangeSettleRetryExpired(ctx, run, observation.PR, observation)
 		}
 		return result, nil
 	}
@@ -2260,35 +2265,38 @@ func (r *CoderRunReconciler) observeVerifying(ctx context.Context, run *courierv
 	}
 	// A run holding a posted reviewer follow-up decides its wall-clock bound
 	// on every wake, not only on a settled-green one: a check set that never
-	// settles green delays this wake's decision, never the park the bound
+	// settles green delays this wake's decision, never the ending the bound
 	// promised (#1118).
 	if r.reviewerFollowUpBoundPassed(run) {
-		return r.parkReviewerFollowUpExpired(ctx, run, pr)
+		return r.failReviewerFollowUpExpired(ctx, run, pr)
 	}
 	// The anchored no-change retry window bounds every verification wait,
 	// not only the retry-read path.
 	if r.noChangeSettleRetryExpired(run) {
-		return r.parkNoChangeSettleRetryExpired(ctx, run, pr, observation)
+		return r.failNoChangeSettleRetryExpired(ctx, run, pr, observation)
 	}
 	return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 }
 
 // settleDeclaredNoChange settles a declared no-change fix-pr run only on a
 // positive, evidence-gated reading of the forge review state at the observed
-// head (#1025); a definite non-resolution or a permanently unreadable reading
-// parks for an operator via NeedsHuman rather than replaying, since the
-// source's cooldown re-offer would return the unchanged declaration to a full,
-// uncapped worker run. A read that never completed transiently holds the run
-// in its existing verification wait instead: the coordinator exited before
-// Verifying, which reserves no worker capacity, so every wake retries the
-// forge read alone and publishes nothing until fresh evidence decides. That
-// retry is bounded by a wall-clock window anchored on the first incomplete
-// read: a window that passes without a completed read parks for an operator,
-// so an endpoint that stays unavailable cannot pin a non-terminal run — and
-// its source item — indefinitely. One reading is not parked directly: the
-// #1118 shape — comment-only reviewer questions the run's author answered
-// without a push — takes the run's one bounded reviewer follow-up first, and
-// the wait's every wake is decided by this same gate.
+// head (#1025). A reading that is not a verified resolution is never a human
+// decision (#1225): standing actionable feedback is reported as unresolved
+// work and the item returns to the source's queue for repair under its own
+// attempt policy, a forge state that could not be read is an operational
+// failure, and an unchanged attempt is no progress — NeedsHuman stays reserved
+// for an explicit question that requires an operator. A read that never
+// completed transiently holds the run in its existing verification wait
+// instead: the coordinator exited before Verifying, which reserves no worker
+// capacity, so every wake retries the forge read alone and publishes nothing
+// until fresh evidence decides. That retry is bounded by a wall-clock window
+// anchored on the first incomplete read: a window that passes without a
+// completed read ends as an operational failure, so an endpoint that stays
+// unavailable cannot pin a non-terminal run — and its source item —
+// indefinitely. One reading is not settled directly: the #1118 shape —
+// comment-only reviewer questions the run's author answered without a push —
+// takes the run's one bounded reviewer follow-up first, and the wait's every
+// wake is decided by this same gate.
 func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
 	if run.Status.ReviewerFollowUp != nil {
 		return r.observeReviewerFollowUp(ctx, run, pr, headSHA)
@@ -2298,8 +2306,9 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 		// A read that never completed observed nothing, so this wake retries
 		// the read alone: no report publishes and no attempt replays. The
 		// retry is bounded — the first incomplete read anchors a wall-clock
-		// window, and a window that passes without a completed read parks for
-		// an operator instead of pinning a non-terminal run indefinitely.
+		// window, and a window that passes without a completed read ends as
+		// an operational failure instead of pinning a non-terminal run
+		// indefinitely.
 		now := r.clock()
 		if run.Status.NoChangeSettleRetrySince == nil {
 			before := run.DeepCopy()
@@ -2312,35 +2321,60 @@ func (r *CoderRunReconciler) settleDeclaredNoChange(ctx context.Context, run *co
 			return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 		}
 		if !now.Before(run.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound)) {
-			log.FromContext(ctx).V(1).Info("no-change settlement retry window exhausted without a completed read; parking for an operator decision",
+			log.FromContext(ctx).V(1).Info("no-change settlement retry window exhausted without a completed read; ending as an operational failure",
 				"run", run.Name, "pr", pr, "error", readErr.Error())
-			return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-				error: fmt.Sprintf("no changes pushed; the forge review evidence could not be read within the %s retry window, so resolution is not verified", noChangeSettleRetryBound),
-			}, nil)
+			return r.failNoChangeSettlement(ctx, run, pr, fmt.Sprintf("no changes pushed; the forge review evidence could not be read within the %s retry window, so resolution is not verified", noChangeSettleRetryBound))
 		}
 		log.FromContext(ctx).V(1).Info("no-change settlement could not read the forge review state; keeping the bounded verification wait",
 			"run", run.Name, "pr", pr, "error", readErr.Error())
 		return ctrl.Result{RequeueAfter: observationRequeueDelay}, nil
 	}
-	readable := readErr == nil
-	if readable && evidence.Verdict == PRFeedbackResolved {
+	if readErr != nil {
+		// A read that could not be taken at all is an operational failure,
+		// never a human decision: the item returns to the source's queue
+		// under its own attempt policy (#1225).
+		log.FromContext(ctx).V(1).Info("no-change settlement could not read the forge review state; ending as an operational failure",
+			"run", run.Name, "pr", pr, "error", readErr.Error())
+		return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; the forge review evidence could not be read, so resolution is not verified")
+	}
+	switch evidence.Verdict {
+	case PRFeedbackResolved:
 		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
-	}
-	if readable && evidence.Verdict == PRFeedbackAnsweredQuestions {
+	case PRFeedbackAnsweredQuestions:
+		if evidence.ReviewerFollowUpPosted {
+			// The forge already carries this round's notice: a fresh
+			// attempt must not post it again. The durable guard is the
+			// notice itself, since a reissued run holds no status record.
+			log.FromContext(ctx).V(1).Info("answered no-change round already carries a reviewer follow-up notice; ending as no progress",
+				"run", run.Name, "pr", pr)
+			return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; the reviewer follow-up for these questions was already posted, so the round is not handed back again")
+		}
 		return r.startReviewerFollowUp(ctx, run, pr, headSHA, evidence)
+	case PRFeedbackUnresolved:
+		// Standing actionable feedback is unresolved work, not a decision:
+		// report it with its bounded reading and return the item to the
+		// source's queue for repair under its own attempt policy, never an
+		// already-addressed claim (#1225).
+		log.FromContext(ctx).V(1).Info("no-change settlement reports standing feedback as unresolved work; returning the item for repair",
+			"run", run.Name, "pr", pr)
+		return r.failNoChangeSettlement(ctx, run, pr, fmt.Sprintf("no changes pushed; %s; the queued feedback is unresolved work and the item is returned for repair, not resolved", evidence.Evidence))
+	default:
+		// An unchanged attempt that established no resolution is no progress,
+		// not a human decision (#1225).
+		log.FromContext(ctx).V(1).Info("no-change settlement established no resolution; ending as no progress",
+			"run", run.Name, "pr", pr, "verdict", string(evidence.Verdict))
+		return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; forge review evidence establishes no resolution, so the attempt made no progress")
 	}
-	// Neither a definite non-resolution nor a permanently unreadable reading
-	// is recoverable by waiting: the evidence would not change. Park for an
-	// explicit operator decision rather than re-offer it through the queue's
-	// cooldown to a full worker run.
-	reason := "no changes pushed; forge review evidence does not confirm the queued feedback is resolved"
-	if !readable {
-		reason = "no changes pushed; the forge review evidence could not be read, so resolution is not verified"
-	}
-	log.FromContext(ctx).V(1).Info("no-change settlement lacks a positive resolution; parking for an operator decision",
-		"run", run.Name, "readable", readable, "verdict", string(evidence.Verdict))
-	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-		error: reason,
+}
+
+// failNoChangeSettlement ends a declared no-change settlement as an
+// operational failure or no progress (#1225): the run terminalizes Failed and
+// the source receives the failed result with the bounded reason, so the item
+// stays active and the source's own attempt policy governs any repair re-issue.
+// NeedsHuman stays reserved for an explicit question that requires an operator.
+func (r *CoderRunReconciler) failNoChangeSettlement(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, reason string) (ctrl.Result, error) {
+	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseFailed, pr, terminalLifecycleIntent{
+		noChangeFailure: reason,
 	}, nil)
 }
 
@@ -2354,24 +2388,24 @@ func (r *CoderRunReconciler) noChangeSettleRetryExpired(run *courierv1alpha1.Cod
 	return !r.clock().Before(run.Status.NoChangeSettleRetrySince.Time.Add(noChangeSettleRetryBound))
 }
 
-// parkNoChangeSettleRetryExpired parks a run whose bounded verification retry
+// failNoChangeSettleRetryExpired ends a run whose bounded verification retry
 // window passed without a completed settlement: the waits that only requeue —
 // pending checks, failed observations — are bounded by the same window, so
-// the run cannot stay an active owner past its budget.
+// the run cannot stay an active owner past its budget. The ending is an
+// operational failure, never a human decision (#1225): the item returns to the
+// source's queue under its own attempt policy.
 //
-// The park's source-side liability is settled before the run ends, exactly as
+// The ending's source-side liability is settled before the run ends, exactly as
 // the loop's other endings and bail-outs do: an established deferral is
 // released first, so the source is never left deferred against an opportunity
 // that is already over.
-func (r *CoderRunReconciler) parkNoChangeSettleRetryExpired(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, observation PRObservation) (ctrl.Result, error) {
-	log.FromContext(ctx).V(1).Info("no-change settlement retry window exhausted without a completed settlement; parking for an operator decision",
+func (r *CoderRunReconciler) failNoChangeSettleRetryExpired(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, observation PRObservation) (ctrl.Result, error) {
+	log.FromContext(ctx).V(1).Info("no-change settlement retry window exhausted without a completed settlement; ending as an operational failure",
 		"run", run.Name, "pr", pr)
 	if _, err := r.abandonCIPark(ctx, run, observation); err != nil {
 		return ctrl.Result{}, err
 	}
-	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-		error: fmt.Sprintf("no changes pushed; the bounded %s verification retry window expired before the settlement completed, so resolution is not verified", noChangeSettleRetryBound),
-	}, nil)
+	return r.failNoChangeSettlement(ctx, run, pr, fmt.Sprintf("no changes pushed; the bounded %s verification retry window expired before the settlement completed, so resolution is not verified", noChangeSettleRetryBound))
 }
 
 // settleNoChangeResolved settles the already-addressed outcome on a positive
@@ -2392,17 +2426,16 @@ func (r *CoderRunReconciler) settleNoChangeResolved(ctx context.Context, run *co
 // twice: a failed status patch leaves nothing posted, and a controller restart
 // after the record resumes the same wait instead of posting again. If the
 // record lands and the post is then lost, the recorded wait expires to the
-// operator park rather than risk a second notice. Every failure — no
-// configured channel or a refused post — fails closed to the operator park
-// instead of replaying: one generation, no retry loop.
+// operational ending rather than risk a second notice. Every failure — no
+// configured channel or a refused post — ends as an operational failure
+// instead of replaying: one generation, no retry loop, and never a human
+// decision (#1225).
 func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string, evidence PRFeedbackEvidence) (ctrl.Result, error) {
 	number, err := strconv.Atoi(strings.TrimSpace(pr))
 	if r.ReviewerFollowUp == nil || err != nil || number <= 0 {
-		log.FromContext(ctx).V(1).Info("answered no-change round has no reviewer follow-up channel; parking for an operator decision",
+		log.FromContext(ctx).V(1).Info("answered no-change round has no reviewer follow-up channel; ending as an operational failure",
 			"run", run.Name)
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-			error: "no changes pushed; the reviewer follow-up channel is not configured, so the answered questions cannot be handed back",
-		}, nil)
+		return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; the reviewer follow-up channel is not configured, so the answered questions cannot be handed back")
 	}
 	before := run.DeepCopy()
 	run.Status.ReviewerFollowUp = &courierv1alpha1.ReviewerFollowUpRecord{
@@ -2414,11 +2447,9 @@ func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *cou
 	}
 	body := reviewerFollowUpNotice(evidence, r.reviewerFollowUpBound())
 	if err := r.ReviewerFollowUp.PostReviewerFollowUp(ctx, run.Spec.Repo, number, body); err != nil {
-		log.FromContext(ctx).V(1).Info("reviewer follow-up post failed; parking for an operator decision",
+		log.FromContext(ctx).V(1).Info("reviewer follow-up post failed; ending as an operational failure",
 			"run", run.Name, "pr", pr, "error", err.Error())
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-			error: "no changes pushed; the reviewer follow-up notice could not be posted, so the answered questions were not handed back",
-		}, nil)
+		return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; the reviewer follow-up notice could not be posted, so the answered questions were not handed back")
 	}
 	log.FromContext(ctx).V(1).Info("answered no-change questions handed back to the reviewer; bounded follow-up wait started",
 		"run", run.Name, "pr", pr, "bound", r.reviewerFollowUpBound().String())
@@ -2429,12 +2460,12 @@ func (r *CoderRunReconciler) startReviewerFollowUp(ctx context.Context, run *cou
 // wait (#1118). The wait re-reads the forge review state as fresh evidence on
 // every wake and applies the same settlement gate: a resolved reading settles
 // the already-addressed outcome — even one that lands after the bound —; a
-// definite non-resolution parks for an operator; a still-answered round keeps
-// waiting until the bound passes, then parks. A read that never completed
-// while the bound remains keeps the existing wait — the wake reposts nothing,
-// starts no second generation, and launches no worker — and parks only once
-// the window is exhausted. The follow-up is one generation, and no loop
-// follows the park.
+// still-answered round keeps waiting until the bound passes; and every other
+// outcome ends as an operational failure or no progress, never a human
+// decision (#1225). A read that never completed while the bound remains keeps
+// the existing wait — the wake reposts nothing, starts no second generation,
+// and launches no worker — and ends only once the window is exhausted. The
+// follow-up is one generation, and no loop follows the ending.
 func (r *CoderRunReconciler) observeReviewerFollowUp(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (ctrl.Result, error) {
 	evidence, readErr := r.readNoChangeEvidence(ctx, run, pr, headSHA)
 	switch {
@@ -2442,31 +2473,27 @@ func (r *CoderRunReconciler) observeReviewerFollowUp(ctx context.Context, run *c
 		// A read that never completed observed nothing: it proves neither a
 		// resolution nor an answer. Keep the wait this generation already
 		// holds while the bound remains; only a permanent failure or an
-		// exhausted window parks.
+		// exhausted window ends the wait.
 		if forge.IsTransientAvailability(readErr) && !r.reviewerFollowUpBoundPassed(run) {
 			log.FromContext(ctx).V(1).Info("reviewer follow-up wake could not read the forge review state; keeping the bounded wait",
 				"run", run.Name, "pr", pr, "error", readErr.Error())
 			return ctrl.Result{RequeueAfter: reviewerFollowUpRequeueDelay}, nil
 		}
-		log.FromContext(ctx).V(1).Info("reviewer follow-up wake could not read the forge review state; parking for an operator decision",
+		log.FromContext(ctx).V(1).Info("reviewer follow-up wake could not read the forge review state; ending as an operational failure",
 			"run", run.Name, "pr", pr, "error", readErr.Error())
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-			error: "no changes pushed; the forge review evidence could not be read, so resolution is not verified",
-		}, nil)
+		return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; the forge review evidence could not be read, so resolution is not verified")
 	case evidence.Verdict == PRFeedbackResolved:
 		return r.settleNoChangeResolved(ctx, run, pr, headSHA, evidence)
 	case evidence.Verdict == PRFeedbackAnsweredQuestions:
 		if r.reviewerFollowUpBoundPassed(run) {
-			return r.parkReviewerFollowUpExpired(ctx, run, pr)
+			return r.failReviewerFollowUpExpired(ctx, run, pr)
 		}
 		// The reviewer has not answered yet: keep the bounded wait.
 		return ctrl.Result{RequeueAfter: reviewerFollowUpRequeueDelay}, nil
 	default:
-		log.FromContext(ctx).V(1).Info("reviewer follow-up wake read a non-settling state; parking for an operator decision",
+		log.FromContext(ctx).V(1).Info("reviewer follow-up wake read a non-settling state; ending as no progress",
 			"run", run.Name, "pr", pr, "verdict", string(evidence.Verdict))
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-			error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
-		}, nil)
+		return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; forge review evidence does not confirm the queued feedback is resolved")
 	}
 }
 
@@ -2477,15 +2504,15 @@ func (r *CoderRunReconciler) reviewerFollowUpBoundPassed(run *courierv1alpha1.Co
 		!r.clock().Before(run.Status.ReviewerFollowUp.At.Time.Add(r.reviewerFollowUpBound()))
 }
 
-// parkReviewerFollowUpExpired parks a run whose reviewer follow-up wait passed
-// its bound without a settling reading (#1118): the reviewer never answered,
-// so the open questions go to an operator.
-func (r *CoderRunReconciler) parkReviewerFollowUpExpired(ctx context.Context, run *courierv1alpha1.CoderRun, pr string) (ctrl.Result, error) {
-	log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed without an answer; parking for an operator decision",
+// failReviewerFollowUpExpired ends a run whose reviewer follow-up wait passed
+// its bound without a settling reading (#1118): the reviewer never answered, so
+// the open questions remain unresolved work and the item returns to the
+// source's queue for repair under its own attempt policy — never a human
+// decision (#1225).
+func (r *CoderRunReconciler) failReviewerFollowUpExpired(ctx context.Context, run *courierv1alpha1.CoderRun, pr string) (ctrl.Result, error) {
+	log.FromContext(ctx).V(1).Info("reviewer follow-up bound passed without an answer; ending as no progress",
 		"run", run.Name, "pr", pr)
-	return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-		error: fmt.Sprintf("no changes pushed; the reviewer did not answer the bounded follow-up within %s, so the questions remain open", r.reviewerFollowUpBound()),
-	}, nil)
+	return r.failNoChangeSettlement(ctx, run, pr, fmt.Sprintf("no changes pushed; the reviewer did not answer the bounded follow-up within %s, so the questions remain open", r.reviewerFollowUpBound()))
 }
 
 // reviewerFollowUpBound returns the configured reviewer follow-up wait bound.
@@ -2504,7 +2531,8 @@ func (r *CoderRunReconciler) reviewerFollowUpBound() time.Duration {
 // (forge.IsTransientAvailability) the world was never observed: the waits that
 // only retry this read re-offer it — the first settle under its bounded
 // window, the bounded follow-up under its bound, the durable report retry
-// under its cadence — while a permanent failure parks.
+// under its cadence — while a permanent failure ends the run as an
+// operational failure (#1225).
 func (r *CoderRunReconciler) readNoChangeEvidence(ctx context.Context, run *courierv1alpha1.CoderRun, pr string, headSHA string) (PRFeedbackEvidence, error) {
 	if r.PRFeedback == nil {
 		return PRFeedbackEvidence{}, errors.New("no pull-request feedback resolver is configured")
@@ -2659,6 +2687,9 @@ func pendingLifecycleReason(intent terminalLifecycleIntent) string {
 	if intent.alreadyAddressed {
 		return lifecycleReportPendingAlreadyAddressedReason
 	}
+	if intent.noChangeFailure != "" {
+		return lifecycleReportPendingNoChangeFailureReason
+	}
 	if intent.ciFailure {
 		return lifecycleReportPendingExternalVerificationFailureReason
 	}
@@ -2673,10 +2704,14 @@ func pendingLifecycleReason(intent terminalLifecycleIntent) string {
 
 // pendingLifecycleMessage is the condition message that reproduces a
 // pending report: the bounded evidence for an already-addressed
-// settlement, the report error otherwise.
+// settlement, the bounded no-change failure reason otherwise, or the report
+// error.
 func pendingLifecycleMessage(intent terminalLifecycleIntent) string {
 	if intent.alreadyAddressed {
 		return intent.evidence
+	}
+	if intent.noChangeFailure != "" {
+		return intent.noChangeFailure
 	}
 	return intent.error
 }
@@ -2688,6 +2723,9 @@ func pendingLifecycleIntent(run *courierv1alpha1.CoderRun) terminalLifecycleInte
 	}
 	if cond.Reason == lifecycleReportPendingAlreadyAddressedReason {
 		return terminalLifecycleIntent{alreadyAddressed: true, evidence: cond.Message}
+	}
+	if cond.Reason == lifecycleReportPendingNoChangeFailureReason {
+		return terminalLifecycleIntent{noChangeFailure: cond.Message}
 	}
 	return terminalLifecycleIntent{
 		skipPRFixQueueMark: cond.Reason == lifecycleReportPendingBlockedReportParksPRFixReason,
@@ -3149,30 +3187,29 @@ func (r *CoderRunReconciler) retryAlreadyAddressedNoChange(ctx context.Context, 
 		// A forge read that never completed observed nothing, so it proves
 		// nothing: recoverable infrastructure, not a decision. Requeue on the
 		// durable report-retry cadence like the CI re-verification below, rather
-		// than parking a human on a blip. A permanent failure still parks.
+		// than ending on a blip. A permanent failure is an operational ending,
+		// never a human decision (#1225).
 		if forge.IsTransientAvailability(readErr) {
 			return ctrl.Result{RequeueAfter: lifecycleReportRequeueDelay}, nil
 		}
-		log.FromContext(ctx).V(1).Info("pending already-addressed report re-read could not be taken; parking for an operator decision",
+		log.FromContext(ctx).V(1).Info("pending already-addressed report re-read could not be taken; ending as an operational failure",
 			"run", run.Name, "error", readErr.Error())
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-			error: "no changes pushed; the forge review evidence could not be re-read, so the claim cannot be republished",
-		}, nil)
+		return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; the forge review evidence could not be re-read, so the claim cannot be republished")
 	}
 	if evidence.Verdict != PRFeedbackResolved {
-		log.FromContext(ctx).V(1).Info("pending already-addressed report re-read is not a positive resolution; parking for an operator decision",
+		// The fresh reading is not a positive resolution: the claim cannot be
+		// republished, and the standing feedback is unresolved work returned to
+		// the source's queue for repair under its own attempt policy — never a
+		// human decision (#1225).
+		log.FromContext(ctx).V(1).Info("pending already-addressed report re-read is not a positive resolution; returning the item for repair",
 			"run", run.Name, "verdict", string(evidence.Verdict))
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-			error: "no changes pushed; forge review evidence does not confirm the queued feedback is resolved",
-		}, nil)
+		return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; the fresh forge reading does not confirm the queued feedback is resolved, so the claim cannot be republished")
 	}
 	// The settlement was certified on a green head: re-verify the CI premise
 	// before republishing, so a check that turned red on that head is not
 	// suppressed by the stale claim.
 	if r.Observer == nil {
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-			error: "no changes pushed; CI re-verification is unavailable, so the claim cannot be republished",
-		}, nil)
+		return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; CI re-verification is unavailable, so the claim cannot be republished")
 	}
 	observation, err := r.Observer.Observe(ctx, run.Spec.Repo, controllerHeadRef(run))
 	if err != nil {
@@ -3191,11 +3228,9 @@ func (r *CoderRunReconciler) retryAlreadyAddressedNoChange(ctx context.Context, 
 	case state == observationPassed && settleHead != "" && strings.EqualFold(observation.Head, settleHead):
 		// Still green on the head the settlement observed.
 	default:
-		log.FromContext(ctx).V(1).Info("pending already-addressed report CI re-verification is not green on the settled head; parking for an operator decision",
+		log.FromContext(ctx).V(1).Info("pending already-addressed report CI re-verification is not green on the settled head; ending as an operational failure",
 			"run", run.Name, "state", string(state))
-		return r.transitionTerminal(ctx, run, courierv1alpha1.PhaseNeedsHuman, pr, terminalLifecycleIntent{
-			error: "no changes pushed; CI is no longer verified green on the settled head, so the claim cannot be republished",
-		}, nil)
+		return r.failNoChangeSettlement(ctx, run, pr, "no changes pushed; CI is no longer verified green on the settled head, so the claim cannot be republished")
 	}
 	return r.publishTerminalLifecycle(ctx, run, adapter, item, run.Status.Phase, terminalLifecycleIntent{
 		alreadyAddressed: true,
@@ -3242,7 +3277,15 @@ func lifecycleForPhase(phase courierv1alpha1.Phase, runMode courierv1alpha1.Mode
 			lifecycle.Result = source.ResultReady
 		}
 	case courierv1alpha1.PhaseFailed:
-		if intent.ciFailure {
+		if intent.noChangeFailure != "" {
+			// A declared no-change settlement that ends without a verified
+			// resolution is an operational ending, never a human decision:
+			// the failed report carries the bounded reason and leaves the
+			// item active, so the source's own attempt policy governs any
+			// repair re-issue (#1225).
+			lifecycle.Result = source.ResultFailed
+			lifecycle.Error = intent.noChangeFailure
+		} else if intent.ciFailure {
 			lifecycle.Result = source.ResultFailed
 			lifecycle.Error = externalVerificationFailureReason
 		} else if runMode == courierv1alpha1.ModeRebase {

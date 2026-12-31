@@ -361,7 +361,7 @@ func PolicySecret(run *courier.CoderRun, document BrokerPolicyDocument) (*corev1
 // InstallationTokenDocumentVersion is the schema version of
 // InstallationTokenDocument. A broker that does not know the version refuses
 // the document rather than guessing.
-const InstallationTokenDocumentVersion = 2
+const InstallationTokenDocumentVersion = 3
 
 // InstallationTokenDocument is the on-wire content of the per-run credentials
 // Secret's installation-token entry: one short-lived GitHub App installation
@@ -374,10 +374,16 @@ const InstallationTokenDocumentVersion = 2
 // Secret, never pod environment, so no token value is exposed through
 // environment dumps.
 type InstallationTokenDocument struct {
-	Version  int                      `json:"version"`
-	Owner    string                   `json:"owner"`
-	Endpoint string                   `json:"endpoint"`
-	Entries  []InstallationTokenEntry `json:"entries"`
+	Version  int    `json:"version"`
+	Owner    string `json:"owner"`
+	Endpoint string `json:"endpoint"`
+	// Publisher is the forge login the installation credential publishes as —
+	// the GitHub App's bot account, "<app-slug>[bot]". The operator resolves
+	// it from the installation record it reads with the App assertion, because
+	// a broker holding only an installation token cannot name its own
+	// identity: the token cannot authenticate the account endpoint.
+	Publisher string                   `json:"publisher"`
+	Entries   []InstallationTokenEntry `json:"entries"`
 }
 
 // InstallationTokenEntry is the credential minted for exactly one repository.
@@ -439,9 +445,12 @@ func GatewaySecret(run *courier.CoderRun, key []byte) (*corev1.Secret, error) {
 
 // InstallationTokenCredentials renders the per-run credentials Secret carrying
 // only the installation-token entry. Static credential entries are deliberately
-// absent: an App-mode broker has no static credential to fall back to.
+// absent: an App-mode broker has no static credential to fall back to. A
+// document without the publisher login is refused: the broker cannot name the
+// identity its credential publishes as without it.
 func InstallationTokenCredentials(run *courier.CoderRun, document InstallationTokenDocument) (*corev1.Secret, error) {
-	if document.Version != InstallationTokenDocumentVersion || document.Owner == "" || len(document.Entries) == 0 {
+	if document.Version != InstallationTokenDocumentVersion || document.Owner == "" ||
+		strings.TrimSpace(document.Publisher) == "" || len(document.Entries) == 0 {
 		return nil, errors.New("topology: installation-token document is incomplete or unsupported")
 	}
 	seen := make(map[string]struct{}, len(document.Entries))

@@ -62,6 +62,15 @@ func (c *HTTPClient) ReportExecution(ctx context.Context, obs source.ExecutionOb
 	if obs.RunUID == "" || obs.WorkItemID == "" {
 		return fmt.Errorf("dispatch client: execution observation requires a run UID and a work item ID")
 	}
+	if d, err := decodeWorkID(obs.WorkItemID); err == nil {
+		// The observation is best-effort telemetry, but it still addresses
+		// one work item: a descriptor that names a queue lane this connector
+		// does not poll, or an agent that is not its own, is another lane's
+		// work and is never observed here.
+		if _, err := c.resolveWorkSource(d); err != nil {
+			return err
+		}
+	}
 	body := map[string]any{
 		"version":        observationsContractVersion,
 		"idempotencyKey": fmt.Sprintf("execution/%s/%s/%d", obs.RunUID, obs.State, obs.ObservedAt.UTC().UnixMilli()),

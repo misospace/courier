@@ -1143,7 +1143,10 @@ type Escalation struct {
 // showed a reviewer's questions answered without a push (#1118). It is the
 // run's wait marker: one record per run, written before the follow-up notice
 // posts, so a status-patch failure or controller restart never posts a second
-// notice; a post lost after the record ends in the bound's park, not a replay.
+// notice; a post lost after the record ends in the bound's ending, not a
+// replay. A reissued run holds no such record: the posted notice on the
+// forge is the per-round guard that keeps it from posting the same
+// follow-up again.
 type ReviewerFollowUpRecord struct {
 	// At is when the follow-up wait was recorded: the record lands first and
 	// the notice posts with it. It bounds the wait: the run parks for an

@@ -33,28 +33,51 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type fakeProvider struct {
-	mu        sync.Mutex
-	remaining float64
-	err       error
-	calls     int
-	onCall    func()
+	mu         sync.Mutex
+	remaining  float64
+	resetAt    time.Time
+	resetCycle string
+	freshUntil time.Time
+	err        error
+	calls      int
+	onCall     func()
 }
 
-func (p *fakeProvider) Remaining(ctx context.Context) (float64, error) {
+func (p *fakeProvider) Observe(ctx context.Context) (Observation, error) {
 	p.mu.Lock()
 	p.calls++
-	remaining, err, onCall := p.remaining, p.err, p.onCall
+	observation, err, onCall := Observation{
+		RemainingPercent: p.remaining,
+		ResetAt:          p.resetAt,
+		ResetCycle:       p.resetCycle,
+		FreshUntil:       p.freshUntil,
+	}, p.err, p.onCall
 	p.mu.Unlock()
 	if onCall != nil {
 		onCall()
 	}
-	return remaining, err
+	return observation, err
 }
 
 func (p *fakeProvider) set(remaining float64, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.remaining, p.err = remaining, err
+}
+
+// setReset arms the reset semantics the next observation carries.
+func (p *fakeProvider) setReset(resetAt time.Time, resetCycle string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resetAt, p.resetCycle = resetAt, resetCycle
+}
+
+// setFreshUntil arms the provider-stated data-time expiry the next
+// observation carries.
+func (p *fakeProvider) setFreshUntil(freshUntil time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.freshUntil = freshUntil
 }
 
 func (p *fakeProvider) count() int {
@@ -315,6 +338,111 @@ func TestConfiguredMaxAgeOverridesDefault(t *testing.T) {
 	}
 }
 
+// TestFreshUntilAgesPostureOutBeforeTTL pins that an observation carrying the
+// provider-stated data-time expiry ages the posture out at that expiry even
+// while the registry's own staleness TTL has not elapsed, that the expiry
+// breaks the decision fold's continuity so an in-band reading after the gap
+// fails closed instead of retaining the stale available decision, and that a
+// fetch without one returns the identity to TTL-only aging (#984).
+func TestFreshUntilAgesPostureOutBeforeTTL(t *testing.T) {
+	ctx := context.Background()
+	r, clock, providers := newTestRegistry(t, "pool")
+	provider := providers["pool"]
+	posture := func() Posture {
+		t.Helper()
+		p, ok := r.Posture("pool")
+		if !ok {
+			t.Fatal("Posture(pool) ok = false, want true")
+		}
+		return p
+	}
+
+	provider.set(80, nil)
+	provider.setFreshUntil(clock.Now().Add(30 * time.Second))
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if p := posture(); p.State != StateAvailable {
+		t.Fatalf("with expiry ahead: posture = %+v, want available", p)
+	}
+
+	// Past the provider-stated expiry while the 2x-interval TTL still holds.
+	clock.Advance(31 * time.Second)
+	if p := posture(); p.State != StateUnknown || p.Reason != ReasonStale {
+		t.Fatalf("past provider expiry: posture = %s/%s, want unknown/%s", p.State, p.Reason, ReasonStale)
+	}
+
+	// The expiry broke continuity, so an in-band reading after the gap fails
+	// closed instead of retaining the stale available decision, and the new
+	// observation re-arms its own expiry.
+	provider.set(55, nil)
+	provider.setFreshUntil(clock.Now().Add(30 * time.Second))
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if p := posture(); p.State != StateBlocked || p.Reason != ReasonBelowResume {
+		t.Fatalf("in-band after expiry gap: posture = %+v, want blocked/%s", p, ReasonBelowResume)
+	}
+	clock.Advance(31 * time.Second)
+	if p := posture(); p.State != StateUnknown || p.Reason != ReasonStale {
+		t.Fatalf("second expiry: posture = %s/%s, want unknown/%s", p.State, p.Reason, ReasonStale)
+	}
+
+	// Recovery from the fail-closed gap requires a reading at or above the
+	// resume threshold; the expiry break is not repaired by an in-band one.
+	provider.set(60, nil)
+	provider.setFreshUntil(clock.Now().Add(30 * time.Second))
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if p := posture(); p.State != StateAvailable {
+		t.Fatalf("resume reading after expiry gap: posture = %+v, want available", p)
+	}
+
+	// A fetch without a provider-stated expiry ages out on the TTL alone.
+	provider.set(80, nil)
+	provider.setFreshUntil(time.Time{})
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if p := posture(); p.State != StateAvailable {
+		t.Fatalf("after unbounded fetch: posture = %+v, want available", p)
+	}
+	clock.Advance(StalenessTTLMultiplier*DefaultPollInterval + time.Second)
+	if p := posture(); p.State != StateUnknown || p.Reason != ReasonStale {
+		t.Fatalf("past TTL: posture = %s/%s, want unknown/%s", p.State, p.Reason, ReasonStale)
+	}
+}
+
+// TestFreshUntilRetentionWithinWindow pins that the expiry break is surgical:
+// an in-band reading keeps the available decision while the previous
+// observation is still fresh (now at or before FreshUntil), so the hysteresis
+// band still functions for a check that polls faster than its freshness bound
+// (#984).
+func TestFreshUntilRetentionWithinWindow(t *testing.T) {
+	ctx := context.Background()
+	r, clock, providers := newTestRegistry(t, "pool")
+	provider := providers["pool"]
+
+	provider.set(80, nil)
+	provider.setFreshUntil(clock.Now().Add(time.Hour))
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if p, _ := r.Posture("pool"); p.State != StateAvailable {
+		t.Fatalf("with expiry ahead: posture = %+v, want available", p)
+	}
+	// An in-band reading inside the fresh window keeps the available decision.
+	provider.set(55, nil)
+	provider.setFreshUntil(clock.Now().Add(time.Hour))
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if p, _ := r.Posture("pool"); p.State != StateAvailable || p.Reason != ReasonWithinThreshold {
+		t.Fatalf("in-band within fresh window: posture = %+v, want available/%s", p, ReasonWithinThreshold)
+	}
+}
+
 func TestBlockedSinceTransitions(t *testing.T) {
 	ctx := context.Background()
 	r, clock, providers := newTestRegistry(t, "pool")
@@ -544,5 +672,35 @@ func TestFetchFailureReasonVocabulary(t *testing.T) {
 				t.Fatalf("reason = %s, want %s", p.Reason, tc.wantReason)
 			}
 		})
+	}
+}
+
+// TestObservationResetReachesPosture pins that the reset semantics a provider
+// states ride the observation contract into the posture, and that a later
+// fetch failure keeps them: the last known reset outlives the latest failed
+// read, like the remaining percentage it accompanies.
+func TestObservationResetReachesPosture(t *testing.T) {
+	ctx := context.Background()
+	r, _, providers := newTestRegistry(t, "pool")
+	resetAt := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	providers["pool"].set(80, nil)
+	providers["pool"].setReset(resetAt, ResetCycleMonthly)
+	if err := r.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	p, _ := r.Posture("pool")
+	if !p.ResetAt.Equal(resetAt) {
+		t.Fatalf("ResetAt = %v, want %v", p.ResetAt, resetAt)
+	}
+	if p.ResetCycle != ResetCycleMonthly {
+		t.Fatalf("ResetCycle = %q, want %q", p.ResetCycle, ResetCycleMonthly)
+	}
+	providers["pool"].set(0, errors.New("transport down"))
+	if err := r.Fetch(ctx); err == nil {
+		t.Fatal("Fetch error = nil, want provider error")
+	}
+	p, _ = r.Posture("pool")
+	if !p.ResetAt.Equal(resetAt) || p.ResetCycle != ResetCycleMonthly {
+		t.Fatalf("posture after a failed fetch = %v/%q, want the retained %v/%q", p.ResetAt, p.ResetCycle, resetAt, ResetCycleMonthly)
 	}
 }

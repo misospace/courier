@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/misospace/courier/internal/harness"
 	"github.com/misospace/courier/internal/rebase"
@@ -19,20 +20,28 @@ import (
 // trailing usage chunk, and a [DONE] sentinel. It records every request
 // body so tests can assert the model and prompt the adapter actually sent.
 type sseGateway struct {
-	mu     sync.Mutex
-	body   string
-	last   string
-	auth   string
-	status int
+	mu       sync.Mutex
+	body     string
+	last     string
+	auth     string
+	status   int
+	statuses []int
+	calls    int
 }
 
 func (g *sseGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.calls++
 	g.auth = r.Header.Get("Authorization")
 	g.last = readAll(r)
-	if g.status != 0 && g.status != http.StatusOK {
-		w.WriteHeader(g.status)
+	status := g.status
+	if len(g.statuses) > 0 {
+		status = g.statuses[0]
+		g.statuses = g.statuses[1:]
+	}
+	if status != 0 && status != http.StatusOK {
+		w.WriteHeader(status)
 		fmt.Fprint(w, `{"error":{"message":"rejected"}}`)
 		return
 	}
@@ -78,6 +87,19 @@ func testConfig(url string) config {
 		ModelGatewayAPIKey: "gateway-secret-key",
 		Model:              "litellm/qwen3.8-27b",
 	}
+}
+
+func fastRebaseAssistBackoff(t *testing.T) {
+	t.Helper()
+	orig := rebaseAssistBackoffBase
+	rebaseAssistBackoffBase = time.Millisecond
+	t.Cleanup(func() { rebaseAssistBackoffBase = orig })
+}
+
+func (g *sseGateway) callCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls
 }
 
 func assistRequest() rebase.AssistRequest {
@@ -151,6 +173,9 @@ func TestGatewayResolverRefusal(t *testing.T) {
 	if resolution.Refusal == "" || len(resolution.Files) != 0 {
 		t.Fatalf("resolution = %#v, want the refusal and no files", resolution)
 	}
+	if sse.callCount() != 1 {
+		t.Fatalf("gateway calls = %d, want 1", sse.callCount())
+	}
 }
 
 // A gateway stream error — a non-2xx response, here — surfaces as the
@@ -167,6 +192,95 @@ func TestGatewayResolverStreamError(t *testing.T) {
 	var gatewayErr *harness.GatewayError
 	if !errors.As(err, &gatewayErr) {
 		t.Fatalf("err = %v, want a classified gateway error", err)
+	}
+}
+
+func TestGatewayResolverRetriesTransient500BeforeDelta(t *testing.T) {
+	fastRebaseAssistBackoff(t)
+	answer := `{"files":[{"path":"code.go","content":"package main\n"}]}`
+	sse := &sseGateway{body: stream("", answer), statuses: []int{http.StatusInternalServerError}}
+	server := newAssistGateway(t, sse)
+	resolver, _ := newRebaseAssistResolver(testConfig(server.URL))
+	resolution, err := resolver.Resolve(context.Background(), assistRequest())
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resolution.Files["code.go"] != "package main\n" {
+		t.Fatalf("resolution = %#v, want the retried answer", resolution)
+	}
+	if sse.callCount() != 2 {
+		t.Fatalf("gateway calls = %d, want 2", sse.callCount())
+	}
+}
+
+// A stream error after a delta is a partial turn: retrying could duplicate
+// model spend for an already-started turn, so it returns immediately and is
+// marked Started so the engine does not treat it as a pre-turn failure.
+func TestGatewayResolverNoRetryAfterDelta(t *testing.T) {
+	fastRebaseAssistBackoff(t)
+	body := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n" +
+		"data: {\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}\n\n"
+	sse := &sseGateway{body: body}
+	server := newAssistGateway(t, sse)
+	resolver, _ := newRebaseAssistResolver(testConfig(server.URL))
+	_, err := resolver.Resolve(context.Background(), assistRequest())
+	if err == nil {
+		t.Fatal("Resolve succeeded on a mid-stream error")
+	}
+	var failure *rebase.ResolverFailure
+	if !errors.As(err, &failure) || !failure.Started {
+		t.Fatalf("err = %v, want a ResolverFailure marked Started", err)
+	}
+	if sse.callCount() != 1 {
+		t.Fatalf("gateway calls = %d, want 1 after a delta", sse.callCount())
+	}
+}
+
+// A retryable failure keeps its retryability after a delta; Started is what
+// distinguishes it from a pre-turn availability failure.
+func TestClassifyResolverErrorMarksStarted(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		started   bool
+		retryable bool
+	}{
+		{name: "gateway after delta", err: &harness.GatewayError{Status: http.StatusInternalServerError, Availability: harness.ProviderUnavailable, Retryable: true}, started: true, retryable: true},
+		{name: "gateway before delta", err: &harness.GatewayError{Status: http.StatusInternalServerError, Availability: harness.ProviderUnavailable, Retryable: true}, started: false, retryable: true},
+		{name: "transport after delta", err: &harness.GatewayTransportError{Err: errors.New("reset")}, started: true, retryable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failure, ok := classifyResolverError(tc.err, tc.started).(*rebase.ResolverFailure)
+			if !ok || failure.Started != tc.started || failure.Retryable != tc.retryable {
+				t.Fatalf("classifyResolverError(%v, %v) = %#v, want Started=%v Retryable=%v", tc.err, tc.started, failure, tc.started, tc.retryable)
+			}
+		})
+	}
+}
+
+func TestGatewayResolverRepeated500ExhaustsRetries(t *testing.T) {
+	fastRebaseAssistBackoff(t)
+	sse := &sseGateway{statuses: []int{http.StatusInternalServerError, http.StatusInternalServerError, http.StatusInternalServerError}}
+	server := newAssistGateway(t, sse)
+	resolver, _ := newRebaseAssistResolver(testConfig(server.URL))
+	_, err := resolver.Resolve(context.Background(), assistRequest())
+	if err == nil {
+		t.Fatal("Resolve succeeded on repeated 500s")
+	}
+	var failure *rebase.ResolverFailure
+	if !errors.As(err, &failure) {
+		t.Fatalf("err = %v, want a ResolverFailure", err)
+	}
+	if !failure.Retryable || failure.Availability != string(harness.ProviderUnavailable) {
+		t.Fatalf("failure = %+v, want retryable provider-unavailable", failure)
+	}
+	var gatewayErr *harness.GatewayError
+	if !errors.As(err, &gatewayErr) || gatewayErr.Status != http.StatusInternalServerError ||
+		!gatewayErr.Retryable || gatewayErr.Availability != harness.ProviderUnavailable {
+		t.Fatalf("err = %v, want GatewayError 500 ProviderUnavailable retryable", err)
+	}
+	if sse.callCount() != 3 {
+		t.Fatalf("gateway calls = %d, want 3", sse.callCount())
 	}
 }
 
@@ -242,6 +356,9 @@ func TestGatewayResolverRejectionNamesGatewayModel(t *testing.T) {
 	if !strings.Contains(err.Error(), `for model "qwen3.8-27b"`) {
 		t.Fatalf("err = %v, want the rejected gateway model named", err)
 	}
+	if sse.callCount() != 1 {
+		t.Fatalf("gateway calls = %d, want 1 on a non-retryable 403", sse.callCount())
+	}
 }
 
 // Env parsing: enabled with a URL builds; enabled without a URL is a
@@ -267,6 +384,60 @@ func TestNewRebaseAssistResolverEnv(t *testing.T) {
 		cfg.ModelGatewayURL = "http://gateway:4000/v1"
 		if resolver, err = newRebaseAssistResolver(cfg); err != nil || resolver != nil {
 			t.Fatalf("disabled value %q = (%#v, %v), want nil", value, resolver, err)
+		}
+	}
+}
+
+// The prompt bounds are operator configuration read from the run
+// environment: an absent value keeps the built-in default, a positive one
+// is carried through, and a malformed or non-positive one fails the run
+// closed rather than resolving under a bound nobody chose.
+func TestReadConfigRebaseAssistBounds(t *testing.T) {
+	base := map[string]string{
+		"COURIER_REPO_URL":  "https://git.example/acme/widgets.git",
+		"COURIER_BRANCH":    "feature/7",
+		"COURIER_GOAL":      "write to /var/tmp/courier-scratch/outcome.json",
+		"COURIER_MODEL":     "model",
+		"COURIER_WORKSPACE": "/workspace",
+	}
+	read := func(values map[string]string) (config, error) {
+		return readConfig(func(name string) string { return values[name] })
+	}
+	cfg, err := read(base)
+	if err != nil {
+		t.Fatalf("readConfig() error = %v", err)
+	}
+	if cfg.RebaseAssistMaxFileBytes != 0 || cfg.RebaseAssistMaxDiffBytes != 0 {
+		t.Fatalf("bounds = %d/%d, want the built-in defaults", cfg.RebaseAssistMaxFileBytes, cfg.RebaseAssistMaxDiffBytes)
+	}
+
+	configured := map[string]string{}
+	for name, value := range base {
+		configured[name] = value
+	}
+	configured["COURIER_REBASE_ASSIST_MAX_FILE_BYTES"] = " 131072 "
+	configured["COURIER_REBASE_ASSIST_MAX_DIFF_BYTES"] = "65536"
+	cfg, err = read(configured)
+	if err != nil {
+		t.Fatalf("readConfig() error = %v", err)
+	}
+	if cfg.RebaseAssistMaxFileBytes != 131072 || cfg.RebaseAssistMaxDiffBytes != 65536 {
+		t.Fatalf("bounds = %d/%d, want the configured 131072/65536", cfg.RebaseAssistMaxFileBytes, cfg.RebaseAssistMaxDiffBytes)
+	}
+
+	for _, value := range []string{"0", "-1", "abc", "12.5"} {
+		broken := map[string]string{}
+		for name, existing := range base {
+			broken[name] = existing
+		}
+		broken["COURIER_REBASE_ASSIST_MAX_FILE_BYTES"] = value
+		if _, err := read(broken); err == nil || !strings.Contains(err.Error(), "COURIER_REBASE_ASSIST_MAX_FILE_BYTES") {
+			t.Fatalf("file bound %q error = %v, want the fail-closed configuration error", value, err)
+		}
+		broken["COURIER_REBASE_ASSIST_MAX_FILE_BYTES"] = ""
+		broken["COURIER_REBASE_ASSIST_MAX_DIFF_BYTES"] = value
+		if _, err := read(broken); err == nil || !strings.Contains(err.Error(), "COURIER_REBASE_ASSIST_MAX_DIFF_BYTES") {
+			t.Fatalf("diff bound %q error = %v, want the fail-closed configuration error", value, err)
 		}
 	}
 }

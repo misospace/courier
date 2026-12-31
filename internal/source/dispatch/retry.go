@@ -123,6 +123,9 @@ func (c *HTTPClient) RequeueAttempt(ctx context.Context, id string, req source.A
 	if err != nil {
 		return source.AttemptRequeueResult{}, err
 	}
+	if _, err := c.resolveWorkSource(target.descriptor); err != nil {
+		return source.AttemptRequeueResult{}, err
+	}
 	fence, err := retryFence(target, req.FenceToken)
 	if err != nil {
 		return source.AttemptRequeueResult{}, err

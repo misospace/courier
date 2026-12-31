@@ -377,12 +377,11 @@ func (o Observer) PRFeedback(ctx context.Context, repo string, number int, headS
 	if registration != nil {
 		servingRegistration = registration.Name
 	}
-	verdict, evidence := controller.ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, controller.PRFeedbackTrust{
+	return controller.ClassifyPRFeedback(repo, reviews, issueComments, reviewComments, headSHA, controller.PRFeedbackTrust{
 		Policy:       o.TrustedReviewers,
 		Author:       pull.Author,
 		Registration: servingRegistration,
-	})
-	return controller.PRFeedbackEvidence{Verdict: verdict, Evidence: evidence}, nil
+	}), nil
 }
 
 func splitRepository(repository string) (string, string, error) {

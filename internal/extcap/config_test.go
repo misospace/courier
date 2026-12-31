@@ -674,3 +674,51 @@ func TestParseChecksZaiAppliesDefaults(t *testing.T) {
 		t.Fatalf("ParseChecks(modelName) error = %v, want not supported", err)
 	}
 }
+
+func neuralwattCheck() CheckConfig {
+	return CheckConfig{
+		CapacityID:           "neuralwatt-pool",
+		ProviderName:         ProviderNeuralwatt,
+		CredentialSecretName: "courier-neuralwatt",
+		CredentialSecretKey:  "token",
+	}
+}
+
+// TestValidateCheckNeuralwatt pins the neuralwatt check's validation contract:
+// the API key reference is mandatory, the account-wide document takes no
+// modelName, accountId, query, or backend-sample dimension, and the origin
+// stays on https unless the host is loopback (#984).
+func TestValidateCheckNeuralwatt(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     CheckConfig
+		wantErr string
+	}{
+		{"valid", neuralwattCheck(), ""},
+		{"modelName rejected", func() CheckConfig { c := neuralwattCheck(); c.ModelName = "nw-1"; return c }(), "no model dimension"},
+		{"query rejected", func() CheckConfig { c := neuralwattCheck(); c.Query = "up"; return c }(), "does not read a query expression"},
+		{"maxSampleAgeSeconds rejected", func() CheckConfig { c := neuralwattCheck(); c.MaxSampleAgeSeconds = 60; return c }(), "maxSampleAgeSeconds is not supported"},
+		{"accountId rejected", func() CheckConfig { c := neuralwattCheck(); c.AccountID = "acc_123"; return c }(), "does not report an account"},
+		{"missing credential secret name", func() CheckConfig { c := neuralwattCheck(); c.CredentialSecretName = ""; return c }(), "credentialSecretName is required"},
+		{"missing credential secret key", func() CheckConfig { c := neuralwattCheck(); c.CredentialSecretKey = ""; return c }(), "credentialSecretKey is required"},
+		{"http origin rejected", func() CheckConfig { c := neuralwattCheck(); c.BaseURL = "http://api.neuralwatt.com"; return c }(), "https"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			err := ValidateCheck(&cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateCheck: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateCheck error = %v, want containing %q", err, tc.wantErr)
+			}
+			if !strings.HasPrefix(err.Error(), "check ") {
+				t.Fatalf("error %q lacks check prefix", err)
+			}
+		})
+	}
+}

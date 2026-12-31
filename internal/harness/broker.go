@@ -14,6 +14,7 @@ import (
 	"time"
 
 	courier "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/forge"
 	couriergit "github.com/misospace/courier/internal/git"
 )
 
@@ -22,12 +23,17 @@ import (
 // the persisted policy, and control supplies OIDs it derived itself. The
 // status path is served by the broker's separate trusted listener.
 const (
-	brokerPathSnapshot       = "/v1/git/snapshot"
-	brokerPathImport         = "/v1/bundles/import"
-	brokerPathPublish        = "/v1/publication"
-	brokerPathPullRequest    = "/v1/pull-requests"
-	brokerPathStatus         = "/trusted/v1/status"
-	brokerPathControlRequest = "/trusted/v1/control-request"
+	brokerPathSnapshot            = "/v1/git/snapshot"
+	brokerPathStagedSnapshot      = "/v1/git/staged-snapshot"
+	brokerPathImport              = "/v1/bundles/import"
+	brokerPathStage               = "/v1/bundles/stage"
+	brokerPathDeleteStaged        = "/v1/bundles/staged"
+	brokerPathPublish             = "/v1/publication"
+	brokerPathPullRequest         = "/v1/pull-requests"
+	brokerPathPullRequestCmt      = "/v1/pull-requests/comment"
+	brokerPathPullRequestComments = "/v1/pull-requests/comments"
+	brokerPathStatus              = "/trusted/v1/status"
+	brokerPathControlRequest      = "/trusted/v1/control-request"
 )
 
 // Broker API header names.
@@ -271,6 +277,72 @@ func (b *BrokerClient) ImportBundle(ctx context.Context, bundle []byte, proposed
 	return nil
 }
 
+// ErrNoStagedWork reports that the broker holds no staged-but-unpublished
+// work for this run. It is an ordinary absence, not a failure.
+var ErrNoStagedWork = errors.New("harness: no staged work")
+
+// StageBundle imports a proposal and stages it durably on the run's staging
+// ref on the work repository. The broker re-observes the world and checks
+// the expected tip before staging; the work ref never moves.
+func (b *BrokerClient) StageBundle(ctx context.Context, bundle []byte, proposedOID, expectedTip string) error {
+	resp, err := b.do(ctx, http.MethodPost, brokerPathStage, map[string]string{
+		headerProposedOID: proposedOID,
+		headerExpectedTip: expectedTip,
+	}, bundle)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// StagedSnapshot fetches the broker's staged-head observation: the staged
+// tip with the live base tip, rendered as a seed-shaped bundle. It returns
+// ErrNoStagedWork when the run holds no staged work.
+func (b *BrokerClient) StagedSnapshot(ctx context.Context) (BrokerSnapshot, error) {
+	resp, err := b.do(ctx, http.MethodGet, brokerPathStagedSnapshot, nil, nil)
+	if err != nil {
+		var callErr *BrokerCallError
+		if errors.As(err, &callErr) && callErr.StatusCode == http.StatusNotFound {
+			return BrokerSnapshot{}, ErrNoStagedWork
+		}
+		return BrokerSnapshot{}, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxArtifactBundleBytes+1<<20))
+	if err != nil {
+		return BrokerSnapshot{}, &BrokerCallError{Category: "staged snapshot response is unreadable", Retryable: true}
+	}
+	if len(data) == 0 || len(data) > MaxArtifactBundleBytes {
+		return BrokerSnapshot{}, &BrokerCallError{Category: "staged snapshot exceeds the bundle bound"}
+	}
+	tip := resp.Header.Get(headerSnapshotTip)
+	baseTip := resp.Header.Get(headerSnapshotBaseTip)
+	if !couriergit.ValidOID(tip) || !couriergit.ValidOID(baseTip) {
+		return BrokerSnapshot{}, &BrokerCallError{Category: "staged snapshot observation is malformed"}
+	}
+	return BrokerSnapshot{
+		Data:          data,
+		Tip:           tip,
+		BaseTip:       baseTip,
+		WorkRefExists: resp.Header.Get(headerSnapshotWorkRef) == "true",
+		AtAnchor:      resp.Header.Get(headerSnapshotAtAnchor) == "true",
+	}, nil
+}
+
+// DeleteStagedWork asks the broker to delete the run's staging ref when it
+// holds exactly the proposed (published) OID.
+func (b *BrokerClient) DeleteStagedWork(ctx context.Context, proposedOID string) error {
+	resp, err := b.do(ctx, http.MethodDelete, brokerPathDeleteStaged, map[string]string{
+		headerProposedOID: proposedOID,
+	}, nil)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
 // PostStatus sends one trusted status patch to the broker's separate status
 // listener. The broker validates the patch against the authenticated control
 // incarnation and applies it under resourceVersion CAS; its response, never
@@ -398,6 +470,51 @@ func (b *BrokerClient) CreatePullRequest(ctx context.Context, oid, title, body s
 	}
 	result.Coverage = resp.Header.Get(headerCriteriaCoverage)
 	return result, nil
+}
+
+// CommentPullRequest asks the broker to post one comment on the run's pinned
+// fix-pr pull request. This is the trusted control path's forge write for the
+// follow-up summary: the route authenticates the run's control identity, and
+// the broker's policy engine confirms the pinned PR identity and exact live
+// head before the forge write and re-verifies after it. The model-facing forge
+// surface stays read-only, so the summary travels this route instead. The
+// broker's response, never the transport outcome, decides whether the comment
+// landed.
+func (b *BrokerClient) CommentPullRequest(ctx context.Context, body string) error {
+	payload, err := json.Marshal(struct {
+		Body string `json:"body"`
+	}{Body: body})
+	if err != nil {
+		return &BrokerCallError{Category: "request is malformed"}
+	}
+	resp, err := b.do(ctx, http.MethodPost, brokerPathPullRequestCmt, map[string]string{"Content-Type": "application/json"}, payload)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// ListPullRequestComments reads the broker's complete comment listing on the
+// run's pinned fix-pr pull request. This is the trusted control path's
+// marker-dedup read for the follow-up summary: the broker's policy engine
+// confirms the pinned PR identity and exact live head under a fresh
+// observation before the forge read, so the listing describes the pull request
+// the run owns. Control reconciles this round's notice markers against it
+// before posting and again after an ambiguous post, never by guessing from the
+// transport outcome. The decode bound is the server's response bound.
+func (b *BrokerClient) ListPullRequestComments(ctx context.Context) ([]forge.Comment, error) {
+	resp, err := b.do(ctx, http.MethodGet, brokerPathPullRequestComments, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var comments []forge.Comment
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&comments); err != nil {
+		// A malformed answer is deterministic: retrying cannot repair it.
+		return nil, &BrokerCallError{Category: "comment listing response is malformed"}
+	}
+	return comments, nil
 }
 
 // PublicationBlockedError reports a publication the world will not allow: a

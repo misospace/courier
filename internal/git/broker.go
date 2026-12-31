@@ -164,6 +164,52 @@ func (b *Broker) PushWithCredentials(ctx context.Context, remoteURL, ref, propos
 	return b.push(ctx, remoteURL, ref, proposedOID, username, token)
 }
 
+// DeleteRef deletes one branch ref from the remote. The ref is validated
+// exactly as a push destination; no local object is required.
+func (b *Broker) DeleteRef(ctx context.Context, remoteURL, ref string) error {
+	return b.deleteRef(ctx, remoteURL, ref, "", "")
+}
+
+func (b *Broker) DeleteRefWithCredentials(ctx context.Context, remoteURL, ref, username, token string) error {
+	return b.deleteRef(ctx, remoteURL, ref, username, token)
+}
+
+func (b *Broker) deleteRef(ctx context.Context, remoteURL, ref, username, token string) error {
+	if b == nil || b.directory == "" {
+		return errors.New("git broker: repository is unavailable")
+	}
+	if err := validateBrokerURL(remoteURL); err != nil {
+		return err
+	}
+	if err := validateRef(ref, "branch"); err != nil {
+		return errors.New("git broker: invalid destination ref")
+	}
+	if username != "" || token != "" {
+		if username == "" || token == "" || hasControl(username) || hasControl(token) {
+			return errors.New("git broker: invalid transport credentials")
+		}
+		askpass, err := writeAskpassHelper(filepath.Dir(b.directory))
+		if err != nil {
+			return errors.New("git broker: cannot initialize credential helper")
+		}
+		defer os.Remove(askpass)
+		env := []string{
+			askpassEnvPrefix + askpass,
+			sshAskpassPrefix + askpass,
+			"COURIER_GIT_USERNAME=" + username,
+			"COURIER_GIT_TOKEN=" + token,
+		}
+		if _, err := brokerGitRun(ctx, b.directory, env, "-c", "protocol.ext.allow=never", "push", "--porcelain", "--delete", "--", remoteURL, ref); err != nil {
+			return errors.New("git broker: ref deletion failed")
+		}
+		return nil
+	}
+	if _, err := brokerGit(ctx, b.directory, "-c", "protocol.ext.allow=never", "push", "--porcelain", "--delete", "--", remoteURL, ref); err != nil {
+		return errors.New("git broker: ref deletion failed")
+	}
+	return nil
+}
+
 func (b *Broker) push(ctx context.Context, remoteURL, ref, proposedOID, username, token string) error {
 	if b == nil || b.directory == "" {
 		return errors.New("git broker: repository is unavailable")

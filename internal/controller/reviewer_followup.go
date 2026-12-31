@@ -17,9 +17,9 @@ import (
 const reviewerFollowUpRequeueDelay = 5 * time.Minute
 
 // defaultReviewerFollowUpBound is how long a posted reviewer follow-up waits
-// for a reviewer answer before the run parks for an operator (#1118). The
-// follow-up is one generation: the bound passes once, the park happens once,
-// and no retry loop follows.
+// for a reviewer answer before the run ends as an operational failure (#1118,
+// #1225). The follow-up is one generation: the bound passes once, the ending
+// happens once, and no retry loop follows.
 const defaultReviewerFollowUpBound = 1 * time.Hour
 
 // ReviewerFollowUpPoster is the optional forge write seam a declared no-change
@@ -28,8 +28,8 @@ const defaultReviewerFollowUpBound = 1 * time.Hour
 // through the configured forge comment capability — never a forge-specific
 // CLI. The write identity is the deployment's explicitly configured forge
 // comment identity, the same one the already-done announcements use (#727); a
-// deployment without it has no follow-up channel, and the answered round fails
-// closed to the operator park like every other unsettled reading.
+// deployment without it has no follow-up channel, and the answered round ends
+// as an operational failure like every other unsettled reading (#1225).
 type ReviewerFollowUpPoster interface {
 	// PostReviewerFollowUp posts the bounded follow-up notice as a comment on
 	// the pull request. An error means the notice did not publish: the caller
@@ -60,6 +60,6 @@ const reviewerFollowUpNoticeMarker = forge.CourierNoticeMarkerPrefix + "reviewer
 // redactor and the notice bound; the marker is machine text and stands
 // outside both.
 func reviewerFollowUpNotice(evidence PRFeedbackEvidence, bound time.Duration) string {
-	text := fmt.Sprintf("Courier: a comment from this pull request's author followed its comment-only review feedback without a code change. This is the run's one bounded reviewer follow-up: please re-review the open questions against the discussion. %s If no reviewer decision settles or blocks these questions within %s, the run parks for an operator decision.", evidence.Evidence, bound)
+	text := fmt.Sprintf("Courier: a comment from this pull request's author followed its comment-only review feedback without a code change. This is the run's one bounded reviewer follow-up: please re-review the open questions against the discussion. %s If no reviewer decision settles or blocks these questions within %s, the run ends as an operational failure and the work returns to the queue for repair.", evidence.Evidence, bound)
 	return boundTextTo(reviewerFollowUpNoticeMarker+"\n"+prFeedbackRedactor.Redact(text), reviewerFollowUpNoticeMax)
 }

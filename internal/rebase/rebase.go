@@ -128,6 +128,14 @@ type Options struct {
 	// still ends parked for a human, and no model-assisted code can run on
 	// that path.
 	ModelResolver ModelResolver
+	// AssistMaxFileBytes bounds one conflicted file's content included in
+	// the model-assisted prompt; zero uses DefaultAssistMaxFileBytes. It is
+	// operator configuration: a conflicted file over the bound is never sent
+	// truncated, and the conflict is routed to a full-context worker instead.
+	AssistMaxFileBytes int
+	// AssistMaxDiffBytes bounds one side's diff included in the
+	// model-assisted prompt; zero uses DefaultAssistMaxDiffBytes.
+	AssistMaxDiffBytes int
 	// LockfileTimeout bounds the allowlisted lockfile regeneration inside a
 	// model-assisted episode; zero uses DefaultLockfileTimeout. It never
 	// bounds a model-assisted turn — the run's own context governs that.
@@ -149,6 +157,42 @@ type Options struct {
 	Authorize func(ctx context.Context) (decline string)
 }
 
+// AssistFileByteLimit returns the effective per-file prompt bound: the
+// operator's configured value when it is positive, the built-in default
+// otherwise. A non-positive configured value falls back to the default rather
+// than widening or narrowing the bound silently.
+func (o Options) AssistFileByteLimit() int {
+	if o.AssistMaxFileBytes > 0 {
+		return o.AssistMaxFileBytes
+	}
+	return DefaultAssistMaxFileBytes
+}
+
+// AssistDiffByteLimit returns the effective per-side diff prompt bound: the
+// operator's configured value when it is positive, the built-in default
+// otherwise.
+func (o Options) AssistDiffByteLimit() int {
+	if o.AssistMaxDiffBytes > 0 {
+		return o.AssistMaxDiffBytes
+	}
+	return DefaultAssistMaxDiffBytes
+}
+
+// AssistOversizedFileLimit returns the effective bound that classifies a
+// rejected conflicted file as oversized input: the stricter of the
+// operator's prompt bound and the engine's fixed conflict-content bound.
+// A resolution over maxConflictFileBytes is never written, and a conflicted
+// file over that bound is never mechanically classified, so a file past the
+// content bound cannot close on the assist path whatever the prompt bound
+// says. Such a conflict is an input-size limitation the full-context worker
+// owns.
+func (o Options) AssistOversizedFileLimit() int {
+	if limit := o.AssistFileByteLimit(); limit <= maxConflictFileBytes {
+		return limit
+	}
+	return maxConflictFileBytes
+}
+
 // ConflictReport is the human decision evidence a semantic-conflict outcome
 // carries: which files conflicted and why they are not mechanical.
 type ConflictReport struct {
@@ -159,6 +203,11 @@ type ConflictReport struct {
 	// Reason is a bounded, human-readable summary of why each file needs a
 	// decision.
 	Reason string `json:"reason"`
+	// OversizedInput reports that the conflict was not a decision at all:
+	// a conflicted file was over the effective assist bound, so it was never
+	// sent truncated and the conflict needs a full-context worker instead
+	// of a human ruling.
+	OversizedInput bool `json:"oversizedInput,omitempty"`
 }
 
 // Result is the terminal record of one attempt.
@@ -178,6 +227,15 @@ type Result struct {
 	// configured and at least one turn ran; nil otherwise, including every
 	// nil-resolver attempt.
 	Assist *AssistReport
+	// ResolverUnavailable reports an OutcomeFailed ending caused by a
+	// resolver transport/infrastructure failure.
+	ResolverUnavailable bool
+	// ResolverRetryable reports whether that resolver failure was typed
+	// retryable by the resolver.
+	ResolverRetryable bool
+	// ResolverStarted reports that a delta was observed before that resolver
+	// failure, so the turn had already begun producing output.
+	ResolverStarted bool
 }
 
 // Execute runs one rebase attempt. It is deterministic, bounded, and
@@ -304,7 +362,7 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 				}
 				return Result{Outcome: OutcomeSemanticConflict,
 					Reason:    semantic.reason,
-					Conflict:  &ConflictReport{Base: opts.Base, Files: semantic.files, Reason: semantic.reason},
+					Conflict:  &ConflictReport{Base: opts.Base, Files: semantic.files, Reason: semantic.reason, OversizedInput: semantic.oversized},
 					LeaseHead: result.LeaseHead,
 				}, nil
 			}
@@ -317,7 +375,17 @@ func executeAttempt(ctx context.Context, opts Options, assist *AssistReport) (Re
 				if abortErr := w.RebaseAbort(ctx); abortErr != nil {
 					return classifyInfra(ctx, w, "abort the failed resolution", abortErr)
 				}
-				return Result{Outcome: OutcomeFailed, Reason: unavailable.Error()}, nil
+				return Result{Outcome: OutcomeFailed, Reason: unavailable.Error(), LeaseHead: result.LeaseHead, ResolverUnavailable: true, ResolverRetryable: unavailable.retryable, ResolverStarted: unavailable.started}, nil
+			}
+			var tidyInfra *lockfileTidyInfraError
+			if errors.As(resolveErr, &tidyInfra) {
+				// An environmental tidy failure is infrastructure, not a
+				// verdict on the resolved content; the source's attempt policy
+				// governs any reissue.
+				if abortErr := w.RebaseAbort(ctx); abortErr != nil {
+					return classifyInfra(ctx, w, "abort the failed resolution", abortErr)
+				}
+				return Result{Outcome: OutcomeFailed, Reason: tidyInfra.Error()}, nil
 			}
 			if abortErr := w.RebaseAbort(ctx); abortErr != nil {
 				return classifyInfra(ctx, w, "abort the failed resolution", abortErr)
@@ -524,7 +592,10 @@ func verifyRebasedHistory(ctx context.Context, w *git.Workspace, opts Options, o
 // attempt must not publish; reason is the bounded evidence. The only check
 // this release defines is a bounded Go build, and only when the repository is
 // a Go module; repositories without a recognized toolchain pass with no
-// check, which is documented behavior.
+// check, which is documented behavior. A build that fails without a
+// completable, attributable verdict — output past the capture bound, a
+// deadline cut short, or no named source path at all — stops the attempt
+// rather than publish on incomplete evidence.
 func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touched []string) (reason string, stop bool) {
 	if _, err := os.Stat(filepath.Join(w.Directory, "go.mod")); err != nil {
 		return "", false
@@ -555,7 +626,21 @@ func checkRebasedTree(ctx context.Context, w *git.Workspace, opts Options, touch
 		return fmt.Sprintf("the bounded Go build failed and its output overflowed the %d MiB stdout / %d MiB stderr capture bound; the discarded tail may carry a PR-touched-path error, so the attempt stops rather than publish on incomplete evidence",
 			maxBuildOutputBytes>>20, maxToolStderrBytes>>20), true
 	}
+	// A build the check context cut short, by deadline or cancellation,
+	// never produced a complete verdict; the same incomplete evidence stops
+	// the attempt.
+	if err := checkCtx.Err(); err != nil {
+		return fmt.Sprintf("the bounded Go build check did not complete: %v; an incomplete verdict stops the attempt rather than publish", err), true
+	}
 	failed := normalizePaths(buildFailurePaths(stdout.String()+stderr.String()), w.Directory)
+	// A build that failed before source attribution — a missing or older
+	// toolchain, an unavailable dependency, or another environment refusal
+	// that names no source path — is incomplete evidence, not a failure the
+	// PR caused elsewhere: it stops the attempt rather than publish a replay
+	// nothing verified.
+	if len(failed) == 0 {
+		return "the bounded Go build failed without naming any attributable source path; the failure cannot be shown to predate the rebase, so the attempt stops rather than publish on incomplete evidence", true
+	}
 	prFailed := intersect(failed, touched)
 	if len(prFailed) == 0 {
 		return fmt.Sprintf("the bounded Go build fails on paths the PR never touched (%s); the failure predates the rebase, so the mechanical publication proceeds",
