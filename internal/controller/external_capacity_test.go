@@ -17,6 +17,39 @@ func (p admissionPosturer) Posture(capacityID string) (extcap.Posture, bool) {
 	return posture, ok
 }
 
+// slotAdmissionPosturer also reports slot availability, so the slot half of
+// the admission gate is exercised without a live registry.
+type slotAdmissionPosturer struct {
+	admissionPosturer
+	availabilities map[string]extcap.SlotAvailability
+}
+
+func (p slotAdmissionPosturer) SlotAvailability(capacityID string) (extcap.SlotAvailability, bool) {
+	availability, ok := p.availabilities[capacityID]
+	return availability, ok
+}
+
+func TestExternalCapacityBlocksSlotCeiling(t *testing.T) {
+	available := extcap.Posture{State: extcap.StateAvailable, Reason: extcap.ReasonWithinThreshold}
+	gate := slotAdmissionPosturer{
+		admissionPosturer: admissionPosturer{postures: map[string]extcap.Posture{"pool-a": available}},
+		availabilities:    map[string]extcap.SlotAvailability{"pool-a": {State: extcap.StateBlocked, Reason: extcap.ReasonCeilingExhausted}},
+	}
+	posture, blocked := externalCapacityBlocks(gate, "pool-a")
+	if !blocked || posture.State != extcap.StateBlocked || posture.Reason != extcap.ReasonSlotUnavailable {
+		t.Fatalf("slot-blocked gate = (%+v, %v), want blocked with slot-unavailable", posture, blocked)
+	}
+	gate.availabilities["pool-a"] = extcap.SlotAvailability{State: extcap.StateAvailable, Reason: extcap.ReasonWithinCeiling}
+	if _, blocked := externalCapacityBlocks(gate, "pool-a"); blocked {
+		t.Fatal("available slot availability blocked admission, want admitted")
+	}
+	// No slot policy: the percent posture alone decides.
+	percentOnly := slotAdmissionPosturer{admissionPosturer: gate.admissionPosturer}
+	if _, blocked := externalCapacityBlocks(percentOnly, "pool-a"); blocked {
+		t.Fatal("percent-only gate blocked admission, want admitted")
+	}
+}
+
 // TestReconcileExternalCapacityWithholdsAdmission pins the #981 admission
 // gate: a lane whose capacity identity has a non-available posture waits on
 // the bounded requeue with the run still Pending, an unconfigured identity

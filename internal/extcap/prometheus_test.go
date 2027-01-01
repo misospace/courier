@@ -372,3 +372,57 @@ func TestPrometheusOversizedBody(t *testing.T) {
 		t.Fatalf("oversized body error = %v, want plain error", err)
 	}
 }
+
+func TestPrometheusObserveSlots(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("query") {
+		case "active-q":
+			fmt.Fprint(w, promVectorBody(time.Now().Unix(), "3"))
+		case "queued-q":
+			fmt.Fprint(w, promVectorBody(time.Now().Unix(), "1"))
+		default:
+			http.Error(w, "unexpected query", http.StatusBadRequest)
+		}
+	}, func(cfg *CheckConfig) {
+		cfg.SlotActiveQuery = "active-q"
+		cfg.SlotQueuedQuery = "queued-q"
+	})
+	sample, err := p.ObserveSlots(context.Background())
+	if err != nil {
+		t.Fatalf("ObserveSlots: %v", err)
+	}
+	if sample.Active != 3 || sample.Queued != 1 {
+		t.Fatalf("sample counts = %+v, want active 3 queued 1", sample)
+	}
+	if sample.ID == "" || sample.ObservedAt.IsZero() {
+		t.Fatalf("sample identity = %+v, want a non-empty ID and timestamp", sample)
+	}
+}
+
+func TestPrometheusObserveSlotsFractionalCountIsInvalid(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("query") == "active-q" {
+			fmt.Fprint(w, promVectorBody(time.Now().Unix(), "2.5"))
+			return
+		}
+		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "0"))
+	}, func(cfg *CheckConfig) {
+		cfg.SlotActiveQuery = "active-q"
+		cfg.SlotQueuedQuery = "queued-q"
+	})
+	if _, err := p.ObserveSlots(context.Background()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ObserveSlots error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestPrometheusObserveSlotsStaleReading(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, promVectorBody(time.Now().Add(-2*time.Hour).Unix(), "1"))
+	}, func(cfg *CheckConfig) {
+		cfg.SlotActiveQuery = "active-q"
+		cfg.SlotQueuedQuery = "queued-q"
+	})
+	if _, err := p.ObserveSlots(context.Background()); !errors.Is(err, ErrStaleObservation) {
+		t.Fatalf("ObserveSlots error = %v, want ErrStaleObservation", err)
+	}
+}

@@ -130,6 +130,20 @@ func (r *Registry) IngestSlotSample(capacityID string, sample SlotSample) error 
 	return rc.availability.Ingest(sample)
 }
 
+// SlotAvailability answers the slot availability for one capacity identity;
+// ok=false means the check configures no slot policy, so the identity is
+// gated on its percent posture alone. It is the admission gate's slot seam:
+// the same availability the snapshots and metrics expose.
+func (r *Registry) SlotAvailability(capacityID string) (SlotAvailability, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rc := r.lookupLocked(capacityID)
+	if rc == nil || rc.availability == nil || !rc.cfg.SlotPolicy().hasEngineCapacity() {
+		return SlotAvailability{}, false
+	}
+	return rc.availability.Availability(rc.now()), true
+}
+
 // ReserveSlot records an outstanding reservation for one capacity identity.
 func (r *Registry) ReserveSlot(capacityID, reservationID string) error {
 	r.mu.Lock()
@@ -209,8 +223,26 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 	observation, err := rc.provider.Observe(callCtx)
 
 	logger := log.FromContext(ctx)
+	// A slot producer feeds the tracker independently of the percent
+	// fold: a slot fetch failure ingests nothing and ages availability
+	// fail-closed, and a percent failure never suppresses a good sample.
+	var slotSample SlotSample
+	var slotSampleOK bool
+	if so, ok := rc.provider.(SlotObserver); ok {
+		if sample, slotErr := so.ObserveSlots(callCtx); slotErr != nil {
+			logger.V(1).Info("external capacity slot fetch failed", "capacityID", rc.cfg.CapacityID, "provider", rc.cfg.ProviderName, "reason", "provider-error")
+		} else {
+			slotSample, slotSampleOK = sample, true
+		}
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if slotSampleOK {
+		if ingestErr := rc.availability.Ingest(slotSample); ingestErr != nil {
+			logger.V(1).Info("external capacity slot sample rejected", "capacityID", rc.cfg.CapacityID, "reason", ingestErr.Error())
+		}
+	}
 	now := rc.now()
 	before := r.postureLocked(rc, now)
 	if err != nil {

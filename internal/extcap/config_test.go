@@ -347,6 +347,27 @@ func TestValidateCheckPrometheus(t *testing.T) {
 			}(),
 			"",
 		},
+		{
+			"slot queries accepted with engineCapacity",
+			func() CheckConfig {
+				c := prometheusCheck()
+				c.EngineCapacity = 6
+				c.SlotActiveQuery, c.SlotQueuedQuery = "active", "queued"
+				return c
+			}(),
+			"",
+		},
+		{"slot queries unpaired", func() CheckConfig {
+			c := prometheusCheck()
+			c.EngineCapacity = 6
+			c.SlotActiveQuery = "active"
+			return c
+		}(), "set together"},
+		{"slot queries require engineCapacity", func() CheckConfig {
+			c := prometheusCheck()
+			c.SlotActiveQuery, c.SlotQueuedQuery = "active", "queued"
+			return c
+		}(), "engineCapacity"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

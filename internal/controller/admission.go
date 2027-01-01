@@ -7,19 +7,39 @@ import (
 	"github.com/misospace/courier/internal/extcap"
 )
 
+// slotGate is the optional slot half of the admission seam: a gate that
+// implements it also withholds admission while a slot-configured check's
+// slot availability is not available, so the engine ceiling binds starts
+// even when the percent posture passes. ok=false means the identity has no
+// slot policy and the percent posture alone decides.
+type slotGate interface {
+	SlotAvailability(capacityID string) (extcap.SlotAvailability, bool)
+}
+
 // externalCapacityBlocks reports whether observed external capacity withholds
 // admission for a capacity identity. An identity with no configured check is
 // unrestricted; a configured one passes only while available — blocked and
-// unknown (never observed, failed, stale, invalid) both fail closed.
+// unknown (never observed, failed, stale, invalid) both fail closed. A
+// slot-configured check additionally passes only while its slot availability
+// is available, so active and queued counts bind admission at the engine
+// ceiling, not just the percent thresholds.
 func externalCapacityBlocks(gate extcap.CapacityPosturer, capacityID string) (extcap.Posture, bool) {
 	if gate == nil {
 		return extcap.Posture{}, false
 	}
 	posture, configured := gate.Posture(capacityID)
-	if !configured || posture.State == extcap.StateAvailable {
-		return posture, false
+	if !configured || posture.State != extcap.StateAvailable {
+		if !configured {
+			return posture, false
+		}
+		return posture, true
 	}
-	return posture, true
+	if sg, ok := gate.(slotGate); ok {
+		if availability, slotConfigured := sg.SlotAvailability(capacityID); slotConfigured && availability.State != extcap.StateAvailable {
+			return extcap.Posture{State: extcap.StateBlocked, Reason: extcap.ReasonSlotUnavailable, RemainingPercent: posture.RemainingPercent, ObservedAt: posture.ObservedAt}, true
+		}
+	}
+	return posture, false
 }
 
 // LaunchFunc starts the coordinator for an admitted CoderRun.

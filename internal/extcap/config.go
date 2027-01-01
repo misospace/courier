@@ -157,6 +157,19 @@ func ValidateCheck(cfg *CheckConfig) error {
 	} else if cfg.Query != "" {
 		return fmt.Errorf("%s: provider %q does not read a query expression", name, cfg.ProviderName)
 	}
+	cfg.SlotActiveQuery = strings.TrimSpace(cfg.SlotActiveQuery)
+	cfg.SlotQueuedQuery = strings.TrimSpace(cfg.SlotQueuedQuery)
+	if (cfg.SlotActiveQuery == "") != (cfg.SlotQueuedQuery == "") {
+		return fmt.Errorf("%s: slotActiveQuery and slotQueuedQuery must be set together", name)
+	}
+	if cfg.SlotActiveQuery != "" {
+		if cfg.ProviderName != ProviderPrometheus {
+			return fmt.Errorf("%s: provider %q does not read slot queries", name, cfg.ProviderName)
+		}
+		if cfg.EngineCapacity == 0 {
+			return fmt.Errorf("%s: slot queries require engineCapacity", name)
+		}
+	}
 	if spec.requiresSampleAge {
 		if cfg.MaxSampleAgeSeconds == 0 {
 			return fmt.Errorf("%s: maxSampleAgeSeconds is required for provider %q", name, cfg.ProviderName)

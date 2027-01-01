@@ -41,6 +41,22 @@ type fakeProvider struct {
 	err        error
 	calls      int
 	onCall     func()
+	slotSample SlotSample
+	slotErr    error
+	slotCalls  int
+}
+
+func (p *fakeProvider) ObserveSlots(ctx context.Context) (SlotSample, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.slotCalls++
+	return p.slotSample, p.slotErr
+}
+
+func (p *fakeProvider) setSlot(sample SlotSample, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.slotSample, p.slotErr = sample, err
 }
 
 func (p *fakeProvider) Observe(ctx context.Context) (Observation, error) {
@@ -747,5 +763,51 @@ func TestCheckConfigSlotPolicyValidation(t *testing.T) {
 				t.Fatalf("ValidateCheck error = %v, want containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestFetchIngestsSlotSamples(t *testing.T) {
+	clock := newFakeClock()
+	provider := &fakeProvider{remaining: 90}
+	provider.setSlot(SlotSample{ID: "pool@1", ObservedAt: clock.Now(), Active: 2, Queued: 0}, nil)
+	ceiling := 80.0
+	cfg := testCheck("pool")
+	cfg.EngineCapacity = 6
+	cfg.EngineCeilingPercent = &ceiling
+	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": provider}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, ok := r.SlotAvailability("pool"); !ok {
+		t.Fatal("SlotAvailability before fetch ok = false, want slot-configured")
+	}
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	avail, ok := r.SlotAvailability("pool")
+	if !ok {
+		t.Fatal("SlotAvailability ok = false, want slot-configured")
+	}
+	if avail.State != StateAvailable || avail.Available != 2 {
+		t.Fatalf("availability = %+v, want available with 2 starts (usable 4 minus active 2)", avail)
+	}
+}
+
+func TestFetchSlotFailureLeavesAvailabilityUnknown(t *testing.T) {
+	clock := newFakeClock()
+	provider := &fakeProvider{remaining: 90}
+	provider.setSlot(SlotSample{}, errors.New("boom"))
+	cfg := testCheck("pool")
+	cfg.EngineCapacity = 6
+	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": provider}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	avail, _ := r.SlotAvailability("pool")
+	if avail.State != StateUnknown {
+		t.Fatalf("availability = %+v, want unknown after a slot fetch failure", avail)
 	}
 }

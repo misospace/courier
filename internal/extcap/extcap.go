@@ -67,6 +67,11 @@ const (
 	// time, or the latest fetch reported a well-formed but too-old backend
 	// reading.
 	ReasonStale = "stale"
+	// ReasonSlotUnavailable: the percent posture is available but the
+	// check's slot availability is not, so the slot ceiling withholds
+	// admission. The admission gate synthesizes this posture; providers
+	// never emit it.
+	ReasonSlotUnavailable = "slot-unavailable"
 )
 
 // Reset cycles form a closed vocabulary, like the posture reasons: an
@@ -158,6 +163,14 @@ type CheckConfig struct {
 	// adapter runs it as an instant query against its baseURL; providers with
 	// no query dimension reject a set value (#982).
 	Query string `json:"query,omitempty" yaml:"query,omitempty"`
+	// SlotActiveQuery and SlotQueuedQuery are prometheus-only instant
+	// queries returning the engine's active and queued slot counts. When
+	// both are set, each poll ingests a SlotSample built from them; they
+	// must be set together and require engineCapacity, so the slot tracker
+	// has a policy to calculate against. A percent query alone cannot
+	// distinguish one free slot from several (#1243).
+	SlotActiveQuery string `json:"slotActiveQuery,omitempty" yaml:"slotActiveQuery,omitempty"`
+	SlotQueuedQuery string `json:"slotQueuedQuery,omitempty" yaml:"slotQueuedQuery,omitempty"`
 	// MaxSampleAgeSeconds bounds how old a prometheus query result may be:
 	// the adapter fails a reading closed as stale once the result's own
 	// timestamp is older than this (#982). Prometheus stamps that timestamp
@@ -302,6 +315,16 @@ type Observation struct {
 // age of its own data.
 type Provider interface {
 	Observe(ctx context.Context) (Observation, error)
+}
+
+// SlotObserver is the optional producer half of a Provider: it reads the
+// engine's active and queued slot counts and returns one SlotSample. The
+// Registry ingests the sample into the check's slot tracker on every poll
+// when the provider implements it; a provider that cannot read slot counts
+// leaves the tracker untouched and availability stays unknown. The sample's
+// ID must be unique per poll: a replayed ID fails closed in the tracker.
+type SlotObserver interface {
+	ObserveSlots(ctx context.Context) (SlotSample, error)
 }
 
 // Options wires a Registry. The zero value uses production defaults except
