@@ -704,3 +704,80 @@ func TestObservationResetReachesPosture(t *testing.T) {
 		t.Fatalf("posture after a failed fetch = %v/%q, want the retained %v/%q", p.ResetAt, p.ResetCycle, resetAt, ResetCycleMonthly)
 	}
 }
+
+func TestAvailableStartsFromIssueExample(t *testing.T) {
+	// Capacity 10 at a 70% ceiling is 7 usable slots; 3 active, 1 queued,
+	// and 1 reserved leaves 2 starts.
+	policy := SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}
+	if got := policy.UsableSlots(); got != 7 {
+		t.Fatalf("UsableSlots = %d, want 7", got)
+	}
+	if got := policy.AvailableStarts(3, 1); got != 2 {
+		t.Fatalf("AvailableStarts(3, 1) = %d, want 2", got)
+	}
+}
+
+func TestSlotPolicyAvailableStarts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		policy  SlotPolicy
+		active  int
+		queued  int
+		want    int
+		wantUse int
+	}{
+		{"no capacity means no starts", SlotPolicy{}, 0, 0, 0, 0},
+		{"default ceiling is 70 percent", SlotPolicy{EngineCapacity: 10}, 0, 0, 7, 7},
+		{"full ceiling uses raw capacity", SlotPolicy{EngineCapacity: 4, CeilingPercent: percent(100)}, 0, 0, 4, 4},
+		{"ceiling share floors", SlotPolicy{EngineCapacity: 9, CeilingPercent: percent(70)}, 0, 0, 6, 6},
+		{"reservation deducts from usable not raw", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(50), ReservedSlots: 1}, 0, 0, 4, 5},
+		{"saturation clamps at zero", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, 5, 5, 0, 7},
+		{"negative counts are zero", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70)}, -2, -1, 7, 7},
+		{"ceiling above 100 fails closed", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(101)}, 0, 0, 0, 0},
+		{"ceiling of zero fails closed", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(0)}, 0, 0, 0, 0},
+		{"negative capacity fails closed", SlotPolicy{EngineCapacity: -1}, 0, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.policy.UsableSlots(); got != tc.wantUse {
+				t.Fatalf("UsableSlots = %d, want %d", got, tc.wantUse)
+			}
+			if got := tc.policy.AvailableStarts(tc.active, tc.queued); got != tc.want {
+				t.Fatalf("AvailableStarts(%d, %d) = %d, want %d", tc.active, tc.queued, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckConfigSlotPolicyValidation(t *testing.T) {
+	base := func() CheckConfig {
+		cfg := testCheck("pool")
+		cfg.EngineCapacity = 10
+		cfg.EngineCeilingPercent = percent(70)
+		cfg.ReservedSlots = 1
+		return cfg
+	}
+	if cfg := base(); cfg.AvailableStarts(3, 1) != 2 {
+		t.Fatalf("CheckConfig.AvailableStarts(3, 1) = %d, want 2", cfg.AvailableStarts(3, 1))
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*CheckConfig)
+		want   string
+	}{
+		{"negative capacity", func(c *CheckConfig) { c.EngineCapacity = -1 }, "engineCapacity"},
+		{"ceiling of zero", func(c *CheckConfig) { c.EngineCeilingPercent = percent(0) }, "engineCeilingPercent"},
+		{"ceiling above 100", func(c *CheckConfig) { c.EngineCeilingPercent = percent(101) }, "engineCeilingPercent"},
+		{"ceiling without capacity", func(c *CheckConfig) { c.EngineCapacity = 0; c.ReservedSlots = 0 }, "engineCapacity"},
+		{"reservation without capacity", func(c *CheckConfig) { c.EngineCapacity = 0; c.EngineCeilingPercent = nil }, "engineCapacity"},
+		{"negative reservation", func(c *CheckConfig) { c.ReservedSlots = -1 }, "reservedSlots"},
+		{"reservation above capacity", func(c *CheckConfig) { c.ReservedSlots = 11 }, "reservedSlots"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			tc.mutate(&cfg)
+			if err := ValidateCheck(&cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ValidateCheck error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}

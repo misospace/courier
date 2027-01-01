@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sync"
@@ -142,6 +143,15 @@ type CheckConfig struct {
 	// interval (one missed poll tolerated); a set value must be at least the
 	// poll interval, so an identity never staleness-flaps between polls.
 	MaxAgeSeconds int `json:"maxAgeSeconds,omitempty" yaml:"maxAgeSeconds,omitempty"`
+	// EngineCapacity is the shared inference engine's total concurrent slot
+	// count. Zero means no slot policy is configured; the ceiling and
+	// reservation fields below require it.
+	EngineCapacity int `json:"engineCapacity,omitempty" yaml:"engineCapacity,omitempty"`
+	// EngineCeilingPercent caps the share of EngineCapacity usable for new
+	// starts, in (0,100]; unset takes DefaultEngineCeilingPercent.
+	EngineCeilingPercent *float64 `json:"engineCeilingPercent,omitempty" yaml:"engineCeilingPercent,omitempty"`
+	// ReservedSlots holds back slots from the usable ceiling for other work.
+	ReservedSlots int `json:"reservedSlots,omitempty" yaml:"reservedSlots,omitempty"`
 	// Query is a provider-specific observation expression. The prometheus
 	// adapter runs it as an instant query against its baseURL; providers with
 	// no query dimension reject a set value (#982).
@@ -173,15 +183,18 @@ type CheckConfig struct {
 const (
 	DefaultBlockAtPercent  = 50.0
 	DefaultResumeAtPercent = 60.0
-	DefaultPollInterval    = 60 * time.Second
-	DefaultTimeout         = 10 * time.Second
-	MinPollInterval        = 5 * time.Second
-	MaxPollInterval        = time.Hour
-	MinTimeout             = time.Second
-	MaxTimeout             = 2 * time.Minute
-	StalenessTTLMultiplier = 2
-	MinFreshness           = 5 * time.Second
-	MaxFreshness           = 24 * time.Hour
+	// DefaultEngineCeilingPercent is the usable share of a shared engine's
+	// capacity when a check sets engineCapacity but no ceiling.
+	DefaultEngineCeilingPercent = 70.0
+	DefaultPollInterval         = 60 * time.Second
+	DefaultTimeout              = 10 * time.Second
+	MinPollInterval             = 5 * time.Second
+	MaxPollInterval             = time.Hour
+	MinTimeout                  = time.Second
+	MaxTimeout                  = 2 * time.Minute
+	StalenessTTLMultiplier      = 2
+	MinFreshness                = 5 * time.Second
+	MaxFreshness                = 24 * time.Hour
 )
 
 // TokenFunc resolves one Secret key reference to its current value. The
@@ -312,6 +325,66 @@ type Snapshot struct {
 	BlockAt    float64
 	ResumeAt   float64
 	Posture    Posture
+}
+
+// SlotPolicy derives how many new starts a shared inference engine can take
+// from its total capacity, the usable ceiling on that capacity, and slots
+// reserved for other work. It is provider-independent: callers supply the
+// active and queued counts for the shared capacity, and the policy only
+// subtracts. A zero EngineCapacity means no slot policy, so no starts.
+type SlotPolicy struct {
+	EngineCapacity int
+	CeilingPercent *float64 // nil takes DefaultEngineCeilingPercent
+	ReservedSlots  int
+}
+
+// UsableSlots is the floored ceiling share of EngineCapacity. It is zero for
+// a non-positive capacity or a ceiling outside (0,100], failing closed.
+func (p SlotPolicy) UsableSlots() int {
+	if p.EngineCapacity <= 0 {
+		return 0
+	}
+	ceiling := DefaultEngineCeilingPercent
+	if p.CeilingPercent != nil {
+		ceiling = *p.CeilingPercent
+	}
+	if ceiling <= 0 || ceiling > 100 {
+		return 0
+	}
+	// The epsilon keeps exact integer shares (10 at 70%) from flooring down
+	// on binary float representation.
+	return int(math.Floor(float64(p.EngineCapacity)*ceiling/100 + 1e-9))
+}
+
+// AvailableStarts returns usable capacity minus reservations, active runs,
+// and queued runs, clamped at zero. Negative counts are treated as zero.
+func (p SlotPolicy) AvailableStarts(active, queued int) int {
+	if active < 0 {
+		active = 0
+	}
+	if queued < 0 {
+		queued = 0
+	}
+	available := p.UsableSlots() - p.ReservedSlots - active - queued
+	if available < 0 {
+		return 0
+	}
+	return available
+}
+
+// SlotPolicy derives the slot policy a check configures; zero capacity
+// means no slot policy.
+func (cfg CheckConfig) SlotPolicy() SlotPolicy {
+	return SlotPolicy{
+		EngineCapacity: cfg.EngineCapacity,
+		CeilingPercent: cfg.EngineCeilingPercent,
+		ReservedSlots:  cfg.ReservedSlots,
+	}
+}
+
+// AvailableStarts applies the check's slot policy to active and queued runs.
+func (cfg CheckConfig) AvailableStarts(active, queued int) int {
+	return cfg.SlotPolicy().AvailableStarts(active, queued)
 }
 
 // Registry runs every configured check on its poll interval and answers

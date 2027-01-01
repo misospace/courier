@@ -109,6 +109,24 @@ func ValidateCheck(cfg *CheckConfig) error {
 	if *cfg.BlockAtPercent > *cfg.ResumeAtPercent {
 		return fmt.Errorf("%s: blockAtPercent %v must not exceed resumeAtPercent %v", name, *cfg.BlockAtPercent, *cfg.ResumeAtPercent)
 	}
+	if cfg.EngineCapacity < 0 {
+		return fmt.Errorf("%s: engineCapacity %d must not be negative", name, cfg.EngineCapacity)
+	}
+	if cfg.EngineCapacity == 0 {
+		if cfg.EngineCeilingPercent != nil || cfg.ReservedSlots != 0 {
+			return fmt.Errorf("%s: engineCeilingPercent and reservedSlots require engineCapacity", name)
+		}
+	} else {
+		if cfg.EngineCeilingPercent != nil && (*cfg.EngineCeilingPercent <= 0 || *cfg.EngineCeilingPercent > 100) {
+			return fmt.Errorf("%s: engineCeilingPercent %v is outside (0,100]", name, *cfg.EngineCeilingPercent)
+		}
+		if cfg.ReservedSlots < 0 {
+			return fmt.Errorf("%s: reservedSlots %d must not be negative", name, cfg.ReservedSlots)
+		}
+		if cfg.ReservedSlots > cfg.EngineCapacity {
+			return fmt.Errorf("%s: reservedSlots %d must not exceed engineCapacity %d", name, cfg.ReservedSlots, cfg.EngineCapacity)
+		}
+	}
 	if cfg.PollIntervalSeconds == nil {
 		cfg.PollIntervalSeconds = seconds(int(DefaultPollInterval / time.Second))
 	}
