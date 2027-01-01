@@ -305,13 +305,14 @@ func (r *Registry) snapshotsLocked(now time.Time) []Snapshot {
 			availability = rc.availability.Availability(now)
 		}
 		snapshots = append(snapshots, Snapshot{
-			CapacityID:   rc.cfg.CapacityID,
-			Provider:     rc.cfg.ProviderName,
-			ModelName:    rc.cfg.ModelName,
-			BlockAt:      *rc.cfg.BlockAtPercent,
-			ResumeAt:     *rc.cfg.ResumeAtPercent,
-			Posture:      r.postureLocked(rc, now),
-			Availability: availability,
+			CapacityID:     rc.cfg.CapacityID,
+			Provider:       rc.cfg.ProviderName,
+			ModelName:      rc.cfg.ModelName,
+			BlockAt:        *rc.cfg.BlockAtPercent,
+			ResumeAt:       *rc.cfg.ResumeAtPercent,
+			Posture:        r.postureLocked(rc, now),
+			Availability:   availability,
+			SlotConfigured: rc.availability != nil && rc.cfg.SlotPolicy().hasEngineCapacity(),
 		})
 	}
 	sort.Slice(snapshots, func(i, j int) bool {

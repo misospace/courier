@@ -310,14 +310,11 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 		return invalidate(ErrInvalidSample)
 	}
 	if t.seenSampleIDs[sample.ID] {
-		if t.last == nil || t.last.ID != sample.ID {
-			if newer {
-				return invalidate(ErrDuplicateSample)
-			}
-			t.dropConflictingEqualTime(sample, seenVisible)
-			return ErrDuplicateSample
-		}
-		if newer && !sameSampleContent(t.last, t.lastVisible, sample, seenVisible) {
+		if newer {
+			// A newer observation reusing a retained ID violates ID
+			// uniqueness even when its content agrees: the replay is
+			// ambiguous, so drop the retained view and advance the
+			// watermark past it.
 			return invalidate(ErrDuplicateSample)
 		}
 		t.dropConflictingEqualTime(sample, seenVisible)

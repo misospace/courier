@@ -328,6 +328,11 @@ type Snapshot struct {
 	ResumeAt     float64
 	Posture      Posture
 	Availability SlotAvailability
+	// SlotConfigured reports whether the check configures a slot policy: a
+	// positive engineCapacity with a ceiling in (0,100]. Only slot-configured
+	// checks carry slot availability metrics; a percentage-only check has no
+	// slot observation to expose.
+	SlotConfigured bool
 }
 
 // SlotPolicy is arithmetic only: it derives the usable ceiling share from

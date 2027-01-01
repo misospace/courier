@@ -231,7 +231,6 @@ func TestSlotTrackerIngestRejection(t *testing.T) {
 		want   error
 	}{
 		{"exact duplicate sample", SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1}, ErrDuplicateSample},
-		{"duplicate sample ID, same occupancy", SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Second), Active: 1}, ErrDuplicateSample},
 		{"equal ObservedAt same content", SlotSample{ID: "s2", ObservedAt: availabilityTestBase, Active: 1}, ErrStaleSample},
 		{"earlier ObservedAt", SlotSample{ID: "s3", ObservedAt: availabilityTestBase.Add(-time.Second)}, ErrStaleSample},
 		{"earlier ObservedAt conflicting", SlotSample{ID: "s3", ObservedAt: availabilityTestBase.Add(-time.Second), Active: 9}, ErrStaleSample},
@@ -260,6 +259,7 @@ func TestSlotTrackerIngestRejection(t *testing.T) {
 		{"visible exceeds occupied slots", SlotSample{ID: "s9", ObservedAt: availabilityTestBase.Add(time.Second), Active: 0, Queued: 0, VisibleReservationIDs: []string{"r1"}}},
 		{"visible exceeds active+queued", SlotSample{ID: "s10", ObservedAt: availabilityTestBase.Add(time.Second), Active: 1, Queued: 0, VisibleReservationIDs: []string{"r1", "r2"}}},
 		{"future sample", SlotSample{ID: "s11", ObservedAt: availabilityTestBase.Add(2 * time.Hour)}},
+		{"future-dated reuse of retained ID", SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(2 * time.Hour), Active: 1}},
 	}
 	for _, tc := range invalidating {
 		t.Run("invalidating/"+tc.name, func(t *testing.T) {
@@ -319,24 +319,30 @@ func TestSlotTrackerConflictingDuplicateInvalidates(t *testing.T) {
 	}
 }
 
-func TestSlotTrackerSameContentDuplicatePreservesWatermark(t *testing.T) {
+func TestSlotTrackerSameContentDuplicateInvalidates(t *testing.T) {
 	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
 	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1}); err != nil {
 		t.Fatalf("Ingest(s1): %v", err)
 	}
+	// A newer observation reusing the retained sample's ID violates ID
+	// uniqueness even when its content agrees: the replay is ambiguous,
+	// so the retained view is dropped and the watermark advances.
 	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Second), Active: 1}); !errors.Is(err, ErrDuplicateSample) {
 		t.Fatalf("same-content duplicate Ingest error = %v, want ErrDuplicateSample", err)
 	}
-	if got := tracker.Availability(availabilityTestBase); got.Available != 5 || got.SampleID != "s1" {
-		t.Fatalf("after duplicate Availability = %+v, want s1 available 5", got)
+	if got := tracker.Availability(availabilityTestBase); got.State != StateUnknown || got.Available != 0 || got.SampleID != "" {
+		t.Fatalf("after duplicate Availability = %+v, want unknown with no sample", got)
 	}
-	// The duplicate did not advance the watermark, so a sample between
-	// the retained sample and the duplicate is still newer than s1.
-	if err := tracker.Ingest(SlotSample{ID: "between", ObservedAt: availabilityTestBase.Add(500 * time.Millisecond), Active: 1}); err != nil {
-		t.Fatalf("between Ingest: %v", err)
+	// The watermark advanced to the duplicate, so a sample timestamped
+	// between the retained sample and the duplicate stays rejected.
+	if err := tracker.Ingest(SlotSample{ID: "between", ObservedAt: availabilityTestBase.Add(500 * time.Millisecond), Active: 1}); !errors.Is(err, ErrStaleSample) {
+		t.Fatalf("between Ingest error = %v, want ErrStaleSample", err)
 	}
-	if got := tracker.Availability(availabilityTestBase.Add(500 * time.Millisecond)); got.SampleID != "between" {
-		t.Fatalf("after between Availability = %+v, want between", got)
+	if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(2 * time.Second), Active: 1}); err != nil {
+		t.Fatalf("recovery Ingest: %v", err)
+	}
+	if got := tracker.Availability(availabilityTestBase.Add(2 * time.Second)); got.SampleID != "recovery" || got.State != StateAvailable {
+		t.Fatalf("after recovery Availability = %+v, want recovery available", got)
 	}
 }
 
