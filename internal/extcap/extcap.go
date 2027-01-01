@@ -338,17 +338,27 @@ type SlotPolicy struct {
 	ReservedSlots  int
 }
 
+// ceiling returns the configured ceiling percent and whether it lies in
+// (0,100]. A NaN, infinite, non-positive, or above-100 ceiling is invalid.
+func (p SlotPolicy) ceiling() (float64, bool) {
+	ceiling := DefaultEngineCeilingPercent
+	if p.CeilingPercent != nil {
+		ceiling = *p.CeilingPercent
+	}
+	if math.IsNaN(ceiling) || math.IsInf(ceiling, 0) || ceiling <= 0 || ceiling > 100 {
+		return 0, false
+	}
+	return ceiling, true
+}
+
 // UsableSlots is the floored ceiling share of EngineCapacity. It is zero for
 // a non-positive capacity or a ceiling outside (0,100], failing closed.
 func (p SlotPolicy) UsableSlots() int {
 	if p.EngineCapacity <= 0 {
 		return 0
 	}
-	ceiling := DefaultEngineCeilingPercent
-	if p.CeilingPercent != nil {
-		ceiling = *p.CeilingPercent
-	}
-	if math.IsNaN(ceiling) || math.IsInf(ceiling, 0) || ceiling <= 0 || ceiling > 100 {
+	ceiling, ok := p.ceiling()
+	if !ok {
 		return 0
 	}
 	// SetFloat64 gives the exact binary value, so the rational floor is exact.

@@ -70,8 +70,19 @@ func (p SlotPolicy) Calculate(sample SlotSample, unseenReservations int, now tim
 		SampleID: sample.ID, ObservedAt: sample.ObservedAt, SampleAge: age,
 		Active: sample.Active, Queued: sample.Queued, OutstandingReservations: unseenReservations,
 	}
-	if usable == 0 {
+	if p.EngineCapacity <= 0 {
 		out.Reason = ReasonNoEngineCapacity
+		return out
+	}
+	if _, ok := p.ceiling(); !ok {
+		out.Reason = ReasonNoEngineCapacity
+		return out
+	}
+	if usable == 0 {
+		// A valid ceiling that floors to zero admits no starts: the
+		// engine has capacity, but the ceiling exhausts it. This holds
+		// regardless of the sample, so it is blocked, not unknown.
+		out.State, out.Reason = StateBlocked, ReasonCeilingExhausted
 		return out
 	}
 	if maxAge > 0 && age > maxAge {
@@ -127,6 +138,18 @@ func sameSampleContent(retained *SlotSample, retainedVisible map[string]bool, sa
 		}
 	}
 	return true
+}
+
+// dropConflictingEqualTime drops the retained sample when the incoming
+// observation carries the same timestamp but disagrees with it: equally
+// ordered observations that conflict make the view ambiguous, so neither
+// side's counts may be reported. Agreeing observations and strictly older
+// ones leave the retained sample in place.
+func (t *SlotTracker) dropConflictingEqualTime(sample SlotSample, visible map[string]bool) {
+	if t.last != nil && sample.ObservedAt.Equal(t.last.ObservedAt) &&
+		!sameSampleContent(t.last, t.lastVisible, sample, visible) {
+		t.last, t.lastVisible = nil, nil
+	}
 }
 
 func sampleAge(now, observedAt time.Time) time.Duration {
@@ -284,14 +307,15 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 	}
 	if t.seenSampleIDs[sample.ID] {
 		// A newer reuse of the retained ID with different occupancy or
-		// visibility contradicts the retained sample; a same-content
-		// reuse, including an exact replay, only returns duplicate.
+		// visibility contradicts the retained sample and supersedes it.
 		if newer && !sameSampleContent(t.last, t.lastVisible, sample, seenVisible) {
 			return invalidate(ErrDuplicateSample)
 		}
+		t.dropConflictingEqualTime(sample, seenVisible)
 		return ErrDuplicateSample
 	}
 	if !newer {
+		t.dropConflictingEqualTime(sample, seenVisible)
 		return ErrStaleSample
 	}
 	stored := sample
