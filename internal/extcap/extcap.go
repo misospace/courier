@@ -21,6 +21,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -374,8 +375,12 @@ func (p SlotPolicy) UsableSlots() int {
 	if !ok {
 		return 0
 	}
-	// SetFloat64 gives the exact binary value, so the rational floor is exact.
-	rat := new(big.Rat).SetFloat64(ceiling)
+	// The shortest round-trip form keeps the configured decimal percentage:
+	// SetFloat64 would floor one slot short (28.7% of 1000 is 287, not 286).
+	rat, ok := new(big.Rat).SetString(strconv.FormatFloat(ceiling, 'f', -1, 64))
+	if !ok {
+		return 0
+	}
 	share := new(big.Rat).Mul(rat, big.NewRat(int64(p.EngineCapacity), 100))
 	return int(new(big.Int).Quo(share.Num(), share.Denom()).Int64())
 }

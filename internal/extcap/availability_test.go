@@ -21,6 +21,8 @@ func TestUsableSlotsExactCeilingFloor(t *testing.T) {
 		{10, percent(9.999999999), 0},
 		{1, percent(99.9), 0},
 		{100, percent(29), 29},
+		{1000, percent(28.7), 287},
+		{1000, percent(2.3), 23},
 		{10, percent(100), 10},
 		{0, nil, 0},
 		{10, nil, 7},
