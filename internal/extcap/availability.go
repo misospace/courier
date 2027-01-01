@@ -74,15 +74,15 @@ func (p SlotPolicy) Calculate(sample SlotSample, unseenReservations int, now tim
 		out.Reason = ReasonNoEngineCapacity
 		return out
 	}
-	if usable == 0 {
-		// A valid ceiling that floors to zero admits no starts: the
-		// engine has capacity, but the ceiling exhausts it. This holds
-		// regardless of the sample, so it is blocked, not unknown.
-		out.State, out.Reason = StateBlocked, ReasonCeilingExhausted
-		return out
-	}
 	if maxAge > 0 && age > maxAge {
 		out.Reason = ReasonStale
+		return out
+	}
+	if usable == 0 {
+		// A valid ceiling that floors to zero admits no starts: the
+		// engine has capacity, but the ceiling exhausts it. Freshness
+		// above decides first, so only a fresh sample reports the block.
+		out.State, out.Reason = StateBlocked, ReasonCeilingExhausted
 		return out
 	}
 	available := deduct(usable, reserved)

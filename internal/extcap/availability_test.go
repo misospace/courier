@@ -82,11 +82,11 @@ func TestSlotPolicyCalculate(t *testing.T) {
 		if got.State != StateBlocked || got.Reason != ReasonCeilingExhausted || got.Available != 0 || got.UsableSlots != 0 {
 			t.Fatalf("Calculate = %+v, want blocked/%s 0", got, ReasonCeilingExhausted)
 		}
-		// Zero usable slots admit no starts regardless of sample age, so
-		// a stale sample is still blocked rather than unknown.
+		// A stale sample stays unknown even when the ceiling floors to
+		// zero: freshness decides before the ceiling-exhausted block.
 		got = p.Calculate(SlotSample{ID: "s1", ObservedAt: availabilityTestBase}, 0, availabilityTestBase.Add(61*time.Second), time.Minute)
-		if got.State != StateBlocked || got.Reason != ReasonCeilingExhausted {
-			t.Fatalf("Calculate(stale) = %+v, want blocked/%s", got, ReasonCeilingExhausted)
+		if got.State != StateUnknown || got.Reason != ReasonStale {
+			t.Fatalf("Calculate(stale) = %+v, want unknown/%s", got, ReasonStale)
 		}
 	})
 	t.Run("stale", func(t *testing.T) {
@@ -690,10 +690,10 @@ func TestSlotTrackerZeroUsableCeilingIngests(t *testing.T) {
 	if err := tracker.Release("r1"); err != nil {
 		t.Fatalf("Release(r1): %v", err)
 	}
-	// Zero usable slots admit no starts regardless of sample age, so a
-	// stale sample is still blocked rather than unknown.
-	if got := tracker.Availability(availabilityTestBase.Add(2 * time.Hour)); got.State != StateBlocked || got.Reason != ReasonCeilingExhausted {
-		t.Fatalf("stale Availability = %+v, want blocked/%s", got, ReasonCeilingExhausted)
+	// A stale sample is unknown even when the ceiling floors to zero:
+	// freshness decides before the ceiling-exhausted block.
+	if got := tracker.Availability(availabilityTestBase.Add(2 * time.Hour)); got.State != StateUnknown || got.Reason != ReasonStale {
+		t.Fatalf("stale Availability = %+v, want unknown/%s", got, ReasonStale)
 	}
 	// An absent or invalid policy still refuses the lifecycle calls.
 	for _, p := range []SlotPolicy{{}, {EngineCapacity: 10, CeilingPercent: percent(101)}} {
