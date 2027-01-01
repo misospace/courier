@@ -1086,19 +1086,6 @@ func TestControlNetworkPolicyCacheEgress(t *testing.T) {
 	}
 }
 
-// cacheEgressRuleIn returns the egress rule that names an IP block, which is
-// how a pinned cache renders.
-func cacheEgressRuleIn(rules []networkingv1.NetworkPolicyEgressRule) (networkingv1.NetworkPolicyEgressRule, bool) {
-	for _, rule := range rules {
-		for _, to := range rule.To {
-			if to.IPBlock != nil {
-				return rule, true
-			}
-		}
-	}
-	return networkingv1.NetworkPolicyEgressRule{}, false
-}
-
 func TestBrokerTLSIdentity(t *testing.T) {
 	tls, err := GenerateBrokerTLS([]string{"r-broker.ns.svc.cluster.local", "r-broker.ns.svc", "r-broker"})
 	if err != nil {
