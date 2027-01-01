@@ -1138,3 +1138,11 @@ endpoint or metric; see
 [docs/gateway-subscription-capacity-qualification.md](./docs/gateway-subscription-capacity-qualification.md).
 The `codex` provider above is the supported path for ChatGPT-plan allowance.
 
+Kimi Code subscription headroom was qualified and found not exposed through any
+supported, machine-readable, non-inference endpoint. The documented `/usage`
+command is an interactive client feature. The managed client's internal
+`/coding/v1/usages` endpoint uses an OAuth session token and has open reports
+of incorrect values and a missing monthly quota. See
+[docs/kimi-coding-capacity-qualification.md](./docs/kimi-coding-capacity-qualification.md).
+No `kimi` provider exists.
+
