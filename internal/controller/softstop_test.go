@@ -267,8 +267,8 @@ func TestSoftStopWithdrawalAdvancesRetainedSequence(t *testing.T) {
 	if got.Status.LastControlRequestID != "req-a" {
 		t.Fatalf("lastControlRequestId = %q, want req-a retained across the withdrawal", got.Status.LastControlRequestID)
 	}
-	if got.Status.LastControlRequestSequence != "42" {
-		t.Fatalf("lastControlRequestSequence = %q, want 42 (the withdrawal read)", got.Status.LastControlRequestSequence)
+	if got.Status.LastControlRequestSequence != "43" {
+		t.Fatalf("lastControlRequestSequence = %q, want 43 (the advance write's resource version)", got.Status.LastControlRequestSequence)
 	}
 	if got.Status.LastControlRequestAt != precondition.EncodeStamp(now) {
 		t.Fatalf("lastControlRequestAt = %q, want %q (refreshed at the withdrawal)", got.Status.LastControlRequestAt, precondition.EncodeStamp(now))
@@ -285,8 +285,50 @@ func TestSoftStopWithdrawalAdvancesRetainedSequence(t *testing.T) {
 	if got.Status.ControlRequest == nil || got.Status.ControlRequest.ID != "req-a" {
 		t.Fatalf("controlRequest after re-add = %+v, want a fresh req-a request", got.Status.ControlRequest)
 	}
-	if got.Status.LastControlRequestSequence != "42" {
-		t.Fatalf("lastControlRequestSequence after re-add = %q, want 42 (the withdrawal advance)", got.Status.LastControlRequestSequence)
+	if got.Status.LastControlRequestSequence != "43" {
+		t.Fatalf("lastControlRequestSequence after re-add = %q, want 43 (the withdrawal advance)", got.Status.LastControlRequestSequence)
+	}
+}
+
+// TestSoftStopLineageOnlyWithdrawalAdvancesRetainedSequence pins the
+// withdrawal advance for an observation with no stamped request: the
+// retained memory stands alone, so without an advance a re-add of the same
+// ID would keep the pre-withdrawal generation. The advance reserves the
+// advance write's own resource version, so a second withdrawn reconcile
+// is a no-op.
+func TestSoftStopLineageOnlyWithdrawalAdvancesRetainedSequence(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("req-a", now.Add(-time.Hour), "5"),
+	}
+	run.Status.LastControlRequestID = "req-a"
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(now.Add(-2 * time.Hour))
+	run.Status.LastControlRequestSequence = "10"
+	run.ResourceVersion = "42"
+	c := phaseClient(t, run)
+	r := softStopReconciler(t, c, now)
+
+	if err := r.syncSoftStop(context.Background(), run, nil); err != nil {
+		t.Fatalf("syncSoftStop withdraw: %v", err)
+	}
+	got := getRun(t, c, "run")
+	if got.Status.LastControlRequestID != "req-a" {
+		t.Fatalf("lastControlRequestId = %q, want req-a retained across the withdrawal", got.Status.LastControlRequestID)
+	}
+	if got.Status.LastControlRequestSequence != "43" {
+		t.Fatalf("lastControlRequestSequence = %q, want 43 (the advance write's resource version)", got.Status.LastControlRequestSequence)
+	}
+	if got.Status.LastControlRequestAt != precondition.EncodeStamp(now) {
+		t.Fatalf("lastControlRequestAt = %q, want %q (refreshed at the withdrawal)", got.Status.LastControlRequestAt, precondition.EncodeStamp(now))
+	}
+
+	// A second withdrawn reconcile must not advance again.
+	if err := r.syncSoftStop(context.Background(), got, nil); err != nil {
+		t.Fatalf("syncSoftStop second withdraw: %v", err)
+	}
+	if again := getRun(t, c, "run"); again.Status.LastControlRequestSequence != "43" {
+		t.Fatalf("lastControlRequestSequence after second withdraw = %q, want 43 (no re-advance)", again.Status.LastControlRequestSequence)
 	}
 }
 

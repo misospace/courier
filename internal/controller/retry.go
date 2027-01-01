@@ -185,8 +185,29 @@ func (r *CoderRunReconciler) syncRetry(ctx context.Context, run *courierv1alpha1
 
 	// A valid new request is required to open or refuse anything; an absent or
 	// invalid annotation over no pending record leaves the run to its ordinary
-	// terminal dispatch.
+	// terminal dispatch. An absent annotation over a retained observation is
+	// an observed withdrawal: advance the retained occurrence, as the
+	// soft-stop withdrawal does, so a re-add of the same ID does not
+	// resurrect the pre-withdrawal lineage. The sequence reserves the
+	// advance write's own resource version, so the next reconcile — whose
+	// read carries that version — does not advance again.
 	if !validRetryRequestID(annotation) {
+		if annotation == "" && run.Status.LastRetryRequestID != "" {
+			accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+			retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
+			if precondition.NewerRequestIDSequenced(accepted, run.Status.LastRetryRequestID, acceptedSeq, run.Status.LastRetryRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped) == run.Status.LastRetryRequestID {
+				if beforeRV, err := strconv.ParseUint(run.ResourceVersion, 10, 64); err == nil && beforeRV > 0 {
+					if retainedSeq, retainedErr := strconv.ParseUint(run.Status.LastRetryRequestSequence, 10, 64); retainedErr != nil || retainedSeq < beforeRV {
+						before := run.DeepCopy()
+						run.Status.LastRetryRequestAt = precondition.EncodeStamp(r.clock())
+						run.Status.LastRetryRequestSequence = strconv.FormatUint(beforeRV+1, 10)
+						if err := r.patchStatusObserved(ctx, before, run); err != nil {
+							return ctrl.Result{}, true, err
+						}
+					}
+				}
+			}
+		}
 		return ctrl.Result{}, false, nil
 	}
 
@@ -345,6 +366,17 @@ func (r *CoderRunReconciler) callRequeue(ctx context.Context, run *courierv1alph
 		// imitation.
 		successor := ""
 		if result.ControllerMaterializesSuccessor && result.AttemptID != "" {
+			// Prove the incarnation is unchanged before creating anything
+			// from the stale read: a run deleted and recreated under the
+			// same name while the source call was in flight must not gain
+			// a successor minted from its predecessor's spec and UID.
+			if ok, err := r.rereadSameIncarnation(ctx, run); err != nil {
+				return ctrl.Result{}, true, err
+			} else if !ok {
+				log.FromContext(ctx).V(1).Info("retry successor dropped: the run incarnation was replaced while the source call was in flight",
+					"run", run.Name, "requestID", record.ID)
+				return ctrl.Result{}, true, nil
+			}
 			name, err := r.materializeRetrySuccessor(ctx, run, result.AttemptID)
 			if err != nil {
 				return ctrl.Result{}, true, err
@@ -403,6 +435,18 @@ func normalizeRetryAttemptID(ctx context.Context, run *courierv1alpha1.CoderRun,
 	return ""
 }
 
+// rereadSameIncarnation re-reads run through the live reader and reports
+// whether the incarnation is unchanged. The re-read refreshes run on match;
+// on mismatch the caller must drop any side effect derived from the stale
+// read instead of fenced-writing onto the replacement.
+func (r *CoderRunReconciler) rereadSameIncarnation(ctx context.Context, run *courierv1alpha1.CoderRun) (bool, error) {
+	uid := run.UID
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), run); err != nil {
+		return false, err
+	}
+	return run.UID == uid, nil
+}
+
 // settleRetryOutcome overwrites the Requested record with its settled state — same
 // ID and RequestedAt, new state, bounded reason, optional attempt identity, and a
 // settled timestamp — mirrors the condition, and records one event and one metric.
@@ -419,11 +463,9 @@ func (r *CoderRunReconciler) settleRetryOutcome(ctx context.Context, run *courie
 	// unchanged: a run deleted and recreated under the same name while the
 	// source call was in flight would otherwise hand the old outcome to the
 	// replacement, whose UID and version the fence would then satisfy.
-	uid := run.UID
-	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(run), run); err != nil {
+	if ok, err := r.rereadSameIncarnation(ctx, run); err != nil {
 		return ctrl.Result{}, true, err
-	}
-	if run.UID != uid {
+	} else if !ok {
 		log.FromContext(ctx).V(1).Info("retry settlement dropped: the run incarnation was replaced while the source call was in flight",
 			"run", run.Name, "requestID", record.ID)
 		return ctrl.Result{}, true, nil

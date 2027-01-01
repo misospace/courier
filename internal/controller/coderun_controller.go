@@ -2084,6 +2084,26 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 	if id == "" {
 		if run.Status.ControlRequest == nil && run.Status.ControlRequestAck == nil &&
 			apimeta.FindStatusCondition(run.Status.Conditions, courierv1alpha1.ConditionSoftStopObserved) == nil {
+			// No stamped request to clear, but a lineage-only observation
+			// may still stand: advance its occurrence the same way, so a
+			// re-add of the same ID does not resurrect the pre-withdrawal
+			// lineage. The sequence reserves the advance write's own
+			// resource version, so the next reconcile — whose read
+			// carries that version — does not advance again.
+			if run.Status.LastControlRequestID != "" {
+				accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+				retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
+				if precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped) == run.Status.LastControlRequestID {
+					if beforeRV, err := strconv.ParseUint(run.ResourceVersion, 10, 64); err == nil && beforeRV > 0 {
+						if retainedSeq, retainedErr := strconv.ParseUint(run.Status.LastControlRequestSequence, 10, 64); retainedErr != nil || retainedSeq < beforeRV {
+							before := run.DeepCopy()
+							run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
+							run.Status.LastControlRequestSequence = strconv.FormatUint(beforeRV+1, 10)
+							return r.patchStatusObserved(ctx, before, run)
+						}
+					}
+				}
+			}
 			return nil
 		}
 		before := run.DeepCopy()
@@ -2107,7 +2127,11 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 					retainedSeq, retainedErr := strconv.ParseUint(run.Status.LastControlRequestSequence, 10, 64)
 					if retainedErr != nil || beforeRV > retainedSeq {
 						run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
-						run.Status.LastControlRequestSequence = before.ResourceVersion
+						// Reserve the advance write's own resource version,
+						// as the lineage-only advance does, so the next
+						// reconcile does not advance the same withdrawal
+						// again.
+						run.Status.LastControlRequestSequence = strconv.FormatUint(beforeRV+1, 10)
 					}
 				}
 			}

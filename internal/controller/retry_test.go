@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,11 +39,15 @@ type requeueSource struct {
 	result   source.AttemptRequeueResult
 	err      error                     // transient failure when set
 	refusal  *source.RetryRefusalError // classified Moot/Refused when set
+	onCall   func()                    // invoked mid-call, before the result returns
 }
 
 func (s *requeueSource) RequeueAttempt(_ context.Context, _ source.WorkItem, req source.AttemptRequeueRequest) (source.AttemptRequeueResult, error) {
 	s.calls++
 	s.requests = append(s.requests, req)
+	if s.onCall != nil {
+		s.onCall()
+	}
 	if s.refusal != nil {
 		return source.AttemptRequeueResult{}, s.refusal
 	}
@@ -286,6 +291,53 @@ func TestSyncRetryReobservingSameIDRefreshesSequenceOverAcceptedMemory(t *testin
 	}
 }
 
+// TestSyncRetryWithdrawalAdvancesRetainedSequence pins the occurrence
+// advance across an observed withdrawal: the retained memory still names
+// the withdrawn ID, so without an advance a re-add of the same ID would
+// keep the pre-withdrawal generation. The sequence reserves the advance
+// write's own resource version, so a second withdrawn reconcile is a
+// no-op.
+func TestSyncRetryWithdrawalAdvancesRetainedSequence(t *testing.T) {
+	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastRetryRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("req-a", reapClock.Add(-time.Hour), "5"),
+	}
+	run.Status.LastRetryRequestID = "req-a"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(reapClock.Add(-2 * time.Hour))
+	run.Status.LastRetryRequestSequence = "10"
+	c := phaseClient(t, run)
+	wantSeq, err := strconv.ParseUint(getRetryRun(t, c, "rr").ResourceVersion, 10, 64)
+	if err != nil {
+		t.Fatalf("parse resource version: %v", err)
+	}
+	run.ResourceVersion = strconv.FormatUint(wantSeq, 10)
+	r := retryReconciler(c, &requeueSource{admissionSource: &admissionSource{}}, reapClock, nil, nil)
+
+	_, _, err = r.syncRetry(context.Background(), run)
+	if err != nil {
+		t.Fatalf("syncRetry withdraw: %v", err)
+	}
+	stored := getRetryRun(t, c, "rr")
+	if stored.Status.LastRetryRequestID != "req-a" {
+		t.Fatalf("lastRetryRequestId = %q, want req-a retained across the withdrawal", stored.Status.LastRetryRequestID)
+	}
+	if want := strconv.FormatUint(wantSeq+1, 10); stored.Status.LastRetryRequestSequence != want {
+		t.Fatalf("lastRetryRequestSequence = %q, want %q (the advance write's resource version)", stored.Status.LastRetryRequestSequence, want)
+	}
+	if stored.Status.LastRetryRequestAt != precondition.EncodeStamp(reapClock) {
+		t.Fatalf("lastRetryRequestAt = %q, want %q (refreshed at the withdrawal)", stored.Status.LastRetryRequestAt, precondition.EncodeStamp(reapClock))
+	}
+
+	// A second withdrawn reconcile must not advance again.
+	_, _, err = r.syncRetry(context.Background(), stored)
+	if err != nil {
+		t.Fatalf("syncRetry second withdraw: %v", err)
+	}
+	if again := getRetryRun(t, c, "rr"); again.Status.LastRetryRequestSequence != stored.Status.LastRetryRequestSequence {
+		t.Fatalf("lastRetryRequestSequence after second withdraw = %q, want %q (no re-advance)", again.Status.LastRetryRequestSequence, stored.Status.LastRetryRequestSequence)
+	}
+}
+
 // TestSyncRetryReobservingSameIDKeepsStampWithoutWinningAcceptedMemory
 // pins that re-observing the retained ID does not refresh the stamp when
 // no accepted memory would win over it — neither an absent last-accepted
@@ -482,6 +534,42 @@ func TestSettleRetryOutcomeDropsStaleIncarnation(t *testing.T) {
 	}
 	if stored.Status.RetryRequest != nil {
 		t.Fatalf("retryRequest = %+v, want the replacement untouched", stored.Status.RetryRequest)
+	}
+}
+
+// TestRetryMaterializeDropsStaleIncarnation pins that materializing a
+// successor proves the incarnation is unchanged first: when the run is
+// deleted and recreated under the same name while the source call is in
+// flight, no successor is minted from the predecessor's spec and UID and
+// the replacement is left untouched.
+func TestRetryMaterializeDropsStaleIncarnation(t *testing.T) {
+	src := &requeueSource{admissionSource: &admissionSource{}, result: source.AttemptRequeueResult{AttemptID: "rr/retry/req-1", ControllerMaterializesSuccessor: true}}
+	run := retryRun("rr", courierv1alpha1.PhaseFailed, "req-1")
+	run.UID = "old-incarnation-uid"
+	c := phaseClient(t, run)
+	src.onCall = func() {
+		if err := c.Delete(context.Background(), run); err != nil {
+			t.Errorf("delete run mid-call: %v", err)
+			return
+		}
+		replacement := run.DeepCopy()
+		replacement.UID = "replacement-uid"
+		replacement.ResourceVersion = ""
+		replacement.Status = courierv1alpha1.CoderRunStatus{}
+		if err := c.Create(context.Background(), replacement); err != nil {
+			t.Errorf("create replacement mid-call: %v", err)
+		}
+	}
+
+	if _, err := retryReconciler(c, src, reapClock, nil, nil).Reconcile(context.Background(), admissionRequest("rr")); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	runs := listRetryRuns(t, c)
+	if len(runs) != 1 {
+		t.Fatalf("runs = %d, want only the replacement: %+v", len(runs), runNames(runs))
+	}
+	if runs[0].UID != "replacement-uid" || runs[0].Status.RetryRequest != nil {
+		t.Fatalf("replacement = uid %q retryRequest %+v, want untouched replacement", runs[0].UID, runs[0].Status.RetryRequest)
 	}
 }
 
