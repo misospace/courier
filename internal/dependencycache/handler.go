@@ -166,11 +166,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) serve(w *responseRecorder, r *http.Request) {
 	escaped := r.URL.EscapedPath()
-	// The go command never percent-encodes proxy paths (module escaping
-	// uses the !x form), so any percent-encoding is hostile input.
+	// Some Go clients percent-encode the module escape character "!" as
+	// %21 when requesting uppercase module paths. Accept exactly that one
+	// encoding and decode it before validation; every other
+	// percent-encoding — encoded separators, encoded dots, double
+	// encoding — remains hostile input.
 	if strings.Contains(escaped, "%") {
-		http.Error(w, "invalid request path: percent-encoding is not accepted", http.StatusBadRequest)
-		return
+		decoded := strings.ReplaceAll(escaped, "%21", "!")
+		if strings.Contains(decoded, "%") {
+			http.Error(w, "invalid request path: percent-encoding is not accepted", http.StatusBadRequest)
+			return
+		}
+		escaped = decoded
 	}
 	if !strings.HasPrefix(escaped, "/") {
 		http.Error(w, "invalid request path", http.StatusBadRequest)

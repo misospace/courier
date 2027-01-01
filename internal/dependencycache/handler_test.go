@@ -78,6 +78,55 @@ func TestHandlerServesApprovedArtifacts(t *testing.T) {
 	}
 }
 
+func TestHandlerServesPercentEncodedUppercaseModulePaths(t *testing.T) {
+	root := t.TempDir()
+	// The on-disk layout uses the escaped module path: "Azure" is stored
+	// under "!azure".
+	approveAll(t, root, "example.com/!azure", "v1.0.0")
+	store, err := NewStore(root)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	handler := NewHandler(store, Options{})
+
+	for _, target := range []string{
+		"/example.com/%21azure/@v/v1.0.0.info",
+		"/example.com/%21azure/@v/v1.0.0.mod",
+		"/example.com/%21azure/@v/v1.0.0.zip",
+		"/example.com/%21azure/@v/list",
+		"/example.com/%21azure/@latest",
+		"/example.com/!azure/@v/v1.0.0.info",
+	} {
+		recorder := handlerRequest(t, handler, http.MethodGet, target, "10.0.0.1:1234", nil)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("GET %s: status %d, body %q", target, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
+func TestHandlerStillRefusesOtherPercentEncodings(t *testing.T) {
+	handler, _ := newTestHandler(t, nil)
+	for _, target := range []string{
+		// Encoded path separator.
+		"/example.com%2Fhello/@v/v1.0.0.info",
+		"/example.com/hello%2F@v/v1.0.0.info",
+		// Encoded dots (traversal-shaped).
+		"/example.com/hello/@v/v1%2E0%2E0.info",
+		"/example.com/%2E%2E/@v/v1.0.0.info",
+		// Double encoding of the module escape character.
+		"/example.com/%2521azure/@v/v1.0.0.info",
+		// Encoded @ separator.
+		"/example.com/hello/%40v/v1.0.0.info",
+		// Mixed: a valid %21 alongside a hostile encoding.
+		"/example.com/%21azure%2Fhello/@v/list",
+	} {
+		recorder := handlerRequest(t, handler, http.MethodGet, target, "10.0.0.1:1234", nil)
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s: status %d, want 400, body %q", target, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
 func TestHandlerHeadMatchesGet(t *testing.T) {
 	handler, _ := newTestHandler(t, nil)
 	head := handlerRequest(t, handler, http.MethodHead, "/example.com/hello/@v/v1.0.0.zip", "10.0.0.1:1234", nil)
