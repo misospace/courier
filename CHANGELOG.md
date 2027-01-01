@@ -1,5 +1,65 @@
 # Changelog
 
+## [0.1.32](https://github.com/misospace/courier/compare/v0.1.31...v0.1.32) (2027-01-01)
+
+
+### Features
+
+* **capacity:** add the Neuralwatt quota allowance adapter ([#984](https://github.com/misospace/courier/issues/984)) ([#1172](https://github.com/misospace/courier/issues/1172)) ([ec63df5](https://github.com/misospace/courier/commit/ec63df547f6772e2a91070dc9fd5745ed91ec456))
+* **console:** match Dispatch's navigation and use the full window for operational views ([#1188](https://github.com/misospace/courier/issues/1188)) ([1ff6bf8](https://github.com/misospace/courier/commit/1ff6bf8c9c0805ed454b2113c11f3b6813ebc52a))
+* **controller:** opt in to approval trust for the configured PR reviewer across repositories ([#1180](https://github.com/misospace/courier/issues/1180)) ([#1194](https://github.com/misospace/courier/issues/1194)) ([7ef03fe](https://github.com/misospace/courier/commit/7ef03fea5b6bca08eb7244dddbd424419ea2e8f6))
+* **controller:** preserve resumable native execution across capacity parking ([#1230](https://github.com/misospace/courier/issues/1230)) ([07ed0fa](https://github.com/misospace/courier/commit/07ed0fa55cfc0227c309212b6834c44fe26726a4))
+* **controller:** record lost workspaces after capacity exhaustion ([#1177](https://github.com/misospace/courier/issues/1177)) ([364f2ed](https://github.com/misospace/courier/commit/364f2edcd8c0b4de5535e3d001715f70cd3493b1))
+* **dispatch:** carry the inbound escalation brief into the run and acknowledge it on claim ([#1169](https://github.com/misospace/courier/issues/1169)) ([#1193](https://github.com/misospace/courier/issues/1193)) ([87883ef](https://github.com/misospace/courier/commit/87883ef12af7af5b809f9691bdacc7f9635dae39))
+* **dispatch:** poll fallback queues in priority order ([#1181](https://github.com/misospace/courier/issues/1181)) ([#1203](https://github.com/misospace/courier/issues/1203)) ([6ad13ea](https://github.com/misospace/courier/commit/6ad13ea273d090327ec924f13d375f639bb5be11))
+* **harness:** bound undeclared-lane session transcript growth ([#1235](https://github.com/misospace/courier/issues/1235)) ([71953b4](https://github.com/misospace/courier/commit/71953b4a243c8fb1894f40c603249585a7af6a1c))
+* **harness:** let the native fix-pr summary carry the findings, changes, and validation ([#1166](https://github.com/misospace/courier/issues/1166)) ([6411895](https://github.com/misospace/courier/commit/6411895d5941796e0431129a6af62ebd94da47c6))
+* **helm:** update chart common (5.4.0 → 5.5.1) ([#1212](https://github.com/misospace/courier/issues/1212)) ([0744463](https://github.com/misospace/courier/commit/07444639d5058faa97fff669f4fd407f78d9ea2b))
+* **observability:** expose binding availability transitions and retirement ([#1179](https://github.com/misospace/courier/issues/1179)) ([#1199](https://github.com/misospace/courier/issues/1199)) ([6b8c876](https://github.com/misospace/courier/commit/6b8c8763b1bb0407a34c93ea70dba575752681ed))
+* **readapi:** surface coordinator incarnation state on the run detail page ([#917](https://github.com/misospace/courier/issues/917)) ([#1186](https://github.com/misospace/courier/issues/1186)) ([9abc6a0](https://github.com/misospace/courier/commit/9abc6a0515e75f9e1cda95a445839c79f8d21c08))
+* set reasoning effort per lane and role ([#1213](https://github.com/misospace/courier/issues/1213)) ([#1214](https://github.com/misospace/courier/issues/1214)) ([3bee068](https://github.com/misospace/courier/commit/3bee068ff2a4617622946d64e98f51cd9f14ad57))
+
+
+### Bug Fixes
+
+* **console:** require an http(s) scheme on discovered OIDC endpoints ([#1202](https://github.com/misospace/courier/issues/1202)) ([898aaea](https://github.com/misospace/courier/commit/898aaea52ea851724d00770b896974b5a238906b))
+* **controller:** define the trusted reviewer follow-up status notice ([#1210](https://github.com/misospace/courier/issues/1210)) ([76c846a](https://github.com/misospace/courier/commit/76c846ac2d064298f6a09261afce54ef61ebd586))
+* **controller:** route unresolved no-change feedback to repair instead of human park ([#1225](https://github.com/misospace/courier/issues/1225)) ([#1228](https://github.com/misospace/courier/issues/1228)) ([bcaf484](https://github.com/misospace/courier/commit/bcaf484fdc9bfd55dc567f91a001dae460661af6))
+* **deps:** keep controller-runtime on the v0.38-compatible main snapshot ([#1209](https://github.com/misospace/courier/issues/1209)) ([d155a3a](https://github.com/misospace/courier/commit/d155a3a1a86f58a57ed143bfe9094c74b6c618cb))
+* **deps:** update dependency astro (7.5.3 → 7.5.4) ([#1227](https://github.com/misospace/courier/issues/1227)) ([d2c479a](https://github.com/misospace/courier/commit/d2c479a982db8987a2bd785246f1cf44728a2912))
+* **deps:** update dependency astro (7.5.4 → 7.5.5) ([#1231](https://github.com/misospace/courier/issues/1231)) ([21ccd76](https://github.com/misospace/courier/commit/21ccd76cca669f8c5b459e406a93d3d1518accc5))
+* **deps:** update dependency astro (7.5.5 → 7.5.7) ([#1240](https://github.com/misospace/courier/issues/1240)) ([ea0cc71](https://github.com/misospace/courier/commit/ea0cc71202616b4638eb7ab6c9848e3bb5a3d85a))
+* **deps:** update dependency astro (7.5.7 → 7.5.8) ([#1241](https://github.com/misospace/courier/issues/1241)) ([2ecd69d](https://github.com/misospace/courier/commit/2ecd69d5d84a38adffd3eec1fd34912b04c5cb0c))
+* **deps:** update module sigs.k8s.io/controller-runtime (v0.25.1-0.20261218201948-2d47743cb31c → v0.25.3) ([#1176](https://github.com/misospace/courier/issues/1176)) ([ffc8a27](https://github.com/misospace/courier/commit/ffc8a27feed05975e499725c0eb8287bd823f18a))
+* **devenv:** keep mise shim writes in the per-run toolchain cache ([#1190](https://github.com/misospace/courier/issues/1190)) ([3ee2795](https://github.com/misospace/courier/commit/3ee279595975fa01ba64ee0b50d6367b3d0ad4d3))
+* **github:** bound aggregate bytes of operator check reads ([#1050](https://github.com/misospace/courier/issues/1050)) ([#1187](https://github.com/misospace/courier/issues/1187)) ([df99016](https://github.com/misospace/courier/commit/df990168753301884af7354788f4bb60e08b7969))
+* **harness:** make pool input limits independent of deployment order ([#1239](https://github.com/misospace/courier/issues/1239)) ([e7f6457](https://github.com/misospace/courier/commit/e7f6457fb4c720c42f8537ab3a4771ed5494327a)), refs [#1238](https://github.com/misospace/courier/issues/1238)
+* **helm:** update chart common (5.5.1 → 5.5.2) ([#1224](https://github.com/misospace/courier/issues/1224)) ([17ee7e8](https://github.com/misospace/courier/commit/17ee7e8d3adee9e98fa77611ae17a73a904ba5c8))
+* **images:** check that both baked controller-gen versions match ([#1192](https://github.com/misospace/courier/issues/1192)) ([04ec401](https://github.com/misospace/courier/commit/04ec40107bcdd7701d28c1fd29393e540038c741))
+* **readapi:** stop reporting Healthy from a retained heartbeat ([#1207](https://github.com/misospace/courier/issues/1207)) ([#1208](https://github.com/misospace/courier/issues/1208)) ([3ea0173](https://github.com/misospace/courier/commit/3ea0173289d6294d458040948acee0ae7cf373a4))
+* **rebase:** classify environmental lockfile-tidy failures as infrastructure ([#1221](https://github.com/misospace/courier/issues/1221)) ([#1223](https://github.com/misospace/courier/issues/1223)) ([2c431d1](https://github.com/misospace/courier/commit/2c431d13ef1a832477b7d259a5a132d6594ff7b8))
+* **rebase:** fail closed when the bounded build check cannot attribute a failure ([#1220](https://github.com/misospace/courier/issues/1220)) ([7c73170](https://github.com/misospace/courier/commit/7c73170c183e263ea14c74dc351a25bf9062b4fa))
+* **rebase:** recover transient resolver outages as provider-unavailable handoffs ([#1232](https://github.com/misospace/courier/issues/1232)) ([#1234](https://github.com/misospace/courier/issues/1234)) ([32817fc](https://github.com/misospace/courier/commit/32817fcd7a8f074d51f73f9abe94ec9c29e8b416))
+* **rebase:** route oversized conflict input to full-context repair ([#1095](https://github.com/misospace/courier/issues/1095)) ([#1189](https://github.com/misospace/courier/issues/1189)) ([89d13c4](https://github.com/misospace/courier/commit/89d13c49e2fea0225b205eec06186d03831c61c9))
+* **topology:** give the control pod pinned dependency-cache access ([#1215](https://github.com/misospace/courier/issues/1215)) ([#1218](https://github.com/misospace/courier/issues/1218)) ([c49ca84](https://github.com/misospace/courier/commit/c49ca8496ace87c59269c34e4ae25a5abfdf66c6))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#1222](https://github.com/misospace/courier/issues/1222)) ([0eab804](https://github.com/misospace/courier/commit/0eab80451a98359b1543ca725b08af46dd9063ac))
+
+
+### Documentation
+
+* design optional native Sign in with ChatGPT inference ([#1191](https://github.com/misospace/courier/issues/1191)) ([80ff890](https://github.com/misospace/courier/commit/80ff890d035166bfcee23628d42ebfd73b7dd3a3))
+* **native:** clarify what the manual canary proves ([#1183](https://github.com/misospace/courier/issues/1183)) ([#1195](https://github.com/misospace/courier/issues/1195)) ([3c5be6e](https://github.com/misospace/courier/commit/3c5be6e0bd285621f8463cbae468a20bfa65357e))
+* qualify gateway-owned ChatGPT subscription capacity observation ([#1101](https://github.com/misospace/courier/issues/1101)) ([#1205](https://github.com/misospace/courier/issues/1205)) ([c600b12](https://github.com/misospace/courier/commit/c600b12b5e730ef01c2ec9c28c4f726ffe0f73a4))
+
+
+### Refactors
+
+* **msuivendor:** share one safe-relative-path predicate, drop redundant re-parse ([#1197](https://github.com/misospace/courier/issues/1197)) ([22b2413](https://github.com/misospace/courier/commit/22b241307508cc7d3596099769f5e0fcc5da58ac))
+
 ## [0.1.31](https://github.com/misospace/courier/compare/v0.1.30...v0.1.31) (2026-12-24)
 
 
