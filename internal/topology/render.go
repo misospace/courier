@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -656,6 +657,34 @@ func skillVolumeName(skillName string) string {
 	return "skill-" + dnsSafeTag(skillName)
 }
 
+// toolchainCacheVolume renders the per-pod scratch caches (GOMODCACHE,
+// GOCACHE) writable at the cache path and read-only at the reference twin.
+func toolchainCacheVolume() (corev1.Volume, []corev1.VolumeMount) {
+	return corev1.Volume{
+		Name:         "toolchain-cache",
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+	}, []corev1.VolumeMount{{
+		Name:      "toolchain-cache",
+		MountPath: executor.ToolchainCachePath,
+	}, {
+		Name:      "toolchain-cache",
+		MountPath: executor.ToolchainReferencePath,
+		ReadOnly:  true,
+	}}
+}
+
+// cacheEnvironment renders the pinned cache proxy URL and disables the
+// checksum database, which the read-only pre-populated cache requires.
+func cacheEnvironment(cache *CachePin) []corev1.EnvVar {
+	if cache == nil || cache.IP == "" {
+		return nil
+	}
+	return []corev1.EnvVar{
+		{Name: EnvGoProxy, Value: "http://" + net.JoinHostPort(cache.IP, strconv.FormatInt(int64(cache.Port), 10))},
+		{Name: EnvGoSumDB, Value: "off"},
+	}
+}
+
 // WorkerPod renders the untrusted sandbox worker: no secret, certificate,
 // token, or signing key; a dedicated unbound service account with token
 // automount off; restartPolicy Never so replay state cannot silently reset.
@@ -724,34 +753,17 @@ func WorkerPod(run *courier.CoderRun, image string, controlIncarnationUID string
 		{Name: "GIT_CONFIG_KEY_0", Value: "safe.directory"},
 		{Name: "GIT_CONFIG_VALUE_0", Value: workerWorkspacePath},
 	}
-	if cache != nil && cache.IP != "" {
-		env = append(env,
-			corev1.EnvVar{Name: EnvGoProxy, Value: "http://" + cache.IP + ":" + strconv.FormatInt(int64(cache.Port), 10)},
-			corev1.EnvVar{Name: EnvGoSumDB, Value: "off"},
-		)
-	}
+	env = append(env, cacheEnvironment(cache)...)
+	cacheVolume, cacheMounts := toolchainCacheVolume()
 	volumes := []corev1.Volume{{
 		Name:         "workspace",
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-	}, {
-		// Per-pod scratch caches (GOMODCACHE, GOCACHE): recreated with
-		// the pod, writable through the pod's fsGroup identity, and
-		// read-only at the reference twin. Durable shared writable
-		// storage is deliberately out of scope (#415).
-		Name:         "toolchain-cache",
-		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-	}}
+	}, cacheVolume}
 	mounts := []corev1.VolumeMount{{
 		Name:      "workspace",
 		MountPath: workerWorkspacePath,
-	}, {
-		Name:      "toolchain-cache",
-		MountPath: executor.ToolchainCachePath,
-	}, {
-		Name:      "toolchain-cache",
-		MountPath: executor.ToolchainReferencePath,
-		ReadOnly:  true,
 	}}
+	mounts = append(mounts, cacheMounts...)
 	skillVolumes, skillMounts := renderSkillVolumes(skills)
 	volumes = append(volumes, skillVolumes...)
 	mounts = append(mounts, skillMounts...)
@@ -927,6 +939,12 @@ type ControlInputs struct {
 	Resources             corev1.ResourceRequirements
 	Skills                []SkillMount
 	SkillBundlesConfigMap string
+	// Cache is the operator-pinned dependency cache address. When set, the
+	// control pod resolves Go modules through it (GOPROXY at the pinned IP
+	// literal, GOSUMDB=off) exactly as the worker does, so the rebase
+	// pre-flight's bounded build check runs inside the isolation contract.
+	// Nil renders no module-proxy environment.
+	Cache *CachePin
 	// CompletionAdvisoryMode and CompletionAdvisoryModel carry the
 	// deployment's advisory independent completion check (#935): the mode
 	// and the decision model the deployment's gateway serves the judge
@@ -1029,6 +1047,14 @@ func ControlPod(run *courier.CoderRun, in ControlInputs) (*corev1.Pod, error) {
 		// still rendered, no key material exists.
 		env = append(env, corev1.EnvVar{Name: EnvGatewayURL, Value: in.GatewayURL})
 	}
+	// The control pod's bounded Go build check resolves modules through the
+	// same operator-pinned dependency cache the worker uses: GOPROXY at the
+	// pinned IP literal and GOSUMDB=off. The control egress policy admits
+	// only this address, so no other module source is reachable.
+	env = append(env, cacheEnvironment(in.Cache)...)
+	cacheVolume, cacheMounts := toolchainCacheVolume()
+	volumes = append(volumes, cacheVolume)
+	mounts = append(mounts, cacheMounts...)
 	// The advisory independent completion check (#935): the deployment's
 	// decision-model binding renders into the control pod only when the
 	// check is configured. The mode vocabulary is the harness's (#935):

@@ -180,6 +180,11 @@ type SecureConfig struct {
 	// HarnessImage is the image carrying courier-control, courier-worker, and
 	// courier-broker.
 	HarnessImage string
+	// ControlImage is the image the control pod renders. The rebase
+	// pre-flight's bounded Go build check needs the toolchain in the control
+	// runtime, so a deployment points this at a Go-capable image (the chart
+	// ships the harness-go toolchain base); empty falls back to HarnessImage.
+	ControlImage string
 	// ProbeImage runs the disposable network-probe pods.
 	ProbeImage string
 	// CacheService optionally names "namespace/name" of the approved
@@ -227,6 +232,13 @@ type SecureConfig struct {
 	// the deployment registers no skill bundles, so any lane selecting
 	// skills fails closed at admission rather than resolving to nothing.
 	Skills *skills.Registry
+	// RebaseModelAssist arms model-assisted conflict resolution for the
+	// native pre-flight. It is still authorized per run only by the source's
+	// rebaseModel grant; the control pod's configured model gateway carries
+	// the request, so no new credential surface is added.
+	RebaseModelAssist        bool
+	RebaseAssistMaxFileBytes int
+	RebaseAssistMaxDiffBytes int
 	// ReviewerIdentity is the forge login the deployment's pull-request
 	// reviewer posts under (its managed comment and native review author).
 	// A fix-pr launch reads that identity's review-handoff/v1 payload as
@@ -456,7 +468,7 @@ func (s *SecureControl) ResolveAdmission(ctx context.Context, run *courier.Coder
 			})
 		}
 		policy.AcceptanceCriteriaDigest = set.Digest
-	case courier.ModeFixPR:
+	case courier.ModeFixPR, courier.ModeRebase:
 		pr, err := admission.Provider.ReadPullRequest(ctx, forge.PullRequestRef{Repo: canonical.Canonical, Number: run.Spec.Ref})
 		if err != nil {
 			return nil, nil, transientOrNeedsHuman(err, "ProviderRead", "pull request %d read failed: %v", run.Spec.Ref, err)

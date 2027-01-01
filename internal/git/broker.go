@@ -23,6 +23,12 @@ type Broker struct {
 	directory string
 }
 
+// ErrPushLeaseRefused reports that a force-with-lease push was refused
+// because the remote branch no longer carries the leased object ID. It is the
+// only verdict this package reads out of git's own output; that output never
+// leaves the package.
+var ErrPushLeaseRefused = errors.New("git broker: push lease refused")
+
 // NewBroker creates a private bare repository beneath parent. The caller owns
 // its lifetime and should remove the returned broker directory when the run ends.
 func NewBroker(ctx context.Context, parent string) (*Broker, error) {
@@ -62,6 +68,21 @@ func (b *Broker) Directory() string {
 // descend from expectedTip. OIDs may be SHA-1 or SHA-256 and are compared
 // exactly after Git resolves them to full object IDs.
 func (b *Broker) ImportBundle(ctx context.Context, bundlePath, proposedOID, expectedTip string) error {
+	return b.importBundle(ctx, bundlePath, proposedOID, expectedTip, true)
+}
+
+// ImportBundleForLease imports the proposed commit from a git bundle for a
+// leased publication. It validates the bundle path, the proposed OID, and the
+// expected tip exactly like ImportBundle, but it does not require the
+// proposed commit to descend from the expected tip: a rebase rewrites
+// history, so the old tip may not be in the bundle at all. The expected tip
+// must still name a canonical object ID when it is given, so the lease the
+// caller publishes under is always an exact object identity.
+func (b *Broker) ImportBundleForLease(ctx context.Context, bundlePath, proposedOID, expectedTip string) error {
+	return b.importBundle(ctx, bundlePath, proposedOID, expectedTip, false)
+}
+
+func (b *Broker) importBundle(ctx context.Context, bundlePath, proposedOID, expectedTip string, requireFastForward bool) error {
 	if b == nil || b.directory == "" {
 		return errors.New("git broker: repository is unavailable")
 	}
@@ -103,7 +124,7 @@ func (b *Broker) ImportBundle(ctx context.Context, bundlePath, proposedOID, expe
 	if err != nil {
 		return errors.New("git broker: proposed OID is not in the bundle")
 	}
-	if expectedTip != "" {
+	if requireFastForward && expectedTip != "" {
 		expected, err := resolveCommitIn(ctx, scratch, expectedTip)
 		if err != nil {
 			return errors.New("git broker: expected tip is unavailable in the bundle")
@@ -253,6 +274,128 @@ func (b *Broker) push(ctx context.Context, remoteURL, ref, proposedOID, username
 		return errors.New("git broker: push failed")
 	}
 	return nil
+}
+
+// PushWithLease publishes an imported commit by rewriting the remote branch
+// history, refusing the push unless the remote branch still carries
+// leaseOID. The lease is git's own compare-and-set: a concurrent writer that
+// moved the branch between the caller's last read and the push makes the
+// push fail instead of discarding that writer's commits. Only an existing
+// branch may be rewritten — the refspec targets refs/heads/<ref>, never a new
+// ref — and the lease must name the exact object ID the caller observed, so
+// an empty lease is refused rather than turning into an unconditional force
+// push.
+//
+// A refused lease answers ErrPushLeaseRefused and every other failure
+// answers the same generic refusal: git's output decides the class and never
+// leaves this package.
+func (b *Broker) PushWithLease(ctx context.Context, remoteURL, ref, proposedOID, leaseOID, username, token string) error {
+	if b == nil || b.directory == "" {
+		return errors.New("git broker: repository is unavailable")
+	}
+	if err := validateBrokerURL(remoteURL); err != nil {
+		return err
+	}
+	if err := validateRef(ref, "branch"); err != nil {
+		return errors.New("git broker: invalid destination ref")
+	}
+	proposedOID, ok := canonicalOID(proposedOID)
+	if !ok {
+		return errors.New("git broker: invalid proposed commit OID")
+	}
+	leaseOID, ok = canonicalOID(leaseOID)
+	if !ok {
+		return errors.New("git broker: invalid lease object ID")
+	}
+	commit, err := b.resolveCommit(ctx, proposedOID)
+	if err != nil {
+		return errors.New("git broker: proposed OID is not an imported commit")
+	}
+	refspec := commit + ":refs/heads/" + ref
+	args := []string{"-c", "protocol.ext.allow=never", "push", "--force-with-lease=refs/heads/" + ref + ":" + leaseOID, "--porcelain", "--", remoteURL, refspec}
+	if username != "" || token != "" {
+		if username == "" || token == "" || hasControl(username) || hasControl(token) {
+			return errors.New("git broker: invalid transport credentials")
+		}
+		askpass, err := writeAskpassHelper(filepath.Dir(b.directory))
+		if err != nil {
+			return errors.New("git broker: cannot initialize credential helper")
+		}
+		defer os.Remove(askpass)
+		env := []string{
+			askpassEnvPrefix + askpass,
+			sshAskpassPrefix + askpass,
+			"COURIER_GIT_USERNAME=" + username,
+			"COURIER_GIT_TOKEN=" + token,
+		}
+		if err := leasePushGit(ctx, b.directory, env, args...); err != nil {
+			return classifyPushFailure(err)
+		}
+		return nil
+	}
+	if err := leasePushGit(ctx, b.directory, nil, args...); err != nil {
+		return classifyPushFailure(err)
+	}
+	return nil
+}
+
+// leasePushGit runs the leased push with the hardened environment and keeps
+// both of git's output streams attached to the failure.
+//
+// The shared hardened runner drops git's stdout when the command fails, and
+// git reports a refused push on stdout in porcelain mode, so the leased push
+// keeps both streams for the refusal class. Neither stream is ever returned
+// to the caller.
+func leasePushGit(ctx context.Context, directory string, env []string, args ...string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = directory
+	cmd.Env = append(hardenedEnv(directory), env...)
+	var stdout, stderr boundedBuffer
+	stdout.limit = maxStdoutBytes
+	stdout.onOverflow = cancel
+	stderr.limit = maxStderrBytes
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return &CommandError{Args: append([]string(nil), args...), Err: err}
+	}
+	if err := cmd.Wait(); err != nil {
+		if stdout.overflow {
+			return errOutputTooLarge
+		}
+		return &CommandError{Args: append([]string(nil), args...), Err: err, Stderr: strings.TrimSpace(stderr.String() + "\n" + stdout.String()), started: true}
+	}
+	if stdout.overflow {
+		return errOutputTooLarge
+	}
+	return nil
+}
+
+// leaseRefusalMarkers are the phrasings git uses when a force-with-lease
+// push is refused because the remote branch moved.
+var leaseRefusalMarkers = []string{"stale info", "cannot lock ref", "fetch first", "behind its remote counterpart"}
+
+// leaseRefused reports whether git's output describes a refused lease.
+func leaseRefused(output string) bool {
+	lowered := strings.ToLower(output)
+	for _, marker := range leaseRefusalMarkers {
+		if strings.Contains(lowered, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyPushFailure turns a failed push into one of the two answers the
+// broker states: a refused lease, or a generic failure.
+func classifyPushFailure(err error) error {
+	var commandErr *CommandError
+	if errors.As(err, &commandErr) && leaseRefused(commandErr.Stderr) {
+		return ErrPushLeaseRefused
+	}
+	return errors.New("git broker: push failed")
 }
 
 // Observe returns the live advertised OID for the exact branch ref. exists is

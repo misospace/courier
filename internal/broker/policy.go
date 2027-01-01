@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/misospace/courier/internal/forge"
+	couriergit "github.com/misospace/courier/internal/git"
 )
 
 // Mode identifies the trusted admission path that resolved a publication policy.
@@ -21,7 +22,22 @@ const (
 	// work (head) repository, and the pull request opens from the fork
 	// head into the base.
 	ModeContribute Mode = "contribute"
+	// ModeRebase rewrites an existing pull request's branch onto its live
+	// base. The rewrite is published under an explicit lease, never as an
+	// ordinary push: the ordinary publication path is fast-forward only.
+	ModeRebase Mode = "rebase"
 )
+
+// ErrLeaseMoved reports that the leased work tip no longer carries the object
+// ID the caller observed, so the lease the caller holds is stale.
+var ErrLeaseMoved = errors.New("broker: lease moved")
+
+// ErrLeaseNotAuthorized reports that the pinned pull request did not
+// authorize the leased publication.
+var ErrLeaseNotAuthorized = errors.New("broker: lease not authorized")
+
+// maxCommentBodyBytes bounds one trusted pull request comment body.
+const maxCommentBodyBytes = 16 << 10
 
 // Policy is a resolved, run-UID-bound publication policy. Treat it as immutable
 // after passing it to NewPolicyEngine; the engine takes its own value copy.
@@ -135,6 +151,13 @@ type Observer interface {
 type Pusher interface {
 	IsAncestor(context.Context, string, string, string) (bool, error)
 	Push(context.Context, string, string, string) error
+}
+
+// LeasePusher publishes one rewritten commit under an explicit lease. It is a
+// separate capability from Pusher: a transport that cannot publish under a
+// lease must never be trusted with one.
+type LeasePusher interface {
+	PushLease(ctx context.Context, repo, ref, oid, leaseOID string) error
 }
 
 // StagedWorkPusher is the optional pusher capability that durably stages
@@ -273,6 +296,15 @@ func validatePolicy(p Policy) error {
 		if p.Criteria.IsPinned() || !p.Criteria.Issue.IsZero() || len(p.Criteria.Criteria) > 0 {
 			return errors.New("publication policy: fix-pr policies carry no criterion contract")
 		}
+	case ModeRebase:
+		// A rebase publishes under a lease against the pinned pull request's
+		// head, so it pins the same anchors a fix-pr policy pins.
+		if p.PRNumber <= 0 || p.HeadAnchorOID == "" || p.WorkInitiallyAbsent || p.WorkAnchorOID != p.HeadAnchorOID {
+			return errors.New("publication policy: rebase requires an exact PR head anchor")
+		}
+		if p.Criteria.IsPinned() || !p.Criteria.Issue.IsZero() || len(p.Criteria.Criteria) > 0 {
+			return errors.New("publication policy: rebase policies carry no criterion contract")
+		}
 	case ModeContribute:
 		if p.PRNumber != 0 || p.HeadAnchorOID != "" {
 			return errors.New("publication policy: contribute carries fix-pr anchors")
@@ -333,6 +365,9 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 	p := e.policy
 	if req.RunUID == "" || req.RunUID != p.RunUID {
 		return PublicationResult{}, errors.New("publication denied: run UID does not match bound policy")
+	}
+	if p.Mode == ModeRebase {
+		return PublicationResult{}, errors.New("publication denied: rebase requires leased publication")
 	}
 	if req.ProposedOID == "" || req.ExpectedWorkOID == "" && !p.WorkInitiallyAbsent {
 		return PublicationResult{}, errors.New("publication denied: proposed OID and expected work tip are required")
@@ -485,6 +520,144 @@ func (e *PolicyEngine) Publish(ctx context.Context, req PublicationRequest) (Pub
 	return PublicationResult{OID: req.ProposedOID, AlreadyPublished: pushErr != nil}, nil
 }
 
+// PublishLease performs fresh preflight, one leased push, and the mandatory
+// postflight for a publication that rewrites the work branch's history.
+//
+// The lease is the caller's evidence: the expected work tip must be exactly
+// the tip the live work ref carries, so a branch that moved since the caller
+// observed it fails closed instead of being overwritten. The pinned pull
+// request must still authorize the publication with the same identity, and
+// the proposed commit must include the live base tip, so a rewrite published
+// against a base that moved on is refused.
+//
+// The push's own report never decides the outcome: an uncertain push is
+// confirmed only when the live ref equals this exact proposed OID and every
+// policy check still passes, and rejected otherwise. A refused lease — the
+// remote branch moved between the preflight and the push — answers
+// ErrLeaseMoved after the postflight observation, so the caller learns that
+// its lease is stale rather than that its push failed.
+func (e *PolicyEngine) PublishLease(ctx context.Context, req PublicationRequest) (PublicationResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.policy
+	if req.RunUID == "" || req.RunUID != p.RunUID {
+		return PublicationResult{}, errors.New("publication denied: run UID does not match bound policy")
+	}
+	if req.ProposedOID == "" || req.ExpectedWorkOID == "" {
+		return PublicationResult{}, errors.New("publication denied: proposed OID and expected work tip are required")
+	}
+	if p.Mode != ModeFixPR && p.Mode != ModeRebase {
+		return PublicationResult{}, errors.New("publication denied: leased publication requires a fix-pr or rebase policy")
+	}
+	leasePusher, ok := e.pusher.(LeasePusher)
+	if !ok {
+		return PublicationResult{}, errors.New("publication denied: the configured transport cannot publish under a lease")
+	}
+	base, work, pr, err := e.observe(ctx)
+	if err != nil {
+		return PublicationResult{}, err
+	}
+	if err = e.checkBase(base); err != nil {
+		return PublicationResult{}, err
+	}
+	if err = e.checkDestination(work); err != nil {
+		return PublicationResult{}, err
+	}
+	// This process may have issued the push for this exact proposal while its
+	// mandatory post-push observation was transiently unavailable (the attempt
+	// evidence). Confirm it idempotently only by re-running the full postflight
+	// against the world just observed — pull-request identity, the admitted
+	// anchor guard, and live-base containment — never on the live tip alone: a
+	// base that advanced or a pull request that moved rejects the confirmation
+	// instead of blessing it, and only a completed postflight promotes the
+	// attempt to confirmed.
+	if work.Exists && work.OID == req.ProposedOID && e.runTip() == work.OID {
+		if err := e.checkPR(pr, work.OID, e.runTip()); err != nil {
+			return PublicationResult{}, err
+		}
+		if !p.WorkInitiallyAbsent && work.OID == p.WorkAnchorOID {
+			return PublicationResult{}, errors.New("publication denied: proposed OID is the admitted anchor, not a new publication")
+		}
+		baseIncluded, err := e.pusher.IsAncestor(ctx, p.BaseRepo, base.OID, req.ProposedOID)
+		if err != nil {
+			return PublicationResult{}, &providerFailure{message: "live base ancestry check failed", cause: err}
+		}
+		if !baseIncluded {
+			return PublicationResult{}, errors.New("publication denied: live base tip is no longer an ancestor of the live proposal")
+		}
+		e.confirmed, e.attempted = work.OID, ""
+		return PublicationResult{OID: req.ProposedOID, AlreadyPublished: true}, nil
+	}
+	if !work.Exists || work.OID != req.ExpectedWorkOID {
+		return PublicationResult{}, fmt.Errorf("%w: live work tip differs from the expected lease tip", ErrLeaseMoved)
+	}
+	if err = e.checkPR(pr, work.OID, e.runTip()); err != nil {
+		return PublicationResult{}, fmt.Errorf("%w: %s", ErrLeaseNotAuthorized, err)
+	}
+	// A rewrite published against a base that moved on is refused: the
+	// proposal must include the live base tip, exactly like an ordinary
+	// publication.
+	baseIncluded, err := e.pusher.IsAncestor(ctx, p.BaseRepo, base.OID, req.ProposedOID)
+	if err != nil {
+		return PublicationResult{}, &providerFailure{message: "live base ancestry check failed", cause: err}
+	}
+	if !baseIncluded {
+		return PublicationResult{}, errors.New("publication denied: proposed commit does not include the live base tip")
+	}
+
+	// A failed postflight must not leave an older in-process confirmation
+	// usable as evidence for the newly observed world.
+	e.confirmed, e.attempted = "", ""
+	pushErr := leasePusher.PushLease(ctx, p.WorkRepo, p.WorkRef, req.ProposedOID, req.ExpectedWorkOID)
+	// Re-read everything whether the push returned success, failure, or
+	// uncertainty.
+	base, work, pr, observeErr := e.observe(ctx)
+	if observeErr != nil {
+		if forge.IsTransientAvailability(observeErr) {
+			e.attempted = req.ProposedOID
+		}
+		return PublicationResult{}, &providerFailure{message: "post-push observation failed; publication outcome is unconfirmed", cause: observeErr}
+	}
+	if err = e.checkBase(base); err != nil {
+		e.confirmed = ""
+		return PublicationResult{}, fmt.Errorf("post-push policy check: %w", err)
+	}
+	if err = e.checkDestination(work); err != nil {
+		e.confirmed = ""
+		return PublicationResult{}, errors.New("post-push policy check failed")
+	}
+	// A refused lease is the remote branch moving under the caller: the
+	// lease is stale whatever the work ref now carries.
+	if errors.Is(pushErr, couriergit.ErrPushLeaseRefused) {
+		return PublicationResult{}, fmt.Errorf("%w: the remote branch moved under the lease", ErrLeaseMoved)
+	}
+	if !work.Exists || work.OID != req.ProposedOID {
+		e.confirmed = ""
+		if pushErr != nil {
+			return PublicationResult{}, errors.New("push failed or was uncertain and exact proposed OID is not live")
+		}
+		return PublicationResult{}, errors.New("publication denied: live work tip does not equal proposed OID")
+	}
+	if err = e.checkPR(pr, work.OID, req.ProposedOID); err != nil {
+		e.confirmed = ""
+		return PublicationResult{}, errors.New("post-push PR identity check failed")
+	}
+	baseIncluded, err = e.pusher.IsAncestor(ctx, p.BaseRepo, base.OID, req.ProposedOID)
+	if err != nil {
+		e.confirmed = ""
+		if forge.IsTransientAvailability(err) {
+			e.attempted = req.ProposedOID
+		}
+		return PublicationResult{}, &providerFailure{message: "post-push live base ancestry check failed; publication postflight is incomplete", cause: err}
+	}
+	if !baseIncluded {
+		e.confirmed = ""
+		return PublicationResult{}, errors.New("post-push proposed commit does not include the live base tip")
+	}
+	e.confirmed = req.ProposedOID
+	return PublicationResult{OID: req.ProposedOID, AlreadyPublished: pushErr != nil}, nil
+}
+
 func (e *PolicyEngine) observe(ctx context.Context) (RepositoryState, RepositoryState, *PullRequestState, error) {
 	p := e.policy
 	base, err := e.observer.Repository(ctx, p.BaseRepo, p.BaseRef)
@@ -496,7 +669,7 @@ func (e *PolicyEngine) observe(ctx context.Context) (RepositoryState, Repository
 		return RepositoryState{}, RepositoryState{}, nil, &providerFailure{message: "observe pinned work ref failed", cause: err}
 	}
 	var pr *PullRequestState
-	if p.Mode == ModeFixPR {
+	if p.Mode == ModeFixPR || p.Mode == ModeRebase {
 		observed, err := e.observer.PullRequest(ctx, p.PRNumber)
 		if err != nil {
 			return RepositoryState{}, RepositoryState{}, nil, &providerFailure{message: "observe pinned pull request failed", cause: err}
@@ -548,7 +721,7 @@ func (e *PolicyEngine) checkDestination(s RepositoryState) error {
 // silently authorizing a check whose mandatory postflight it never completed.
 func (e *PolicyEngine) checkPR(pr *PullRequestState, workOID, trustedTip string) error {
 	p := e.policy
-	if p.Mode != ModeFixPR {
+	if p.Mode != ModeFixPR && p.Mode != ModeRebase {
 		return nil
 	}
 	if pr == nil || pr.Number != p.PRNumber || pr.BaseRepo != p.BaseRepo || pr.BaseRef != p.BaseRef || pr.HeadRepo != p.WorkRepo || pr.HeadRef != p.WorkRef {
@@ -1052,11 +1225,18 @@ func (e *PolicyEngine) CommentPullRequest(ctx context.Context, body string) erro
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	p := e.policy
-	if p.Mode != ModeFixPR {
-		return errors.New("publication denied: pull request comment requires fix-pr policy")
+	if p.Mode != ModeFixPR && p.Mode != ModeRebase {
+		return errors.New("publication denied: pull request comment requires a fix-pr or rebase policy")
 	}
 	if strings.TrimSpace(body) == "" {
 		return errors.New("publication denied: empty pull request comment")
+	}
+	if len(body) > maxCommentBodyBytes {
+		return fmt.Errorf("publication denied: comment body exceeds %d bytes", maxCommentBodyBytes)
+	}
+	trustedTip := e.confirmed
+	if p.Mode == ModeRebase {
+		trustedTip = e.runTip()
 	}
 	base, work, pr, err := e.observe(ctx)
 	if err != nil {
@@ -1072,7 +1252,7 @@ func (e *PolicyEngine) CommentPullRequest(ctx context.Context, body string) erro
 	// the head is an admitted or previously confirmed run tip: a comment
 	// posts on the pull request this run owns at the head it owns, never on
 	// a foreign or moved tip.
-	if err = e.checkPR(pr, work.OID, e.confirmed); err != nil {
+	if err = e.checkPR(pr, work.OID, trustedTip); err != nil {
 		return err
 	}
 	if err = e.observer.CommentPullRequest(ctx, p.PRNumber, body); err != nil {
@@ -1088,7 +1268,7 @@ func (e *PolicyEngine) CommentPullRequest(ctx context.Context, body string) erro
 	if err = e.checkDestination(live); err != nil {
 		return errors.New("post-comment work policy check failed")
 	}
-	if err = e.checkPR(livePR, live.OID, e.confirmed); err != nil {
+	if err = e.checkPR(livePR, live.OID, trustedTip); err != nil {
 		return errors.New("post-comment pull request identity check failed")
 	}
 	return nil

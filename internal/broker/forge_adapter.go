@@ -188,7 +188,8 @@ func (a *ForgeAdapter) PullRequest(ctx context.Context, number int) (PullRequest
 	a.mu.Lock()
 	_, createdByAdapter := a.created[number]
 	a.mu.Unlock()
-	if number <= 0 || (a.p.Mode == ModeFixPR && number != a.p.PRNumber) || (a.p.Mode != ModeFixPR && !createdByAdapter) {
+	pinned := a.p.Mode == ModeFixPR || a.p.Mode == ModeRebase
+	if number <= 0 || (pinned && number != a.p.PRNumber) || (!pinned && !createdByAdapter) {
 		return PullRequestState{}, errors.New("forge adapter: pull request is outside pinned policy")
 	}
 	return a.readPullRequest(ctx, number)
@@ -358,16 +359,19 @@ func (a *ForgeAdapter) UpdatePullRequest(ctx context.Context, number int, in Upd
 	return nil
 }
 
-// CommentPullRequest posts one comment on the pinned fix-pr pull request. It
-// is the ForgeAdapter facet of the trusted control path's forge write: the
-// PolicyEngine has already confirmed the pinned PR identity and exact live
-// head, so this gates on the pinned policy (fix-pr mode and the pinned PR
+// CommentPullRequest posts one comment on the pinned fix-pr or rebase pull
+// request. It is the ForgeAdapter facet of the trusted control path's forge
+// write: the PolicyEngine has already confirmed the pinned PR identity and
+// exact live head, so this gates on the pinned policy (mode and the pinned PR
 // number), requires the provider's comment capability, and delegates the
 // write to the provider on the pinned base repository. A provider without the
 // comment capability answers forge.ErrUnsupported rather than faking a post.
 func (a *ForgeAdapter) CommentPullRequest(ctx context.Context, number int, body string) error {
-	if number != a.p.PRNumber || a.p.Mode != ModeFixPR {
+	if number != a.p.PRNumber || (a.p.Mode != ModeFixPR && a.p.Mode != ModeRebase) {
 		return errors.New("forge adapter: pull request comment is outside pinned policy")
+	}
+	if strings.TrimSpace(body) == "" {
+		return errors.New("forge adapter: pull request comment body is required")
 	}
 	if !a.provider.Capabilities().Available(forge.CapabilityComment).Available {
 		return forge.ErrUnsupported

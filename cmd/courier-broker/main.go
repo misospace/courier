@@ -617,7 +617,7 @@ func verifyCredentialBoundPolicy(ctx context.Context, adapter *broker.ForgeAdapt
 	if !work.WriteKnown || !work.Writable {
 		return fmt.Errorf("courier-broker: the configured credential cannot write %q; refusing to serve", policy.WorkRepo)
 	}
-	if policy.Mode == broker.ModeFixPR {
+	if policy.Mode == broker.ModeFixPR || policy.Mode == broker.ModeRebase {
 		// The pinned PR must still exist with the pinned full head identity
 		// before the broker serves.
 		pr, err := adapter.PullRequest(ctx, policy.PRNumber)

@@ -3575,10 +3575,19 @@ repository-specific image containing whatever tools its workflow needs, while
 the deployment default remains the minimal bootstrap image. Its reach is
 mode-specific. On the legacy path it selects the coordinator pod's image
 directly. On the secure path it selects the **worker** image only — the
-untrusted execution environment the lane sizes — while the control and broker
-pods always render the deployment `--harness-image`, because they carry
-Courier's trusted binaries and fixed trust contracts. A secure worker image
-selected this way must carry `/usr/local/bin/courier-worker`; the published
+untrusted execution environment the lane sizes — while the broker pod always
+renders the deployment `--harness-image` and the control pod renders
+`--control-image` (falling back to the harness image when unset), because they
+carry Courier's trusted binaries and fixed trust contracts. The control
+runtime must carry the Go toolchain the rebase pre-flight's bounded build check
+requires; the chart ships the Go-capable `courier-harness-go` image for the
+control pod. The control pod resolves the checked repository's modules through
+the deployment's dedicated read-only dependency cache — the same
+operator-pinned ClusterIP address the worker uses, rendered as `GOPROXY` at
+the IP literal with `GOSUMDB=off` — and the control egress policy and the
+cache's ingress policy admit only that address, so the bounded check runs
+inside the run's isolation contract. A secure worker image selected this way
+must carry `/usr/local/bin/courier-worker`; the published
 `courier-harness-go` image is the shipped contract that layers the harness
 binaries onto the Go toolchain base, so one lane image selection provisions
 both modes with the same pinned toolchain.
@@ -3907,8 +3916,13 @@ logging to denials and misses.
 The chart renders the cache Deployment (distroless manager image, read-only
 store mount, no service-account token, all capabilities dropped), its
 ClusterIP Service, the store PVC, a token-less ServiceAccount, and a
-NetworkPolicy admitting ingress only from `secure.runNamespace` worker pods
-while denying all cache egress. The operator's `--dependency-cache-service`
+NetworkPolicy admitting ingress only from `secure.runNamespace` worker and
+control pods while denying all cache egress. The control pod's rebase
+pre-flight bounded Go build check resolves the repository's modules through
+this cache, exactly as the worker does: the operator pins the same
+ClusterIP address into the control pod's `GOPROXY` (an IP literal, no DNS)
+with `GOSUMDB=off`, and the control egress policy admits only that address on
+the cache port. The operator's `--dependency-cache-service`
 pin is rendered automatically, is mutually exclusive with an external cache
 service, and must agree with the rendered Service port; release-identity
 labels scope every selector, so two courier releases sharing a namespace
@@ -4991,28 +5005,43 @@ existing ServiceAccount, whose RBAC already covers patching CoderRun metadata.
 
 A Dispatch-classified `REBASE` followup materializes as a CoderRun with
 `spec.mode: rebase` and runs on a dedicated trusted deterministic path, never as
-fix-pr work: the executor adopts the PR branch verbatim (no base merge),
-re-identifies fork/head/base ownership, and replays the branch onto the PR's
-live base with closed mechanical rules that stop for a human on anything they
-cannot prove. Publication stays the trusted path — head-lease force-push to the
-existing PR branch plus bounded repository checks — regardless of who resolved
-a conflict. A semantic conflict ends the run NeedsHuman carrying the engine's
-typed conflict evidence — conflicting files, redacted reason, base ref, and
-verified remote head — as bounded `rebaseRefusal` on the durable terminal
-diagnostic and on the source's blocked report, so the source can transfer the
-episode onto an authorized repair attempt; the fields are evidence, never
-identity, and every other ending's report is unchanged. The versioned
-rebase-only intake contract with Dispatch and the supported release
-combinations are documented in
+fix-pr work. Both the legacy OpenCode executor and the native secure control
+path run the same replay engine: they adopt the PR branch verbatim (no base
+merge), re-identify fork/head/base ownership, and replay the branch onto the
+PR's live base with closed mechanical rules that stop for a human on anything
+they cannot prove. Publication stays the trusted path, with bounded repository
+checks and a head-lease force-push to the existing PR branch, regardless of who
+resolved a conflict. The native secure path runs this pre-flight in trusted
+control before any coordinator model session. The broker snapshot fences the
+work tip and base tip it reads, the replay uses a dedicated control workspace,
+and publication goes through the broker's leased bundle import and leased
+publication route. That route re-checks the pinned branch, base, and open pull
+request before its force-with-lease push and confirms the result by post-write
+observation. The legacy OpenCode executor remains available as the fallback
+until a live secure canary proves the native path.
+
+A semantic conflict ends the run NeedsHuman carrying the engine's typed
+conflict evidence, which names the conflicting files, redacted reason, base
+ref, and verified remote head, as bounded `rebaseRefusal` on the durable
+terminal diagnostic and on the source's blocked report, so the source can
+transfer the episode onto an authorized repair attempt. The fields are
+evidence, never identity, and every other ending's report is unchanged. On a
+semantic conflict, both runtimes also post a bounded human-readable note with
+the refusal details to the pull request through the configured forge or broker
+comment surface. The versioned rebase-only intake contract with Dispatch and
+the supported release combinations are documented in
 [docs/rebase-lane.md](./docs/rebase-lane.md).
 
 The same engine also serves fix-pr runs (#887): when the forge's
 read-pull-request capability reports a fix-pr run's pinned pull request
-conflicting with its live base, the executor replays the branch onto that base
-before workspace preparation under the identical mechanical rules, bounded
-checks, and head-lease force-push, and the run then continues its ordinary
-lifecycle on the rebased branch. A semantic conflict in that pre-flight ends the
-run NeedsHuman with the same bounded `rebaseRefusal` evidence. A conflict whose
+conflicting with its live base, the run replays the branch onto that base
+before workspace preparation in both runtimes under the identical mechanical
+rules, bounded checks, and head-lease force-push, and the run then continues
+its ordinary lifecycle on the rebased branch. In native secure control this
+pre-flight runs before the coordinator model session and before capability
+probes. A clean or blocked pull request causes no snapshot, import, publish, or
+comment. A semantic conflict in that pre-flight ends the run NeedsHuman with
+the same bounded `rebaseRefusal` evidence and pull-request note. A conflict whose
 file is over the model prompt bound is not a decision at all (#1095). The file
 is never sent truncated, so the pre-flight falls through to the ordinary path
 instead of ending the run for a human. The merge preparation leaves the
@@ -5119,13 +5148,14 @@ resolution over the content bound is never written, and a conflicted file over
 it is never mechanically classified. Such a file cannot close on the assist
 path at any prompt bound. A rejected conflicted file over the effective bound
 stops the round as an oversized input instead. The model is never asked, and
-the conflict is routed to a full-context worker rather than to a human decision. The model-assist enablement variables
-are rendered into rebase-run coordinator pods only, and only for runs whose
-durable Dispatch receipt carries the validated per-hand-out
-grant; a gateway API key rides a SecretKeyRef in the shared credential
-enumeration the evidence intake re-scans, and enabled-but-unconfigured
-configuration fails at startup, at pod build, and in the executor — never a
-silent half-capability. Model invocation is task/session evidence (the
+the conflict is routed to a full-context worker rather than to a human decision. In the legacy runtime the model-assist enablement variables are rendered into
+rebase-run coordinator pods only, and only for runs whose durable Dispatch
+receipt carries the validated per-hand-out grant. A gateway API key rides a
+SecretKeyRef in the shared credential enumeration the evidence intake re-scans.
+Native secure control uses its existing control-pod model gateway and adds no
+credential mount. Enabled-but-unconfigured configuration fails at startup, at
+pod build, in the executor, and in secure control — never a silent
+half-capability. Model invocation is task/session evidence (the
 `rebase.model.assist` run event), never the `run.start` model field, and a
 deterministic-only run is never reported as model execution. Per-hand-out
 authorization is Dispatch's model-assist protocol (misospace/dispatch#1674):
@@ -6111,11 +6141,12 @@ control code — registration grants no shell, forge, or Kubernetes authority.
   that is not a clean repository-relative path inside the workspace — empty,
   absolute, or carrying an empty, `.`, or `..` component — is refused on the
   same terms, and conflicted paths travel to git as literal anchored
-  pathspecs. The gateway
-  credential is scoped to rebase-run pods through the shared credential
-  enumeration, and a deterministic-only run is never reported as model
-  execution. Model assist requires operator configuration plus Dispatch's
-  validated per-hand-out `rebaseModel` grant; configuration alone renders no
+  pathspecs. In the legacy runtime the gateway credential is scoped to
+  rebase-run pods through the shared credential enumeration. In native secure
+  control the assist uses the control pod's existing model gateway transport
+  and adds no credential mount. A deterministic-only run is never reported as
+  model execution. Model assist requires operator configuration plus Dispatch's
+  validated per-hand-out `rebaseModel` grant. Configuration alone renders no
   enablement environment, and every denial keeps the mechanical-only default.
 - Secrets are redacted from logs before stdout.
 - **Failure-evidence surfaces (#115):** the operator serves an authenticated,

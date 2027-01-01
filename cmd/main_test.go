@@ -2859,6 +2859,49 @@ func TestBuildSecureControlPreservesLaneRuntimeImageEmptiness(t *testing.T) {
 	})
 }
 
+// TestBuildSecureControlPreservesControlImageEmptiness pins the control-image
+// seam: an omitted --control-image stays empty so the control pod falls back
+// to the harness image, and an explicit value passes through unchanged.
+func TestBuildSecureControlPreservesControlImageEmptiness(t *testing.T) {
+	registryFile := t.TempDir() + "/providers.json"
+	providers := `{"providers":[{"name":"github","type":"github","endpoint":"https://api.github.com/","credentials":{"forge-api":{"secretName":"forge-creds","key":"token"}},"serves":["*"]}]}`
+	if err := os.WriteFile(registryFile, []byte(providers), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client, err := couriergithub.New("single-secret-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := secureConfig{
+		providersFile:  registryFile,
+		runNamespace:   "runs",
+		harnessImage:   "harness:test",
+		observer:       couriergithub.Observer{Client: client},
+		observerSecret: "forge-creds",
+		restConfig:     &rest.Config{Host: "https://127.0.0.1:1"},
+	}
+	t.Run("omitted stays empty and preserves the harness fallback", func(t *testing.T) {
+		control, err := buildSecureControl(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if control.Config.ControlImage != "" {
+			t.Fatalf("ControlImage = %q; an omitted value must stay empty so the control pod falls back to the harness image", control.Config.ControlImage)
+		}
+	})
+	t.Run("explicitly configured passes through unchanged", func(t *testing.T) {
+		configured := base
+		configured.controlImage = "harness-go:0.1.18"
+		control, err := buildSecureControl(configured)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if control.Config.ControlImage != "harness-go:0.1.18" {
+			t.Fatalf("ControlImage = %q; an explicit value must pass through unchanged", control.Config.ControlImage)
+		}
+	})
+}
+
 // TestValidateCompletionAdvisoryFlags pins the #935 startup fail-fast: the
 // advisory declaration is the harness's own vocabulary, and a mode without
 // its decision model, its transport, or secure mode stops startup instead

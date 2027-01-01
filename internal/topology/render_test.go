@@ -261,6 +261,130 @@ func TestControlPodIdentityContract(t *testing.T) {
 	}
 }
 
+// The control pod resolves the modules its bounded Go build check needs
+// through the pinned dependency cache, and it carries the same per-pod
+// toolchain cache the worker carries.
+func TestControlPodCachePin(t *testing.T) {
+	run := testRun("control-cache")
+	pod, err := ControlPod(run, ControlInputs{
+		Image:                 "harness:test",
+		ControlSAUID:          "sa-uid",
+		WorkerPodUID:          "worker-uid",
+		ControlIncarnationUID: "incarnation-1",
+		WorkerURL:             "http://r-worker.ns.svc.cluster.local:8080",
+		BrokerURL:             "https://r-broker.ns.svc.cluster.local:8443",
+		Resources:             courier.DefaultPodResources(),
+		Cache:                 &CachePin{IP: "10.0.0.42", Port: 5120},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]string{}
+	for _, env := range pod.Spec.Containers[0].Env {
+		found[env.Name] = env.Value
+	}
+	if found[EnvGoProxy] != "http://10.0.0.42:5120" {
+		t.Fatalf("GOPROXY = %q", found[EnvGoProxy])
+	}
+	if found[EnvGoSumDB] != "off" {
+		t.Fatalf("GOSUMDB = %q", found[EnvGoSumDB])
+	}
+	assertToolchainCacheContract(t, pod)
+}
+
+// An IPv6 cache pin renders a bracketed proxy host the HTTP client can parse.
+func TestControlPodIPv6CacheProxyURL(t *testing.T) {
+	run := testRun("control-cache-ipv6")
+	pod, err := ControlPod(run, ControlInputs{
+		Image:                 "harness:test",
+		ControlSAUID:          "sa-uid",
+		WorkerPodUID:          "worker-uid",
+		ControlIncarnationUID: "incarnation-1",
+		WorkerURL:             "http://r-worker.ns.svc.cluster.local:8080",
+		BrokerURL:             "https://r-broker.ns.svc.cluster.local:8443",
+		Resources:             courier.DefaultPodResources(),
+		Cache:                 &CachePin{IP: "fd00::7", Port: 5120},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]string{}
+	for _, env := range pod.Spec.Containers[0].Env {
+		found[env.Name] = env.Value
+	}
+	if found[EnvGoProxy] != "http://[fd00::7]:5120" {
+		t.Fatalf("IPv6 GOPROXY = %q", found[EnvGoProxy])
+	}
+}
+
+// Without a pinned cache the control pod renders no proxy address and no
+// checksum-database bypass, so an external module cannot resolve through the
+// approved cache. The toolchain cache mounts remain as the pod's scratch space.
+func TestControlPodWithoutCachePinRendersNoProxy(t *testing.T) {
+	run := testRun("control-no-cache")
+	pod, err := ControlPod(run, ControlInputs{
+		Image:                 "harness:test",
+		ControlSAUID:          "sa-uid",
+		WorkerPodUID:          "worker-uid",
+		ControlIncarnationUID: "incarnation-1",
+		WorkerURL:             "http://r-worker.ns.svc.cluster.local:8080",
+		BrokerURL:             "https://r-broker.ns.svc.cluster.local:8443",
+		Resources:             courier.DefaultPodResources(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range pod.Spec.Containers[0].Env {
+		if env.Name == EnvGoProxy || env.Name == EnvGoSumDB {
+			t.Fatalf("control pod without a cache pin renders %q = %q", env.Name, env.Value)
+		}
+	}
+	assertToolchainCacheContract(t, pod)
+}
+
+// assertToolchainCacheContract proves the pod carries the per-pod scratch
+// cache volume: writable at the cache path and read-only at the reference twin.
+func assertToolchainCacheContract(t *testing.T, pod *corev1.Pod) {
+	t.Helper()
+	cache := 0
+	reference := false
+	for _, mount := range pod.Spec.Containers[0].VolumeMounts {
+		switch mount.MountPath {
+		case executor.ToolchainCachePath:
+			if mount.ReadOnly {
+				t.Fatalf("toolchain cache mount at %s must be writable", mount.MountPath)
+			}
+			if mount.Name != "toolchain-cache" {
+				t.Fatalf("toolchain cache mount uses volume %q", mount.Name)
+			}
+			cache++
+		case executor.ToolchainReferencePath:
+			if !mount.ReadOnly {
+				t.Fatal("toolchain reference mount must be read-only")
+			}
+			if mount.Name != "toolchain-cache" {
+				t.Fatalf("toolchain reference mount uses volume %q", mount.Name)
+			}
+			reference = true
+		}
+	}
+	if cache != 1 || !reference {
+		t.Fatalf("toolchain mounts: %d writable cache, reference present = %t", cache, reference)
+	}
+	volume := false
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == "toolchain-cache" {
+			if v.EmptyDir == nil {
+				t.Fatal("toolchain-cache volume must be an emptyDir (per-pod scratch cache)")
+			}
+			volume = true
+		}
+	}
+	if !volume {
+		t.Fatal("pod must carry the toolchain-cache emptyDir volume")
+	}
+}
+
 func TestBrokerPodProjectionContract(t *testing.T) {
 	run := testRun("broker-pod")
 	registration := registrationFixture()
@@ -912,6 +1036,54 @@ func controlPolicy(t *testing.T, run *courier.CoderRun) *networkingv1.NetworkPol
 	}
 	t.Fatal("control policy missing")
 	return nil
+}
+
+// The control pod's bounded Go build check resolves the module's
+// dependencies through the pinned cache, so a pinned cache earns the control
+// the same narrow egress rule the worker has.
+func TestControlNetworkPolicyCacheEgress(t *testing.T) {
+	run := testRun("netpol-control-cache")
+	policies := NetworkPolicies(run, &CachePin{IP: "10.96.0.7", Port: 5120}, nil)
+	var control *networkingv1.NetworkPolicy
+	for _, p := range policies {
+		if p.Labels["courier.misospace.dev/component"] == ComponentCoordinator {
+			control = p
+		}
+	}
+	if control == nil {
+		t.Fatal("control policy missing")
+	}
+	var cacheRule *networkingv1.NetworkPolicyEgressRule
+	for i := range control.Spec.Egress {
+		if len(control.Spec.Egress[i].To) > 0 && control.Spec.Egress[i].To[0].IPBlock != nil {
+			cacheRule = &control.Spec.Egress[i]
+		}
+	}
+	if cacheRule == nil {
+		t.Fatalf("control egress must admit the pinned dependency cache: %+v", control.Spec.Egress)
+	}
+	if got, want := cacheRule.To[0].IPBlock.CIDR, "10.96.0.7/32"; got != want {
+		t.Fatalf("cache egress CIDR = %q, want %q", got, want)
+	}
+	if len(cacheRule.Ports) != 1 || cacheRule.Ports[0].Port == nil || cacheRule.Ports[0].Port.IntValue() != 5120 {
+		t.Fatalf("cache egress ports = %+v", cacheRule.Ports)
+	}
+
+	policies = NetworkPolicies(run, &CachePin{IP: "fd00::7", Port: 5120}, nil)
+	for _, p := range policies {
+		if p.Labels["courier.misospace.dev/component"] != ComponentCoordinator {
+			continue
+		}
+		found := false
+		for _, rule := range p.Spec.Egress {
+			if len(rule.To) > 0 && rule.To[0].IPBlock != nil && rule.To[0].IPBlock.CIDR == "fd00::7/128" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("IPv6 cache egress /128 missing: %+v", p.Spec.Egress)
+		}
+	}
 }
 
 func TestBrokerTLSIdentity(t *testing.T) {

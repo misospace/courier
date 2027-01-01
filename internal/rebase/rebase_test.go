@@ -1137,7 +1137,8 @@ func TestUpToDateBranchPushesNothing(t *testing.T) {
 }
 
 // A bounded Go build broken in a PR-touched path is a semantic verdict on
-// the replay: stop for a human, publish nothing.
+// the replay: stop for a human, publish nothing, and carry the conflict
+// evidence a refusal note needs.
 func TestBoundedCheckFailureInPRTouchedPathStops(t *testing.T) {
 	f := newFixture(t,
 		map[string]string{"other.txt": "main content\n"},
@@ -1149,6 +1150,37 @@ func TestBoundedCheckFailureInPRTouchedPathStops(t *testing.T) {
 	result := execute(t, f, f.head)
 	if result.Outcome != OutcomeSemanticConflict {
 		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
+	}
+	if result.Conflict == nil {
+		t.Fatal("conflict report = nil, want the semantic verdict's evidence")
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+// A PR-touched build error reported after many unrelated paths must still be
+// seen: the failure-path extraction inspects every captured diagnostic rather
+// than stopping at a path cap that could hide the replay's own breakage.
+func TestBoundedCheckPRTouchedErrorAfterManyUnrelatedPathsStops(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":    "module example.com/manypaths\n\ngo 1.21\n",
+			"broken.go": "package main\n\nfunc broken() {\n",
+		},
+	)
+	script := "#!/bin/sh\n" +
+		"for i in $(seq 1 70); do echo \"unrelated$i.go:1:1: syntax error\"; done\n" +
+		"echo 'broken.go:3:1: syntax error: unexpected EOF' >&2\n" +
+		"exit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s), want the PR-touched error after unrelated paths to stop publication", result.Outcome, result.Reason)
+	}
+	if result.Conflict == nil || !strings.Contains(result.Reason, "PR-touched path") {
+		t.Fatalf("result = %+v, want a semantic conflict naming the PR-touched path", result)
 	}
 	if got := remoteHead(t, f); got != f.head {
 		t.Fatalf("remote head = %q, want the untouched admission head", got)
@@ -1190,10 +1222,50 @@ func TestBoundedCheckFailureOutsidePRPathsPublishes(t *testing.T) {
 	}
 }
 
+// A build failure in a file the base changed after the PR forked is not the
+// PR's doing: the touched-path set must come from the fork point, not the
+// live base tip, or base-only changes read as PR changes and block a valid
+// replay.
+func TestBoundedCheckBaseOnlyFailureAfterForkPublishes(t *testing.T) {
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--initial-branch=main")
+	runGit(t, origin, "config", "user.name", "Courier Rebase Test")
+	runGit(t, origin, "config", "user.email", "courier-rebase-test@example.invalid")
+	writeFile(t, filepath.Join(origin, "go.mod"), "module example.com/forkpoint\n\ngo 1.21\n")
+	writeFile(t, filepath.Join(origin, "notes.md"), "intro\n")
+	writeFile(t, filepath.Join(origin, "code.go"), "package main\n\nfunc main() {}\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "base")
+	runGit(t, origin, "checkout", "-b", "pr-branch")
+	writeFile(t, filepath.Join(origin, "notes.md"), "intro\npr\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "pr note")
+	runGit(t, origin, "checkout", "main")
+	writeFile(t, filepath.Join(origin, "broken.go"), "package main\n\nfunc broken() {\n")
+	runGit(t, origin, "add", "--all", "--", ".")
+	runGit(t, origin, "commit", "-m", "main breaks the build after the fork")
+	head := runGit(t, origin, "rev-parse", "pr-branch")
+	script := "#!/bin/sh\necho 'broken.go:3:1: syntax error: unexpected EOF' >&2\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	workspace := filepath.Join(t.TempDir(), "ws")
+	if _, err := git.Prepare(context.Background(), git.PrepareOptions{
+		RemoteURL: origin, Directory: workspace, Base: "main", Branch: "pr-branch", SkipBaseSync: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := fixture{origin: origin, workspace: workspace, base: "main", branch: "pr-branch", head: head}
+	result := execute(t, f, head)
+	if result.Outcome != OutcomePublished {
+		t.Fatalf("outcome = %q (%s), want a publish on a base-only failure", result.Outcome, result.Reason)
+	}
+}
+
 // A bounded Go build that fails with output past the capture bound cannot be
 // attributed: the discarded tail may carry the PR-touched-path error that
 // would have stopped publication. The attempt stops even when the retained
-// prefix names only unrelated paths, because the evidence is incomplete.
+// prefix names only unrelated paths, because the evidence is incomplete — and
+// it stops as a failed attempt: an environment verdict carries no conflict
+// evidence, no human decision, and no PR note.
 func TestBoundedCheckOverflowStopsPublication(t *testing.T) {
 	// overBoundPayload builds build output whose unrelated diagnostics alone
 	// exceed the given bound, with the PR-touched-path error placed past it —
@@ -1227,8 +1299,11 @@ func TestBoundedCheckOverflowStopsPublication(t *testing.T) {
 			script := fmt.Sprintf("#!/bin/sh\ncat '%s' %s\nexit 1\n", payload, tt.stream)
 			t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
 			result := execute(t, f, f.head)
-			if result.Outcome != OutcomeSemanticConflict {
-				t.Fatalf("outcome = %q (%s), want the attempt stopped on incomplete evidence", result.Outcome, result.Reason)
+			if result.Outcome != OutcomeFailed {
+				t.Fatalf("outcome = %q (%s), want the attempt failed on incomplete evidence", result.Outcome, result.Reason)
+			}
+			if result.Conflict != nil {
+				t.Fatalf("conflict report = %+v, want none on an environment verdict", result.Conflict)
 			}
 			if !strings.Contains(result.Reason, "capture bound") {
 				t.Fatalf("reason = %q, want the bounded overflow diagnostic", result.Reason)
@@ -1240,22 +1315,145 @@ func TestBoundedCheckOverflowStopsPublication(t *testing.T) {
 	}
 }
 
-// A bounded Go build that fails without naming any attributable source path
-// cannot be judged predating the rebase: the environment refused the build
-// before source attribution. The attempt stops on the incomplete evidence
-// and publishes nothing.
+// A bounded Go build that fails before source attribution — a toolchain or
+// environment refusal that names no source path — is incomplete evidence, not
+// a failure the PR caused elsewhere: the attempt stops rather than publish a
+// replay nothing verified, and it stops as a failed attempt without conflict
+// evidence.
 func TestBoundedCheckUnattributableFailureStopsPublication(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":   "module example.com/unattributable\n\ngo 1.21\n",
+			"notes.md": "intro\n# header\nbody\npr addition\n",
+		},
+	)
+	script := "#!/bin/sh\necho 'go: example.com/unattributable requires go >= 1.99 (running go 1.21; GOTOOLCHAIN=local)' >&2\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s), want the attempt failed on incomplete evidence", result.Outcome, result.Reason)
+	}
+	if result.Conflict != nil {
+		t.Fatalf("conflict report = %+v, want none on an environment verdict", result.Conflict)
+	}
+	if !strings.Contains(result.Reason, "attributable source path") {
+		t.Fatalf("reason = %q, want the unattributable-build diagnostic", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+// A bounded Go build cut short by its check deadline never produced a complete
+// verdict: the attempt stops even when the retained output names no path, and
+// it stops as a failed attempt without conflict evidence.
+// A bounded Go build that fails with no output at all names no attributable
+// source path: incomplete evidence stops publication as a failed attempt.
+func TestBoundedCheckSilentFailureStopsPublication(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":     "module example.com/silentbuild\n\ngo 1.21\n",
+			"touched.go": "package main\n\nfunc touched() {}\n",
+		},
+	)
+	script := "#!/bin/sh\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s), want the attempt failed on incomplete evidence", result.Outcome, result.Reason)
+	}
+	if result.Conflict != nil {
+		t.Fatalf("conflict report = %+v, want none on an environment verdict", result.Conflict)
+	}
+	if !strings.Contains(result.Reason, "attributable source path") {
+		t.Fatalf("reason = %q, want the unattributable-build diagnostic", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+func TestBoundedCheckTimeoutStopsPublication(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":   "module example.com/slowcheck\n\ngo 1.21\n",
+			"notes.md": "intro\n# header\nbody\npr addition\n",
+		},
+	)
+	// exec replaces the shell with sleep, so the deadline kill closes the
+	// capture pipes with the process instead of waiting out an orphan.
+	script := "#!/bin/sh\nexec sleep 30\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result, err := Execute(context.Background(), Options{
+		Repo:         "acme/widgets",
+		Base:         f.base,
+		Branch:       f.branch,
+		ExpectedHead: f.head,
+		Workspace:    f.workspace,
+		RemoteURL:    f.origin,
+		CheckTimeout: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %q (%s), want the attempt failed on the incomplete check", result.Outcome, result.Reason)
+	}
+	if result.Conflict != nil {
+		t.Fatalf("conflict report = %+v, want none on an environment verdict", result.Conflict)
+	}
+	if !strings.Contains(result.Reason, "deadline") {
+		t.Fatalf("reason = %q, want the check-deadline diagnostic", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+// A dependency-resolution failure is an environment verdict, not a semantic
+// one: the go command reports it at the import site, so the named path is the
+// importing file, never proof the replay broke the build. The attempt stops
+// on incomplete evidence with the resolution diagnostic, and the reason never
+// claims a PR-touched-path failure. Because the verdict is about the check
+// environment, not the replay's code, the attempt fails without conflict
+// evidence: no human-decision report and no PR note belong to it.
+func TestBoundedCheckDependencyResolutionStopsPublication(t *testing.T) {
 	tests := []struct {
-		name   string
-		script string
+		name       string
+		script     string
+		diagnostic string
 	}{
 		{
-			name:   "environmental refusal names no source path",
-			script: "#!/bin/sh\necho 'go.mod requires go >= 1.99 (running go 1.27.5; GOTOOLCHAIN=local)' >&2\nexit 1\n",
+			name:       "proxy disabled",
+			script:     "#!/bin/sh\necho 'code.go:6:2: module lookup disabled by GOPROXY=off' >&2\nexit 1\n",
+			diagnostic: "module lookup disabled by GOPROXY=off",
 		},
 		{
-			name:   "failure with no output at all",
-			script: "#!/bin/sh\nexit 1\n",
+			name: "cache not approved",
+			script: "#!/bin/sh\n" +
+				"echo 'code.go:6:2: example.com/dep@v1.0.0: reading http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip: 404 Not Found' >&2\n" +
+				"echo '\tserver response:' >&2\n" +
+				"echo '\tdependency cache: \"example.com/dep@v1.0.0\" is not approved for this deployment (incomplete artifact set).' >&2\n" +
+				"exit 1\n",
+			diagnostic: "404 Not Found",
+		},
+		{
+			name: "missing go.sum entry",
+			script: "#!/bin/sh\n" +
+				"echo 'code.go:6:2: missing go.sum entry for module providing package example.com/dep (imported by example.com/depcheck); to add:' >&2\n" +
+				"echo '\tgo get example.com/depcheck' >&2\n" +
+				"exit 1\n",
+			diagnostic: "missing go.sum entry",
+		},
+		{
+			name: "proxy unreachable",
+			script: "#!/bin/sh\n" +
+				"echo 'code.go:6:2: example.com/dep@v1.0.0: Get \"http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip\": dial tcp 10.0.0.9:8123: connect: connection refused' >&2\n" +
+				"exit 1\n",
+			diagnostic: "connection refused",
 		},
 	}
 	for _, tt := range tests {
@@ -1263,17 +1461,26 @@ func TestBoundedCheckUnattributableFailureStopsPublication(t *testing.T) {
 			f := newFixture(t,
 				map[string]string{"other.txt": "main content\n"},
 				map[string]string{
-					"go.mod":     "module example.com/toolchain\n\ngo 1.21\n",
-					"touched.go": "package main\n\nfunc touched() {}\n",
+					"go.mod":  "module example.com/depcheck\n\ngo 1.21\n",
+					"code.go": "package main\n\nimport _ \"example.com/dep\"\n\nfunc main() {}\n",
 				},
 			)
 			t.Setenv("PATH", writeFakeGo(t, tt.script)+string(os.PathListSeparator)+os.Getenv("PATH"))
 			result := execute(t, f, f.head)
-			if result.Outcome != OutcomeSemanticConflict {
-				t.Fatalf("outcome = %q (%s), want the attempt stopped on incomplete evidence", result.Outcome, result.Reason)
+			if result.Outcome != OutcomeFailed {
+				t.Fatalf("outcome = %q (%s), want the attempt failed on incomplete evidence", result.Outcome, result.Reason)
 			}
-			if !strings.Contains(result.Reason, "attributable source path") {
-				t.Fatalf("reason = %q, want the unattributable-build diagnostic", result.Reason)
+			if result.Conflict != nil {
+				t.Fatalf("conflict report = %+v, want none on an environment verdict", result.Conflict)
+			}
+			if !strings.Contains(result.Reason, "could not resolve a module dependency") {
+				t.Fatalf("reason = %q, want the dependency-resolution diagnostic", result.Reason)
+			}
+			if !strings.Contains(result.Reason, tt.diagnostic) {
+				t.Fatalf("reason = %q, want it to carry the %q diagnostic", result.Reason, tt.diagnostic)
+			}
+			if strings.Contains(result.Reason, "PR-touched path") {
+				t.Fatalf("reason = %q, must not attribute a dependency failure to a PR-touched path", result.Reason)
 			}
 			if got := remoteHead(t, f); got != f.head {
 				t.Fatalf("remote head = %q, want the untouched admission head", got)
@@ -1282,38 +1489,86 @@ func TestBoundedCheckUnattributableFailureStopsPublication(t *testing.T) {
 	}
 }
 
-// A bounded Go build cut short by its check deadline never produced a
-// complete verdict, so the attempt stops on the incomplete evidence and
-// publishes nothing even though no failure was attributed to any path.
-func TestBoundedCheckDeadlineStopsPublication(t *testing.T) {
+// A genuine compile failure in a PR-touched path is still a semantic verdict
+// on the replay: the dependency-resolution guard must not swallow it.
+func TestBoundedCheckCompileFailureOnTouchedPathStillStops(t *testing.T) {
 	f := newFixture(t,
 		map[string]string{"other.txt": "main content\n"},
 		map[string]string{
-			"go.mod":     "module example.com/slowbuild\n\ngo 1.21\n",
-			"touched.go": "package main\n\nfunc touched() {}\n",
+			"go.mod":    "module example.com/compilebreak\n\ngo 1.21\n",
+			"broken.go": "package main\n\nfunc broken() {\n",
 		},
 	)
-	t.Setenv("PATH", writeFakeGo(t, "#!/bin/sh\nexec sleep 30\n")+string(os.PathListSeparator)+os.Getenv("PATH"))
-	result, err := Execute(context.Background(), Options{
-		Repo:         "acme/widgets",
-		Base:         f.base,
-		Branch:       f.branch,
-		ExpectedHead: f.head,
-		Workspace:    f.workspace,
-		RemoteURL:    f.origin,
-		CheckTimeout: 2 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("Execute: %v", err)
-	}
+	script := "#!/bin/sh\necho 'broken.go:3:1: syntax error: unexpected EOF' >&2\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result := execute(t, f, f.head)
 	if result.Outcome != OutcomeSemanticConflict {
-		t.Fatalf("outcome = %q (%s), want the attempt stopped on incomplete evidence", result.Outcome, result.Reason)
+		t.Fatalf("outcome = %q (%s)", result.Outcome, result.Reason)
 	}
-	if !strings.Contains(result.Reason, "deadline") {
-		t.Fatalf("reason = %q, want the deadline diagnostic", result.Reason)
+	if !strings.Contains(result.Reason, "PR-touched path") {
+		t.Fatalf("reason = %q, want the PR-touched-path diagnostic", result.Reason)
 	}
 	if got := remoteHead(t, f); got != f.head {
 		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+func TestBoundedCheckCompilerEchoStopsAsSemanticConflict(t *testing.T) {
+	f := newFixture(t,
+		map[string]string{"other.txt": "main content\n"},
+		map[string]string{
+			"go.mod":    "module example.com/compilebreak\n\ngo 1.21\n",
+			"broken.go": "package main\n\nvar n int = \"dial tcp\"\n",
+		},
+	)
+	script := "#!/bin/sh\necho 'broken.go:3:13: cannot use \"dial tcp\" (untyped string constant) as int value in variable declaration' >&2\nexit 1\n"
+	t.Setenv("PATH", writeFakeGo(t, script)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result := execute(t, f, f.head)
+	if result.Outcome != OutcomeSemanticConflict {
+		t.Fatalf("outcome = %q (%s), want the compiler failure to remain a semantic conflict", result.Outcome, result.Reason)
+	}
+	if result.Conflict == nil {
+		t.Fatal("conflict report = nil, want the semantic verdict's evidence")
+	}
+	if !strings.Contains(result.Reason, "PR-touched path") {
+		t.Fatalf("reason = %q, want the PR-touched-path diagnostic", result.Reason)
+	}
+	if got := remoteHead(t, f); got != f.head {
+		t.Fatalf("remote head = %q, want the untouched admission head", got)
+	}
+}
+
+// dependencyResolutionDiagnostic recognizes the go command's
+// dependency-resolution diagnostics and nothing else: a compiler diagnostic
+// that happens to name a file is not a resolution failure.
+func TestDependencyResolutionDiagnostic(t *testing.T) {
+	for _, tt := range []struct {
+		output string
+		want   string
+	}{
+		{output: "code.go:6:2: module lookup disabled by GOPROXY=off\n", want: "code.go:6:2: module lookup disabled by GOPROXY=off"},
+		{output: "go: example.com/dep@latest: module lookup disabled by GOPROXY=off\n", want: "go: example.com/dep@latest: module lookup disabled by GOPROXY=off"},
+		{output: "go: example.com/dep@latest: unrecognized import path \"example.com/dep\" (GOPROXY=off)\n", want: "go: example.com/dep@latest: unrecognized import path \"example.com/dep\" (GOPROXY=off)"},
+		{output: "code.go:6:2: missing go.sum entry for module providing package example.com/dep\n", want: "code.go:6:2: missing go.sum entry for module providing package example.com/dep"},
+		{output: "code.go:6:2: example.com/dep@v1.0.0: reading http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip: 404 Not Found\n\tserver response:\n\tdependency cache: \"example.com/dep@v1.0.0\" is not approved for this deployment\n", want: "code.go:6:2: example.com/dep@v1.0.0: reading http://10.0.0.9:8123/example.com/dep/@v/v1.0.0.zip: 404 Not Found"},
+		{output: "broken.go:3:1: syntax error: unexpected EOF\n", want: ""},
+		{output: "code.go:6:2: example.com/dep@v1.0.0: reading http://proxy.example/dep/@v/v1.0.0.info: 500 Internal Server Error\n", want: "code.go:6:2: example.com/dep@v1.0.0: reading http://proxy.example/dep/@v/v1.0.0.info: 500 Internal Server Error"},
+		{output: "code.go:6:2: example.com/dep@v1.0.0: reading http://proxy.example/dep/@v/v1.0.0.info\n\tserver response: 500 Internal Server Error\n\tdependency cache storage error: contact the deployment administrator\n", want: "server response: 500 Internal Server Error"},
+		{output: "code.go:9:9: undefined: foo\n", want: ""},
+		{output: "broken.go:3:13: cannot use \"dial tcp\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "broken.go:3:13: cannot use \"connection refused\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "broken.go:3:13: cannot use \"missing go.sum entry\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "broken.go:3:13: cannot use \"example.com/dep@latest: module lookup disabled by GOPROXY=off\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "broken.go:3:13: cannot use \"404 Not Found\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "\tdependency cache: \"example.com/dep@v1.0.0\" is not approved for this deployment\n", want: "dependency cache: \"example.com/dep@v1.0.0\" is not approved for this deployment"},
+		{output: "broken.go:3:13: cannot use \"example.com/dep@v1.0.0: Get \\\"https://proxy.example/dep/@v/v1.0.0.info\\\": dial tcp\" (untyped string constant) as int value in variable declaration\n", want: ""},
+		{output: "code.go:6:2: example.com/dep@v1.0.0: Get \"https://proxy.example/dep/@v/v1.0.0.info\": dial tcp 127.0.0.1:1: connect: connection refused\n", want: "code.go:6:2: example.com/dep@v1.0.0: Get \"https://proxy.example/dep/@v/v1.0.0.info\": dial tcp 127.0.0.1:1: connect: connection refused"},
+		{output: "code.go:6:2: example.com/dep@v1.0.0: reading http://proxy.example/dep/@v/v1.0.0.info\n\tserver response: dial tcp 127.0.0.1:1: connect: connection refused\n", want: "server response: dial tcp 127.0.0.1:1: connect: connection refused"},
+		{output: "", want: ""},
+	} {
+		if got := dependencyResolutionDiagnostic(tt.output); got != tt.want {
+			t.Fatalf("dependencyResolutionDiagnostic(%q) = %q, want %q", tt.output, got, tt.want)
+		}
 	}
 }
 

@@ -45,6 +45,12 @@ type gitTransport struct {
 	credentials GitCredentialProvider
 }
 
+var (
+	_ Pusher           = (*gitTransport)(nil)
+	_ LeasePusher      = (*gitTransport)(nil)
+	_ StagedWorkPusher = (*gitTransport)(nil)
+)
+
 // NewGitPusher resolves and pins only the policy's base and work repositories.
 // Local/file endpoints are allowed only when explicitly returned by the trusted
 // resolver; arbitrary caller/model URLs are never accepted. The returned
@@ -98,6 +104,29 @@ func (t *gitTransport) Push(ctx context.Context, repo, ref, oid string) error {
 		return errors.New("broker git transport: credential provider failed")
 	}
 	return t.git.PushWithCredentials(ctx, endpoint, ref, oid, credentials.Username, credentials.Token)
+}
+
+// PushLease publishes one rewritten commit under an explicit lease. The
+// destination is restricted to the pinned work repository and ref exactly
+// like the ordinary push, and the lease names the exact object ID the caller
+// observed, so a branch that moved under the caller fails the push instead
+// of being overwritten.
+func (t *gitTransport) PushLease(ctx context.Context, repo, ref, oid, leaseOID string) error {
+	endpoint, ok := t.endpoint(repo)
+	if !ok {
+		return errors.New("broker git transport: repository is not pinned")
+	}
+	if repo != t.policy.WorkRepo || ref != t.policy.WorkRef {
+		return errors.New("broker git transport: destination does not match pinned work repository and ref")
+	}
+	if t.credentials == nil {
+		return t.git.PushWithLease(ctx, endpoint, ref, oid, leaseOID, "", "")
+	}
+	credentials, err := t.credentials.Credentials(ctx, repo)
+	if err != nil {
+		return errors.New("broker git transport: credential provider failed")
+	}
+	return t.git.PushWithLease(ctx, endpoint, ref, oid, leaseOID, credentials.Username, credentials.Token)
 }
 
 // PushStaged pushes one imported commit to the run's staging ref on the

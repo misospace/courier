@@ -126,6 +126,15 @@ type Invocation struct {
 	// incarnation the pod env is fixed, so a restarted pod reconstructs the
 	// identical declared target rather than re-reading the live LaneProfile.
 	Escalation *courierv1alpha1.EscalationPolicy
+	// RebaseModelAssist authorizes the pre-flight's one bounded
+	// model-assisted conflict-resolution turn. It is set only by a launch
+	// that combined the deployment capability with the source's grant.
+	RebaseModelAssist bool
+	// RebaseAssistMaxFileBytes and RebaseAssistMaxDiffBytes are the
+	// operator's prompt bounds for model-assisted conflict resolution. Zero
+	// keeps the engine defaults.
+	RebaseAssistMaxFileBytes int
+	RebaseAssistMaxDiffBytes int
 	// Resume carries the durable checkpoint a capacity-parked run resumes
 	// from (#934): the bounded plan, the briefs already completed, and the
 	// coordination budget already consumed. It is operator-materialized
@@ -380,6 +389,9 @@ type HarnessResult struct {
 	// transient rate limit, whose hint belongs to in-process retry policy,
 	// not to lane capacity cooldown.
 	CapacityResetAfter time.Duration
+	// RebaseRefusal carries the bounded structured refusal for a semantic
+	// conflict; nil for every other ending.
+	RebaseRefusal *courierv1alpha1.RebaseRefusalEvidence
 }
 
 // WorkspaceSafetyEvidence is trusted executor evidence, never a model claim.
@@ -415,6 +427,7 @@ var (
 	ErrMissingNamespace           = errors.New("executor: run namespace is required")
 	ErrMissingWorkspace           = errors.New("executor: workspace path is required")
 	ErrInvalidContextPolicy       = errors.New("executor: COURIER_CONTEXT_JSON is not a valid context policy")
+	ErrInvalidRebaseAssist        = errors.New("executor: rebase assist configuration is not valid")
 	ErrInvalidReasoningPolicy     = errors.New("executor: COURIER_REASONING_JSON is not a valid reasoning policy")
 	ErrInvalidBudgetPolicy        = errors.New("executor: COURIER_BUDGET_JSON is not a valid budget policy")
 	ErrInvalidEscalationPolicy    = errors.New("executor: COURIER_ESCALATION_JSON is not a valid escalation policy")
@@ -1131,6 +1144,15 @@ func RunContextEnvironment(inv Invocation) []EnvVar {
 	if strings.TrimSpace(inv.Criteria) != "" {
 		values = append(values, EnvVar{Name: EnvCriteria, Value: inv.Criteria})
 	}
+	if inv.RebaseModelAssist {
+		values = append(values, EnvVar{Name: EnvRebaseModelAssist, Value: "enabled"})
+	}
+	if inv.RebaseAssistMaxFileBytes > 0 {
+		values = append(values, EnvVar{Name: EnvRebaseAssistMaxFileBytes, Value: strconv.Itoa(inv.RebaseAssistMaxFileBytes)})
+	}
+	if inv.RebaseAssistMaxDiffBytes > 0 {
+		values = append(values, EnvVar{Name: EnvRebaseAssistMaxDiffBytes, Value: strconv.Itoa(inv.RebaseAssistMaxDiffBytes)})
+	}
 	// The lane name rides beside the run identity it labels (#960), and only
 	// when recorded: absence is meaningful to the reconstruction boundary —
 	// a legacy invocation carries no lane rather than an empty stand-in.
@@ -1566,6 +1588,30 @@ func InvocationFromEnv(get func(string) string) (Invocation, error) {
 			return Invocation{}, fmt.Errorf("%w: %v", ErrInvalidEscalationPolicy, err)
 		}
 		inv.Escalation = &policy
+	}
+	// Model-assisted conflict resolution reconstructs fail-closed: only an
+	// explicit affirmative enables it, and malformed operator bounds are a
+	// configuration failure rather than a silent fallback to defaults.
+	switch strings.ToLower(strings.TrimSpace(get(EnvRebaseModelAssist))) {
+	case "1", "true", "enabled":
+		inv.RebaseModelAssist = true
+	}
+	for _, bound := range []struct {
+		name   string
+		target *int
+	}{
+		{EnvRebaseAssistMaxFileBytes, &inv.RebaseAssistMaxFileBytes},
+		{EnvRebaseAssistMaxDiffBytes, &inv.RebaseAssistMaxDiffBytes},
+	} {
+		raw := strings.TrimSpace(get(bound.name))
+		if raw == "" {
+			continue
+		}
+		value, convErr := strconv.Atoi(raw)
+		if convErr != nil || value < 0 {
+			return Invocation{}, fmt.Errorf("%w: %s must be a non-negative integer", ErrInvalidRebaseAssist, bound.name)
+		}
+		*bound.target = value
 	}
 	// The run's pinned skill envelope reconstructs like the context policy
 	// it rides beside (#658): present means parse-or-fail — a malformed

@@ -169,7 +169,7 @@ type noticeForge interface {
 // a fix-pr run, a work-item conversation otherwise. A capability the provider
 // does not offer is a pre-submit refusal, never a write attempt.
 func (r reporter) writeNotice(ctx context.Context, provider noticeForge, notice string) (forge.Comment, error) {
-	if strings.EqualFold(r.cfg.Mode, "fix-pr") {
+	if strings.EqualFold(r.cfg.Mode, "fix-pr") || strings.EqualFold(r.cfg.Mode, "rebase") {
 		if !provider.Capabilities().Available(forge.CapabilityComment).Available {
 			return forge.Comment{}, errNoticeCapabilityUnavailable
 		}

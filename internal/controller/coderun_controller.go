@@ -4351,7 +4351,7 @@ func phaseForNativeResult(mode courierv1alpha1.Mode, kind courierv1alpha1.Native
 	case courierv1alpha1.NativeResultPublished:
 		return courierv1alpha1.PhaseVerifying
 	case courierv1alpha1.NativeResultNoChange:
-		if mode == courierv1alpha1.ModeFixPR {
+		if mode == courierv1alpha1.ModeFixPR || mode == courierv1alpha1.ModeRebase {
 			return courierv1alpha1.PhaseVerifying
 		}
 		if mode == courierv1alpha1.ModeResolveIssue {

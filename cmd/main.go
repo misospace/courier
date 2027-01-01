@@ -172,6 +172,7 @@ func main() {
 	var leaderElectionID string
 	var brokerTokenReviewClusterRole string
 	var harnessImage string
+	var controlImage string
 	var laneRuntimeImage string
 	var dependencyCacheService string
 	var dependencyCachePort int
@@ -229,8 +230,9 @@ func main() {
 	flag.StringVar(&leaderElectionID, "leader-election-id", defaultLeaderElectionID, "Lease name for leader election. Two releases sharing an operator namespace need distinct IDs; separate operator namespaces do not (#632).")
 	flag.StringVar(&brokerTokenReviewClusterRole, "broker-tokenreview-cluster-role", defaultBrokerTokenReviewClusterRole, "Name of the chart-provided ClusterRole granting broker TokenReview creation; a side-by-side release renders a distinct name so the fixed cluster-scoped name never collides (#632).")
 	flag.StringVar(&harnessImage, "harness-image", defaultsHarnessImage, "Secure mode: image carrying courier-control, courier-worker, and courier-broker.")
+	flag.StringVar(&controlImage, "control-image", "", "Secure mode: image for the control pod. The rebase preflight's bounded Go build check needs the toolchain in the control runtime, so the chart passes its shipped Go-capable harness image; empty falls back to the harness image.")
 	flag.StringVar(&laneRuntimeImage, "lane-runtime-image", "", "Secure mode: default worker image for lanes that declare no runtimeImage. The chart passes its shipped lane runtime (the harness-go toolchain base) tracked to the chart's version; empty preserves the legacy fallback to the harness image (#717).")
-	flag.StringVar(&dependencyCacheService, "dependency-cache-service", "", "Secure mode: namespace/name of the approved read-only dependency cache Service; empty means workers have no egress.")
+	flag.StringVar(&dependencyCacheService, "dependency-cache-service", "", "Secure mode: namespace/name of the approved read-only dependency cache Service; empty means no cache is pinned for the workers or for the control pod's bounded build check.")
 	flag.IntVar(&dependencyCachePort, "dependency-cache-port", 0, "Secure mode: cache port override; empty uses the Service's first port.")
 	flag.StringVar(&probeImage, "probe-image", defaultsProbeImage, "Secure mode: image for disposable network-probe pods.")
 	flag.StringVar(&bootstrapLaneProfilesFile, "bootstrap-lane-profiles-file", "", "Path to a YAML file of deployment-managed bootstrap LaneProfiles; empty disables bootstrap lane management.")
@@ -1271,32 +1273,36 @@ func main() {
 	}
 	if secureMode {
 		secure, err := buildSecureControl(secureConfig{
-			providersFile:           forgeProvidersFile,
-			registry:                forgeRegistry,
-			runNamespace:            runNamespace,
-			harnessImage:            harnessImage,
-			laneRuntimeImage:        laneRuntimeImage,
-			probeImage:              probeImage,
-			cacheService:            dependencyCacheService,
-			cachePort:               dependencyCachePort,
-			gatewayURL:              modelGatewayURL,
-			gatewayKeySecret:        modelGatewayKeySecret,
-			gatewayKeyName:          modelGatewayKeyName,
-			gatewayCIDR:             modelGatewayCIDR,
-			gatewayPort:             modelGatewayPort,
-			completionAdvisoryMode:  completionAdvisoryMode,
-			completionAdvisoryModel: completionAdvisoryModel,
-			observer:                worldObserver,
-			installationTokenMinter: installationTokenMinter,
-			observerSecret:          observerCredentialSecret,
-			reviewerIdentity:        prReviewerIdentity,
-			legacyGitSecret:         gitCredentialSecret,
-			legacyAPISecret:         githubCredentialSecret,
-			executorEnvSecret:       executorEnvironmentSecret,
-			operatorNS:              os.Getenv("POD_NAMESPACE"),
-			restConfig:              mgr.GetConfig(),
-			tokenReviewRole:         brokerTokenReviewClusterRole,
-			skillRegistry:           skillRegistry,
+			providersFile:            forgeProvidersFile,
+			registry:                 forgeRegistry,
+			runNamespace:             runNamespace,
+			harnessImage:             harnessImage,
+			controlImage:             controlImage,
+			laneRuntimeImage:         laneRuntimeImage,
+			probeImage:               probeImage,
+			cacheService:             dependencyCacheService,
+			cachePort:                dependencyCachePort,
+			gatewayURL:               modelGatewayURL,
+			gatewayKeySecret:         modelGatewayKeySecret,
+			gatewayKeyName:           modelGatewayKeyName,
+			gatewayCIDR:              modelGatewayCIDR,
+			gatewayPort:              modelGatewayPort,
+			completionAdvisoryMode:   completionAdvisoryMode,
+			completionAdvisoryModel:  completionAdvisoryModel,
+			observer:                 worldObserver,
+			installationTokenMinter:  installationTokenMinter,
+			observerSecret:           observerCredentialSecret,
+			reviewerIdentity:         prReviewerIdentity,
+			rebaseModelAssist:        rebaseModelAssist,
+			rebaseAssistMaxFileBytes: rebaseModelAssistMaxFileBytes,
+			rebaseAssistMaxDiffBytes: rebaseModelAssistMaxDiffBytes,
+			legacyGitSecret:          gitCredentialSecret,
+			legacyAPISecret:          githubCredentialSecret,
+			executorEnvSecret:        executorEnvironmentSecret,
+			operatorNS:               os.Getenv("POD_NAMESPACE"),
+			restConfig:               mgr.GetConfig(),
+			tokenReviewRole:          brokerTokenReviewClusterRole,
+			skillRegistry:            skillRegistry,
 		})
 		if err != nil {
 			setupLog.Error(err, "unable to configure secure mode")
@@ -2538,6 +2544,7 @@ type secureConfig struct {
 	registry         *forge.Registry
 	runNamespace     string
 	harnessImage     string
+	controlImage     string
 	laneRuntimeImage string
 	probeImage       string
 	cacheService     string
@@ -2559,13 +2566,16 @@ type secureConfig struct {
 	// reviewerIdentity is the forge login the pull-request reviewer posts
 	// under; see --pr-reviewer-identity and SecureConfig.ReviewerIdentity
 	// (#755).
-	reviewerIdentity  string
-	legacyGitSecret   string
-	legacyAPISecret   string
-	executorEnvSecret string
-	operatorNS        string
-	restConfig        *rest.Config
-	tokenReviewRole   string
+	reviewerIdentity         string
+	rebaseModelAssist        bool
+	rebaseAssistMaxFileBytes int
+	rebaseAssistMaxDiffBytes int
+	legacyGitSecret          string
+	legacyAPISecret          string
+	executorEnvSecret        string
+	operatorNS               string
+	restConfig               *rest.Config
+	tokenReviewRole          string
 	// skillRegistry is the loaded deployment skill bundle registry, nil when
 	// no bundles are registered; the secure control then fails closed on any
 	// lane selecting skills (#658).
@@ -2709,6 +2719,9 @@ func buildSecureControl(config secureConfig) (*controller.SecureControl, error) 
 	if config.restConfig == nil {
 		return nil, fmt.Errorf("secure mode requires an API server connection for access reviews")
 	}
+	if config.rebaseModelAssist && strings.TrimSpace(config.gatewayURL) == "" {
+		return nil, fmt.Errorf("--rebase-model-assist in secure mode requires --model-gateway-url: the control pod's model gateway is the assist transport")
+	}
 	clientset, err := kubernetes.NewForConfig(config.restConfig)
 	if err != nil {
 		return nil, fmt.Errorf("build access-review client: %w", err)
@@ -2717,6 +2730,10 @@ func buildSecureControl(config secureConfig) (*controller.SecureControl, error) 
 	if harnessImage == "" {
 		harnessImage = defaultsHarnessImage
 	}
+	// Empty is preserved, never defaulted here: the control pod falls back to
+	// the harness image at render time, and a binary-level default would make
+	// that fallback unreachable (#1184).
+	controlImage := strings.TrimSpace(config.controlImage)
 	// Empty is preserved, never defaulted here: the legacy fallback to the
 	// harness image is laneLaunchSpec's decision at resolution time, and a
 	// binary-level default would make that fallback unreachable (#721).
@@ -2727,27 +2744,31 @@ func buildSecureControl(config secureConfig) (*controller.SecureControl, error) 
 	}
 	return &controller.SecureControl{
 		Config: controller.SecureConfig{
-			RunNamespace:            strings.TrimSpace(config.runNamespace),
-			Registry:                registry,
-			HarnessImage:            harnessImage,
-			LaneRuntimeImage:        laneRuntimeImage,
-			ProbeImage:              probeImage,
-			CacheService:            strings.TrimSpace(config.cacheService),
-			CachePort:               int32(config.cachePort),
-			GatewayCIDR:             strings.TrimSpace(config.gatewayCIDR),
-			GatewayPort:             int32(config.gatewayPort),
-			GatewayURL:              strings.TrimSpace(config.gatewayURL),
-			GatewayKeySecret:        strings.TrimSpace(config.gatewayKeySecret),
-			GatewayKeyName:          strings.TrimSpace(config.gatewayKeyName),
-			CompletionAdvisoryMode:  strings.TrimSpace(config.completionAdvisoryMode),
-			CompletionAdvisoryModel: strings.TrimSpace(config.completionAdvisoryModel),
-			TokenReviewClusterRole:  strings.TrimSpace(config.tokenReviewRole),
-			Skills:                  config.skillRegistry,
-			ReviewerIdentity:        strings.TrimSpace(config.reviewerIdentity),
-			InstallationTokenMinter: config.installationTokenMinter,
-			LiveProbes:              true,
-			Kubernetes:              clientset,
-			OperatorNamespace:       strings.TrimSpace(config.operatorNS),
+			RunNamespace:             strings.TrimSpace(config.runNamespace),
+			Registry:                 registry,
+			HarnessImage:             harnessImage,
+			ControlImage:             controlImage,
+			LaneRuntimeImage:         laneRuntimeImage,
+			ProbeImage:               probeImage,
+			CacheService:             strings.TrimSpace(config.cacheService),
+			CachePort:                int32(config.cachePort),
+			GatewayCIDR:              strings.TrimSpace(config.gatewayCIDR),
+			GatewayPort:              int32(config.gatewayPort),
+			GatewayURL:               strings.TrimSpace(config.gatewayURL),
+			GatewayKeySecret:         strings.TrimSpace(config.gatewayKeySecret),
+			GatewayKeyName:           strings.TrimSpace(config.gatewayKeyName),
+			CompletionAdvisoryMode:   strings.TrimSpace(config.completionAdvisoryMode),
+			CompletionAdvisoryModel:  strings.TrimSpace(config.completionAdvisoryModel),
+			TokenReviewClusterRole:   strings.TrimSpace(config.tokenReviewRole),
+			Skills:                   config.skillRegistry,
+			ReviewerIdentity:         strings.TrimSpace(config.reviewerIdentity),
+			RebaseModelAssist:        config.rebaseModelAssist,
+			RebaseAssistMaxFileBytes: config.rebaseAssistMaxFileBytes,
+			RebaseAssistMaxDiffBytes: config.rebaseAssistMaxDiffBytes,
+			InstallationTokenMinter:  config.installationTokenMinter,
+			LiveProbes:               true,
+			Kubernetes:               clientset,
+			OperatorNamespace:        strings.TrimSpace(config.operatorNS),
 			Providers: func(ctx context.Context, registration *forge.Registration) (controller.AdmissionProvider, error) {
 				// Admission reads use the operator's own read identity. The
 				// registration's credential reference is never resolved here.

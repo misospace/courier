@@ -343,12 +343,19 @@ secure:
   #    and serves (case-insensitive owner/name patterns, e.g. misospace/*).
   providers: []
   # -- Image carrying courier-control, courier-worker, and courier-broker.
-  #    The lane's spec.runtimeImage overrides it for the worker pod only
-  #    (control and broker always render this image); the published
-  #    courier-harness-go image layers the same binaries onto the Go
-  #    toolchain base for Go lanes.
+  #    The lane's spec.runtimeImage overrides it for the worker pod only;
+  #    the broker always renders this image. The control pod renders
+  #    controlImage (this image when unset), because the rebase pre-flight's
+  #    bounded Go build check needs the toolchain in the control runtime.
   harnessImage:
     repository: ghcr.io/misospace/courier-harness
+    tag: ""
+  # -- Image for the control pod: the harness-go toolchain base, tracked to
+  #    the chart's version when tag is empty. The rebase pre-flight runs a
+  #    bounded `go build` before publication, so the control runtime must
+  #    carry the Go toolchain; empty falls back to harnessImage.
+  controlImage:
+    repository: ghcr.io/misospace/courier-harness-go
     tag: ""
   # -- Default worker image for lanes that declare no runtimeImage: the
   #    shipped lane runtime (the harness-go toolchain base), tracked to the
@@ -366,13 +373,15 @@ secure:
   #    enabled the release renders a single-replica cache Deployment, its
   #    ClusterIP Service (`<release>-dependency-cache`), the store PVC, a
   #    ServiceAccount with no token mount, and a NetworkPolicy that admits
-  #    ingress on the cache port only from secure.runNamespace worker pods
-  #    and denies all cache egress (the server performs no outbound I/O by
-  #    construction). The operator is pointed at the rendered Service
-  #    automatically; leave secure.dependencyCacheService empty. The cache
-  #    serves ONLY administrator-populated Go module artifacts: a worker
-  #    request for anything else gets an approval diagnostic and the cache
-  #    never fetches upstream, proxies, or redirects.
+  #    ingress on the cache port only from secure.runNamespace worker and
+  #    control pods and denies all cache egress (the server performs no
+  #    outbound I/O by construction). The control pod's rebase pre-flight
+  #    bounded Go build check resolves the repository's modules through this
+  #    cache, exactly as the worker does. The operator is pointed at the
+  #    rendered Service automatically; leave secure.dependencyCacheService
+  #    empty. The cache serves ONLY administrator-populated Go module
+  #    artifacts: a worker request for anything else gets an approval
+  #    diagnostic and the cache never fetches upstream, proxies, or redirects.
   #    Population is an administrator action through a trusted path — from a
   #    trusted machine:
   #      GOMODCACHE=$(mktemp -d) go mod download all

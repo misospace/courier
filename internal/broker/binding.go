@@ -64,7 +64,7 @@ func PolicyFromRun(run *v1alpha1.CoderRun, providerConfigRef, canonicalSpecRepo 
 	}
 
 	mode := Mode(run.Spec.Mode)
-	if mode != ModeResolveIssue && mode != ModeFixPR && mode != ModeContribute {
+	if mode != ModeResolveIssue && mode != ModeFixPR && mode != ModeContribute && mode != ModeRebase {
 		return Policy{}, fmt.Errorf("broker binding: unsupported run mode %q", run.Spec.Mode)
 	}
 	if run.Spec.Repo == "" {
@@ -162,6 +162,19 @@ func PolicyFromRun(run *v1alpha1.CoderRun, providerConfigRef, canonicalSpecRepo 
 		// policy that carries resolve-issue criterion pins is corrupt.
 		if persisted.SourceIssue != nil || len(persisted.AcceptanceCriteria) > 0 || persisted.AcceptanceCriteriaDigest != "" {
 			return Policy{}, errors.New("broker binding: fix-pr policy carries resolve-issue criterion pins")
+		}
+	case ModeRebase:
+		// A rebase rewrites the pinned PR's branch, so it pins the same
+		// anchors a fix-pr policy pins: the requested PR, the full head
+		// anchor, and a work tip that is that anchor.
+		if persisted.PRNumber != run.Spec.Ref || persisted.HeadAnchorOID == "" {
+			return Policy{}, errors.New("broker binding: rebase policy does not match the requested PR and head anchor")
+		}
+		if persisted.WorkInitiallyAbsent || persisted.WorkOID == "" || persisted.WorkOID != persisted.HeadAnchorOID {
+			return Policy{}, errors.New("broker binding: rebase work tip must equal the full PR head anchor")
+		}
+		if persisted.SourceIssue != nil || len(persisted.AcceptanceCriteria) > 0 || persisted.AcceptanceCriteriaDigest != "" {
+			return Policy{}, errors.New("broker binding: rebase policy carries resolve-issue criterion pins")
 		}
 	case ModeContribute:
 		// The approved fork is the only destination a contribution may

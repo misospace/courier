@@ -508,7 +508,7 @@ func (s *SecureControl) checkDryRuns(ctx context.Context, run *courier.CoderRun,
 	}
 	pods = append(pods, worker)
 	control, err := topology.ControlPod(run, topology.ControlInputs{
-		Image:                 s.Config.HarnessImage,
+		Image:                 s.controlImage(),
 		ControlSAUID:          "dry-run-sa",
 		WorkerPodUID:          "dry-run-worker",
 		ControlIncarnationUID: "dry-run-incarnation",
@@ -517,6 +517,7 @@ func (s *SecureControl) checkDryRuns(ctx context.Context, run *courier.CoderRun,
 		Resources:             resources,
 		Skills:                material.mounts,
 		SkillBundlesConfigMap: material.configMap,
+		Cache:                 cache,
 	})
 	if err != nil {
 		return fmt.Errorf("secure preflight: render control: %w", err)

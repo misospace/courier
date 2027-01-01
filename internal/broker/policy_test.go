@@ -152,7 +152,7 @@ func (f *fakePusher) DeleteStaged(_ context.Context, repo, ref string) error {
 
 func goodObserver(mode Mode) *fakeObserver {
 	f := &fakeObserver{base: RepositoryState{Repo: "org/repo", Ref: "main", Exists: true, OID: "base2", Default: true, Protected: true}, work: RepositoryState{Repo: "org/repo", Ref: "courier/work", Exists: true, OID: "old", ProtectionKnown: true, Writable: true, WriteKnown: true}}
-	if mode == ModeFixPR {
+	if mode == ModeFixPR || mode == ModeRebase {
 		f.pr = PullRequestState{Number: 7, State: "open", BaseRepo: "org/repo", BaseRef: "main", HeadRepo: "org/repo", HeadRef: "courier/work", HeadOID: "old"}
 	}
 	return f

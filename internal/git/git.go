@@ -63,6 +63,12 @@ type Workspace struct {
 	// never set it, and a coordinator that finds it set must not assume the
 	// branch is synchronized with Base.
 	SkipBaseSync bool
+	// BaseRevision overrides the revision the base branch is anchored to.
+	// It is empty for an ordinary workspace, where the base remote's own ref
+	// is the anchor; a rebase run sets it to the exact base revision the
+	// operator approved, so the run's base content is read from that
+	// revision rather than from wherever the base branch has moved to.
+	BaseRevision string
 }
 
 // MergeConflictError reports a base sync that stopped on conflicting paths.
@@ -106,7 +112,15 @@ func (w *Workspace) baseRemoteRef(ref string) string {
 // bootstrap contract's approval check (#414) — resolve through this ref,
 // never through the bare branch name, which on a fork workspace resolves to
 // the fork's own branch rather than the operator-approved base.
+//
+// A workspace that carries an explicit BaseRevision resolves through it
+// instead: a rebase run pins the base to one approved revision, and reading
+// the base branch's current tip would read content the operator never
+// approved.
 func (w *Workspace) BaseRevisionRef() string {
+	if w.BaseRevision != "" {
+		return w.BaseRevision
+	}
 	return w.baseRemoteRef(w.Base)
 }
 
@@ -859,6 +873,21 @@ func (w *Workspace) FetchBase(ctx context.Context) error {
 // base remote before fetching it.
 func (w *Workspace) EnsureBaseRemote(ctx context.Context) error {
 	return w.ensureBaseRemote(ctx)
+}
+
+// MergeBase returns the best common ancestor of two revisions. The fork
+// point is the only sound base for a PR's own changed paths: diffing the live
+// base tip directly would include base-only changes made after the fork.
+func (w *Workspace) MergeBase(ctx context.Context, a, b string) (string, error) {
+	out, err := run(ctx, w.Directory, "merge-base", a, b)
+	if err != nil {
+		return "", err
+	}
+	base := strings.TrimSpace(string(out))
+	if base == "" {
+		return "", fmt.Errorf("git merge-base: %s and %s share no common ancestor", a, b)
+	}
+	return base, nil
 }
 
 // DiffPaths lists the paths that differ between two revisions.

@@ -71,6 +71,9 @@ type termination struct {
 	// brief. The operator stamps the incarnation fence and the instant; the
 	// control never claims them.
 	Escalation *courierv1alpha1.Escalation `json:"escalation,omitempty"`
+	// RebaseRefusal carries the bounded structured refusal for a semantic
+	// conflict (#1077); absent on every other ending.
+	RebaseRefusal *courierv1alpha1.RebaseRefusalEvidence `json:"rebase_refusal,omitempty"`
 }
 
 // Probe retry rounds are bounded infrastructure retries covering a
@@ -165,6 +168,15 @@ func runArgs(args []string) error {
 				}},
 				reporter, identity)
 		}
+		if errors.Is(err, executor.ErrInvalidRebaseAssist) {
+			return declareNeedsHuman(
+				"the lane's rebase-assist configuration cannot be reconstructed from the run environment",
+				[]harness.Capability{{
+					Name: "rebase-assist", State: harness.StateUnavailable,
+					Detail: "COURIER_REBASE_ASSIST_* is not a valid rebase-assist declaration", Required: true,
+				}},
+				reporter, identity)
+		}
 		return fmt.Errorf("courier-control: run context: %w", err)
 	}
 	bindings, err := harness.BindRoles(invocation.Roles)
@@ -179,29 +191,34 @@ func runArgs(args []string) error {
 	// behavior, preserved for old invocations and profiles.
 	policy := harness.ContextPolicyFromLane(invocation.Context)
 	budgetInputs := make(map[string]harness.ContextBudgetInput)
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer cancel()
+
 	// The model transport is the lane's declared wire format (#716): the
 	// OpenAI-compatible surface or the native Anthropic Messages surface,
 	// against the same deployment-configured gateway endpoint. An unknown
 	// declared transport fails closed here — a mistyped lane never falls
-	// back to a wire format its model does not speak.
-	gateway, err := harness.NewModelTransport(
-		invocation.GatewayTransport,
-		os.Getenv(topology.EnvGatewayURL),
-		gatewayKey(os.Getenv(topology.EnvGatewayKeyFile)),
-		nil,
-		// Provider-specific exhaustion codes are deployment configuration:
-		// the provider-neutral defaults are extended, never replaced (#320).
-		harness.ParseExhaustionSignals(
-			os.Getenv("COURIER_MODEL_EXHAUSTION_CODES"),
-			os.Getenv("COURIER_MODEL_EXHAUSTION_TYPES"),
-		),
-	)
-	if err != nil {
-		return fmt.Errorf("courier-control: model transport: %w", err)
+	// back to a wire format its model does not speak. A mechanical-only
+	// rebase never calls a model and needs no gateway; model-assisted
+	// resolution and every coordinator session still require one.
+	var gateway harness.ModelTransport
+	if invocation.Mode != courierv1alpha1.ModeRebase || invocation.RebaseModelAssist {
+		gateway, err = harness.NewModelTransport(
+			invocation.GatewayTransport,
+			os.Getenv(topology.EnvGatewayURL),
+			gatewayKey(os.Getenv(topology.EnvGatewayKeyFile)),
+			nil,
+			// Provider-specific exhaustion codes are deployment configuration:
+			// the provider-neutral defaults are extended, never replaced (#320).
+			harness.ParseExhaustionSignals(
+				os.Getenv("COURIER_MODEL_EXHAUSTION_CODES"),
+				os.Getenv("COURIER_MODEL_EXHAUSTION_TYPES"),
+			),
+		)
+		if err != nil {
+			return fmt.Errorf("courier-control: model transport: %w", err)
+		}
 	}
-
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer cancel()
 
 	// The run's model telemetry (#738): one shared emitter serves both the
 	// per-request model.call lines and the terminal model.telemetry summary,
@@ -239,6 +256,30 @@ func runArgs(args []string) error {
 				Detail: "COURIER_COMPLETION_ADVISORY_MODE/MODEL is not a valid advisory declaration", Required: false,
 			}},
 			reporter, identity)
+	}
+
+	if invocation.Mode == courierv1alpha1.ModeRebase || invocation.Mode == courierv1alpha1.ModeFixPR {
+		result, terminal, preflightErr := processControlPreflight(ctx, controlPreflightDeps{
+			Invocation:   invocation,
+			Broker:       identity.brokerClient(),
+			Forge:        identity.brokerForgeClient(),
+			WorkspaceDir: filepath.Join(topology.ControlWorkspacePath, "rebase-preflight"),
+			Gateway:      gateway,
+			Emitter:      modelEvents,
+			Redactor:     terminationRedactor(),
+		})
+		if preflightErr != nil {
+			emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), "")
+			return declare(failedResult("trusted rebase pre-flight failed: "+preflightErr.Error()), invocation, reporter, identity, modelTally.Summary())
+		}
+		if terminal {
+			emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), "")
+			return declare(result, invocation, reporter, identity, modelTally.Summary())
+		}
+		if invocation.Mode == courierv1alpha1.ModeRebase {
+			emitModelTelemetry(modelEvents, invocation, identity.runUID, modelTally.Summary(), "")
+			return declare(failedResult("the rebase pre-flight did not produce a terminal outcome"), invocation, reporter, identity, modelTally.Summary())
+		}
 	}
 
 	// The trusted non-model startup phase (#730 review): the publication
@@ -1312,6 +1353,7 @@ func terminationFor(result executor.HarnessResult, escalationTarget string) term
 		WorkspaceSafety:           result.WorkspaceSafety,
 		ProviderResetAfterSeconds: providerResetSeconds(result),
 		Escalation:                escalation,
+		RebaseRefusal:             result.RebaseRefusal,
 	}
 }
 

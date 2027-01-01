@@ -57,6 +57,7 @@ const (
 	// a fix-pr pod carries them whenever a bound is configured, because its
 	// pre-flight classifies oversized conflicts with no model resolver at
 	// all. Absence means the built-in default.
+	EnvRebaseModelAssist        = "COURIER_REBASE_MODEL_ASSIST"
 	EnvRebaseAssistMaxFileBytes = "COURIER_REBASE_ASSIST_MAX_FILE_BYTES"
 	EnvRebaseAssistMaxDiffBytes = "COURIER_REBASE_ASSIST_MAX_DIFF_BYTES"
 )
@@ -521,7 +522,7 @@ func podEnvironment(invocation Invocation, executorName string, config PodConfig
 	// enabled, because their absence is the meaningful fail-closed default —
 	// the executor parses everything but an explicit affirmative as off.
 	if config.RebaseModelAssist && invocation.Mode == courierv1alpha1.ModeRebase {
-		values = append(values, corev1.EnvVar{Name: "COURIER_REBASE_MODEL_ASSIST", Value: "enabled"})
+		values = append(values, corev1.EnvVar{Name: EnvRebaseModelAssist, Value: "enabled"})
 		if gatewayURL := strings.TrimSpace(config.ModelGatewayURL); gatewayURL != "" {
 			values = append(values, corev1.EnvVar{Name: "COURIER_MODEL_GATEWAY_URL", Value: gatewayURL})
 		}
