@@ -2,6 +2,7 @@ package extcap
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -289,7 +290,7 @@ func TestRegistrySlotAvailability(t *testing.T) {
 	}
 }
 
-func TestSlotTrackerInvalidSampleRetainsHighWater(t *testing.T) {
+func TestSlotTrackerInvalidSampleAdvancesHighWater(t *testing.T) {
 	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
 	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(10 * time.Second), Active: 1}); err != nil {
 		t.Fatalf("Ingest(s1): %v", err)
@@ -297,11 +298,92 @@ func TestSlotTrackerInvalidSampleRetainsHighWater(t *testing.T) {
 	if err := tracker.Ingest(SlotSample{ID: "bad", ObservedAt: availabilityTestBase.Add(20 * time.Second), Active: -1}); !errors.Is(err, ErrInvalidSample) {
 		t.Fatalf("invalid Ingest error = %v, want ErrInvalidSample", err)
 	}
+	if got := tracker.Availability(availabilityTestBase.Add(time.Hour)); got.State != StateUnknown || got.Available != 0 {
+		t.Fatalf("after invalid sample Availability = %+v, want unknown 0", got)
+	}
 	if err := tracker.Ingest(SlotSample{ID: "older", ObservedAt: availabilityTestBase.Add(5 * time.Second)}); !errors.Is(err, ErrStaleSample) {
 		t.Fatalf("older Ingest error = %v, want ErrStaleSample", err)
 	}
-	if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(11 * time.Second)}); err != nil {
+	if err := tracker.Ingest(SlotSample{ID: "superseded", ObservedAt: availabilityTestBase.Add(11 * time.Second)}); !errors.Is(err, ErrStaleSample) {
+		t.Fatalf("superseded Ingest error = %v, want ErrStaleSample", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(21 * time.Second)}); err != nil {
 		t.Fatalf("recovery Ingest: %v", err)
+	}
+	if got := tracker.Availability(availabilityTestBase.Add(21 * time.Second)); got.SampleID != "recovery" || got.State != StateAvailable {
+		t.Fatalf("after recovery Availability = %+v, want recovery available", got)
+	}
+}
+
+func TestSlotTrackerFutureInvalidSamplePreservesOrdering(t *testing.T) {
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(10 * time.Second), Active: 1}); err != nil {
+		t.Fatalf("Ingest(s1): %v", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s2", ObservedAt: availabilityTestBase.Add(20 * time.Second)}); err != nil {
+		t.Fatalf("Ingest(s2): %v", err)
+	}
+	// A future-dated invalid observation drops the view but must not
+	// advance the watermark into the future.
+	if err := tracker.Ingest(SlotSample{ID: "bad", ObservedAt: availabilityTestBase.Add(2 * time.Hour), Active: -1}); !errors.Is(err, ErrInvalidSample) {
+		t.Fatalf("future invalid Ingest error = %v, want ErrInvalidSample", err)
+	}
+	if got := tracker.Availability(availabilityTestBase.Add(time.Hour)); got.State != StateUnknown || got.Available != 0 {
+		t.Fatalf("after future invalid sample Availability = %+v, want unknown 0", got)
+	}
+	// The watermark stayed at s2, so a replay of the superseded s1 is
+	// still rejected as stale rather than re-accepted after a reset.
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(10 * time.Second)}); !errors.Is(err, ErrStaleSample) {
+		t.Fatalf("replay of superseded s1 error = %v, want ErrStaleSample", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(30 * time.Second)}); err != nil {
+		t.Fatalf("recovery Ingest: %v", err)
+	}
+}
+
+func TestSlotTrackerClockSkewResetStaysClosed(t *testing.T) {
+	now := availabilityTestBase.Add(time.Hour)
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, time.Minute, func() time.Time { return now })
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(50 * time.Minute), Active: 1}); err != nil {
+		t.Fatalf("Ingest(s1): %v", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s2", ObservedAt: availabilityTestBase.Add(55 * time.Minute)}); err != nil {
+		t.Fatalf("Ingest(s2): %v", err)
+	}
+	// The clock regresses behind the watermark; the next ingest floors it
+	// at now instead of zeroing it.
+	now = availabilityTestBase.Add(50 * time.Minute)
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(50 * time.Minute)}); !errors.Is(err, ErrStaleSample) {
+		t.Fatalf("replay after skew error = %v, want ErrStaleSample", err)
+	}
+	if got := tracker.Availability(now); got.State != StateUnknown || got.Available != 0 {
+		t.Fatalf("after skew Availability = %+v, want unknown 0", got)
+	}
+	now = availabilityTestBase.Add(56 * time.Minute)
+	if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: now}); err != nil {
+		t.Fatalf("recovery Ingest: %v", err)
+	}
+	if got := tracker.Availability(now); got.SampleID != "recovery" || got.State != StateAvailable {
+		t.Fatalf("after recovery Availability = %+v, want recovery available", got)
+	}
+}
+
+func TestSlotTrackerSeenSampleIDsStayBounded(t *testing.T) {
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70)}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+	for i := 0; i < 100; i++ {
+		sample := SlotSample{ID: fmt.Sprintf("s%d", i), ObservedAt: availabilityTestBase.Add(time.Duration(i) * time.Second)}
+		if err := tracker.Ingest(sample); err != nil {
+			t.Fatalf("Ingest(%s): %v", sample.ID, err)
+		}
+	}
+	if len(tracker.seenSampleIDs) > 1 {
+		t.Fatalf("seenSampleIDs holds %d IDs, want at most 1", len(tracker.seenSampleIDs))
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s99", ObservedAt: availabilityTestBase.Add(99 * time.Second)}); !errors.Is(err, ErrDuplicateSample) {
+		t.Fatalf("replay of current sample error = %v, want ErrDuplicateSample", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s0", ObservedAt: availabilityTestBase}); !errors.Is(err, ErrStaleSample) {
+		t.Fatalf("replay of superseded sample error = %v, want ErrStaleSample", err)
 	}
 }
 

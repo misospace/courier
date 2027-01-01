@@ -141,9 +141,11 @@ type SlotTracker struct {
 	seenSampleIDs map[string]bool
 	last          *SlotSample
 	lastVisible   map[string]bool
-	// highWater is the newest accepted sample's ObservedAt; it survives
-	// invalidation of last so an older distinct-ID sample cannot be served
-	// in place of a newer good sample an invalid sample superseded.
+	// highWater is the ordering watermark: accepted samples must be newer
+	// than it. It also advances past newer invalid observations that are
+	// not future-dated, so samples an invalid observation superseded stay
+	// rejected; while no good sample is held it stays zero, preserving
+	// recovery.
 	highWater time.Time
 }
 
@@ -216,19 +218,26 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 		return ErrNoEngineCapacity
 	}
 	// A last sample dated ahead of the tracker clock cannot be trusted to
-	// order later samples; drop it and its watermark so a normally
-	// timestamped sample recovers.
+	// order later samples; drop it and floor the watermark at now so
+	// samples stamped before the skew stay rejected while normally
+	// timestamped samples recover from the next ingest.
 	if t.highWater.After(t.now()) {
 		t.last, t.lastVisible = nil, nil
-		t.highWater = time.Time{}
+		t.highWater = t.now()
 	}
 	newer := t.highWater.IsZero() || sample.ObservedAt.After(t.highWater)
 	invalid := func() error {
 		if newer {
 			// A newer invalid observation supersedes the last good one:
-			// keep serving it would report availability the invalid
-			// sample may already have contradicted.
+			// drop it and advance the watermark so samples from between
+			// stay rejected until something newer arrives. A zero
+			// watermark means nothing was superseded, and a future-dated
+			// observation cannot order present samples, so both leave
+			// the watermark untouched to preserve recovery.
 			t.last, t.lastVisible = nil, nil
+			if !t.highWater.IsZero() && !sample.ObservedAt.After(t.now()) {
+				t.highWater = sample.ObservedAt
+			}
 		}
 		return ErrInvalidSample
 	}
@@ -257,6 +266,11 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 	}
 	stored := sample
 	stored.VisibleReservationIDs = append([]string(nil), sample.VisibleReservationIDs...)
+	// Only the latest accepted ID is tracked: the watermark staleness
+	// check already rejects replays of superseded samples within an era
+	// of monotonic highWater, so retaining every ID would grow this map
+	// without bound.
+	clear(t.seenSampleIDs)
 	t.seenSampleIDs[sample.ID] = true
 	t.last = &stored
 	t.lastVisible = seenVisible
