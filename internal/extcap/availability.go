@@ -56,7 +56,7 @@ func (p SlotPolicy) Calculate(sample SlotSample, unseenReservations int, now tim
 		return SlotAvailability{State: StateUnknown, Reason: ReasonNeverObserved, UsableSlots: usable, ReservedSlots: reserved, OutstandingReservations: nonNegative(unseenReservations)}
 	}
 	age := sampleAge(now, sample.ObservedAt)
-	if sample.ID == "" || sample.Active < 0 || sample.Queued < 0 || unseenReservations < 0 || now.Before(sample.ObservedAt) {
+	if _, ok := visibleReservations(sample); !ok || unseenReservations < 0 || now.Before(sample.ObservedAt) {
 		return SlotAvailability{
 			State: StateUnknown, Reason: ReasonInvalid,
 			UsableSlots: usable, ReservedSlots: reserved,
@@ -89,6 +89,30 @@ func (p SlotPolicy) Calculate(sample SlotSample, unseenReservations int, now tim
 		out.State, out.Reason = StateBlocked, ReasonCeilingExhausted
 	}
 	return out
+}
+
+// visibleReservations checks the sample's intrinsic validity and returns the
+// set of distinct visible reservation IDs. The boolean is false when the
+// sample is invalid: an empty ID or zero timestamp, negative counts,
+// duplicate visible IDs, or more visible IDs than Active and Queued can hold.
+func visibleReservations(sample SlotSample) (map[string]bool, bool) {
+	if sample.ID == "" || sample.ObservedAt.IsZero() || sample.Active < 0 || sample.Queued < 0 {
+		return nil, false
+	}
+	seen := make(map[string]bool, len(sample.VisibleReservationIDs))
+	for _, id := range sample.VisibleReservationIDs {
+		if seen[id] {
+			return nil, false
+		}
+		seen[id] = true
+	}
+	// Every visible reservation claims a place in Active or Queued; more
+	// distinct visible IDs than occupied slots cannot be a real observation.
+	// Compared without summing, so extreme counts cannot overflow the bound.
+	if len(seen) > sample.Active && len(seen)-sample.Active > sample.Queued {
+		return nil, false
+	}
+	return seen, true
 }
 
 func sampleAge(now, observedAt time.Time) time.Duration {
@@ -144,8 +168,8 @@ type SlotTracker struct {
 	// highWater is the ordering watermark: accepted samples must be newer
 	// than it. It also advances past newer invalid observations that are
 	// not future-dated, so samples an invalid observation superseded stay
-	// rejected; while no good sample is held it stays zero, preserving
-	// recovery.
+	// rejected. A future-dated invalid observation cannot order present
+	// samples and leaves it untouched, preserving recovery.
 	highWater time.Time
 }
 
@@ -230,32 +254,18 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 		if newer {
 			// A newer invalid observation supersedes the last good one:
 			// drop it and advance the watermark so samples from between
-			// stay rejected until something newer arrives. A zero
-			// watermark means nothing was superseded, and a future-dated
-			// observation cannot order present samples, so both leave
-			// the watermark untouched to preserve recovery.
+			// stay rejected until something newer arrives. A future-dated
+			// observation cannot order present samples, so it leaves the
+			// watermark untouched to preserve recovery.
 			t.last, t.lastVisible = nil, nil
-			if !t.highWater.IsZero() && !sample.ObservedAt.After(t.now()) {
+			if !sample.ObservedAt.After(t.now()) {
 				t.highWater = sample.ObservedAt
 			}
 		}
 		return ErrInvalidSample
 	}
-	seenVisible := make(map[string]bool, len(sample.VisibleReservationIDs))
-	for _, id := range sample.VisibleReservationIDs {
-		if seenVisible[id] {
-			return invalid()
-		}
-		seenVisible[id] = true
-	}
-	if sample.ID == "" || sample.ObservedAt.IsZero() || sample.Active < 0 || sample.Queued < 0 ||
-		sample.ObservedAt.After(t.now()) {
-		return invalid()
-	}
-	// Every visible reservation claims a place in Active or Queued; more
-	// distinct visible IDs than occupied slots cannot be a real observation.
-	// Compared without summing, so extreme counts cannot overflow the bound.
-	if len(seenVisible) > sample.Active && len(seenVisible)-sample.Active > sample.Queued {
+	seenVisible, ok := visibleReservations(sample)
+	if !ok || sample.ObservedAt.After(t.now()) {
 		return invalid()
 	}
 	if t.seenSampleIDs[sample.ID] {
