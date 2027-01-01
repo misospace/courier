@@ -204,6 +204,11 @@ type SlotTracker struct {
 	// rejected. A future-dated invalid observation cannot order present
 	// samples and leaves it untouched, preserving recovery.
 	highWater time.Time
+	// discovered marks a capacity applied by SetCapacity rather than the
+	// static policy; discoveredAt is when it was last confirmed. Only a
+	// discovered capacity expires.
+	discovered   bool
+	discoveredAt time.Time
 }
 
 func NewSlotTracker(capacityID string, policy SlotPolicy, maxAge time.Duration) *SlotTracker {
@@ -227,7 +232,10 @@ func NewSlotTrackerWithClock(capacityID string, policy SlotPolicy, maxAge time.D
 // SetCapacity applies a discovered engine seat count to the policy. A
 // non-positive value is ignored: a bad discovery must never clear a good
 // capacity. The change takes effect on the next Availability calculation
-// without dropping retained samples or reservations.
+// without dropping retained samples or reservations. A discovered capacity
+// is fresh only for the tracker's maxAge: if discovery keeps failing, the
+// capacity expires and availability goes unknown instead of trusting a
+// stale engine size indefinitely.
 func (t *SlotTracker) SetCapacity(capacity int) {
 	if capacity <= 0 {
 		return
@@ -235,6 +243,8 @@ func (t *SlotTracker) SetCapacity(capacity int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.policy.EngineCapacity = capacity
+	t.discovered = true
+	t.discoveredAt = t.now()
 }
 
 // Configured reports whether the tracker has a usable engine capacity,
@@ -357,6 +367,16 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 func (t *SlotTracker) Availability(now time.Time) SlotAvailability {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.discovered && now.Sub(t.discoveredAt) > t.maxAge {
+		return SlotAvailability{
+			CapacityID:              t.capacityID,
+			State:                   StateUnknown,
+			Reason:                  ReasonStale,
+			UsableSlots:             t.policy.UsableSlots(),
+			ReservedSlots:           nonNegative(t.policy.ReservedSlots),
+			OutstandingReservations: len(t.outstanding),
+		}
+	}
 	var result SlotAvailability
 	if t.last == nil {
 		result = t.policy.Calculate(SlotSample{}, len(t.outstanding), now, t.maxAge)

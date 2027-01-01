@@ -831,3 +831,29 @@ func TestSlotTrackerSetCapacity(t *testing.T) {
 		t.Fatal("Configured() = false after discovery, want true")
 	}
 }
+
+func TestDiscoveredCapacityExpires(t *testing.T) {
+	now := availabilityTestBase
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{CeilingPercent: percent(80)}, time.Minute, func() time.Time { return now })
+	tracker.SetCapacity(6)
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: now, Active: 2, Queued: 0}); err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+	if got := tracker.Availability(now); got.State != StateAvailable || got.Available != 2 {
+		t.Fatalf("fresh availability = %+v, want available with 2 starts", got)
+	}
+	now = now.Add(2 * time.Minute)
+	if got := tracker.Availability(now); got.State != StateUnknown || got.Reason != ReasonStale {
+		t.Fatalf("expired availability = %+v, want unknown/stale", got)
+	}
+	tracker.SetCapacity(6)
+	if got := tracker.Availability(now); got.State != StateUnknown {
+		t.Fatalf("re-discovered availability = %+v, want unknown from the aged sample", got)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s2", ObservedAt: now, Active: 2, Queued: 0}); err != nil {
+		t.Fatalf("Ingest after rediscovery: %v", err)
+	}
+	if got := tracker.Availability(now); got.State != StateAvailable || got.Available != 2 {
+		t.Fatalf("recovered availability = %+v, want available with 2 starts", got)
+	}
+}
