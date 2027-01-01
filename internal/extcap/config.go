@@ -3,6 +3,7 @@ package extcap
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -117,7 +118,7 @@ func ValidateCheck(cfg *CheckConfig) error {
 			return fmt.Errorf("%s: engineCeilingPercent and reservedSlots require engineCapacity", name)
 		}
 	} else {
-		if cfg.EngineCeilingPercent != nil && (*cfg.EngineCeilingPercent <= 0 || *cfg.EngineCeilingPercent > 100) {
+		if cfg.EngineCeilingPercent != nil && (math.IsNaN(*cfg.EngineCeilingPercent) || math.IsInf(*cfg.EngineCeilingPercent, 0) || *cfg.EngineCeilingPercent <= 0 || *cfg.EngineCeilingPercent > 100) {
 			return fmt.Errorf("%s: engineCeilingPercent %v is outside (0,100]", name, *cfg.EngineCeilingPercent)
 		}
 		if cfg.ReservedSlots < 0 {

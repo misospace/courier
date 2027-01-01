@@ -31,9 +31,10 @@ var ErrStaleObservation = errors.New("extcap: stale provider observation")
 // runtimeCheck is one check plus its mutable observation state, guarded by
 // Registry.mu.
 type runtimeCheck struct {
-	cfg      CheckConfig
-	provider Provider
-	now      func() time.Time
+	cfg          CheckConfig
+	provider     Provider
+	now          func() time.Time
+	availability *SlotTracker
 
 	available    bool
 	blockedSince time.Time
@@ -76,7 +77,7 @@ func New(checks []CheckConfig, opts Options) (*Registry, error) {
 		if err != nil {
 			return nil, err
 		}
-		r.checks = append(r.checks, runtimeCheck{cfg: cfg, provider: provider, now: now})
+		r.checks = append(r.checks, runtimeCheck{cfg: cfg, provider: provider, now: now, availability: cfg.SlotTracker(stalenessTTL(cfg))})
 	}
 	return r, nil
 }
@@ -102,6 +103,53 @@ func (r *Registry) Posture(capacityID string) (Posture, bool) {
 		return Posture{}, false
 	}
 	return r.postureLocked(rc, rc.now()), true
+}
+
+// Availability answers the slot availability for one capacity identity; ok=false means no check is configured.
+func (r *Registry) Availability(capacityID string) (SlotAvailability, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rc := r.lookupLocked(capacityID)
+	if rc == nil {
+		return SlotAvailability{}, false
+	}
+	if rc.availability == nil {
+		return SlotAvailability{}, true
+	}
+	return rc.availability.Availability(rc.now()), true
+}
+
+// IngestSlotSample records a slot sample for one capacity identity.
+func (r *Registry) IngestSlotSample(capacityID string, sample SlotSample) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rc := r.lookupLocked(capacityID)
+	if rc == nil || rc.availability == nil {
+		return fmt.Errorf("extcap: unknown capacityID %q", capacityID)
+	}
+	return rc.availability.Ingest(sample)
+}
+
+// ReserveSlot records an outstanding reservation for one capacity identity.
+func (r *Registry) ReserveSlot(capacityID, reservationID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rc := r.lookupLocked(capacityID)
+	if rc == nil || rc.availability == nil {
+		return fmt.Errorf("extcap: unknown capacityID %q", capacityID)
+	}
+	return rc.availability.Reserve(reservationID)
+}
+
+// ReleaseSlot clears an outstanding reservation for one capacity identity.
+func (r *Registry) ReleaseSlot(capacityID, reservationID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rc := r.lookupLocked(capacityID)
+	if rc == nil || rc.availability == nil {
+		return fmt.Errorf("extcap: unknown capacityID %q", capacityID)
+	}
+	return rc.availability.Release(reservationID)
 }
 
 // Snapshots returns one entry per check sorted by capacityID.
@@ -252,13 +300,18 @@ func (r *Registry) snapshotsLocked(now time.Time) []Snapshot {
 	snapshots := make([]Snapshot, 0, len(r.checks))
 	for i := range r.checks {
 		rc := &r.checks[i]
+		var availability SlotAvailability
+		if rc.availability != nil {
+			availability = rc.availability.Availability(now)
+		}
 		snapshots = append(snapshots, Snapshot{
-			CapacityID: rc.cfg.CapacityID,
-			Provider:   rc.cfg.ProviderName,
-			ModelName:  rc.cfg.ModelName,
-			BlockAt:    *rc.cfg.BlockAtPercent,
-			ResumeAt:   *rc.cfg.ResumeAtPercent,
-			Posture:    r.postureLocked(rc, now),
+			CapacityID:   rc.cfg.CapacityID,
+			Provider:     rc.cfg.ProviderName,
+			ModelName:    rc.cfg.ModelName,
+			BlockAt:      *rc.cfg.BlockAtPercent,
+			ResumeAt:     *rc.cfg.ResumeAtPercent,
+			Posture:      r.postureLocked(rc, now),
+			Availability: availability,
 		})
 	}
 	sort.Slice(snapshots, func(i, j int) bool {

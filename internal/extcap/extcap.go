@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/http"
 	"net/url"
 	"sync"
@@ -319,19 +320,18 @@ type Options struct {
 // Snapshot is one check's configuration plus current posture, for metrics
 // and status surfaces.
 type Snapshot struct {
-	CapacityID string
-	Provider   string
-	ModelName  string
-	BlockAt    float64
-	ResumeAt   float64
-	Posture    Posture
+	CapacityID   string
+	Provider     string
+	ModelName    string
+	BlockAt      float64
+	ResumeAt     float64
+	Posture      Posture
+	Availability SlotAvailability
 }
 
-// SlotPolicy derives how many new starts a shared inference engine can take
-// from its total capacity, the usable ceiling on that capacity, and slots
-// reserved for other work. It is provider-independent: callers supply the
-// active and queued counts for the shared capacity, and the policy only
-// subtracts. A zero EngineCapacity means no slot policy, so no starts.
+// SlotPolicy is arithmetic only: it derives the usable ceiling share from
+// total capacity. Lifecycle callers use SlotTracker, which owns observations
+// and reservations. A zero EngineCapacity means no slot policy, so no starts.
 type SlotPolicy struct {
 	EngineCapacity int
 	CeilingPercent *float64 // nil takes DefaultEngineCeilingPercent
@@ -348,28 +348,13 @@ func (p SlotPolicy) UsableSlots() int {
 	if p.CeilingPercent != nil {
 		ceiling = *p.CeilingPercent
 	}
-	if ceiling <= 0 || ceiling > 100 {
+	if math.IsNaN(ceiling) || math.IsInf(ceiling, 0) || ceiling <= 0 || ceiling > 100 {
 		return 0
 	}
-	// The epsilon keeps exact integer shares (10 at 70%) from flooring down
-	// on binary float representation.
-	return int(math.Floor(float64(p.EngineCapacity)*ceiling/100 + 1e-9))
-}
-
-// AvailableStarts returns usable capacity minus reservations, active runs,
-// and queued runs, clamped at zero. Negative counts are treated as zero.
-func (p SlotPolicy) AvailableStarts(active, queued int) int {
-	if active < 0 {
-		active = 0
-	}
-	if queued < 0 {
-		queued = 0
-	}
-	available := p.UsableSlots() - p.ReservedSlots - active - queued
-	if available < 0 {
-		return 0
-	}
-	return available
+	// SetFloat64 gives the exact binary value, so the rational floor is exact.
+	rat := new(big.Rat).SetFloat64(ceiling)
+	share := new(big.Rat).Mul(rat, big.NewRat(int64(p.EngineCapacity), 100))
+	return int(new(big.Int).Quo(share.Num(), share.Denom()).Int64())
 }
 
 // SlotPolicy derives the slot policy a check configures; zero capacity
@@ -380,11 +365,6 @@ func (cfg CheckConfig) SlotPolicy() SlotPolicy {
 		CeilingPercent: cfg.EngineCeilingPercent,
 		ReservedSlots:  cfg.ReservedSlots,
 	}
-}
-
-// AvailableStarts applies the check's slot policy to active and queued runs.
-func (cfg CheckConfig) AvailableStarts(active, queued int) int {
-	return cfg.SlotPolicy().AvailableStarts(active, queued)
 }
 
 // Registry runs every configured check on its poll interval and answers

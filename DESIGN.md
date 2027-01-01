@@ -1257,6 +1257,7 @@ HTTP 200. The MiniMax provider needs no RBAC change: the manager already reads
 Secrets. Metrics (`courier_external_capacity_*`) and the read API's
 `LaneHealth.externalCapacity` carry only the closed-vocabulary state, reason,
 age, and block duration; fetch failures log only the identity and closed reason.
+When a check configures `engineCapacity`, `engineCeilingPercent`, and `reservedSlots`, `Registry.Availability` (and `Snapshot.Availability`) exposes a fresh per-engine slot availability — observation identity, sample age, unknown/stale state, limiting reason, and outstanding reservations subtracted exactly once — for consumers, without gating admission; admission sharing is a separate concern.
 
 The provider contract carries the reset semantics of the limit that bound the
 reading, not only its remaining percent. An observation states the reset
