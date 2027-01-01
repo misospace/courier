@@ -197,6 +197,42 @@ func DecodeAcceptedRequestSequence(value string) (id string, at time.Time, stamp
 	return rest, parsed.UTC(), true, "", false
 }
 
+// OccurrenceGeneration binds a resolved request ID to the latest write
+// sequence known for it. When at least one memory names the resolved ID,
+// the higher of the two memories' sequences wins: a later observation or
+// acceptance of a different ID carries a higher sequence than the original
+// acceptance of the resolved ID, so restoring the resolved ID afterwards
+// yields a different generation instead of resurrecting its original
+// lineage. Unsequenced or absent sequences contribute nothing; when no
+// memory names the resolved ID there is no occurrence to bind, and the
+// caller falls back to the ID-only lineage.
+func OccurrenceGeneration(acceptedID, acceptedSeq, retainedID, retainedSeq, resolvedID string) string {
+	if resolvedID == "" || (acceptedID != resolvedID && retainedID != resolvedID) {
+		return ""
+	}
+	acceptedNum, acceptedErr := strconv.ParseUint(acceptedSeq, 10, 64)
+	retainedNum, retainedErr := strconv.ParseUint(retainedSeq, 10, 64)
+	// Both memories sequenced: the higher sequence names the latest write
+	// known for either ID, so it distinguishes the resolved occurrence
+	// from any earlier one.
+	if acceptedErr == nil && retainedErr == nil {
+		if acceptedNum > retainedNum {
+			return acceptedSeq
+		}
+		return retainedSeq
+	}
+	// Only one memory sequenced: trust it only when it names the resolved
+	// ID. An unsequenced memory cannot be ordered against it, so a
+	// sequenced memory naming another ID proves nothing about this one.
+	if acceptedErr == nil && acceptedID == resolvedID {
+		return acceptedSeq
+	}
+	if retainedErr == nil && retainedID == resolvedID {
+		return retainedSeq
+	}
+	return ""
+}
+
 // NewerRequestIDSequenced orders two memories by write sequence when both
 // carry one: a committed write's read resource version strictly orders
 // against any later committed write's. Equal or single sequences fall back

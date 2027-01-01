@@ -662,26 +662,24 @@ func memoryRequestIdentity(run *courierv1alpha1.CoderRun, action string) string 
 	return ""
 }
 
-// actionRequestIdentityWithGeneration resolves the current request ID and,
-// when the last-accepted annotation names that same ID with a sequence, that
-// sequence as the generation binding the lineage to the acceptance occurrence.
+// actionRequestIdentityWithGeneration resolves the current request ID and
+// the generation binding the lineage to its occurrence: the higher write
+// sequence among the last-accepted and retained memories, when either names
+// the resolved ID. A later observation of a different ID advances the
+// generation, so restoring an earlier ID does not resurrect its original
+// lineage. The read model computes the same pair.
 func actionRequestIdentityWithGeneration(run *courierv1alpha1.CoderRun, action string) (string, string) {
 	id := actionRequestIdentity(run, action)
 	if run == nil {
 		return "", ""
 	}
-	var lastKey string
 	switch action {
 	case actionRetry:
-		lastKey = courierv1alpha1.LastRetryRequestAnnotation
+		acceptedID, _, _, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
+		return id, precondition.OccurrenceGeneration(acceptedID, acceptedSeq, run.Status.LastRetryRequestID, run.Status.LastRetryRequestSequence, id)
 	case actionSoftStop:
-		lastKey = courierv1alpha1.LastControlRequestAnnotation
-	default:
-		return id, ""
-	}
-	acceptedID, _, _, sequence, present := precondition.DecodeAcceptedRequestSequence(run.Annotations[lastKey])
-	if present && acceptedID == id {
-		return id, sequence
+		acceptedID, _, _, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+		return id, precondition.OccurrenceGeneration(acceptedID, acceptedSeq, run.Status.LastControlRequestID, run.Status.LastControlRequestSequence, id)
 	}
 	return id, ""
 }

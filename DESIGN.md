@@ -1850,8 +1850,10 @@ when both carry one and differ, otherwise by stamp, the acceptance instant again
 durable record, so a withdrawal that lands before any controller observation
 cannot revert the lineage either, and neither can a kubectl write observed
 by the controller superseding an older acceptance. The lineage digest also
-binds the occurrence via the last-accepted sequence when the resolved ID
-matches that memory, so re-accepting the same ID yields a different lineage.
+binds the occurrence via the higher write sequence among the last-accepted
+and retained memories when either names the resolved ID, so re-accepting
+the same ID, or restoring it after a later observation of another ID,
+yields a different lineage.
 
 **Acknowledgement and idempotency.** The annotation value is the opaque request
 ID. If `status.controlRequest.id` already equals the current annotation value,
@@ -1952,8 +1954,10 @@ when both carry one and differ, otherwise by stamp, the acceptance instant again
 record, so a withdrawal that lands before any controller observation cannot
 revert the lineage either, and neither can a kubectl write observed by the
 controller superseding an older acceptance. The lineage digest also binds
-the occurrence via the last-accepted sequence when the resolved ID matches
-that memory, so re-accepting the same ID yields a different lineage.
+the occurrence via the higher write sequence among the last-accepted and
+retained memories when either names the resolved ID, so re-accepting the
+same ID, or restoring it after a later observation of another ID, yields a
+different lineage.
 
 **A four-state machine, durable before dispatch.** `state` is CRD-enum-closed to
 `Requested`, `Requeued`, `Moot`, `Refused`. A fresh request that clears the core

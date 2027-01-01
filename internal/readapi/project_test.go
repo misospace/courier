@@ -2628,3 +2628,36 @@ func TestActionLineageBindsOccurrenceByLastAcceptedSequence(t *testing.T) {
 		t.Errorf("retry by-ID lineage = %q, want the ID-only lineage", second.ActionLineage.RetryByID)
 	}
 }
+
+// TestActionLineageGenerationAdvancesAfterInterveningObservation pins the
+// restore case: the live ID is the originally accepted one, but a later
+// controller observation of a different ID intervened, so the lineage
+// generation advances to the observation's sequence instead of resurrecting
+// the original acceptance's.
+func TestActionLineageGenerationAdvancesAfterInterveningObservation(t *testing.T) {
+	at := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	run := runFixture("run", "src", "local", courierv1alpha1.PhaseFailed, testNow)
+	run.Annotations = map[string]string{
+		courierv1alpha1.RetryAnnotation:              "req-a",
+		courierv1alpha1.SoftStopAnnotation:           "ss-a",
+		courierv1alpha1.LastRetryRequestAnnotation:   precondition.EncodeAcceptedRequestWithSequence("req-a", at, "10"),
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("ss-a", at, "10"),
+	}
+	run.Status.LastRetryRequestID = "req-b"
+	run.Status.LastControlRequestID = "ss-b"
+	run.Status.LastRetryRequestAt = precondition.EncodeStamp(at.Add(time.Minute))
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(at.Add(time.Minute))
+	run.Status.LastRetryRequestSequence = "20"
+	run.Status.LastControlRequestSequence = "20"
+
+	detail := ProjectRunDetail(&run, testOptions())
+	if detail.ActionLineage.Retry != precondition.LineageWithGeneration(precondition.ActionRetry, "req-a", "20") {
+		t.Errorf("retry lineage = %q, want generation-bound by intervening sequence 20", detail.ActionLineage.Retry)
+	}
+	if detail.ActionLineage.SoftStop != precondition.LineageWithGeneration(precondition.ActionSoftStop, "ss-a", "20") {
+		t.Errorf("soft-stop lineage = %q, want generation-bound by intervening sequence 20", detail.ActionLineage.SoftStop)
+	}
+	if detail.ActionLineage.RetryByID != precondition.Lineage(precondition.ActionRetry, "req-a") {
+		t.Errorf("retry by-ID lineage = %q, want the ID-only lineage", detail.ActionLineage.RetryByID)
+	}
+}

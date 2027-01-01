@@ -1219,6 +1219,63 @@ func withdrawActionAnnotation(t *testing.T, c ctrlclient.Client, key string) {
 	}
 }
 
+// TestRestoredIDAfterInterveningObservationRefusesOldOccurrenceToken pins
+// generation binding across a kubectl round trip: A is accepted through the
+// API, kubectl writes B and the controller observes it, then kubectl restores
+// A. The restored A is a new occurrence — its lineage generation advances to
+// the intervening observation's sequence — so a token minted against the
+// original acceptance is stale, while a fresh token is accepted.
+func TestRestoredIDAfterInterveningObservationRefusesOldOccurrenceToken(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  string
+		path    string
+		phase   courierv1alpha1.Phase
+		liveKey string
+		lastKey string
+		idA     string
+		idB     string
+		idC     string
+	}{
+		{name: "retry", action: actionRetry, path: "/v1/runs/r1/retry", phase: courierv1alpha1.PhaseFailed, liveKey: courierv1alpha1.RetryAnnotation, lastKey: courierv1alpha1.LastRetryRequestAnnotation, idA: "req-a", idB: "req-b", idC: "req-c"},
+		{name: "soft-stop", action: actionSoftStop, path: "/v1/runs/r1/soft-stop", phase: courierv1alpha1.PhaseRunning, liveKey: courierv1alpha1.SoftStopAnnotation, lastKey: courierv1alpha1.LastControlRequestAnnotation, idA: "ss-a", idB: "ss-b", idC: "ss-c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+			r := run("r1", "team-a", tc.phase, map[string]string{
+				tc.liveKey: tc.idA,
+				tc.lastKey: precondition.EncodeAcceptedRequestWithSequence(tc.idA, at, "10"),
+			})
+			switch tc.action {
+			case actionRetry:
+				r.Status.LastRetryRequestID = tc.idB
+				r.Status.LastRetryRequestAt = precondition.EncodeStamp(at.Add(time.Minute))
+				r.Status.LastRetryRequestSequence = "20"
+			case actionSoftStop:
+				r.Status.LastControlRequestID = tc.idB
+				r.Status.LastControlRequestAt = precondition.EncodeStamp(at.Add(time.Minute))
+				r.Status.LastControlRequestSequence = "20"
+			}
+			srv, _, _ := newTestServer(t, []ctrlclient.Object{r}, serverOpts{defNS: "team-a"})
+
+			oldToken := lineagePreconditionOf(r, tc.action, precondition.LineageWithGeneration(tc.action, tc.idA, "10"))
+			resp := post(t, srv, tc.path, `{"requestId":"`+tc.idC+`","precondition":"`+oldToken+`"}`, testToken, "")
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("old occurrence: status = %d, want 409 (body %s)", resp.Code, resp.Body.String())
+			}
+			if got := bodyResult(t, resp); got.Result != resultRefused || got.Reason != reasonStaleTarget {
+				t.Fatalf("old occurrence: result = %q/%q, want refused/stale-target", got.Result, got.Reason)
+			}
+
+			freshToken := lineagePreconditionOf(r, tc.action, precondition.LineageWithGeneration(tc.action, tc.idA, "20"))
+			resp = post(t, srv, tc.path, `{"requestId":"`+tc.idC+`","precondition":"`+freshToken+`"}`, testToken, "")
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("fresh occurrence: status = %d, want 202 (body %s)", resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
 // TestDelayedDuplicateAfterUnobservedWithdrawalRefused pins the window the
 // acceptance-time annotation exists for: A is confirmed against the no-request
 // lineage and accepted, B supersedes it, and B is then withdrawn before the

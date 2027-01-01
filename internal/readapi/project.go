@@ -916,10 +916,11 @@ func projectSourceAttempt(run *courierv1alpha1.CoderRun) SourceAttemptHealth {
 // the last request ID the action API accepted and the last observed request
 // ID retained across a withdrawal, else the durable record's ID — and only
 // its digest crosses this surface: the raw request ID and its receipt
-// never do. The main digests also bind the occurrence via the last-accepted
-// sequence when the resolved ID matches that memory, so re-accepting the same
-// ID yields a different lineage; the by-ID digests are ID-only, for the
-// console's double-submit exception.
+// never do. The main digests also bind the occurrence via the higher write
+// sequence among the last-accepted and retained memories when either names
+// the resolved ID, so re-accepting the same ID — or restoring it after a
+// later observation of another ID — yields a different lineage; the by-ID
+// digests are ID-only, for the console's double-submit exception.
 func projectActionLineage(run *courierv1alpha1.CoderRun) ActionLineage {
 	retryID, retryGeneration := retryRequestIdentity(run)
 	softStopID, softStopGeneration := softStopRequestIdentity(run)
@@ -931,15 +932,14 @@ func projectActionLineage(run *courierv1alpha1.CoderRun) ActionLineage {
 	}
 }
 
-// lastAcceptedGeneration returns the sequence of a last-accepted annotation
-// value only when its decoded ID equals the resolved identity ID and it
-// carries a sequence; otherwise it returns "".
-func lastAcceptedGeneration(raw, resolvedID string) string {
-	acceptedID, _, _, sequence, present := precondition.DecodeAcceptedRequestSequence(raw)
-	if present && acceptedID == resolvedID {
-		return sequence
-	}
-	return ""
+// requestGeneration binds a resolved identity to its occurrence: the higher
+// write sequence among the last-accepted and retained memories, when either
+// names the resolved ID. A later observation of a different ID advances the
+// generation, so restoring an earlier ID does not resurrect its original
+// lineage. The action API computes the same pair.
+func requestGeneration(raw, retainedID, retainedSeq, resolvedID string) string {
+	acceptedID, _, _, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(raw)
+	return precondition.OccurrenceGeneration(acceptedID, acceptedSeq, retainedID, retainedSeq, resolvedID)
 }
 
 // retryRequestIdentity names the request the run's retry is currently bound
@@ -957,15 +957,15 @@ func retryRequestIdentity(run *courierv1alpha1.CoderRun) (string, string) {
 		return "", ""
 	}
 	if id := run.Annotations[courierv1alpha1.RetryAnnotation]; id != "" {
-		return id, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], id)
+		return id, requestGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], run.Status.LastRetryRequestID, run.Status.LastRetryRequestSequence, id)
 	}
 	accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
 	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
 	if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastRetryRequestID, acceptedSeq, run.Status.LastRetryRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
-		return id, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], id)
+		return id, requestGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], run.Status.LastRetryRequestID, run.Status.LastRetryRequestSequence, id)
 	}
 	if rec := run.Status.RetryRequest; rec != nil {
-		return rec.ID, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], rec.ID)
+		return rec.ID, requestGeneration(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation], run.Status.LastRetryRequestID, run.Status.LastRetryRequestSequence, rec.ID)
 	}
 	return "", ""
 }
@@ -985,15 +985,15 @@ func softStopRequestIdentity(run *courierv1alpha1.CoderRun) (string, string) {
 		return "", ""
 	}
 	if id := run.Annotations[courierv1alpha1.SoftStopAnnotation]; id != "" {
-		return id, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], id)
+		return id, requestGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], run.Status.LastControlRequestID, run.Status.LastControlRequestSequence, id)
 	}
 	accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
 	retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
 	if id := precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped); id != "" {
-		return id, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], id)
+		return id, requestGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], run.Status.LastControlRequestID, run.Status.LastControlRequestSequence, id)
 	}
 	if rec := run.Status.ControlRequest; rec != nil {
-		return rec.ID, lastAcceptedGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], rec.ID)
+		return rec.ID, requestGeneration(run.Annotations[courierv1alpha1.LastControlRequestAnnotation], run.Status.LastControlRequestID, run.Status.LastControlRequestSequence, rec.ID)
 	}
 	return "", ""
 }

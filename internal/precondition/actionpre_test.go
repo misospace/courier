@@ -167,6 +167,33 @@ func TestNewerRequestIDSequencedOrdersBySequence(t *testing.T) {
 	}
 }
 
+// TestOccurrenceGeneration pins the occurrence binding: the higher write
+// sequence among the memories names the resolved ID, including when a later
+// observation of a different ID intervenes; a resolved ID named by no
+// memory binds to no generation.
+func TestOccurrenceGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                 string
+		acceptedID, acceptedSeq, retainedID, retainedSeq, id string
+		want                                                 string
+	}{
+		{"accepted only", "req-a", "10", "", "", "req-a", "10"},
+		{"retained only", "", "", "req-a", "11", "req-a", "11"},
+		{"both name it, retained higher", "req-a", "10", "req-a", "11", "req-a", "11"},
+		{"intervening retained observation", "req-a", "10", "req-b", "20", "req-a", "20"},
+		{"intervening acceptance", "req-b", "20", "req-a", "10", "req-a", "20"},
+		{"older intervening memory", "req-a", "20", "req-b", "10", "req-a", "20"},
+		{"no memory names it", "req-a", "10", "req-b", "20", "req-c", ""},
+		{"unsequenced memories", "req-a", "", "req-b", "", "req-a", ""},
+		{"only other memory sequenced", "req-b", "20", "req-a", "", "req-a", ""},
+		{"only naming memory sequenced", "req-b", "", "req-a", "20", "req-a", "20"},
+	} {
+		if got := OccurrenceGeneration(tc.acceptedID, tc.acceptedSeq, tc.retainedID, tc.retainedSeq, tc.id); got != tc.want {
+			t.Errorf("%s: OccurrenceGeneration = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // TestStampRoundTrip pins sub-second precision: a stamp within one second
 // of another must order distinctly, which second-precision serialization
 // would collapse.
