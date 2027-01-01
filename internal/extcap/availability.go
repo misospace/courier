@@ -70,11 +70,7 @@ func (p SlotPolicy) Calculate(sample SlotSample, unseenReservations int, now tim
 		SampleID: sample.ID, ObservedAt: sample.ObservedAt, SampleAge: age,
 		Active: sample.Active, Queued: sample.Queued, OutstandingReservations: unseenReservations,
 	}
-	if p.EngineCapacity <= 0 {
-		out.Reason = ReasonNoEngineCapacity
-		return out
-	}
-	if _, ok := p.ceiling(); !ok {
+	if !p.hasEngineCapacity() {
 		out.Reason = ReasonNoEngineCapacity
 		return out
 	}
@@ -243,7 +239,7 @@ func (cfg CheckConfig) SlotTrackerWithClock(maxAge time.Duration, now func() tim
 func (t *SlotTracker) Reserve(id string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.policy.UsableSlots() == 0 {
+	if !t.policy.hasEngineCapacity() {
 		return ErrNoEngineCapacity
 	}
 	if id == "" {
@@ -259,7 +255,7 @@ func (t *SlotTracker) Reserve(id string) error {
 func (t *SlotTracker) Release(id string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.policy.UsableSlots() == 0 {
+	if !t.policy.hasEngineCapacity() {
 		return ErrNoEngineCapacity
 	}
 	if id == "" {
@@ -275,7 +271,7 @@ func (t *SlotTracker) Release(id string) error {
 func (t *SlotTracker) Ingest(sample SlotSample) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.policy.UsableSlots() == 0 {
+	if !t.policy.hasEngineCapacity() {
 		return ErrNoEngineCapacity
 	}
 	// A last sample dated ahead of the tracker clock cannot be trusted to
@@ -303,6 +299,14 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 	}
 	seenVisible, ok := visibleReservations(sample)
 	if !ok || sample.ObservedAt.After(t.now()) {
+		// An invalid observation stamped at the retained sample's time is
+		// equally ordered with it: one of the two observations is wrong,
+		// so the retained view is ambiguous and must not be reported.
+		// Strictly older invalid observations stay stale and leave it in
+		// place.
+		if t.last != nil && sample.ObservedAt.Equal(t.last.ObservedAt) {
+			t.last, t.lastVisible = nil, nil
+		}
 		return invalidate(ErrInvalidSample)
 	}
 	if t.seenSampleIDs[sample.ID] {

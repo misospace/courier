@@ -614,3 +614,118 @@ func TestRegistryFutureSlotSampleRejected(t *testing.T) {
 		t.Fatalf("after recovery Availability = %+v, want available 7", got)
 	}
 }
+
+func TestSlotTrackerInvalidEqualTimeInvalidates(t *testing.T) {
+	seeded := func(t *testing.T) *SlotTracker {
+		t.Helper()
+		tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+		if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1}); err != nil {
+			t.Fatalf("Ingest(s1): %v", err)
+		}
+		return tracker
+	}
+	for _, tc := range []struct {
+		name   string
+		sample SlotSample
+	}{
+		{"negative active", SlotSample{ID: "s2", ObservedAt: availabilityTestBase, Active: -1}},
+		{"duplicate visible IDs", SlotSample{ID: "s2", ObservedAt: availabilityTestBase, Active: 1, VisibleReservationIDs: []string{"r1", "r1"}}},
+		{"same ID invalid", SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: -1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := seeded(t)
+			if err := tracker.Ingest(tc.sample); !errors.Is(err, ErrInvalidSample) {
+				t.Fatalf("invalid equal-time Ingest error = %v, want ErrInvalidSample", err)
+			}
+			// The equally timed invalid observation makes the retained
+			// view ambiguous, so the view must go unknown.
+			if got := tracker.Availability(availabilityTestBase); got.State != StateUnknown || got.Available != 0 || got.SampleID != "" {
+				t.Fatalf("after invalid equal-time Availability = %+v, want unknown with no sample", got)
+			}
+			// The watermark stayed at the shared timestamp, so a replay
+			// keeps its error and a strictly newer sample recovers.
+			if err := tracker.Ingest(tc.sample); !errors.Is(err, ErrInvalidSample) {
+				t.Fatalf("replay error = %v, want ErrInvalidSample", err)
+			}
+			if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(time.Second), Active: 1}); err != nil {
+				t.Fatalf("recovery Ingest: %v", err)
+			}
+			if got := tracker.Availability(availabilityTestBase.Add(time.Second)); got.SampleID != "recovery" || got.State != StateAvailable {
+				t.Fatalf("after recovery Availability = %+v, want recovery available", got)
+			}
+		})
+	}
+	// A strictly older invalid observation stays stale and leaves the
+	// retained view in place.
+	tracker := seeded(t)
+	if err := tracker.Ingest(SlotSample{ID: "s3", ObservedAt: availabilityTestBase.Add(-time.Second), Active: -1}); !errors.Is(err, ErrInvalidSample) {
+		t.Fatalf("invalid older Ingest error = %v, want ErrInvalidSample", err)
+	}
+	if got := tracker.Availability(availabilityTestBase); got.Available != 5 || got.SampleID != "s1" {
+		t.Fatalf("after invalid older Availability = %+v, want s1 available 5", got)
+	}
+}
+
+func TestSlotTrackerZeroUsableCeilingIngests(t *testing.T) {
+	// Capacity 1 at the default 70% ceiling floors to zero usable slots.
+	// The policy is valid, so the lifecycle calls must accept it and
+	// availability reports the ceiling-exhausted block with the sample's
+	// inputs instead of a never-observed view.
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 1}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+	if tracker.policy.UsableSlots() != 0 {
+		t.Fatalf("UsableSlots = %d, want 0", tracker.policy.UsableSlots())
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1}); err != nil {
+		t.Fatalf("Ingest(s1): %v, want nil for a valid zero-usable policy", err)
+	}
+	if got := tracker.Availability(availabilityTestBase); got.State != StateBlocked || got.Reason != ReasonCeilingExhausted || got.Available != 0 || got.UsableSlots != 0 || got.SampleID != "s1" || got.Active != 1 {
+		t.Fatalf("Availability = %+v, want blocked/%s with s1 inputs", got, ReasonCeilingExhausted)
+	}
+	if err := tracker.Reserve("r1"); err != nil {
+		t.Fatalf("Reserve(r1): %v, want nil for a valid zero-usable policy", err)
+	}
+	if got := tracker.Availability(availabilityTestBase); got.OutstandingReservations != 1 {
+		t.Fatalf("Availability = %+v, want outstanding 1", got)
+	}
+	if err := tracker.Release("r1"); err != nil {
+		t.Fatalf("Release(r1): %v", err)
+	}
+	// Zero usable slots admit no starts regardless of sample age, so a
+	// stale sample is still blocked rather than unknown.
+	if got := tracker.Availability(availabilityTestBase.Add(2 * time.Hour)); got.State != StateBlocked || got.Reason != ReasonCeilingExhausted {
+		t.Fatalf("stale Availability = %+v, want blocked/%s", got, ReasonCeilingExhausted)
+	}
+	// An absent or invalid policy still refuses the lifecycle calls.
+	for _, p := range []SlotPolicy{{}, {EngineCapacity: 10, CeilingPercent: percent(101)}} {
+		tracker := NewSlotTrackerWithClock("pool", p, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+		if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase}); !errors.Is(err, ErrNoEngineCapacity) {
+			t.Fatalf("Ingest(%+v) error = %v, want ErrNoEngineCapacity", p, err)
+		}
+		if err := tracker.Reserve("r1"); !errors.Is(err, ErrNoEngineCapacity) {
+			t.Fatalf("Reserve(%+v) error = %v, want ErrNoEngineCapacity", p, err)
+		}
+		if err := tracker.Release("r1"); !errors.Is(err, ErrNoEngineCapacity) {
+			t.Fatalf("Release(%+v) error = %v, want ErrNoEngineCapacity", p, err)
+		}
+	}
+}
+
+func TestRegistryZeroUsableCeilingAvailability(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testCheck("pool")
+	cfg.EngineCapacity = 1
+	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": {}}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := r.IngestSlotSample("pool", SlotSample{ID: "s1", ObservedAt: clock.Now(), Active: 1}); err != nil {
+		t.Fatalf("IngestSlotSample: %v, want nil for a valid zero-usable policy", err)
+	}
+	got, ok := r.Availability("pool")
+	if !ok || got.State != StateBlocked || got.Reason != ReasonCeilingExhausted || got.Available != 0 || got.UsableSlots != 0 || got.SampleID != "s1" || got.Active != 1 {
+		t.Fatalf("Availability = %+v ok=%v, want blocked/%s with s1 inputs", got, ok, ReasonCeilingExhausted)
+	}
+	if snaps := r.Snapshots(); len(snaps) != 1 || snaps[0].Availability.Reason != ReasonCeilingExhausted {
+		t.Fatalf("Snapshots availability = %+v, want ceiling-exhausted", snaps)
+	}
+}

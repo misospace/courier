@@ -351,8 +351,21 @@ func (p SlotPolicy) ceiling() (float64, bool) {
 	return ceiling, true
 }
 
+// hasEngineCapacity reports whether the policy configures an engine at
+// all: a positive capacity with a ceiling in (0,100]. A valid ceiling that
+// floors to zero usable slots still configures one, so lifecycle callers
+// must not confuse it with an absent or invalid policy.
+func (p SlotPolicy) hasEngineCapacity() bool {
+	if p.EngineCapacity <= 0 {
+		return false
+	}
+	_, ok := p.ceiling()
+	return ok
+}
+
 // UsableSlots is the floored ceiling share of EngineCapacity. It is zero for
-// a non-positive capacity or a ceiling outside (0,100], failing closed.
+// a non-positive capacity, a ceiling outside (0,100], or a valid ceiling
+// whose share of the capacity floors to zero.
 func (p SlotPolicy) UsableSlots() int {
 	if p.EngineCapacity <= 0 {
 		return 0
