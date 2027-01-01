@@ -171,6 +171,13 @@ type CheckConfig struct {
 	// distinguish one free slot from several (#1243).
 	SlotActiveQuery string `json:"slotActiveQuery,omitempty" yaml:"slotActiveQuery,omitempty"`
 	SlotQueuedQuery string `json:"slotQueuedQuery,omitempty" yaml:"slotQueuedQuery,omitempty"`
+	// SlotCapacityURL is a JSON endpoint that self-describes the engine's
+	// total seat count (for example the engine's /props, which reports
+	// max_num_seqs or parallel). When set, the registry discovers the
+	// capacity from it on each poll, so a model swap or a capacity change
+	// needs no config edit; an explicit engineCapacity overrides it.
+	// Requires slot queries, and is Prometheus-only like them.
+	SlotCapacityURL string `json:"slotCapacityURL,omitempty" yaml:"slotCapacityURL,omitempty"`
 	// MaxSampleAgeSeconds bounds how old a prometheus query result may be:
 	// the adapter fails a reading closed as stale once the result's own
 	// timestamp is older than this (#982). Prometheus stamps that timestamp
@@ -325,6 +332,17 @@ type Provider interface {
 // ID must be unique per poll: a replayed ID fails closed in the tracker.
 type SlotObserver interface {
 	ObserveSlots(ctx context.Context) (SlotSample, error)
+}
+
+// CapacityObserver is the optional capacity-discovery half of a Provider:
+// it reads the engine's total seat count from the engine itself. The
+// Registry applies a discovered capacity to the check's slot tracker on
+// every poll, so a model swap or a capacity change needs no config edit;
+// a failed discovery keeps the last discovered capacity. A provider that
+// cannot self-describe its capacity leaves the tracker to its static
+// engineCapacity.
+type CapacityObserver interface {
+	ObserveCapacity(ctx context.Context) (int, error)
 }
 
 // Options wires a Registry. The zero value uses production defaults except

@@ -194,6 +194,39 @@ func promCount(value float64) (int, bool) {
 	return int(value), true
 }
 
+// capacityFieldNames are the JSON fields engines self-report their total
+// seat count under, in preference order: QEngine reports max_num_seqs (and
+// total_slots), llama.cpp-style servers report parallel (or n_slots).
+var capacityFieldNames = []string{"max_num_seqs", "total_slots", "parallel", "n_slots"}
+
+// ObserveCapacity reads the engine's total seat count from the check's
+// slotCapacityURL. The endpoint is a plain JSON document; the first
+// capacity field present must hold a positive integer, else the discovery
+// fails closed and the caller keeps its last discovered capacity. No
+// credential is sent: engine endpoints are in-cluster and unauthenticated.
+func (p *prometheusProvider) ObserveCapacity(ctx context.Context) (int, error) {
+	var document map[string]json.RawMessage
+	if err := fetchQuotaDocument(ctx, p.client, p.cfg.SlotCapacityURL, "prometheus", "", maxPrometheusResponseBytes, &document); err != nil {
+		return 0, err
+	}
+	for _, field := range capacityFieldNames {
+		raw, ok := document[field]
+		if !ok {
+			continue
+		}
+		var value float64
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return 0, fmt.Errorf("%w: capacity field %q is not a number", ErrInvalid, field)
+		}
+		count, ok := promCount(value)
+		if !ok || count == 0 || count > 10000 {
+			return 0, fmt.Errorf("%w: capacity field %q is %v, not a positive seat count", ErrInvalid, field, value)
+		}
+		return count, nil
+	}
+	return 0, fmt.Errorf("%w: capacity document names no seat-count field", ErrInvalid)
+}
+
 // promSampleTime converts a Prometheus Unix-seconds timestamp, which carries
 // sub-second precision.
 func promSampleTime(ts float64) (time.Time, bool) {

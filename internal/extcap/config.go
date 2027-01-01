@@ -114,8 +114,14 @@ func ValidateCheck(cfg *CheckConfig) error {
 		return fmt.Errorf("%s: engineCapacity %d must not be negative", name, cfg.EngineCapacity)
 	}
 	if cfg.EngineCapacity == 0 {
-		if cfg.EngineCeilingPercent != nil || cfg.ReservedSlots != 0 {
-			return fmt.Errorf("%s: engineCeilingPercent and reservedSlots require engineCapacity", name)
+		if cfg.SlotCapacityURL == "" && (cfg.EngineCeilingPercent != nil || cfg.ReservedSlots != 0) {
+			return fmt.Errorf("%s: engineCeilingPercent and reservedSlots require engineCapacity or slotCapacityURL", name)
+		}
+		if cfg.EngineCeilingPercent != nil && (math.IsNaN(*cfg.EngineCeilingPercent) || math.IsInf(*cfg.EngineCeilingPercent, 0) || *cfg.EngineCeilingPercent <= 0 || *cfg.EngineCeilingPercent > 100) {
+			return fmt.Errorf("%s: engineCeilingPercent %v is outside (0,100]", name, *cfg.EngineCeilingPercent)
+		}
+		if cfg.ReservedSlots != 0 {
+			return fmt.Errorf("%s: reservedSlots %d requires engineCapacity", name, cfg.ReservedSlots)
 		}
 	} else {
 		if cfg.EngineCeilingPercent != nil && (math.IsNaN(*cfg.EngineCeilingPercent) || math.IsInf(*cfg.EngineCeilingPercent, 0) || *cfg.EngineCeilingPercent <= 0 || *cfg.EngineCeilingPercent > 100) {
@@ -159,6 +165,7 @@ func ValidateCheck(cfg *CheckConfig) error {
 	}
 	cfg.SlotActiveQuery = strings.TrimSpace(cfg.SlotActiveQuery)
 	cfg.SlotQueuedQuery = strings.TrimSpace(cfg.SlotQueuedQuery)
+	cfg.SlotCapacityURL = strings.TrimSpace(cfg.SlotCapacityURL)
 	if (cfg.SlotActiveQuery == "") != (cfg.SlotQueuedQuery == "") {
 		return fmt.Errorf("%s: slotActiveQuery and slotQueuedQuery must be set together", name)
 	}
@@ -166,8 +173,19 @@ func ValidateCheck(cfg *CheckConfig) error {
 		if cfg.ProviderName != ProviderPrometheus {
 			return fmt.Errorf("%s: provider %q does not read slot queries", name, cfg.ProviderName)
 		}
-		if cfg.EngineCapacity == 0 {
-			return fmt.Errorf("%s: slot queries require engineCapacity", name)
+		if cfg.EngineCapacity == 0 && cfg.SlotCapacityURL == "" {
+			return fmt.Errorf("%s: slot queries require engineCapacity or slotCapacityURL", name)
+		}
+	}
+	if cfg.SlotCapacityURL != "" {
+		if cfg.ProviderName != ProviderPrometheus {
+			return fmt.Errorf("%s: provider %q does not read slot capacity", name, cfg.ProviderName)
+		}
+		if cfg.SlotActiveQuery == "" {
+			return fmt.Errorf("%s: slotCapacityURL requires slot queries", name)
+		}
+		if err := validateSlotCapacityURL(name, cfg.SlotCapacityURL); err != nil {
+			return err
 		}
 	}
 	if spec.requiresSampleAge {
@@ -225,6 +243,24 @@ func seconds(v int) *int { return &v }
 // (MaxLength 253, counted in runes), the vocabulary a check's capacityID
 // answers to.
 const maxCapacityIDLength = 253
+
+// validateSlotCapacityURL checks a capacity-discovery endpoint shape: an
+// http(s) origin with a host and no userinfo, query, or fragment. No
+// credential is ever sent to it, so plain http to an in-cluster engine is
+// acceptable. The error never quotes the URL.
+func validateSlotCapacityURL(name, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s: slotCapacityURL is not a valid URL", name)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s: slotCapacityURL must be an http(s) URL with a host", name)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("%s: slotCapacityURL must not carry userinfo, a query, or a fragment", name)
+	}
+	return nil
+}
 
 // validateBaseURL keeps a credential off the wire in plaintext. When
 // requireHTTPS is set, only https origins or plain http to a loopback host are

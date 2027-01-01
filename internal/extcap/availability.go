@@ -224,6 +224,27 @@ func NewSlotTrackerWithClock(capacityID string, policy SlotPolicy, maxAge time.D
 	}
 }
 
+// SetCapacity applies a discovered engine seat count to the policy. A
+// non-positive value is ignored: a bad discovery must never clear a good
+// capacity. The change takes effect on the next Availability calculation
+// without dropping retained samples or reservations.
+func (t *SlotTracker) SetCapacity(capacity int) {
+	if capacity <= 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.policy.EngineCapacity = capacity
+}
+
+// Configured reports whether the tracker has a usable engine capacity,
+// static or discovered.
+func (t *SlotTracker) Configured() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.policy.hasEngineCapacity()
+}
+
 // SlotTracker builds a tracker for the check's slot policy.
 func (cfg CheckConfig) SlotTracker(maxAge time.Duration) *SlotTracker {
 	return NewSlotTracker(cfg.CapacityID, cfg.SlotPolicy(), maxAge)

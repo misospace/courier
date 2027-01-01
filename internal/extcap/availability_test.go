@@ -816,3 +816,18 @@ func TestRegistryZeroUsableCeilingAvailability(t *testing.T) {
 		t.Fatalf("Snapshots availability = %+v, want ceiling-exhausted", snaps)
 	}
 }
+
+func TestSlotTrackerSetCapacity(t *testing.T) {
+	tracker := NewSlotTracker("pool", SlotPolicy{}, time.Minute)
+	if tracker.Configured() {
+		t.Fatal("Configured() = true before discovery, want false")
+	}
+	tracker.SetCapacity(0)
+	if tracker.Configured() {
+		t.Fatal("SetCapacity(0) configured the tracker, want no-op")
+	}
+	tracker.SetCapacity(6)
+	if !tracker.Configured() {
+		t.Fatal("Configured() = false after discovery, want true")
+	}
+}

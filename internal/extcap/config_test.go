@@ -363,11 +363,32 @@ func TestValidateCheckPrometheus(t *testing.T) {
 			c.SlotActiveQuery = "active"
 			return c
 		}(), "set together"},
-		{"slot queries require engineCapacity", func() CheckConfig {
+		{"slot queries require capacity source", func() CheckConfig {
 			c := prometheusCheck()
 			c.SlotActiveQuery, c.SlotQueuedQuery = "active", "queued"
 			return c
-		}(), "engineCapacity"},
+		}(), "engineCapacity or slotCapacityURL"},
+		{
+			"slotCapacityURL with slot queries",
+			func() CheckConfig {
+				c := prometheusCheck()
+				c.SlotActiveQuery, c.SlotQueuedQuery = "active", "queued"
+				c.SlotCapacityURL = "http://engine:8080/props"
+				return c
+			}(),
+			"",
+		},
+		{"slotCapacityURL without slot queries", func() CheckConfig {
+			c := prometheusCheck()
+			c.SlotCapacityURL = "http://engine:8080/props"
+			return c
+		}(), "requires slot queries"},
+		{"slotCapacityURL bad scheme", func() CheckConfig {
+			c := prometheusCheck()
+			c.SlotActiveQuery, c.SlotQueuedQuery = "active", "queued"
+			c.SlotCapacityURL = "ftp://engine/props"
+			return c
+		}(), "http(s) URL"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

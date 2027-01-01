@@ -131,14 +131,14 @@ func (r *Registry) IngestSlotSample(capacityID string, sample SlotSample) error 
 }
 
 // SlotAvailability answers the slot availability for one capacity identity;
-// ok=false means the check configures no slot policy, so the identity is
-// gated on its percent posture alone. It is the admission gate's slot seam:
-// the same availability the snapshots and metrics expose.
+// ok=false means the check has no slot policy (static or discovered), so
+// the identity is gated on its percent posture alone. It is the admission
+// gate's slot seam: the same availability the snapshots and metrics expose.
 func (r *Registry) SlotAvailability(capacityID string) (SlotAvailability, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rc := r.lookupLocked(capacityID)
-	if rc == nil || rc.availability == nil || !rc.cfg.SlotPolicy().hasEngineCapacity() {
+	if rc == nil || rc.availability == nil || !rc.availability.Configured() {
 		return SlotAvailability{}, false
 	}
 	return rc.availability.Availability(rc.now()), true
@@ -223,6 +223,19 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 	observation, err := rc.provider.Observe(callCtx)
 
 	logger := log.FromContext(ctx)
+	// Capacity discovery runs before the slot fetch so a first poll
+	// ingests against the discovered policy; a failed discovery keeps
+	// the last discovered capacity, and an explicit engineCapacity
+	// overrides discovery entirely.
+	if rc.cfg.EngineCapacity == 0 {
+		if co, ok := rc.provider.(CapacityObserver); ok {
+			if capacity, discErr := co.ObserveCapacity(callCtx); discErr != nil {
+				logger.V(1).Info("external capacity discovery failed", "capacityID", rc.cfg.CapacityID, "provider", rc.cfg.ProviderName, "reason", "provider-error")
+			} else {
+				rc.availability.SetCapacity(capacity)
+			}
+		}
+	}
 	// A slot producer feeds the tracker independently of the percent
 	// fold: a slot fetch failure ingests nothing and ages availability
 	// fail-closed, and a percent failure never suppresses a good sample.
@@ -344,7 +357,7 @@ func (r *Registry) snapshotsLocked(now time.Time) []Snapshot {
 			ResumeAt:       *rc.cfg.ResumeAtPercent,
 			Posture:        r.postureLocked(rc, now),
 			Availability:   availability,
-			SlotConfigured: rc.availability != nil && rc.cfg.SlotPolicy().hasEngineCapacity(),
+			SlotConfigured: rc.availability != nil && rc.availability.Configured(),
 		})
 	}
 	sort.Slice(snapshots, func(i, j int) bool {

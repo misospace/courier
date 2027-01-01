@@ -33,17 +33,19 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type fakeProvider struct {
-	mu         sync.Mutex
-	remaining  float64
-	resetAt    time.Time
-	resetCycle string
-	freshUntil time.Time
-	err        error
-	calls      int
-	onCall     func()
-	slotSample SlotSample
-	slotErr    error
-	slotCalls  int
+	mu          sync.Mutex
+	remaining   float64
+	resetAt     time.Time
+	resetCycle  string
+	freshUntil  time.Time
+	err         error
+	calls       int
+	onCall      func()
+	slotSample  SlotSample
+	slotErr     error
+	slotCalls   int
+	capacity    int
+	capacityErr error
 }
 
 func (p *fakeProvider) ObserveSlots(ctx context.Context) (SlotSample, error) {
@@ -57,6 +59,18 @@ func (p *fakeProvider) setSlot(sample SlotSample, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.slotSample, p.slotErr = sample, err
+}
+
+func (p *fakeProvider) ObserveCapacity(ctx context.Context) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.capacity, p.capacityErr
+}
+
+func (p *fakeProvider) setCapacity(capacity int, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.capacity, p.capacityErr = capacity, err
 }
 
 func (p *fakeProvider) Observe(ctx context.Context) (Observation, error) {
@@ -790,6 +804,42 @@ func TestFetchIngestsSlotSamples(t *testing.T) {
 	}
 	if avail.State != StateAvailable || avail.Available != 2 {
 		t.Fatalf("availability = %+v, want available with 2 starts (usable 4 minus active 2)", avail)
+	}
+}
+
+func TestFetchDiscoversCapacity(t *testing.T) {
+	clock := newFakeClock()
+	provider := &fakeProvider{remaining: 90}
+	provider.setCapacity(6, nil)
+	provider.setSlot(SlotSample{ID: "pool@1", ObservedAt: clock.Now(), Active: 2, Queued: 0}, nil)
+	ceiling := 80.0
+	cfg := CheckConfig{
+		CapacityID:           "pool",
+		ProviderName:         ProviderPrometheus,
+		Query:                "up",
+		BaseURL:              "http://prom.example:9090",
+		MaxSampleAgeSeconds:  3600,
+		EngineCeilingPercent: &ceiling,
+		SlotActiveQuery:      "active",
+		SlotQueuedQuery:      "queued",
+		SlotCapacityURL:      "http://engine:8080/props",
+	}
+	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": provider}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, ok := r.SlotAvailability("pool"); ok {
+		t.Fatal("SlotAvailability before discovery ok = true, want unconfigured")
+	}
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	avail, ok := r.SlotAvailability("pool")
+	if !ok {
+		t.Fatal("SlotAvailability ok = false, want discovered")
+	}
+	if avail.State != StateAvailable || avail.Available != 2 || avail.UsableSlots != 4 {
+		t.Fatalf("availability = %+v, want available, usable 4, available 2 from discovered capacity 6 at an 80 ceiling", avail)
 	}
 }
 
