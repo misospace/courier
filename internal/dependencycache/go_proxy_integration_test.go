@@ -120,22 +120,7 @@ func TestSeededCacheCompletesTransitiveMetadataVersions(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("go toolchain not on PATH")
 	}
-	upstream := t.TempDir()
-	writeProxyModule(t, upstream, "example.com/transitive", "v1.0.0", "2026-01-02T03:04:05Z",
-		"module example.com/transitive\n\ngo 1.21\n", "transitive.go",
-		"package transitive\n\nconst Value = \"transitive v1.0.0\"\n")
-	writeProxyModule(t, upstream, "example.com/transitive", "v1.2.0", "2026-02-03T04:05:06Z",
-		"module example.com/transitive\n\ngo 1.21\n", "transitive.go",
-		"package transitive\n\nconst Value = \"transitive v1.2.0\"\n")
-	writeProxyModule(t, upstream, "example.com/a", "v1.0.0", "2026-01-02T03:04:05Z",
-		"module example.com/a\n\ngo 1.21\n\nrequire example.com/transitive v1.0.0\n", "a.go",
-		"package a\n\nimport \"example.com/transitive\"\n\nconst Value = transitive.Value\n")
-	writeProxyModule(t, upstream, "example.com/c", "v1.0.0", "2026-01-02T03:04:05Z",
-		"module example.com/c\n\ngo 1.21\n\nrequire example.com/transitive v1.2.0\n", "c.go",
-		"package c\n\nimport \"example.com/transitive\"\n\nconst Value = transitive.Value\n")
-	writeVersionList(t, upstream, "example.com/transitive", []string{"v1.0.0", "v1.2.0"})
-	writeVersionList(t, upstream, "example.com/a", []string{"v1.0.0"})
-	writeVersionList(t, upstream, "example.com/c", []string{"v1.0.0"})
+	upstream := writeTransitiveUpstream(t)
 
 	workspace := writeSeedWorkspace(t)
 	storeRoot, children := seedCache(t, workspace, upstream, true)
@@ -165,6 +150,180 @@ func TestSeededCacheCompletesTransitiveMetadataVersions(t *testing.T) {
 		t.Fatalf("go mod download of superseded version through step-1-only cache succeeded: %s", out)
 	}
 	assertDiagnosticSurfaced(t, out)
+}
+
+// TestDocumentedSeedProcedureCompletesTransitiveVersions runs the seed
+// procedure exactly as documented in charts/courier/values.yaml, in bash,
+// against a file:// upstream, and checks the published store is complete
+// for a cold client. The procedure must export its own GOMODCACHE: this
+// test deliberately leaves GOMODCACHE out of the child environment.
+func TestDocumentedSeedProcedureCompletesTransitiveVersions(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not on PATH")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not on PATH")
+	}
+	upstream := writeTransitiveUpstream(t)
+	workspace := writeSeedWorkspace(t)
+	storeRoot := t.TempDir()
+	if out, err := runDocumentedSeedProcedure(t, workspace, "file://"+filepath.ToSlash(upstream), storeRoot); err != nil {
+		t.Fatalf("documented seed procedure failed: %v\n%s", err, out)
+	}
+	for _, version := range []string{"v1.0.0", "v1.2.0"} {
+		assertArtifactSet(t, storeRoot, "example.com/transitive", version)
+	}
+	assertArtifactSet(t, storeRoot, "example.com/a", "v1.0.0")
+	assertArtifactSet(t, storeRoot, "example.com/c", "v1.0.0")
+
+	server := serveDependencyCache(t, storeRoot)
+	cold := childGoEnv(t, server.URL, goScratchDir(t))
+	if out, err := goRun(t, cold, workspace, "mod", "download", "example.com/transitive@v1.0.0"); err != nil {
+		t.Fatalf("cold go mod download of superseded version through documented seed failed: %v\n%s", err, out)
+	}
+}
+
+// TestDocumentedSeedProcedureStopsBeforePublishingIncompleteStore removes
+// the superseded version's .zip from the upstream, so its per-version
+// download fails. The documented procedure must stop before the copy, so
+// the destination store stays empty.
+func TestDocumentedSeedProcedureStopsBeforePublishingIncompleteStore(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not on PATH")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not on PATH")
+	}
+	upstream := writeTransitiveUpstream(t)
+	if err := os.Remove(filepath.Join(upstream, "example.com", "transitive", "@v", "v1.0.0.zip")); err != nil {
+		t.Fatalf("remove superseded .zip from upstream: %v", err)
+	}
+	workspace := writeSeedWorkspace(t)
+	storeRoot := t.TempDir()
+	out, err := runDocumentedSeedProcedure(t, workspace, "file://"+filepath.ToSlash(upstream), storeRoot)
+	if err == nil {
+		t.Fatalf("documented seed procedure succeeded with an incomplete upstream: %s", out)
+	}
+	entries := 0
+	_ = filepath.WalkDir(storeRoot, func(_ string, _ os.DirEntry, err error) error {
+		if err == nil {
+			entries++
+		}
+		return nil
+	})
+	if entries != 1 {
+		t.Fatalf("failed seed procedure published %d entries to the store, want only the empty destination", entries)
+	}
+}
+
+func writeTransitiveUpstream(t *testing.T) string {
+	t.Helper()
+	upstream := t.TempDir()
+	writeProxyModule(t, upstream, "example.com/transitive", "v1.0.0", "2026-01-02T03:04:05Z",
+		"module example.com/transitive\n\ngo 1.21\n", "transitive.go",
+		"package transitive\n\nconst Value = \"transitive v1.0.0\"\n")
+	writeProxyModule(t, upstream, "example.com/transitive", "v1.2.0", "2026-02-03T04:05:06Z",
+		"module example.com/transitive\n\ngo 1.21\n", "transitive.go",
+		"package transitive\n\nconst Value = \"transitive v1.2.0\"\n")
+	writeProxyModule(t, upstream, "example.com/a", "v1.0.0", "2026-01-02T03:04:05Z",
+		"module example.com/a\n\ngo 1.21\n\nrequire example.com/transitive v1.0.0\n", "a.go",
+		"package a\n\nimport \"example.com/transitive\"\n\nconst Value = transitive.Value\n")
+	writeProxyModule(t, upstream, "example.com/c", "v1.0.0", "2026-01-02T03:04:05Z",
+		"module example.com/c\n\ngo 1.21\n\nrequire example.com/transitive v1.2.0\n", "c.go",
+		"package c\n\nimport \"example.com/transitive\"\n\nconst Value = transitive.Value\n")
+	writeVersionList(t, upstream, "example.com/transitive", []string{"v1.0.0", "v1.2.0"})
+	writeVersionList(t, upstream, "example.com/a", []string{"v1.0.0"})
+	writeVersionList(t, upstream, "example.com/c", []string{"v1.0.0"})
+	return upstream
+}
+
+func assertArtifactSet(t *testing.T, root, modulePath, version string) {
+	t.Helper()
+	for _, ext := range ArtifactExts {
+		if _, err := os.Stat(filepath.Join(root, modulePath, "@v", version+ext)); err != nil {
+			t.Fatalf("seeded store is missing %s for %s@%s: %v", ext, modulePath, version, err)
+		}
+	}
+}
+
+// runDocumentedSeedProcedure extracts the bash block from
+// charts/courier/values.yaml and runs it in bash in workspace, with the
+// <store> placeholder replaced by storeRoot. GOMODCACHE is left out of the
+// environment so only the procedure's own export can point the go commands
+// and the copy at the same cache.
+func runDocumentedSeedProcedure(t *testing.T, workspace, proxyURL, storeRoot string) (string, error) {
+	t.Helper()
+	script := strings.ReplaceAll(extractSeedProcedure(t), "<store>", storeRoot)
+	scratch := goScratchDir(t)
+	base := os.Environ()
+	keep := make([]string, 0, len(base))
+	for _, entry := range base {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "GOPROXY", "GOSUMDB", "GONOSUMDB", "GONOSUMCHECK", "GOFLAGS", "GONOSUMDBSUM", "GOVCS",
+			"GOMODCACHE", "GOCACHE", "GOPATH", "GOTOOLCHAIN", "GOWORK", "HOME", "GOPRIVATE", "TMPDIR":
+			continue
+		}
+		keep = append(keep, entry)
+	}
+	env := append(keep,
+		"GOPROXY="+proxyURL,
+		"GOSUMDB=off",
+		"GOTOOLCHAIN=local",
+		"GOWORK=off",
+		"GOCACHE="+filepath.Join(scratch, "gocache"),
+		"GOPATH="+filepath.Join(scratch, "gopath"),
+		"HOME="+scratch,
+		"TMPDIR="+scratch,
+	)
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Dir = workspace
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func extractSeedProcedure(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile("../../charts/courier/values.yaml")
+	if err != nil {
+		t.Fatalf("read values.yaml: %v", err)
+	}
+	var comments []string
+	for _, raw := range strings.Split(string(data), "\n") {
+		idx := strings.Index(raw, "#")
+		if idx < 0 {
+			continue
+		}
+		comments = append(comments, strings.TrimPrefix(raw[idx+1:], " "))
+	}
+	start := -1
+	for i, text := range comments {
+		if strings.Contains(text, "export GOMODCACHE=$(mktemp -d)") {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("seed procedure not found in values.yaml")
+	}
+	for start > 0 && strings.TrimSpace(comments[start]) != "(" {
+		start--
+	}
+	if strings.TrimSpace(comments[start]) != "(" {
+		t.Fatalf("seed procedure in values.yaml is not inside a subshell")
+	}
+	end := -1
+	for i := start; i < len(comments); i++ {
+		if strings.TrimSpace(comments[i]) == ")" {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		t.Fatalf("seed procedure in values.yaml is not terminated by a closing parenthesis")
+	}
+	return strings.Join(comments[start:end+1], "\n")
 }
 
 func serveDependencyCache(t *testing.T, root string) *httptest.Server {

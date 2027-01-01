@@ -382,18 +382,32 @@ secure:
   #    empty. The cache serves ONLY administrator-populated Go module
   #    artifacts: a worker request for anything else gets an approval
   #    diagnostic and the cache never fetches upstream, proxies, or redirects.
-  #    Population is an administrator action through a trusted path — from a
-  #    trusted machine:
-  #      GOMODCACHE=$(mktemp -d) go mod download all
-  #      go mod graph | awk '{print $2}' | grep '@' | grep -vE '^(go|toolchain)@' | sort -u |
-  #        while read -r mod; do go mod download "$mod"; done
-  #      find "$GOMODCACHE/cache/download" -name '*.mod' -path '*/@v/*' |
-  #        while read -r mod; do
-  #          base=${mod%.mod}
-  #          [ -f "$base.info" ] && [ -f "$base.zip" ] || echo "incomplete: $base"
-  #        done
-  #      cp -r "$GOMODCACHE/cache/download/." <store>/
-  #    then copy <store> into the PVC (e.g. a short-lived Job mounting the
+  #    Population is an administrator action through a trusted path. Run
+  #    the commands below in bash, from a trusted machine, in order:
+  #      (
+  #        set -eu
+  #        set -o pipefail
+  #        export GOMODCACHE=$(mktemp -d)
+  #        go mod download all
+  #        go mod graph | awk '{print $2}' | grep '@' | grep -vE '^(go|toolchain)@' | sort -u |
+  #          while IFS= read -r mod; do
+  #            go mod download "$mod"
+  #          done
+  #        find "$GOMODCACHE/cache/download" -name '*.mod' -path '*/@v/*' |
+  #          while IFS= read -r mod; do
+  #            base=${mod%.mod}
+  #            if [ ! -f "$base.info" ] || [ ! -f "$base.zip" ]; then
+  #              echo "incomplete: $base" >&2
+  #              exit 1
+  #            fi
+  #          done
+  #        cp -r "$GOMODCACHE/cache/download/." <store>/
+  #      )
+  #    If a download or the audit fails, the block stops and does not
+  #    copy the store. Fix the trusted source for the failed or reported
+  #    version, then run the block again from the first command. Do not
+  #    publish a store that the audit reports as incomplete.
+  #    Then copy <store> into the PVC (e.g. a short-lived Job mounting the
   #    store volume read-write, pinned to the cache pod's node — the cache
   #    pod itself mounts the store read-only and has no shell). Workers reach
   #    the cache as an operator-pinned ClusterIP IP literal with GOSUMDB=off;

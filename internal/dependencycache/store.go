@@ -13,8 +13,15 @@
 // The store layout is the Go module cache's wire layout, so administrators
 // populate it with the ordinary toolchain from a trusted machine:
 //
-//	GOMODCACHE=$(mktemp -d) go mod download all
-//	cp -r "$GOMODCACHE/cache/download/." /srv/courier-dependency-cache/
+//	(
+//	  set -eu
+//	  export GOMODCACHE=$(mktemp -d)
+//	  go mod download all
+//	  cp -r "$GOMODCACHE/cache/download/." /srv/courier-dependency-cache/
+//	)
+//
+// The chart's procedure in charts/courier/values.yaml adds the per-version
+// downloads and completeness audit needed for superseded transitive versions.
 //
 // The worker resolves the cache as an operator-pinned ClusterIP literal
 // (GOPROXY=http://<ip>:<port>) with GOSUMDB=off; checksum verification runs
