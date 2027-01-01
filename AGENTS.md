@@ -100,6 +100,13 @@ Load it for controller, API/CRD, RBAC, Helm chart, coordinator lifecycle, or
 architecture changes. DESIGN.md remains the north star; update it in the same
 PR when a documented architectural decision or capability changes.
 
+## Dead code
+
+- Remove dead code your change orphans in the area you touch, verified with the
+  compiler, tests, and staticcheck.
+- Leave unrelated dead code out of a feature or fix PR; file it as its own
+  issue.
+
 ## Git and PR conventions
 
 - **Conventional commits**: `feat:`, `fix:`, `docs:`, `refactor:`, `chore:`,
