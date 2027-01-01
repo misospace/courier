@@ -2093,7 +2093,26 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		run.Status.ControlRequest = nil
 		run.Status.ControlRequestAck = nil
 		clearSoftStopCondition(run)
-		return r.patchStatus(ctx, before, run)
+		// Advance the retained occurrence across the withdrawal when the
+		// retained memory still names the resolved request: a re-add of the
+		// same ID then stamps fresh on a generation a confirmation prepared
+		// before the withdrawal cannot match. Only a retained memory that
+		// currently wins against the last-accepted memory advances, so a
+		// newer accepted ID is never overtaken by the withdrawn one.
+		if run.Status.LastControlRequestID != "" {
+			accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
+			retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
+			if precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped) == run.Status.LastControlRequestID {
+				if beforeRV, err := strconv.ParseUint(before.ResourceVersion, 10, 64); err == nil && beforeRV > 0 {
+					retainedSeq, retainedErr := strconv.ParseUint(run.Status.LastControlRequestSequence, 10, 64)
+					if retainedErr != nil || beforeRV > retainedSeq {
+						run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
+						run.Status.LastControlRequestSequence = before.ResourceVersion
+					}
+				}
+			}
+		}
+		return r.patchStatusObserved(ctx, before, run)
 	}
 	before := run.DeepCopy()
 	// Persist the lineage for accepted annotation changes independently of

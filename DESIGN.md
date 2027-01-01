@@ -1853,7 +1853,10 @@ by the controller superseding an older acceptance. The lineage digest also
 binds the occurrence via the higher write sequence among the last-accepted
 and retained memories when either names the resolved ID, so re-accepting
 the same ID, or restoring it after a later observation of another ID,
-yields a different lineage.
+yields a different lineage. An observed withdrawal advances the retained
+sequence to the withdrawal read's resource version when the retained
+memory still names the resolved request, so a re-add of the same ID stamps
+fresh on a different lineage from the withdrawn occurrence.
 
 **Acknowledgement and idempotency.** The annotation value is the opaque request
 ID. If `status.controlRequest.id` already equals the current annotation value,

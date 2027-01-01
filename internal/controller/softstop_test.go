@@ -237,6 +237,87 @@ func TestSoftStopWithdrawalRetainsLastControlRequestID(t *testing.T) {
 	}
 }
 
+// TestSoftStopWithdrawalAdvancesRetainedSequence pins the generation advance
+// across an observed withdrawal: the retained memory still names the withdrawn
+// ID, so without an advance a confirmation prepared against the pre-withdrawal
+// occurrence would match the re-added ID and overwrite it. The withdrawal
+// read's resource version advances the retained sequence past the previous
+// observation, and a re-add then stamps fresh on that advanced generation.
+func TestSoftStopWithdrawalAdvancesRetainedSequence(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("req-a", now.Add(-time.Hour), "5"),
+	}
+	run.Status.ControlRequest = softStopRequest("req-a", "11111111-2222-3333-4444-555555555555", now.Add(-5*time.Minute))
+	run.Status.LastControlRequestID = "req-a"
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(now.Add(-2 * time.Hour))
+	run.Status.LastControlRequestSequence = "10"
+	run.ResourceVersion = "42"
+	c := phaseClient(t, run)
+	r := softStopReconciler(t, c, now)
+
+	if err := r.syncSoftStop(context.Background(), run, nil); err != nil {
+		t.Fatalf("syncSoftStop withdraw: %v", err)
+	}
+	got := getRun(t, c, "run")
+	if got.Status.ControlRequest != nil {
+		t.Fatalf("controlRequest = %+v, want nil after the withdrawal", got.Status.ControlRequest)
+	}
+	if got.Status.LastControlRequestID != "req-a" {
+		t.Fatalf("lastControlRequestId = %q, want req-a retained across the withdrawal", got.Status.LastControlRequestID)
+	}
+	if got.Status.LastControlRequestSequence != "42" {
+		t.Fatalf("lastControlRequestSequence = %q, want 42 (the withdrawal read)", got.Status.LastControlRequestSequence)
+	}
+	if got.Status.LastControlRequestAt != precondition.EncodeStamp(now) {
+		t.Fatalf("lastControlRequestAt = %q, want %q (refreshed at the withdrawal)", got.Status.LastControlRequestAt, precondition.EncodeStamp(now))
+	}
+
+	// Re-adding the same ID stamps a fresh request on the advanced
+	// generation; the sequence must not fall back to the pre-withdrawal one.
+	readded := getRun(t, c, "run")
+	readded.Annotations = map[string]string{courierv1alpha1.SoftStopAnnotation: "req-a"}
+	if err := r.syncSoftStop(context.Background(), readded, []corev1.Pod{*liveCoordinator(readded, "11111111-2222-3333-4444-555555555555")}); err != nil {
+		t.Fatalf("syncSoftStop re-add: %v", err)
+	}
+	got = getRun(t, c, "run")
+	if got.Status.ControlRequest == nil || got.Status.ControlRequest.ID != "req-a" {
+		t.Fatalf("controlRequest after re-add = %+v, want a fresh req-a request", got.Status.ControlRequest)
+	}
+	if got.Status.LastControlRequestSequence != "42" {
+		t.Fatalf("lastControlRequestSequence after re-add = %q, want 42 (the withdrawal advance)", got.Status.LastControlRequestSequence)
+	}
+}
+
+// TestSoftStopWithdrawalDoesNotOvertakeAcceptedMemory pins the guard on the
+// withdrawal advance: when the API's last-accepted memory names a newer ID
+// with a higher sequence, the withdrawal must not advance the retained
+// memory past it — the accepted ID stays the resolved identity.
+func TestSoftStopWithdrawalDoesNotOvertakeAcceptedMemory(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
+	run.Annotations = map[string]string{
+		courierv1alpha1.LastControlRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("req-b", now.Add(-2*time.Hour), "50"),
+	}
+	run.Status.ControlRequest = softStopRequest("req-a", "11111111-2222-3333-4444-555555555555", now.Add(-5*time.Minute))
+	run.Status.LastControlRequestID = "req-a"
+	run.Status.LastControlRequestAt = precondition.EncodeStamp(now.Add(-time.Hour))
+	run.Status.LastControlRequestSequence = "10"
+	run.ResourceVersion = "60"
+	c := phaseClient(t, run)
+	r := softStopReconciler(t, c, now)
+
+	if err := r.syncSoftStop(context.Background(), run, nil); err != nil {
+		t.Fatalf("syncSoftStop withdraw: %v", err)
+	}
+	got := getRun(t, c, "run")
+	if got.Status.LastControlRequestID != "req-a" || got.Status.LastControlRequestSequence != "10" ||
+		got.Status.LastControlRequestAt != precondition.EncodeStamp(now.Add(-time.Hour)) {
+		t.Fatalf("retained memory = %q/%q/%q, want req-a/10/%q unchanged", got.Status.LastControlRequestID, got.Status.LastControlRequestSequence, got.Status.LastControlRequestAt, precondition.EncodeStamp(now.Add(-time.Hour)))
+	}
+}
+
 func TestSoftStopNoLivePodDoesNotStamp(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	run := admissionRun("run", "local", courierv1alpha1.PhaseRunning)
