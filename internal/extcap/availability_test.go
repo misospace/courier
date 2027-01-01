@@ -519,9 +519,9 @@ func TestSlotTrackerFutureInvalidSamplePreservesOrdering(t *testing.T) {
 		t.Fatalf("after future invalid sample Availability = %+v, want unknown 0", got)
 	}
 	// The watermark stayed at s2, so a replay of the superseded s1 is
-	// still rejected as stale rather than re-accepted after a reset.
-	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(10 * time.Second)}); !errors.Is(err, ErrStaleSample) {
-		t.Fatalf("replay of superseded s1 error = %v, want ErrStaleSample", err)
+	// still rejected as a duplicate rather than re-accepted after a reset.
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(10 * time.Second)}); !errors.Is(err, ErrDuplicateSample) {
+		t.Fatalf("replay of superseded s1 error = %v, want ErrDuplicateSample", err)
 	}
 	if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(30 * time.Second)}); err != nil {
 		t.Fatalf("recovery Ingest: %v", err)
@@ -540,8 +540,8 @@ func TestSlotTrackerClockSkewResetStaysClosed(t *testing.T) {
 	// The clock regresses behind the watermark; the next ingest floors it
 	// at now instead of zeroing it.
 	now = availabilityTestBase.Add(50 * time.Minute)
-	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(50 * time.Minute)}); !errors.Is(err, ErrStaleSample) {
-		t.Fatalf("replay after skew error = %v, want ErrStaleSample", err)
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(50 * time.Minute)}); !errors.Is(err, ErrDuplicateSample) {
+		t.Fatalf("replay after skew error = %v, want ErrDuplicateSample", err)
 	}
 	if got := tracker.Availability(now); got.State != StateUnknown || got.Available != 0 {
 		t.Fatalf("after skew Availability = %+v, want unknown 0", got)
@@ -555,23 +555,102 @@ func TestSlotTrackerClockSkewResetStaysClosed(t *testing.T) {
 	}
 }
 
-func TestSlotTrackerSeenSampleIDsStayBounded(t *testing.T) {
-	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70)}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
-	for i := 0; i < 100; i++ {
-		sample := SlotSample{ID: fmt.Sprintf("s%d", i), ObservedAt: availabilityTestBase.Add(time.Duration(i) * time.Second)}
-		if err := tracker.Ingest(sample); err != nil {
-			t.Fatalf("Ingest(%s): %v", sample.ID, err)
+func TestSlotTrackerSeenSampleIDsRetained(t *testing.T) {
+	seed := func(t *testing.T) *SlotTracker {
+		t.Helper()
+		tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70)}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+		for i := 0; i < 100; i++ {
+			sample := SlotSample{ID: fmt.Sprintf("s%d", i), ObservedAt: availabilityTestBase.Add(time.Duration(i) * time.Second), Active: 1}
+			if err := tracker.Ingest(sample); err != nil {
+				t.Fatalf("Ingest(%s): %v", sample.ID, err)
+			}
 		}
+		if len(tracker.seenSampleIDs) != 100 {
+			t.Fatalf("seenSampleIDs holds %d IDs, want 100", len(tracker.seenSampleIDs))
+		}
+		return tracker
 	}
-	if len(tracker.seenSampleIDs) > 1 {
-		t.Fatalf("seenSampleIDs holds %d IDs, want at most 1", len(tracker.seenSampleIDs))
+	for _, tc := range []struct {
+		name  string
+		id    string
+		at    time.Duration
+		activ int
+	}{
+		{"superseded s0 conflicting", "s0", 100 * time.Second, 9},
+		{"superseded s0 same content", "s0", 100 * time.Second, 1},
+		{"superseded s50 conflicting", "s50", 100 * time.Second, 9},
+		{"superseded s50 same content", "s50", 100 * time.Second, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := seed(t)
+			if err := tracker.Ingest(SlotSample{ID: tc.id, ObservedAt: availabilityTestBase.Add(tc.at), Active: tc.activ}); !errors.Is(err, ErrDuplicateSample) {
+				t.Fatalf("reuse of %s error = %v, want ErrDuplicateSample", tc.id, err)
+			}
+			if got := tracker.Availability(availabilityTestBase.Add(tc.at)); got.State != StateUnknown || got.Available != 0 || got.SampleID != "" {
+				t.Fatalf("after reuse Availability = %+v, want unknown with no sample", got)
+			}
+			if err := tracker.Ingest(SlotSample{ID: "between", ObservedAt: availabilityTestBase.Add(99*time.Second + 500*time.Millisecond)}); !errors.Is(err, ErrStaleSample) {
+				t.Fatalf("between Ingest error = %v, want ErrStaleSample", err)
+			}
+			if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(101 * time.Second), Active: 1}); err != nil {
+				t.Fatalf("recovery Ingest: %v", err)
+			}
+			if got := tracker.Availability(availabilityTestBase.Add(101 * time.Second)); got.SampleID != "recovery" || got.State != StateAvailable || got.Available != 6 {
+				t.Fatalf("after recovery Availability = %+v, want recovery available 6", got)
+			}
+		})
 	}
-	if err := tracker.Ingest(SlotSample{ID: "s99", ObservedAt: availabilityTestBase.Add(99 * time.Second)}); !errors.Is(err, ErrDuplicateSample) {
-		t.Fatalf("replay of current sample error = %v, want ErrDuplicateSample", err)
-	}
-	if err := tracker.Ingest(SlotSample{ID: "s0", ObservedAt: availabilityTestBase}); !errors.Is(err, ErrStaleSample) {
-		t.Fatalf("replay of superseded sample error = %v, want ErrStaleSample", err)
-	}
+	t.Run("current sample duplicate", func(t *testing.T) {
+		tracker := seed(t)
+		if err := tracker.Ingest(SlotSample{ID: "s99", ObservedAt: availabilityTestBase.Add(99 * time.Second), Active: 1}); !errors.Is(err, ErrDuplicateSample) {
+			t.Fatalf("replay of current sample error = %v, want ErrDuplicateSample", err)
+		}
+		if got := tracker.Availability(availabilityTestBase.Add(99 * time.Second)); got.SampleID != "s99" || got.Available != 6 {
+			t.Fatalf("after replay Availability = %+v, want s99 available 6", got)
+		}
+	})
+	t.Run("superseded at original timestamp preserves retained", func(t *testing.T) {
+		tracker := seed(t)
+		if err := tracker.Ingest(SlotSample{ID: "s0", ObservedAt: availabilityTestBase, Active: 1}); !errors.Is(err, ErrDuplicateSample) {
+			t.Fatalf("replay of superseded sample error = %v, want ErrDuplicateSample", err)
+		}
+		if got := tracker.Availability(availabilityTestBase.Add(99 * time.Second)); got.SampleID != "s99" || got.Available != 6 {
+			t.Fatalf("after replay Availability = %+v, want s99 available 6", got)
+		}
+		if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(100 * time.Second), Active: 1}); err != nil {
+			t.Fatalf("recovery Ingest: %v", err)
+		}
+	})
+	t.Run("superseded equal-time conflict drops retained", func(t *testing.T) {
+		tracker := seed(t)
+		if err := tracker.Ingest(SlotSample{ID: "s0", ObservedAt: availabilityTestBase.Add(99 * time.Second), Active: 9}); !errors.Is(err, ErrDuplicateSample) {
+			t.Fatalf("equal-time reuse error = %v, want ErrDuplicateSample", err)
+		}
+		if got := tracker.Availability(availabilityTestBase.Add(99 * time.Second)); got.State != StateUnknown || got.Available != 0 || got.SampleID != "" {
+			t.Fatalf("after equal-time reuse Availability = %+v, want unknown with no sample", got)
+		}
+		if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(100 * time.Second), Active: 1}); err != nil {
+			t.Fatalf("recovery Ingest: %v", err)
+		}
+	})
+	t.Run("newer reuse with no retained sample", func(t *testing.T) {
+		tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70)}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+		if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1}); err != nil {
+			t.Fatalf("Ingest(s1): %v", err)
+		}
+		if err := tracker.Ingest(SlotSample{ID: "bad", ObservedAt: availabilityTestBase.Add(time.Second), Active: -1}); !errors.Is(err, ErrInvalidSample) {
+			t.Fatalf("invalid Ingest error = %v, want ErrInvalidSample", err)
+		}
+		if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(2 * time.Second), Active: 1}); !errors.Is(err, ErrDuplicateSample) {
+			t.Fatalf("reuse after invalidation error = %v, want ErrDuplicateSample", err)
+		}
+		if got := tracker.Availability(availabilityTestBase.Add(2 * time.Second)); got.State != StateUnknown || got.Available != 0 {
+			t.Fatalf("after reuse Availability = %+v, want unknown 0", got)
+		}
+		if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(3 * time.Second), Active: 1}); err != nil {
+			t.Fatalf("recovery Ingest: %v", err)
+		}
+	})
 }
 
 func TestSlotTrackerVisibleReservationMustFitOccupiedSlots(t *testing.T) {

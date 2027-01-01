@@ -310,8 +310,13 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 		return invalidate(ErrInvalidSample)
 	}
 	if t.seenSampleIDs[sample.ID] {
-		// A newer reuse of the retained ID with different occupancy or
-		// visibility contradicts the retained sample and supersedes it.
+		if t.last == nil || t.last.ID != sample.ID {
+			if newer {
+				return invalidate(ErrDuplicateSample)
+			}
+			t.dropConflictingEqualTime(sample, seenVisible)
+			return ErrDuplicateSample
+		}
 		if newer && !sameSampleContent(t.last, t.lastVisible, sample, seenVisible) {
 			return invalidate(ErrDuplicateSample)
 		}
@@ -324,11 +329,6 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 	}
 	stored := sample
 	stored.VisibleReservationIDs = append([]string(nil), sample.VisibleReservationIDs...)
-	// Only the latest accepted ID is tracked: the watermark staleness
-	// check already rejects replays of superseded samples within an era
-	// of monotonic highWater, so retaining every ID would grow this map
-	// without bound.
-	clear(t.seenSampleIDs)
 	t.seenSampleIDs[sample.ID] = true
 	t.last = &stored
 	t.lastVisible = seenVisible
