@@ -115,6 +115,20 @@ func visibleReservations(sample SlotSample) (map[string]bool, bool) {
 	return seen, true
 }
 
+// sameSampleContent reports whether a duplicate carries the retained
+// sample's occupancy and visible-reservation set, ignoring its timestamp.
+func sameSampleContent(retained *SlotSample, retainedVisible map[string]bool, sample SlotSample, visible map[string]bool) bool {
+	if retained == nil || retained.Active != sample.Active || retained.Queued != sample.Queued || len(retainedVisible) != len(visible) {
+		return false
+	}
+	for id := range visible {
+		if !retainedVisible[id] {
+			return false
+		}
+	}
+	return true
+}
+
 func sampleAge(now, observedAt time.Time) time.Duration {
 	if !now.After(observedAt) {
 		return 0
@@ -250,25 +264,31 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 		t.highWater = t.now()
 	}
 	newer := t.highWater.IsZero() || sample.ObservedAt.After(t.highWater)
-	invalid := func() error {
+	invalidate := func(err error) error {
 		if newer {
-			// A newer invalid observation supersedes the last good one:
-			// drop it and advance the watermark so samples from between
-			// stay rejected until something newer arrives. A future-dated
-			// observation cannot order present samples, so it leaves the
-			// watermark untouched to preserve recovery.
+			// A newer superseding observation invalidates the last good
+			// one: drop it and advance the watermark so samples from
+			// between stay rejected until something newer arrives. A
+			// future-dated observation cannot order present samples, so
+			// it leaves the watermark untouched to preserve recovery.
 			t.last, t.lastVisible = nil, nil
 			if !sample.ObservedAt.After(t.now()) {
 				t.highWater = sample.ObservedAt
 			}
 		}
-		return ErrInvalidSample
+		return err
 	}
 	seenVisible, ok := visibleReservations(sample)
 	if !ok || sample.ObservedAt.After(t.now()) {
-		return invalid()
+		return invalidate(ErrInvalidSample)
 	}
 	if t.seenSampleIDs[sample.ID] {
+		// A newer reuse of the retained ID with different occupancy or
+		// visibility contradicts the retained sample; a same-content
+		// reuse, including an exact replay, only returns duplicate.
+		if newer && !sameSampleContent(t.last, t.lastVisible, sample, seenVisible) {
+			return invalidate(ErrDuplicateSample)
+		}
 		return ErrDuplicateSample
 	}
 	if !newer {

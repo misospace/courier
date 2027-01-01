@@ -212,7 +212,8 @@ func TestSlotTrackerIngestRejection(t *testing.T) {
 		sample SlotSample
 		want   error
 	}{
-		{"duplicate sample ID", SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Second)}, ErrDuplicateSample},
+		{"exact duplicate sample", SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1}, ErrDuplicateSample},
+		{"duplicate sample ID, same occupancy", SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Second), Active: 1}, ErrDuplicateSample},
 		{"equal ObservedAt", SlotSample{ID: "s2", ObservedAt: availabilityTestBase}, ErrStaleSample},
 		{"earlier ObservedAt", SlotSample{ID: "s3", ObservedAt: availabilityTestBase.Add(-time.Second)}, ErrStaleSample},
 		{"invalid older sample", SlotSample{ID: "s5", ObservedAt: availabilityTestBase.Add(-time.Second), Active: -1}, ErrInvalidSample},
@@ -257,6 +258,66 @@ func TestSlotTrackerIngestRejection(t *testing.T) {
 				t.Fatalf("after recovery Availability = %+v, want recovery available 5", got)
 			}
 		})
+	}
+}
+
+func TestSlotTrackerConflictingDuplicateInvalidates(t *testing.T) {
+	seeded := func(t *testing.T, visible []string) *SlotTracker {
+		t.Helper()
+		tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+		if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1, VisibleReservationIDs: visible}); err != nil {
+			t.Fatalf("Ingest(s1): %v", err)
+		}
+		return tracker
+	}
+	for _, tc := range []struct {
+		name     string
+		visible  []string
+		conflict SlotSample
+	}{
+		{"different occupancy", nil, SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Second), Active: 9}},
+		{"queued-only difference", nil, SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Second), Active: 1, Queued: 1}},
+		{"different visibility", []string{"r1"}, SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Second), Active: 1, VisibleReservationIDs: []string{"r2"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := seeded(t, tc.visible)
+			if err := tracker.Ingest(tc.conflict); !errors.Is(err, ErrDuplicateSample) {
+				t.Fatalf("conflicting duplicate Ingest error = %v, want ErrDuplicateSample", err)
+			}
+			if got := tracker.Availability(availabilityTestBase); got.State != StateUnknown || got.Available != 0 || got.SampleID != "" {
+				t.Fatalf("after conflicting duplicate Availability = %+v, want unknown with no sample", got)
+			}
+			if err := tracker.Ingest(SlotSample{ID: "between", ObservedAt: availabilityTestBase.Add(500 * time.Millisecond)}); !errors.Is(err, ErrStaleSample) {
+				t.Fatalf("superseded Ingest error = %v, want ErrStaleSample", err)
+			}
+			if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(2 * time.Second), Active: 1}); err != nil {
+				t.Fatalf("recovery Ingest: %v", err)
+			}
+			if got := tracker.Availability(availabilityTestBase.Add(2 * time.Second)); got.Available != 5 || got.SampleID != "recovery" {
+				t.Fatalf("after recovery Availability = %+v, want recovery available 5", got)
+			}
+		})
+	}
+}
+
+func TestSlotTrackerSameContentDuplicatePreservesWatermark(t *testing.T) {
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1}); err != nil {
+		t.Fatalf("Ingest(s1): %v", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Second), Active: 1}); !errors.Is(err, ErrDuplicateSample) {
+		t.Fatalf("same-content duplicate Ingest error = %v, want ErrDuplicateSample", err)
+	}
+	if got := tracker.Availability(availabilityTestBase); got.Available != 5 || got.SampleID != "s1" {
+		t.Fatalf("after duplicate Availability = %+v, want s1 available 5", got)
+	}
+	// The duplicate did not advance the watermark, so a sample between
+	// the retained sample and the duplicate is still newer than s1.
+	if err := tracker.Ingest(SlotSample{ID: "between", ObservedAt: availabilityTestBase.Add(500 * time.Millisecond), Active: 1}); err != nil {
+		t.Fatalf("between Ingest: %v", err)
+	}
+	if got := tracker.Availability(availabilityTestBase.Add(500 * time.Millisecond)); got.SampleID != "between" {
+		t.Fatalf("after between Availability = %+v, want between", got)
 	}
 }
 
