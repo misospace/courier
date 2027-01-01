@@ -103,6 +103,24 @@ func TestSlotPolicyCalculate(t *testing.T) {
 			t.Fatalf("Calculate = %+v, want available 5 with unseen 2", got)
 		}
 	})
+	t.Run("future observation is invalid", func(t *testing.T) {
+		got := policy.Calculate(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Minute)}, 0, availabilityTestBase, time.Minute)
+		if got.State != StateUnknown || got.Reason != ReasonInvalid || got.Available != 0 || got.SampleAge != 0 {
+			t.Fatalf("Calculate(future) = %+v, want unknown/%s age 0", got, ReasonInvalid)
+		}
+	})
+	t.Run("extreme counts saturate instead of wrapping", func(t *testing.T) {
+		p := SlotPolicy{EngineCapacity: math.MaxInt, CeilingPercent: percent(100)}
+		got := p.Calculate(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: math.MaxInt, Queued: math.MaxInt}, math.MaxInt, availabilityTestBase, time.Minute)
+		if got.Available != 0 || got.State != StateBlocked || got.Reason != ReasonCeilingExhausted {
+			t.Fatalf("Calculate(max counts) = %+v, want blocked/%s 0", got, ReasonCeilingExhausted)
+		}
+		p.ReservedSlots = math.MaxInt
+		got = p.Calculate(SlotSample{ID: "s1", ObservedAt: availabilityTestBase}, 0, availabilityTestBase, time.Minute)
+		if got.Available != 0 || got.State != StateBlocked {
+			t.Fatalf("Calculate(max reserved) = %+v, want blocked 0", got)
+		}
+	})
 	t.Run("negative ReservedSlots clamps", func(t *testing.T) {
 		p := SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: -3}
 		got := p.Calculate(SlotSample{ID: "s1", ObservedAt: availabilityTestBase}, 0, availabilityTestBase, time.Minute)
@@ -156,11 +174,15 @@ func TestSlotTrackerReservationExactlyOnce(t *testing.T) {
 }
 
 func TestSlotTrackerIngestRejection(t *testing.T) {
-	tracker := NewSlotTracker("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, time.Minute)
-	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1}); err != nil {
-		t.Fatalf("Ingest(s1): %v", err)
+	seeded := func(t *testing.T) *SlotTracker {
+		t.Helper()
+		tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+		if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1}); err != nil {
+			t.Fatalf("Ingest(s1): %v", err)
+		}
+		return tracker
 	}
-	cases := []struct {
+	preserving := []struct {
 		name   string
 		sample SlotSample
 		want   error
@@ -168,22 +190,48 @@ func TestSlotTrackerIngestRejection(t *testing.T) {
 		{"duplicate sample ID", SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Second)}, ErrDuplicateSample},
 		{"equal ObservedAt", SlotSample{ID: "s2", ObservedAt: availabilityTestBase}, ErrStaleSample},
 		{"earlier ObservedAt", SlotSample{ID: "s3", ObservedAt: availabilityTestBase.Add(-time.Second)}, ErrStaleSample},
-		{"negative active", SlotSample{ID: "s4", ObservedAt: availabilityTestBase.Add(time.Second), Active: -1}, ErrInvalidSample},
-		{"empty ID", SlotSample{ObservedAt: availabilityTestBase.Add(time.Second)}, ErrInvalidSample},
-		{"duplicate visible IDs", SlotSample{ID: "s6", ObservedAt: availabilityTestBase.Add(time.Second), VisibleReservationIDs: []string{"r1", "r1"}}, ErrInvalidSample},
+		{"invalid older sample", SlotSample{ID: "s5", ObservedAt: availabilityTestBase.Add(-time.Second), Active: -1}, ErrInvalidSample},
 		{"zero ObservedAt", SlotSample{ID: "s5"}, ErrInvalidSample},
-		{"negative queued", SlotSample{ID: "s8", ObservedAt: availabilityTestBase.Add(time.Second), Queued: -1}, ErrInvalidSample},
 	}
-	for _, tc := range cases {
-		if err := tracker.Ingest(tc.sample); !errors.Is(err, tc.want) {
-			t.Fatalf("%s: Ingest error = %v, want %v", tc.name, err, tc.want)
-		}
+	for _, tc := range preserving {
+		t.Run("preserving/"+tc.name, func(t *testing.T) {
+			tracker := seeded(t)
+			if err := tracker.Ingest(tc.sample); !errors.Is(err, tc.want) {
+				t.Fatalf("Ingest error = %v, want %v", err, tc.want)
+			}
+			if got := tracker.Availability(availabilityTestBase); got.Available != 5 || got.SampleID != "s1" {
+				t.Fatalf("after rejection Availability = %+v, want s1 available 5", got)
+			}
+		})
 	}
-	if got := tracker.Availability(availabilityTestBase); got.Available != 5 || got.SampleID != "s1" {
-		t.Fatalf("after rejections Availability = %+v, want s1 available 5", got)
+	invalidating := []struct {
+		name   string
+		sample SlotSample
+	}{
+		{"negative active", SlotSample{ID: "s4", ObservedAt: availabilityTestBase.Add(time.Second), Active: -1}},
+		{"empty ID", SlotSample{ObservedAt: availabilityTestBase.Add(time.Second)}},
+		{"duplicate visible IDs", SlotSample{ID: "s6", ObservedAt: availabilityTestBase.Add(time.Second), VisibleReservationIDs: []string{"r1", "r1"}}},
+		{"negative queued", SlotSample{ID: "s8", ObservedAt: availabilityTestBase.Add(time.Second), Queued: -1}},
+		{"visible exceeds occupied slots", SlotSample{ID: "s9", ObservedAt: availabilityTestBase.Add(time.Second), Active: 0, Queued: 0, VisibleReservationIDs: []string{"r1"}}},
+		{"visible exceeds active+queued", SlotSample{ID: "s10", ObservedAt: availabilityTestBase.Add(time.Second), Active: 1, Queued: 0, VisibleReservationIDs: []string{"r1", "r2"}}},
+		{"future sample", SlotSample{ID: "s11", ObservedAt: availabilityTestBase.Add(2 * time.Hour)}},
 	}
-	if err := tracker.Ingest(SlotSample{ID: "s7", ObservedAt: availabilityTestBase.Add(3 * time.Second), Active: 1, VisibleReservationIDs: []string{"ghost"}}); err != nil {
-		t.Fatalf("Ingest with unknown visible ID: %v", err)
+	for _, tc := range invalidating {
+		t.Run("invalidating/"+tc.name, func(t *testing.T) {
+			tracker := seeded(t)
+			if err := tracker.Ingest(tc.sample); !errors.Is(err, ErrInvalidSample) {
+				t.Fatalf("Ingest error = %v, want ErrInvalidSample", err)
+			}
+			if got := tracker.Availability(availabilityTestBase); got.State != StateUnknown || got.Available != 0 || got.SampleID != "" {
+				t.Fatalf("after invalid sample Availability = %+v, want unknown with no sample", got)
+			}
+			if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(2 * time.Second), Active: 1, VisibleReservationIDs: []string{"ghost"}}); err != nil {
+				t.Fatalf("recovery Ingest: %v", err)
+			}
+			if got := tracker.Availability(availabilityTestBase.Add(2 * time.Second)); got.Available != 5 || got.SampleID != "recovery" {
+				t.Fatalf("after recovery Availability = %+v, want recovery available 5", got)
+			}
+		})
 	}
 }
 
@@ -238,5 +286,60 @@ func TestRegistrySlotAvailability(t *testing.T) {
 	}
 	if got, ok := r2.Availability("pool"); !ok || got.State != StateUnknown || got.Available != 0 {
 		t.Fatalf("no-capacity Availability = %+v ok=%v, want ok unknown available 0", got, ok)
+	}
+}
+
+func TestSlotTrackerInvalidSampleRetainsHighWater(t *testing.T) {
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(10 * time.Second), Active: 1}); err != nil {
+		t.Fatalf("Ingest(s1): %v", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "bad", ObservedAt: availabilityTestBase.Add(20 * time.Second), Active: -1}); !errors.Is(err, ErrInvalidSample) {
+		t.Fatalf("invalid Ingest error = %v, want ErrInvalidSample", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "older", ObservedAt: availabilityTestBase.Add(5 * time.Second)}); !errors.Is(err, ErrStaleSample) {
+		t.Fatalf("older Ingest error = %v, want ErrStaleSample", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "recovery", ObservedAt: availabilityTestBase.Add(11 * time.Second)}); err != nil {
+		t.Fatalf("recovery Ingest: %v", err)
+	}
+}
+
+func TestSlotTrackerVisibleReservationMustFitOccupiedSlots(t *testing.T) {
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70)}, time.Minute, func() time.Time { return availabilityTestBase.Add(time.Hour) })
+	if err := tracker.Reserve("r1"); err != nil {
+		t.Fatalf("Reserve(r1): %v", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, VisibleReservationIDs: []string{"r1"}}); !errors.Is(err, ErrInvalidSample) {
+		t.Fatalf("Ingest visible with no occupancy error = %v, want ErrInvalidSample", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s2", ObservedAt: availabilityTestBase, Queued: 1, VisibleReservationIDs: []string{"r1"}}); err != nil {
+		t.Fatalf("Ingest visible in queued: %v", err)
+	}
+	if got := tracker.Availability(availabilityTestBase); got.Available != 6 || got.OutstandingReservations != 0 {
+		t.Fatalf("Availability = %+v, want available 6 unseen 0", got)
+	}
+}
+
+func TestRegistryFutureSlotSampleRejected(t *testing.T) {
+	clock := newFakeClock()
+	cfg := testCheck("pool")
+	cfg.EngineCapacity = 10
+	cfg.EngineCeilingPercent = percent(70)
+	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": {}}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := r.IngestSlotSample("pool", SlotSample{ID: "future", ObservedAt: clock.Now().Add(time.Minute)}); !errors.Is(err, ErrInvalidSample) {
+		t.Fatalf("future IngestSlotSample error = %v, want ErrInvalidSample", err)
+	}
+	if got, ok := r.Availability("pool"); !ok || got.State != StateUnknown || got.Available != 0 {
+		t.Fatalf("after future sample Availability = %+v ok=%v, want unknown 0", got, ok)
+	}
+	if err := r.IngestSlotSample("pool", SlotSample{ID: "now", ObservedAt: clock.Now()}); err != nil {
+		t.Fatalf("recovery IngestSlotSample: %v", err)
+	}
+	if got, _ := r.Availability("pool"); got.State != StateAvailable || got.Available != 7 {
+		t.Fatalf("after recovery Availability = %+v, want available 7", got)
 	}
 }

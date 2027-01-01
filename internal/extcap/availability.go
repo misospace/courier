@@ -56,7 +56,7 @@ func (p SlotPolicy) Calculate(sample SlotSample, unseenReservations int, now tim
 		return SlotAvailability{State: StateUnknown, Reason: ReasonNeverObserved, UsableSlots: usable, ReservedSlots: reserved, OutstandingReservations: nonNegative(unseenReservations)}
 	}
 	age := sampleAge(now, sample.ObservedAt)
-	if sample.ID == "" || sample.Active < 0 || sample.Queued < 0 || unseenReservations < 0 {
+	if sample.ID == "" || sample.Active < 0 || sample.Queued < 0 || unseenReservations < 0 || now.Before(sample.ObservedAt) {
 		return SlotAvailability{
 			State: StateUnknown, Reason: ReasonInvalid,
 			UsableSlots: usable, ReservedSlots: reserved,
@@ -78,10 +78,10 @@ func (p SlotPolicy) Calculate(sample SlotSample, unseenReservations int, now tim
 		out.Reason = ReasonStale
 		return out
 	}
-	available := usable - reserved - sample.Active - sample.Queued - unseenReservations
-	if available < 0 {
-		available = 0
-	}
+	available := deduct(usable, reserved)
+	available = deduct(available, sample.Active)
+	available = deduct(available, sample.Queued)
+	available = deduct(available, unseenReservations)
 	out.Available = available
 	if available > 0 {
 		out.State, out.Reason = StateAvailable, ReasonWithinCeiling
@@ -96,6 +96,15 @@ func sampleAge(now, observedAt time.Time) time.Duration {
 		return 0
 	}
 	return now.Sub(observedAt)
+}
+
+// deduct subtracts v from available, clamping at zero without overflow:
+// callers pass only non-negative deductions, so available never wraps.
+func deduct(available, v int) int {
+	if v >= available {
+		return 0
+	}
+	return available - v
 }
 
 func nonNegative(v int) int {
@@ -127,17 +136,30 @@ type SlotTracker struct {
 	capacityID    string
 	policy        SlotPolicy
 	maxAge        time.Duration
+	now           func() time.Time
 	outstanding   map[string]bool
 	seenSampleIDs map[string]bool
 	last          *SlotSample
 	lastVisible   map[string]bool
+	// highWater is the newest accepted sample's ObservedAt; it survives
+	// invalidation of last so an older distinct-ID sample cannot be served
+	// in place of a newer good sample an invalid sample superseded.
+	highWater time.Time
 }
 
 func NewSlotTracker(capacityID string, policy SlotPolicy, maxAge time.Duration) *SlotTracker {
+	return NewSlotTrackerWithClock(capacityID, policy, maxAge, time.Now)
+}
+
+func NewSlotTrackerWithClock(capacityID string, policy SlotPolicy, maxAge time.Duration, now func() time.Time) *SlotTracker {
+	if now == nil {
+		now = time.Now
+	}
 	return &SlotTracker{
 		capacityID:    capacityID,
 		policy:        policy,
 		maxAge:        maxAge,
+		now:           now,
 		outstanding:   make(map[string]bool),
 		seenSampleIDs: make(map[string]bool),
 	}
@@ -146,6 +168,13 @@ func NewSlotTracker(capacityID string, policy SlotPolicy, maxAge time.Duration) 
 // SlotTracker builds a tracker for the check's slot policy.
 func (cfg CheckConfig) SlotTracker(maxAge time.Duration) *SlotTracker {
 	return NewSlotTracker(cfg.CapacityID, cfg.SlotPolicy(), maxAge)
+}
+
+// SlotTrackerWithClock builds a tracker for the check's slot policy on the
+// supplied clock, so future-dated samples are judged against the same
+// clock as Availability.
+func (cfg CheckConfig) SlotTrackerWithClock(maxAge time.Duration, now func() time.Time) *SlotTracker {
+	return NewSlotTrackerWithClock(cfg.CapacityID, cfg.SlotPolicy(), maxAge, now)
 }
 
 func (t *SlotTracker) Reserve(id string) error {
@@ -186,20 +215,44 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 	if t.policy.UsableSlots() == 0 {
 		return ErrNoEngineCapacity
 	}
+	// A last sample dated ahead of the tracker clock cannot be trusted to
+	// order later samples; drop it and its watermark so a normally
+	// timestamped sample recovers.
+	if t.highWater.After(t.now()) {
+		t.last, t.lastVisible = nil, nil
+		t.highWater = time.Time{}
+	}
+	newer := t.highWater.IsZero() || sample.ObservedAt.After(t.highWater)
+	invalid := func() error {
+		if newer {
+			// A newer invalid observation supersedes the last good one:
+			// keep serving it would report availability the invalid
+			// sample may already have contradicted.
+			t.last, t.lastVisible = nil, nil
+		}
+		return ErrInvalidSample
+	}
 	seenVisible := make(map[string]bool, len(sample.VisibleReservationIDs))
 	for _, id := range sample.VisibleReservationIDs {
 		if seenVisible[id] {
-			return ErrInvalidSample
+			return invalid()
 		}
 		seenVisible[id] = true
 	}
-	if sample.ID == "" || sample.ObservedAt.IsZero() || sample.Active < 0 || sample.Queued < 0 {
-		return ErrInvalidSample
+	if sample.ID == "" || sample.ObservedAt.IsZero() || sample.Active < 0 || sample.Queued < 0 ||
+		sample.ObservedAt.After(t.now()) {
+		return invalid()
+	}
+	// Every visible reservation claims a place in Active or Queued; more
+	// distinct visible IDs than occupied slots cannot be a real observation.
+	// Compared without summing, so extreme counts cannot overflow the bound.
+	if len(seenVisible) > sample.Active && len(seenVisible)-sample.Active > sample.Queued {
+		return invalid()
 	}
 	if t.seenSampleIDs[sample.ID] {
 		return ErrDuplicateSample
 	}
-	if t.last != nil && !sample.ObservedAt.After(t.last.ObservedAt) {
+	if !newer {
 		return ErrStaleSample
 	}
 	stored := sample
@@ -207,6 +260,7 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 	t.seenSampleIDs[sample.ID] = true
 	t.last = &stored
 	t.lastVisible = seenVisible
+	t.highWater = sample.ObservedAt
 	return nil
 }
 

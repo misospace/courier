@@ -77,7 +77,7 @@ func New(checks []CheckConfig, opts Options) (*Registry, error) {
 		if err != nil {
 			return nil, err
 		}
-		r.checks = append(r.checks, runtimeCheck{cfg: cfg, provider: provider, now: now, availability: cfg.SlotTracker(stalenessTTL(cfg))})
+		r.checks = append(r.checks, runtimeCheck{cfg: cfg, provider: provider, now: now, availability: cfg.SlotTrackerWithClock(stalenessTTL(cfg), now)})
 	}
 	return r, nil
 }
