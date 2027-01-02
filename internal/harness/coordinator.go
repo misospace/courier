@@ -2175,14 +2175,14 @@ func shellTool() ToolDef {
 func checkTool() ToolDef {
 	return ToolDef{
 		Name:        toolCheck,
-		Description: "Run one shell command on the sandbox worker as a tracked check. An identical command (exact bytes) against unchanged state (snapshot tip, bootstrap environment) returns the saved receipt; state changes invalidate it. refresh:true forces a fresh dispatch; a completed plain shell run of the exact same command also invalidates the receipt.",
+		Description: "Run one verifier as a tracked check: command (shell) or argv (direct, no shell; its exit status decides the receipt). Pipelines are refused; use argv. An identical command/argv against unchanged state (tip, bootstrap env) returns the saved receipt; state changes invalidate it. refresh:true forces a fresh dispatch.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"command": map[string]any{"type": "string", "description": "The shell command to run as a tracked check."},
-				"refresh": map[string]any{"type": "boolean", "description": "Dispatch fresh, replacing any saved receipt."},
+				"command": map[string]any{"type": "string", "description": "Shell command; no pipelines."},
+				"argv":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Verifier argv, no shell."},
+				"refresh": map[string]any{"type": "boolean", "description": "Dispatch fresh."},
 			},
-			"required": []string{"command"},
 		},
 	}
 }
@@ -3137,9 +3137,18 @@ func (c *Coordinator) renderSnapshot(ctx context.Context) (Snapshot, error) {
 // concurrent prepares may materialize in either order; the last writer
 // settles the tip, readiness, and generation consistently with the workspace
 // it materialized.
-func (c *Coordinator) materializeSnapshot(ctx context.Context, briefID string, snap Snapshot) error {
+func (c *Coordinator) materializeSnapshot(ctx context.Context, briefID string, snap Snapshot) (err error) {
 	c.snapshotMu.Lock()
 	defer c.snapshotMu.Unlock()
+	uploaded := false
+	defer func() {
+		// A failed materialization after the upload may have reset the
+		// workspace: bump the generation so receipts from before it are
+		// refused rather than served against the reset state.
+		if err != nil && uploaded {
+			c.snapshotGen++
+		}
+	}()
 	if c.worker == nil {
 		err := errors.New(noticeNoWorker)
 		c.observePrerequisite(err)
@@ -3149,6 +3158,7 @@ func (c *Coordinator) materializeSnapshot(ctx context.Context, briefID string, s
 		c.observePrerequisite(err)
 		return err
 	}
+	uploaded = true
 	// The unpack is trusted control's own fixed script: it materializes the
 	// snapshot bundle into the worker's ephemeral workspace at the snapshot
 	// tip with a throwaway identity. It is dispatched over the signed

@@ -80,7 +80,10 @@ type Result struct {
 	// Status is "completed", "cancelled", or "failed".
 	Status string `json:"status"`
 	// ExitCode is the task's exit code; -1 when the process never ran or was
-	// killed before exit.
+	// killed before exit, except a bare name absent from the task's PATH,
+	// which reports 127 (the shell's not-found status), or present only as a
+	// non-executable regular file, which reports 126, so callers can
+	// distinguish a missing tool from an unstarted run.
 	ExitCode int `json:"exitCode"`
 	// StdoutTail and StderrTail are bounded tails of the captured streams.
 	StdoutTail string `json:"stdoutTail,omitempty"`
@@ -324,7 +327,50 @@ func (w *Worker) handleDispatch(wr http.ResponseWriter, r *http.Request) {
 func (w *Worker) runTask(ctx context.Context, task Task) *Result {
 	stdout := newTailBuffer(maxResultStreamBytes, resultTailBytes)
 	stderr := newTailBuffer(maxResultStreamBytes, resultTailBytes)
-	cmd := exec.CommandContext(ctx, task.Command[0], task.Command[1:]...)
+	if len(task.Command) == 0 {
+		return &Result{Status: ResultFailed, ExitCode: -1, StderrTail: "task command is empty"}
+	}
+	// Resolve the merged environment first, so a bare command name is
+	// looked up in the PATH the child will actually run with.
+	var merged []string
+	if len(task.Env) > 0 {
+		if taskEnvBytes(task.Env) > maxTaskEnvBytes {
+			return &Result{
+				Status:     ResultFailed,
+				ExitCode:   -1,
+				StderrTail: "task environment exceeds the 64 KiB dispatch bound and the task was rejected before execution",
+			}
+		}
+		merged = devenv.MergeEnv(os.Environ(), task.Env)
+	}
+	name := task.Command[0]
+	if !strings.ContainsRune(name, filepath.Separator) {
+		pathList := os.Getenv("PATH")
+		if merged != nil {
+			pathList = lastEnvValue(merged, "PATH")
+		}
+		resolved, ok, notExecutable := w.resolveExecutable(name, pathList)
+		if !ok {
+			// 127, not the -1 never-started sentinel: the worker verified
+			// the name is absent from the PATH the child would run with,
+			// so the receipt can report missing-tool, not no-exit-status.
+			// A present-but-non-executable candidate is 126 instead.
+			stderr := fmt.Sprintf("exec: %q: executable file not found in $PATH", name)
+			exitCode := 127
+			if notExecutable {
+				exitCode = 126
+				stderr = fmt.Sprintf("exec: %q: permission denied", name)
+			}
+			return &Result{
+				Status:     ResultFailed,
+				ExitCode:   exitCode,
+				StderrTail: stderr,
+			}
+		}
+		name = resolved
+	}
+	// codeql[go/command-injection]
+	cmd := exec.CommandContext(ctx, name, task.Command[1:]...)
 	cmd.Dir = w.config.WorkspaceDir
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -342,20 +388,10 @@ func (w *Worker) runTask(ctx context.Context, task Task) *Result {
 	// The worker container carries no secrets; the child inherits the pod's
 	// environment. Git hardening belongs to trusted integration, not to the
 	// untrusted sandbox.
-	// An optional bootstrap environment delta (#414) merges over that
-	// environment. Protected keys are filtered again here — both sides call
-	// devenv.ProtectedKeys so neither can drift — and an oversized delta
-	// fails the task closed: a delta over the bound is not executed, never
-	// truncated.
-	if len(task.Env) > 0 {
-		if taskEnvBytes(task.Env) > maxTaskEnvBytes {
-			return &Result{
-				Status:     ResultFailed,
-				ExitCode:   -1,
-				StderrTail: "task environment exceeds the 64 KiB dispatch bound and the task was rejected before execution",
-			}
-		}
-		cmd.Env = devenv.MergeEnv(os.Environ(), task.Env)
+	// The merged bootstrap delta (#414) was computed above; protected keys
+	// are filtered by devenv.MergeEnv, and an oversized delta failed closed.
+	if merged != nil {
+		cmd.Env = merged
 	}
 	// The child goes through the containment funnel: its pid is registered
 	// before the start is released, so no adoption pass can reap it out from
@@ -460,6 +496,51 @@ func (w *Worker) runTask(ctx context.Context, task Task) *Result {
 		}
 	}
 	return result
+}
+
+func lastEnvValue(env []string, key string) string {
+	value := ""
+	for _, kv := range env {
+		if name, val, ok := strings.Cut(kv, "="); ok && name == key {
+			value = val
+		}
+	}
+	return value
+}
+
+// resolveExecutable searches pathList for an executable regular file named name.
+// Relative entries resolve against the task's workspace directory and the
+// result is absolute, so the file verified here is the file executed. The
+// third return reports whether a regular but non-executable candidate was seen.
+func (w *Worker) resolveExecutable(name, pathList string) (string, bool, bool) {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
+		return "", false, false
+	}
+	notExecutable := false
+	for _, dir := range strings.Split(pathList, string(os.PathListSeparator)) {
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(w.config.WorkspaceDir, dir)
+		}
+		if !filepath.IsAbs(dir) {
+			abs, err := filepath.Abs(dir)
+			if err != nil {
+				continue
+			}
+			dir = abs
+		}
+		candidate := filepath.Join(dir, name)
+		// codeql[go/path-injection]
+		info, err := os.Stat(candidate)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Mode().Perm()&0o111 == 0 {
+			notExecutable = true
+			continue
+		}
+		return candidate, true, notExecutable
+	}
+	return "", false, notExecutable
 }
 
 // errNoProcessGroup reports a task that started without leading its own

@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -364,6 +365,7 @@ func TestCheckCompletedRunClassification(t *testing.T) {
 		// unreadable artifact still produced its own exit status.
 		{status: protocol.ResultFailed, exitCode: 0, want: true},
 		{status: protocol.ResultFailed, exitCode: -1, want: false},
+		{status: protocol.ResultCompleted, exitCode: -1, want: false},
 		{status: protocol.ResultCancelled, exitCode: -1, want: false},
 		{status: "running", exitCode: 0, want: false},
 	} {
@@ -1345,6 +1347,351 @@ func TestCheckIsCoordinatorOnly(t *testing.T) {
 	for _, tool := range subagentTools {
 		if tool.Name == toolCheck {
 			t.Fatal("subagent toolset must not offer the check tool")
+		}
+	}
+}
+
+func checkArgvCall(argv ...string) ToolCall {
+	encoded, err := json.Marshal(map[string]any{"argv": argv})
+	if err != nil {
+		panic(err)
+	}
+	return ToolCall{ID: "call-check", Name: toolCheck, Arguments: string(encoded)}
+}
+
+func TestHasPipeline(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    bool
+	}{
+		{command: "go test ./...", want: false},
+		{command: "go test ./... | tee log", want: true},
+		{command: "false | true", want: true},
+		{command: "go test ./... |& tee log", want: true},
+		{command: "a || b", want: false},
+		{command: `echo "a | b"`, want: true},
+		{command: `echo 'a|b'`, want: true},
+		{command: `echo a\|b`, want: true},
+		{command: "echo hi # not | a pipeline", want: true},
+		{command: "echo hi; x | y", want: true},
+		{command: `echo "$(false | true)"`, want: true},
+	} {
+		if got := hasPipeline(tc.command); got != tc.want {
+			t.Errorf("hasPipeline(%q) = %v, want %v", tc.command, got, tc.want)
+		}
+	}
+}
+
+func TestCheckPipelineIsRefusedBeforeDispatch(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkCall("go test ./... | tee log"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "pipeline") || !strings.Contains(result.Content, "argv") {
+		t.Fatalf("pipeline check = %+v, want a refusal naming argv", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want the pipeline refused before any dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvShellScriptPipelineIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("sh", "-c", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "pipeline") {
+		t.Fatalf("nested sh pipeline = %+v, want a refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want the nested pipeline refused before any dispatch", worker.dispatchCount())
+	}
+}
+
+func TestExtractShellScript(t *testing.T) {
+	for _, tc := range []struct {
+		argv       []string
+		script     string
+		isShell    bool
+		verifiable bool
+	}{
+		{[]string{"sh", "-c", "echo hi"}, "echo hi", true, true},
+		{[]string{"sh", "-ec", "echo hi"}, "echo hi", true, true},
+		{[]string{"sh", "-xc", "echo hi"}, "echo hi", true, true},
+		{[]string{"sh", "-o", "pipefail", "-c", "echo hi"}, "echo hi", true, true},
+		{[]string{"/bin/bash", "-ec", "echo hi"}, "echo hi", true, true},
+		{[]string{"sh", "-ce", "echo hi"}, "", true, false},
+		{[]string{"sh"}, "", true, false},
+		{[]string{"sh", "script.sh"}, "", true, false},
+		{[]string{"sh", "--", "-c", "echo hi"}, "", true, false},
+		{[]string{"sh", "+e", "-c", "echo hi"}, "", true, false},
+		{[]string{"sh", "-c"}, "", true, false},
+		{[]string{"sh", "-c", ""}, "", true, false},
+		{[]string{"sh", "-c", `eval "$1"`, "sh", "false | true"}, "", true, false},
+		{[]string{"sh", "-ec", "echo hi", "extra"}, "", true, false},
+		{[]string{"env", "sh", "-c", `eval "$1"`, "sh", "false | true"}, "", true, false},
+		{[]string{"sh", "-e"}, "", true, false},
+		{[]string{"sh", "-oc", "echo hi"}, "", true, false},
+		{[]string{"sh", "-co", "errexit"}, "", true, false},
+		{[]string{"go", "test", "./..."}, "", false, false},
+		{[]string{"env", "sh", "-ec", "false | true"}, "false | true", true, true},
+		{[]string{"env", "-i", "FOO=bar", "sh", "-c", "echo hi"}, "echo hi", true, true},
+		{[]string{"env", "--", "sh", "-c", "echo hi"}, "echo hi", true, true},
+		{[]string{"env", "FOO=bar", "go", "test"}, "", false, false},
+		{[]string{"env", "-x", "sh", "-c", "echo hi"}, "", true, false},
+		{[]string{"env", "-x", "go", "test"}, "", false, false},
+		{[]string{"env", "FOO=bar", "sh", "script.sh"}, "", true, false},
+		{[]string{"env", "env", "sh", "-ec", "false | true"}, "false | true", true, true},
+		{[]string{"env", "-S", "sh -c 'false | true'"}, "", true, false},
+		{[]string{"env", "--split-string=sh -c 'false | true'"}, "", true, false},
+		{[]string{"env", "CHECK=false | true", "sh", "-c", `eval "$CHECK"`}, "", true, false},
+		{[]string{"env", "CHECK=$(false | true)", "sh", "-c", `eval "$CHECK"`}, "", true, false},
+		{[]string{"env", "CHECK=false; true", "sh", "-c", `eval "$CHECK"`}, "", true, false},
+		{[]string{"env", "FOO=bar", "sh", "-c", "echo hi"}, "echo hi", true, true},
+		{[]string{"env", "CHECK=false | true", "go", "test"}, "", false, false},
+		{[]string{"env", "CHECK=false | true", "env", "sh", "-c", "echo hi"}, "", true, false},
+		{[]string{"env", "-iS", `sh -c "false | true"`}, "", true, false},
+		{[]string{"env", "-i", "-S", `sh -c "false | true"`}, "", true, false},
+		{[]string{"nice", "-n", "5", "sh", "-c", "false | true"}, "false | true", true, true},
+		{[]string{"nice", "sh", "-c", "echo hi"}, "echo hi", true, true},
+		{[]string{"timeout", "10", "sh", "-c", "false | true"}, "false | true", true, true},
+		{[]string{"nice", "go", "test"}, "", false, false},
+		{[]string{"env", "nice", "sh", "-c", "false | true"}, "false | true", true, true},
+		{[]string{"env", "nice", "sh", "-c", "echo hi"}, "echo hi", true, true},
+		{[]string{"env", "CHECK=false | true", "nice", "sh", "-c", `eval "$CHECK"`}, "", true, false},
+		{[]string{"env", "nice", "go", "test"}, "", false, false},
+		{[]string{"env", "timeout", "5", "sh", "-c", "false | true"}, "false | true", true, true},
+		{[]string{"env", "timeout", "5", "bin=/sh", "-c", "false | true"}, "false | true", true, true},
+	} {
+		script, isShell, verifiable := extractShellScript(tc.argv)
+		if script != tc.script || isShell != tc.isShell || verifiable != tc.verifiable {
+			t.Errorf("extractShellScript(%q) = (%q, %v, %v), want (%q, %v, %v)", tc.argv, script, isShell, verifiable, tc.script, tc.isShell, tc.verifiable)
+		}
+	}
+}
+
+func TestCheckArgvShellPositionalParamIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("sh", "-c", `eval "$1"`, "sh", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "-c script") {
+		t.Fatalf("positional-param shell = %+v, want a shell refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvShellClusterPipelineIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("sh", "-ec", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "pipeline") {
+		t.Fatalf("sh -ec pipeline = %+v, want a pipeline refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvShellWithoutVerifiableScriptIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("sh", "-e"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "-c script") {
+		t.Fatalf("sh without script = %+v, want shell refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvEnvShellPipelineIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("env", "sh", "-ec", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "pipeline") {
+		t.Fatalf("env sh -ec pipeline = %+v, want a pipeline refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvEnvWrapperShellPipelineIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("env", "nice", "sh", "-c", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "pipeline") {
+		t.Fatalf("env nice sh -c pipeline = %+v, want a pipeline refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvNestedEnvShellPipelineIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("env", "env", "sh", "-ec", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "pipeline") {
+		t.Fatalf("nested env pipeline = %+v, want a pipeline refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvEnvAssignmentShellCodeIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("env", "CHECK=false | true", "sh", "-c", `eval "$CHECK"`), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "-c script") {
+		t.Fatalf("env assignment shell code = %+v, want a shell refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvEnvSplitStringIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("env", "-S", "sh -c 'false | true'"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "-c script") {
+		t.Fatalf("env -S = %+v, want shell refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvEnvNonShellIsDispatched(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	worker.ordinaryResults = []protocol.Result{{Status: protocol.ResultCompleted, ExitCode: 0, StdoutTail: "ok\n"}}
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("env", "FOO=bar", "go", "test"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if result.IsError || len(checkKindDispatches(worker)) != 1 {
+		t.Fatalf("env non-shell = %+v dispatches=%d, want one dispatch", result, len(checkKindDispatches(worker)))
+	}
+}
+
+func TestCheckArgvRunsVerifierDirectlyAndReuses(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	stdoutTail := strings.Repeat("o", 4096) + "[stdout-end]"
+	stderrTail := strings.Repeat("e", 4096) + "[stderr-end]"
+	worker.ordinaryResults = []protocol.Result{
+		{Status: protocol.ResultCompleted, ExitCode: 0, StdoutTail: stdoutTail, StderrTail: stderrTail},
+	}
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	first := coordinator.runCheck(context.Background(), checkArgvCall("go", "test", "./..."), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	second := coordinator.runCheck(context.Background(), checkArgvCall("go", "test", "./..."), "", ToolResult{ToolCallID: "c2", Name: toolCheck})
+
+	checks := checkKindDispatches(worker)
+	if len(checks) != 1 {
+		t.Fatalf("check dispatches = %d, want one reused argv dispatch", len(checks))
+	}
+	if got := checks[0].task.Command; len(got) != 3 || got[0] != "go" || got[1] != "test" || got[2] != "./..." {
+		t.Fatalf("argv task command = %v, want the verifier argv with no sh layer", got)
+	}
+	if first.IsError || !strings.Contains(first.Content, "outcome: success") || !strings.Contains(second.Content, "check receipt: reused") {
+		t.Fatalf("argv checks = %+v / %+v, want fresh success then reuse", first, second)
+	}
+	for _, part := range []string{"stdout:\n" + stdoutTail, "stderr:\n" + stderrTail} {
+		if !strings.Contains(second.Content, part) {
+			t.Fatalf("reused argv content missing %q", part)
+		}
+	}
+}
+
+func TestCheckArgvRerunsWhenSnapshotTipChanges(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTips = []string{"tip-a", "tip-b"}
+	worker.ordinaryResults = []protocol.Result{
+		{Status: protocol.ResultCompleted, ExitCode: 0, StdoutTail: "first\n"},
+		{Status: protocol.ResultCompleted, ExitCode: 0, StdoutTail: "second\n"},
+	}
+	coordinator := newCheckCoordinator(t, delegator, sequenceSnapshotProvider("tip-a", "tip-b"))
+
+	first := coordinator.runCheck(context.Background(), checkArgvCall("go", "test", "./..."), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	second := coordinator.runCheck(context.Background(), checkArgvCall("go", "test", "./..."), "", ToolResult{ToolCallID: "c2", Name: toolCheck})
+	if len(checkKindDispatches(worker)) != 2 || !strings.Contains(first.Content, "first\n") || !strings.Contains(second.Content, "second\n") {
+		t.Fatalf("argv tip change = %+v / %+v, want two fresh dispatches", first, second)
+	}
+}
+
+func TestCheckMissingToolIsDistinguishedAndReusable(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	worker.ordinaryResults = []protocol.Result{
+		{Status: protocol.ResultFailed, ExitCode: 127, StderrTail: "sh: definitely-missing-tool: not found\n"},
+	}
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	first := coordinator.runCheck(context.Background(), checkCall("definitely-missing-tool"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	second := coordinator.runCheck(context.Background(), checkCall("definitely-missing-tool"), "", ToolResult{ToolCallID: "c2", Name: toolCheck})
+	if len(checkKindDispatches(worker)) != 1 {
+		t.Fatalf("check dispatches = %d, want the real 127 exit reused without rerunning", len(checkKindDispatches(worker)))
+	}
+	for i, result := range []ToolResult{first, second} {
+		if !result.IsError || !strings.Contains(result.Content, "outcome: missing-tool") {
+			t.Fatalf("check %d = %+v, want missing-tool, never a pass", i, result)
+		}
+	}
+}
+
+func TestCheckOutcomeLabel(t *testing.T) {
+	for _, tc := range []struct {
+		status   string
+		exitCode int
+		want     string
+	}{
+		{status: protocol.ResultCompleted, exitCode: 0, want: "success"},
+		{status: protocol.ResultFailed, exitCode: 1, want: "failure"},
+		{status: protocol.ResultFailed, exitCode: 126, want: "not-executable"},
+		{status: protocol.ResultFailed, exitCode: 127, want: "missing-tool"},
+		{status: protocol.ResultFailed, exitCode: -1, want: "no-exit-status"},
+		{status: protocol.ResultCancelled, exitCode: -1, want: "cancelled"},
+		{status: "running", exitCode: 0, want: "unknown-status"},
+	} {
+		if got := checkOutcomeLabel(tc.status, tc.exitCode); got != tc.want {
+			t.Errorf("checkOutcomeLabel(%q, %d) = %q, want %q", tc.status, tc.exitCode, got, tc.want)
 		}
 	}
 }
