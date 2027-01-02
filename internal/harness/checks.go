@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -57,7 +58,7 @@ func (r *checkReceipt) reusable() bool {
 func completedRun(status string, exitCode int) bool {
 	switch status {
 	case protocol.ResultCompleted:
-		return true
+		return exitCode >= 0
 	case protocol.ResultFailed:
 		// A real exit status is 0..255; -1 is the worker's sentinel for a
 		// run that never produced one.
@@ -243,21 +244,62 @@ func (c *Coordinator) runCheck(ctx context.Context, call ToolCall, briefID strin
 		briefID = "control"
 	}
 	var args struct {
-		Command string `json:"command"`
-		Refresh bool   `json:"refresh"`
+		Command string   `json:"command"`
+		Argv    []string `json:"argv"`
+		Refresh bool     `json:"refresh"`
 	}
-	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil || strings.TrimSpace(args.Command) == "" {
+	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
 		result.IsError = true
 		result.Content = noticeCheckArgs
 		return result
 	}
-	if strings.ContainsRune(args.Command, '\x00') {
-		// An embedded NUL byte cannot survive the exec boundary: the
-		// argument would reach sh truncated at the NUL, so the program
-		// executed would not be the one this identity records.
+	// Exactly one invocation form: a shell command or a direct argv vector.
+	// A direct argv runs the verifier itself, so the worker reports its own
+	// exit status; a shell command runs through sh, whose exit status is
+	// only the last pipeline element's.
+	if (args.Command != "" && len(args.Argv) > 0) || (args.Command == "" && len(args.Argv) == 0) || (args.Command != "" && strings.TrimSpace(args.Command) == "") {
 		result.IsError = true
-		result.Content = noticeCheckNUL
+		result.Content = noticeCheckArgs
 		return result
+	}
+	if len(args.Argv) > 0 {
+		if strings.TrimSpace(args.Argv[0]) == "" {
+			result.IsError = true
+			result.Content = noticeCheckArgs
+			return result
+		}
+		for _, arg := range args.Argv {
+			if strings.ContainsRune(arg, '\x00') {
+				result.IsError = true
+				result.Content = noticeCheckNUL
+				return result
+			}
+		}
+		// A shell handed a script through argv reintroduces the same
+		// masking: its -c script may itself be a pipeline.
+		if base := path.Base(args.Argv[0]); base == "sh" || base == "bash" || base == "dash" || base == "ash" {
+			for i, arg := range args.Argv {
+				if arg == "-c" && i+1 < len(args.Argv) && hasPipeline(args.Argv[i+1]) {
+					result.IsError = true
+					result.Content = noticeCheckPipeline
+					return result
+				}
+			}
+		}
+	} else {
+		if strings.ContainsRune(args.Command, '\x00') {
+			// An embedded NUL byte cannot survive the exec boundary: the
+			// argument would reach sh truncated at the NUL, so the program
+			// executed would not be the one this identity records.
+			result.IsError = true
+			result.Content = noticeCheckNUL
+			return result
+		}
+		if hasPipeline(args.Command) {
+			result.IsError = true
+			result.Content = noticeCheckPipeline
+			return result
+		}
 	}
 	// Rendering the snapshot is non-destructive: it re-renders the bundle
 	// from the integration head and answers its tip, uploading and unpacking
@@ -278,7 +320,16 @@ func (c *Coordinator) runCheck(ctx context.Context, call ToolCall, briefID strin
 	// bytes plus state is the complete identity; any future canonical form
 	// must prove semantic equivalence, not merely collapse formatting.
 	command := args.Command
-	key := checkStateKey(command, snap.Tip)
+	var key string
+	if len(args.Argv) > 0 {
+		// Direct argv has no sh layer, so its identity is the exact argv
+		// vector; it never shares a receipt with the shell spelling of the
+		// same program.
+		command = strings.Join(args.Argv, " ")
+		key = checkArgvKey(args.Argv, snap.Tip)
+	} else {
+		key = checkStateKey(command, snap.Tip)
+	}
 
 	// A forced request is the concrete-concern invalidation path (#635): the
 	// caller doubts the stored receipt, so it is ignored and replaced by a
@@ -383,7 +434,13 @@ func (c *Coordinator) runCheck(ctx context.Context, call ToolCall, briefID strin
 			// started from.
 			env := c.currentBootstrapEnv()
 			gen := c.currentSnapshotGen()
-			task := protocol.Task{Command: []string{"sh", "-c", args.Command}, Env: env}
+			var taskCmd []string
+			if len(args.Argv) > 0 {
+				taskCmd = append([]string(nil), args.Argv...)
+			} else {
+				taskCmd = []string{"sh", "-c", args.Command}
+			}
+			task := protocol.Task{Command: taskCmd, Env: env}
 			opID := newOpID("check", briefID)
 			workerResult, err := c.dispatchAndAwait(ctx, opID, briefID, task)
 			if err != nil {
@@ -423,6 +480,7 @@ func renderCheckResult(receipt *checkReceipt, fresh bool, result ToolResult) Too
 		result.IsError = true
 	}
 	fmt.Fprintf(&b, "check receipt: %s op=%s exit=%d\n", verb, receipt.opID, receipt.exitCode)
+	fmt.Fprintf(&b, "outcome: %s\n", checkOutcomeLabel(receipt.status, receipt.exitCode))
 	if receipt.status != protocol.ResultCompleted {
 		fmt.Fprintf(&b, "status: %s\n", receipt.status)
 	}
@@ -443,6 +501,51 @@ func bootstrapEnvDigest(env []string) string {
 	sorted := append([]string(nil), env...)
 	sort.Strings(sorted)
 	return digestOf(strings.Join(sorted, "\x00"))
+}
+
+// checkOutcomeLabel distinguishes the ways a check can end, so a missing
+// tool, a cancellation, or a status the worker never produced is never
+// rendered as a plain failure — or, worse, as a success.
+func checkOutcomeLabel(status string, exitCode int) string {
+	if status == protocol.ResultCancelled {
+		return "cancelled"
+	}
+	switch status {
+	case protocol.ResultCompleted, protocol.ResultFailed:
+	default:
+		return "unknown-status"
+	}
+	if exitCode < 0 {
+		return "no-exit-status"
+	}
+	switch exitCode {
+	case 0:
+		if status == protocol.ResultCompleted {
+			return "success"
+		}
+		return "failure"
+	case 126:
+		return "not-executable"
+	case 127:
+		return "missing-tool"
+	default:
+		return "failure"
+	}
+}
+
+// hasPipeline reports whether a shell command contains any pipe other than `||`.
+// The check is deliberately conservative: a pipe inside quotes, a
+// comment, an arithmetic expansion, a case pattern, or a nested `sh -c`
+// script can all hide a producer whose exit status sh never reports, so
+// no quoting or escape analysis can certify such a command. Checks
+// refuse it and direct the caller to argv instead.
+func hasPipeline(command string) bool {
+	for i := 0; i < len(command); i++ {
+		if command[i] == '|' && (i+1 >= len(command) || command[i+1] != '|' && (i == 0 || command[i-1] != '|')) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkStateKey digests the check's registry identity: the exact command
@@ -517,6 +620,12 @@ func bootstrapEnvDigest(env []string) string {
 // the dispatched snapshot, and a receipt identity cannot vouch for it.
 func checkStateKey(command, tip string) string {
 	return digestOf(command + "\x00" + tip)
+}
+
+// checkArgvKey digests a direct argv vector's registry identity, namespaced
+// apart from shell commands so the two forms never share a receipt.
+func checkArgvKey(argv []string, tip string) string {
+	return digestOf("argv\x00" + strings.Join(argv, "\x00") + "\x00" + tip)
 }
 
 // digestOf is the canonical SHA-256 hex digest for registry keys.

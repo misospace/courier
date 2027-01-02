@@ -25,8 +25,9 @@ const (
 	noticeBriefCancelledDoneFmt = "brief %s is cancelled; new work under this ID is rejected"
 	noticeForgeSeamless         = "forge operations are unavailable in this run"
 	noticeForgeArgs             = "forge arguments must be a JSON object"
-	noticeCheckArgs             = "check arguments must carry a command string"
+	noticeCheckArgs             = "check arguments must carry a command string or an argv array"
 	noticeCheckNUL              = "a check command must not contain a NUL byte"
+	noticeCheckPipeline         = "a check command must not be a pipeline: sh reports only the last command's exit status, so a failing producer would be certified as passing; run the verifier directly with argv instead"
 	noticeCheckLaunchFailed     = "the tracked check failed to launch; no receipt was recorded"
 	noticeSkillless             = "this run loads no skills"
 	noticeSkillArgs             = "skill tool arguments must be a JSON object carrying name"
@@ -107,6 +108,7 @@ var fixedNoticeTable = []fixedNotice{
 	{name: "dispatch.termination-unverified", text: noticeWorkerFencedFmt},
 	{name: "check.arguments", text: noticeCheckArgs},
 	{name: "check.nul-byte", text: noticeCheckNUL},
+	{name: "check.pipeline", text: noticeCheckPipeline},
 	{name: "check.launch-failed", text: noticeCheckLaunchFailed},
 	{name: "cancel_brief.arguments", text: noticeCancelArgs},
 	{name: "cancel_brief.cancelled", text: noticeBriefCancelledDoneFmt},

@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -364,6 +365,7 @@ func TestCheckCompletedRunClassification(t *testing.T) {
 		// unreadable artifact still produced its own exit status.
 		{status: protocol.ResultFailed, exitCode: 0, want: true},
 		{status: protocol.ResultFailed, exitCode: -1, want: false},
+		{status: protocol.ResultCompleted, exitCode: -1, want: false},
 		{status: protocol.ResultCancelled, exitCode: -1, want: false},
 		{status: "running", exitCode: 0, want: false},
 	} {
@@ -1345,6 +1347,156 @@ func TestCheckIsCoordinatorOnly(t *testing.T) {
 	for _, tool := range subagentTools {
 		if tool.Name == toolCheck {
 			t.Fatal("subagent toolset must not offer the check tool")
+		}
+	}
+}
+
+func checkArgvCall(argv ...string) ToolCall {
+	encoded, err := json.Marshal(map[string]any{"argv": argv})
+	if err != nil {
+		panic(err)
+	}
+	return ToolCall{ID: "call-check", Name: toolCheck, Arguments: string(encoded)}
+}
+
+func TestHasPipeline(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    bool
+	}{
+		{command: "go test ./...", want: false},
+		{command: "go test ./... | tee log", want: true},
+		{command: "false | true", want: true},
+		{command: "go test ./... |& tee log", want: true},
+		{command: "a || b", want: false},
+		{command: `echo "a | b"`, want: true},
+		{command: `echo 'a|b'`, want: true},
+		{command: `echo a\|b`, want: true},
+		{command: "echo hi # not | a pipeline", want: true},
+		{command: "echo hi; x | y", want: true},
+		{command: `echo "$(false | true)"`, want: true},
+	} {
+		if got := hasPipeline(tc.command); got != tc.want {
+			t.Errorf("hasPipeline(%q) = %v, want %v", tc.command, got, tc.want)
+		}
+	}
+}
+
+func TestCheckPipelineIsRefusedBeforeDispatch(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkCall("go test ./... | tee log"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "pipeline") || !strings.Contains(result.Content, "argv") {
+		t.Fatalf("pipeline check = %+v, want a refusal naming argv", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want the pipeline refused before any dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvShellScriptPipelineIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("sh", "-c", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "pipeline") {
+		t.Fatalf("nested sh pipeline = %+v, want a refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want the nested pipeline refused before any dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvRunsVerifierDirectlyAndReuses(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	stdoutTail := strings.Repeat("o", 4096) + "[stdout-end]"
+	stderrTail := strings.Repeat("e", 4096) + "[stderr-end]"
+	worker.ordinaryResults = []protocol.Result{
+		{Status: protocol.ResultCompleted, ExitCode: 0, StdoutTail: stdoutTail, StderrTail: stderrTail},
+	}
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	first := coordinator.runCheck(context.Background(), checkArgvCall("go", "test", "./..."), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	second := coordinator.runCheck(context.Background(), checkArgvCall("go", "test", "./..."), "", ToolResult{ToolCallID: "c2", Name: toolCheck})
+
+	checks := checkKindDispatches(worker)
+	if len(checks) != 1 {
+		t.Fatalf("check dispatches = %d, want one reused argv dispatch", len(checks))
+	}
+	if got := checks[0].task.Command; len(got) != 3 || got[0] != "go" || got[1] != "test" || got[2] != "./..." {
+		t.Fatalf("argv task command = %v, want the verifier argv with no sh layer", got)
+	}
+	if first.IsError || !strings.Contains(first.Content, "outcome: success") || !strings.Contains(second.Content, "check receipt: reused") {
+		t.Fatalf("argv checks = %+v / %+v, want fresh success then reuse", first, second)
+	}
+	for _, part := range []string{"stdout:\n" + stdoutTail, "stderr:\n" + stderrTail} {
+		if !strings.Contains(second.Content, part) {
+			t.Fatalf("reused argv content missing %q", part)
+		}
+	}
+}
+
+func TestCheckArgvRerunsWhenSnapshotTipChanges(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTips = []string{"tip-a", "tip-b"}
+	worker.ordinaryResults = []protocol.Result{
+		{Status: protocol.ResultCompleted, ExitCode: 0, StdoutTail: "first\n"},
+		{Status: protocol.ResultCompleted, ExitCode: 0, StdoutTail: "second\n"},
+	}
+	coordinator := newCheckCoordinator(t, delegator, sequenceSnapshotProvider("tip-a", "tip-b"))
+
+	first := coordinator.runCheck(context.Background(), checkArgvCall("go", "test", "./..."), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	second := coordinator.runCheck(context.Background(), checkArgvCall("go", "test", "./..."), "", ToolResult{ToolCallID: "c2", Name: toolCheck})
+	if len(checkKindDispatches(worker)) != 2 || !strings.Contains(first.Content, "first\n") || !strings.Contains(second.Content, "second\n") {
+		t.Fatalf("argv tip change = %+v / %+v, want two fresh dispatches", first, second)
+	}
+}
+
+func TestCheckMissingToolIsDistinguishedAndReusable(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	worker.ordinaryResults = []protocol.Result{
+		{Status: protocol.ResultFailed, ExitCode: 127, StderrTail: "sh: definitely-missing-tool: not found\n"},
+	}
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	first := coordinator.runCheck(context.Background(), checkCall("definitely-missing-tool"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	second := coordinator.runCheck(context.Background(), checkCall("definitely-missing-tool"), "", ToolResult{ToolCallID: "c2", Name: toolCheck})
+	if len(checkKindDispatches(worker)) != 1 {
+		t.Fatalf("check dispatches = %d, want the real 127 exit reused without rerunning", len(checkKindDispatches(worker)))
+	}
+	for i, result := range []ToolResult{first, second} {
+		if !result.IsError || !strings.Contains(result.Content, "outcome: missing-tool") {
+			t.Fatalf("check %d = %+v, want missing-tool, never a pass", i, result)
+		}
+	}
+}
+
+func TestCheckOutcomeLabel(t *testing.T) {
+	for _, tc := range []struct {
+		status   string
+		exitCode int
+		want     string
+	}{
+		{status: protocol.ResultCompleted, exitCode: 0, want: "success"},
+		{status: protocol.ResultFailed, exitCode: 1, want: "failure"},
+		{status: protocol.ResultFailed, exitCode: 126, want: "not-executable"},
+		{status: protocol.ResultFailed, exitCode: 127, want: "missing-tool"},
+		{status: protocol.ResultFailed, exitCode: -1, want: "no-exit-status"},
+		{status: protocol.ResultCancelled, exitCode: -1, want: "cancelled"},
+		{status: "running", exitCode: 0, want: "unknown-status"},
+	} {
+		if got := checkOutcomeLabel(tc.status, tc.exitCode); got != tc.want {
+			t.Errorf("checkOutcomeLabel(%q, %d) = %q, want %q", tc.status, tc.exitCode, got, tc.want)
 		}
 	}
 }
