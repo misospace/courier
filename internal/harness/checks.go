@@ -389,7 +389,7 @@ func (c *Coordinator) runCheck(ctx context.Context, call ToolCall, briefID strin
 			if err != nil {
 				c.checks.complete(entry, nil)
 				result.IsError = true
-				result.Content = safeToolError(err)
+				result.Content = c.takeWorkspaceReportPrefix() + safeToolError(err)
 				return result
 			}
 			receipt := &checkReceipt{
@@ -404,7 +404,11 @@ func (c *Coordinator) runCheck(ctx context.Context, call ToolCall, briefID strin
 				stderrTail: workerResult.StderrTail,
 			}
 			c.checks.complete(entry, receipt)
-			return renderCheckResult(receipt, true, result)
+			result = renderCheckResult(receipt, true, result)
+			// Rendered after the receipt lands so the report's validation
+			// evidence includes the check that just ran.
+			result.Content = c.takeWorkspaceReportPrefix() + result.Content
+			return result
 		}
 		entry, outcome = c.checks.claim(key, true)
 	}

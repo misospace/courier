@@ -10,7 +10,9 @@ import (
 	"testing"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
+	"github.com/misospace/courier/internal/devenv"
 	"github.com/misospace/courier/internal/executor"
+	"github.com/misospace/courier/internal/protocol"
 )
 
 // pullRequestDeclaration is the declared changes title/body a resolve-issue
@@ -695,4 +697,143 @@ func TestPreparedWorkHeadEmptyWhenNoCommits(t *testing.T) {
 	if head != "" {
 		t.Fatalf("preparedWorkHead = %q, want empty when no commits are recorded", head)
 	}
+}
+
+func newWorkspaceReportCoordinator(t *testing.T, forge ForgeOps) *Coordinator {
+	t.Helper()
+	coordinator, err := NewCoordinator(CoordinatorConfig{
+		Transport: &Gateway{BaseURL: "http://gateway.invalid"},
+		Bindings:  testBindings(),
+		Forge:     forge,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return coordinator
+}
+
+func setWorkspaceReportSnapshot(c *Coordinator, ready bool, tip string, gen uint64, state devenv.State) {
+	c.snapshotMu.Lock()
+	defer c.snapshotMu.Unlock()
+	c.snapshotReady, c.snapshotTip, c.snapshotGen, c.workspaceContractState = ready, tip, gen, state
+}
+
+func workspaceReportContains(t *testing.T, report, want string) {
+	t.Helper()
+	if !strings.Contains(report, want) {
+		t.Fatalf("workspace report missing %q:\n%s", want, report)
+	}
+}
+
+func workspaceReportNotContains(t *testing.T, report, want string) {
+	t.Helper()
+	if strings.Contains(report, want) {
+		t.Fatalf("workspace report unexpectedly contains %q:\n%s", want, report)
+	}
+}
+
+func workspaceReportToolsLine(report string) string {
+	for _, line := range strings.Split(report, "\n") {
+		if strings.Contains(line, "Tools for this role:") {
+			return line
+		}
+	}
+	return ""
+}
+
+func TestWorkspaceReportActivationOnlyTooling(t *testing.T) {
+	coordinator := newWorkspaceReportCoordinator(t, nil)
+	setWorkspaceReportSnapshot(coordinator, true, "tip-1", 2, devenv.StateApproved)
+	coordinator.recordBootstrapReceipt(BootstrapReceipt{
+		Status: BootstrapReceiptApplied,
+		Diagnostics: map[string]string{
+			"courier-mise-version":   "mise 2026.1.0",
+			"courier-mise-path":      "/usr/local/bin/mise",
+			"courier-mise-toolchain": "/usr/local/share/courier/mise-data",
+			"courier-mise-offline":   "true",
+		},
+	})
+	coordinator.storeBootstrapEnv([]string{"MISE_DATA_DIR=/tmp/xyz-secret-value", "PATH=/xyz-secret-path", "GOFLAGS=-mod=mod-secret"})
+
+	report := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
+	for _, want := range []string{"mise 2026.1.0", "/usr/local/bin/mise", "/usr/local/share/courier/mise-data", "activation", "base-PATH", "MISE_DATA_DIR", "Activated environment key names (3)"} {
+		workspaceReportContains(t, report, want)
+	}
+	for _, unwanted := range []string{"/tmp/xyz-secret-value", "/xyz-secret-path", "-mod=mod-secret"} {
+		workspaceReportNotContains(t, report, unwanted)
+	}
+}
+
+func TestWorkspaceReportMissingTooling(t *testing.T) {
+	coordinator := newWorkspaceReportCoordinator(t, nil)
+	report := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
+	workspaceReportContains(t, report, "not yet materialized")
+	workspaceReportContains(t, report, "Contract state: unknown")
+	workspaceReportContains(t, report, "not available via activation")
+	workspaceReportContains(t, report, "does not imply any command ran")
+	workspaceReportContains(t, report, "none observed yet in this incarnation")
+	workspaceReportNotContains(t, report, "courier-mise-version:")
+
+	setWorkspaceReportSnapshot(coordinator, true, "tip-1", 1, devenv.StateApproved)
+	workspaceReportContains(t, coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools()), "NOT yet proven available")
+}
+
+func TestWorkspaceReportChangedWorkspace(t *testing.T) {
+	coordinator := newWorkspaceReportCoordinator(t, nil)
+	setWorkspaceReportSnapshot(coordinator, true, "tip-1", 1, devenv.StateApproved)
+	coordinator.recordBootstrapReceipt(BootstrapReceipt{Status: BootstrapReceiptApplied, Diagnostics: map[string]string{"courier-mise-version": "mise 1.0"}})
+	coordinator.storeBootstrapEnv([]string{"OLD_KEY=old-secret-value"})
+	first := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
+	workspaceReportContains(t, first, "tip-1")
+	workspaceReportContains(t, first, "mise 1.0")
+
+	setWorkspaceReportSnapshot(coordinator, true, "tip-2", 5, devenv.StateApproved)
+	coordinator.recordBootstrapReceipt(BootstrapReceipt{Status: BootstrapReceiptApplied, Diagnostics: map[string]string{"courier-mise-version": "mise 2.0"}})
+	coordinator.storeBootstrapEnv([]string{"NEW_KEY=new-secret-value"})
+	second := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
+	for _, want := range []string{"tip-2", "Workspace generation: 5", "mise 2.0", "NEW_KEY"} {
+		workspaceReportContains(t, second, want)
+	}
+	for _, unwanted := range []string{"tip-1", "mise 1.0", "OLD_KEY", "new-secret-value"} {
+		workspaceReportNotContains(t, second, unwanted)
+	}
+}
+
+func TestWorkspaceReportRestrictedDelegatedRole(t *testing.T) {
+	coordinator := newWorkspaceReportCoordinator(t, surfaceStubForge{})
+	coordinatorReport := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
+	delegatedReport := coordinator.workspaceReport("coder", coordinator.subagentTools())
+	workspaceReportContains(t, coordinatorReport, "broker-mediated read operations only")
+	workspaceReportContains(t, coordinatorReport, "Forge: available;")
+	workspaceReportContains(t, delegatedReport, "Forge: not available to sub-agents")
+	if got := workspaceReportToolsLine(coordinatorReport); !strings.Contains(got, "forge") || !strings.Contains(got, "check") || !strings.Contains(got, "delegate") {
+		t.Fatalf("coordinator tools line = %q", got)
+	}
+	if got := workspaceReportToolsLine(delegatedReport); !strings.Contains(got, "Tools for this role: shell") || strings.Contains(got, "Tools for this role: shell,") {
+		t.Fatalf("delegated tools line = %q, want shell only", got)
+	}
+	workspaceReportContains(t, newWorkspaceReportCoordinator(t, nil).workspaceReport(RoleCoordinator, coordinator.coordinatorTools()), "Forge: unavailable.")
+}
+
+func TestWorkspaceReportEvidenceBackedChecks(t *testing.T) {
+	coordinator := newWorkspaceReportCoordinator(t, nil)
+	setWorkspaceReportSnapshot(coordinator, true, "tip-1", 3, devenv.StateAbsent)
+	coordinator.checks.mu.Lock()
+	entry := &checkEntry{key: "k1", receipt: &checkReceipt{command: "go test ./internal/harness", status: protocol.ResultCompleted, exitCode: 0, gen: 3}, done: make(chan struct{})}
+	close(entry.done)
+	coordinator.checks.entries["k1"] = entry
+	coordinator.checks.mu.Unlock()
+
+	report := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
+	// A receipt from an older generation describes a workspace that no
+	// longer exists and must not be reported as evidence for this one.
+	coordinator.checks.mu.Lock()
+	stale := &checkEntry{key: "k0", receipt: &checkReceipt{command: "stale command", status: protocol.ResultCompleted, exitCode: 0, gen: 2}, done: make(chan struct{})}
+	close(stale.done)
+	coordinator.checks.entries["k0"] = stale
+	coordinator.checks.mu.Unlock()
+	report = coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
+	workspaceReportContains(t, report, "go test ./internal/harness — exit 0, generation 3")
+	workspaceReportNotContains(t, report, "stale command")
+	workspaceReportNotContains(t, report, "mise run test")
 }
