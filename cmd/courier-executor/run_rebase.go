@@ -90,7 +90,7 @@ func runRebaseMode(ctx context.Context, report reporter, cfg config) int {
 			reason = fmt.Sprintf("%s (files: %s)", reason, strings.Join(outcome.Conflict.Files, ", "))
 		}
 		refusal := rebaseRefusalEvidence(outcome, report.red)
-		notice := report.postOutcomeNotice(ctx, executor.RebaseRefusalNote(report.cfg.RunID, refusal), outcomeNeedsDecision)
+		notice := report.postOutcomeNotice(ctx, executor.RebaseRefusalNote(report.cfg.RunID, refusal, outcome.Conflict != nil && outcome.Conflict.OversizedInput), outcomeNeedsDecision)
 		report.terminate(termination{Phase: "NeedsHuman", Result: "needs-human", ExitCode: exitNeedsHuman, Reason: reason, Outcome: outcomeNeedsDecision, Category: terminalCategoryNeedsDecision, RebaseRefusal: refusal, Notice: notice})
 		return exitNeedsHuman
 	case rebase.OutcomeRemoteHeadMoved:

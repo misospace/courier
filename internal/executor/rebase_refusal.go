@@ -29,11 +29,17 @@ func BuildRebaseRefusal(outcome rebase.Result, red *courierlog.Redactor) *courie
 
 // RebaseRefusalNote renders the human-readable pull-request note for one
 // semantic conflict. Every field is already bounded and redacted.
-func RebaseRefusalNote(runID string, refusal *courierv1alpha1.RebaseRefusalEvidence) string {
+// oversizedInput carries the engine's typed verdict, not a prose inference:
+// the reason may contain arbitrary model output, so routing must not sniff it.
+func RebaseRefusalNote(runID string, refusal *courierv1alpha1.RebaseRefusalEvidence, oversizedInput bool) string {
+	closing := "The pull request branch was left untouched; a human decision is required."
+	if oversizedInput {
+		closing = "The pull request branch was left untouched. The conflicted input was too large for a bounded resolution attempt, so the conflict needs full-context repair. This run started no worker."
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Courier could not rebase this pull request mechanically** (run %s)\n\n", runID)
 	if refusal == nil {
-		b.WriteString("The pull request branch was left untouched; a human decision is required.")
+		b.WriteString(closing)
 		return b.String()
 	}
 	if refusal.BaseRef != "" {
@@ -52,7 +58,7 @@ func RebaseRefusalNote(runID string, refusal *courierv1alpha1.RebaseRefusalEvide
 	if refusal.Explanation != "" {
 		fmt.Fprintf(&b, "- Reason: %s\n", refusal.Explanation)
 	}
-	b.WriteString("\nThe pull request branch was left untouched; a human decision is required.")
+	b.WriteString("\n" + closing)
 	return b.String()
 }
 

@@ -82,7 +82,7 @@ func preflightEventPayload(preflight harness.RebasePreflightResult) map[string]a
 	return payload
 }
 
-func (d controlPreflightDeps) postRebaseRefusalNote(ctx context.Context, refusal *courierv1alpha1.RebaseRefusalEvidence) {
+func (d controlPreflightDeps) postRebaseRefusalNote(ctx context.Context, refusal *courierv1alpha1.RebaseRefusalEvidence, oversizedInput bool) {
 	if refusal == nil || d.Broker == nil {
 		return
 	}
@@ -91,7 +91,7 @@ func (d controlPreflightDeps) postRebaseRefusalNote(ctx context.Context, refusal
 		head = "none"
 	}
 	marker := forge.CourierNoticeMarkerPrefix + "rebase-refusal:" + d.Invocation.RunName + ":" + head + " -->"
-	body := marker + "\n\n" + executor.RebaseRefusalNote(d.Invocation.RunName, refusal)
+	body := marker + "\n\n" + executor.RebaseRefusalNote(d.Invocation.RunName, refusal, oversizedInput)
 	if err := d.Broker.CommentPullRequest(ctx, body); err != nil {
 		fmt.Fprintf(os.Stderr, "courier-control: rebase refusal notice was not delivered: %v\n", err)
 	}
@@ -212,7 +212,8 @@ func (d controlPreflightDeps) semanticConflictResult(ctx context.Context, prefli
 		}
 		refusal = executor.BuildRebaseRefusal(*preflight.EngineResult, red)
 	}
-	d.postRebaseRefusalNote(ctx, refusal)
+	oversizedInput := preflight.EngineResult != nil && preflight.EngineResult.Conflict != nil && preflight.EngineResult.Conflict.OversizedInput
+	d.postRebaseRefusalNote(ctx, refusal, oversizedInput)
 	return executor.HarnessResult{
 		Kind:          courierv1alpha1.NativeResultNeedsHuman,
 		Outcome:       executor.OutcomeNeedsDecision,
