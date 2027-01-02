@@ -85,17 +85,20 @@ func (f *context7Fetcher) Fetch(ctx context.Context, req LibDocsRequest) (LibDoc
 	if len(entries) == 0 {
 		return LibDocsResult{}, errors.New("harness: libdocs: context7 returned no snippets")
 	}
+	// The search list proved only that a version is indexed; the label
+	// requires the context response's own evidence for the served version:
+	// present, valid, and verified. An explicit request must also match.
+	// Absent, unverified, or mismatched evidence is unavailable.
+	if !servedVersion.present || !servedVersion.verified || !validLibDocsVersion(servedVersion.value) {
+		return LibDocsResult{}, errors.New("harness: libdocs: context7 did not verify the served version")
+	}
 	if req.Version != "" {
-		// The search list proved the version is indexed, but the label
-		// requires the context response's own evidence: present, matching,
-		// and verified. Absent or unverified evidence is unavailable.
-		if !servedVersion.present || !versionMatches(req.Version, servedVersion.value) || !servedVersion.verified {
+		// Label with the requested spelling: Lookup's provenance check
+		// compares it exactly, and verified evidence matched it below.
+		if !versionMatches(req.Version, servedVersion.value) {
 			return LibDocsResult{}, errors.New("harness: libdocs: context7 did not verify the requested version")
 		}
-	} else if servedVersion.present {
-		if !servedVersion.verified || !validLibDocsVersion(servedVersion.value) {
-			return LibDocsResult{}, errors.New("harness: libdocs: context7 version evidence is unverified")
-		}
+	} else {
 		version = servedVersion.value
 	}
 	return LibDocsResult{

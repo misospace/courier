@@ -1993,6 +1993,15 @@ func TestRevokeIsOrderedAndIdempotent(t *testing.T) {
 	if err := c.Create(context.Background(), gatewaySecret); err != nil {
 		t.Fatal(err)
 	}
+	// The per-run libdocs API-key copy exists too: revocation must remove it
+	// with the rest of the run-only material.
+	libdocsSecret, err := topology.LibDocsSecret(run, []byte("libdocs-secret-value"), "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(context.Background(), libdocsSecret); err != nil {
+		t.Fatal(err)
+	}
 
 	done, err := control.Revoke(context.Background(), run)
 	if err != nil {
@@ -2043,6 +2052,9 @@ func TestRevokeIsOrderedAndIdempotent(t *testing.T) {
 	// of the run-only material.
 	if err := c.Get(context.Background(), client.ObjectKey{Namespace: run.Namespace, Name: topology.GatewaySecretName(run.Name)}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("gateway credential copy survived revocation: %v", err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: run.Namespace, Name: topology.LibDocsSecretName(run.Name)}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("libdocs credential copy survived revocation: %v", err)
 	}
 	if done, err := control.Revoke(context.Background(), run); err != nil || !done {
 		t.Fatalf("rerun of a completed revocation = done=%v err=%v", done, err)

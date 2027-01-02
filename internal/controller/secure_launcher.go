@@ -1054,6 +1054,7 @@ func (s *SecureControl) Revoke(ctx context.Context, run *courier.CoderRun) (bool
 		secretObject(namespace, topology.PolicySecretName(runName)),
 		secretObject(namespace, topology.CredentialsSecretName(runName)),
 		secretObject(namespace, topology.GatewaySecretName(runName)),
+		secretObject(namespace, topology.LibDocsSecretName(runName)),
 		// The materialized skill material is per-run content: the config
 		// the control pod resolved its pins against, and one content
 		// ConfigMap per pinned bundle. The bundle names come from the

@@ -5907,7 +5907,11 @@ the operator supplies a fixed Context7 REST endpoint and, optionally, an
 API-key Secret copied per run into trusted control. The adapter is bounded
 by time, entries, bytes, and requests; a fetch that ignores cancellation
 is abandoned at the timeout. Results are shown with their source and
-version as untrusted data, or reported unavailable. The control egress
+version as untrusted data, or reported unavailable. The version label
+requires verified version evidence from the context response itself, not
+only a version listed by search; for an explicit version the evidence
+must also match it. The per-run API-key copy is removed on revocation
+with the other run-only Secrets. The control egress
 policy admits only the configured endpoint's resolved IP literal on its
 port, and a search result is used only when it matches the requested
 library and, for an explicit version, lists that version.
