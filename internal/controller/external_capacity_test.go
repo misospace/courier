@@ -3,6 +3,9 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/extcap"
@@ -75,6 +78,26 @@ func TestReconcileSlotReservationFollowsPhase(t *testing.T) {
 	reconciler.reconcileSlotReservation(context.Background(), admissionRun("waiting", "local", courierv1alpha1.PhaseVerifying))
 	if gate.reserved["pool-a/waiting"] {
 		t.Fatal("Verifying run still holds its reservation, want released")
+	}
+}
+
+func TestReconcileDeletingRunReleasesReservation(t *testing.T) {
+	lane := admissionLane("local", 2)
+	lane.Spec.CapacityGroup = "pool-a"
+	run := admissionRun("waiting", "local", courierv1alpha1.PhaseRunning)
+	now := time.Now()
+	run.Finalizers = []string{"test-finalizer"}
+	run.DeletionTimestamp = &metav1.Time{Time: now}
+	client := admissionClient(t, lane, run)
+	reconciler := admissionReconciler(client)
+	gate := &reserverPosturer{admissionPosturer: admissionPosturer{postures: map[string]extcap.Posture{"pool-a": {State: extcap.StateAvailable}}}, reserved: map[string]bool{"pool-a/waiting": true}}
+	reconciler.ExternalCapacity = gate
+
+	if _, err := reconciler.Reconcile(context.Background(), admissionRequest("waiting")); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if gate.reserved["pool-a/waiting"] {
+		t.Fatal("deleting run still holds its reservation, want released")
 	}
 }
 

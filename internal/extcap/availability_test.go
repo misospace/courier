@@ -122,6 +122,28 @@ func TestSlotPolicyCalculate(t *testing.T) {
 			t.Fatalf("Calculate = %+v, want available 5 with unseen 2", got)
 		}
 	})
+	t.Run("aggregate deducts the larger of demand and unseen", func(t *testing.T) {
+		p := SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70)}
+		// One reserved run already visible in the totals: sum would
+		// double-count it (7 - 1 - 1 = 5); the larger-of rule gives 6.
+		got := p.Calculate(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1, Aggregate: true}, 1, availabilityTestBase, time.Minute)
+		if got.Available != 6 {
+			t.Fatalf("Calculate(aggregate visible) = %+v, want available 6", got)
+		}
+		// Three reservations, one visible: demand 1, unseen 3, larger
+		// wins, so two starts remain.
+		got = p.Calculate(SlotSample{ID: "s2", ObservedAt: availabilityTestBase, Active: 1, Aggregate: true}, 3, availabilityTestBase, time.Minute)
+		if got.Available != 4 {
+			t.Fatalf("Calculate(aggregate unseen) = %+v, want available 4", got)
+		}
+	})
+	t.Run("aggregate rejects visible reservation IDs", func(t *testing.T) {
+		p := SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70)}
+		got := p.Calculate(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1, Aggregate: true, VisibleReservationIDs: []string{"r1"}}, 0, availabilityTestBase, time.Minute)
+		if got.State != StateUnknown || got.Reason != ReasonInvalid {
+			t.Fatalf("Calculate(aggregate with visible IDs) = %+v, want unknown/%s", got, ReasonInvalid)
+		}
+	})
 	t.Run("future observation is invalid", func(t *testing.T) {
 		got := policy.Calculate(SlotSample{ID: "s1", ObservedAt: availabilityTestBase.Add(time.Minute)}, 0, availabilityTestBase, time.Minute)
 		if got.State != StateUnknown || got.Reason != ReasonInvalid || got.Available != 0 || got.SampleAge != 0 {

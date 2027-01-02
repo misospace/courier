@@ -403,6 +403,11 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 	if !run.DeletionTimestamp.IsZero() {
+		// A deleting run never reaches reservation reconciliation below,
+		// so release its slot here; otherwise a Claimed or Running run
+		// deleted after reserving leaks the reservation in the tracker
+		// until the process restarts.
+		r.releaseSlotReservation(ctx, &run)
 		return ctrl.Result{}, nil
 	}
 

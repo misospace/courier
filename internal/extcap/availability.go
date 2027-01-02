@@ -24,6 +24,13 @@ type SlotSample struct {
 	// VisibleReservationIDs names reservations already included in Active or
 	// Queued, so they are not deducted twice.
 	VisibleReservationIDs []string
+	// Aggregate marks counts that are engine-wide totals whose per-run
+	// visibility cannot be attributed: the producer cannot say which of
+	// its Active/Queued demand belongs to which reservation. An aggregate
+	// sample must carry no VisibleReservationIDs, and Calculate deducts
+	// max(Active+Queued, unseenReservations) instead of summing, so a
+	// reservation already visible in the totals is not counted twice.
+	Aggregate bool
 }
 
 // SlotAvailability is the computed slot view for one capacity identity.
@@ -86,9 +93,22 @@ func (p SlotPolicy) Calculate(sample SlotSample, unseenReservations int, now tim
 		return out
 	}
 	available := deduct(usable, reserved)
-	available = deduct(available, sample.Active)
-	available = deduct(available, sample.Queued)
-	available = deduct(available, unseenReservations)
+	if sample.Aggregate {
+		// Aggregate totals cannot attribute demand to reservations, so
+		// deduct the larger of observed demand and unseen reservations:
+		// summing would double-count a reservation already visible in
+		// the totals, and observed demand alone would miss starts not
+		// yet visible in the engine counts.
+		demand := sample.Active + sample.Queued
+		if unseenReservations > demand {
+			demand = unseenReservations
+		}
+		available = deduct(available, demand)
+	} else {
+		available = deduct(available, sample.Active)
+		available = deduct(available, sample.Queued)
+		available = deduct(available, unseenReservations)
+	}
 	out.Available = available
 	if available > 0 {
 		out.State, out.Reason = StateAvailable, ReasonWithinCeiling
@@ -104,6 +124,9 @@ func (p SlotPolicy) Calculate(sample SlotSample, unseenReservations int, now tim
 // duplicate visible IDs, or more visible IDs than Active and Queued can hold.
 func visibleReservations(sample SlotSample) (map[string]bool, bool) {
 	if sample.ID == "" || sample.ObservedAt.IsZero() || sample.Active < 0 || sample.Queued < 0 {
+		return nil, false
+	}
+	if sample.Aggregate && len(sample.VisibleReservationIDs) > 0 {
 		return nil, false
 	}
 	seen := make(map[string]bool, len(sample.VisibleReservationIDs))

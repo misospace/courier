@@ -234,6 +234,10 @@ func (p *prometheusProvider) ObserveSlots(ctx context.Context) (SlotSample, erro
 		ObservedAt: activeCount.observedAt,
 		Active:     activeCount.value,
 		Queued:     queuedCount.value,
+		// Engine totals are aggregate: which demand belongs to which
+		// reservation is unattributable, so the tracker deducts the
+		// larger of observed demand and unseen reservations.
+		Aggregate: true,
 	}, nil
 }
 
