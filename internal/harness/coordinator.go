@@ -2175,13 +2175,13 @@ func shellTool() ToolDef {
 func checkTool() ToolDef {
 	return ToolDef{
 		Name:        toolCheck,
-		Description: "Run one verifier on the sandbox worker as a tracked check, either as a shell command (command) or directly as an argv array. An argv check runs the verifier itself, so its own exit status decides the receipt and stdout/stderr are bounded separately by the worker; a command check runs through sh, whose exit status is only the last pipeline element's, so pipelines are refused — use argv for a verifier. An identical invocation (exact command bytes or exact argv vector) against unchanged state (snapshot tip, bootstrap environment) returns the saved receipt; state changes invalidate it. refresh:true forces a fresh dispatch; a completed plain shell run of the exact same command also invalidates the receipt.",
+		Description: "Run one verifier as a tracked check: command (shell) or argv (direct, no shell; its exit status decides the receipt). Pipelines are refused; use argv. An identical command/argv against unchanged state (tip, bootstrap env) returns the saved receipt; state changes invalidate it. refresh:true forces a fresh dispatch.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"command": map[string]any{"type": "string", "description": "The shell command to run as a tracked check. Must not be a pipeline."},
-				"argv":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "The verifier to run directly, without a shell: argv[0] is the program and the rest are its arguments."},
-				"refresh": map[string]any{"type": "boolean", "description": "Dispatch fresh, replacing any saved receipt."},
+				"command": map[string]any{"type": "string", "description": "Shell command; no pipelines."},
+				"argv":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Verifier argv, no shell."},
+				"refresh": map[string]any{"type": "boolean", "description": "Dispatch fresh."},
 			},
 		},
 	}

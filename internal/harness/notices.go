@@ -28,6 +28,7 @@ const (
 	noticeCheckArgs             = "check arguments must carry a command string or an argv array"
 	noticeCheckNUL              = "a check command must not contain a NUL byte"
 	noticeCheckPipeline         = "a check command must not be a pipeline: sh reports only the last command's exit status, so a failing producer would be certified as passing; run the verifier directly with argv instead"
+	noticeCheckShell            = "a check argv must not invoke a shell without a verifiable -c script; run the verifier directly with argv instead"
 	noticeCheckLaunchFailed     = "the tracked check failed to launch; no receipt was recorded"
 	noticeSkillless             = "this run loads no skills"
 	noticeSkillArgs             = "skill tool arguments must be a JSON object carrying name"
@@ -109,6 +110,7 @@ var fixedNoticeTable = []fixedNotice{
 	{name: "check.arguments", text: noticeCheckArgs},
 	{name: "check.nul-byte", text: noticeCheckNUL},
 	{name: "check.pipeline", text: noticeCheckPipeline},
+	{name: "check.shell", text: noticeCheckShell},
 	{name: "check.launch-failed", text: noticeCheckLaunchFailed},
 	{name: "cancel_brief.arguments", text: noticeCancelArgs},
 	{name: "cancel_brief.cancelled", text: noticeBriefCancelledDoneFmt},

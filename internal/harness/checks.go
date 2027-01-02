@@ -275,15 +275,17 @@ func (c *Coordinator) runCheck(ctx context.Context, call ToolCall, briefID strin
 				return result
 			}
 		}
-		// A shell handed a script through argv reintroduces the same
-		// masking: its -c script may itself be a pipeline.
-		if base := path.Base(args.Argv[0]); base == "sh" || base == "bash" || base == "dash" || base == "ash" {
-			for i, arg := range args.Argv {
-				if arg == "-c" && i+1 < len(args.Argv) && hasPipeline(args.Argv[i+1]) {
-					result.IsError = true
-					result.Content = noticeCheckPipeline
-					return result
-				}
+		// A shell handed a script through argv reintroduces the same masking: its -c script may itself be a pipeline.
+		if script, isShell, verifiable := extractShellScript(args.Argv); isShell {
+			if !verifiable {
+				result.IsError = true
+				result.Content = noticeCheckShell
+				return result
+			}
+			if hasPipeline(script) {
+				result.IsError = true
+				result.Content = noticeCheckPipeline
+				return result
 			}
 		}
 	} else {
@@ -531,6 +533,117 @@ func checkOutcomeLabel(status string, exitCode int) string {
 	default:
 		return "failure"
 	}
+}
+
+func isShellName(name string) bool {
+	switch path.Base(name) {
+	case "sh", "bash", "dash", "ash":
+		return true
+	}
+	return false
+}
+
+// extractShellScript returns (script, isShell, verifiable) for argv.
+// verifiable is true only for a -c script extracted from unambiguous options.
+func extractShellScript(argv []string) (string, bool, bool) {
+	if len(argv) == 0 {
+		return "", false, false
+	}
+	switch {
+	case isShellName(argv[0]):
+		script, verifiable := shellScriptFrom(argv)
+		return script, true, verifiable
+	case path.Base(argv[0]) == "env":
+		return envShellScript(argv)
+	}
+	return "", false, false
+}
+
+// shellScriptFrom parses shell option tokens; argv[0] is a shell name.
+func shellScriptFrom(argv []string) (string, bool) {
+	for i := 1; i < len(argv); i++ {
+		token := argv[i]
+		switch {
+		case token == "":
+			return "", false
+		case strings.HasPrefix(token, "+"):
+			return "", false
+		case !strings.HasPrefix(token, "-"):
+			return "", false
+		case token == "-" || token == "--":
+			return "", false
+		}
+		cluster := token[1:]
+		if !isLetterCluster(cluster) {
+			return "", false
+		}
+		switch cluster[len(cluster)-1] {
+		case 'c':
+			if strings.Contains(cluster[:len(cluster)-1], "o") || i+1 >= len(argv) {
+				return "", false
+			}
+			return argv[i+1], true
+		case 'o':
+			if strings.Contains(cluster[:len(cluster)-1], "c") || i+1 >= len(argv) {
+				return "", false
+			}
+			i++ // skip the option argument
+		default:
+			if strings.ContainsAny(cluster, "co") {
+				return "", false
+			}
+		}
+	}
+	return "", false
+}
+
+func isLetterCluster(cluster string) bool {
+	if cluster == "" {
+		return false
+	}
+	for _, r := range cluster {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+// envShellScript handles `env` wrappers, following only -i, --, and assignments.
+func envShellScript(argv []string) (string, bool, bool) {
+	for i := 1; i < len(argv); i++ {
+		token := argv[i]
+		switch {
+		case token == "-i" || token == "--":
+			continue
+		case token == "-S" || strings.HasPrefix(token, "-S") && len(token) > 2 || strings.HasPrefix(token, "--split-string"):
+			return "", true, false
+		case strings.HasPrefix(token, "-") || strings.HasPrefix(token, "+"):
+			if envMentionsShell(argv[i:]) {
+				return "", true, false
+			}
+			return "", false, false
+		case strings.Contains(token, "=") && !strings.HasPrefix(token, "="):
+			continue
+		case path.Base(token) == "env":
+			return envShellScript(argv[i:])
+		case isShellName(token):
+			script, verifiable := shellScriptFrom(argv[i:])
+			return script, true, verifiable
+		default:
+			return "", false, false
+		}
+	}
+	return "", false, false
+}
+
+func envMentionsShell(tokens []string) bool {
+	for _, token := range tokens {
+		if isShellName(token) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasPipeline reports whether a shell command contains any pipe other than `||`.
