@@ -3052,7 +3052,8 @@ and the legacy executor's classification through `internal/devenv`:
   fixed skip reason; the control pod emits a structured `workspace.bootstrap`
   receipt (status, failure reason, per-task elapsed time, exit codes,
   environment-key count, the mise executable path, version, and cache
-  location, the resolved toolchain bake and offline mode, and the bounded
+  location, the resolved toolchain bake and offline mode, the installed
+  tools observed in the materialized base, and the bounded
   stderr tails a failed task returned) through the same best-effort event
   emitter as session
   compaction, with diagnostic values validated to a fixed key set and a

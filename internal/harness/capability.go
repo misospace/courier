@@ -803,6 +803,16 @@ func (c *Coordinator) workspaceReport(role string, tools []ToolDef) string {
 				fmt.Fprintf(&b, "%s: %s\n", sanitizeExcerpt(key), sanitizeExcerpt(value))
 			}
 		}
+		if tools, ok := lastReceipt.Diagnostics["courier-mise-tools"]; ok && tools != "" {
+			entries := strings.Split(tools, ", ")
+			if len(entries) > 8 {
+				fmt.Fprintf(&b, "Activation-provided tools (installed, from approved .mise/config.toml): %s, +%d more\n", strings.Join(entries[:8], ", "), len(entries)-8)
+			} else {
+				fmt.Fprintf(&b, "Activation-provided tools (installed, from approved .mise/config.toml): %s\n", strings.Join(entries, ", "))
+			}
+		} else {
+			b.WriteString("Activation-provided tools: none observed in the applied bootstrap diagnostics\n")
+		}
 		if len(envKeys) > 32 {
 			fmt.Fprintf(&b, "Activated environment key names (%d): %s, +%d more\n", len(envKeys), strings.Join(envKeys[:32], ", "), len(envKeys)-32)
 		} else {

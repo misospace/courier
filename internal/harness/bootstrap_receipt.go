@@ -33,7 +33,7 @@ type BootstrapReceipt struct {
 	EnvKeys int
 	// Diagnostics carries the validated bootstrap-task diagnostics
 	// (courier-mise-path, courier-mise-version, courier-mise-data-dir,
-	// courier-mise-toolchain, courier-mise-offline).
+	// courier-mise-toolchain, courier-mise-offline, courier-mise-tools).
 	Diagnostics map[string]string
 	// BootstrapStderrTail is the bounded stderr tail the bootstrap task
 	// returned, when it failed; "" on success or when the task never ran.

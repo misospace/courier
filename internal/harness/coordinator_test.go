@@ -751,12 +751,13 @@ func TestWorkspaceReportActivationOnlyTooling(t *testing.T) {
 			"courier-mise-path":      "/usr/local/bin/mise",
 			"courier-mise-toolchain": "/usr/local/share/courier/mise-data",
 			"courier-mise-offline":   "true",
+			"courier-mise-tools":     "go@1.27.5, helm@4.3.3",
 		},
 	})
 	coordinator.storeBootstrapEnv([]string{"MISE_DATA_DIR=/tmp/xyz-secret-value", "PATH=/xyz-secret-path", "GOFLAGS=-mod=mod-secret"})
 
 	report := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
-	for _, want := range []string{"mise 2026.1.0", "/usr/local/bin/mise", "/usr/local/share/courier/mise-data", "activation", "base-PATH", "MISE_DATA_DIR", "Activated environment key names (3)"} {
+	for _, want := range []string{"mise 2026.1.0", "/usr/local/bin/mise", "/usr/local/share/courier/mise-data", "activation", "base-PATH", "MISE_DATA_DIR", "Activated environment key names (3)", "go@1.27.5", "helm@4.3.3", "Activation-provided tools (installed, from approved .mise/config.toml): go@1.27.5, helm@4.3.3"} {
 		workspaceReportContains(t, report, want)
 	}
 	for _, unwanted := range []string{"/tmp/xyz-secret-value", "/xyz-secret-path", "-mod=mod-secret"} {
@@ -786,11 +787,13 @@ func TestWorkspaceReportChangedWorkspace(t *testing.T) {
 	first := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
 	workspaceReportContains(t, first, "tip-1")
 	workspaceReportContains(t, first, "mise 1.0")
+	workspaceReportContains(t, first, "Activation-provided tools: none observed in the applied bootstrap diagnostics")
 
 	setWorkspaceReportSnapshot(coordinator, true, "tip-2", 5, devenv.StateApproved)
 	coordinator.recordBootstrapReceipt(BootstrapReceipt{Status: BootstrapReceiptApplied, Diagnostics: map[string]string{"courier-mise-version": "mise 2.0"}})
 	coordinator.storeBootstrapEnv([]string{"NEW_KEY=new-secret-value"})
 	second := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
+	workspaceReportContains(t, second, "Activation-provided tools: none observed in the applied bootstrap diagnostics")
 	for _, want := range []string{"tip-2", "Workspace generation: 5", "mise 2.0", "NEW_KEY"} {
 		workspaceReportContains(t, second, want)
 	}
@@ -824,7 +827,6 @@ func TestWorkspaceReportEvidenceBackedChecks(t *testing.T) {
 	coordinator.checks.entries["k1"] = entry
 	coordinator.checks.mu.Unlock()
 
-	report := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
 	// A receipt from an older generation describes a workspace that no
 	// longer exists and must not be reported as evidence for this one.
 	coordinator.checks.mu.Lock()
@@ -832,7 +834,7 @@ func TestWorkspaceReportEvidenceBackedChecks(t *testing.T) {
 	close(stale.done)
 	coordinator.checks.entries["k0"] = stale
 	coordinator.checks.mu.Unlock()
-	report = coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
+	report := coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools())
 	workspaceReportContains(t, report, "go test ./internal/harness — exit 0, generation 3")
 	workspaceReportNotContains(t, report, "stale command")
 	workspaceReportNotContains(t, report, "mise run test")

@@ -135,7 +135,9 @@ func validBaseOID(baseOID string) bool {
 // repo-controlled lines cannot override it in
 // ParseBootstrapDiagnostics. The trap preserves the original exit code via
 // `exit "$rc"` and keeps a failing diag (`courier_diag || true`) from
-// changing it; no repo code can run after the trap.
+// changing it; no repo code can run after the trap. The tools diagnostic
+// is emitted only once the script has entered the materialized base
+// (`in_src`), listing the tools mise reports as installed there.
 // Before mise resolves tools, the script runs the hermetic toolchain
 // wiring (#797): when the worker image bakes the toolchain contract, mise
 // resolves every pinned tool from the baked data dir under MISE_OFFLINE=true
@@ -172,22 +174,39 @@ func BootstrapScript(baseOID string) (string, error) {
 		// unset wiring variable.
 		"toolchain=''\n" +
 		"cache_tmp=''\n" +
+		"in_src=0\n" +
 		"courier_diag() {\n" +
 		"  printf 'courier-mise-path=%s\\n' \"$(command -v mise)\"\n" +
 		"  printf 'courier-mise-version=%s\\n' \"$(mise --version)\"\n" +
 		"  printf 'courier-mise-data-dir=%s\\n' \"${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}\"\n" +
 		"  printf 'courier-mise-toolchain=%s\\n' \"$toolchain\"\n" +
 		"  printf 'courier-mise-offline=%s\\n' \"${MISE_OFFLINE:-false}\"\n" +
+		"  if [ \"$in_src\" = 1 ]; then\n" +
+		"    tools_out=\"$(mise ls --current --installed --local --no-header 2>/dev/null || true)\"\n" +
+		"    printf '%s\\n' \"$tools_out\" | {\n" +
+		"      tools_list=''\n" +
+		"      sep=''\n" +
+		"      while read -r name version _rest; do\n" +
+		"        [ -n \"$name\" ] && [ -n \"$version\" ] && [ \"$version\" != '(missing)' ] || continue\n" +
+		"        tools_list=\"${tools_list}${sep}${name}@${version}\"\n" +
+		"        sep=', '\n" +
+		"      done\n" +
+		"      printf 'courier-mise-tools=%s\\n' \"$tools_list\"\n" +
+		"    }\n" +
+		"  fi\n" +
 		"}\n" +
 		// The trap is the single terminal emission: it runs last on success
 		// and on every failure path, preserves the original exit code, and
-		// neither a failing cleanup nor a failing diag can change it.
+		// neither a failing cleanup nor a failing diag can change it. Diag
+		// runs before cleanup so mise still sees the materialized cwd and
+		// the toolchain-cache overlay.
 		"archive=\"$(mktemp)\"\n" +
-		"trap 'rc=$?; rm -rf \"$src\" \"$archive\" \"$cache_tmp\" || true; courier_diag || true; exit \"$rc\"' EXIT\n" +
+		"trap 'rc=$?; courier_diag || true; rm -rf \"$src\" \"$archive\" \"$cache_tmp\" || true; exit \"$rc\"' EXIT\n" +
 		"git archive --format=tar -o \"$archive\" \"$base\"\n" +
 		"tar -xf \"$archive\" -C \"$src\"\n" +
 		"test -f \"$src/" + ConfigPath + "\"\n" +
 		"cd \"$src\"\n" +
+		"in_src=1\n" +
 		hermeticWiring +
 		"mise run bootstrap\n" +
 		"if [ -d \"$src/bin\" ]; then\n" +
@@ -241,11 +260,16 @@ const (
 	diagMiseDataDirKey   = "courier-mise-data-dir"
 	diagMiseToolchainKey = "courier-mise-toolchain"
 	diagMiseOfflineKey   = "courier-mise-offline"
+	diagMiseToolsKey     = "courier-mise-tools"
 )
 
 // maxDiagnosticValueBytes bounds one diagnostic value: diagnostics are
 // receipt text, never a channel for unbounded worker output.
 const maxDiagnosticValueBytes = 300
+
+// maxDiagnosticToolsBytes bounds the tools diagnostic, which legitimately
+// lists many name@version entries.
+const maxDiagnosticToolsBytes = 2048
 
 // errMalformedEnvCapture reports a record in the NUL-separated environment
 // capture that is not a well-formed KEY=VALUE pair.
@@ -253,22 +277,42 @@ var errMalformedEnvCapture = errors.New("malformed environment capture")
 
 // ParseBootstrapDiagnostics extracts the diagnostic lines the bootstrap
 // task emits — keys exactly courier-mise-path, courier-mise-version,
-// courier-mise-data-dir, courier-mise-toolchain, and courier-mise-offline
-// — from the task's stdout. Any other line, of any
-// shape, is ignored: worker output is untrusted and only these three
-// fixed-key facts are ever consumed. A value that is not printable ASCII
-// (0x20–0x7E) or that exceeds 300 bytes is dropped, never truncated. When a
-// key appears more than once, the LAST occurrence that survives validation
-// wins: the script emits its trusted diagnostics once, from its EXIT trap
-// after everything else it could ever run, so the trusted terminal emission
-// overrides anything repo code printed earlier — and a spoofed line cannot
-// override the trusted terminal emission, because it is last. The returned
-// map is possibly empty and the function never errors.
+// courier-mise-data-dir, courier-mise-toolchain, courier-mise-offline, and
+// courier-mise-tools — from the task's stdout. Any other line, of any
+// shape, is ignored: worker output is untrusted and only these fixed-key
+// facts are ever consumed. A value that is not printable ASCII (0x20–0x7E)
+// or that exceeds 300 bytes (2048 for courier-mise-tools) is dropped,
+// never truncated. The tools value is a ", "-joined list of name@version
+// entries: each entry splits at the last "@", with a non-empty name in
+// [A-Za-z0-9._/@:+~-] and a non-empty version in [A-Za-z0-9._-+], entries
+// are deduped by name (first occurrence wins) and sorted by name, and any
+// malformed entry drops the whole tools diagnostic. When a key appears
+// more than once, the LAST occurrence that survives validation wins for
+// the fixed keys: the script emits its trusted diagnostics once, from its
+// EXIT trap after everything else it could ever run, so the trusted
+// terminal emission overrides anything repo code printed earlier. The
+// tools key is authoritative instead: a present but invalid
+// courier-mise-tools line clears any earlier tools diagnostic, so an
+// empty or malformed trusted terminal emission cannot leave a spoofed
+// earlier valid line in place. The returned map is possibly empty and
+// the function never errors.
 func ParseBootstrapDiagnostics(stdout string) map[string]string {
 	diagnostics := make(map[string]string)
 	for _, line := range strings.Split(stdout, "\n") {
 		key, value, ok := strings.Cut(line, "=")
 		if !ok {
+			continue
+		}
+		if key == diagMiseToolsKey {
+			if len(value) > maxDiagnosticToolsBytes || !printableASCII(value) {
+				delete(diagnostics, key)
+				continue
+			}
+			if normalized, ok := normalizeMiseTools(value); ok {
+				diagnostics[key] = normalized
+			} else {
+				delete(diagnostics, key)
+			}
 			continue
 		}
 		switch key {
@@ -285,6 +329,60 @@ func ParseBootstrapDiagnostics(stdout string) map[string]string {
 		diagnostics[key] = value
 	}
 	return diagnostics
+}
+
+// normalizeMiseTools validates a courier-mise-tools value and returns it
+// deduped by name (first occurrence wins), sorted by name, and re-joined
+// with ", ". Any malformed entry makes the whole value invalid.
+func normalizeMiseTools(value string) (string, bool) {
+	if value == "" {
+		return "", false
+	}
+	seen := make(map[string]bool)
+	var entries []string
+	for _, entry := range strings.Split(value, ", ") {
+		idx := strings.LastIndex(entry, "@")
+		if idx < 0 {
+			return "", false
+		}
+		name, version := entry[:idx], entry[idx+1:]
+		if name == "" || version == "" || !validMiseToolName(name) || !validMiseToolVersion(version) {
+			return "", false
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		entries = append(entries, entry)
+	}
+	slices.SortFunc(entries, func(a, b string) int {
+		return strings.Compare(namePart(a), namePart(b))
+	})
+	return strings.Join(entries, ", "), true
+}
+
+func namePart(entry string) string {
+	if idx := strings.LastIndex(entry, "@"); idx >= 0 {
+		return entry[:idx]
+	}
+	return entry
+}
+
+func validMiseToolName(s string) bool { return validMiseToolChars(s, "._/@:+~-") }
+
+func validMiseToolVersion(s string) bool { return validMiseToolChars(s, "._-+") }
+
+func validMiseToolChars(s, punct string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.ContainsRune(punct, rune(c)):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // printableASCII reports whether every byte of s is printable ASCII
