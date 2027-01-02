@@ -348,44 +348,38 @@ func TestValidateCheckPrometheus(t *testing.T) {
 			"",
 		},
 		{
-			"slot queries accepted with engineCapacity",
+			"slot query accepted with engineCapacity",
 			func() CheckConfig {
 				c := prometheusCheck()
 				c.EngineCapacity = 6
-				c.SlotActiveQuery, c.SlotQueuedQuery = "active", "queued"
+				c.SlotQuery = "slot-q"
 				return c
 			}(),
 			"",
 		},
-		{"slot queries unpaired", func() CheckConfig {
+		{"slot query requires capacity source", func() CheckConfig {
 			c := prometheusCheck()
-			c.EngineCapacity = 6
-			c.SlotActiveQuery = "active"
-			return c
-		}(), "set together"},
-		{"slot queries require capacity source", func() CheckConfig {
-			c := prometheusCheck()
-			c.SlotActiveQuery, c.SlotQueuedQuery = "active", "queued"
+			c.SlotQuery = "slot-q"
 			return c
 		}(), "engineCapacity or slotCapacityURL"},
 		{
-			"slotCapacityURL with slot queries",
+			"slotCapacityURL with slot query",
 			func() CheckConfig {
 				c := prometheusCheck()
-				c.SlotActiveQuery, c.SlotQueuedQuery = "active", "queued"
+				c.SlotQuery = "slot-q"
 				c.SlotCapacityURL = "http://engine:8080/props"
 				return c
 			}(),
 			"",
 		},
-		{"slotCapacityURL without slot queries", func() CheckConfig {
+		{"slotCapacityURL without slot query", func() CheckConfig {
 			c := prometheusCheck()
 			c.SlotCapacityURL = "http://engine:8080/props"
 			return c
-		}(), "requires slot queries"},
+		}(), "requires slotQuery"},
 		{"slotCapacityURL bad scheme", func() CheckConfig {
 			c := prometheusCheck()
-			c.SlotActiveQuery, c.SlotQueuedQuery = "active", "queued"
+			c.SlotQuery = "slot-q"
 			c.SlotCapacityURL = "ftp://engine/props"
 			return c
 		}(), "http(s) URL"},

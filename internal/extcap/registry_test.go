@@ -820,26 +820,55 @@ func TestFetchDiscoversCapacity(t *testing.T) {
 		BaseURL:              "http://prom.example:9090",
 		MaxSampleAgeSeconds:  3600,
 		EngineCeilingPercent: &ceiling,
-		SlotActiveQuery:      "active",
-		SlotQueuedQuery:      "queued",
+		SlotQuery:            "slot-q",
 		SlotCapacityURL:      "http://engine:8080/props",
 	}
 	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": provider}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if _, ok := r.SlotAvailability("pool"); ok {
-		t.Fatal("SlotAvailability before discovery ok = true, want unconfigured")
+	// A configured discovery source counts as slot-configured before
+	// its first success, so admission fails closed on unknown.
+	avail, ok := r.SlotAvailability("pool")
+	if !ok || avail.State != StateUnknown {
+		t.Fatalf("pre-discovery availability = %+v, ok %v, want unknown", avail, ok)
 	}
 	if err := r.Fetch(context.Background()); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	avail, ok := r.SlotAvailability("pool")
+	avail, ok = r.SlotAvailability("pool")
 	if !ok {
 		t.Fatal("SlotAvailability ok = false, want discovered")
 	}
 	if avail.State != StateAvailable || avail.Available != 2 || avail.UsableSlots != 4 {
 		t.Fatalf("availability = %+v, want available, usable 4, available 2 from discovered capacity 6 at an 80 ceiling", avail)
+	}
+}
+
+func TestFetchSlotErrorInvalidatesRetainedSample(t *testing.T) {
+	clock := newFakeClock()
+	provider := &fakeProvider{remaining: 90}
+	ceiling := 80.0
+	cfg := testCheck("pool")
+	cfg.EngineCapacity = 6
+	cfg.EngineCeilingPercent = &ceiling
+	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": provider}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	provider.setSlot(SlotSample{ID: "pool@1", ObservedAt: clock.Now(), Active: 0, Queued: 0}, nil)
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if avail, _ := r.SlotAvailability("pool"); avail.State != StateAvailable {
+		t.Fatalf("availability = %+v, want available after a good sample", avail)
+	}
+	provider.setSlot(SlotSample{}, errors.New("boom"))
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if avail, _ := r.SlotAvailability("pool"); avail.State != StateUnknown {
+		t.Fatalf("availability = %+v, want unknown after a slot fetch error", avail)
 	}
 }
 

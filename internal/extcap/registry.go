@@ -131,14 +131,17 @@ func (r *Registry) IngestSlotSample(capacityID string, sample SlotSample) error 
 }
 
 // SlotAvailability answers the slot availability for one capacity identity;
-// ok=false means the check has no slot policy (static or discovered), so
-// the identity is gated on its percent posture alone. It is the admission
-// gate's slot seam: the same availability the snapshots and metrics expose.
+// ok=false means the check configures no slot policy, so the identity is
+// gated on its percent posture alone. A check that configures a capacity
+// discovery source counts as slot-configured before its first successful
+// discovery, so a failed discovery yields unknown rather than falling back
+// to the percent posture. It is the admission gate's slot seam: the same
+// availability the snapshots and metrics expose.
 func (r *Registry) SlotAvailability(capacityID string) (SlotAvailability, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rc := r.lookupLocked(capacityID)
-	if rc == nil || rc.availability == nil || !rc.availability.Configured() {
+	if rc == nil || rc.availability == nil || (!rc.availability.Configured() && rc.cfg.SlotCapacityURL == "") {
 		return SlotAvailability{}, false
 	}
 	return rc.availability.Availability(rc.now()), true
@@ -244,6 +247,9 @@ func (r *Registry) fetchOne(ctx context.Context, rc *runtimeCheck) error {
 	if so, ok := rc.provider.(SlotObserver); ok {
 		if sample, slotErr := so.ObserveSlots(callCtx); slotErr != nil {
 			logger.V(1).Info("external capacity slot fetch failed", "capacityID", rc.cfg.CapacityID, "provider", rc.cfg.ProviderName, "reason", "provider-error")
+			// A failed fetch is an invalid observation: drop the retained
+			// sample rather than expose its counts as fresh.
+			rc.availability.Invalidate()
 		} else {
 			slotSample, slotSampleOK = sample, true
 		}
@@ -357,7 +363,7 @@ func (r *Registry) snapshotsLocked(now time.Time) []Snapshot {
 			ResumeAt:       *rc.cfg.ResumeAtPercent,
 			Posture:        r.postureLocked(rc, now),
 			Availability:   availability,
-			SlotConfigured: rc.availability != nil && rc.availability.Configured(),
+			SlotConfigured: rc.availability != nil && (rc.availability.Configured() || rc.cfg.SlotCapacityURL != ""),
 		})
 	}
 	sort.Slice(snapshots, func(i, j int) bool {

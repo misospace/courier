@@ -163,20 +163,19 @@ type CheckConfig struct {
 	// adapter runs it as an instant query against its baseURL; providers with
 	// no query dimension reject a set value (#982).
 	Query string `json:"query,omitempty" yaml:"query,omitempty"`
-	// SlotActiveQuery and SlotQueuedQuery are prometheus-only instant
-	// queries returning the engine's active and queued slot counts. When
-	// both are set, each poll ingests a SlotSample built from them; they
-	// must be set together and require engineCapacity, so the slot tracker
-	// has a policy to calculate against. A percent query alone cannot
-	// distinguish one free slot from several (#1243).
-	SlotActiveQuery string `json:"slotActiveQuery,omitempty" yaml:"slotActiveQuery,omitempty"`
-	SlotQueuedQuery string `json:"slotQueuedQuery,omitempty" yaml:"slotQueuedQuery,omitempty"`
+	// SlotQuery is a prometheus-only instant query returning exactly two
+	// series, one labeled kind="active" and one kind="queued", carrying
+	// the engine's active and queued slot counts. One query means both
+	// readings share one evaluation instant, so a request moving between
+	// queues cannot be missed by a pair of separate polls. A percent
+	// query alone cannot distinguish one free slot from several (#1243).
+	SlotQuery string `json:"slotQuery,omitempty" yaml:"slotQuery,omitempty"`
 	// SlotCapacityURL is a JSON endpoint that self-describes the engine's
 	// total seat count (for example the engine's /props, which reports
 	// max_num_seqs or parallel). When set, the registry discovers the
 	// capacity from it on each poll, so a model swap or a capacity change
 	// needs no config edit; an explicit engineCapacity overrides it.
-	// Requires slot queries, and is Prometheus-only like them.
+	// Requires SlotQuery, and is Prometheus-only like it.
 	SlotCapacityURL string `json:"slotCapacityURL,omitempty" yaml:"slotCapacityURL,omitempty"`
 	// MaxSampleAgeSeconds bounds how old a prometheus query result may be:
 	// the adapter fails a reading closed as stale once the result's own

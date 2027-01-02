@@ -163,26 +163,22 @@ func ValidateCheck(cfg *CheckConfig) error {
 	} else if cfg.Query != "" {
 		return fmt.Errorf("%s: provider %q does not read a query expression", name, cfg.ProviderName)
 	}
-	cfg.SlotActiveQuery = strings.TrimSpace(cfg.SlotActiveQuery)
-	cfg.SlotQueuedQuery = strings.TrimSpace(cfg.SlotQueuedQuery)
+	cfg.SlotQuery = strings.TrimSpace(cfg.SlotQuery)
 	cfg.SlotCapacityURL = strings.TrimSpace(cfg.SlotCapacityURL)
-	if (cfg.SlotActiveQuery == "") != (cfg.SlotQueuedQuery == "") {
-		return fmt.Errorf("%s: slotActiveQuery and slotQueuedQuery must be set together", name)
-	}
-	if cfg.SlotActiveQuery != "" {
+	if cfg.SlotQuery != "" {
 		if cfg.ProviderName != ProviderPrometheus {
 			return fmt.Errorf("%s: provider %q does not read slot queries", name, cfg.ProviderName)
 		}
 		if cfg.EngineCapacity == 0 && cfg.SlotCapacityURL == "" {
-			return fmt.Errorf("%s: slot queries require engineCapacity or slotCapacityURL", name)
+			return fmt.Errorf("%s: slotQuery requires engineCapacity or slotCapacityURL", name)
 		}
 	}
 	if cfg.SlotCapacityURL != "" {
 		if cfg.ProviderName != ProviderPrometheus {
 			return fmt.Errorf("%s: provider %q does not read slot capacity", name, cfg.ProviderName)
 		}
-		if cfg.SlotActiveQuery == "" {
-			return fmt.Errorf("%s: slotCapacityURL requires slot queries", name)
+		if cfg.SlotQuery == "" {
+			return fmt.Errorf("%s: slotCapacityURL requires slotQuery", name)
 		}
 		if err := validateSlotCapacityURL(name, cfg.SlotCapacityURL); err != nil {
 			return err

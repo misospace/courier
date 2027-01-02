@@ -373,19 +373,15 @@ func TestPrometheusOversizedBody(t *testing.T) {
 	}
 }
 
+func promSlotBody(ts int64, active, queued string) string {
+	return fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"kind":"active"},"value":[%d,"%s"]},{"metric":{"kind":"queued"},"value":[%d,"%s"]}]}}`, ts, active, ts, queued)
+}
+
 func TestPrometheusObserveSlots(t *testing.T) {
 	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Query().Get("query") {
-		case "active-q":
-			fmt.Fprint(w, promVectorBody(time.Now().Unix(), "3"))
-		case "queued-q":
-			fmt.Fprint(w, promVectorBody(time.Now().Unix(), "1"))
-		default:
-			http.Error(w, "unexpected query", http.StatusBadRequest)
-		}
+		fmt.Fprint(w, promSlotBody(time.Now().Unix(), "3", "1"))
 	}, func(cfg *CheckConfig) {
-		cfg.SlotActiveQuery = "active-q"
-		cfg.SlotQueuedQuery = "queued-q"
+		cfg.SlotQuery = "slot-q"
 	})
 	sample, err := p.ObserveSlots(context.Background())
 	if err != nil {
@@ -401,17 +397,34 @@ func TestPrometheusObserveSlots(t *testing.T) {
 
 func TestPrometheusObserveSlotsFractionalCountIsInvalid(t *testing.T) {
 	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("query") == "active-q" {
-			fmt.Fprint(w, promVectorBody(time.Now().Unix(), "2.5"))
-			return
-		}
-		fmt.Fprint(w, promVectorBody(time.Now().Unix(), "0"))
+		fmt.Fprint(w, promSlotBody(time.Now().Unix(), "2.5", "0"))
 	}, func(cfg *CheckConfig) {
-		cfg.SlotActiveQuery = "active-q"
-		cfg.SlotQueuedQuery = "queued-q"
+		cfg.SlotQuery = "slot-q"
 	})
 	if _, err := p.ObserveSlots(context.Background()); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("ObserveSlots error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestPrometheusObserveSlotsMissingKindIsInvalid(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"kind":"active"},"value":[%d,"3"]}]}}`, time.Now().Unix())
+	}, func(cfg *CheckConfig) {
+		cfg.SlotQuery = "slot-q"
+	})
+	if _, err := p.ObserveSlots(context.Background()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ObserveSlots error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestPrometheusObserveSlotsStaleReading(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, promSlotBody(time.Now().Add(-2*time.Hour).Unix(), "1", "0"))
+	}, func(cfg *CheckConfig) {
+		cfg.SlotQuery = "slot-q"
+	})
+	if _, err := p.ObserveSlots(context.Background()); !errors.Is(err, ErrStaleObservation) {
+		t.Fatalf("ObserveSlots error = %v, want ErrStaleObservation", err)
 	}
 }
 
@@ -449,17 +462,5 @@ func TestPrometheusObserveCapacity(t *testing.T) {
 				t.Fatalf("capacity = %d, want %d", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestPrometheusObserveSlotsStaleReading(t *testing.T) {
-	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, promVectorBody(time.Now().Add(-2*time.Hour).Unix(), "1"))
-	}, func(cfg *CheckConfig) {
-		cfg.SlotActiveQuery = "active-q"
-		cfg.SlotQueuedQuery = "queued-q"
-	})
-	if _, err := p.ObserveSlots(context.Background()); !errors.Is(err, ErrStaleObservation) {
-		t.Fatalf("ObserveSlots error = %v, want ErrStaleObservation", err)
 	}
 }

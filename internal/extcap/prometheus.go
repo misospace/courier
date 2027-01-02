@@ -119,70 +119,143 @@ func (p *prometheusProvider) Observe(ctx context.Context) (Observation, error) {
 // percent or slot: a result stamped ahead of the clock or older than
 // MaxSampleAgeSeconds fails closed, exactly as for the percent path.
 func (p *prometheusProvider) promQueryValue(ctx context.Context, query string) (time.Time, float64, error) {
+	document, err := p.promFetch(ctx, query)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	ts, value, err := parsePromResult(document.Data)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	evaluatedAt, err := p.freshnessCheckedTime(ts)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	return evaluatedAt, value, nil
+}
+
+// promFetch runs one instant query and returns its response document.
+func (p *prometheusProvider) promFetch(ctx context.Context, query string) (promResponse, error) {
 	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + promQueryPath
 	endpoint += "?" + url.Values{"query": []string{query}}.Encode()
 	bearer := ""
 	if p.cfg.CredentialSecretName != "" {
 		token, err := p.lookup(ctx, p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey)
 		if err != nil {
-			return time.Time{}, 0, fmt.Errorf("prometheus: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
+			return promResponse{}, fmt.Errorf("prometheus: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
 		}
 		bearer = "Bearer " + token
 	}
 	var document promResponse
 	if err := fetchQuotaDocument(ctx, p.client, endpoint, "prometheus", bearer, maxPrometheusResponseBytes, &document); err != nil {
-		return time.Time{}, 0, err
+		return promResponse{}, err
 	}
 	if document.Status != "success" {
-		return time.Time{}, 0, fmt.Errorf("prometheus: query returned status %q", document.Status)
+		return promResponse{}, fmt.Errorf("prometheus: query returned status %q", document.Status)
 	}
-	ts, value, err := parsePromResult(document.Data)
-	if err != nil {
-		return time.Time{}, 0, err
-	}
+	return document, nil
+}
+
+// freshnessCheckedTime validates one evaluation timestamp against the
+// clock and the MaxSampleAgeSeconds bound, returning it as a time.
+func (p *prometheusProvider) freshnessCheckedTime(ts float64) (time.Time, error) {
 	evaluatedAt, ok := promSampleTime(ts)
 	if !ok {
-		return time.Time{}, 0, fmt.Errorf("%w: result timestamp %v is not a plausible Unix time", ErrInvalid, ts)
+		return time.Time{}, fmt.Errorf("%w: result timestamp %v is not a plausible Unix time", ErrInvalid, ts)
 	}
 	if ahead := time.Until(evaluatedAt); ahead > promFutureSkew {
-		return time.Time{}, 0, fmt.Errorf("%w: result is stamped %s ahead of this clock", ErrInvalid, ahead.Round(time.Second))
+		return time.Time{}, fmt.Errorf("%w: result is stamped %s ahead of this clock", ErrInvalid, ahead.Round(time.Second))
 	}
 	maxAge := time.Duration(p.cfg.MaxSampleAgeSeconds) * time.Second
 	if age := time.Since(evaluatedAt); age > maxAge {
-		return time.Time{}, 0, fmt.Errorf("%w: result was evaluated %s ago, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
+		return time.Time{}, fmt.Errorf("%w: result was evaluated %s ago, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
 	}
-	return evaluatedAt, value, nil
+	return evaluatedAt, nil
 }
 
-// ObserveSlots reads the active and queued slot counts from the check's slot
-// queries and returns one sample. Both readings must be finite, nonnegative
-// integers inside the freshness bounds; any failure returns no sample, so
-// the Registry ingests nothing and the tracker ages fail-closed. The sample
-// ID is the active reading's evaluation instant, unique per poll because
-// Prometheus stamps each evaluation with its own time.
+// promVectorSeries is one instant-vector result series with its labels.
+type promVectorSeries struct {
+	Metric map[string]string `json:"metric"`
+	Value  json.RawMessage   `json:"value"`
+}
+
+// ObserveSlots reads the active and queued slot counts from the check's
+// single slot query and returns one sample. One query means both readings
+// share one evaluation instant, so a request moving between queues cannot
+// be missed. The result must carry exactly one kind="active" and one
+// kind="queued" series, both finite nonnegative integers inside the
+// freshness bounds; any failure returns no sample, so the Registry
+// ingests nothing and invalidates the retained view fail-closed.
 func (p *prometheusProvider) ObserveSlots(ctx context.Context) (SlotSample, error) {
-	activeAt, active, err := p.promQueryValue(ctx, p.cfg.SlotActiveQuery)
+	document, err := p.promFetch(ctx, p.cfg.SlotQuery)
 	if err != nil {
 		return SlotSample{}, err
 	}
-	_, queued, err := p.promQueryValue(ctx, p.cfg.SlotQueuedQuery)
+	if document.Data.ResultType != "vector" {
+		return SlotSample{}, fmt.Errorf("%w: slot query returned resultType %q, want vector", ErrInvalid, document.Data.ResultType)
+	}
+	var series []promVectorSeries
+	if err := json.Unmarshal(document.Data.Result, &series); err != nil {
+		return SlotSample{}, fmt.Errorf("%w: slot query result is malformed", ErrInvalid)
+	}
+	var active, queued *promVectorSeries
+	for i := range series {
+		switch series[i].Metric["kind"] {
+		case "active":
+			if active != nil {
+				return SlotSample{}, fmt.Errorf("%w: slot query returned duplicate kind=active series", ErrInvalid)
+			}
+			active = &series[i]
+		case "queued":
+			if queued != nil {
+				return SlotSample{}, fmt.Errorf("%w: slot query returned duplicate kind=queued series", ErrInvalid)
+			}
+			queued = &series[i]
+		default:
+			return SlotSample{}, fmt.Errorf("%w: slot query series has no kind label", ErrInvalid)
+		}
+	}
+	if active == nil || queued == nil {
+		return SlotSample{}, fmt.Errorf("%w: slot query must return exactly one kind=active and one kind=queued series", ErrInvalid)
+	}
+	activeCount, err := p.slotCount(active)
 	if err != nil {
 		return SlotSample{}, err
 	}
-	activeCount, ok := promCount(active)
-	if !ok {
-		return SlotSample{}, fmt.Errorf("%w: active slot count %v is not a nonnegative integer", ErrInvalid, active)
+	queuedCount, err := p.slotCount(queued)
+	if err != nil {
+		return SlotSample{}, err
 	}
-	queuedCount, ok := promCount(queued)
-	if !ok {
-		return SlotSample{}, fmt.Errorf("%w: queued slot count %v is not a nonnegative integer", ErrInvalid, queued)
+	if activeCount.observedAt != queuedCount.observedAt {
+		return SlotSample{}, fmt.Errorf("%w: slot readings carry different evaluation times", ErrInvalid)
 	}
 	return SlotSample{
-		ID:         fmt.Sprintf("%s@%d", p.cfg.CapacityID, activeAt.UnixNano()),
-		ObservedAt: activeAt,
-		Active:     activeCount,
-		Queued:     queuedCount,
+		ID:         fmt.Sprintf("%s@%d", p.cfg.CapacityID, activeCount.observedAt.UnixNano()),
+		ObservedAt: activeCount.observedAt,
+		Active:     activeCount.value,
+		Queued:     queuedCount.value,
 	}, nil
+}
+
+type slotReading struct {
+	value      int
+	observedAt time.Time
+}
+
+func (p *prometheusProvider) slotCount(series *promVectorSeries) (slotReading, error) {
+	ts, value, err := parseSamplePair(series.Value)
+	if err != nil {
+		return slotReading{}, err
+	}
+	observedAt, err := p.freshnessCheckedTime(ts)
+	if err != nil {
+		return slotReading{}, err
+	}
+	count, ok := promCount(value)
+	if !ok {
+		return slotReading{}, fmt.Errorf("%w: slot count %v is not a nonnegative integer", ErrInvalid, value)
+	}
+	return slotReading{value: count, observedAt: observedAt}, nil
 }
 
 // promCount converts a Prometheus count reading to an int, rejecting

@@ -229,6 +229,16 @@ func NewSlotTrackerWithClock(capacityID string, policy SlotPolicy, maxAge time.D
 	}
 }
 
+// Invalidate drops the retained sample so availability goes unknown
+// instead of reusing old counts. The poller calls it when a slot fetch
+// fails: an invalid or ambiguous reading must not leave the previous
+// sample exposed as if it were fresh.
+func (t *SlotTracker) Invalidate() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.last, t.lastVisible = nil, nil
+}
+
 // SetCapacity applies a discovered engine seat count to the policy. A
 // non-positive value is ignored: a bad discovery must never clear a good
 // capacity. The change takes effect on the next Availability calculation
