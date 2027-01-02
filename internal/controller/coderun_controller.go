@@ -643,6 +643,15 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// before the status write, so a start admitted here counts against the
 	// engine ceiling before it launches rather than on a later reconcile.
 	if err := r.reserveSlotReservation(ctx, &run, lane.CapacityIdentity()); err != nil {
+		if errors.Is(err, errSlotAdmissionExhausted) {
+			// The atomic admission lost the race for the last start: the
+			// source claim is not kept, and the run waits for the next
+			// pass instead of holding a claim it cannot launch.
+			if releaseErr := adapter.Release(ctx, item); releaseErr != nil {
+				return ctrl.Result{}, errors.Join(err, releaseErr)
+			}
+			return ctrl.Result{RequeueAfter: capacityRequeueDelay}, nil
+		}
 		return ctrl.Result{}, err
 	}
 	before := run.DeepCopy()
@@ -1352,6 +1361,10 @@ func preLaunch(ctx context.Context, adapter source.Adapter, item source.WorkItem
 // no-progress, and abandonCIRepairAttempt on terminalization — end the
 // attempt and settle its fence.
 func (r *CoderRunReconciler) rejectClaim(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem, cause error) error {
+	// The run is Claimed here, so it holds a slot reservation; drop it
+	// before the stale-work delete, or a deleted run leaks the
+	// reservation in the tracker until the process restarts.
+	r.releaseSlotReservation(ctx, run)
 	releaseErr := adapter.Release(ctx, item)
 	if errors.Is(cause, source.ErrStaleWork) {
 		// No settlement is recorded here: the source itself has invalidated
@@ -1397,9 +1410,21 @@ type slotReserver interface {
 	ReleaseSlot(capacityID, reservationID string) error
 }
 
+// slotAdmitter is the atomic admission half of the slot seam: a gate that
+// implements it checks availability and records the reservation under one
+// lock, so two runs cannot both take the last start.
+type slotAdmitter interface {
+	AdmitSlot(capacityID, reservationID string) error
+}
+
+// errSlotAdmissionExhausted reports that the atomic admission found no
+// start available at the decision instant; the caller releases the
+// source claim and requeues instead of writing Claimed.
+var errSlotAdmissionExhausted = errors.New("slot admission exhausted")
+
 // reserveSlotReservation records the run's slot reservation at the
-// admission decision. A duplicate (already reserved) or undiscovered
-// capacity is not an error: the gate already decided admission, and the
+// admission decision, atomically when the gate admits. A duplicate
+// (already reserved) or undiscovered capacity is not an error: the
 // reconcile-time reservation reconciliation converges. Any other error
 // fails the claim before the status write.
 func (r *CoderRunReconciler) reserveSlotReservation(ctx context.Context, run *courierv1alpha1.CoderRun, capacityID string) error {
@@ -1412,6 +1437,19 @@ func (r *CoderRunReconciler) reserveSlotReservation(ctx context.Context, run *co
 		if _, configured := sg.SlotAvailability(capacityID); !configured {
 			return nil
 		}
+	}
+	if admitter, ok := r.ExternalCapacity.(slotAdmitter); ok {
+		if err := admitter.AdmitSlot(capacityID, run.Name); err != nil {
+			switch {
+			case errors.Is(err, extcap.ErrCapacityExhausted):
+				return errSlotAdmissionExhausted
+			case errors.Is(err, extcap.ErrDuplicateReservation), errors.Is(err, extcap.ErrNoEngineCapacity):
+				return nil
+			default:
+				return err
+			}
+		}
+		return nil
 	}
 	if err := reserver.ReserveSlot(capacityID, run.Name); err != nil && !errors.Is(err, extcap.ErrDuplicateReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) {
 		return err

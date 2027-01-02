@@ -202,6 +202,10 @@ var (
 	ErrInvalidSample        = errors.New("extcap: invalid sample")
 	ErrDuplicateSample      = errors.New("extcap: duplicate sample")
 	ErrStaleSample          = errors.New("extcap: stale sample")
+	// ErrCapacityExhausted reports an admission attempt against a
+	// ceiling with no start available. Admit refuses it; Reserve,
+	// which only records an already-admitted start, never does.
+	ErrCapacityExhausted = errors.New("extcap: capacity exhausted")
 )
 
 // SlotTracker owns outstanding reservations and the latest accepted sample
@@ -408,6 +412,14 @@ func (t *SlotTracker) Availability(now time.Time) SlotAvailability {
 func (t *SlotTracker) AvailabilityExcluding(now time.Time, excludeID string) SlotAvailability {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.availabilityExcludingLocked(now, excludeID)
+}
+
+// availabilityExcludingLocked computes the view as if excludeID did not
+// exist: it drops that reservation from the unseen count and, when the
+// retained sample already shows it in Active, from the observed demand
+// too. The caller must hold t.mu.
+func (t *SlotTracker) availabilityExcludingLocked(now time.Time, excludeID string) SlotAvailability {
 	if t.discovered && now.Sub(t.discoveredAt) > t.maxAge {
 		return SlotAvailability{
 			CapacityID:              t.capacityID,
@@ -420,7 +432,11 @@ func (t *SlotTracker) AvailabilityExcluding(now time.Time, excludeID string) Slo
 	}
 	var result SlotAvailability
 	if t.last == nil {
-		result = t.policy.Calculate(SlotSample{}, len(t.outstanding), now, t.maxAge)
+		unseen := len(t.outstanding)
+		if excludeID != "" && t.outstanding[excludeID] {
+			unseen--
+		}
+		result = t.policy.Calculate(SlotSample{}, unseen, now, t.maxAge)
 	} else {
 		unseen := 0
 		for id := range t.outstanding {
@@ -428,8 +444,48 @@ func (t *SlotTracker) AvailabilityExcluding(now time.Time, excludeID string) Slo
 				unseen++
 			}
 		}
-		result = t.policy.Calculate(*t.last, unseen, now, t.maxAge)
+		sample := *t.last
+		if excludeID != "" && t.lastVisible[excludeID] && sample.Active > 0 {
+			// Drop the excluded reservation from both the demand and the
+			// visible set: keeping its ID while Active drops would make
+			// the copy intrinsically invalid (more visible IDs than
+			// occupied slots).
+			sample.Active--
+			visible := make([]string, 0, len(sample.VisibleReservationIDs))
+			for _, id := range sample.VisibleReservationIDs {
+				if id != excludeID {
+					visible = append(visible, id)
+				}
+			}
+			sample.VisibleReservationIDs = visible
+		}
+		result = t.policy.Calculate(sample, unseen, now, t.maxAge)
 	}
 	result.CapacityID = t.capacityID
 	return result
+}
+
+// Admit records a reservation only when a start is currently available,
+// atomically under the tracker lock: the availability check and the
+// recording cannot be interleaved with another admission, so two runs
+// cannot both take the last start. A duplicate id reports
+// ErrDuplicateReservation (already held); a ceiling with no start
+// available fails with ErrCapacityExhausted.
+func (t *SlotTracker) Admit(id string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.policy.hasEngineCapacity() {
+		return ErrNoEngineCapacity
+	}
+	if id == "" {
+		return ErrInvalidReservation
+	}
+	if t.outstanding[id] {
+		return ErrDuplicateReservation
+	}
+	if t.availabilityExcludingLocked(t.now(), "").Available <= 0 {
+		return ErrCapacityExhausted
+	}
+	t.outstanding[id] = true
+	return nil
 }

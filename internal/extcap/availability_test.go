@@ -238,6 +238,46 @@ func TestSlotTrackerReservationExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestSlotTrackerAdmitIsAtomic(t *testing.T) {
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 1, CeilingPercent: percent(100)}, time.Minute,
+		func() time.Time { return availabilityTestBase })
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase}); err != nil {
+		t.Fatalf("Ingest(s1): %v", err)
+	}
+	if err := tracker.Admit("run-a"); err != nil {
+		t.Fatalf("first Admit: %v", err)
+	}
+	if err := tracker.Admit("run-b"); !errors.Is(err, ErrCapacityExhausted) {
+		t.Fatalf("second Admit error = %v, want ErrCapacityExhausted", err)
+	}
+	if err := tracker.Admit("run-a"); !errors.Is(err, ErrDuplicateReservation) {
+		t.Fatalf("duplicate Admit error = %v, want ErrDuplicateReservation", err)
+	}
+	if err := tracker.Release("run-a"); err != nil {
+		t.Fatalf("Release(run-a): %v", err)
+	}
+	if err := tracker.Admit("run-b"); err != nil {
+		t.Fatalf("Admit after release: %v", err)
+	}
+}
+
+func TestSlotTrackerAvailabilityExcludingVisibleReservation(t *testing.T) {
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 1, CeilingPercent: percent(100)}, time.Minute,
+		func() time.Time { return availabilityTestBase })
+	if err := tracker.Reserve("run-a"); err != nil {
+		t.Fatalf("Reserve(run-a): %v", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Active: 1, VisibleReservationIDs: []string{"run-a"}}); err != nil {
+		t.Fatalf("Ingest(s1): %v", err)
+	}
+	if got := tracker.Availability(availabilityTestBase); got.Available != 0 {
+		t.Fatalf("Availability = %+v, want exhausted by the visible reservation", got)
+	}
+	if got := tracker.AvailabilityExcluding(availabilityTestBase, "run-a"); got.Available != 1 {
+		t.Fatalf("AvailabilityExcluding(run-a) = %+v, want 1: the run's own visible demand must not block its recheck", got)
+	}
+}
+
 func TestSlotTrackerIngestRejection(t *testing.T) {
 	seeded := func(t *testing.T) *SlotTracker {
 		t.Helper()

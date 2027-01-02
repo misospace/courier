@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 
 	courierv1alpha1 "github.com/misospace/courier/api/v1alpha1"
 	"github.com/misospace/courier/internal/extcap"
+	"github.com/misospace/courier/internal/source"
 )
 
 type admissionPosturer struct {
@@ -233,5 +235,85 @@ func TestCiparkCapacityAvailableHonorsExternalCapacity(t *testing.T) {
 	}
 	if !available {
 		t.Fatal("ciparkCapacityAvailable() = false, want true once external capacity recovers")
+	}
+}
+
+// admittingPosturer is a reserverPosturer that also reports slot
+// availability and admits atomically, so the admission-decision reserve
+// is testable without a registry.
+type admittingPosturer struct {
+	reserverPosturer
+	availabilities map[string]extcap.SlotAvailability
+	admitBlocked   bool
+}
+
+func (p *admittingPosturer) SlotAvailability(capacityID string) (extcap.SlotAvailability, bool) {
+	availability, ok := p.availabilities[capacityID]
+	return availability, ok
+}
+
+func (p *admittingPosturer) AdmitSlot(capacityID, reservationID string) error {
+	if p.admitBlocked {
+		return extcap.ErrCapacityExhausted
+	}
+	return p.ReserveSlot(capacityID, reservationID)
+}
+
+func TestReserveSlotReservationAdmitsAtomically(t *testing.T) {
+	lane := admissionLane("local", 2)
+	lane.Spec.CapacityGroup = "pool-a"
+	client := admissionClient(t, lane)
+	reconciler := admissionReconciler(client)
+	gate := &admittingPosturer{
+		reserverPosturer: reserverPosturer{admissionPosturer: admissionPosturer{postures: map[string]extcap.Posture{"pool-a": {State: extcap.StateAvailable}}}},
+		availabilities:   map[string]extcap.SlotAvailability{"pool-a": {State: extcap.StateAvailable, Reason: extcap.ReasonWithinCeiling}},
+	}
+	reconciler.ExternalCapacity = gate
+
+	if err := reconciler.reserveSlotReservation(context.Background(), admissionRun("waiting", "local", courierv1alpha1.PhasePending), "pool-a"); err != nil {
+		t.Fatalf("reserveSlotReservation() error = %v", err)
+	}
+	if !gate.reserved["pool-a/waiting"] {
+		t.Fatal("admission did not record a reservation")
+	}
+
+	gate.admitBlocked = true
+	if err := reconciler.reserveSlotReservation(context.Background(), admissionRun("other", "local", courierv1alpha1.PhasePending), "pool-a"); !errors.Is(err, errSlotAdmissionExhausted) {
+		t.Fatalf("exhausted reserve error = %v, want errSlotAdmissionExhausted", err)
+	}
+	if gate.reserved["pool-a/other"] {
+		t.Fatal("exhausted admission recorded a reservation, want none")
+	}
+}
+
+func TestRejectClaimReleasesSlotReservation(t *testing.T) {
+	lane := admissionLane("local", 2)
+	lane.Spec.CapacityGroup = "pool-a"
+	run := admissionRun("waiting", "local", courierv1alpha1.PhaseClaimed)
+	client := admissionClient(t, lane, run)
+	reconciler := admissionReconciler(client)
+	gate := &reserverPosturer{admissionPosturer: admissionPosturer{postures: map[string]extcap.Posture{"pool-a": {State: extcap.StateAvailable}}}, reserved: map[string]bool{"pool-a/waiting": true}}
+	reconciler.ExternalCapacity = gate
+
+	// Retryable rollback: the cause is joined back to the caller, the
+	// phase returns to Pending, and the slot is freed.
+	adapter := &admissionSource{}
+	if err := reconciler.rejectClaim(context.Background(), run, adapter, source.WorkItem{ID: "waiting"}, errors.New("launch failed")); err == nil {
+		t.Fatal("retryable rejectClaim error = nil, want the cause joined")
+	}
+	if run.Status.Phase != courierv1alpha1.PhasePending {
+		t.Fatalf("phase = %q, want Pending after retryable rejectClaim", run.Status.Phase)
+	}
+	if gate.reserved["pool-a/waiting"] {
+		t.Fatal("retryable rejectClaim kept the slot reservation, want released")
+	}
+
+	// Stale-work delete: the reservation is freed before the run goes.
+	gate.reserved["pool-a/waiting"] = true
+	if err := reconciler.rejectClaim(context.Background(), admissionRun("waiting", "local", courierv1alpha1.PhaseClaimed), adapter, source.WorkItem{ID: "waiting"}, source.ErrStaleWork); err == nil {
+		t.Fatal("stale rejectClaim error = nil, want the stale cause joined")
+	}
+	if gate.reserved["pool-a/waiting"] {
+		t.Fatal("stale rejectClaim kept the slot reservation, want released")
 	}
 }

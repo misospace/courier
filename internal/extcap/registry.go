@@ -154,6 +154,20 @@ func (r *Registry) SlotAvailabilityExcluding(capacityID, excludeReservationID st
 	return rc.availability.AvailabilityExcluding(rc.now(), excludeReservationID), true
 }
 
+// AdmitSlot records a reservation only when a start is currently available,
+// atomically under the tracker lock, so two concurrent admissions cannot
+// both take the last start. Use it at the admission decision; ReserveSlot
+// only records an already-admitted start.
+func (r *Registry) AdmitSlot(capacityID, reservationID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rc := r.lookupLocked(capacityID)
+	if rc == nil || rc.availability == nil {
+		return fmt.Errorf("extcap: unknown capacityID %q", capacityID)
+	}
+	return rc.availability.Admit(reservationID)
+}
+
 // ReserveSlot records an outstanding reservation for one capacity identity.
 func (r *Registry) ReserveSlot(capacityID, reservationID string) error {
 	r.mu.Lock()
