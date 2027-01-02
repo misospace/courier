@@ -208,6 +208,15 @@ type SecureConfig struct {
 	// never a lane role.
 	CompletionAdvisoryMode  string
 	CompletionAdvisoryModel string
+	// LibDocsURL and LibDocsSource carry the deployment's trusted
+	// library-documentation adapter (#1255) into every control pod.
+	// LibDocsKeySecret names the deployment Secret holding the API key
+	// (namespace/name) and LibDocsKeyName its key; both empty disables
+	// authentication, and an empty URL disables the adapter.
+	LibDocsURL       string
+	LibDocsSource    string
+	LibDocsKeySecret string
+	LibDocsKeyName   string
 	// LiveProbes enables the multi-node live deny/allow probe phase. Tests
 	// against envtest opt out explicitly; production defaults to true.
 	LiveProbes bool

@@ -3,6 +3,8 @@ package harness
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -246,14 +248,113 @@ func TestLibDocsRequestCountExhaustionIsUnavailable(t *testing.T) {
 	}
 }
 
-func TestLibDocsTrailingJSONRejected(t *testing.T) {
-	fetcher := libDocsFixtureFetcher()
-	c := libDocsCoordinator(t, enabledLibDocs(fetcher))
-	result := c.runTool(context.TODO(), ToolCall{ID: "d1", Name: toolLibDocs, Arguments: `{"library":"owner/pkg","version":"1.2.3"} {"extra":1}`}, "")
-	if !result.IsError {
-		t.Fatalf("trailing JSON result = %+v, want error", result)
+// blockingLibDocsFetcher ignores cancellation entirely, the case the
+// cooperative fake cannot exercise: Lookup must still time out.
+type blockingLibDocsFetcher struct {
+	calls int32
+}
+
+func (f *blockingLibDocsFetcher) Fetch(ctx context.Context, req LibDocsRequest) (LibDocsResult, error) {
+	atomic.AddInt32(&f.calls, 1)
+	select {}
+}
+
+func TestLibDocsIgnoringFetcherTimesOut(t *testing.T) {
+	lookup, err := NewLibDocsLookup(&LibDocsConfig{
+		Enabled: true, Source: "fixture-docs", Fetcher: &blockingLibDocsFetcher{},
+		Timeout: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := atomic.LoadInt32(&fetcher.calls); got != 0 {
-		t.Fatalf("fetcher calls = %d, want 0", got)
+	done := make(chan error, 1)
+	go func() {
+		_, err := lookup.Lookup(context.Background(), RoleCoordinator, LibDocsRequest{Library: "owner/pkg", Version: "1.2.3"})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrLibDocsUnavailable) {
+			t.Fatalf("ignoring-fetcher error = %v, want ErrLibDocsUnavailable", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Lookup hung on a fetcher that ignores cancellation")
+	}
+}
+
+func TestLibDocsTrailingJSONRejected(t *testing.T) {
+	for _, args := range []string{
+		`{"library":"owner/pkg","version":"1.2.3"} {"extra":1}`,
+		`{"library":"owner/pkg","version":"1.2.3"}]`,
+		`{"library":"owner/pkg","version":"1.2.3"}}`,
+		`{"library":"owner/pkg","version":"1.2.3"} garbage`,
+	} {
+		fetcher := libDocsFixtureFetcher()
+		c := libDocsCoordinator(t, enabledLibDocs(fetcher))
+		result := c.runTool(context.TODO(), ToolCall{ID: "d1", Name: toolLibDocs, Arguments: args}, "")
+		if !result.IsError {
+			t.Fatalf("trailing JSON result for %s = %+v, want error", args, result)
+		}
+		if got := atomic.LoadInt32(&fetcher.calls); got != 0 {
+			t.Fatalf("fetcher calls for %s = %d, want 0", args, got)
+		}
+	}
+}
+
+func TestParseLibDocsConfig(t *testing.T) {
+	if cfg, err := ParseLibDocsConfig("", "", ""); cfg != nil || err != nil {
+		t.Fatalf("empty config = %v, %v, want nil, nil", cfg, err)
+	}
+	cfg, err := ParseLibDocsConfig("https://context7.com/api/v2/", "", "key")
+	if err != nil || cfg == nil || !cfg.Enabled || cfg.Source != "Context7" || cfg.Fetcher == nil {
+		t.Fatalf("parsed config = %+v, %v", cfg, err)
+	}
+	if _, err := ParseLibDocsConfig("ftp://example.invalid/api", "", ""); err == nil {
+		t.Fatal("non-http endpoint must fail closed")
+	}
+}
+
+func TestContext7LibDocsFetcher(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("Authorization = %q, want Bearer test-key", r.Header.Get("Authorization"))
+		}
+		switch r.URL.Path {
+		case "/api/v2/libs/search":
+			if got := r.URL.Query().Get("libraryName"); got != "owner/pkg" {
+				t.Errorf("libraryName = %q", got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"/owner/pkg","name":"pkg","versions":["latest","1.2.3"]}]`))
+		case "/api/v2/context":
+			if got := r.URL.Query().Get("libraryId"); got != "/owner/pkg" {
+				t.Errorf("libraryId = %q", got)
+			}
+			if got := r.URL.Query().Get("version"); got != "1.2.3" {
+				t.Errorf("version = %q", got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"codeSnippets":[{"codeTitle":"Install","codeList":[{"code":"go get owner/pkg"}]},{"codeTitle":"Use","codeList":[{"code":"pkg.Use()"}]} ],"infoSnippets":[{"content":"public docs excerpt"}]}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	fetcher, err := NewContext7LibDocsFetcher(server.URL+"/api/v2", "Context7", "test-key", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := fetcher.Fetch(context.Background(), LibDocsRequest{Library: "owner/pkg", Version: "1.2.3", Topic: "overview"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Library != "owner/pkg" || result.Version != "1.2.3" || result.Source != "Context7" || len(result.Entries) != 3 {
+		t.Fatalf("result = %+v", result)
+	}
+	// Unversioned: the first usable semver from the search result wins.
+	result, err = fetcher.Fetch(context.Background(), LibDocsRequest{Library: "owner/pkg", Topic: "overview"})
+	if err != nil || result.Version != "1.2.3" {
+		t.Fatalf("unversioned result = %+v, %v", result, err)
 	}
 }

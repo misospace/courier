@@ -187,6 +187,10 @@ func main() {
 	var modelGatewayPort int
 	var completionAdvisoryMode string
 	var completionAdvisoryModel string
+	var libdocsURL string
+	var libdocsSource string
+	var libdocsKeySecret string
+	var libdocsKeyName string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
@@ -245,6 +249,10 @@ func main() {
 	flag.IntVar(&modelGatewayPort, "model-gateway-port", 0, "Secure mode: model gateway port for control egress policy.")
 	flag.StringVar(&completionAdvisoryMode, "completion-advisory-mode", "off", "Secure mode: advisory independent completion check (#935) for prematurely stopped native coordinators: off (default, disabled baseline), observe (run the bounded decision-model check and record telemetry only), or act (also automate the single bounded continuation a continue verdict permits). observe and act require --completion-advisory-model and --model-gateway-url.")
 	flag.StringVar(&completionAdvisoryModel, "completion-advisory-model", "", "Secure mode: model identifier the deployment's model gateway serves the completion-advisory judge under (#935); required when --completion-advisory-mode is observe or act, and never a lane role.")
+	flag.StringVar(&libdocsURL, "libdocs-url", "", "Secure mode: fixed Context7 REST API root (for example https://context7.com/api/v2) for the trusted library-documentation tool (#1255); empty disables the tool.")
+	flag.StringVar(&libdocsSource, "libdocs-source", "", "Secure mode: display name for the library-documentation source (#1255); empty defaults to Context7.")
+	flag.StringVar(&libdocsKeySecret, "libdocs-key-secret", "", "Secure mode: namespace/name of the deployment's library-documentation API-key Secret (#1255); copied per run into trusted control only.")
+	flag.StringVar(&libdocsKeyName, "libdocs-key-name", "key", "Secure mode: key within the library-documentation API-key Secret (#1255).")
 	var rebaseModelAssist bool
 	var rebaseModelGatewayURL string
 	var rebaseModelGatewayKeySecret string
@@ -1289,6 +1297,10 @@ func main() {
 			gatewayPort:              modelGatewayPort,
 			completionAdvisoryMode:   completionAdvisoryMode,
 			completionAdvisoryModel:  completionAdvisoryModel,
+			libdocsURL:               libdocsURL,
+			libdocsSource:            libdocsSource,
+			libdocsKeySecret:         libdocsKeySecret,
+			libdocsKeyName:           libdocsKeyName,
 			observer:                 worldObserver,
 			installationTokenMinter:  installationTokenMinter,
 			observerSecret:           observerCredentialSecret,
@@ -2560,6 +2572,13 @@ type secureConfig struct {
 	// deployment launches.
 	completionAdvisoryMode  string
 	completionAdvisoryModel string
+	// libdocsURL, libdocsSource, libdocsKeySecret, and libdocsKeyName
+	// carry the deployment's trusted library-documentation adapter
+	// (#1255) into every control pod; an empty URL disables it.
+	libdocsURL              string
+	libdocsSource           string
+	libdocsKeySecret        string
+	libdocsKeyName          string
 	observer                controller.WorldObserver
 	installationTokenMinter controller.InstallationTokenMinter
 	observerSecret          string
@@ -2759,6 +2778,10 @@ func buildSecureControl(config secureConfig) (*controller.SecureControl, error) 
 			GatewayKeyName:           strings.TrimSpace(config.gatewayKeyName),
 			CompletionAdvisoryMode:   strings.TrimSpace(config.completionAdvisoryMode),
 			CompletionAdvisoryModel:  strings.TrimSpace(config.completionAdvisoryModel),
+			LibDocsURL:               strings.TrimSpace(config.libdocsURL),
+			LibDocsSource:            strings.TrimSpace(config.libdocsSource),
+			LibDocsKeySecret:         strings.TrimSpace(config.libdocsKeySecret),
+			LibDocsKeyName:           strings.TrimSpace(config.libdocsKeyName),
 			TokenReviewClusterRole:   strings.TrimSpace(config.tokenReviewRole),
 			Skills:                   config.skillRegistry,
 			ReviewerIdentity:         strings.TrimSpace(config.reviewerIdentity),

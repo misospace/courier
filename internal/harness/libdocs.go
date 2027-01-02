@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -169,8 +170,25 @@ func (l *LibDocsLookup) Lookup(ctx context.Context, role string, req LibDocsRequ
 	}
 	ctx, cancel := context.WithTimeout(ctx, l.timeout)
 	defer cancel()
-	result, err := l.fetcher.Fetch(ctx, req)
-	if err != nil {
+	// A fetcher may ignore cancellation, so bound the wait here: Lookup
+	// returns unavailable at the timeout instead of hanging on Fetch.
+	type fetchOutcome struct {
+		result LibDocsResult
+		err    error
+	}
+	outcome := make(chan fetchOutcome, 1)
+	go func() {
+		result, err := l.fetcher.Fetch(ctx, req)
+		outcome <- fetchOutcome{result: result, err: err}
+	}()
+	var result LibDocsResult
+	select {
+	case out := <-outcome:
+		if out.err != nil {
+			return LibDocsResult{}, ErrLibDocsUnavailable
+		}
+		result = out.result
+	case <-ctx.Done():
 		return LibDocsResult{}, ErrLibDocsUnavailable
 	}
 	if ctx.Err() != nil {
@@ -325,7 +343,15 @@ func (c *Coordinator) runLibDocs(ctx context.Context, call ToolCall, briefID str
 	var args LibDocsRequest
 	dec := json.NewDecoder(bytes.NewReader([]byte(call.Arguments)))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&args); err != nil || strings.TrimSpace(args.Library) == "" || dec.More() {
+	if err := dec.Decode(&args); err != nil || strings.TrimSpace(args.Library) == "" {
+		result.IsError = true
+		result.Content = noticeLibDocsArgs
+		return result
+	}
+	// Decoder.More is not an end-of-input check: a closing bracket after a
+	// valid object makes it return false. Require a second decode to hit EOF.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		result.IsError = true
 		result.Content = noticeLibDocsArgs
 		return result

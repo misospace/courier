@@ -174,6 +174,10 @@ func SigningSecretName(runName string) string { return resourceName(runName, "-c
 // key, created by the operator and mounted only into trusted control.
 func GatewaySecretName(runName string) string { return resourceName(runName, "-gateway") }
 
+// LibDocsSecretName names the per-run copy of the deployment's
+// library-documentation API key (#1255).
+func LibDocsSecretName(runName string) string { return resourceName(runName, "-libdocs") }
+
 func PolicySecretName(runName string) string { return resourceName(runName, "-broker-policy") }
 
 func CredentialsSecretName(runName string) string { return resourceName(runName, "-provider-creds") }
@@ -250,6 +254,7 @@ const (
 	// It is never mounted into the worker.
 	ControlWorkspacePath  = controlWorkspacePath
 	controlGatewayKeyPath = "/var/run/courier/gateway/key"
+	controlLibDocsKeyPath = "/var/run/courier/libdocs/key"
 	// broker
 	brokerPolicyPath   = "/var/run/courier/broker/policy.json"
 	brokerTLSCertPath  = "/var/run/courier/tls/tls.crt"
@@ -316,6 +321,14 @@ const (
 	// gateway endpoint and key as every other model call.
 	EnvCompletionAdvisoryMode  = "COURIER_COMPLETION_ADVISORY_MODE"
 	EnvCompletionAdvisoryModel = "COURIER_COMPLETION_ADVISORY_MODEL"
+
+	// EnvLibDocsURL, EnvLibDocsSource, and EnvLibDocsKeyFile carry the
+	// deployment's trusted library-documentation adapter (#1255) into
+	// trusted control: the fixed Context7 REST endpoint and source name,
+	// plus a mounted API-key file. An absent URL disables the adapter.
+	EnvLibDocsURL     = "COURIER_LIBDOCS_URL"
+	EnvLibDocsSource  = "COURIER_LIBDOCS_SOURCE"
+	EnvLibDocsKeyFile = "COURIER_LIBDOCS_KEY_FILE"
 
 	EnvControlSA    = "COURIER_CONTROL_SA"
 	EnvControlSAUID = "COURIER_CONTROL_SA_UID"

@@ -437,7 +437,8 @@ func modelInfoInputLimit(ctx context.Context, client *http.Client, baseURL, apiK
 	// Trailing bytes — a second JSON value or any non-whitespace garbage —
 	// make the envelope unusable, not merely larger: a decoder that silently
 	// accepted them would treat a malformed or hostile body as a trusted one.
-	if decoder.More() {
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
 		return 0, errors.New("harness: gateway model info is undecodable")
 	}
 	// The request wire carries the model half, so rows under the

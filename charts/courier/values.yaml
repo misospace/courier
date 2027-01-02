@@ -498,6 +498,18 @@ secure:
     mode: ""
     model: ""
 
+  # -- Optional trusted library-documentation adapter (#1255) for native
+  # coordinators. Empty url disables the tool (the baseline); a url is
+  # the fixed Context7 REST API root (for example
+  # https://context7.com/api/v2), rendered into every control pod.
+  # keySecret (namespace/name) and keySecretKey name the deployment
+  # Secret holding the API key, copied per run into trusted control.
+  libdocs:
+    url: ""
+    source: ""
+    keySecret: ""
+    keySecretKey: ""
+
 # -- Optional Prometheus Operator ServiceMonitor for the controller's
 # metrics endpoint (port 8080). When enabled, renders a `<release>-metrics`
 # Service and a ServiceMonitor that scrapes `/metrics` on it. `labels` is a

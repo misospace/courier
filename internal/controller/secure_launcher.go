@@ -304,6 +304,10 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+		libDocsPerRunSecret, libDocsKeyName, err := s.libDocsKeyConfig(ctx, run)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 		// The control pod's bounded Go build check resolves modules through
 		// the same pinned dependency cache the worker carries; an unmaterializable
 		// pin fails the launch rather than rendering a control pod whose check
@@ -332,6 +336,13 @@ func (s *SecureControl) LaunchSecure(ctx context.Context, run *courier.CoderRun)
 			// the zero pair is the disabled baseline.
 			CompletionAdvisoryMode:  s.Config.CompletionAdvisoryMode,
 			CompletionAdvisoryModel: s.Config.CompletionAdvisoryModel,
+			// The trusted library-documentation adapter (#1255):
+			// rendered only when the deployment configured an endpoint;
+			// the zero set is the disabled baseline.
+			LibDocsURL:       s.Config.LibDocsURL,
+			LibDocsSource:    s.Config.LibDocsSource,
+			LibDocsKeySecret: libDocsPerRunSecret,
+			LibDocsKeyName:   libDocsKeyName,
 		})
 		if err != nil {
 			return ctrl.Result{}, err
@@ -616,6 +627,46 @@ func (s *SecureControl) ensureGatewayKeyCopy(ctx context.Context, run *courier.C
 		return fmt.Errorf("secure topology: create gateway key copy: %w", err)
 	}
 	return nil
+}
+
+// libDocsKeyConfig resolves the deployment's library-documentation API
+// key (#1255) for one run: it copies the key into a per-run Secret only
+// trusted control mounts and returns that Secret's name and the key's
+// name. An unconfigured URL or key Secret resolves nothing.
+func (s *SecureControl) libDocsKeyConfig(ctx context.Context, run *courier.CoderRun) (secretName, keyName string, err error) {
+	if strings.TrimSpace(s.Config.LibDocsURL) == "" || strings.TrimSpace(s.Config.LibDocsKeySecret) == "" {
+		return "", "", nil
+	}
+	keyName = strings.TrimSpace(s.Config.LibDocsKeyName)
+	if keyName == "" {
+		keyName = "key"
+	}
+	existing := &corev1.Secret{}
+	if err := s.reader().Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: topology.LibDocsSecretName(run.Name)}, existing); err == nil {
+		return topology.LibDocsSecretName(run.Name), keyName, nil
+	} else if !apierrors.IsNotFound(err) {
+		return "", "", fmt.Errorf("secure topology: read libdocs key copy: %w", err)
+	}
+	parts := strings.SplitN(s.Config.LibDocsKeySecret, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("secure topology: --libdocs-key-secret must be namespace/name, got %q", s.Config.LibDocsKeySecret)
+	}
+	source := &corev1.Secret{}
+	if err := s.reader().Get(ctx, types.NamespacedName{Namespace: parts[0], Name: parts[1]}, source); err != nil {
+		return "", "", fmt.Errorf("secure topology: read libdocs key Secret %s: %w", s.Config.LibDocsKeySecret, err)
+	}
+	value, ok := source.Data[keyName]
+	if !ok || len(value) == 0 {
+		return "", "", fmt.Errorf("libdocs key Secret %s has no %q key", s.Config.LibDocsKeySecret, keyName)
+	}
+	secret, err := topology.LibDocsSecret(run, value, keyName)
+	if err != nil {
+		return "", "", err
+	}
+	if err := s.Client.Create(ctx, secret); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", "", fmt.Errorf("secure topology: create libdocs key copy: %w", err)
+	}
+	return topology.LibDocsSecretName(run.Name), keyName, nil
 }
 
 // ObserveTopology applies the secure topology's operator-owned observation:

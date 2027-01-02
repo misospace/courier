@@ -2756,6 +2756,38 @@ func TestChartRendersCompletionAdvisory(t *testing.T) {
 	}
 }
 
+func TestChartRendersLibDocs(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is not installed")
+	}
+	chartDir := copyChart(t)
+	configureChartRepository(t)
+	runHelm(t, chartDir, "dependency", "build")
+
+	out := runHelm(t, chartDir, secureRenderArgs(
+		"--set", "secure.libdocs.url=https://context7.com/api/v2",
+		"--set", "secure.libdocs.source=Context7",
+		"--set", "secure.libdocs.keySecret=courier-system/libdocs-key",
+		"--set", "secure.libdocs.keySecretKey=key",
+	)...)
+	for _, want := range []string{
+		"--libdocs-url=https://context7.com/api/v2",
+		"--libdocs-source=Context7",
+		"--libdocs-key-secret=courier-system/libdocs-key",
+		"--libdocs-key-name=key",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("chart output is missing %q:\n%s", want, out)
+		}
+	}
+	baseline := runHelm(t, chartDir, secureRenderArgs()...)
+	for _, unwanted := range []string{"--libdocs-url", "--libdocs-source", "--libdocs-key-secret", "--libdocs-key-name"} {
+		if strings.Contains(baseline, unwanted) {
+			t.Fatalf("baseline chart output unexpectedly contains %q", unwanted)
+		}
+	}
+}
+
 // renderedNetworkPolicy is the subset of a rendered NetworkPolicy the
 // model-gateway policy tests assert on.
 type renderedNetworkPolicy struct {
