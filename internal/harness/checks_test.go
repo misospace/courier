@@ -1448,6 +1448,18 @@ func TestExtractShellScript(t *testing.T) {
 		{[]string{"env", "env", "sh", "-ec", "false | true"}, "false | true", true, true},
 		{[]string{"env", "-S", "sh -c 'false | true'"}, "", true, false},
 		{[]string{"env", "--split-string=sh -c 'false | true'"}, "", true, false},
+		{[]string{"env", "CHECK=false | true", "sh", "-c", `eval "$CHECK"`}, "", true, false},
+		{[]string{"env", "CHECK=$(false | true)", "sh", "-c", `eval "$CHECK"`}, "", true, false},
+		{[]string{"env", "CHECK=false; true", "sh", "-c", `eval "$CHECK"`}, "", true, false},
+		{[]string{"env", "FOO=bar", "sh", "-c", "echo hi"}, "echo hi", true, true},
+		{[]string{"env", "CHECK=false | true", "go", "test"}, "", false, false},
+		{[]string{"env", "CHECK=false | true", "env", "sh", "-c", "echo hi"}, "", true, false},
+		{[]string{"env", "-iS", `sh -c "false | true"`}, "", true, false},
+		{[]string{"env", "-i", "-S", `sh -c "false | true"`}, "", true, false},
+		{[]string{"nice", "-n", "5", "sh", "-c", "false | true"}, "false | true", true, true},
+		{[]string{"nice", "sh", "-c", "echo hi"}, "echo hi", true, true},
+		{[]string{"timeout", "10", "sh", "-c", "false | true"}, "false | true", true, true},
+		{[]string{"nice", "go", "test"}, "", false, false},
 	} {
 		script, isShell, verifiable := extractShellScript(tc.argv)
 		if script != tc.script || isShell != tc.isShell || verifiable != tc.verifiable {
@@ -1525,6 +1537,21 @@ func TestCheckArgvNestedEnvShellPipelineIsRefused(t *testing.T) {
 	result := coordinator.runCheck(context.Background(), checkArgvCall("env", "env", "sh", "-ec", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
 	if !result.IsError || !strings.Contains(result.Content, "pipeline") {
 		t.Fatalf("nested env pipeline = %+v, want a pipeline refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvEnvAssignmentShellCodeIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("env", "CHECK=false | true", "sh", "-c", `eval "$CHECK"`), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "-c script") {
+		t.Fatalf("env assignment shell code = %+v, want a shell refusal", result)
 	}
 	if worker.dispatchCount() != 0 {
 		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())

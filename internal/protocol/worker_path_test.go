@@ -64,6 +64,40 @@ func TestWorkerRunTaskEmptyCommand(t *testing.T) {
 	}
 }
 
+func TestWorkerNonExecutableBareCommandReports126(t *testing.T) {
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "verifier"), []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result := dispatchTaskEnv(t, Task{
+		Command: []string{"verifier"},
+		Env:     []string{"PATH=" + binDir},
+	})
+	if result.Status != ResultFailed || result.ExitCode != 126 {
+		t.Fatalf("result = %+v, want Failed/126", result)
+	}
+	if !strings.Contains(result.StderrTail, "permission denied") {
+		t.Fatalf("stderr = %q, want permission-denied reason", result.StderrTail)
+	}
+}
+
+func TestWorkerExecutableLaterInPATHWinsOverNonExecutable(t *testing.T) {
+	nonExec := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonExec, "verifier"), []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	execDir := t.TempDir()
+	writeVerifier(t, execDir, "exec-path")
+
+	result := dispatchTaskEnv(t, Task{
+		Command: []string{"verifier"},
+		Env:     []string{"PATH=" + nonExec + string(os.PathListSeparator) + execDir},
+	})
+	if result.Status != ResultCompleted || result.StdoutTail != "exec-path" {
+		t.Fatalf("result = %+v, want completed exec-path", result)
+	}
+}
+
 func TestWorkerMissingBareCommandFailsWithoutWorkerPathFallback(t *testing.T) {
 	result := dispatchTaskEnv(t, Task{
 		Command: []string{"definitely-missing-verifier-xyz"},

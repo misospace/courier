@@ -556,6 +556,20 @@ func extractShellScript(argv []string) (string, bool, bool) {
 	case path.Base(argv[0]) == "env":
 		return envShellScript(argv)
 	}
+	// A wrapper (nice, timeout, xargs, ...) can hand the shell to a later
+	// token; the shell is still the program whose exit status is reported.
+	for i := 1; i < len(argv); i++ {
+		token := argv[i]
+		switch {
+		case strings.HasPrefix(token, "-") || strings.HasPrefix(token, "+") || strings.Contains(token, "="):
+			continue
+		case isShellName(token):
+			script, verifiable := shellScriptFrom(argv[i:])
+			return script, true, verifiable
+		case path.Base(token) == "env":
+			return envShellScript(argv[i:])
+		}
+	}
 	return "", false, false
 }
 
@@ -614,6 +628,7 @@ func isLetterCluster(cluster string) bool {
 
 // envShellScript handles `env` wrappers, following only -i, --, and assignments.
 func envShellScript(argv []string) (string, bool, bool) {
+	suppliesShellCode := false
 	for i := 1; i < len(argv); i++ {
 		token := argv[i]
 		switch {
@@ -621,16 +636,33 @@ func envShellScript(argv []string) (string, bool, bool) {
 			continue
 		case token == "-S" || strings.HasPrefix(token, "-S") && len(token) > 2 || strings.HasPrefix(token, "--split-string"):
 			return "", true, false
+		case strings.HasPrefix(token, "-") && !strings.HasPrefix(token, "--") && strings.Contains(token[1:], "S"):
+			// Clustered split-string, e.g. -iS: the remaining token is a
+			// command line to be split, not a command name to inspect.
+			return "", true, false
 		case strings.HasPrefix(token, "-") || strings.HasPrefix(token, "+"):
 			if envMentionsShell(argv[i:]) {
 				return "", true, false
 			}
 			return "", false, false
 		case strings.Contains(token, "=") && !strings.HasPrefix(token, "="):
+			// The value is not scanned by hasPipeline, but a shell script
+			// can eval or expand it, so a value carrying shell operators
+			// cannot be certified when a shell follows.
+			if _, value, _ := strings.Cut(token, "="); envValueHasShellCode(value) {
+				suppliesShellCode = true
+			}
 			continue
 		case path.Base(token) == "env":
-			return envShellScript(argv[i:])
+			script, isShell, verifiable := envShellScript(argv[i:])
+			if isShell && suppliesShellCode {
+				return "", true, false
+			}
+			return script, isShell, verifiable
 		case isShellName(token):
+			if suppliesShellCode {
+				return "", true, false
+			}
 			script, verifiable := shellScriptFrom(argv[i:])
 			return script, true, verifiable
 		default:
@@ -638,6 +670,10 @@ func envShellScript(argv []string) (string, bool, bool) {
 		}
 	}
 	return "", false, false
+}
+
+func envValueHasShellCode(value string) bool {
+	return strings.ContainsAny(value, "|&;$`<>") || strings.ContainsAny(value, "\n\r")
 }
 
 func envMentionsShell(tokens []string) bool {

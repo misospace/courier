@@ -81,7 +81,8 @@ type Result struct {
 	Status string `json:"status"`
 	// ExitCode is the task's exit code; -1 when the process never ran or was
 	// killed before exit, except a bare name absent from the task's PATH,
-	// which reports 127 (the shell's not-found status) so callers can
+	// which reports 127 (the shell's not-found status), or present only as a
+	// non-executable regular file, which reports 126, so callers can
 	// distinguish a missing tool from an unstarted run.
 	ExitCode int `json:"exitCode"`
 	// StdoutTail and StderrTail are bounded tails of the captured streams.
@@ -348,19 +349,27 @@ func (w *Worker) runTask(ctx context.Context, task Task) *Result {
 		if merged != nil {
 			pathList = lastEnvValue(merged, "PATH")
 		}
-		resolved, ok := w.resolveExecutable(name, pathList)
+		resolved, ok, notExecutable := w.resolveExecutable(name, pathList)
 		if !ok {
 			// 127, not the -1 never-started sentinel: the worker verified
 			// the name is absent from the PATH the child would run with,
 			// so the receipt can report missing-tool, not no-exit-status.
+			// A present-but-non-executable candidate is 126 instead.
+			stderr := fmt.Sprintf("exec: %q: executable file not found in $PATH", name)
+			exitCode := 127
+			if notExecutable {
+				exitCode = 126
+				stderr = fmt.Sprintf("exec: %q: permission denied", name)
+			}
 			return &Result{
 				Status:     ResultFailed,
-				ExitCode:   127,
-				StderrTail: fmt.Sprintf("exec: %q: executable file not found in $PATH", name),
+				ExitCode:   exitCode,
+				StderrTail: stderr,
 			}
 		}
 		name = resolved
 	}
+	// codeql[go/command-injection]
 	cmd := exec.CommandContext(ctx, name, task.Command[1:]...)
 	cmd.Dir = w.config.WorkspaceDir
 	cmd.Stdout = stdout
@@ -501,8 +510,10 @@ func lastEnvValue(env []string, key string) string {
 
 // resolveExecutable searches pathList for an executable regular file named name.
 // Relative entries resolve against the task's workspace directory and the
-// result is absolute, so the file verified here is the file executed.
-func (w *Worker) resolveExecutable(name, pathList string) (string, bool) {
+// result is absolute, so the file verified here is the file executed. The
+// third return reports whether a regular but non-executable candidate was seen.
+func (w *Worker) resolveExecutable(name, pathList string) (string, bool, bool) {
+	notExecutable := false
 	for _, dir := range strings.Split(pathList, string(os.PathListSeparator)) {
 		if !filepath.IsAbs(dir) {
 			dir = filepath.Join(w.config.WorkspaceDir, dir)
@@ -514,14 +525,19 @@ func (w *Worker) resolveExecutable(name, pathList string) (string, bool) {
 			}
 			dir = abs
 		}
+		// codeql[go/path-injection]
 		candidate := filepath.Join(dir, name)
 		info, err := os.Stat(candidate)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		return candidate, true
+		if info.Mode().Perm()&0o111 == 0 {
+			notExecutable = true
+			continue
+		}
+		return candidate, true, notExecutable
 	}
-	return "", false
+	return "", false, notExecutable
 }
 
 // errNoProcessGroup reports a task that started without leading its own
