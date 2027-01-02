@@ -1460,6 +1460,12 @@ func TestExtractShellScript(t *testing.T) {
 		{[]string{"nice", "sh", "-c", "echo hi"}, "echo hi", true, true},
 		{[]string{"timeout", "10", "sh", "-c", "false | true"}, "false | true", true, true},
 		{[]string{"nice", "go", "test"}, "", false, false},
+		{[]string{"env", "nice", "sh", "-c", "false | true"}, "false | true", true, true},
+		{[]string{"env", "nice", "sh", "-c", "echo hi"}, "echo hi", true, true},
+		{[]string{"env", "CHECK=false | true", "nice", "sh", "-c", `eval "$CHECK"`}, "", true, false},
+		{[]string{"env", "nice", "go", "test"}, "", false, false},
+		{[]string{"env", "timeout", "5", "sh", "-c", "false | true"}, "false | true", true, true},
+		{[]string{"env", "timeout", "5", "bin=/sh", "-c", "false | true"}, "false | true", true, true},
 	} {
 		script, isShell, verifiable := extractShellScript(tc.argv)
 		if script != tc.script || isShell != tc.isShell || verifiable != tc.verifiable {
@@ -1522,6 +1528,21 @@ func TestCheckArgvEnvShellPipelineIsRefused(t *testing.T) {
 	result := coordinator.runCheck(context.Background(), checkArgvCall("env", "sh", "-ec", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
 	if !result.IsError || !strings.Contains(result.Content, "pipeline") {
 		t.Fatalf("env sh -ec pipeline = %+v, want a pipeline refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
+	}
+}
+
+func TestCheckArgvEnvWrapperShellPipelineIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("env", "nice", "sh", "-c", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "pipeline") {
+		t.Fatalf("env nice sh -c pipeline = %+v, want a pipeline refusal", result)
 	}
 	if worker.dispatchCount() != 0 {
 		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())

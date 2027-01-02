@@ -98,6 +98,16 @@ func TestWorkerExecutableLaterInPATHWinsOverNonExecutable(t *testing.T) {
 	}
 }
 
+func TestWorkerResolveExecutableRejectsSlashContainingName(t *testing.T) {
+	worker, _, _ := newTestWorker(t)
+	for _, name := range []string{"sub/verifier", ".", ".."} {
+		resolved, ok, _ := worker.resolveExecutable(name, os.Getenv("PATH"))
+		if ok || resolved != "" {
+			t.Fatalf("resolveExecutable(%q) = (%q, %v), want rejected", name, resolved, ok)
+		}
+	}
+}
+
 func TestWorkerMissingBareCommandFailsWithoutWorkerPathFallback(t *testing.T) {
 	result := dispatchTaskEnv(t, Task{
 		Command: []string{"definitely-missing-verifier-xyz"},

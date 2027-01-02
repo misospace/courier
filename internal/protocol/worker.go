@@ -513,6 +513,9 @@ func lastEnvValue(env []string, key string) string {
 // result is absolute, so the file verified here is the file executed. The
 // third return reports whether a regular but non-executable candidate was seen.
 func (w *Worker) resolveExecutable(name, pathList string) (string, bool, bool) {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
+		return "", false, false
+	}
 	notExecutable := false
 	for _, dir := range strings.Split(pathList, string(os.PathListSeparator)) {
 		if !filepath.IsAbs(dir) {
@@ -525,8 +528,8 @@ func (w *Worker) resolveExecutable(name, pathList string) (string, bool, bool) {
 			}
 			dir = abs
 		}
-		// codeql[go/path-injection]
 		candidate := filepath.Join(dir, name)
+		// codeql[go/path-injection]
 		info, err := os.Stat(candidate)
 		if err != nil || !info.Mode().IsRegular() {
 			continue

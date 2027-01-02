@@ -626,7 +626,8 @@ func isLetterCluster(cluster string) bool {
 	return true
 }
 
-// envShellScript handles `env` wrappers, following only -i, --, and assignments.
+// envShellScript handles `env` wrappers, following -i, --, assignments, and
+// wrappers such as nice/timeout that precede the command.
 func envShellScript(argv []string) (string, bool, bool) {
 	suppliesShellCode := false
 	for i := 1; i < len(argv); i++ {
@@ -666,6 +667,26 @@ func envShellScript(argv []string) (string, bool, bool) {
 			script, verifiable := shellScriptFrom(argv[i:])
 			return script, true, verifiable
 		default:
+			for j := i + 1; j < len(argv); j++ {
+				switch {
+				case isShellName(argv[j]):
+					if suppliesShellCode {
+						return "", true, false
+					}
+					script, verifiable := shellScriptFrom(argv[j:])
+					return script, true, verifiable
+				case path.Base(argv[j]) == "env":
+					script, isShell, verifiable := envShellScript(argv[j:])
+					if isShell && suppliesShellCode {
+						return "", true, false
+					}
+					return script, isShell, verifiable
+				case strings.Contains(argv[j], "=") && !strings.HasPrefix(argv[j], "="):
+					if _, value, _ := strings.Cut(argv[j], "="); envValueHasShellCode(value) {
+						suppliesShellCode = true
+					}
+				}
+			}
 			return "", false, false
 		}
 	}
