@@ -294,9 +294,8 @@ func TestSyncRetryReobservingSameIDRefreshesSequenceOverAcceptedMemory(t *testin
 // TestSyncRetryWithdrawalAdvancesRetainedSequence pins the occurrence
 // advance across an observed withdrawal: the retained memory still names
 // the withdrawn ID, so without an advance a re-add of the same ID would
-// keep the pre-withdrawal generation. The sequence reserves the advance
-// write's own resource version, so a second withdrawn reconcile is a
-// no-op.
+// keep the pre-withdrawal generation. The withdrawn flag makes a second
+// withdrawn reconcile a no-op.
 func TestSyncRetryWithdrawalAdvancesRetainedSequence(t *testing.T) {
 	run := admissionRun("rr", "local", courierv1alpha1.PhaseFailed)
 	run.Annotations = map[string]string{
@@ -321,20 +320,49 @@ func TestSyncRetryWithdrawalAdvancesRetainedSequence(t *testing.T) {
 	if stored.Status.LastRetryRequestID != "req-a" {
 		t.Fatalf("lastRetryRequestId = %q, want req-a retained across the withdrawal", stored.Status.LastRetryRequestID)
 	}
-	if want := strconv.FormatUint(wantSeq+1, 10); stored.Status.LastRetryRequestSequence != want {
-		t.Fatalf("lastRetryRequestSequence = %q, want %q (the advance write's resource version)", stored.Status.LastRetryRequestSequence, want)
+	if want := strconv.FormatUint(wantSeq, 10); stored.Status.LastRetryRequestSequence != want {
+		t.Fatalf("lastRetryRequestSequence = %q, want %q (the withdrawal read's resource version)", stored.Status.LastRetryRequestSequence, want)
+	}
+	if !stored.Status.LastRetryRequestWithdrawn {
+		t.Fatalf("lastRetryRequestWithdrawn = false, want true after the withdrawal")
 	}
 	if stored.Status.LastRetryRequestAt != precondition.EncodeStamp(reapClock) {
 		t.Fatalf("lastRetryRequestAt = %q, want %q (refreshed at the withdrawal)", stored.Status.LastRetryRequestAt, precondition.EncodeStamp(reapClock))
 	}
 
-	// A second withdrawn reconcile must not advance again.
+	// A second withdrawn reconcile must not advance again, even though the
+	// supplying read's resource version has moved past the stored sequence.
+	stored.ResourceVersion = strconv.FormatUint(wantSeq+100, 10)
 	_, _, err = r.syncRetry(context.Background(), stored)
 	if err != nil {
 		t.Fatalf("syncRetry second withdraw: %v", err)
 	}
-	if again := getRetryRun(t, c, "rr"); again.Status.LastRetryRequestSequence != stored.Status.LastRetryRequestSequence {
-		t.Fatalf("lastRetryRequestSequence after second withdraw = %q, want %q (no re-advance)", again.Status.LastRetryRequestSequence, stored.Status.LastRetryRequestSequence)
+	again := getRetryRun(t, c, "rr")
+	if again.Status.LastRetryRequestSequence != strconv.FormatUint(wantSeq, 10) {
+		t.Fatalf("lastRetryRequestSequence after second withdraw = %q, want %q (no re-advance)", again.Status.LastRetryRequestSequence, strconv.FormatUint(wantSeq, 10))
+	}
+	if !again.Status.LastRetryRequestWithdrawn {
+		t.Fatalf("lastRetryRequestWithdrawn after second withdraw = false, want true")
+	}
+
+	// Re-observing the withdrawn ID clears the flag without changing the
+	// withdrawal-advance sequence.
+	readded := getRetryRun(t, c, "rr")
+	readded.Annotations = map[string]string{
+		courierv1alpha1.RetryAnnotation:            "req-a",
+		courierv1alpha1.LastRetryRequestAnnotation: precondition.EncodeAcceptedRequestWithSequence("req-a", reapClock.Add(-time.Hour), "5"),
+	}
+	readded.Status.RetryRequest = &courierv1alpha1.RetryRequest{ID: "req-a", State: courierv1alpha1.RetryRequestStateRefused}
+	_, _, err = r.syncRetry(context.Background(), readded)
+	if err != nil {
+		t.Fatalf("syncRetry re-add: %v", err)
+	}
+	again = getRetryRun(t, c, "rr")
+	if again.Status.LastRetryRequestSequence != strconv.FormatUint(wantSeq, 10) {
+		t.Fatalf("lastRetryRequestSequence after re-add = %q, want %q (the withdrawal advance)", again.Status.LastRetryRequestSequence, strconv.FormatUint(wantSeq, 10))
+	}
+	if again.Status.LastRetryRequestWithdrawn {
+		t.Fatalf("lastRetryRequestWithdrawn after re-add = true, want false")
 	}
 }
 

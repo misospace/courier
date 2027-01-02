@@ -169,6 +169,13 @@ func (r *CoderRunReconciler) syncRetry(ctx context.Context, run *courierv1alpha1
 			run.Status.LastRetryRequestID = annotation
 			run.Status.LastRetryRequestAt = precondition.EncodeStamp(r.clock())
 			run.Status.LastRetryRequestSequence = before.ResourceVersion
+			run.Status.LastRetryRequestWithdrawn = false
+			if err := r.patchStatusObserved(ctx, before, run); err != nil {
+				return ctrl.Result{}, true, err
+			}
+		} else if run.Status.LastRetryRequestWithdrawn {
+			before := run.DeepCopy()
+			run.Status.LastRetryRequestWithdrawn = false
 			if err := r.patchStatusObserved(ctx, before, run); err != nil {
 				return ctrl.Result{}, true, err
 			}
@@ -188,22 +195,20 @@ func (r *CoderRunReconciler) syncRetry(ctx context.Context, run *courierv1alpha1
 	// terminal dispatch. An absent annotation over a retained observation is
 	// an observed withdrawal: advance the retained occurrence, as the
 	// soft-stop withdrawal does, so a re-add of the same ID does not
-	// resurrect the pre-withdrawal lineage. The sequence reserves the
-	// advance write's own resource version, so the next reconcile — whose
-	// read carries that version — does not advance again.
+	// resurrect the pre-withdrawal lineage. The withdrawn flag makes the
+	// advance once-only.
 	if !validRetryRequestID(annotation) {
-		if annotation == "" && run.Status.LastRetryRequestID != "" {
+		if annotation == "" && run.Status.LastRetryRequestID != "" && !run.Status.LastRetryRequestWithdrawn {
 			accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastRetryRequestAnnotation])
 			retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastRetryRequestAt)
 			if precondition.NewerRequestIDSequenced(accepted, run.Status.LastRetryRequestID, acceptedSeq, run.Status.LastRetryRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped) == run.Status.LastRetryRequestID {
 				if beforeRV, err := strconv.ParseUint(run.ResourceVersion, 10, 64); err == nil && beforeRV > 0 {
-					if retainedSeq, retainedErr := strconv.ParseUint(run.Status.LastRetryRequestSequence, 10, 64); retainedErr != nil || retainedSeq < beforeRV {
-						before := run.DeepCopy()
-						run.Status.LastRetryRequestAt = precondition.EncodeStamp(r.clock())
-						run.Status.LastRetryRequestSequence = strconv.FormatUint(beforeRV+1, 10)
-						if err := r.patchStatusObserved(ctx, before, run); err != nil {
-							return ctrl.Result{}, true, err
-						}
+					before := run.DeepCopy()
+					run.Status.LastRetryRequestAt = precondition.EncodeStamp(r.clock())
+					run.Status.LastRetryRequestSequence = before.ResourceVersion
+					run.Status.LastRetryRequestWithdrawn = true
+					if err := r.patchStatusObserved(ctx, before, run); err != nil {
+						return ctrl.Result{}, true, err
 					}
 				}
 			}

@@ -395,9 +395,11 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 			LastRetryRequestID              string                                   `json:"lastRetryRequestId,omitempty"`
 			LastRetryRequestAt              string                                   `json:"lastRetryRequestAt,omitempty"`
 			LastRetryRequestSequence        string                                   `json:"lastRetryRequestSequence,omitempty"`
+			LastRetryRequestWithdrawn       *bool                                    `json:"lastRetryRequestWithdrawn,omitempty"`
 			LastControlRequestID            string                                   `json:"lastControlRequestId,omitempty"`
 			LastControlRequestAt            string                                   `json:"lastControlRequestAt,omitempty"`
 			LastControlRequestSequence      string                                   `json:"lastControlRequestSequence,omitempty"`
+			LastControlRequestWithdrawn     *bool                                    `json:"lastControlRequestWithdrawn,omitempty"`
 			WorkspaceSafety                 *courierv1alpha1.WorkspaceSafetyEvidence `json:"workspaceSafety,omitempty"`
 			NativeResult                    *courierv1alpha1.NativeResult            `json:"nativeResult,omitempty"`
 			// Raw messages: a merge patch clears these records with an
@@ -524,6 +526,9 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 	if document.Status.LastRetryRequestSequence != "" {
 		run.Status.LastRetryRequestSequence = document.Status.LastRetryRequestSequence
 	}
+	if document.Status.LastRetryRequestWithdrawn != nil {
+		run.Status.LastRetryRequestWithdrawn = *document.Status.LastRetryRequestWithdrawn
+	}
 	if document.Status.LastControlRequestID != "" {
 		run.Status.LastControlRequestID = document.Status.LastControlRequestID
 	}
@@ -532,6 +537,9 @@ func (w fakeStatusWriter) applyPatch(ctx context.Context, name types.NamespacedN
 	}
 	if document.Status.LastControlRequestSequence != "" {
 		run.Status.LastControlRequestSequence = document.Status.LastControlRequestSequence
+	}
+	if document.Status.LastControlRequestWithdrawn != nil {
+		run.Status.LastControlRequestWithdrawn = *document.Status.LastControlRequestWithdrawn
 	}
 	if document.Status.CIRepair != nil {
 		if string(document.Status.CIRepair) == "null" {

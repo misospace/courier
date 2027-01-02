@@ -1839,6 +1839,9 @@ type CoderRunStatus struct {
 	// both memories carry one.
 	// +optional
 	LastControlRequestSequence string `json:"lastControlRequestSequence,omitempty"`
+	// LastControlRequestWithdrawn is true once the controller has advanced the retained occurrence for a withdrawal of LastControlRequestID; cleared when a live annotation value is observed again.
+	// +optional
+	LastControlRequestWithdrawn bool `json:"lastControlRequestWithdrawn,omitempty"`
 
 	// Restarts counts infra relaunches (the crashloop backstop), not work
 	// retries.
@@ -1982,6 +1985,9 @@ type CoderRunStatus struct {
 	// both memories carry one.
 	// +optional
 	LastRetryRequestSequence string `json:"lastRetryRequestSequence,omitempty"`
+	// LastRetryRequestWithdrawn is true once the controller has advanced the retained occurrence for a withdrawal of LastRetryRequestID; cleared when a live annotation value is observed again.
+	// +optional
+	LastRetryRequestWithdrawn bool `json:"lastRetryRequestWithdrawn,omitempty"`
 
 	// Conditions is the standard condition set.
 	// +optional

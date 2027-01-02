@@ -427,6 +427,9 @@ type OperatorPatch struct {
 	// memories carry it.
 	// +optional
 	LastControlRequestSequence string `json:"lastControlRequestSequence,omitempty"`
+	// LastControlRequestWithdrawn is true once the controller has advanced the retained occurrence for a withdrawal of LastControlRequestID.
+	// +optional
+	LastControlRequestWithdrawn *bool `json:"lastControlRequestWithdrawn,omitempty"`
 	// Conditions is the operator-owned condition set, raw for the same
 	// merge-patch reason: removing the last condition requires an explicit
 	// null, which an omitted empty slice cannot express. Set it with
@@ -489,6 +492,9 @@ type OperatorPatch struct {
 	// memories carry it.
 	// +optional
 	LastRetryRequestSequence string `json:"lastRetryRequestSequence,omitempty"`
+	// LastRetryRequestWithdrawn is true once the controller has advanced the retained occurrence for a withdrawal of LastRetryRequestID.
+	// +optional
+	LastRetryRequestWithdrawn *bool `json:"lastRetryRequestWithdrawn,omitempty"`
 
 	// clearCIPark, clearCIRepair, clearCISettlement, clearCIParkDeferral,
 	// clearNoChangeSettleRetrySince, and clearEscalation distinguish a record

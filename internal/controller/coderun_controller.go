@@ -2087,20 +2087,17 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 			// No stamped request to clear, but a lineage-only observation
 			// may still stand: advance its occurrence the same way, so a
 			// re-add of the same ID does not resurrect the pre-withdrawal
-			// lineage. The sequence reserves the advance write's own
-			// resource version, so the next reconcile — whose read
-			// carries that version — does not advance again.
-			if run.Status.LastControlRequestID != "" {
+			// lineage. The withdrawn flag makes the advance once-only.
+			if run.Status.LastControlRequestID != "" && !run.Status.LastControlRequestWithdrawn {
 				accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
 				retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
 				if precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped) == run.Status.LastControlRequestID {
 					if beforeRV, err := strconv.ParseUint(run.ResourceVersion, 10, 64); err == nil && beforeRV > 0 {
-						if retainedSeq, retainedErr := strconv.ParseUint(run.Status.LastControlRequestSequence, 10, 64); retainedErr != nil || retainedSeq < beforeRV {
-							before := run.DeepCopy()
-							run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
-							run.Status.LastControlRequestSequence = strconv.FormatUint(beforeRV+1, 10)
-							return r.patchStatusObserved(ctx, before, run)
-						}
+						before := run.DeepCopy()
+						run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
+						run.Status.LastControlRequestSequence = before.ResourceVersion
+						run.Status.LastControlRequestWithdrawn = true
+						return r.patchStatusObserved(ctx, before, run)
 					}
 				}
 			}
@@ -2119,20 +2116,14 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		// before the withdrawal cannot match. Only a retained memory that
 		// currently wins against the last-accepted memory advances, so a
 		// newer accepted ID is never overtaken by the withdrawn one.
-		if run.Status.LastControlRequestID != "" {
+		if run.Status.LastControlRequestID != "" && !run.Status.LastControlRequestWithdrawn {
 			accepted, acceptedAt, acceptedStamped, acceptedSeq, _ := precondition.DecodeAcceptedRequestSequence(run.Annotations[courierv1alpha1.LastControlRequestAnnotation])
 			retainedAt, retainedStamped := precondition.DecodeStamp(run.Status.LastControlRequestAt)
 			if precondition.NewerRequestIDSequenced(accepted, run.Status.LastControlRequestID, acceptedSeq, run.Status.LastControlRequestSequence, acceptedAt, retainedAt, acceptedStamped, retainedStamped) == run.Status.LastControlRequestID {
 				if beforeRV, err := strconv.ParseUint(before.ResourceVersion, 10, 64); err == nil && beforeRV > 0 {
-					retainedSeq, retainedErr := strconv.ParseUint(run.Status.LastControlRequestSequence, 10, 64)
-					if retainedErr != nil || beforeRV > retainedSeq {
-						run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
-						// Reserve the advance write's own resource version,
-						// as the lineage-only advance does, so the next
-						// reconcile does not advance the same withdrawal
-						// again.
-						run.Status.LastControlRequestSequence = strconv.FormatUint(beforeRV+1, 10)
-					}
+					run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
+					run.Status.LastControlRequestSequence = before.ResourceVersion
+					run.Status.LastControlRequestWithdrawn = true
 				}
 			}
 		}
@@ -2157,6 +2148,9 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 		run.Status.LastControlRequestID = id
 		run.Status.LastControlRequestAt = precondition.EncodeStamp(r.clock())
 		run.Status.LastControlRequestSequence = before.ResourceVersion
+		run.Status.LastControlRequestWithdrawn = false
+	} else if run.Status.LastControlRequestWithdrawn {
+		run.Status.LastControlRequestWithdrawn = false
 	}
 	// The patches below that carry the lineage observation are fenced to the
 	// resource version that supplied the annotation, as in syncRetry: a
@@ -2164,7 +2158,8 @@ func (r *CoderRunReconciler) syncSoftStop(ctx context.Context, run *courierv1alp
 	// the error requeues for a fresh read.
 	lineageChanged := before.Status.LastControlRequestID != run.Status.LastControlRequestID ||
 		before.Status.LastControlRequestAt != run.Status.LastControlRequestAt ||
-		before.Status.LastControlRequestSequence != run.Status.LastControlRequestSequence
+		before.Status.LastControlRequestSequence != run.Status.LastControlRequestSequence ||
+		before.Status.LastControlRequestWithdrawn != run.Status.LastControlRequestWithdrawn
 	if softStopDisarmed(run, id) {
 		if lineageChanged {
 			return r.patchStatusObserved(ctx, before, run)
@@ -3791,6 +3786,10 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 		fields.LastRetryRequestAt = after.Status.LastRetryRequestAt
 		fields.LastRetryRequestSequence = after.Status.LastRetryRequestSequence
 	}
+	if before.Status.LastRetryRequestWithdrawn != after.Status.LastRetryRequestWithdrawn {
+		withdrawn := after.Status.LastRetryRequestWithdrawn
+		fields.LastRetryRequestWithdrawn = &withdrawn
+	}
 	// ControlRequest is replaceable, not set-once: a changed value replaces
 	// the record and a cleared record emits an explicit null, because a merge
 	// patch leaves an omitted nested object untouched.
@@ -3829,6 +3828,10 @@ func (r *CoderRunReconciler) applyStatusPatch(ctx context.Context, before, after
 		before.Status.LastControlRequestSequence != after.Status.LastControlRequestSequence) && after.Status.LastControlRequestID != "" {
 		fields.LastControlRequestAt = after.Status.LastControlRequestAt
 		fields.LastControlRequestSequence = after.Status.LastControlRequestSequence
+	}
+	if before.Status.LastControlRequestWithdrawn != after.Status.LastControlRequestWithdrawn {
+		withdrawn := after.Status.LastControlRequestWithdrawn
+		fields.LastControlRequestWithdrawn = &withdrawn
 	}
 	if !reflect.DeepEqual(before.Status.Conditions, after.Status.Conditions) {
 		if err := fields.SetConditions(after.Status.Conditions); err != nil {
