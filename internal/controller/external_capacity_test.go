@@ -286,6 +286,31 @@ func TestReserveSlotReservationAdmitsAtomically(t *testing.T) {
 	}
 }
 
+func TestReconcileClaimedAdmissionCheckedRunningRestored(t *testing.T) {
+	lane := admissionLane("local", 2)
+	lane.Spec.CapacityGroup = "pool-a"
+	client := admissionClient(t, lane)
+	reconciler := admissionReconciler(client)
+	gate := &admittingPosturer{
+		reserverPosturer: reserverPosturer{admissionPosturer: admissionPosturer{postures: map[string]extcap.Posture{"pool-a": {State: extcap.StateAvailable}}}},
+		availabilities:   map[string]extcap.SlotAvailability{"pool-a": {State: extcap.StateAvailable, Reason: extcap.ReasonWithinCeiling}},
+		admitBlocked:     true,
+	}
+	reconciler.ExternalCapacity = gate
+
+	// Claimed is pre-launch: a lost reservation re-admits only when a
+	// start is available, so an exhausted ceiling records nothing.
+	reconciler.reconcileSlotReservation(context.Background(), admissionRun("claimed", "local", courierv1alpha1.PhaseClaimed))
+	if gate.reserved["pool-a/claimed"] {
+		t.Fatal("exhausted Claimed reconcile recorded a reservation, want none")
+	}
+	// Running already launched: accounting is restored unconditionally.
+	reconciler.reconcileSlotReservation(context.Background(), admissionRun("running", "local", courierv1alpha1.PhaseRunning))
+	if !gate.reserved["pool-a/running"] {
+		t.Fatal("Running reconcile did not restore the reservation, want reserved")
+	}
+}
+
 func TestRejectClaimReleasesSlotReservation(t *testing.T) {
 	lane := admissionLane("local", 2)
 	lane.Spec.CapacityGroup = "pool-a"

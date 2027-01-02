@@ -1361,10 +1361,6 @@ func preLaunch(ctx context.Context, adapter source.Adapter, item source.WorkItem
 // no-progress, and abandonCIRepairAttempt on terminalization — end the
 // attempt and settle its fence.
 func (r *CoderRunReconciler) rejectClaim(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem, cause error) error {
-	// The run is Claimed here, so it holds a slot reservation; drop it
-	// before the stale-work delete, or a deleted run leaks the
-	// reservation in the tracker until the process restarts.
-	r.releaseSlotReservation(ctx, run)
 	releaseErr := adapter.Release(ctx, item)
 	if errors.Is(cause, source.ErrStaleWork) {
 		// No settlement is recorded here: the source itself has invalidated
@@ -1383,8 +1379,18 @@ func (r *CoderRunReconciler) rejectClaim(ctx context.Context, run *courierv1alph
 			return errors.Join(cause, releaseErr, gateErr)
 		}
 		deleteErr := r.Delete(ctx, run)
+		if deleteErr == nil {
+			// The run is gone and no reconcile will release for it, so
+			// free its slot here. Releasing before the delete would be
+			// undone by reconcileSlotReservation on guard-gated retries,
+			// and a failed delete keeps the reservation with the run.
+			r.releaseSlotReservation(ctx, run)
+		}
 		return errors.Join(cause, releaseErr, deleteErr)
 	}
+	// Retryable rollback: the phase reverts to Pending below, but drop
+	// the reservation now since the phase is still Claimed at this point.
+	r.releaseSlotReservation(ctx, run)
 	before := run.DeepCopy()
 	run.Status.Phase = courierv1alpha1.PhasePending
 	run.Status.Branch = ""
@@ -1473,7 +1479,23 @@ func (r *CoderRunReconciler) reconcileSlotReservation(ctx context.Context, run *
 		return
 	}
 	capacityID := lane.CapacityIdentity()
+	if run.Status.Phase == courierv1alpha1.PhaseClaimed {
+		// A Claimed run is still pre-launch, so re-admission is checked
+		// atomically like the initial decision: a record-only reserve
+		// here would let a run whose reservation was lost (restart)
+		// take capacity a Pending run already admitted against.
+		if admitter, ok := r.ExternalCapacity.(slotAdmitter); ok {
+			if err := admitter.AdmitSlot(capacityID, run.Name); err != nil && !errors.Is(err, extcap.ErrDuplicateReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) && !errors.Is(err, extcap.ErrCapacityExhausted) {
+				log.FromContext(ctx).V(1).Info("slot admission failed", "run", run.Name, "capacityID", capacityID, "error", err.Error())
+			}
+		} else if err := reserver.ReserveSlot(capacityID, run.Name); err != nil && !errors.Is(err, extcap.ErrDuplicateReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) {
+			log.FromContext(ctx).V(1).Info("slot reservation failed", "run", run.Name, "capacityID", capacityID, "error", err.Error())
+		}
+		return
+	}
 	if PhaseConsumesCapacity(run.Status.Phase) {
+		// Running runs already launched: restore accounting with a
+		// record-only reserve; the start is not re-admitted.
 		if err := reserver.ReserveSlot(capacityID, run.Name); err != nil && !errors.Is(err, extcap.ErrDuplicateReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) {
 			log.FromContext(ctx).V(1).Info("slot reservation failed", "run", run.Name, "capacityID", capacityID, "error", err.Error())
 		}

@@ -445,12 +445,17 @@ func (t *SlotTracker) availabilityExcludingLocked(now time.Time, excludeID strin
 			}
 		}
 		sample := *t.last
-		if excludeID != "" && t.lastVisible[excludeID] && sample.Active > 0 {
-			// Drop the excluded reservation from both the demand and the
-			// visible set: keeping its ID while Active drops would make
-			// the copy intrinsically invalid (more visible IDs than
-			// occupied slots).
-			sample.Active--
+		if excludeID != "" && t.lastVisible[excludeID] {
+			// Free exactly one occupied slot for the excluded reservation,
+			// whichever bucket holds it, and drop its ID from the visible
+			// set: keeping the ID while demand drops would make the copy
+			// intrinsically invalid (more visible IDs than occupied slots).
+			switch {
+			case sample.Active > 0:
+				sample.Active--
+			case sample.Queued > 0:
+				sample.Queued--
+			}
 			visible := make([]string, 0, len(sample.VisibleReservationIDs))
 			for _, id := range sample.VisibleReservationIDs {
 				if id != excludeID {

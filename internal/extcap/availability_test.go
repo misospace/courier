@@ -278,6 +278,23 @@ func TestSlotTrackerAvailabilityExcludingVisibleReservation(t *testing.T) {
 	}
 }
 
+func TestSlotTrackerAvailabilityExcludingQueuedVisibleReservation(t *testing.T) {
+	tracker := NewSlotTrackerWithClock("pool", SlotPolicy{EngineCapacity: 1, CeilingPercent: percent(100)}, time.Minute,
+		func() time.Time { return availabilityTestBase })
+	if err := tracker.Reserve("run-a"); err != nil {
+		t.Fatalf("Reserve(run-a): %v", err)
+	}
+	if err := tracker.Ingest(SlotSample{ID: "s1", ObservedAt: availabilityTestBase, Queued: 1, VisibleReservationIDs: []string{"run-a"}}); err != nil {
+		t.Fatalf("Ingest(s1): %v", err)
+	}
+	if got := tracker.Availability(availabilityTestBase); got.Available != 0 {
+		t.Fatalf("Availability = %+v, want exhausted by the queued visible reservation", got)
+	}
+	if got := tracker.AvailabilityExcluding(availabilityTestBase, "run-a"); got.Available != 1 {
+		t.Fatalf("AvailabilityExcluding(run-a) = %+v, want 1: a queued visible reservation must also be excluded", got)
+	}
+}
+
 func TestSlotTrackerIngestRejection(t *testing.T) {
 	seeded := func(t *testing.T) *SlotTracker {
 		t.Helper()
