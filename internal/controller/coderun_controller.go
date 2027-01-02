@@ -559,7 +559,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// latest observation is not available withholds admission — the posture
 	// is re-checked here even when discovery paused earlier, so a park that
 	// outlived the observation cannot ride a stale allow.
-	if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity()); blocked {
+	if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity(), ""); blocked {
 		l.V(1).Info("external capacity unavailable, run waits",
 			"lane", run.Spec.Lane,
 			"capacityID", lane.CapacityIdentity(),
@@ -639,6 +639,12 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	// Claimed is the admission reservation. Persist it before launching so a
 	// concurrent reconciliation cannot observe an unaccounted-for launch.
+	// The slot reservation is recorded in this same reconcile, immediately
+	// before the status write, so a start admitted here counts against the
+	// engine ceiling before it launches rather than on a later reconcile.
+	if err := r.reserveSlotReservation(ctx, &run, lane.CapacityIdentity()); err != nil {
+		return ctrl.Result{}, err
+	}
 	before := run.DeepCopy()
 	run.Status.Phase = courierv1alpha1.PhaseClaimed
 	if _, ok := adapter.(source.ClaimerWithReceipt); ok {
@@ -648,6 +654,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		run.Status.AdmittedAt = &metav1.Time{Time: r.clock().UTC()}
 	}
 	if err := r.patchStatus(ctx, before, &run); err != nil {
+		r.releaseSlotReservation(ctx, &run)
 		return ctrl.Result{}, errors.Join(err, adapter.Release(ctx, item))
 	}
 
@@ -1074,7 +1081,7 @@ func (r *CoderRunReconciler) resumeClaimed(ctx context.Context, run *courierv1al
 		if err := r.Get(ctx, client.ObjectKey{Namespace: run.Namespace, Name: run.Spec.Lane}, &lane); err != nil {
 			return ctrl.Result{}, err
 		}
-		if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity()); blocked {
+		if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity(), run.Name); blocked {
 			live, err := r.hasLiveCoordinatorPod(ctx, run)
 			if err != nil {
 				return ctrl.Result{}, err
@@ -1388,6 +1395,28 @@ func (r *CoderRunReconciler) rejectClaim(ctx context.Context, run *courierv1alph
 type slotReserver interface {
 	ReserveSlot(capacityID, reservationID string) error
 	ReleaseSlot(capacityID, reservationID string) error
+}
+
+// reserveSlotReservation records the run's slot reservation at the
+// admission decision. A duplicate (already reserved) or undiscovered
+// capacity is not an error: the gate already decided admission, and the
+// reconcile-time reservation reconciliation converges. Any other error
+// fails the claim before the status write.
+func (r *CoderRunReconciler) reserveSlotReservation(ctx context.Context, run *courierv1alpha1.CoderRun, capacityID string) error {
+	reserver, ok := r.ExternalCapacity.(slotReserver)
+	if r.ExternalCapacity == nil || !ok {
+		return nil
+	}
+	// Percent-only identities have no slot policy to reserve against.
+	if sg, ok := r.ExternalCapacity.(slotGate); ok {
+		if _, configured := sg.SlotAvailability(capacityID); !configured {
+			return nil
+		}
+	}
+	if err := reserver.ReserveSlot(capacityID, run.Name); err != nil && !errors.Is(err, extcap.ErrDuplicateReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) {
+		return err
+	}
+	return nil
 }
 
 // reconcileSlotReservation holds a slot reservation for every run in a

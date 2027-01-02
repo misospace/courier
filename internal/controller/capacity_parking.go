@@ -607,7 +607,7 @@ func (r *CoderRunReconciler) reconcileCapacityPark(ctx context.Context, run *cou
 	if cooldown, active := courierv1alpha1.CapacityCooldownActive(lane, lanes.Items, now); active {
 		return r.updateCapacityParkWait(ctx, run, park, policy.MaxPark, rotatedReceipt, "capacity-cooldown", boundedParkProbe(now, cooldown.NextEligibleAt.Time, policy.ProbeInterval, run, "cooldown"))
 	}
-	if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity()); blocked {
+	if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity(), ""); blocked {
 		return r.updateCapacityParkWait(ctx, run, park, policy.MaxPark, rotatedReceipt, "external-capacity", boundedParkProbe(now, time.Time{}, policy.ProbeInterval, run, string(posture.State)))
 	}
 	var runs courierv1alpha1.CoderRunList
@@ -995,7 +995,7 @@ func (r *CoderRunReconciler) reconcileClaimedResume(ctx context.Context, run *co
 	if cooldown, active := courierv1alpha1.CapacityCooldownActive(lane, lanes.Items, now); active {
 		return r.reparkClaimedCapacityPark(ctx, run, park, &proof, "capacity-cooldown", boundedParkProbe(now, cooldown.NextEligibleAt.Time, policy.ProbeInterval, run, "claim-cooldown"), policy)
 	}
-	if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity()); blocked {
+	if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity(), ""); blocked {
 		return r.reparkClaimedCapacityPark(ctx, run, park, &proof, "external-capacity", boundedParkProbe(now, time.Time{}, policy.ProbeInterval, run, string(posture.State)), policy)
 	}
 	before := run.DeepCopy()

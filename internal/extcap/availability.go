@@ -397,7 +397,15 @@ func (t *SlotTracker) Ingest(sample SlotSample) error {
 	return nil
 }
 
+// Availability returns the slot view at now. AvailabilityExcluding
+// reports the same view as if one reservation did not exist, so a
+// Claimed run's gate recheck does not treat its own reservation as
+// competing demand.
 func (t *SlotTracker) Availability(now time.Time) SlotAvailability {
+	return t.AvailabilityExcluding(now, "")
+}
+
+func (t *SlotTracker) AvailabilityExcluding(now time.Time, excludeID string) SlotAvailability {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.discovered && now.Sub(t.discoveredAt) > t.maxAge {
@@ -416,7 +424,7 @@ func (t *SlotTracker) Availability(now time.Time) SlotAvailability {
 	} else {
 		unseen := 0
 		for id := range t.outstanding {
-			if !t.lastVisible[id] {
+			if id != excludeID && !t.lastVisible[id] {
 				unseen++
 			}
 		}

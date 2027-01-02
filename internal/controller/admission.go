@@ -16,14 +16,24 @@ type slotGate interface {
 	SlotAvailability(capacityID string) (extcap.SlotAvailability, bool)
 }
 
+// slotExcludingGate is the optional exclusion half of the slot seam: a
+// gate that implements it can report availability as if one reservation
+// did not exist, so a Claimed run's recheck does not treat its own
+// reservation as competing demand.
+type slotExcludingGate interface {
+	SlotAvailabilityExcluding(capacityID, excludeReservationID string) (extcap.SlotAvailability, bool)
+}
+
 // externalCapacityBlocks reports whether observed external capacity withholds
 // admission for a capacity identity. An identity with no configured check is
 // unrestricted; a configured one passes only while available — blocked and
 // unknown (never observed, failed, stale, invalid) both fail closed. A
 // slot-configured check additionally passes only while its slot availability
 // is available, so active and queued counts bind admission at the engine
-// ceiling, not just the percent thresholds.
-func externalCapacityBlocks(gate extcap.CapacityPosturer, capacityID string) (extcap.Posture, bool) {
+// ceiling, not just the percent thresholds. excludeReservation names a
+// reservation the check should ignore, for a Claimed run rechecking the
+// gate while holding its own reservation.
+func externalCapacityBlocks(gate extcap.CapacityPosturer, capacityID, excludeReservation string) (extcap.Posture, bool) {
 	if gate == nil {
 		return extcap.Posture{}, false
 	}
@@ -35,7 +45,14 @@ func externalCapacityBlocks(gate extcap.CapacityPosturer, capacityID string) (ex
 		return posture, true
 	}
 	if sg, ok := gate.(slotGate); ok {
-		if availability, slotConfigured := sg.SlotAvailability(capacityID); slotConfigured && availability.State != extcap.StateAvailable {
+		var availability extcap.SlotAvailability
+		var slotConfigured bool
+		if eg, ok := gate.(slotExcludingGate); ok && excludeReservation != "" {
+			availability, slotConfigured = eg.SlotAvailabilityExcluding(capacityID, excludeReservation)
+		} else {
+			availability, slotConfigured = sg.SlotAvailability(capacityID)
+		}
+		if slotConfigured && availability.State != extcap.StateAvailable {
 			return extcap.Posture{State: extcap.StateBlocked, Reason: extcap.ReasonSlotUnavailable, RemainingPercent: posture.RemainingPercent, ObservedAt: posture.ObservedAt}, true
 		}
 	}

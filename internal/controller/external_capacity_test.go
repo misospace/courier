@@ -107,18 +107,48 @@ func TestExternalCapacityBlocksSlotCeiling(t *testing.T) {
 		admissionPosturer: admissionPosturer{postures: map[string]extcap.Posture{"pool-a": available}},
 		availabilities:    map[string]extcap.SlotAvailability{"pool-a": {State: extcap.StateBlocked, Reason: extcap.ReasonCeilingExhausted}},
 	}
-	posture, blocked := externalCapacityBlocks(gate, "pool-a")
+	posture, blocked := externalCapacityBlocks(gate, "pool-a", "")
 	if !blocked || posture.State != extcap.StateBlocked || posture.Reason != extcap.ReasonSlotUnavailable {
 		t.Fatalf("slot-blocked gate = (%+v, %v), want blocked with slot-unavailable", posture, blocked)
 	}
 	gate.availabilities["pool-a"] = extcap.SlotAvailability{State: extcap.StateAvailable, Reason: extcap.ReasonWithinCeiling}
-	if _, blocked := externalCapacityBlocks(gate, "pool-a"); blocked {
+	if _, blocked := externalCapacityBlocks(gate, "pool-a", ""); blocked {
 		t.Fatal("available slot availability blocked admission, want admitted")
 	}
 	// No slot policy: the percent posture alone decides.
 	percentOnly := slotAdmissionPosturer{admissionPosturer: gate.admissionPosturer}
-	if _, blocked := externalCapacityBlocks(percentOnly, "pool-a"); blocked {
+	if _, blocked := externalCapacityBlocks(percentOnly, "pool-a", ""); blocked {
 		t.Fatal("percent-only gate blocked admission, want admitted")
+	}
+}
+
+// excludingPosturer reports blocked unless the check excludes its own
+// reservation, so the Claimed recheck's self-exclusion is testable.
+type excludingPosturer struct {
+	admissionPosturer
+}
+
+func (p excludingPosturer) SlotAvailability(capacityID string) (extcap.SlotAvailability, bool) {
+	return extcap.SlotAvailability{State: extcap.StateBlocked, Reason: extcap.ReasonCeilingExhausted}, true
+}
+
+func (p excludingPosturer) SlotAvailabilityExcluding(capacityID, excludeReservationID string) (extcap.SlotAvailability, bool) {
+	if excludeReservationID == "waiting" {
+		return extcap.SlotAvailability{State: extcap.StateAvailable, Reason: extcap.ReasonWithinCeiling}, true
+	}
+	return p.SlotAvailability(capacityID)
+}
+
+func TestExternalCapacityBlocksExcludesOwnReservation(t *testing.T) {
+	gate := excludingPosturer{admissionPosturer: admissionPosturer{postures: map[string]extcap.Posture{"pool-a": {State: extcap.StateAvailable}}}}
+	if _, blocked := externalCapacityBlocks(gate, "pool-a", ""); !blocked {
+		t.Fatal("gate without exclusion admitted, want blocked")
+	}
+	if _, blocked := externalCapacityBlocks(gate, "pool-a", "waiting"); blocked {
+		t.Fatal("gate excluding own reservation blocked, want admitted")
+	}
+	if _, blocked := externalCapacityBlocks(gate, "pool-a", "other"); !blocked {
+		t.Fatal("gate excluding another reservation admitted, want blocked")
 	}
 }
 

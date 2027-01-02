@@ -138,13 +138,20 @@ func (r *Registry) IngestSlotSample(capacityID string, sample SlotSample) error 
 // to the percent posture. It is the admission gate's slot seam: the same
 // availability the snapshots and metrics expose.
 func (r *Registry) SlotAvailability(capacityID string) (SlotAvailability, bool) {
+	return r.SlotAvailabilityExcluding(capacityID, "")
+}
+
+// SlotAvailabilityExcluding reports the availability as if one reservation
+// did not exist, so a Claimed run's gate recheck does not treat its own
+// reservation as competing demand.
+func (r *Registry) SlotAvailabilityExcluding(capacityID, excludeReservationID string) (SlotAvailability, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rc := r.lookupLocked(capacityID)
 	if rc == nil || rc.availability == nil || (!rc.availability.Configured() && rc.cfg.SlotCapacityURL == "") {
 		return SlotAvailability{}, false
 	}
-	return rc.availability.Availability(rc.now()), true
+	return rc.availability.AvailabilityExcluding(rc.now(), excludeReservationID), true
 }
 
 // ReserveSlot records an outstanding reservation for one capacity identity.
