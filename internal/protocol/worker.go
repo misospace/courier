@@ -80,7 +80,9 @@ type Result struct {
 	// Status is "completed", "cancelled", or "failed".
 	Status string `json:"status"`
 	// ExitCode is the task's exit code; -1 when the process never ran or was
-	// killed before exit.
+	// killed before exit, except a bare name absent from the task's PATH,
+	// which reports 127 (the shell's not-found status) so callers can
+	// distinguish a missing tool from an unstarted run.
 	ExitCode int `json:"exitCode"`
 	// StdoutTail and StderrTail are bounded tails of the captured streams.
 	StdoutTail string `json:"stdoutTail,omitempty"`
@@ -348,9 +350,12 @@ func (w *Worker) runTask(ctx context.Context, task Task) *Result {
 		}
 		resolved, ok := w.resolveExecutable(name, pathList)
 		if !ok {
+			// 127, not the -1 never-started sentinel: the worker verified
+			// the name is absent from the PATH the child would run with,
+			// so the receipt can report missing-tool, not no-exit-status.
 			return &Result{
 				Status:     ResultFailed,
-				ExitCode:   -1,
+				ExitCode:   127,
 				StderrTail: fmt.Sprintf("exec: %q: executable file not found in $PATH", name),
 			}
 		}

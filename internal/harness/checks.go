@@ -579,7 +579,10 @@ func shellScriptFrom(argv []string) (string, bool) {
 		}
 		switch cluster[len(cluster)-1] {
 		case 'c':
-			if strings.Contains(cluster[:len(cluster)-1], "o") || i+1 >= len(argv) {
+			// The script must be the last token: any argv after it becomes
+			// the script's positional parameters, whose contents the pipe
+			// scan never sees (a script can eval "$1" and run a pipeline).
+			if strings.Contains(cluster[:len(cluster)-1], "o") || i+1 != len(argv)-1 || argv[i+1] == "" {
 				return "", false
 			}
 			return argv[i+1], true

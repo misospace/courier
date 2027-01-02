@@ -1430,6 +1430,10 @@ func TestExtractShellScript(t *testing.T) {
 		{[]string{"sh", "--", "-c", "echo hi"}, "", true, false},
 		{[]string{"sh", "+e", "-c", "echo hi"}, "", true, false},
 		{[]string{"sh", "-c"}, "", true, false},
+		{[]string{"sh", "-c", ""}, "", true, false},
+		{[]string{"sh", "-c", `eval "$1"`, "sh", "false | true"}, "", true, false},
+		{[]string{"sh", "-ec", "echo hi", "extra"}, "", true, false},
+		{[]string{"env", "sh", "-c", `eval "$1"`, "sh", "false | true"}, "", true, false},
 		{[]string{"sh", "-e"}, "", true, false},
 		{[]string{"sh", "-oc", "echo hi"}, "", true, false},
 		{[]string{"sh", "-co", "errexit"}, "", true, false},
@@ -1449,6 +1453,21 @@ func TestExtractShellScript(t *testing.T) {
 		if script != tc.script || isShell != tc.isShell || verifiable != tc.verifiable {
 			t.Errorf("extractShellScript(%q) = (%q, %v, %v), want (%q, %v, %v)", tc.argv, script, isShell, verifiable, tc.script, tc.isShell, tc.verifiable)
 		}
+	}
+}
+
+func TestCheckArgvShellPositionalParamIsRefused(t *testing.T) {
+	worker, delegator, cleanupWorker := testWorkerAndDelegator(t)
+	defer cleanupWorker()
+	worker.snapshotTip = "snap-tip"
+	coordinator := newCheckCoordinator(t, delegator, snapshotProvider("snap-tip"))
+
+	result := coordinator.runCheck(context.Background(), checkArgvCall("sh", "-c", `eval "$1"`, "sh", "false | true"), "", ToolResult{ToolCallID: "c1", Name: toolCheck})
+	if !result.IsError || !strings.Contains(result.Content, "-c script") {
+		t.Fatalf("positional-param shell = %+v, want a shell refusal", result)
+	}
+	if worker.dispatchCount() != 0 {
+		t.Fatalf("worker dispatches = %d, want refusal before dispatch", worker.dispatchCount())
 	}
 }
 

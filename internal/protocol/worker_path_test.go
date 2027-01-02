@@ -69,8 +69,8 @@ func TestWorkerMissingBareCommandFailsWithoutWorkerPathFallback(t *testing.T) {
 		Command: []string{"definitely-missing-verifier-xyz"},
 		Env:     []string{"PATH=/nonexistent-task-bin"},
 	})
-	if result.Status != ResultFailed || result.ExitCode != -1 {
-		t.Fatalf("result = %+v, want Failed/-1", result)
+	if result.Status != ResultFailed || result.ExitCode != 127 {
+		t.Fatalf("result = %+v, want Failed/127 (missing-tool, not the -1 no-exit-status sentinel)", result)
 	}
 	if !strings.Contains(result.StderrTail, `exec: "definitely-missing-verifier-xyz": executable file not found in $PATH`) {
 		t.Fatalf("stderr = %q, want not-found reason", result.StderrTail)
