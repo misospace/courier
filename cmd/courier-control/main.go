@@ -344,14 +344,15 @@ func runArgs(args []string) error {
 		fmt.Printf("active-operation reconcile failed (continuing): %v\n", err)
 	}
 	coordinator, err := harness.NewCoordinator(harness.CoordinatorConfig{
-		Transport: gateway,
-		Bindings:  bindings,
-		Worker:    identity.delegator(),
-		Forge:     identity.brokerForgeClient(),
-		Snapshot:  work.engine.PrepareSnapshot,
-		Publisher: work.engine,
-		Activity:  reporter,
-		Status:    reporter,
+		Transport:           gateway,
+		Bindings:            bindings,
+		Worker:              identity.delegator(),
+		WorkerWorkspacePath: topology.WorkerWorkspacePath,
+		Forge:               identity.brokerForgeClient(),
+		Snapshot:            work.engine.PrepareSnapshot,
+		Publisher:           work.engine,
+		Activity:            reporter,
+		Status:              reporter,
 		// The budget inputs the gate verified (#636), resolved once here by
 		// NewCoordinator — the same declared-plus-verified values the
 		// capability table reported.

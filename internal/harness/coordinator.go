@@ -73,6 +73,9 @@ type Coordinator struct {
 	// workspaceContractState is the contract state at the last successful
 	// materialization; the zero value means none has been observed yet.
 	workspaceContractState devenv.State
+	// workerWorkspacePath is the configured fixed worker workspace root
+	// (#1254); empty when the build never configured one.
+	workerWorkspacePath string
 
 	lastBootstrapMu  sync.Mutex
 	lastBootstrap    BootstrapReceipt
@@ -300,11 +303,18 @@ type CoordinatorConfig struct {
 	Transport ModelTransport
 	Bindings  Bindings
 	Worker    *Delegator
-	Snapshot  SnapshotProvider
-	Forge     ForgeOps
-	Publisher Publisher
-	Activity  ActivitySink
-	Status    *StatusReporter
+	// WorkerWorkspacePath is the untrusted worker's fixed workspace root
+	// (#1254): the directory the worker runs every task in, provisioned into
+	// the worker pod at creation. The workspace report names it for every
+	// role so the workspace fact is not omitted; a build that never
+	// configures it reports the path as unknown to control rather than
+	// inventing one.
+	WorkerWorkspacePath string
+	Snapshot            SnapshotProvider
+	Forge               ForgeOps
+	Publisher           Publisher
+	Activity            ActivitySink
+	Status              *StatusReporter
 	// Control optionally serves the operator soft-stop path (#238): the
 	// broker-sourced control request, its durable acknowledgement through
 	// the status reporter, the stop latch, and the injected control turn.
@@ -444,6 +454,7 @@ func NewCoordinator(config CoordinatorConfig) (*Coordinator, error) {
 		worker:                  config.Worker,
 		forge:                   config.Forge,
 		snapshot:                config.Snapshot,
+		workerWorkspacePath:     config.WorkerWorkspacePath,
 		publisher:               config.Publisher,
 		activity:                config.Activity,
 		budgets:                 budgets,

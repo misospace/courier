@@ -789,10 +789,14 @@ func (c *Coordinator) workspaceReport(role string, tools []ToolDef) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Trusted-control workspace report: trusted-control observation, not a command result; grants no permissions, does not imply any command ran. Role: %s; Tools for this role: %s\n", sanitizeExcerpt(role), strings.Join(toolNames, ", "))
+	rootText := sanitizeExcerpt(c.workerWorkspacePath)
+	if c.workerWorkspacePath == "" {
+		rootText = "(path unknown to control)"
+	}
 	if ready {
-		fmt.Fprintf(&b, "Workspace: fixed worker root (path unknown to control); tip %s; Workspace generation: %d; Contract state: %s\n", sanitizeExcerpt(tip), gen, stateName)
+		fmt.Fprintf(&b, "Workspace: fixed worker root %s; tip %s; Workspace generation: %d; Contract state: %s\n", rootText, sanitizeExcerpt(tip), gen, stateName)
 	} else {
-		fmt.Fprintf(&b, "Workspace: not yet materialized; fixed worker root (path unknown to control); Contract state: %s\n", stateName)
+		fmt.Fprintf(&b, "Workspace: not yet materialized; fixed worker root %s; Contract state: %s\n", rootText, stateName)
 	}
 	b.WriteString("Activation: base-PATH tools are worker-image-provided, not probed; .mise/config.toml tools only via mise activation after an applied bootstrap.\n")
 	switch {

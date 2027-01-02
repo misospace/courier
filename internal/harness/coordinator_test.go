@@ -702,9 +702,10 @@ func TestPreparedWorkHeadEmptyWhenNoCommits(t *testing.T) {
 func newWorkspaceReportCoordinator(t *testing.T, forge ForgeOps) *Coordinator {
 	t.Helper()
 	coordinator, err := NewCoordinator(CoordinatorConfig{
-		Transport: &Gateway{BaseURL: "http://gateway.invalid"},
-		Bindings:  testBindings(),
-		Forge:     forge,
+		Transport:           &Gateway{BaseURL: "http://gateway.invalid"},
+		Bindings:            testBindings(),
+		Forge:               forge,
+		WorkerWorkspacePath: "/test-worker-root",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -777,6 +778,27 @@ func TestWorkspaceReportMissingTooling(t *testing.T) {
 
 	setWorkspaceReportSnapshot(coordinator, true, "tip-1", 1, devenv.StateApproved)
 	workspaceReportContains(t, coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools()), "NOT yet proven available")
+}
+
+func TestWorkspaceReportNamesWorkerRoot(t *testing.T) {
+	coordinator := newWorkspaceReportCoordinator(t, nil)
+	setWorkspaceReportSnapshot(coordinator, true, "tip-1", 1, devenv.StateApproved)
+	for _, report := range []string{
+		coordinator.workspaceReport(RoleCoordinator, coordinator.coordinatorTools()),
+		coordinator.workspaceReport("coder", coordinator.subagentTools()),
+	} {
+		workspaceReportContains(t, report, "fixed worker root /test-worker-root")
+		workspaceReportNotContains(t, report, "path unknown to control")
+	}
+
+	unconfigured, err := NewCoordinator(CoordinatorConfig{
+		Transport: &Gateway{BaseURL: "http://gateway.invalid"},
+		Bindings:  testBindings(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaceReportContains(t, unconfigured.workspaceReport(RoleCoordinator, unconfigured.coordinatorTools()), "fixed worker root (path unknown to control)")
 }
 
 func TestWorkspaceReportChangedWorkspace(t *testing.T) {
