@@ -79,6 +79,43 @@ func TestRunRebaseSemanticConflictCarriesRefusalEvidence(t *testing.T) {
 	}
 }
 
+// An oversized conflict in the rebase lane posts the full-context-repair
+// notice, not a human-decision request, and still carries the typed refusal.
+func TestRunRebaseOversizedConflictPostsFullContextRepairNotice(t *testing.T) {
+	root := t.TempDir()
+	remote := remoteWithOversizedConflictingBranch(t, root)
+	branchHead := remoteHeadSHA(t, remote, "courier/resolve-issue/acme-widgets/7")
+	prServer, prState := fakeForgePullRequestServer(t)
+	write(t, prState, fixPRMergeStateFixtureJSON(branchHead, true, "clean"))
+	setRebaseEnv(t, root, remote, prServer.URL, branchHead)
+
+	var output bytes.Buffer
+	var errorsOut bytes.Buffer
+	if code := run(context.Background(), &output, &errorsOut); code != exitNeedsHuman {
+		t.Fatalf("run exit code = %d, want %d; stdout=%q stderr=%q", code, exitNeedsHuman, output.String(), errorsOut.String())
+	}
+	comments := readForgeComments(t, prState)
+	if len(comments) != 1 {
+		t.Fatalf("comments = %d, want exactly one: %q", len(comments), comments)
+	}
+	body := comments[0]
+	for _, required := range []string{"needs full-context repair", "left untouched", "big.go", "full-context worker"} {
+		if !strings.Contains(body, required) {
+			t.Fatalf("comment body missing %q:\n%s", required, body)
+		}
+	}
+	if strings.Contains(body, "a human decision is required") {
+		t.Fatalf("comment body asks for a human decision:\n%s", body)
+	}
+	refusal, ok := terminationLineJSON(t, output.String())["rebase_refusal"].(map[string]any)
+	if !ok || refusal["kind"] != "nonmechanical_conflict" {
+		t.Fatalf("handoff rebase_refusal = %#v, want kind nonmechanical_conflict", refusal)
+	}
+	if head := remoteHeadSHA(t, remote, "courier/resolve-issue/acme-widgets/7"); head != branchHead {
+		t.Fatalf("remote branch head = %q, want the untouched %q", head, branchHead)
+	}
+}
+
 // Every other rebase ending keeps its current handoff: a published replay and
 // a moved remote head carry no refusal at all.
 func TestRunRebaseNonSemanticEndingsCarryNoRefusal(t *testing.T) {

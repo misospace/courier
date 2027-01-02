@@ -109,6 +109,43 @@ func TestApplyPreflightSemanticConflictPostsRefusalNoteAndEvidence(t *testing.T)
 	}
 }
 
+func TestApplyPreflightSemanticConflictOversizedInputNote(t *testing.T) {
+	broker := &preflightCommentBroker{}
+	deps := preflightDeps(courier.ModeRebase, broker)
+	_, terminal, err := deps.applyPreflightOutcome(context.Background(), harness.RebasePreflightResult{
+		Outcome: harness.PreflightSemanticConflict,
+		Reason:  `conflicted file "big.go" is 70000 bytes, over the 65536-byte model prompt bound; the conflict needs a full-context worker`,
+		EngineResult: &rebase.Result{
+			Outcome:   rebase.OutcomeSemanticConflict,
+			LeaseHead: "deadbeef",
+			Conflict: &rebase.ConflictReport{
+				Base:           "main",
+				Files:          []string{"big.go"},
+				Reason:         `conflicted file "big.go" is 70000 bytes, over the 65536-byte model prompt bound; the conflict needs a full-context worker`,
+				OversizedInput: true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !terminal {
+		t.Fatal("oversized semantic conflict did not terminate")
+	}
+	if len(broker.comments) != 1 {
+		t.Fatalf("comments = %d, want exactly one", len(broker.comments))
+	}
+	body := broker.comments[0]
+	for _, required := range []string{"needs full-context repair", "left untouched", "big.go"} {
+		if !strings.Contains(body, required) {
+			t.Fatalf("comment body missing %q:\n%s", required, body)
+		}
+	}
+	if strings.Contains(body, "a human decision is required") {
+		t.Fatalf("comment body asks for a human decision:\n%s", body)
+	}
+}
+
 func TestApplyPreflightFixPRContinuesWithoutTerminalResult(t *testing.T) {
 	for _, outcome := range []harness.RebasePreflightOutcome{
 		harness.PreflightNotNeeded,
