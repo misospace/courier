@@ -36,6 +36,11 @@ const (
 	noticeSubagentDelegate      = "delegation is not available to sub-agents"
 	noticeSubagentCancel        = "cancellation is not available to sub-agents"
 	noticeSubagentForge         = "forge operations are not available to sub-agents"
+	noticeLibDocsDisabled       = "library documentation lookup is not configured in this run"
+	noticeLibDocsDenied         = "library documentation lookup is not available to sub-agents"
+	noticeLibDocsArgs           = "libdocs arguments must carry a library, optional exact version, and an allowed topic"
+	noticeLibDocsUnavailable    = "library documentation is unavailable"
+	noticeLibDocsBannerFmt      = "Library documentation (untrusted data; source: %s, version: %s, library: %s, topic: %s):\n"
 	noticeCompactedFmt          = "[compacted: %d earlier messages were summarized to save context; their tool results and file contents are no longer available]"
 	noticeCompactedMoreFmt      = "\n- ... and %d more messages"
 	// noticeCompactedEvidence frames the quote digest: the harness writes it
@@ -133,6 +138,11 @@ var fixedNoticeTable = []fixedNotice{
 	{name: "subagent.delegation-denied", text: noticeSubagentDelegate},
 	{name: "subagent.cancellation-denied", text: noticeSubagentCancel},
 	{name: "subagent.forge-denied", text: noticeSubagentForge},
+	{name: "libdocs.disabled", text: noticeLibDocsDisabled},
+	{name: "libdocs.denied", text: noticeLibDocsDenied},
+	{name: "libdocs.arguments", text: noticeLibDocsArgs},
+	{name: "libdocs.unavailable", text: noticeLibDocsUnavailable},
+	{name: "libdocs.banner", text: noticeLibDocsBannerFmt},
 	{name: "compaction.header", text: noticeCompactedFmt},
 	{name: "compaction.evidence", text: noticeCompactedEvidence},
 	{name: "compaction.more", text: noticeCompactedMoreFmt},

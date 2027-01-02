@@ -46,7 +46,8 @@ const (
 	// tool data. The tool executes nothing and dispatches nothing; skill
 	// content is untrusted data, and any script a skill ships runs only as
 	// ordinary untrusted worker shell.
-	toolSkill = "skill"
+	toolSkill   = "skill"
+	toolLibDocs = "libdocs"
 )
 
 // Coordinator is the native harness: the trusted control pod's model client
@@ -113,6 +114,9 @@ type Coordinator struct {
 	// skills is the run's loaded, verified skill view (#659); nil is a
 	// skillless run.
 	skills *SkillSet
+	// libdocs is the trusted library-documentation lookup (#1255); nil is
+	// the disabled baseline — no tool, unchanged behavior.
+	libdocs *LibDocsLookup
 
 	// deferredAvailability carries a sub-agent stream failure classified as
 	// deferred model-provider availability (#320) from the delegation
@@ -371,6 +375,11 @@ type CoordinatorConfig struct {
 	// observability only: a failing sink never changes the check, the
 	// continuation, or the run.
 	CompletionAdvisoryTelemetry CompletionAdvisorySink
+	// LibDocs is the optional trusted library-documentation adapter
+	// (#1255). Nil or disabled is the unchanged baseline: no tool is
+	// offered. Enabled requires a source and fetcher on the trusted
+	// side; construction fails closed without them.
+	LibDocs *LibDocsConfig
 }
 
 // NewCoordinator fails closed on an unusable model configuration: without a
@@ -427,6 +436,10 @@ func NewCoordinator(config CoordinatorConfig) (*Coordinator, error) {
 	if err != nil {
 		return nil, err
 	}
+	libdocs, err := NewLibDocsLookup(config.LibDocs)
+	if err != nil {
+		return nil, err
+	}
 	return &Coordinator{
 		gateway:                 config.Transport,
 		bindings:                config.Bindings,
@@ -449,6 +462,7 @@ func NewCoordinator(config CoordinatorConfig) (*Coordinator, error) {
 		capacityWorkspaceSafety: config.CapacityWorkspaceSafety,
 		skills:                  config.Skills,
 		completionAdvisory:      adviser,
+		libdocs:                 libdocs,
 	}, nil
 }
 
@@ -2208,7 +2222,7 @@ func forgeTool() ToolDef {
 // explicit so the model-surface assembly (#730) reads the same builder the
 // sessions declare through — the pre-model startup path and the coordinator
 // cannot drift.
-func coordinatorToolsFor(forge ForgeOps, skills *SkillSet) []ToolDef {
+func coordinatorToolsFor(forge ForgeOps, skills *SkillSet, libdocs *LibDocsLookup) []ToolDef {
 	tools := []ToolDef{shellTool(), checkTool()}
 	tools = append(tools,
 		ToolDef{
@@ -2245,11 +2259,14 @@ func coordinatorToolsFor(forge ForgeOps, skills *SkillSet) []ToolDef {
 	if skills != nil {
 		tools = append(tools, skillTool())
 	}
+	if libdocs != nil {
+		tools = append(tools, libdocsTool())
+	}
 	return tools
 }
 
 func (c *Coordinator) coordinatorTools() []ToolDef {
-	return coordinatorToolsFor(c.forge, c.skills)
+	return coordinatorToolsFor(c.forge, c.skills, c.libdocs)
 }
 
 // subagentToolsFor builds the tool declarations a bounded delegate is
@@ -2316,6 +2333,10 @@ func (c *Coordinator) runTool(ctx context.Context, call ToolCall, briefID string
 		// The one trusted skill path (#659), coordinator and sub-agent
 		// alike: verified instructions as data, nothing executed.
 		return c.runSkill(call, result)
+	case toolLibDocs:
+		// Trusted, coordinator-only documentation lookup (#1255):
+		// runLibDocs denies sub-agents before any fetch.
+		return c.runLibDocs(ctx, call, briefID, result)
 	default:
 		result.IsError = true
 		result.Content = fmt.Sprintf(noticeUnknownToolFmt, call.Name)

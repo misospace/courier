@@ -5900,6 +5900,12 @@ Other possible tools include **context7** for library documentation and the
 optional **metrics mini-MCP** for current model load; neither grants forge
 authority.
 
+An optional trusted library-documentation adapter is disabled by default and
+coordinator-only. When enabled, it is bounded by time, entries, bytes, and
+requests, and its fetcher is supplied on the trusted side against a fixed
+endpoint. Results are shown with their source and version as untrusted data,
+or reported unavailable.
+
 Availability is preflighted: before the goal runs, the bootstrap makes one
 bounded check of the configured servers using the run's own config and
 environment. A server that is configured but unreachable is named to the

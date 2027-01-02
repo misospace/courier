@@ -151,6 +151,10 @@ type ModelSurfaceInputs struct {
 	// (#845 review), so the digest records the exact text this run's
 	// session pins: a mode change is a prompt change and moves it.
 	Mode courierv1alpha1.Mode
+	// LibDocs reports whether the trusted library-documentation tool
+	// (#1255) is offered. Enabling it changes the coordinator toolset,
+	// so the digest must move with it.
+	LibDocs bool
 	// Escalation is the lane's declared escalation policy. It selects
 	// whether the outcome clarification offers the escalated declaration
 	// (#930 review), so the digest records the exact clarification bytes
@@ -183,7 +187,11 @@ type ModelSurface struct {
 // wiring, so there is one assembly source and no second surface description
 // to drift. A computation failure fails closed.
 func AssembleModelSurface(bindings Bindings, forge ForgeOps, skills *SkillSet, inputs ModelSurfaceInputs) (*ModelSurface, error) {
-	return assembleModelSurface(bindings, coordinatorToolsFor(forge, skills), subagentToolsFor(skills), inputs)
+	var libdocs *LibDocsLookup
+	if inputs.LibDocs {
+		libdocs = &LibDocsLookup{} // tool declaration only; no fetch path
+	}
+	return assembleModelSurface(bindings, coordinatorToolsFor(forge, skills, libdocs), subagentToolsFor(skills), inputs)
 }
 
 // ModelSurface computes the run's model-surface provenance (#730) from this
@@ -193,6 +201,7 @@ func AssembleModelSurface(bindings Bindings, forge ForgeOps, skills *SkillSet, i
 // source the pre-model startup path persists from. A computation failure
 // fails closed.
 func (c *Coordinator) ModelSurface(inputs ModelSurfaceInputs) (*ModelSurface, error) {
+	inputs.LibDocs = c.libdocs != nil
 	return AssembleModelSurface(c.bindings, c.forge, c.skills, inputs)
 }
 
