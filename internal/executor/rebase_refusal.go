@@ -32,9 +32,12 @@ func BuildRebaseRefusal(outcome rebase.Result, red *courierlog.Redactor) *courie
 // oversizedInput carries the engine's typed verdict, not a prose inference:
 // the reason may contain arbitrary model output, so routing must not sniff it.
 func RebaseRefusalNote(runID string, refusal *courierv1alpha1.RebaseRefusalEvidence, oversizedInput bool) string {
-	closing := "The pull request branch was left untouched; a human decision is required."
+	closing := "The pull request branch was left untouched; the recorded evidence does not identify a concrete decision."
 	if oversizedInput {
 		closing = "The pull request branch was left untouched. The conflicted input was too large for a bounded resolution attempt, so the conflict needs full-context repair. This run started no worker."
+	}
+	if refusal != nil && refusal.Kind == "nonmechanical_conflict" && len(refusal.ConflictingFiles) > 0 && !oversizedInput {
+		closing = "The pull request branch was left untouched; a human decision is required."
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Courier could not rebase this pull request mechanically** (run %s)\n\n", runID)

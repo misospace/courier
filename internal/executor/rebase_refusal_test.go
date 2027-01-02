@@ -48,8 +48,16 @@ func TestRebaseRefusalNoteOversizedInput(t *testing.T) {
 }
 
 func TestRebaseRefusalNoteMissingDetail(t *testing.T) {
-	if note := RebaseRefusalNote("run-1", nil, false); !strings.Contains(note, "left untouched") || !strings.Contains(note, "a human decision is required") {
-		t.Fatalf("nil refusal note = %q, want the decision closing", note)
+	for _, note := range []string{
+		RebaseRefusalNote("run-1", nil, false),
+		RebaseRefusalNote("run-1", &courierv1alpha1.RebaseRefusalEvidence{Kind: "nonmechanical_conflict"}, false),
+	} {
+		if !strings.Contains(note, "left untouched") || !strings.Contains(note, "does not identify a concrete decision") {
+			t.Fatalf("note = %q, want the neutral closing", note)
+		}
+		if strings.Contains(note, "a human decision is required") {
+			t.Fatalf("note = %q, must not request a human decision", note)
+		}
 	}
 	if note := RebaseRefusalNote("run-1", nil, true); !strings.Contains(note, "needs full-context repair") || strings.Contains(note, "a human decision is required") {
 		t.Fatalf("nil refusal with the oversized verdict note = %q, want the full-context closing", note)
@@ -60,7 +68,19 @@ func TestRebaseRefusalNoteMissingDetail(t *testing.T) {
 			t.Fatalf("note contains field line %q:\n%s", absent, note)
 		}
 	}
-	if !strings.Contains(note, "a human decision is required") {
-		t.Fatalf("note = %q, want the decision closing", note)
+}
+
+func TestRebaseRefusalNoteCheckFailureDoesNotRequestDecision(t *testing.T) {
+	refusal := &courierv1alpha1.RebaseRefusalEvidence{
+		Kind:        "nonmechanical_conflict",
+		Explanation: "bounded Go build failed on a PR-touched path: code.go:3:1: syntax error",
+		BaseRef:     "main",
+	}
+	note := RebaseRefusalNote("run-1", refusal, false)
+	if !strings.Contains(note, "does not identify a concrete decision") {
+		t.Fatalf("note = %q, want the neutral closing", note)
+	}
+	if strings.Contains(note, "a human decision is required") {
+		t.Fatalf("note = %q, must not request a human decision for a check failure", note)
 	}
 }
