@@ -404,10 +404,22 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 	if !run.DeletionTimestamp.IsZero() {
+		// A deleting run never reaches reservation reconciliation below,
+		// so release its slot here; otherwise a Claimed or Running run
+		// deleted after reserving leaks the reservation in the tracker
+		// until the process restarts.
+		r.releaseSlotReservation(ctx, &run)
 		return ctrl.Result{}, nil
 	}
 
 	obsWake := r.publishExecutionObservation(ctx, &run)
+
+	// Slot reservations mirror the capacity-consuming phases, reconciled
+	// ahead of the phase dispatch so a crash between claim and reserve
+	// self-heals on the next pass. The admission gate already deducted
+	// unseen reservations, so a run that slips past the gate check still
+	// counts against the ceiling once it is Claimed.
+	r.reconcileSlotReservation(ctx, &run)
 
 	// Evidence lifecycle runs for every non-deleting run ahead of the phase
 	// dispatch, so a terminal run the dispatch leaves untouched still has its
@@ -548,7 +560,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// latest observation is not available withholds admission — the posture
 	// is re-checked here even when discovery paused earlier, so a park that
 	// outlived the observation cannot ride a stale allow.
-	if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity()); blocked {
+	if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity(), ""); blocked {
 		l.V(1).Info("external capacity unavailable, run waits",
 			"lane", run.Spec.Lane,
 			"capacityID", lane.CapacityIdentity(),
@@ -628,6 +640,21 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	// Claimed is the admission reservation. Persist it before launching so a
 	// concurrent reconciliation cannot observe an unaccounted-for launch.
+	// The slot reservation is recorded in this same reconcile, immediately
+	// before the status write, so a start admitted here counts against the
+	// engine ceiling before it launches rather than on a later reconcile.
+	if err := r.reserveSlotReservation(ctx, &run, lane.CapacityIdentity()); err != nil {
+		if errors.Is(err, errSlotAdmissionExhausted) {
+			// The atomic admission lost the race for the last start: the
+			// source claim is not kept, and the run waits for the next
+			// pass instead of holding a claim it cannot launch.
+			if releaseErr := adapter.Release(ctx, item); releaseErr != nil {
+				return ctrl.Result{}, errors.Join(err, releaseErr)
+			}
+			return ctrl.Result{RequeueAfter: capacityRequeueDelay}, nil
+		}
+		return ctrl.Result{}, err
+	}
 	before := run.DeepCopy()
 	run.Status.Phase = courierv1alpha1.PhaseClaimed
 	if _, ok := adapter.(source.ClaimerWithReceipt); ok {
@@ -637,6 +664,7 @@ func (r *CoderRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		run.Status.AdmittedAt = &metav1.Time{Time: r.clock().UTC()}
 	}
 	if err := r.patchStatus(ctx, before, &run); err != nil {
+		r.releaseSlotReservation(ctx, &run)
 		return ctrl.Result{}, errors.Join(err, adapter.Release(ctx, item))
 	}
 
@@ -1063,7 +1091,7 @@ func (r *CoderRunReconciler) resumeClaimed(ctx context.Context, run *courierv1al
 		if err := r.Get(ctx, client.ObjectKey{Namespace: run.Namespace, Name: run.Spec.Lane}, &lane); err != nil {
 			return ctrl.Result{}, err
 		}
-		if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity()); blocked {
+		if posture, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity(), run.Name); blocked {
 			live, err := r.hasLiveCoordinatorPod(ctx, run)
 			if err != nil {
 				return ctrl.Result{}, err
@@ -1352,8 +1380,18 @@ func (r *CoderRunReconciler) rejectClaim(ctx context.Context, run *courierv1alph
 			return errors.Join(cause, releaseErr, gateErr)
 		}
 		deleteErr := r.Delete(ctx, run)
+		if deleteErr == nil {
+			// The run is gone and no reconcile will release for it, so
+			// free its slot here. Releasing before the delete would be
+			// undone by reconcileSlotReservation on guard-gated retries,
+			// and a failed delete keeps the reservation with the run.
+			r.releaseSlotReservation(ctx, run)
+		}
 		return errors.Join(cause, releaseErr, deleteErr)
 	}
+	// Retryable rollback: the phase reverts to Pending below, but drop
+	// the reservation now since the phase is still Claimed at this point.
+	r.releaseSlotReservation(ctx, run)
 	before := run.DeepCopy()
 	run.Status.Phase = courierv1alpha1.PhasePending
 	run.Status.Branch = ""
@@ -1371,10 +1409,126 @@ func (r *CoderRunReconciler) rejectClaim(ctx context.Context, run *courierv1alph
 // is deferred, its reservation stays held at the source for the outcome the
 // parked loop will eventually report, and the relaunch renders the same
 // repair contract.
+// slotReserver is the optional reservation half of the external capacity
+// seam: a gate that implements it can hold a start against a slot-configured
+// check until the run leaves the capacity-consuming phases.
+type slotReserver interface {
+	ReserveSlot(capacityID, reservationID string) error
+	ReleaseSlot(capacityID, reservationID string) error
+}
+
+// slotAdmitter is the atomic admission half of the slot seam: a gate that
+// implements it checks availability and records the reservation under one
+// lock, so two runs cannot both take the last start.
+type slotAdmitter interface {
+	AdmitSlot(capacityID, reservationID string) error
+}
+
+// errSlotAdmissionExhausted reports that the atomic admission found no
+// start available at the decision instant; the caller releases the
+// source claim and requeues instead of writing Claimed.
+var errSlotAdmissionExhausted = errors.New("slot admission exhausted")
+
+// reserveSlotReservation records the run's slot reservation at the
+// admission decision, atomically when the gate admits. A duplicate
+// (already reserved) or undiscovered capacity is not an error: the
+// reconcile-time reservation reconciliation converges. Any other error
+// fails the claim before the status write.
+func (r *CoderRunReconciler) reserveSlotReservation(ctx context.Context, run *courierv1alpha1.CoderRun, capacityID string) error {
+	reserver, ok := r.ExternalCapacity.(slotReserver)
+	if r.ExternalCapacity == nil || !ok {
+		return nil
+	}
+	// Percent-only identities have no slot policy to reserve against.
+	if sg, ok := r.ExternalCapacity.(slotGate); ok {
+		if _, configured := sg.SlotAvailability(capacityID); !configured {
+			return nil
+		}
+	}
+	if admitter, ok := r.ExternalCapacity.(slotAdmitter); ok {
+		if err := admitter.AdmitSlot(capacityID, run.Name); err != nil {
+			switch {
+			case errors.Is(err, extcap.ErrCapacityExhausted):
+				return errSlotAdmissionExhausted
+			case errors.Is(err, extcap.ErrDuplicateReservation), errors.Is(err, extcap.ErrNoEngineCapacity):
+				return nil
+			default:
+				return err
+			}
+		}
+		return nil
+	}
+	if err := reserver.ReserveSlot(capacityID, run.Name); err != nil && !errors.Is(err, extcap.ErrDuplicateReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) {
+		return err
+	}
+	return nil
+}
+
+// reconcileSlotReservation holds a slot reservation for every run in a
+// capacity-consuming phase and releases it for every other phase. It is
+// idempotent: a duplicate reserve or an unknown release is the expected
+// steady state on repeat reconciles, and a failed lane lookup or a
+// not-yet-discovered capacity is skipped rather than failing the
+// reconcile — the admission gate still protects new starts.
+func (r *CoderRunReconciler) reconcileSlotReservation(ctx context.Context, run *courierv1alpha1.CoderRun) {
+	reserver, ok := r.ExternalCapacity.(slotReserver)
+	if r.ExternalCapacity == nil || !ok {
+		return
+	}
+	var lane courierv1alpha1.LaneProfile
+	if err := r.Get(ctx, client.ObjectKey{Namespace: run.Namespace, Name: run.Spec.Lane}, &lane); err != nil {
+		return
+	}
+	capacityID := lane.CapacityIdentity()
+	if run.Status.Phase == courierv1alpha1.PhaseClaimed {
+		// A Claimed run is still pre-launch, so re-admission is checked
+		// atomically like the initial decision: a record-only reserve
+		// here would let a run whose reservation was lost (restart)
+		// take capacity a Pending run already admitted against.
+		if admitter, ok := r.ExternalCapacity.(slotAdmitter); ok {
+			if err := admitter.AdmitSlot(capacityID, run.Name); err != nil && !errors.Is(err, extcap.ErrDuplicateReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) && !errors.Is(err, extcap.ErrCapacityExhausted) {
+				log.FromContext(ctx).V(1).Info("slot admission failed", "run", run.Name, "capacityID", capacityID, "error", err.Error())
+			}
+		} else if err := reserver.ReserveSlot(capacityID, run.Name); err != nil && !errors.Is(err, extcap.ErrDuplicateReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) {
+			log.FromContext(ctx).V(1).Info("slot reservation failed", "run", run.Name, "capacityID", capacityID, "error", err.Error())
+		}
+		return
+	}
+	if PhaseConsumesCapacity(run.Status.Phase) {
+		// Running runs already launched: restore accounting with a
+		// record-only reserve; the start is not re-admitted.
+		if err := reserver.ReserveSlot(capacityID, run.Name); err != nil && !errors.Is(err, extcap.ErrDuplicateReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) {
+			log.FromContext(ctx).V(1).Info("slot reservation failed", "run", run.Name, "capacityID", capacityID, "error", err.Error())
+		}
+		return
+	}
+	if err := reserver.ReleaseSlot(capacityID, run.Name); err != nil && !errors.Is(err, extcap.ErrUnknownReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) {
+		log.FromContext(ctx).V(1).Info("slot release failed", "run", run.Name, "capacityID", capacityID, "error", err.Error())
+	}
+}
+
+// releaseSlotReservation drops the run's slot reservation unconditionally.
+// releaseClaim uses it because the phase is still Claimed at rollback time,
+// so the phase-based reconcile would re-reserve instead.
+func (r *CoderRunReconciler) releaseSlotReservation(ctx context.Context, run *courierv1alpha1.CoderRun) {
+	reserver, ok := r.ExternalCapacity.(slotReserver)
+	if r.ExternalCapacity == nil || !ok {
+		return
+	}
+	var lane courierv1alpha1.LaneProfile
+	if err := r.Get(ctx, client.ObjectKey{Namespace: run.Namespace, Name: run.Spec.Lane}, &lane); err != nil {
+		return
+	}
+	if err := reserver.ReleaseSlot(lane.CapacityIdentity(), run.Name); err != nil && !errors.Is(err, extcap.ErrUnknownReservation) && !errors.Is(err, extcap.ErrNoEngineCapacity) {
+		log.FromContext(ctx).V(1).Info("slot release failed", "run", run.Name, "capacityID", lane.CapacityIdentity(), "error", err.Error())
+	}
+}
+
 func (r *CoderRunReconciler) releaseClaim(ctx context.Context, run *courierv1alpha1.CoderRun, adapter source.Adapter, item source.WorkItem, cause error) error {
 	// Attempt both sides of the rollback even if one fails. Returning the
 	// joined error keeps the original launch/branch failure visible while
 	// exposing a stranded source claim or status update to the controller.
+	r.releaseSlotReservation(ctx, run)
 	releaseErr := adapter.Release(ctx, item)
 	before := run.DeepCopy()
 	run.Status.Phase = courierv1alpha1.PhasePending

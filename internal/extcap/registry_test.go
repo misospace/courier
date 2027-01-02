@@ -33,14 +33,44 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type fakeProvider struct {
-	mu         sync.Mutex
-	remaining  float64
-	resetAt    time.Time
-	resetCycle string
-	freshUntil time.Time
-	err        error
-	calls      int
-	onCall     func()
+	mu          sync.Mutex
+	remaining   float64
+	resetAt     time.Time
+	resetCycle  string
+	freshUntil  time.Time
+	err         error
+	calls       int
+	onCall      func()
+	slotSample  SlotSample
+	slotErr     error
+	slotCalls   int
+	capacity    int
+	capacityErr error
+}
+
+func (p *fakeProvider) ObserveSlots(ctx context.Context) (SlotSample, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.slotCalls++
+	return p.slotSample, p.slotErr
+}
+
+func (p *fakeProvider) setSlot(sample SlotSample, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.slotSample, p.slotErr = sample, err
+}
+
+func (p *fakeProvider) ObserveCapacity(ctx context.Context) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.capacity, p.capacityErr
+}
+
+func (p *fakeProvider) setCapacity(capacity int, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.capacity, p.capacityErr = capacity, err
 }
 
 func (p *fakeProvider) Observe(ctx context.Context) (Observation, error) {
@@ -702,5 +732,161 @@ func TestObservationResetReachesPosture(t *testing.T) {
 	p, _ = r.Posture("pool")
 	if !p.ResetAt.Equal(resetAt) || p.ResetCycle != ResetCycleMonthly {
 		t.Fatalf("posture after a failed fetch = %v/%q, want the retained %v/%q", p.ResetAt, p.ResetCycle, resetAt, ResetCycleMonthly)
+	}
+}
+
+func TestIssueExampleSlotAvailability(t *testing.T) {
+	// Capacity 10 at a 70% ceiling is 7 usable slots; 3 active, 1 queued,
+	// and 1 reserved leaves 2 starts.
+	policy := SlotPolicy{EngineCapacity: 10, CeilingPercent: percent(70), ReservedSlots: 1}
+	if got := policy.UsableSlots(); got != 7 {
+		t.Fatalf("UsableSlots = %d, want 7", got)
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	got := policy.Calculate(SlotSample{ID: "s1", ObservedAt: now, Active: 3, Queued: 1}, 0, now, time.Minute)
+	if got.Available != 2 || got.State != StateAvailable || got.Reason != ReasonWithinCeiling {
+		t.Fatalf("Calculate = %+v, want Available 2 %s/%s", got, StateAvailable, ReasonWithinCeiling)
+	}
+}
+
+func TestCheckConfigSlotPolicyValidation(t *testing.T) {
+	base := func() CheckConfig {
+		cfg := testCheck("pool")
+		cfg.EngineCapacity = 10
+		cfg.EngineCeilingPercent = percent(70)
+		cfg.ReservedSlots = 1
+		return cfg
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*CheckConfig)
+		want   string
+	}{
+		{"negative capacity", func(c *CheckConfig) { c.EngineCapacity = -1 }, "engineCapacity"},
+		{"ceiling of zero", func(c *CheckConfig) { c.EngineCeilingPercent = percent(0) }, "engineCeilingPercent"},
+		{"ceiling above 100", func(c *CheckConfig) { c.EngineCeilingPercent = percent(101) }, "engineCeilingPercent"},
+		{"ceiling without capacity", func(c *CheckConfig) { c.EngineCapacity = 0; c.ReservedSlots = 0 }, "engineCapacity"},
+		{"reservation without capacity", func(c *CheckConfig) { c.EngineCapacity = 0; c.EngineCeilingPercent = nil }, "engineCapacity"},
+		{"negative reservation", func(c *CheckConfig) { c.ReservedSlots = -1 }, "reservedSlots"},
+		{"reservation above capacity", func(c *CheckConfig) { c.ReservedSlots = 11 }, "reservedSlots"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			tc.mutate(&cfg)
+			if err := ValidateCheck(&cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ValidateCheck error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestFetchIngestsSlotSamples(t *testing.T) {
+	clock := newFakeClock()
+	provider := &fakeProvider{remaining: 90}
+	provider.setSlot(SlotSample{ID: "pool@1", ObservedAt: clock.Now(), Active: 2, Queued: 0}, nil)
+	ceiling := 80.0
+	cfg := testCheck("pool")
+	cfg.EngineCapacity = 6
+	cfg.EngineCeilingPercent = &ceiling
+	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": provider}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, ok := r.SlotAvailability("pool"); !ok {
+		t.Fatal("SlotAvailability before fetch ok = false, want slot-configured")
+	}
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	avail, ok := r.SlotAvailability("pool")
+	if !ok {
+		t.Fatal("SlotAvailability ok = false, want slot-configured")
+	}
+	if avail.State != StateAvailable || avail.Available != 2 {
+		t.Fatalf("availability = %+v, want available with 2 starts (usable 4 minus active 2)", avail)
+	}
+}
+
+func TestFetchDiscoversCapacity(t *testing.T) {
+	clock := newFakeClock()
+	provider := &fakeProvider{remaining: 90}
+	provider.setCapacity(6, nil)
+	provider.setSlot(SlotSample{ID: "pool@1", ObservedAt: clock.Now(), Active: 2, Queued: 0}, nil)
+	ceiling := 80.0
+	cfg := CheckConfig{
+		CapacityID:           "pool",
+		ProviderName:         ProviderPrometheus,
+		Query:                "up",
+		BaseURL:              "http://prom.example:9090",
+		MaxSampleAgeSeconds:  3600,
+		EngineCeilingPercent: &ceiling,
+		SlotQuery:            "slot-q",
+		SlotCapacityURL:      "http://engine:8080/props",
+	}
+	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": provider}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// A configured discovery source counts as slot-configured before
+	// its first success, so admission fails closed on unknown.
+	avail, ok := r.SlotAvailability("pool")
+	if !ok || avail.State != StateUnknown {
+		t.Fatalf("pre-discovery availability = %+v, ok %v, want unknown", avail, ok)
+	}
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	avail, ok = r.SlotAvailability("pool")
+	if !ok {
+		t.Fatal("SlotAvailability ok = false, want discovered")
+	}
+	if avail.State != StateAvailable || avail.Available != 2 || avail.UsableSlots != 4 {
+		t.Fatalf("availability = %+v, want available, usable 4, available 2 from discovered capacity 6 at an 80 ceiling", avail)
+	}
+}
+
+func TestFetchSlotErrorInvalidatesRetainedSample(t *testing.T) {
+	clock := newFakeClock()
+	provider := &fakeProvider{remaining: 90}
+	ceiling := 80.0
+	cfg := testCheck("pool")
+	cfg.EngineCapacity = 6
+	cfg.EngineCeilingPercent = &ceiling
+	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": provider}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	provider.setSlot(SlotSample{ID: "pool@1", ObservedAt: clock.Now(), Active: 0, Queued: 0}, nil)
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if avail, _ := r.SlotAvailability("pool"); avail.State != StateAvailable {
+		t.Fatalf("availability = %+v, want available after a good sample", avail)
+	}
+	provider.setSlot(SlotSample{}, errors.New("boom"))
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if avail, _ := r.SlotAvailability("pool"); avail.State != StateUnknown {
+		t.Fatalf("availability = %+v, want unknown after a slot fetch error", avail)
+	}
+}
+
+func TestFetchSlotFailureLeavesAvailabilityUnknown(t *testing.T) {
+	clock := newFakeClock()
+	provider := &fakeProvider{remaining: 90}
+	provider.setSlot(SlotSample{}, errors.New("boom"))
+	cfg := testCheck("pool")
+	cfg.EngineCapacity = 6
+	r, err := New([]CheckConfig{cfg}, testOptions(clock, map[string]*fakeProvider{"pool": provider}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	avail, _ := r.SlotAvailability("pool")
+	if avail.State != StateUnknown {
+		t.Fatalf("availability = %+v, want unknown after a slot fetch failure", avail)
 	}
 }

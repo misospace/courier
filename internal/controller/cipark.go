@@ -413,7 +413,7 @@ func (r *CoderRunReconciler) ciparkCapacityAvailable(ctx context.Context, run *c
 	// External provider capacity (#981): a repair reacquires capacity, so a
 	// capacity identity whose observation is not available admits none —
 	// the park simply stays parked and the usual wake timer re-drives it.
-	if _, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity()); blocked {
+	if _, blocked := externalCapacityBlocks(r.ExternalCapacity, lane.CapacityIdentity(), ""); blocked {
 		return false, nil
 	}
 	var runs courierv1alpha1.CoderRunList

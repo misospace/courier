@@ -1255,8 +1255,9 @@ validated percentages (the countdown field is known-broken upstream), refusing
 redirects with fixed text and honoring the business error the endpoint rides on
 HTTP 200. The MiniMax provider needs no RBAC change: the manager already reads
 Secrets. Metrics (`courier_external_capacity_*`) and the read API's
-`LaneHealth.externalCapacity` carry only the closed-vocabulary state, reason,
+`LaneHealth.externalCapacity` carry the closed-vocabulary posture state, reason,
 age, and block duration; fetch failures log only the identity and closed reason.
+When a check configures `engineCapacity`, `engineCeilingPercent`, and `reservedSlots`, `Registry.Availability` (and `Snapshot.Availability`) exposes a fresh per-engine slot availability — observation identity, sample age, unknown/stale state, limiting reason, and outstanding reservations subtracted exactly once. A Prometheus check may also configure a single `slotQuery` returning one `kind="active"` and one `kind="queued"` series at one evaluation instant; each poll then ingests a `SlotSample` built from those readings, so slot availability is live rather than test-only. The check may instead discover its engine's seat count from a `slotCapacityURL` that self-describes it (an engine `/props`), so a model swap or a capacity change needs no config edit; an explicit `engineCapacity` overrides discovery. The admission gate additionally withholds admission while a slot-configured check's slot availability is not available, so active and queued counts bind starts at the engine ceiling alongside the percent thresholds. The metrics collector publishes that slot availability as `courier_external_capacity_slot_*` families for slot-configured identities only: the closed-vocabulary state and limiting reason, the usable ceiling share, the available starts, and the retained sample's active, queued, unseen-reservation, and age inputs.
 
 The provider contract carries the reset semantics of the limit that bound the
 reading, not only its remaining percent. An observation states the reset

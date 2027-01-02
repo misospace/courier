@@ -17,8 +17,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -64,6 +67,11 @@ const (
 	// time, or the latest fetch reported a well-formed but too-old backend
 	// reading.
 	ReasonStale = "stale"
+	// ReasonSlotUnavailable: the percent posture is available but the
+	// check's slot availability is not, so the slot ceiling withholds
+	// admission. The admission gate synthesizes this posture; providers
+	// never emit it.
+	ReasonSlotUnavailable = "slot-unavailable"
 )
 
 // Reset cycles form a closed vocabulary, like the posture reasons: an
@@ -142,10 +150,33 @@ type CheckConfig struct {
 	// interval (one missed poll tolerated); a set value must be at least the
 	// poll interval, so an identity never staleness-flaps between polls.
 	MaxAgeSeconds int `json:"maxAgeSeconds,omitempty" yaml:"maxAgeSeconds,omitempty"`
+	// EngineCapacity is the shared inference engine's total concurrent slot
+	// count. Zero means no slot policy is configured; the ceiling and
+	// reservation fields below require it.
+	EngineCapacity int `json:"engineCapacity,omitempty" yaml:"engineCapacity,omitempty"`
+	// EngineCeilingPercent caps the share of EngineCapacity usable for new
+	// starts, in (0,100]; unset takes DefaultEngineCeilingPercent.
+	EngineCeilingPercent *float64 `json:"engineCeilingPercent,omitempty" yaml:"engineCeilingPercent,omitempty"`
+	// ReservedSlots holds back slots from the usable ceiling for other work.
+	ReservedSlots int `json:"reservedSlots,omitempty" yaml:"reservedSlots,omitempty"`
 	// Query is a provider-specific observation expression. The prometheus
 	// adapter runs it as an instant query against its baseURL; providers with
 	// no query dimension reject a set value (#982).
 	Query string `json:"query,omitempty" yaml:"query,omitempty"`
+	// SlotQuery is a prometheus-only instant query returning exactly two
+	// series, one labeled kind="active" and one kind="queued", carrying
+	// the engine's active and queued slot counts. One query means both
+	// readings share one evaluation instant, so a request moving between
+	// queues cannot be missed by a pair of separate polls. A percent
+	// query alone cannot distinguish one free slot from several (#1243).
+	SlotQuery string `json:"slotQuery,omitempty" yaml:"slotQuery,omitempty"`
+	// SlotCapacityURL is a JSON endpoint that self-describes the engine's
+	// total seat count (for example the engine's /props, which reports
+	// max_num_seqs or parallel). When set, the registry discovers the
+	// capacity from it on each poll, so a model swap or a capacity change
+	// needs no config edit; an explicit engineCapacity overrides it.
+	// Requires SlotQuery, and is Prometheus-only like it.
+	SlotCapacityURL string `json:"slotCapacityURL,omitempty" yaml:"slotCapacityURL,omitempty"`
 	// MaxSampleAgeSeconds bounds how old a prometheus query result may be:
 	// the adapter fails a reading closed as stale once the result's own
 	// timestamp is older than this (#982). Prometheus stamps that timestamp
@@ -173,15 +204,18 @@ type CheckConfig struct {
 const (
 	DefaultBlockAtPercent  = 50.0
 	DefaultResumeAtPercent = 60.0
-	DefaultPollInterval    = 60 * time.Second
-	DefaultTimeout         = 10 * time.Second
-	MinPollInterval        = 5 * time.Second
-	MaxPollInterval        = time.Hour
-	MinTimeout             = time.Second
-	MaxTimeout             = 2 * time.Minute
-	StalenessTTLMultiplier = 2
-	MinFreshness           = 5 * time.Second
-	MaxFreshness           = 24 * time.Hour
+	// DefaultEngineCeilingPercent is the usable share of a shared engine's
+	// capacity when a check sets engineCapacity but no ceiling.
+	DefaultEngineCeilingPercent = 70.0
+	DefaultPollInterval         = 60 * time.Second
+	DefaultTimeout              = 10 * time.Second
+	MinPollInterval             = 5 * time.Second
+	MaxPollInterval             = time.Hour
+	MinTimeout                  = time.Second
+	MaxTimeout                  = 2 * time.Minute
+	StalenessTTLMultiplier      = 2
+	MinFreshness                = 5 * time.Second
+	MaxFreshness                = 24 * time.Hour
 )
 
 // TokenFunc resolves one Secret key reference to its current value. The
@@ -289,6 +323,27 @@ type Provider interface {
 	Observe(ctx context.Context) (Observation, error)
 }
 
+// SlotObserver is the optional producer half of a Provider: it reads the
+// engine's active and queued slot counts and returns one SlotSample. The
+// Registry ingests the sample into the check's slot tracker on every poll
+// when the provider implements it; a provider that cannot read slot counts
+// leaves the tracker untouched and availability stays unknown. The sample's
+// ID must be unique per poll: a replayed ID fails closed in the tracker.
+type SlotObserver interface {
+	ObserveSlots(ctx context.Context) (SlotSample, error)
+}
+
+// CapacityObserver is the optional capacity-discovery half of a Provider:
+// it reads the engine's total seat count from the engine itself. The
+// Registry applies a discovered capacity to the check's slot tracker on
+// every poll, so a model swap or a capacity change needs no config edit;
+// a failed discovery keeps the last discovered capacity. A provider that
+// cannot self-describe its capacity leaves the tracker to its static
+// engineCapacity.
+type CapacityObserver interface {
+	ObserveCapacity(ctx context.Context) (int, error)
+}
+
 // Options wires a Registry. The zero value uses production defaults except
 // LookupToken, which builtin adapters holding credential references require.
 type Options struct {
@@ -306,12 +361,83 @@ type Options struct {
 // Snapshot is one check's configuration plus current posture, for metrics
 // and status surfaces.
 type Snapshot struct {
-	CapacityID string
-	Provider   string
-	ModelName  string
-	BlockAt    float64
-	ResumeAt   float64
-	Posture    Posture
+	CapacityID   string
+	Provider     string
+	ModelName    string
+	BlockAt      float64
+	ResumeAt     float64
+	Posture      Posture
+	Availability SlotAvailability
+	// SlotConfigured reports whether the check configures a slot policy: a
+	// positive engineCapacity with a ceiling in (0,100]. Only slot-configured
+	// checks carry slot availability metrics; a percentage-only check has no
+	// slot observation to expose.
+	SlotConfigured bool
+}
+
+// SlotPolicy is arithmetic only: it derives the usable ceiling share from
+// total capacity. Lifecycle callers use SlotTracker, which owns observations
+// and reservations. A zero EngineCapacity means no slot policy, so no starts.
+type SlotPolicy struct {
+	EngineCapacity int
+	CeilingPercent *float64 // nil takes DefaultEngineCeilingPercent
+	ReservedSlots  int
+}
+
+// ceiling returns the configured ceiling percent and whether it lies in
+// (0,100]. A NaN, infinite, non-positive, or above-100 ceiling is invalid.
+func (p SlotPolicy) ceiling() (float64, bool) {
+	ceiling := DefaultEngineCeilingPercent
+	if p.CeilingPercent != nil {
+		ceiling = *p.CeilingPercent
+	}
+	if math.IsNaN(ceiling) || math.IsInf(ceiling, 0) || ceiling <= 0 || ceiling > 100 {
+		return 0, false
+	}
+	return ceiling, true
+}
+
+// hasEngineCapacity reports whether the policy configures an engine at
+// all: a positive capacity with a ceiling in (0,100]. A valid ceiling that
+// floors to zero usable slots still configures one, so lifecycle callers
+// must not confuse it with an absent or invalid policy.
+func (p SlotPolicy) hasEngineCapacity() bool {
+	if p.EngineCapacity <= 0 {
+		return false
+	}
+	_, ok := p.ceiling()
+	return ok
+}
+
+// UsableSlots is the floored ceiling share of EngineCapacity. It is zero for
+// a non-positive capacity, a ceiling outside (0,100], or a valid ceiling
+// whose share of the capacity floors to zero.
+func (p SlotPolicy) UsableSlots() int {
+	if p.EngineCapacity <= 0 {
+		return 0
+	}
+	ceiling, ok := p.ceiling()
+	if !ok {
+		return 0
+	}
+	// The shortest round-trip form keeps the configured decimal percentage:
+	// SetFloat64 would floor one slot short (28.7% of 1000 is 287, not 286).
+	rat, ok := new(big.Rat).SetString(strconv.FormatFloat(ceiling, 'f', -1, 64))
+	if !ok {
+		return 0
+	}
+	share := new(big.Rat).Mul(rat, big.NewRat(int64(p.EngineCapacity), 100))
+	return int(new(big.Int).Quo(share.Num(), share.Denom()).Int64())
+}
+
+// SlotPolicy derives the slot policy a check configures; zero capacity
+// means no slot policy.
+func (cfg CheckConfig) SlotPolicy() SlotPolicy {
+	return SlotPolicy{
+		EngineCapacity: cfg.EngineCapacity,
+		CeilingPercent: cfg.EngineCeilingPercent,
+		ReservedSlots:  cfg.ReservedSlots,
+	}
 }
 
 // Registry runs every configured check on its poll interval and answers

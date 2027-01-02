@@ -372,3 +372,95 @@ func TestPrometheusOversizedBody(t *testing.T) {
 		t.Fatalf("oversized body error = %v, want plain error", err)
 	}
 }
+
+func promSlotBody(ts int64, active, queued string) string {
+	return fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"kind":"active"},"value":[%d,"%s"]},{"metric":{"kind":"queued"},"value":[%d,"%s"]}]}}`, ts, active, ts, queued)
+}
+
+func TestPrometheusObserveSlots(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, promSlotBody(time.Now().Unix(), "3", "1"))
+	}, func(cfg *CheckConfig) {
+		cfg.SlotQuery = "slot-q"
+	})
+	sample, err := p.ObserveSlots(context.Background())
+	if err != nil {
+		t.Fatalf("ObserveSlots: %v", err)
+	}
+	if sample.Active != 3 || sample.Queued != 1 {
+		t.Fatalf("sample counts = %+v, want active 3 queued 1", sample)
+	}
+	if sample.ID == "" || sample.ObservedAt.IsZero() {
+		t.Fatalf("sample identity = %+v, want a non-empty ID and timestamp", sample)
+	}
+}
+
+func TestPrometheusObserveSlotsFractionalCountIsInvalid(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, promSlotBody(time.Now().Unix(), "2.5", "0"))
+	}, func(cfg *CheckConfig) {
+		cfg.SlotQuery = "slot-q"
+	})
+	if _, err := p.ObserveSlots(context.Background()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ObserveSlots error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestPrometheusObserveSlotsMissingKindIsInvalid(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"kind":"active"},"value":[%d,"3"]}]}}`, time.Now().Unix())
+	}, func(cfg *CheckConfig) {
+		cfg.SlotQuery = "slot-q"
+	})
+	if _, err := p.ObserveSlots(context.Background()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ObserveSlots error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestPrometheusObserveSlotsStaleReading(t *testing.T) {
+	p, _ := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, promSlotBody(time.Now().Add(-2*time.Hour).Unix(), "1", "0"))
+	}, func(cfg *CheckConfig) {
+		cfg.SlotQuery = "slot-q"
+	})
+	if _, err := p.ObserveSlots(context.Background()); !errors.Is(err, ErrStaleObservation) {
+		t.Fatalf("ObserveSlots error = %v, want ErrStaleObservation", err)
+	}
+}
+
+func TestPrometheusObserveCapacity(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		want    int
+		wantErr bool
+	}{
+		{"max_num_seqs", `{"max_num_seqs": 6}`, 6, false},
+		{"parallel fallback", `{"parallel": 4}`, 4, false},
+		{"total_slots fallback", `{"total_slots": 8}`, 8, false},
+		{"no capacity field", `{"n_ctx": 524288}`, 0, true},
+		{"fractional capacity", `{"max_num_seqs": 2.5}`, 0, true},
+		{"zero capacity", `{"max_num_seqs": 0}`, 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, srv := newPrometheusTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, tc.body)
+			})
+			p.cfg.SlotCapacityURL = srv.URL + "/props"
+			got, err := p.ObserveCapacity(context.Background())
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ObserveCapacity error = nil, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ObserveCapacity: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("capacity = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

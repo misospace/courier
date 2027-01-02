@@ -104,42 +104,204 @@ type promVectorSample struct {
 // remaining percent. Anything other than exactly one finite nonnegative value
 // with a plausible evaluation timestamp fails closed.
 func (p *prometheusProvider) Observe(ctx context.Context) (Observation, error) {
-	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + promQueryPath
-	endpoint += "?" + url.Values{"query": []string{p.cfg.Query}}.Encode()
-	bearer := ""
-	if p.cfg.CredentialSecretName != "" {
-		token, err := p.lookup(ctx, p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey)
-		if err != nil {
-			return Observation{}, fmt.Errorf("prometheus: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
-		}
-		bearer = "Bearer " + token
-	}
-	var document promResponse
-	if err := fetchQuotaDocument(ctx, p.client, endpoint, "prometheus", bearer, maxPrometheusResponseBytes, &document); err != nil {
-		return Observation{}, err
-	}
-	if document.Status != "success" {
-		return Observation{}, fmt.Errorf("prometheus: query returned status %q", document.Status)
-	}
-	ts, value, err := parsePromResult(document.Data)
+	_, value, err := p.promQueryValue(ctx, p.cfg.Query)
 	if err != nil {
 		return Observation{}, err
 	}
 	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 100 {
 		return Observation{}, fmt.Errorf("%w: sample value %v is outside [0,100]; the query must return remaining percent of usable capacity", ErrInvalid, value)
 	}
+	return Observation{RemainingPercent: value}, nil
+}
+
+// promQueryValue runs one instant query and returns its single value with
+// its evaluation timestamp. The freshness bounds apply to every reading,
+// percent or slot: a result stamped ahead of the clock or older than
+// MaxSampleAgeSeconds fails closed, exactly as for the percent path.
+func (p *prometheusProvider) promQueryValue(ctx context.Context, query string) (time.Time, float64, error) {
+	document, err := p.promFetch(ctx, query)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	ts, value, err := parsePromResult(document.Data)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	evaluatedAt, err := p.freshnessCheckedTime(ts)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	return evaluatedAt, value, nil
+}
+
+// promFetch runs one instant query and returns its response document.
+func (p *prometheusProvider) promFetch(ctx context.Context, query string) (promResponse, error) {
+	endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + promQueryPath
+	endpoint += "?" + url.Values{"query": []string{query}}.Encode()
+	bearer := ""
+	if p.cfg.CredentialSecretName != "" {
+		token, err := p.lookup(ctx, p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey)
+		if err != nil {
+			return promResponse{}, fmt.Errorf("prometheus: resolve credential secret %q key %q: %w", p.cfg.CredentialSecretName, p.cfg.CredentialSecretKey, err)
+		}
+		bearer = "Bearer " + token
+	}
+	var document promResponse
+	if err := fetchQuotaDocument(ctx, p.client, endpoint, "prometheus", bearer, maxPrometheusResponseBytes, &document); err != nil {
+		return promResponse{}, err
+	}
+	if document.Status != "success" {
+		return promResponse{}, fmt.Errorf("prometheus: query returned status %q", document.Status)
+	}
+	return document, nil
+}
+
+// freshnessCheckedTime validates one evaluation timestamp against the
+// clock and the MaxSampleAgeSeconds bound, returning it as a time.
+func (p *prometheusProvider) freshnessCheckedTime(ts float64) (time.Time, error) {
 	evaluatedAt, ok := promSampleTime(ts)
 	if !ok {
-		return Observation{}, fmt.Errorf("%w: result timestamp %v is not a plausible Unix time", ErrInvalid, ts)
+		return time.Time{}, fmt.Errorf("%w: result timestamp %v is not a plausible Unix time", ErrInvalid, ts)
 	}
 	if ahead := time.Until(evaluatedAt); ahead > promFutureSkew {
-		return Observation{}, fmt.Errorf("%w: result is stamped %s ahead of this clock", ErrInvalid, ahead.Round(time.Second))
+		return time.Time{}, fmt.Errorf("%w: result is stamped %s ahead of this clock", ErrInvalid, ahead.Round(time.Second))
 	}
 	maxAge := time.Duration(p.cfg.MaxSampleAgeSeconds) * time.Second
 	if age := time.Since(evaluatedAt); age > maxAge {
-		return Observation{}, fmt.Errorf("%w: result was evaluated %s ago, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
+		return time.Time{}, fmt.Errorf("%w: result was evaluated %s ago, over the %s bound", ErrStaleObservation, age.Round(time.Second), maxAge)
 	}
-	return Observation{RemainingPercent: value}, nil
+	return evaluatedAt, nil
+}
+
+// promVectorSeries is one instant-vector result series with its labels.
+type promVectorSeries struct {
+	Metric map[string]string `json:"metric"`
+	Value  json.RawMessage   `json:"value"`
+}
+
+// ObserveSlots reads the active and queued slot counts from the check's
+// single slot query and returns one sample. One query means both readings
+// share one evaluation instant, so a request moving between queues cannot
+// be missed. The result must carry exactly one kind="active" and one
+// kind="queued" series, both finite nonnegative integers inside the
+// freshness bounds; any failure returns no sample, so the Registry
+// ingests nothing and invalidates the retained view fail-closed.
+func (p *prometheusProvider) ObserveSlots(ctx context.Context) (SlotSample, error) {
+	document, err := p.promFetch(ctx, p.cfg.SlotQuery)
+	if err != nil {
+		return SlotSample{}, err
+	}
+	if document.Data.ResultType != "vector" {
+		return SlotSample{}, fmt.Errorf("%w: slot query returned resultType %q, want vector", ErrInvalid, document.Data.ResultType)
+	}
+	var series []promVectorSeries
+	if err := json.Unmarshal(document.Data.Result, &series); err != nil {
+		return SlotSample{}, fmt.Errorf("%w: slot query result is malformed", ErrInvalid)
+	}
+	var active, queued *promVectorSeries
+	for i := range series {
+		switch series[i].Metric["kind"] {
+		case "active":
+			if active != nil {
+				return SlotSample{}, fmt.Errorf("%w: slot query returned duplicate kind=active series", ErrInvalid)
+			}
+			active = &series[i]
+		case "queued":
+			if queued != nil {
+				return SlotSample{}, fmt.Errorf("%w: slot query returned duplicate kind=queued series", ErrInvalid)
+			}
+			queued = &series[i]
+		default:
+			return SlotSample{}, fmt.Errorf("%w: slot query series has no kind label", ErrInvalid)
+		}
+	}
+	if active == nil || queued == nil {
+		return SlotSample{}, fmt.Errorf("%w: slot query must return exactly one kind=active and one kind=queued series", ErrInvalid)
+	}
+	activeCount, err := p.slotCount(active)
+	if err != nil {
+		return SlotSample{}, err
+	}
+	queuedCount, err := p.slotCount(queued)
+	if err != nil {
+		return SlotSample{}, err
+	}
+	if activeCount.observedAt != queuedCount.observedAt {
+		return SlotSample{}, fmt.Errorf("%w: slot readings carry different evaluation times", ErrInvalid)
+	}
+	return SlotSample{
+		ID:         fmt.Sprintf("%s@%d", p.cfg.CapacityID, activeCount.observedAt.UnixNano()),
+		ObservedAt: activeCount.observedAt,
+		Active:     activeCount.value,
+		Queued:     queuedCount.value,
+		// Engine totals are aggregate: which demand belongs to which
+		// reservation is unattributable, so the tracker deducts the
+		// larger of observed demand and unseen reservations.
+		Aggregate: true,
+	}, nil
+}
+
+type slotReading struct {
+	value      int
+	observedAt time.Time
+}
+
+func (p *prometheusProvider) slotCount(series *promVectorSeries) (slotReading, error) {
+	ts, value, err := parseSamplePair(series.Value)
+	if err != nil {
+		return slotReading{}, err
+	}
+	observedAt, err := p.freshnessCheckedTime(ts)
+	if err != nil {
+		return slotReading{}, err
+	}
+	count, ok := promCount(value)
+	if !ok {
+		return slotReading{}, fmt.Errorf("%w: slot count %v is not a nonnegative integer", ErrInvalid, value)
+	}
+	return slotReading{value: count, observedAt: observedAt}, nil
+}
+
+// promCount converts a Prometheus count reading to an int, rejecting
+// non-finite, negative, or fractional values.
+func promCount(value float64) (int, bool) {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value != math.Trunc(value) {
+		return 0, false
+	}
+	return int(value), true
+}
+
+// capacityFieldNames are the JSON fields engines self-report their total
+// seat count under, in preference order: QEngine reports max_num_seqs (and
+// total_slots), llama.cpp-style servers report parallel (or n_slots).
+var capacityFieldNames = []string{"max_num_seqs", "total_slots", "parallel", "n_slots"}
+
+// ObserveCapacity reads the engine's total seat count from the check's
+// slotCapacityURL. The endpoint is a plain JSON document; the first
+// capacity field present must hold a positive integer, else the discovery
+// fails closed and the caller keeps its last discovered capacity. No
+// credential is sent: engine endpoints are in-cluster and unauthenticated.
+func (p *prometheusProvider) ObserveCapacity(ctx context.Context) (int, error) {
+	var document map[string]json.RawMessage
+	if err := fetchQuotaDocument(ctx, p.client, p.cfg.SlotCapacityURL, "prometheus", "", maxPrometheusResponseBytes, &document); err != nil {
+		return 0, err
+	}
+	for _, field := range capacityFieldNames {
+		raw, ok := document[field]
+		if !ok {
+			continue
+		}
+		var value float64
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return 0, fmt.Errorf("%w: capacity field %q is not a number", ErrInvalid, field)
+		}
+		count, ok := promCount(value)
+		if !ok || count == 0 || count > 10000 {
+			return 0, fmt.Errorf("%w: capacity field %q is %v, not a positive seat count", ErrInvalid, field, value)
+		}
+		return count, nil
+	}
+	return 0, fmt.Errorf("%w: capacity document names no seat-count field", ErrInvalid)
 }
 
 // promSampleTime converts a Prometheus Unix-seconds timestamp, which carries
