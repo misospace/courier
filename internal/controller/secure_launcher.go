@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1074,7 +1076,7 @@ func (s *SecureControl) Revoke(ctx context.Context, run *courier.CoderRun) (bool
 			return false, err
 		}
 	}
-	for _, policy := range topology.NetworkPolicies(run, nil, nil) {
+	for _, policy := range topology.NetworkPolicies(run, nil, nil, nil) {
 		if err := s.Client.Delete(ctx, policy); client.IgnoreNotFound(err) != nil {
 			return false, err
 		}
@@ -1125,7 +1127,7 @@ func (s *SecureControl) provisionStatic(ctx context.Context, run *courier.CoderR
 	if err := s.ensureObject(ctx, topology.BrokerTokenReviewBinding(run, s.tokenReviewClusterRole())); err != nil {
 		return err
 	}
-	for _, policy := range topology.NetworkPolicies(run, s.cachePointer(ctx), s.gatewayPointer()) {
+	for _, policy := range topology.NetworkPolicies(run, s.cachePointer(ctx), s.gatewayPointer(), s.libdocsPointer(ctx)) {
 		if err := s.ensureNetworkPolicy(ctx, policy); err != nil {
 			return err
 		}
@@ -1161,6 +1163,51 @@ func (s *SecureControl) gatewayPointer() *topology.GatewayPin {
 		return nil
 	}
 	return &topology.GatewayPin{CIDR: s.Config.GatewayCIDR, Port: s.Config.GatewayPort}
+}
+
+// libdocsPointer pins the configured libdocs endpoint to one IP literal and
+// port for the control egress policy, resolved on every provision pass so a
+// moved endpoint converges like the cache pin. Resolution failure fails
+// closed: no libdocs egress, and lookups report unavailable.
+func (s *SecureControl) libdocsPointer(ctx context.Context) *topology.LibDocsPin {
+	raw := strings.TrimSpace(s.Config.LibDocsURL)
+	if raw == "" {
+		return nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery {
+		return nil
+	}
+	port := int32(443)
+	if parsed.Scheme == "http" {
+		port = 80
+	}
+	if parsed.Port() != "" {
+		n, err := strconv.Atoi(parsed.Port())
+		if err != nil || n < 1 || n > 65535 {
+			return nil
+		}
+		port = int32(n)
+	}
+	host := parsed.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return &topology.LibDocsPin{IPs: []string{ip.String()}, Port: port}
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	if err != nil || len(addrs) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var ips []string
+	for _, addr := range addrs {
+		if !seen[addr.IP.String()] {
+			seen[addr.IP.String()] = true
+			ips = append(ips, addr.IP.String())
+		}
+	}
+	return &topology.LibDocsPin{IPs: ips, Port: port}
 }
 
 func (s *SecureControl) ensureBrokerTLS(ctx context.Context, run *courier.CoderRun) error {

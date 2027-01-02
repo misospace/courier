@@ -334,7 +334,7 @@ func TestContext7LibDocsFetcher(t *testing.T) {
 				t.Errorf("version = %q", got)
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"codeSnippets":[{"codeTitle":"Install","codeList":[{"code":"go get owner/pkg"}]},{"codeTitle":"Use","codeList":[{"code":"pkg.Use()"}]} ],"infoSnippets":[{"content":"public docs excerpt"}]}`))
+			_, _ = w.Write([]byte(`{"version":{"value":"1.2.3","status":"verified"},"codeSnippets":[{"codeTitle":"Install","codeList":[{"code":"go get owner/pkg"}]},{"codeTitle":"Use","codeList":[{"code":"pkg.Use()"}]} ],"infoSnippets":[{"content":"public docs excerpt"}]}`))
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -356,5 +356,136 @@ func TestContext7LibDocsFetcher(t *testing.T) {
 	result, err = fetcher.Fetch(context.Background(), LibDocsRequest{Library: "owner/pkg", Topic: "overview"})
 	if err != nil || result.Version != "1.2.3" {
 		t.Fatalf("unversioned result = %+v, %v", result, err)
+	}
+}
+
+func TestContext7LibDocsFetcherSkipsNonMatchingFirstResult(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/libs/search":
+			_, _ = w.Write([]byte(`[{"id":"/other/pkg","name":"pkg","versions":["1.2.3"]},{"id":"/owner/pkg","name":"pkg","versions":["1.2.3"]}]`))
+		case "/api/v2/context":
+			if got := r.URL.Query().Get("libraryId"); got != "/owner/pkg" {
+				t.Errorf("libraryId = %q, want /owner/pkg", got)
+			}
+			_, _ = w.Write([]byte(`{"version":{"value":"1.2.3","status":"verified"},"codeSnippets":[{"codeTitle":"T","codeList":[{"code":"x"}]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	fetcher, err := NewContext7LibDocsFetcher(server.URL+"/api/v2", "Context7", "", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := fetcher.Fetch(context.Background(), LibDocsRequest{Library: "owner/pkg", Version: "1.2.3", Topic: "overview"})
+	if err != nil || result.Library != "owner/pkg" {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
+}
+
+func TestContext7LibDocsFetcherMatchesNameOnlyByFinalSegment(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/libs/search":
+			_, _ = w.Write([]byte(`[{"id":"/owner/pkg","versions":["1.2.3"]}]`))
+		case "/api/v2/context":
+			_, _ = w.Write([]byte(`{"version":{"value":"1.2.3","status":"verified"},"codeSnippets":[{"codeTitle":"T","codeList":[{"code":"x"}]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	fetcher, err := NewContext7LibDocsFetcher(server.URL+"/api/v2", "Context7", "", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetcher.Fetch(context.Background(), LibDocsRequest{Library: "pkg", Version: "1.2.3", Topic: "overview"}); err != nil {
+		t.Fatalf("name-only fetch: %v", err)
+	}
+}
+
+func TestContext7LibDocsFetcherRejectsMismatchedIdentityAndVersion(t *testing.T) {
+	cases := []struct {
+		name        string
+		searchBody  string
+		contextBody string
+		req         LibDocsRequest
+	}{
+		{
+			name:       "no result matches",
+			searchBody: `[{"id":"/other/pkg","name":"other","versions":["1.2.3"]}]`,
+			req:        LibDocsRequest{Library: "owner/pkg", Version: "1.2.3", Topic: "overview"},
+		},
+		{
+			name:       "name-only request matches two packages",
+			searchBody: `[{"id":"/a/pkg","name":"pkg","versions":["1.2.3"]},{"id":"/b/pkg","name":"pkg","versions":["1.2.3"]}]`,
+			req:        LibDocsRequest{Library: "pkg", Version: "1.2.3", Topic: "overview"},
+		},
+		{
+			name:       "requested version not listed",
+			searchBody: `[{"id":"/owner/pkg","name":"pkg","versions":["2.0.0"]}]`,
+			req:        LibDocsRequest{Library: "owner/pkg", Version: "1.2.3", Topic: "overview"},
+		},
+		{
+			name:        "context serves a different version",
+			searchBody:  `[{"id":"/owner/pkg","name":"pkg","versions":["1.2.3"]}]`,
+			contextBody: `{"version":{"value":"9.9.9","status":"verified"},"codeSnippets":[{"codeTitle":"T","codeList":[{"code":"x"}]}]}`,
+			req:         LibDocsRequest{Library: "owner/pkg", Version: "1.2.3", Topic: "overview"},
+		},
+		{
+			name:       "context gives no version evidence",
+			searchBody: `[{"id":"/owner/pkg","name":"pkg","versions":["1.2.3"]}]`,
+			req:        LibDocsRequest{Library: "owner/pkg", Version: "1.2.3", Topic: "overview"},
+		},
+		{
+			name:        "context version has no status",
+			searchBody:  `[{"id":"/owner/pkg","name":"pkg","versions":["1.2.3"]}]`,
+			contextBody: `{"version":{"value":"1.2.3"},"codeSnippets":[{"codeTitle":"T","codeList":[{"code":"x"}]}]}`,
+			req:         LibDocsRequest{Library: "owner/pkg", Version: "1.2.3", Topic: "overview"},
+		},
+		{
+			name:        "unversioned context version is unverified",
+			searchBody:  `[{"id":"/owner/pkg","name":"pkg","versions":["1.2.3"]}]`,
+			contextBody: `{"version":{"value":"1.2.3","status":"unverified"},"codeSnippets":[{"codeTitle":"T","codeList":[{"code":"x"}]}]}`,
+			req:         LibDocsRequest{Library: "owner/pkg", Topic: "overview"},
+		},
+		{
+			name:        "context version is unverified",
+			searchBody:  `[{"id":"/owner/pkg","name":"pkg","versions":["1.2.3"]}]`,
+			contextBody: `{"version":{"value":"1.2.3","status":"unverified"},"codeSnippets":[{"codeTitle":"T","codeList":[{"code":"x"}]}]}`,
+			req:         LibDocsRequest{Library: "owner/pkg", Version: "1.2.3", Topic: "overview"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var contextCalls int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v2/libs/search":
+					_, _ = w.Write([]byte(tc.searchBody))
+				case "/api/v2/context":
+					contextCalls++
+					body := tc.contextBody
+					if body == "" {
+						body = `{"codeSnippets":[{"codeTitle":"T","codeList":[{"code":"x"}]}]}`
+					}
+					_, _ = w.Write([]byte(body))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			fetcher, err := NewContext7LibDocsFetcher(server.URL+"/api/v2", "Context7", "", server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fetcher.Fetch(context.Background(), tc.req); err == nil {
+				t.Fatal("fetch succeeded, want unavailable for mismatched identity/version")
+			}
+			if strings.Contains(tc.name, "context") && contextCalls == 0 {
+				t.Fatal("context endpoint not exercised")
+			}
+		})
 	}
 }

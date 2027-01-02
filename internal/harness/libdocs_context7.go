@@ -78,12 +78,25 @@ func (f *context7Fetcher) Fetch(ctx context.Context, req LibDocsRequest) (LibDoc
 	if err != nil {
 		return LibDocsResult{}, err
 	}
-	entries, err := f.fetchContext(ctx, library.ID, req, version)
+	entries, servedVersion, err := f.fetchContext(ctx, library.ID, req, version)
 	if err != nil {
 		return LibDocsResult{}, err
 	}
 	if len(entries) == 0 {
 		return LibDocsResult{}, errors.New("harness: libdocs: context7 returned no snippets")
+	}
+	if req.Version != "" {
+		// The search list proved the version is indexed, but the label
+		// requires the context response's own evidence: present, matching,
+		// and verified. Absent or unverified evidence is unavailable.
+		if !servedVersion.present || !versionMatches(req.Version, servedVersion.value) || !servedVersion.verified {
+			return LibDocsResult{}, errors.New("harness: libdocs: context7 did not verify the requested version")
+		}
+	} else if servedVersion.present {
+		if !servedVersion.verified || !validLibDocsVersion(servedVersion.value) {
+			return LibDocsResult{}, errors.New("harness: libdocs: context7 version evidence is unverified")
+		}
+		version = servedVersion.value
 	}
 	return LibDocsResult{
 		Library: req.Library, Version: version, Topic: req.Topic,
@@ -94,6 +107,7 @@ func (f *context7Fetcher) Fetch(ctx context.Context, req LibDocsRequest) (LibDoc
 type context7SearchResult struct {
 	ID       string   `json:"id"`
 	Name     string   `json:"name"`
+	Title    string   `json:"title,omitempty"`
 	Versions []string `json:"versions,omitempty"`
 }
 
@@ -115,17 +129,66 @@ func (f *context7Fetcher) resolveLibrary(ctx context.Context, req LibDocsRequest
 		}
 		results = envelope.Results
 	}
-	for _, result := range results {
-		if strings.TrimSpace(result.ID) != "" {
-			return result, nil
+	var match *context7SearchResult
+	for i := range results {
+		if strings.TrimSpace(results[i].ID) == "" || !libDocsResultMatches(results[i], req.Library) {
+			continue
 		}
+		if match != nil {
+			return context7SearchResult{}, errors.New("harness: libdocs: context7 search is ambiguous for the requested library")
+		}
+		match = &results[i]
 	}
-	return context7SearchResult{}, errors.New("harness: libdocs: context7 search found no library")
+	if match == nil {
+		return context7SearchResult{}, errors.New("harness: libdocs: context7 search found no matching library")
+	}
+	return *match, nil
+}
+
+// libDocsResultMatches reports whether a search result is the requested
+// library: its ID, or its display name and final ID segment, matches the
+// request. A first result for a different package never qualifies.
+func libDocsResultMatches(result context7SearchResult, requested string) bool {
+	id := strings.TrimPrefix(strings.TrimSpace(result.ID), "/")
+	want := strings.TrimPrefix(strings.TrimSpace(requested), "/")
+	if id != "" && strings.EqualFold(id, want) {
+		return true
+	}
+	if strings.Contains(want, "/") {
+		return false
+	}
+	if strings.EqualFold(lastLibDocsSegment(id), want) {
+		return true
+	}
+	name := strings.TrimSpace(result.Name)
+	if name == "" {
+		name = strings.TrimSpace(result.Title)
+	}
+	return name != "" && strings.EqualFold(want, name)
+}
+
+func lastLibDocsSegment(s string) string {
+	if i := strings.LastIndexByte(s, '/'); i >= 0 {
+		return s[i+1:]
+	}
+	return s
+}
+
+// versionMatches compares versions ignoring a leading "v".
+func versionMatches(a, b string) bool {
+	return strings.EqualFold(strings.TrimPrefix(a, "v"), strings.TrimPrefix(b, "v"))
 }
 
 func (f *context7Fetcher) selectVersion(req LibDocsRequest, library context7SearchResult) (string, error) {
 	if req.Version != "" {
-		return req.Version, nil
+		// An explicit version is provider evidence only if the resolved
+		// library lists it; Context7 may otherwise serve the closest release.
+		for _, version := range library.Versions {
+			if versionMatches(version, req.Version) {
+				return req.Version, nil
+			}
+		}
+		return "", errors.New("harness: libdocs: context7 search does not list the requested version")
 	}
 	for _, version := range library.Versions {
 		if validLibDocsVersion(version) {
@@ -145,9 +208,16 @@ type context7ContextResponse struct {
 	InfoSnippets []struct {
 		Content string `json:"content"`
 	} `json:"infoSnippets"`
+	Version json.RawMessage `json:"version,omitempty"`
 }
 
-func (f *context7Fetcher) fetchContext(ctx context.Context, libraryID string, req LibDocsRequest, version string) ([]LibDocsEntry, error) {
+type context7VersionEvidence struct {
+	value    string
+	verified bool
+	present  bool
+}
+
+func (f *context7Fetcher) fetchContext(ctx context.Context, libraryID string, req LibDocsRequest, version string) ([]LibDocsEntry, context7VersionEvidence, error) {
 	params := url.Values{
 		"libraryId": {libraryID},
 		"query":     {libDocsQuery(req)},
@@ -158,11 +228,15 @@ func (f *context7Fetcher) fetchContext(ctx context.Context, libraryID string, re
 	}
 	body, err := f.getJSON(ctx, "/context", params)
 	if err != nil {
-		return nil, err
+		return nil, context7VersionEvidence{}, err
 	}
 	var response context7ContextResponse
 	if err := json.Unmarshal(body, &response); err != nil {
-		return nil, errors.New("harness: libdocs: context7 context response is malformed")
+		return nil, context7VersionEvidence{}, errors.New("harness: libdocs: context7 context response is malformed")
+	}
+	evidence, err := parseContext7VersionEvidence(response.Version)
+	if err != nil {
+		return nil, context7VersionEvidence{}, err
 	}
 	var entries []LibDocsEntry
 	for _, snippet := range response.CodeSnippets {
@@ -181,7 +255,44 @@ func (f *context7Fetcher) fetchContext(ctx context.Context, libraryID string, re
 			entries = append(entries, LibDocsEntry{Text: snippet.Content})
 		}
 	}
-	return entries, nil
+	return entries, evidence, nil
+}
+
+// parseContext7VersionEvidence reads the optional `version` member of a
+// context response, accepting either a bare string or an object carrying the
+// served version under value/version/name and a status. No member means the
+// provider gave no evidence; a present member with no usable value is malformed.
+func parseContext7VersionEvidence(raw json.RawMessage) (context7VersionEvidence, error) {
+	if len(raw) == 0 {
+		return context7VersionEvidence{}, nil
+	}
+	var asString string
+	if err := json.Unmarshal(raw, &asString); err == nil {
+		if strings.TrimSpace(asString) == "" {
+			return context7VersionEvidence{}, errors.New("harness: libdocs: context7 version evidence is empty")
+		}
+		return context7VersionEvidence{value: asString, present: true}, nil
+	}
+	var obj struct {
+		Value   string `json:"value"`
+		Version string `json:"version"`
+		Name    string `json:"name"`
+		Status  string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return context7VersionEvidence{}, errors.New("harness: libdocs: context7 version evidence is malformed")
+	}
+	value := obj.Value
+	if value == "" {
+		value = obj.Version
+	}
+	if value == "" {
+		value = obj.Name
+	}
+	if strings.TrimSpace(value) == "" {
+		return context7VersionEvidence{}, errors.New("harness: libdocs: context7 version evidence has no version")
+	}
+	return context7VersionEvidence{value: value, verified: strings.EqualFold(obj.Status, "verified"), present: true}, nil
 }
 
 func libDocsQuery(req LibDocsRequest) string {

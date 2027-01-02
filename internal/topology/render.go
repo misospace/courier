@@ -48,6 +48,14 @@ type GatewayPin struct {
 	Port int32
 }
 
+// LibDocsPin is the optional library-documentation egress slot for control:
+// every resolved IP literal and the port of the operator-configured libdocs
+// endpoint. Nil renders no libdocs egress.
+type LibDocsPin struct {
+	IPs  []string
+	Port int32
+}
+
 // SkillBundlesConfigKey is the key of the per-run skill bundle config
 // ConfigMap: the rendered config document the control pod resolves its
 // pinned skills against. It is the file name inside the config mount, so the

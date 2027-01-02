@@ -926,7 +926,7 @@ func TestServiceAccountsNeverAutomount(t *testing.T) {
 
 func TestWorkerNetworkPolicyIsolation(t *testing.T) {
 	run := testRun("netpol")
-	policies := NetworkPolicies(run, nil, nil)
+	policies := NetworkPolicies(run, nil, nil, nil)
 	byComponent := map[string]*networkingv1.NetworkPolicy{}
 	for _, p := range policies {
 		byComponent[p.Labels["courier.misospace.dev/component"]] = p
@@ -939,7 +939,7 @@ func TestWorkerNetworkPolicyIsolation(t *testing.T) {
 		t.Fatalf("without a cache pin the worker must allow only control ingress and no egress: %+v", worker.Spec)
 	}
 
-	policies = NetworkPolicies(run, &CachePin{IP: "10.96.0.7", Port: 5120}, nil)
+	policies = NetworkPolicies(run, &CachePin{IP: "10.96.0.7", Port: 5120}, nil, nil)
 	for _, p := range policies {
 		if p.Labels["courier.misospace.dev/component"] == ComponentWorker {
 			worker = p
@@ -953,7 +953,7 @@ func TestWorkerNetworkPolicyIsolation(t *testing.T) {
 	}
 
 	// IPv6 cache pins use /128.
-	policies = NetworkPolicies(run, &CachePin{IP: "fd00::7", Port: 5120}, nil)
+	policies = NetworkPolicies(run, &CachePin{IP: "fd00::7", Port: 5120}, nil, nil)
 	for _, p := range policies {
 		if p.Labels["courier.misospace.dev/component"] == ComponentWorker {
 			if p.Spec.Egress[0].To[0].IPBlock.CIDR != "fd00::7/128" {
@@ -1029,7 +1029,7 @@ func TestControlNetworkPolicyAdmitsTheRunsOwnPods(t *testing.T) {
 // controlPolicy returns the control pod's rendered NetworkPolicy.
 func controlPolicy(t *testing.T, run *courier.CoderRun) *networkingv1.NetworkPolicy {
 	t.Helper()
-	for _, p := range NetworkPolicies(run, nil, nil) {
+	for _, p := range NetworkPolicies(run, nil, nil, nil) {
 		if p.Labels["courier.misospace.dev/component"] == ComponentCoordinator {
 			return p
 		}
@@ -1043,7 +1043,7 @@ func controlPolicy(t *testing.T, run *courier.CoderRun) *networkingv1.NetworkPol
 // the same narrow egress rule the worker has.
 func TestControlNetworkPolicyCacheEgress(t *testing.T) {
 	run := testRun("netpol-control-cache")
-	policies := NetworkPolicies(run, &CachePin{IP: "10.96.0.7", Port: 5120}, nil)
+	policies := NetworkPolicies(run, &CachePin{IP: "10.96.0.7", Port: 5120}, nil, nil)
 	var control *networkingv1.NetworkPolicy
 	for _, p := range policies {
 		if p.Labels["courier.misospace.dev/component"] == ComponentCoordinator {
@@ -1069,7 +1069,7 @@ func TestControlNetworkPolicyCacheEgress(t *testing.T) {
 		t.Fatalf("cache egress ports = %+v", cacheRule.Ports)
 	}
 
-	policies = NetworkPolicies(run, &CachePin{IP: "fd00::7", Port: 5120}, nil)
+	policies = NetworkPolicies(run, &CachePin{IP: "fd00::7", Port: 5120}, nil, nil)
 	for _, p := range policies {
 		if p.Labels["courier.misospace.dev/component"] != ComponentCoordinator {
 			continue
@@ -1084,6 +1084,27 @@ func TestControlNetworkPolicyCacheEgress(t *testing.T) {
 			t.Fatalf("IPv6 cache egress /128 missing: %+v", p.Spec.Egress)
 		}
 	}
+}
+
+func TestControlNetworkPolicyLibDocsEgress(t *testing.T) {
+	run := testRun("netpol-control-libdocs")
+	policies := NetworkPolicies(run, nil, nil, &LibDocsPin{IPs: []string{"203.0.113.7", "fd00::7"}, Port: 443})
+	for _, p := range policies {
+		if p.Labels["courier.misospace.dev/component"] != ComponentCoordinator {
+			continue
+		}
+		found := false
+		for _, rule := range p.Spec.Egress {
+			if len(rule.To) == 2 && rule.To[0].IPBlock != nil && rule.To[0].IPBlock.CIDR == "203.0.113.7/32" && rule.To[1].IPBlock != nil && rule.To[1].IPBlock.CIDR == "fd00::7/128" && len(rule.Ports) == 1 && rule.Ports[0].Port != nil && rule.Ports[0].Port.IntValue() == 443 {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("libdocs egress /32 on 443 missing: %+v", p.Spec.Egress)
+		}
+		return
+	}
+	t.Fatal("control policy missing")
 }
 
 func TestBrokerTLSIdentity(t *testing.T) {
@@ -1387,7 +1408,7 @@ func TestRenderedSelectorsAgreeWithLabels(t *testing.T) {
 		}
 		check("broker service selector", BrokerService(run).Spec.Selector)
 		check("worker service selector", WorkerService(run).Spec.Selector)
-		for _, policy := range NetworkPolicies(run, nil, nil) {
+		for _, policy := range NetworkPolicies(run, nil, nil, nil) {
 			check(policy.Name+" pod selector", policy.Spec.PodSelector.MatchLabels)
 			for _, ingress := range policy.Spec.Ingress {
 				for _, from := range ingress.From {
